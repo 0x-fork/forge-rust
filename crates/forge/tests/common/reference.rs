@@ -68,6 +68,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, a: u64) -> u64 {
         Sext => sext(from, a) as u64,
         Uext => a,
         Trunc => a,
+        NonNull => a,
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => {
             let x = fval(from, a);
             if from == Type::F32 {

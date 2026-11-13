@@ -247,6 +247,7 @@ fn check_unary(op: UnaryOp, from: Type, to: Type) -> Option<String> {
         FPromote => from == Type::F32 && to == Type::F64,
         FDemote => from == Type::F64 && to == Type::F32,
         Bitcast => from.bits() == to.bits() && from.is_float() != to.is_float(),
+        NonNull => from.is_int() && from == to,
     };
     (!ok).then(|| format!("{} from {from} to {to} is invalid", op.name()))
 }

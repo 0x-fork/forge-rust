@@ -57,6 +57,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
         Sext => mask(to, sext(from, x) as u128),
         Uext => x,
         Trunc => mask(to, x),
+        NonNull => x,
         Fneg => fl(|a| -a, |a| -a),
         Fabs => fl(f32::abs, f64::abs),
         Sqrt => fl(f32::sqrt, f64::sqrt),

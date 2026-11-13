@@ -84,6 +84,12 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
                 InstData::StackAddr { slot, offset } => {
                     a.derived[f.first_result(i).index()] = (slot, offset as i64);
                 }
+                // `nonnull(addr)` is the same address.
+                InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                    if let Some(d) = a.derived(f, arg) {
+                        a.derived[f.first_result(i).index()] = d;
+                    }
+                }
                 InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
                     let r = f.first_result(i);
                     match (a.derived(f, x), a.derived(f, y), iconst_of(f, x), iconst_of(f, y)) {

@@ -131,6 +131,8 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub block_map: IndexVec<BasicBlock, Block>,
     pub local_map: IndexVec<Local, CPlace<'tcx>>,
     pub caller_location: Option<CValue<'tcx>>,
+    /// Emit `nonnull` markers (only when optimizing).
+    pub emit_nonnull: bool,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {
@@ -249,6 +251,46 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     #[inline]
     pub fn scalar_ty(&self, s: Scalar) -> Type {
         scalar_to_ir(self.tcx, s)
+    }
+
+    /// Wraps `v` in a `nonnull` marker if values of scalar `s` can never be
+    /// zero (references, `NonNull`, `Box`, `NonZero*`), so the optimizer can
+    /// fold the null checks of `Option<&T>` and friends.
+    pub fn mark_nonnull(&mut self, v: Value, s: Scalar) -> Value {
+        if !self.emit_nonnull || !matches!(s.primitive(), Primitive::Pointer(_) | Primitive::Int(..)) {
+            return v;
+        }
+        let ty = self.bcx.ty(v);
+        if !ty.is_int() || ty.bits() > 64 || s.valid_range(&self.tcx).contains(0) {
+            return v;
+        }
+        match self.bcx.func.value_inst_data(v) {
+            Some(forge_ir::InstData::Iconst { .. })
+            | Some(forge_ir::InstData::StackAddr { .. })
+            | Some(forge_ir::InstData::SymbolAddr { .. })
+            | Some(forge_ir::InstData::Unary { op: UnaryOp::NonNull, .. }) => v,
+            _ => self.bcx.unary(UnaryOp::NonNull, ty, v),
+        }
+    }
+
+    /// Applies [`Self::mark_nonnull`] to the scalar(s) of a by-value `CValue`.
+    pub fn mark_value(&mut self, v: CValue<'tcx>) -> CValue<'tcx> {
+        let layout = v.layout();
+        match layout.backend_repr {
+            BackendRepr::Scalar(s) => match v.try_scalar() {
+                Some(x) => CValue::by_val(self.mark_nonnull(x, s), layout),
+                None => v,
+            },
+            BackendRepr::ScalarPair { a, b, .. } => match v.try_scalar_pair() {
+                Some((x, y)) => {
+                    let x = self.mark_nonnull(x, a);
+                    let y = self.mark_nonnull(y, b);
+                    CValue::by_val_pair(x, y, layout)
+                }
+                None => v,
+            },
+            _ => v,
+        }
     }
 
     pub fn type_has_metadata(&self, ty: Ty<'tcx>) -> bool {
@@ -482,6 +524,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             block_map,
             local_map: IndexVec::with_capacity(mir.local_decls.len()),
             caller_location: None,
+            emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
         };
         codegen_fn_body(&mut fx, start_block);
         fx.bcx.finalize();

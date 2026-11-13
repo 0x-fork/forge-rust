@@ -31,6 +31,24 @@ pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
 
 /// If `v` is an integer constant, its type and (masked) bits.
 #[inline]
+/// True if `v` is provably nonzero (`nonnull` markers, stack/symbol
+/// addresses, nonzero constants, and selects/extensions of those).
+pub fn known_nonzero(f: &Function, v: Value) -> bool {
+    fn go(f: &Function, v: Value, d: u32) -> bool {
+        match f.value_inst_data(f.resolve(v)) {
+            Some(&InstData::Iconst { ty, imm }) => mask(ty, imm as i128 as u128) != 0,
+            Some(InstData::Unary { op: UnaryOp::NonNull, .. })
+            | Some(InstData::StackAddr { .. })
+            | Some(InstData::SymbolAddr { .. })
+            | Some(InstData::TlsAddr { .. }) => true,
+            Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) if d < 4 => go(f, arg, d + 1),
+            Some(&InstData::Select { args: [a, b], .. }) if d < 4 => go(f, a, d + 1) && go(f, b, d + 1),
+            _ => false,
+        }
+    }
+    go(f, v, 0)
+}
+
 pub fn iconst_of(f: &Function, v: Value) -> Option<(Type, u128)> {
     match f.value_inst_data(v)? {
         &InstData::Iconst { ty, imm } => Some((ty, mask(ty, imm as i128 as u128))),

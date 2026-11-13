@@ -86,6 +86,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         Sext => mask(to, sext(from, x) as u128),
         Uext => mask(from, x),
         Trunc => mask(to, x),
+        NonNull => mask(to, x),
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => {
             if from == Type::F32 {
                 let a = f32_of(x);

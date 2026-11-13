@@ -66,6 +66,7 @@ pub fn decompose(f: &Function, addr: Value, off: i64) -> (Base, i64) {
             Some(&InstData::StackAddr { slot, offset }) => return (Base::Slot(slot), off + offset as i64),
             Some(&InstData::SymbolAddr { sym, offset }) => return (Base::Sym(sym), off + offset as i64),
             Some(&InstData::TlsAddr { data }) => return (Base::Tls(data), off),
+            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
             Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
                 if let Some((_, k)) = iconst_of(f, y) {
                     off = off.wrapping_add(k as u64 as i64);

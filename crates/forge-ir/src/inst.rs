@@ -78,6 +78,10 @@ pub enum UnaryOp {
     FDemote,
     /// Reinterpret bits between same-sized int and float types.
     Bitcast,
+    /// Returns its operand unchanged; the operand is never zero (UB
+    /// otherwise). Emitted for references, `NonNull`, `Box`, `NonZero*` so
+    /// the optimizer can fold null checks (e.g. `Option<&T>` in iterators).
+    NonNull,
 }
 
 impl UnaryOp {
@@ -86,7 +90,7 @@ impl UnaryOp {
         UnaryOp::Bitrev, UnaryOp::Sext, UnaryOp::Uext, UnaryOp::Trunc, UnaryOp::Fneg, UnaryOp::Fabs,
         UnaryOp::Sqrt, UnaryOp::Floor, UnaryOp::Ceil, UnaryOp::FTrunc, UnaryOp::Nearest, UnaryOp::Round,
         UnaryOp::SToF, UnaryOp::UToF, UnaryOp::FToSSat, UnaryOp::FToUSat, UnaryOp::FPromote,
-        UnaryOp::FDemote, UnaryOp::Bitcast,
+        UnaryOp::FDemote, UnaryOp::Bitcast, UnaryOp::NonNull,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -115,6 +119,7 @@ impl UnaryOp {
             UnaryOp::FPromote => "fpromote",
             UnaryOp::FDemote => "fdemote",
             UnaryOp::Bitcast => "bitcast",
+            UnaryOp::NonNull => "nonnull",
         }
     }
 }

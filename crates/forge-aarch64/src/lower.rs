@@ -241,7 +241,7 @@ impl<'a> Lower<'a> {
                 }
                 c.inst_color[inst.index()] = color;
                 f.for_each_arg(inst, |v| c.uses[f.resolve(v).index()] += 1);
-                if let InstData::Unary { op: UnaryOp::Trunc, arg, .. } = *d {
+                if let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } = *d {
                     let r = f.first_result(inst);
                     c.alias[r.index()] = f.resolve(arg).0;
                 }
@@ -352,7 +352,7 @@ impl<'a> Lower<'a> {
         let ty = self.ty(v);
         match self.f.value_inst_data(v)? {
             InstData::Iconst { imm, .. } => Some(*imm as u64 & ty.mask()),
-            InstData::Unary { op: UnaryOp::Trunc, arg, .. } => self.iconst(*arg).map(|c| c & ty.mask()),
+            InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => self.iconst(*arg).map(|c| c & ty.mask()),
             _ => None,
         }
     }

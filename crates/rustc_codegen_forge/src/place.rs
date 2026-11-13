@@ -169,18 +169,38 @@ impl<'tcx> CValue<'tcx> {
         }
     }
 
+    pub fn try_scalar(self) -> Option<Value> {
+        match self.0 {
+            CValueInner::ByVal(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn try_scalar_pair(self) -> Option<(Value, Value)> {
+        match self.0 {
+            CValueInner::ByValPair(a, b) => Some((a, b)),
+            _ => None,
+        }
+    }
+
     #[track_caller]
     pub fn load_scalar(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> Value {
         let layout = self.1;
         match self.0 {
             CValueInner::ByVal(v) => v,
             CValueInner::ByRef(ptr, None) => {
-                let ty = match layout.backend_repr {
-                    BackendRepr::Scalar(s) => fx.scalar_ty(s),
-                    BackendRepr::SimdVector { .. } => crate::simd::simd_abi_type(fx.tcx, layout),
+                match layout.backend_repr {
+                    BackendRepr::Scalar(s) => {
+                        let ty = fx.scalar_ty(s);
+                        let v = ptr.load(fx, ty, MemFlags::default());
+                        fx.mark_nonnull(v, s)
+                    }
+                    BackendRepr::SimdVector { .. } => {
+                        let ty = crate::simd::simd_abi_type(fx.tcx, layout);
+                        ptr.load(fx, ty, MemFlags::default())
+                    }
                     _ => bug(format_args!("load_scalar on non-scalar layout {:?}", layout.ty)),
-                };
-                ptr.load(fx, ty, MemFlags::default())
+                }
             }
             CValueInner::ByRef(_, Some(_)) => bug(format_args!("load_scalar of unsized value")),
             CValueInner::ByValPair(..) => bug(format_args!("load_scalar of a pair ({:?})", layout.ty)),
@@ -199,7 +219,7 @@ impl<'tcx> CValue<'tcx> {
                 let (ta, tb) = (fx.scalar_ty(a), fx.scalar_ty(b));
                 let va = ptr.load(fx, ta, MemFlags::default());
                 let vb = ptr.offset_i64(fx, b_offset.bytes() as i64).load(fx, tb, MemFlags::default());
-                (va, vb)
+                (fx.mark_nonnull(va, a), fx.mark_nonnull(vb, b))
             }
             _ => bug(format_args!("load_scalar_pair on {:?}", layout.ty)),
         }
@@ -499,12 +519,14 @@ impl<'tcx> CPlace<'tcx> {
     }
 
     pub fn place_ref(self, fx: &mut FunctionCx<'_, '_, 'tcx>, layout: TyAndLayout<'tcx>) -> CValue<'tcx> {
-        if fx.type_has_metadata(self.layout.ty) {
+        let v = if fx.type_has_metadata(self.layout.ty) {
             let (ptr, extra) = self.to_ptr_unsized();
             CValue::by_val_pair(ptr.get_addr(fx), extra, layout)
         } else {
             CValue::by_val(self.to_ptr().get_addr(fx), layout)
-        }
+        };
+        // `&place` is never null.
+        fx.mark_value(v)
     }
 
     pub fn downcast_variant(self, fx: &FunctionCx<'_, '_, 'tcx>, variant: VariantIdx) -> Self {

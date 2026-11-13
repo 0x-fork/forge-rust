@@ -327,6 +327,27 @@ fn process_block(
         if replaced_before || replaced {
             resolve_args(f, inst);
         }
+        // Operands that are `select`s on a condition known here (from a
+        // dominating branch) use the chosen arm directly, e.g. the
+        // `select(done, null, p)` of an inlined `Iterator::next()` inside the
+        // loop body where `done` is false.
+        if !st.facts.is_empty() {
+            let mut subst: SmallVec<[(Value, Value); 2]> = SmallVec::new();
+            f.for_each_arg(inst, |v| {
+                let v = f.resolve(v);
+                if let Some(&InstData::Select { cond, args }) = f.value_inst_data(v)
+                    && let Some(t) = st.fact(f.resolve(cond), b)
+                    && !subst.iter().any(|&(o, _)| o == v)
+                {
+                    subst.push((v, if t { args[0] } else { args[1] }));
+                }
+            });
+            if !subst.is_empty() {
+                resolve_args(f, inst);
+                f.map_args(inst, |v| subst.iter().find(|&&(o, _)| o == v).map_or(v, |&(_, n)| n));
+                changed = true;
+            }
+        }
         let d = *f.inst(inst);
         if d.is_pure() {
             // Conditions implied by dominating branches.

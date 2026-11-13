@@ -253,6 +253,9 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             if let Some(cv) = c.ic(cond) {
                 return Act::Rewrite(InstData::Jump { dest: if cv != 0 { then_dest } else { else_dest } });
             }
+            if known_nonzero(c.f, cond) {
+                return Act::Rewrite(InstData::Jump { dest: then_dest });
+            }
             match c.def(cond) {
                 Some(InstData::Icmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) if c.ic(y) == Some(0) => {
                     let (t, e) = if cc == IntCC::Ne { (then_dest, else_dest) } else { (else_dest, then_dest) };
@@ -261,13 +264,21 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
                 Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => {
                     Act::Rewrite(InstData::Brif { cond: arg, then_dest, else_dest })
                 }
-                Some(InstData::Select { cond: sc, args: [x, y] }) => match (c.ic(x), c.ic(y)) {
-                    (Some(p), Some(q)) if (p != 0) != (q != 0) => {
-                        let (t, e) = if p != 0 { (then_dest, else_dest) } else { (else_dest, then_dest) };
-                        Act::Rewrite(InstData::Brif { cond: sc, then_dest: t, else_dest: e })
+                Some(InstData::Select { cond: sc, args: [x, y] }) => {
+                    // Truthiness of each arm: constants, or provably nonzero
+                    // (e.g. `Option<&T>` = select(done, null, nonnull(p))).
+                    let truth = |c: &Cx, v: Value| match c.ic(v) {
+                        Some(k) => Some(k != 0),
+                        None => known_nonzero(c.f, v).then_some(true),
+                    };
+                    match (truth(c, x), truth(c, y)) {
+                        (Some(p), Some(q)) if p != q => {
+                            let (t, e) = if p { (then_dest, else_dest) } else { (else_dest, then_dest) };
+                            Act::Rewrite(InstData::Brif { cond: sc, then_dest: t, else_dest: e })
+                        }
+                        _ => Act::Keep,
                     }
-                    _ => Act::Keep,
-                },
+                }
                 _ => Act::Keep,
             }
         }
@@ -381,6 +392,10 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
 /// Folds `iadd base, const` and `stack_addr`/`symbol_addr` offsets into a
 /// memory access offset.
 fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
+    // Memory accesses don't need the non-null fact: look through it.
+    if let Some(InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = c.def(addr) {
+        return Some(fold_addr(c, arg, offset).unwrap_or((arg, offset)));
+    }
     if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = c.def(addr) {
         if let Some(k) = c.ic(y) {
             let o = (offset as i64).checked_add(k as u64 as i64)?;
@@ -394,6 +409,9 @@ fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
 fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
     use UnaryOp::*;
     let from = c.ty(arg);
+    if op == NonNull && known_nonzero(c.f, arg) {
+        return Act::Replace(arg);
+    }
     if let Some((_, x)) = const_of(c.f, arg) {
         if let Some(r) = fold::unary(op, from, ty, x) {
             if let Some(v) = c.konst(ty, r) {
@@ -995,6 +1013,13 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         return Act::Rewrite(InstData::Icmp { cc: cc.swap(), args: [b, a] });
     }
     let Some(k) = cb else { return Act::Keep };
+    if k == 0 && known_nonzero(c.f, a) {
+        match cc {
+            IntCC::Eq | IntCC::Ule => return res(c, false),
+            IntCC::Ne | IntCC::Ugt => return res(c, true),
+            _ => {}
+        }
+    }
     let all = mask(ty, u128::MAX);
     let smin = fold::signed_min_bits(ty);
     let smax = fold::signed_max_bits(ty);

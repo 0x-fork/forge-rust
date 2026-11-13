@@ -148,8 +148,8 @@ fn cvalue_for_param<'tcx>(
     let vals: SmallVec<[Value; 4]> = (0..n).map(|_| params.next().unwrap()).collect();
     Some(match arg_abi.mode {
         PassMode::Ignore => return None,
-        PassMode::Direct(_) => CValue::by_val(vals[0], arg_abi.layout),
-        PassMode::Pair(..) => CValue::by_val_pair(vals[0], vals[1], arg_abi.layout),
+        PassMode::Direct(_) => fx.mark_value(CValue::by_val(vals[0], arg_abi.layout)),
+        PassMode::Pair(..) => fx.mark_value(CValue::by_val_pair(vals[0], vals[1], arg_abi.layout)),
         PassMode::Cast { ref cast, pad_i32_count } => {
             from_casted_value(fx, &vals[pad_i32_count as usize..], arg_abi.layout, cast)
         }
@@ -383,8 +383,14 @@ fn with_call_return_arg<'tcx>(
     let results = f(fx, ret_ptr);
     match ret_abi.mode {
         PassMode::Ignore => {}
-        PassMode::Direct(_) => ret_place.write_cvalue(fx, CValue::by_val(results[0], ret_abi.layout)),
-        PassMode::Pair(..) => ret_place.write_cvalue(fx, CValue::by_val_pair(results[0], results[1], ret_abi.layout)),
+        PassMode::Direct(_) => {
+            let v = fx.mark_value(CValue::by_val(results[0], ret_abi.layout));
+            ret_place.write_cvalue(fx, v)
+        }
+        PassMode::Pair(..) => {
+            let v = fx.mark_value(CValue::by_val_pair(results[0], results[1], ret_abi.layout));
+            ret_place.write_cvalue(fx, v)
+        }
         PassMode::Cast { ref cast, .. } => {
             let v = from_casted_value(fx, &results, ret_place.layout(), cast);
             ret_place.write_cvalue(fx, v);

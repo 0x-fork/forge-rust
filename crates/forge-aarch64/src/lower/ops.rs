@@ -319,7 +319,7 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let res = f.first_result(inst);
         let aty = self.ty(arg);
-        if op == UnaryOp::Trunc {
+        if op == UnaryOp::Trunc || op == UnaryOp::NonNull {
             return Ok(()); // register alias, see `alias`
         }
         let rd = self.vreg(res);
@@ -427,7 +427,7 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Bfm { signed, sz: esz, rd, rn, immr: 0, imms: (fb - 1) as u8 });
                 }
             }
-            UnaryOp::Trunc => unreachable!(),
+            UnaryOp::Trunc | UnaryOp::NonNull => unreachable!(),
             UnaryOp::Fneg
             | UnaryOp::Fabs
             | UnaryOp::Sqrt
