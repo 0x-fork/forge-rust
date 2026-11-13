@@ -13,6 +13,7 @@
 //! * `FORGE_OPT_DISABLE=pass1,pass2`: skip passes (bisecting miscompiles).
 //! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass.
 //! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
+//! * `FORGE_VECTORIZE=0`: keep `loop_vectorize` and `slp` out of the pipelines.
 
 pub mod alias;
 pub mod cfg_simplify;

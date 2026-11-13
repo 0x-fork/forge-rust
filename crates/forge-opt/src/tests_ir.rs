@@ -1818,3 +1818,39 @@ fn slp_loop_carried_pairs() {
         check_all(SLP_LOOP, &o, "sim", &cases);
     }
 }
+
+#[test]
+fn licm_hoists_invariant_splats_and_vector_constants() {
+    // for i in 0..n { p[i] = p[i] * splat(k) + vconst } with v128 accesses.
+    let src = r#"
+func @f(i64, i64, f64) export {
+block0(v0: i64, v1: i64, v2: f64):
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v4: i64):
+  v5 = icmp ult v4, v1
+  brif v5, block2, block3
+block2:
+  v6 = splat.f64x2 v2
+  v7 = vconst 0x3ff0000000000000, 0x4000000000000000
+  v8 = iconst.i64 4
+  v9 = ishl v4, v8
+  v10 = iadd v0, v9
+  v11 = load.v128 v10
+  v12 = vfmul.f64x2 v11, v6
+  v13 = vfadd.f64x2 v12, v7
+  store v13, v10
+  v14 = iconst.i64 1
+  v15 = iadd v4, v14
+  jump block1(v15)
+block3:
+  return
+}
+"#;
+    let m = passes(src, &["licm"]);
+    let t = text(&m, "f");
+    let body = &t[t.find("block2:").unwrap()..];
+    assert_not(body, "splat");
+    assert_not(body, "vconst");
+    assert_has(&t, "splat.f64x2 v2");
+}
