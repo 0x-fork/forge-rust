@@ -208,6 +208,16 @@ fn normalize(d: &mut InstData) {
         InstData::Fcmp { cc: FloatCC::Eq | FloatCC::Ne | FloatCC::Ord | FloatCC::Uno, args } if args[0] > args[1] => {
             args.swap(0, 1)
         }
+        InstData::VBinary { op, shape, args } if op.is_commutative() && !shape.is_float() && args[0] > args[1] => {
+            args.swap(0, 1)
+        }
+        InstData::VIcmp { cc, args, .. } if args[0] > args[1] => {
+            args.swap(0, 1);
+            *cc = cc.swap();
+        }
+        InstData::VFcmp { cc: FloatCC::Eq | FloatCC::Ne | FloatCC::Ord | FloatCC::Uno, args, .. } if args[0] > args[1] => {
+            args.swap(0, 1)
+        }
         _ => {}
     }
 }

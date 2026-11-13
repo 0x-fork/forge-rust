@@ -39,6 +39,14 @@ impl Cx<'_> {
         self.out.push(i);
         Some(v)
     }
+    fn vkonst(&mut self, bits: u128) -> Value {
+        let (i, v) = make_vconst(self.f, bits);
+        self.out.push(i);
+        v
+    }
+    fn vc(&self, v: Value) -> Option<u128> {
+        vconst_of(self.f, v)
+    }
     fn ins(&mut self, d: InstData, ty: Type) -> Value {
         let (i, v) = make1(self.f, d, ty);
         self.out.push(i);
@@ -228,6 +236,16 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             Act::Keep
         }
         InstData::Switch { arg, table } => simplify_switch(c, arg, table),
+        InstData::Splat { .. }
+        | InstData::ExtractLane { .. }
+        | InstData::InsertLane { .. }
+        | InstData::VUnary { .. }
+        | InstData::VBinary { .. }
+        | InstData::VIcmp { .. }
+        | InstData::VFcmp { .. }
+        | InstData::VSelect { .. }
+        | InstData::Shuffle { .. }
+        | InstData::VReduce { .. } => simplify_vector(c, d),
         InstData::Store { flags, value, addr, offset } => {
             if let Some((base, off)) = fold_addr(c, addr, offset) {
                 return Act::Rewrite(InstData::Store { flags, value, addr: base, offset: off });
@@ -1155,4 +1173,217 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
         }
     }
     Act::Keep
+}
+
+// ------------------------------------------------------------------ vectors
+
+/// Same bits, possibly another type of the same width: `x` itself or a
+/// `bitcast` (int <-> float lanes).
+fn same_bits(c: &mut Cx, x: Value, ty: Type) -> Act {
+    if c.ty(x) == ty {
+        Act::Replace(x)
+    } else {
+        Act::Rewrite(InstData::Unary { op: UnaryOp::Bitcast, ty, arg: x })
+    }
+}
+
+/// Byte range `[lo, hi)` of lane `lane` of `shape`.
+fn lane_bytes(shape: VecShape, lane: u8) -> (u32, u32) {
+    let w = shape.lane_bits() / 8;
+    (lane as u32 * w, (lane as u32 + 1) * w)
+}
+
+/// Constant folding and identities of the vector instructions. Float lanes
+/// only get bit-exact constant folding (as for scalars).
+fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
+    use BinaryOp::*;
+    match d {
+        InstData::Splat { shape, arg } => {
+            if let Some((_, x)) = const_of(c.f, arg) {
+                return Act::Replace(c.vkonst(fold::vsplat(shape, x)));
+            }
+            Act::Keep
+        }
+        InstData::ExtractLane { shape, lane, arg } => {
+            let ty = shape.lane_ty();
+            if let Some(v) = c.vc(arg) {
+                return c.konst(ty, fold::lane(shape, v, lane as u32)).map_or(Act::Keep, Act::Replace);
+            }
+            match c.def(arg) {
+                // Every lane of a splat is its operand.
+                Some(InstData::Splat { shape: s2, arg: x }) if s2.lane_bits() == shape.lane_bits() => same_bits(c, x, ty),
+                Some(InstData::InsertLane { shape: s2, lane: l2, args: [v, x] }) => {
+                    let (a0, a1) = lane_bytes(shape, lane);
+                    let (b0, b1) = lane_bytes(s2, l2);
+                    if (a0, a1) == (b0, b1) {
+                        same_bits(c, x, ty)
+                    } else if a1 <= b0 || b1 <= a0 {
+                        // The inserted lane does not overlap the extracted one.
+                        Act::Rewrite(InstData::ExtractLane { shape, lane, arg: v })
+                    } else {
+                        Act::Keep
+                    }
+                }
+                Some(InstData::Shuffle { args, idx }) => {
+                    // The lane's bytes come in order from one lane of one source.
+                    let (a0, a1) = lane_bytes(shape, lane);
+                    let k = idx[a0 as usize] as u32;
+                    let w = a1 - a0;
+                    let contiguous = (a0..a1).all(|i| idx[i as usize] as u32 == k + (i - a0));
+                    if contiguous && k % w == 0 && (k % 16) + w <= 16 {
+                        let src = if k < 16 { args[0] } else { args[1] };
+                        return Act::Rewrite(InstData::ExtractLane { shape, lane: ((k % 16) / w) as u8, arg: src });
+                    }
+                    Act::Keep
+                }
+                _ => Act::Keep,
+            }
+        }
+        InstData::InsertLane { shape, lane, args: [v, x] } => {
+            if let (Some(vb), Some((_, xb))) = (c.vc(v), const_of(c.f, x)) {
+                return Act::Replace(c.vkonst(fold::set_lane(shape, vb, lane as u32, xb)));
+            }
+            // insertlane(v, extractlane(v, l), l) => v
+            if let Some(InstData::ExtractLane { shape: s2, lane: l2, arg }) = c.def(x) {
+                if arg == v && l2 == lane && s2.lane_bits() == shape.lane_bits() {
+                    return Act::Replace(v);
+                }
+            }
+            // A later insert into the same lane overwrites an earlier one.
+            if let Some(InstData::InsertLane { shape: s2, lane: l2, args: [v2, _] }) = c.def(v) {
+                if lane_bytes(s2, l2) == lane_bytes(shape, lane) {
+                    return Act::Rewrite(InstData::InsertLane { shape, lane, args: [v2, x] });
+                }
+            }
+            Act::Keep
+        }
+        InstData::VUnary { op, shape, arg } => {
+            if let Some(x) = c.vc(arg) {
+                if let Some(r) = fold::vunary(op, shape, x) {
+                    return Act::Replace(c.vkonst(r));
+                }
+            }
+            match (op, c.def(arg)) {
+                (UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Fneg, Some(InstData::VUnary { op: op2, shape: s2, arg: y }))
+                    if op2 == op && (op == UnaryOp::Bnot || s2 == shape) =>
+                {
+                    Act::Replace(y)
+                }
+                _ => Act::Keep,
+            }
+        }
+        InstData::VBinary { op, shape, args: [a, b] } => {
+            let (ca, cb) = (c.vc(a), c.vc(b));
+            if let (Some(x), Some(y)) = (ca, cb) {
+                if let Some(r) = fold::vbinary(op, shape, x, y) {
+                    return Act::Replace(c.vkonst(r));
+                }
+                return Act::Keep;
+            }
+            if shape.is_float() {
+                return Act::Keep;
+            }
+            if op.is_commutative() && ca.is_some() {
+                return Act::Rewrite(InstData::VBinary { op, shape, args: [b, a] });
+            }
+            if a == b {
+                match op {
+                    Isub | Bxor => return Act::Replace(c.vkonst(0)),
+                    Band | Bor | Smin | Smax | Umin | Umax => return Act::Replace(a),
+                    _ => {}
+                }
+            }
+            let Some(k) = cb.and_then(|v| fold::splat_value(shape, v)) else { return Act::Keep };
+            let all = mask(shape.lane_ty(), u128::MAX);
+            let lane_amt = k % shape.lane_bits() as u128;
+            match op {
+                Iadd | Isub | Bor | Bxor if k == 0 => Act::Replace(a),
+                Ishl | Ushr | Sshr if lane_amt == 0 => Act::Replace(a),
+                Imul if k == 1 => Act::Replace(a),
+                Imul | Band if k == 0 => Act::Replace(b),
+                Band if k == all => Act::Replace(a),
+                Bor if k == all => Act::Replace(b),
+                Bxor if k == all => Act::Rewrite(InstData::VUnary { op: UnaryOp::Bnot, shape, arg: a }),
+                _ => Act::Keep,
+            }
+        }
+        InstData::VIcmp { cc, shape, args: [a, b] } => {
+            if let (Some(x), Some(y)) = (c.vc(a), c.vc(b)) {
+                return Act::Replace(c.vkonst(fold::vicmp(cc, shape, x, y)));
+            }
+            if a == b {
+                let t = matches!(cc, IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge);
+                return Act::Replace(c.vkonst(if t { u128::MAX } else { 0 }));
+            }
+            Act::Keep
+        }
+        InstData::VFcmp { cc, shape, args: [a, b] } => {
+            if let (Some(x), Some(y)) = (c.vc(a), c.vc(b)) {
+                return Act::Replace(c.vkonst(fold::vfcmp(cc, shape, x, y)));
+            }
+            Act::Keep
+        }
+        InstData::VSelect { args: [m, a, b] } => {
+            if a == b {
+                return Act::Replace(a);
+            }
+            match c.vc(m) {
+                Some(u128::MAX) => Act::Replace(a),
+                Some(0) => Act::Replace(b),
+                Some(mb) => match (c.vc(a), c.vc(b)) {
+                    (Some(x), Some(y)) => Act::Replace(c.vkonst(fold::vselect(mb, x, y))),
+                    _ => Act::Keep,
+                },
+                None => Act::Keep,
+            }
+        }
+        InstData::Shuffle { args: [a, b], idx } => {
+            if let (Some(x), Some(y)) = (c.vc(a), c.vc(b)) {
+                return Act::Replace(c.vkonst(fold::shuffle(x, y, &idx)));
+            }
+            if idx.iter().enumerate().all(|(i, &k)| k as usize == i) {
+                return Act::Replace(a);
+            }
+            if idx.iter().enumerate().all(|(i, &k)| k as usize == i + 16) {
+                return Act::Replace(b);
+            }
+            if a == b && idx.iter().any(|&k| k >= 16) {
+                let mut n = idx;
+                n.iter_mut().for_each(|k| *k &= 15);
+                return Act::Rewrite(InstData::Shuffle { args: [a, b], idx: n });
+            }
+            if a != b && idx.iter().all(|&k| k < 16) {
+                // Only the first operand is used.
+                return Act::Rewrite(InstData::Shuffle { args: [a, a], idx });
+            }
+            if a != b && idx.iter().all(|&k| k >= 16) {
+                let mut n = idx;
+                n.iter_mut().for_each(|k| *k -= 16);
+                return Act::Rewrite(InstData::Shuffle { args: [b, b], idx: n });
+            }
+            Act::Keep
+        }
+        InstData::VReduce { op, shape, arg } => {
+            let ty = shape.lane_ty();
+            if let Some(v) = c.vc(arg) {
+                if let Some(r) = fold::vreduce(op, shape, v) {
+                    return c.konst(ty, r).map_or(Act::Keep, Act::Replace);
+                }
+            }
+            if let Some(InstData::Splat { shape: s2, arg: x }) = c.def(arg) {
+                if s2 == shape {
+                    match op {
+                        Smin | Smax | Umin | Umax => return Act::Replace(x),
+                        Iadd => {
+                            let n = c.konst(ty, shape.lanes() as u128);
+                            return n.map_or(Act::Keep, |n| Act::Rewrite(InstData::Binary { op: Imul, args: [x, n] }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Act::Keep
+        }
+        _ => Act::Keep,
+    }
 }

@@ -79,6 +79,26 @@ pub fn const_data(ty: Type, bits: u128) -> Option<InstData> {
     }
 }
 
+/// Bits of a `vconst` (lane 0 in the low bits).
+#[inline]
+pub fn vconst_of(f: &Function, v: Value) -> Option<u128> {
+    match f.value_inst_data(v)? {
+        InstData::Vconst { bits } => Some(bits[0] as u128 | (bits[1] as u128) << 64),
+        _ => None,
+    }
+}
+
+/// `InstData` of a 128-bit vector constant.
+#[inline]
+pub fn vconst_data(bits: u128) -> InstData {
+    InstData::Vconst { bits: [bits as u64, (bits >> 64) as u64] }
+}
+
+/// Creates (but does not place) a `vconst`.
+pub fn make_vconst(f: &mut Function, bits: u128) -> (Inst, Value) {
+    make1(f, vconst_data(bits), Type::V128)
+}
+
 /// Creates (but does not place) a constant instruction.
 pub fn make_const(f: &mut Function, ty: Type, bits: u128) -> Option<(Inst, Value)> {
     let d = const_data(ty, bits)?;

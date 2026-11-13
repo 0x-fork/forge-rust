@@ -1112,3 +1112,76 @@ block2:
     check_runs(src, &m, &runs);
     let _ = opt(src, OptLevel::O2, &runs);
 }
+
+// ------------------------------------------------------------------ vectors
+
+#[test]
+fn vector_constant_folding() {
+    // Every vector op on constants folds; the result is a scalar constant.
+    let src = r#"
+func @v() -> i64, f64, i32, i64, i32 export {
+block0:
+  v0 = iconst.i64 10
+  v1 = fconst.f64 0x4008000000000000
+  v2 = splat.i64x2 v0
+  v3 = vconst 0x5, 0xfffffffffffffffd
+  v4 = viadd.i64x2 v2, v3
+  v5 = extractlane.i64x2 v4, 1
+  v6 = splat.f64x2 v1
+  v7 = vfmul.f64x2 v6, v6
+  v8 = insertlane.f64x2 v7, v1, 0
+  v9 = vreduce_fadd.f64x2 v8
+  v10 = vconst 0x200000001, 0x400000003
+  v11 = vicmp.i32x4 ugt v10, v10
+  v12 = vbnot.i32x4 v11
+  v13 = vselect v12, v10, v11
+  v14 = shuffle v13, v13, [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3]
+  v15 = vreduce_umax.i32x4 v14
+  v16 = extractlane.i32x4 v14, 0
+  v17 = vstof.f64x2 v4
+  v18 = vftos_sat.i64x2 v17
+  v19 = vreduce_iadd.i64x2 v18
+  v20 = vfcmp.f64x2 lt v6, v7
+  return v5, v9, v16, v19, v15
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("v", vec![])]);
+    let t = text(&m, "v");
+    for op in ["splat", "vconst", "extractlane", "insertlane", "vreduce", "shuffle", "vselect", "vicmp", "vfmul", "viadd"] {
+        assert_not(&t, op);
+    }
+}
+
+#[test]
+fn vector_identities() {
+    let src = r#"
+func @v(i64, f64, v128, v128) -> i64, f64, i64, v128, v128, v128, i64 export {
+block0(v0: i64, v1: f64, v2: v128, v3: v128):
+  v4 = splat.i64x2 v0
+  v5 = extractlane.i64x2 v4, 1
+  v6 = insertlane.f64x2 v2, v1, 1
+  v7 = extractlane.f64x2 v6, 1
+  v8 = extractlane.i64x2 v6, 0
+  v9 = vconst 0x0, 0x0
+  v10 = viadd.i32x4 v3, v9
+  v11 = vbxor.i64x2 v2, v2
+  v12 = vconst 0xffffffffffffffff, 0xffffffffffffffff
+  v13 = vselect v12, v10, v11
+  v14 = shuffle v2, v3, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+  v15 = shuffle v2, v3, [16, 17, 18, 19, 20, 21, 22, 23, 8, 9, 10, 11, 12, 13, 14, 15]
+  v16 = extractlane.i64x2 v15, 0
+  return v5, v7, v8, v13, v14, v11, v16
+}
+"#;
+    let args = vec![Val::i64(7), Val::f64(2.5), Val::new(forge_ir::Type::V128, 0x1111_2222_3333_4444_5555_6666_7777_8888), Val::new(forge_ir::Type::V128, 0x9999)];
+    let m = opt(src, OptLevel::O2, &[("v", args)]);
+    let t = text(&m, "v");
+    assert_not(&t, "splat");
+    assert_not(&t, "insertlane");
+    assert_not(&t, "viadd");
+    assert_not(&t, "vselect");
+    assert_not(&t, "shuffle");
+    assert_not(&t, "vbxor");
+    // extractlane(v15, 0) reads bytes 16..24 = lane 0 of v3.
+    assert_has(&t, "extractlane.i64x2 v3, 0");
+}

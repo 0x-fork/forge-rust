@@ -303,3 +303,95 @@ pub fn signed_min_bits(ty: Type) -> u128 {
 pub fn signed_max_bits(ty: Type) -> u128 {
     mask(ty, smax_of(ty) as u128)
 }
+
+// ------------------------------------------------------------------ vectors
+//
+// Lane-wise folding of the 128-bit vector instructions, following the
+// interpreter's reference semantics (`forge_interp::eval`): a `v128` value is
+// a `u128` with lane 0 in the least significant bits.
+
+/// Lane `i` of `v` viewed as `shape` (zero-extended bits).
+#[inline]
+pub fn lane(shape: VecShape, v: u128, i: u32) -> u128 {
+    mask(shape.lane_ty(), v >> (i * shape.lane_bits()))
+}
+
+/// `v` with lane `i` replaced by `x`.
+#[inline]
+pub fn set_lane(shape: VecShape, v: u128, i: u32, x: u128) -> u128 {
+    let w = shape.lane_bits();
+    let m = mask(shape.lane_ty(), u128::MAX) << (i * w);
+    (v & !m) | ((x << (i * w)) & m)
+}
+
+pub fn vsplat(shape: VecShape, x: u128) -> u128 {
+    (0..shape.lanes()).fold(0, |v, i| set_lane(shape, v, i, x))
+}
+
+fn lanewise(shape: VecShape, mut f: impl FnMut(u32) -> Option<u128>) -> Option<u128> {
+    let mut v = 0;
+    for i in 0..shape.lanes() {
+        v = set_lane(shape, v, i, f(i)?);
+    }
+    Some(v)
+}
+
+/// Lane-wise unary op; for conversions `shape` is the result shape and the
+/// operand has same-width lanes of the other kind.
+pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> Option<u128> {
+    let from = match op {
+        UnaryOp::SToF | UnaryOp::UToF => shape.as_int(),
+        UnaryOp::FToSSat | UnaryOp::FToUSat => shape.as_float()?,
+        _ => shape,
+    };
+    lanewise(shape, |i| unary(op, from.lane_ty(), shape.lane_ty(), lane(from, x, i)))
+}
+
+pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> Option<u128> {
+    if op.can_trap() {
+        return None;
+    }
+    lanewise(shape, |i| binary(op, shape.lane_ty(), lane(shape, a, i), lane(shape, b, i)))
+}
+
+pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
+    let t = shape.lane_ty();
+    let ones = mask(t, u128::MAX);
+    lanewise(shape, |i| Some(if icmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ones } else { 0 })).unwrap()
+}
+
+pub fn vfcmp(cc: FloatCC, shape: VecShape, a: u128, b: u128) -> u128 {
+    let t = shape.lane_ty();
+    let ones = mask(t, u128::MAX);
+    lanewise(shape, |i| Some(if fcmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ones } else { 0 })).unwrap()
+}
+
+#[inline]
+pub fn vselect(m: u128, a: u128, b: u128) -> u128 {
+    (m & a) | (!m & b)
+}
+
+pub fn shuffle(a: u128, b: u128, idx: &[u8; 16]) -> u128 {
+    let mut r = 0u128;
+    for (i, &k) in idx.iter().enumerate() {
+        let byte = if k < 16 { (a >> (k * 8)) & 0xff } else { (b >> ((k - 16) * 8)) & 0xff };
+        r |= byte << (i * 8);
+    }
+    r
+}
+
+/// Sequential left fold over the lanes: `op(op(l0, l1), l2) ...`.
+pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> Option<u128> {
+    let t = shape.lane_ty();
+    let mut acc = lane(shape, v, 0);
+    for i in 1..shape.lanes() {
+        acc = binary(op, t, acc, lane(shape, v, i))?;
+    }
+    Some(acc)
+}
+
+/// If every lane of `v` (as `shape`) holds the same bits, those bits.
+pub fn splat_value(shape: VecShape, v: u128) -> Option<u128> {
+    let x = lane(shape, v, 0);
+    (vsplat(shape, x) == v).then_some(x)
+}
