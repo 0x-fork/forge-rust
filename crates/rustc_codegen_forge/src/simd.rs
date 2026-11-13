@@ -289,6 +289,27 @@ fn try_vector_intrinsic<'tcx>(
         }
         "simd_cast" | "simd_as" => {
             let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            if rt.count == vt.count
+                && !vt.shape.is_float()
+                && !rt.shape.is_float()
+                && vt.bytes == 16
+                && rt.bytes == 8
+                && rt.shape.lane_bits() * 2 == vt.shape.lane_bits()
+            {
+                // Integer truncation to half-width lanes (`xtn`): keep the low
+                // half of every lane. `uzp1(a, a)` byte pattern.
+                let (lb, sb) = ((rt.shape.lane_bits() / 8) as u8, (vt.shape.lane_bits() / 8) as u8);
+                let mut idx = [0u8; 16];
+                for i in 0..16u8 {
+                    let (lane, byte) = (i / lb, i % lb);
+                    idx[i as usize] = (lane * sb + byte) % 16 + if i >= 8 { 16 } else { 0 };
+                }
+                let x = op(fx, 0);
+                let a = load_v(fx, x, vt);
+                let v = fx.bcx.shuffle(a, a, idx);
+                store_v(fx, ret, v, rt);
+                return true;
+            }
             if rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() {
                 return false;
             }
@@ -801,6 +822,9 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
     };
     let base = rest.trim_start_matches("neon.").split('.').next().unwrap_or("");
+    if try_vector_llvm(fx, base, args, ret) {
+        return;
+    }
     match base {
         "dmb" | "dsb" | "isb" => {
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst);
@@ -905,6 +929,77 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         }
         _ => fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge yet")),
     }
+}
+
+/// Vector-instruction lowering of the common `llvm.aarch64.neon.*` families
+/// (same contract as [`try_vector_intrinsic`]).
+fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+    if !crate::env_flag("FORGE_VECTOR_SIMD") || args.is_empty() {
+        return false;
+    }
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let float = vt.shape.is_float();
+    let bop = |kind: &str| -> Option<BinaryOp> {
+        Some(match (kind, float) {
+            ("umax", false) => BinaryOp::Umax,
+            ("smax", false) => BinaryOp::Smax,
+            ("umin", false) => BinaryOp::Umin,
+            ("smin", false) => BinaryOp::Smin,
+            ("add", false) => BinaryOp::Iadd,
+            ("fadd", true) => BinaryOp::Fadd,
+            ("fmaxnm", true) => BinaryOp::Fmax,
+            ("fminnm", true) => BinaryOp::Fmin,
+            _ => return None,
+        })
+    };
+    match base {
+        // Pairwise: [op(x0,x1), op(x2,x3), .., op(y0,y1), ..] = op(uzp1(x,y), uzp2(x,y)).
+        "umaxp" | "smaxp" | "uminp" | "sminp" | "addp" | "faddp" | "fmaxnmp" | "fminnmp" if vt.bytes == 16 => {
+            let Some(o) = bop(base.trim_end_matches('p')) else { return false };
+            let lb = (vt.shape.lane_bits() / 8) as u8;
+            let (mut even, mut odd) = ([0u8; 16], [0u8; 16]);
+            for i in 0..16u8 {
+                let (lane, byte) = (i / lb, i % lb);
+                even[i as usize] = 2 * lane * lb + byte;
+                odd[i as usize] = (2 * lane + 1) * lb + byte;
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let e = fx.bcx.shuffle(a, b, even);
+            let o2 = fx.bcx.shuffle(a, b, odd);
+            let v = fx.bcx.vbinary(o, vt.shape, e, o2);
+            store_v(fx, ret, v, vt);
+        }
+        // Across-lane min/max (duplicated high half of 8-byte vectors is neutral)
+        // and 16-byte add; the result may be a wider integer.
+        "umaxv" | "smaxv" | "uminv" | "sminv" | "fmaxnmv" | "fminnmv" | "uaddv" | "saddv" => {
+            let kind = match base {
+                "uaddv" | "saddv" => "add",
+                k => k.trim_end_matches('v'),
+            };
+            if kind == "add" && vt.bytes != 16 {
+                return false;
+            }
+            let Some(o) = bop(kind) else { return false };
+            let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
+            let rty = fx.scalar_ty(s);
+            let lane = vt.shape.lane_ty();
+            if rty.is_float() != float || rty.bits() < lane.bits() {
+                return false;
+            }
+            let x = op(fx, 0);
+            let a = load_v(fx, x, vt);
+            let mut r = fx.bcx.vreduce(o, vt.shape, a);
+            if rty != lane {
+                r = fx.bcx.int_cast(r, rty, base.starts_with('s'));
+            }
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn lane_binop(fx: &mut FunctionCx<'_, '_, '_>, kind: &str, ty: Type, a: Value, b: Value, span: Span) -> Value {

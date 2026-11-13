@@ -35,6 +35,24 @@ fn neon_misc(a: &[u8; 16], b: &[u8; 16]) -> (u64, u32, u8) {
 }
 
 #[inline(never)]
+fn memchr_like(hay: &[u8; 32], needle: u8) -> (u64, u8, u32, i16, u64) {
+    // memchr's NEON helpers: movemask via vshrn, any-set via vpmaxq.
+    use std::arch::aarch64::*;
+    unsafe {
+        let n = vdupq_n_u8(needle);
+        let c0 = vceqq_u8(vld1q_u8(hay.as_ptr()), n);
+        let c1 = vceqq_u8(vld1q_u8(hay.as_ptr().add(16)), n);
+        let asu16 = vreinterpretq_u16_u8(vandq_u8(c0, vdupq_n_u8(0xf0)));
+        let mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(asu16, 4)), 0);
+        let any = vgetq_lane_u64(vreinterpretq_u64_u8(vpmaxq_u8(c0, c1)), 0);
+        let r16 = vgetq_lane_u64(vreinterpretq_u64_u8(vrev16q_u8(c1)), 1);
+        let w = vld1q_u32(hay.as_ptr() as *const u32);
+        let s = vld1q_s16(hay.as_ptr().add(8) as *const i16);
+        (mask ^ any.rotate_left(7) ^ r16, vaddvq_u8(c0), vminvq_u32(w), vmaxvq_s16(s), vgetq_lane_u64(vreinterpretq_u64_u32(vpminq_u32(w, vdupq_n_u32(9))), 1))
+    }
+}
+
+#[inline(never)]
 fn saxpy(a: f32, x: &[f32x4], y: &mut [f32x4]) {
     let av = f32x4::splat(a);
     for (yi, xi) in y.iter_mut().zip(x) {
@@ -92,6 +110,11 @@ fn main() {
     let aa: [u8; 16] = std::array::from_fn(|i| (i * 37 + 5) as u8);
     let bbb: [u8; 16] = std::array::from_fn(|i| if i % 3 == 0 { (i * 37 + 5) as u8 } else { (i * 11) as u8 });
     show("neon", neon_misc(&aa, &bbb));
+    let mut hay: [u8; 32] = std::array::from_fn(|i| (i * 7 + 3) as u8);
+    hay[5] = b'x';
+    hay[17] = b'x';
+    hay[31] = b'x';
+    show("memchr", (memchr_like(&hay, b'x'), memchr_like(&hay, 0)));
 
     let x: Vec<f32x4> = (0..16).map(|i| f32x4::from_array([i as f32, 0.5, -1.0, i as f32 * 0.25])).collect();
     let mut y: Vec<f32x4> = (0..16).map(|i| f32x4::splat(i as f32)).collect();
