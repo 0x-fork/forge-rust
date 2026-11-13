@@ -1,10 +1,13 @@
-//! Portable SIMD intrinsics (`simd_*`), emulated lane by lane through memory.
+//! Portable SIMD intrinsics (`simd_*`).
 //!
-//! SIMD values always live in memory inside a function. At call boundaries a
-//! 64-bit vector is passed as an `f64` (same `d` register, bit-exact moves),
-//! which matches the AAPCS64 short-vector convention used by LLVM.
+//! Vectors of 8 or 16 bytes whose lanes fit a [`VecShape`] are lowered to the
+//! IR's vector instructions (see [`try_vector_intrinsic`]); everything else is
+//! emulated lane by lane through memory. As an SSA value a 16-byte vector is a
+//! `v128` and an 8-byte vector an `f64` (same `d` register, bit-exact moves),
+//! which matches the AAPCS64 short-vector convention used by LLVM. Vector ops
+//! on 8-byte vectors run on a `v128` whose low half holds the vector.
 
-use forge_ir::{BinaryOp, FloatCC, IntCC, MemFlags, Type, UnaryOp, Value};
+use forge_ir::{BinaryOp, FloatCC, IntCC, MemFlags, Type, UnaryOp, Value, VecShape};
 use rustc_abi::BackendRepr;
 use rustc_middle::mir::ConstValue;
 use rustc_middle::mir::interpret::{alloc_range, read_target_uint};
@@ -116,6 +119,312 @@ fn const_operand_bytes<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tc
     }
 }
 
+/// A SIMD type that maps onto (the low half of) one `v128` register.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VecTy {
+    shape: VecShape,
+    count: u64,
+    /// 8 or 16.
+    bytes: u64,
+    signed: bool,
+}
+
+fn vec_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<VecTy> {
+    if !ty.is_simd() {
+        return None;
+    }
+    let (count, lane_ty) = ty.simd_size_and_type(fx.tcx);
+    if !matches!(lane_ty.kind(), ty::Int(_) | ty::Uint(_) | ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
+        return None;
+    }
+    let lane = fx.layout_of(lane_ty);
+    let bytes = fx.layout_of(ty).size.bytes();
+    if (bytes != 8 && bytes != 16) || count * lane.size.bytes() != bytes {
+        return None;
+    }
+    let BackendRepr::Scalar(s) = lane.backend_repr else { return None };
+    let shape = VecShape::from_lane(fx.scalar_ty(s))?;
+    Some(VecTy { shape, count, bytes, signed: is_signed(lane_ty) })
+}
+
+/// The vector as a `v128` (8-byte vectors are duplicated into both halves).
+fn load_v<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, vt: VecTy) -> Value {
+    let s = v.load_scalar(fx);
+    if vt.bytes == 16 {
+        return s;
+    }
+    let d = fx.bitcast_to(s, Type::F64);
+    fx.bcx.splat(VecShape::F64x2, d)
+}
+
+fn store_v<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, v: Value, vt: VecTy) {
+    let s = if vt.bytes == 16 { v } else { fx.bcx.extract_lane(VecShape::F64x2, v, 0) };
+    ret.write_cvalue(fx, CValue::by_val(s, ret.layout()));
+}
+
+/// Lowers `name` with vector instructions when the types allow it. Returns
+/// false (having emitted nothing) to fall back to lane-by-lane emulation.
+fn try_vector_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    n: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    // Opt-in until the NEON lowering of the vector instructions lands.
+    if !crate::env_flag("FORGE_VECTOR_SIMD") {
+        return false;
+    }
+    if args.is_empty() {
+        return false;
+    }
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let ret_ty = ret.layout().ty;
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let const_lane = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize, count: u64| -> Option<u8> {
+        let c = args[i].node.constant()?;
+        let cv = fx.monomorphize(c.const_);
+        let v = cv.try_eval_scalar_int(fx.tcx, fx.typing_env())?;
+        let idx = v.to_bits(v.size()) as u64;
+        (idx < count).then_some(idx as u8)
+    };
+    match n {
+        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+            let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            if rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
+                return false;
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let m = if vt.shape.is_float() {
+                let cc = match n {
+                    "simd_eq" => FloatCC::Eq,
+                    "simd_ne" => FloatCC::Ne,
+                    "simd_lt" => FloatCC::Lt,
+                    "simd_le" => FloatCC::Le,
+                    "simd_gt" => FloatCC::Gt,
+                    _ => FloatCC::Ge,
+                };
+                fx.bcx.vfcmp(cc, vt.shape, a, b)
+            } else {
+                let cc = match (n, vt.signed) {
+                    ("simd_eq", _) => IntCC::Eq,
+                    ("simd_ne", _) => IntCC::Ne,
+                    ("simd_lt", true) => IntCC::Slt,
+                    ("simd_lt", false) => IntCC::Ult,
+                    ("simd_le", true) => IntCC::Sle,
+                    ("simd_le", false) => IntCC::Ule,
+                    ("simd_gt", true) => IntCC::Sgt,
+                    ("simd_gt", false) => IntCC::Ugt,
+                    (_, true) => IntCC::Sge,
+                    (_, false) => IntCC::Uge,
+                };
+                fx.bcx.vicmp(cc, vt.shape, a, b)
+            };
+            store_v(fx, ret, m, rt);
+        }
+        "simd_relaxed_fma" => {
+            // Fusing is optional for the relaxed form; mul + add is a valid result.
+            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            if !vt.shape.is_float() {
+                return false;
+            }
+            let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (a, b, c) = (load_v(fx, x, vt), load_v(fx, y, vt), load_v(fx, z, vt));
+            let m = fx.bcx.vbinary(BinaryOp::Fmul, vt.shape, a, b);
+            let v = fx.bcx.vbinary(BinaryOp::Fadd, vt.shape, m, c);
+            store_v(fx, ret, v, vt);
+        }
+        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_shl" | "simd_shr" | "simd_and" | "simd_or"
+        | "simd_xor" | "simd_fmin" | "simd_fmax" | "simd_minimum_number_nsz" | "simd_maximum_number_nsz" => {
+            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let bop = if vt.shape.is_float() {
+                match n {
+                    "simd_add" => BinaryOp::Fadd,
+                    "simd_sub" => BinaryOp::Fsub,
+                    "simd_mul" => BinaryOp::Fmul,
+                    "simd_div" => BinaryOp::Fdiv,
+                    "simd_fmin" | "simd_minimum_number_nsz" => BinaryOp::Fmin,
+                    "simd_fmax" | "simd_maximum_number_nsz" => BinaryOp::Fmax,
+                    _ => return false,
+                }
+            } else {
+                match (n, vt.signed) {
+                    ("simd_add", _) => BinaryOp::Iadd,
+                    ("simd_sub", _) => BinaryOp::Isub,
+                    ("simd_mul", _) => BinaryOp::Imul,
+                    ("simd_shl", _) => BinaryOp::Ishl,
+                    ("simd_shr", true) => BinaryOp::Sshr,
+                    ("simd_shr", false) => BinaryOp::Ushr,
+                    ("simd_and", _) => BinaryOp::Band,
+                    ("simd_or", _) => BinaryOp::Bor,
+                    ("simd_xor", _) => BinaryOp::Bxor,
+                    _ => return false,
+                }
+            };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let v = fx.bcx.vbinary(bop, vt.shape, a, b);
+            store_v(fx, ret, v, vt);
+        }
+        "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_round" | "simd_trunc"
+        | "simd_round_ties_even" | "simd_ctpop" => {
+            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let uop = match (n, vt.shape.is_float()) {
+                ("simd_neg", true) => UnaryOp::Fneg,
+                ("simd_neg", false) => UnaryOp::Ineg,
+                ("simd_fabs", true) => UnaryOp::Fabs,
+                ("simd_fsqrt", true) => UnaryOp::Sqrt,
+                ("simd_ceil", true) => UnaryOp::Ceil,
+                ("simd_floor", true) => UnaryOp::Floor,
+                ("simd_round", true) => UnaryOp::Round,
+                ("simd_trunc", true) => UnaryOp::FTrunc,
+                ("simd_round_ties_even", true) => UnaryOp::Nearest,
+                ("simd_ctpop", false) if vt.shape == VecShape::I8x16 => UnaryOp::Popcnt,
+                _ => return false,
+            };
+            let x = op(fx, 0);
+            let a = load_v(fx, x, vt);
+            let v = fx.bcx.vunary(uop, vt.shape, a);
+            store_v(fx, ret, v, vt);
+        }
+        "simd_cast" | "simd_as" => {
+            let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            if rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() {
+                return false;
+            }
+            let conv = match (vt.shape.is_float(), rt.shape.is_float()) {
+                (false, false) | (true, true) => None,
+                (false, true) => Some(if vt.signed { UnaryOp::SToF } else { UnaryOp::UToF }),
+                (true, false) => {
+                    if !matches!(rt.shape, VecShape::I32x4 | VecShape::I64x2) {
+                        return false;
+                    }
+                    // `simd_cast` is UB out of range; the saturating `as` semantics are a refinement.
+                    Some(if rt.signed { UnaryOp::FToSSat } else { UnaryOp::FToUSat })
+                }
+            };
+            let x = op(fx, 0);
+            let a = load_v(fx, x, vt);
+            let v = match conv {
+                Some(u) => fx.bcx.vunary(u, rt.shape, a),
+                None => a,
+            };
+            store_v(fx, ret, v, rt);
+        }
+        "simd_extract" => {
+            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
+            let x = op(fx, 0);
+            let a = load_v(fx, x, vt);
+            let v = fx.bcx.extract_lane(vt.shape, a, lane);
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        }
+        "simd_insert" => {
+            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(lane) = const_lane(fx, 1, vt.count) else { return false };
+            let (x, e) = (op(fx, 0), op(fx, 2));
+            let a = load_v(fx, x, vt);
+            let e = e.load_scalar(fx);
+            let v = fx.bcx.insert_lane(vt.shape, a, lane, e);
+            store_v(fx, ret, v, vt);
+        }
+        "simd_splat" => {
+            let Some(rt) = vec_ty(fx, ret_ty) else { return false };
+            let x = op(fx, 0);
+            let e = x.load_scalar(fx);
+            let v = fx.bcx.splat(rt.shape, e);
+            store_v(fx, ret, v, rt);
+        }
+        "simd_select" => {
+            let (Some(mt), Some(vt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, arg_ty(fx, 1))) else { return false };
+            if mt.count != vt.count || mt.shape.lane_bits() != vt.shape.lane_bits() {
+                return false;
+            }
+            // Mask lanes are all ones or all zeros (UB otherwise), so a bitwise select is exact.
+            let (m, x, y) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (m, a, b) = (load_v(fx, m, mt), load_v(fx, x, vt), load_v(fx, y, vt));
+            let v = fx.bcx.vselect(m, a, b);
+            store_v(fx, ret, v, vt);
+        }
+        "simd_shuffle" => {
+            let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            if rt.shape != vt.shape {
+                return false;
+            }
+            let bytes = const_operand_bytes(fx, &args[2].node, rt.count * 4);
+            let lb = (vt.shape.lane_bits() / 8) as u64;
+            let mut idx = [0u8; 16];
+            for i in 0..rt.count {
+                let k = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]).unwrap()
+                    as u64;
+                let base = if k < vt.count { k * lb } else { 16 + (k - vt.count) * lb };
+                for b in 0..lb {
+                    idx[(i * lb + b) as usize] = (base + b) as u8;
+                }
+            }
+            // An 8-byte result only uses the low half; repeat it in the high half.
+            if rt.bytes == 8 {
+                let (lo, hi) = idx.split_at_mut(8);
+                hi.copy_from_slice(lo);
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let v = fx.bcx.shuffle(a, b, idx);
+            store_v(fx, ret, v, rt);
+        }
+        "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_min" | "simd_reduce_max"
+        | "simd_reduce_any" | "simd_reduce_all" => {
+            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            // The high half of an 8-byte vector is a copy of the low half:
+            // neutral for min/max/any/all, not for add.
+            let float = vt.shape.is_float();
+            let (rop, shape) = match n {
+                "simd_reduce_add_unordered" if vt.bytes == 16 => {
+                    (if float { BinaryOp::Fadd } else { BinaryOp::Iadd }, vt.shape)
+                }
+                "simd_reduce_add_ordered" if vt.bytes == 16 && !float => (BinaryOp::Iadd, vt.shape),
+                "simd_reduce_min" => (
+                    if float {
+                        BinaryOp::Fmin
+                    } else if vt.signed {
+                        BinaryOp::Smin
+                    } else {
+                        BinaryOp::Umin
+                    },
+                    vt.shape,
+                ),
+                "simd_reduce_max" => (
+                    if float {
+                        BinaryOp::Fmax
+                    } else if vt.signed {
+                        BinaryOp::Smax
+                    } else {
+                        BinaryOp::Umax
+                    },
+                    vt.shape,
+                ),
+                "simd_reduce_any" if !float => (BinaryOp::Umax, vt.shape),
+                "simd_reduce_all" if !float => (BinaryOp::Umin, vt.shape),
+                _ => return false,
+            };
+            let x = op(fx, 0);
+            let a = load_v(fx, x, vt);
+            let mut r = fx.bcx.vreduce(rop, shape, a);
+            if n == "simd_reduce_add_ordered" {
+                let init = op(fx, 1).load_scalar(fx);
+                r = fx.bcx.binary(BinaryOp::Iadd, init, r);
+            }
+            if n == "simd_reduce_any" || n == "simd_reduce_all" {
+                let z = fx.bcx.iconst(shape.lane_ty(), 0);
+                r = fx.bcx.icmp(IntCC::Ne, r, z);
+            }
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        _ => return false,
+    }
+    true
+}
+
 pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     name: Symbol,
@@ -124,6 +433,9 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
     span: Span,
 ) {
     let n = name.as_str();
+    if try_vector_intrinsic(fx, n, args, ret) {
+        return;
+    }
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     match n {
         "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
@@ -167,7 +479,8 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
             finish_dest(fx, d);
         }
         "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_rem" | "simd_shl" | "simd_shr" | "simd_and"
-        | "simd_or" | "simd_xor" | "simd_fmin" | "simd_fmax" | "simd_saturating_add" | "simd_saturating_sub" => {
+        | "simd_or" | "simd_xor" | "simd_fmin" | "simd_fmax" | "simd_minimum_number_nsz" | "simd_maximum_number_nsz"
+        | "simd_saturating_add" | "simd_saturating_sub" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let signed = is_signed(l.layout.ty);
@@ -188,8 +501,8 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                             "simd_sub" => BinaryOp::Fsub,
                             "simd_mul" => BinaryOp::Fmul,
                             "simd_div" => BinaryOp::Fdiv,
-                            "simd_fmin" => BinaryOp::Fmin,
-                            "simd_fmax" => BinaryOp::Fmax,
+                            "simd_fmin" | "simd_minimum_number_nsz" => BinaryOp::Fmin,
+                            "simd_fmax" | "simd_maximum_number_nsz" => BinaryOp::Fmax,
                             _ => fx.tcx.dcx().span_fatal(span, format!("{n} on float lanes is not supported")),
                         }
                     } else {
@@ -246,6 +559,21 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
                     _ => UnaryOp::Popcnt,
                 };
                 let v = if uop == UnaryOp::Bswap && l.ty == Type::I8 { a } else { fx.bcx.unary(uop, l.ty, a) };
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_fma" | "simd_relaxed_fma" => {
+            let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let l = lanes(fx, x.layout().ty);
+            let (px, py, pz) = (mem(fx, x), mem(fx, y), mem(fx, z));
+            let d = dest(fx, ret);
+            let name = if l.ty == Type::F32 { "fmaf" } else { "fma" };
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let c = read_lane(fx, pz, &l, i);
+                let v = fx.lib_call(name, &[l.ty; 3], &[l.ty], &[a, b, c])[0];
                 write_lane(fx, d.ptr, &l, i, v);
             }
             finish_dest(fx, d);
