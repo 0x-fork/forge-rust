@@ -139,6 +139,8 @@ block3:
 
 #[test]
 fn bounds_check_in_counted_loop_is_removed() {
+    // Scalar pipeline (the vectorized loop adds guard compares).
+    VECTORIZE_OVERRIDE.with(|o| o.set(Some(false)));
     // for i in 0..len { acc += a[i] }   (a: &[i64], len == a.len())
     let src = r#"
 decl @panic_bounds(i64, i64) import cold noreturn
@@ -810,6 +812,8 @@ block0(v0: i64):
 
 #[test]
 fn jump_threading_through_option_tag() {
+    // Scalar pipeline (the vectorized loop adds guard compares).
+    VECTORIZE_OVERRIDE.with(|o| o.set(Some(false)));
     // while let Some(x) = it.next() { acc += x }  with Range::next inlined.
     let src = r#"
 func @f(i64) -> i64 export {
@@ -1285,7 +1289,6 @@ fn loop_vectorize_matmul_inner_loop() {
     assert_has(&text(&m, "drive"), "vutof.f64x2");
     check_all(MATMUL_LOOP, &m, "drive", &trip_offset_cases(500));
     // Full pipeline with the vectorizer.
-    FORCE_VECTORIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     for level in [OptLevel::O2, OptLevel::O3] {
         let orig = parse(MATMUL_LOOP);
         let mut m = orig.clone();
@@ -1349,7 +1352,6 @@ fn check_vectorized(src: &str, expect: &[&str], cases: &[Vec<Val>]) -> Module {
     }
     check_all(src, &m, "drive", cases);
     // And through the whole pipeline.
-    FORCE_VECTORIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     for level in [OptLevel::O2, OptLevel::O3] {
         let mut o = parse(src);
         optimize_module(&mut o, level);
@@ -1637,8 +1639,7 @@ fn slp_store_pairs() {
             assert_has(&t, "extractlane.f64x2");
         }
         check_all(&src, &m, "drive", &slp_offset_cases());
-        FORCE_VECTORIZE.store(true, std::sync::atomic::Ordering::Relaxed);
-        for level in [OptLevel::O2, OptLevel::O3] {
+            for level in [OptLevel::O2, OptLevel::O3] {
             let mut o = parse(&src);
             optimize_module(&mut o, level);
             verify_module(&o).unwrap_or_else(|e| panic!("{e}\n{o}"));
@@ -1809,7 +1810,6 @@ fn slp_loop_carried_pairs() {
         }
     }
     check_all(SLP_LOOP, &m, "sim", &cases);
-    FORCE_VECTORIZE.store(true, std::sync::atomic::Ordering::Relaxed);
     for level in [OptLevel::O2, OptLevel::O3] {
         let mut o = parse(SLP_LOOP);
         optimize_module(&mut o, level);

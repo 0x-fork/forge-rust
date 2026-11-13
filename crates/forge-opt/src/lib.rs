@@ -86,8 +86,11 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "compact", run: compact::run },
 ];
 
-/// Tests: run the vectorizers in the pipelines regardless of the environment.
-pub static FORCE_VECTORIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Overrides [`Options::vectorize`] for pipelines run on this thread
+    /// (tests of the scalar pipeline).
+    pub static VECTORIZE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Passes that create vector instructions (skipped by the pipelines unless
 /// enabled, see [`Options::vectorize`]).
@@ -173,7 +176,7 @@ pub(crate) struct Options {
     pub disabled: Vec<String>,
     pub print_after: Option<String>,
     pub time: bool,
-    /// Run the vectorizers in the pipelines (`FORGE_VECTORIZE=0|1`).
+    /// Run the vectorizers in the pipelines (default; `FORGE_VECTORIZE=0` disables).
     pub vectorize: bool,
 }
 
@@ -188,8 +191,7 @@ pub(crate) fn options() -> &'static Options {
                 .unwrap_or_default(),
             print_after: env("FORGE_PRINT_AFTER"),
             time: env("FORGE_OPT_TIME").is_some_and(|s| s != "0"),
-            // Off by default until the NEON backend lowers vector instructions.
-            vectorize: env("FORGE_VECTORIZE").is_some_and(|s| s != "0"),
+            vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
         }
     })
 }
@@ -238,7 +240,7 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
     }
     let mut epoch = 0u32;
     let mut clean_at = [u32::MAX; 32];
-    let vectorize = options().vectorize || FORCE_VECTORIZE.load(Ordering::Relaxed);
+    let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(options().vectorize);
     for n in names {
         if !vectorize && VECTORIZERS.contains(n) {
             continue;
