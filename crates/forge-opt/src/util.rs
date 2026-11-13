@@ -73,6 +73,8 @@ pub fn const_data(ty: Type, bits: u128) -> Option<InstData> {
             (imm as i128 as u128 == bits).then_some(InstData::Iconst { ty, imm })
         }
         Type::I64 => Some(InstData::Iconst { ty, imm: bits as u64 as i64 }),
+        // No v128 constants in the IR.
+        Type::V128 => None,
         _ => Some(InstData::Iconst { ty, imm: mask(ty, bits) as i64 }),
     }
 }

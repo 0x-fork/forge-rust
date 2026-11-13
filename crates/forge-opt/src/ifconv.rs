@@ -42,6 +42,11 @@ fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<BlockC
     }
 }
 
+/// `select` is not defined on `v128` values: such diamonds stay branches.
+fn needs_vector_select(f: &Function, a: &[Value], b: &[Value]) -> bool {
+    a.iter().zip(b).any(|(&x, &y)| f.resolve(x) != f.resolve(y) && f.value_type(x).is_vector())
+}
+
 pub fn ifconv(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let mut npreds = vec![0u32; f.blocks.len()];
@@ -60,7 +65,7 @@ pub fn ifconv(f: &mut Function) -> bool {
             // brif c, j(a..), j(b..)  =>  jump j(select c, a, b ..)
             let ta: SmallVec<[Value; 4]> = f.list(then_dest.args).iter().map(|&v| f.resolve(v)).collect();
             let ea: SmallVec<[Value; 4]> = f.list(else_dest.args).iter().map(|&v| f.resolve(v)).collect();
-            if ta.iter().zip(&ea).filter(|(a, b)| a != b).count() > MAX_SELECTS {
+            if ta.iter().zip(&ea).filter(|(a, b)| a != b).count() > MAX_SELECTS || needs_vector_select(f, &ta, &ea) {
                 continue;
             }
             let cond = f.resolve(cond);
@@ -92,7 +97,7 @@ pub fn ifconv(f: &mut Function) -> bool {
             // Both sides return: merge them into one select + return.
             let targs = subst(f, tb, then_dest.args, tr);
             let eargs = subst(f, eb, else_dest.args, er);
-            if targs.iter().zip(&eargs).filter(|(a, b)| a != b).count() > MAX_SELECTS {
+            if targs.iter().zip(&eargs).filter(|(a, b)| a != b).count() > MAX_SELECTS || needs_vector_select(f, &targs, &eargs) {
                 continue;
             }
             for (side, bc) in [(tb, then_dest), (eb, else_dest)] {
@@ -163,7 +168,7 @@ pub fn ifconv(f: &mut Function) -> bool {
             continue;
         }
         let nsel = targs.iter().zip(&eargs).filter(|(a, b)| a != b).count();
-        if nsel > MAX_SELECTS {
+        if nsel > MAX_SELECTS || needs_vector_select(f, &targs, &eargs) {
             continue;
         }
         // Side blocks' params become the branch args.
