@@ -583,14 +583,16 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
     true
 }
 
-/// Users of every value defined in or used by the region.
-fn users_of(f: &Function) -> FxHashMap<Value, SmallVec<[Inst; 2]>> {
+/// Users of the given values (all values if `None`).
+fn users_of(f: &Function, of: Option<&FxHashMap<Value, (u32, u8)>>) -> FxHashMap<Value, SmallVec<[Inst; 2]>> {
     let mut m: FxHashMap<Value, SmallVec<[Inst; 2]>> = FxHashMap::default();
     for (_, i) in f.layout_insts() {
         f.for_each_arg(i, |v| {
-            let e = m.entry(f.resolve(v)).or_default();
-            if e.last() != Some(&i) {
-                e.push(i);
+            if of.is_none_or(|o| o.contains_key(&v)) {
+                let e = m.entry(v).or_default();
+                if e.last() != Some(&i) {
+                    e.push(i);
+                }
             }
         });
     }
@@ -718,6 +720,31 @@ fn plan_extracts(g: &Graph, extracts: Ext) -> Option<Plan> {
     }
     added += g.roots.iter().filter(|r| !matches!(r, Root::Latch { .. })).count();
     (saved > added).then_some(Plan { extracts })
+}
+
+/// Optimistic cost check before the expensive analyses (use lists, alias
+/// info): extracts cost nothing and hoistable leaves are free here.
+fn rough_profit(g: &Graph) -> bool {
+    let saved = g.owner.len()
+        + g.roots
+            .iter()
+            .map(|r| match r {
+                Root::Store { stores, .. } => stores.len(),
+                Root::Horizontal { .. } => 1,
+                Root::Latch { .. } => 0,
+            })
+            .sum::<usize>();
+    let mut added = g.roots.iter().filter(|r| !matches!(r, Root::Latch { .. })).count();
+    for n in &g.nodes {
+        added += match n.nk {
+            NK::Op(_) | NK::Load { .. } => 1,
+            NK::Splat(_) | NK::Gather if n.lanes.iter().all(|&v| g.outside_loop(v)) => 0,
+            NK::Splat(_) => 1,
+            NK::Gather => n.lanes.len(),
+            NK::Param(_) | NK::Const(_) => 0,
+        };
+    }
+    saved > added
 }
 
 // ---------------------------------------------------------------- emission
@@ -895,13 +922,14 @@ fn slp_stores(f: &mut Function) -> bool {
     if cand_blocks.is_empty() {
         return false;
     }
-    let alias = AliasInfo::compute(f);
+    let mut alias: Option<AliasInfo> = None;
     let mut changed = false;
     let mut users: Option<FxHashMap<Value, SmallVec<[Inst; 2]>>> = None;
     let mut iblocks: Option<Vec<Block>> = None;
     for b in cand_blocks {
-        // Group stores by (base, lane type).
-        let mut groups: FxHashMap<(Base, Type), Vec<(i64, Inst)>> = FxHashMap::default();
+        // Group stores by (base, lane type), groups in order of appearance.
+        let mut gidx: FxHashMap<(Base, Type), usize> = FxHashMap::default();
+        let mut groups: Vec<((Base, Type), Vec<(i64, Inst)>)> = Vec::new();
         for &i in f.block_insts(b) {
             if let InstData::Store { flags, value, addr, offset } = *f.inst(i) {
                 let ty = f.value_type(value);
@@ -912,14 +940,16 @@ fn slp_stores(f: &mut Function) -> bool {
                 if base == Base::Unknown {
                     continue;
                 }
-                groups.entry((base, VecShape::from_lane(ty).unwrap().as_int().lane_ty())).or_default().push((off, i));
+                let key = (base, VecShape::from_lane(ty).unwrap().as_int().lane_ty());
+                let k = *gidx.entry(key).or_insert_with(|| {
+                    groups.push((key, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[k].1.push((off, i));
             }
         }
         let mut seeds: Vec<SmallVec<[Inst; 4]>> = Vec::new();
-        let mut keys: Vec<_> = groups.keys().copied().collect();
-        keys.sort_by_key(|(b, t)| (format!("{b:?}"), *t));
-        for key in keys {
-            let mut v = groups.remove(&key).unwrap();
+        for (key, mut v) in groups {
             if v.len() < 2 {
                 continue;
             }
@@ -937,6 +967,25 @@ fn slp_stores(f: &mut Function) -> bool {
                 }
             }
         }
+        // Only stores of computed values seed: lanes must all come from the
+        // same arithmetic operation. Copies (load/store pairs, moves through
+        // bitcasts) are left to the backend's paired loads/stores, and seeds
+        // of distinct or equal scalars never pack: skip them before building
+        // anything.
+        seeds.retain(|s| {
+            let op = |i: Inst| match *f.inst(i) {
+                InstData::Store { value, .. } => match f.value_inst_data(value) {
+                    Some(InstData::Binary { op, .. }) => Some((0u8, *op as u8)),
+                    Some(InstData::Unary { op, .. }) if !matches!(op, UnaryOp::Bitcast | UnaryOp::NonNull) => {
+                        Some((1, *op as u8))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let o0 = op(s[0]);
+            o0.is_some() && s[1..].iter().all(|&i| op(i) == o0)
+        });
         if seeds.is_empty() {
             continue;
         }
@@ -959,17 +1008,18 @@ fn slp_stores(f: &mut Function) -> bool {
                 _ => g.rollback(cp),
             }
         }
-        if g.roots.is_empty() {
+        if g.roots.is_empty() || !rough_profit(&g) {
             continue;
         }
         // Use lists and instruction blocks are computed once per function:
         // emission elsewhere only adds users (affecting the cost estimate,
         // never correctness: packed scalars are left in place for DCE).
-        let us = users.get_or_insert_with(|| users_of(fr));
+        let us = users.get_or_insert_with(|| users_of(fr, None));
         let ib_map = iblocks.get_or_insert_with(|| inst_blocks(fr));
         let ib = |i: Inst| ib_map.get(i.index()).copied().unwrap_or(Block::INVALID);
         let Some(ext) = external_uses(&g, us, &ib) else { continue };
-        if !schedule(&mut g, &alias, &ext) {
+        let alias = alias.get_or_insert_with(|| AliasInfo::compute(fr));
+        if !schedule(&mut g, alias, &ext) {
             continue;
         }
         let Some(plan) = plan_extracts(&g, ext) else { continue };
@@ -983,26 +1033,9 @@ fn slp_stores(f: &mut Function) -> bool {
 // -------------------------------------------------------------- loop seeds
 
 fn slp_loops(f: &mut Function) -> bool {
-    let cfg = Cfg::compute(f);
-    let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
-    let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
-    let mut has_child = vec![false; li.loops.len()];
-    for l in &li.loops {
-        if let Some(p) = l.parent {
-            has_child[p as usize] = true;
-        }
-    }
     let mut changed = false;
-    let loops: Vec<(Block, Vec<Block>)> = li
-        .loops
-        .iter()
-        .enumerate()
-        .filter(|(i, l)| !has_child[*i] && l.blocks.len() == 2 && f.block_params(l.header).len() >= 2)
-        .map(|(_, l)| (l.header, l.blocks.clone()))
-        .collect();
-    for (h, blocks) in loops {
-        let cfg = Cfg::compute(f);
-        if slp_loop(f, &cfg, h, &blocks) {
+    for (h, b) in crate::vectorize::two_block_loops(f) {
+        if f.block_params(h).len() >= 2 && slp_loop(f, h, b) {
             changed = true;
         }
     }
@@ -1032,9 +1065,8 @@ fn top_op(f: &Function, mut v: Value) -> Option<(std::mem::Discriminant<InstData
     None
 }
 
-fn slp_loop(f: &mut Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> bool {
-    let b = if blocks[0] == h { blocks[1] } else { blocks[0] };
-    if cfg.preds(b) != [h] || !f.block_params(b).is_empty() {
+fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
+    if !f.block_params(b).is_empty() {
         return false;
     }
     let Some(bt) = f.terminator(b) else { return false };
@@ -1049,7 +1081,7 @@ fn slp_loop(f: &mut Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> bool {
         (false, true) => then_dest,
         _ => return false,
     };
-    if exit.block == h || !exit.args.is_empty() || cfg.preds(exit.block) != [h] {
+    if exit.block == h || !exit.args.is_empty() {
         return false;
     }
     // Candidate bundles: consecutive params of one lane width whose back-edge
@@ -1067,10 +1099,19 @@ fn slp_loop(f: &mut Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> bool {
         if k + l > params.len() {
             break;
         }
+        // `p + c` in every lane (counters, pointer inductions): their
+        // scalar uses (compares, addresses) would all need extracts.
+        let induction = |j: usize| match f.value_inst_data(largs[k + j]) {
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                let p = params[k + j];
+                (f.resolve(x) == p && const_of(f, y).is_some()) || (f.resolve(y) == p && const_of(f, x).is_some())
+            }
+            _ => false,
+        };
         let ok = (0..l).all(|j| {
             let p = params[k + j];
             lane_bits(f.value_type(p)) == Some(w) && largs[k + j] != p
-        }) && {
+        }) && !(0..l).all(induction) && {
             let t0 = top_op(f, largs[k]);
             t0.is_some() && (1..l).all(|j| top_op(f, largs[k + j]) == t0)
         };
@@ -1084,6 +1125,10 @@ fn slp_loop(f: &mut Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> bool {
     if cands.is_empty() {
         return false;
     }
+    let cfg = &Cfg::compute(f);
+    if cfg.preds(exit.block) != [h] {
+        return false;
+    }
     let outside: SmallVec<[Block; 2]> = cfg.preds(h).iter().copied().filter(|&p| p != b).collect();
     let preheader = (outside.len() == 1)
         .then(|| outside[0])
@@ -1092,7 +1137,6 @@ fn slp_loop(f: &mut Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> bool {
     for blk in [h, b] {
         in_loop.extend(f.block_insts(blk).iter().copied());
     }
-    let alias = AliasInfo::compute(f);
     let fr: &Function = f;
     // Shrink the set of bundles until every back-edge value packs.
     let mut bundles = cands;
@@ -1176,7 +1220,10 @@ fn slp_loop(f: &mut Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> bool {
             _ => g.rollback(cp),
         }
     }
-    let users = users_of(fr);
+    if !rough_profit(&g) {
+        return false;
+    }
+    let users = users_of(fr, Some(&g.lane_of));
     let ib = |i: Inst| {
         if in_loop.contains(&i) {
             if fr.block_insts(b).contains(&i) { b } else { h }
@@ -1185,6 +1232,7 @@ fn slp_loop(f: &mut Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> bool {
         }
     };
     let Some(ext) = external_uses(&g, &users, &ib) else { return false };
+    let alias = AliasInfo::compute(fr);
     if !schedule(&mut g, &alias, &ext) {
         return false;
     }

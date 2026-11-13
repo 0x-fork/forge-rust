@@ -33,7 +33,7 @@
 //! inductions, which runs the remaining `T - K` iterations (and the exit
 //! test).
 
-use forge_ir::analysis::{Cfg, LoopInfo};
+use forge_ir::analysis::Cfg;
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -54,36 +54,50 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
-    if !may_have_loops(f) {
+    let cands = two_block_loops(f);
+    if cands.is_empty() {
         return false;
     }
-    // Cheap pre-filter: a two-block loop has a block that jumps back to an
-    // earlier block holding a `brif`; skip functions without small loops.
-    let (cfg, dt) = cfg_dom(f);
-    let li = LoopInfo::compute(f, &cfg, &dt);
-    let mut has_child = vec![false; li.loops.len()];
-    for l in &li.loops {
-        if let Some(p) = l.parent {
-            has_child[p as usize] = true;
-        }
-    }
-    let cands: Vec<(Block, Vec<Block>)> = li
-        .loops
-        .iter()
-        .enumerate()
-        .filter(|(i, l)| !has_child[*i] && l.blocks.len() == 2)
-        .map(|(_, l)| (l.header, l.blocks.clone()))
-        .collect();
     let mut changed = false;
-    let mut cfg = cfg;
-    for (h, blocks) in cands {
-        if let Some(plan) = analyze(f, &cfg, h, &blocks) {
+    let mut cfg = Cfg::compute(f);
+    for (h, b) in cands {
+        if let Some(plan) = analyze(f, &cfg, h, &[h, b]) {
             transform(f, &plan);
             changed = true;
             cfg = Cfg::compute(f);
         }
     }
     changed
+}
+
+/// Loops made of a header `H` ending in a `brif` with one edge to `B` and
+/// the other leaving the loop, and a body `B` whose only predecessor is `H`
+/// and which jumps back to `H`. Found by pattern in one pass (no dominator
+/// tree): with `B` reachable only from `H`, `H` dominates `B`, so {H, B} is
+/// a natural loop with header `H`, and it contains no other loop.
+pub(crate) fn two_block_loops(f: &Function) -> Vec<(Block, Block)> {
+    let mut npreds = vec![0u32; f.blocks.len()];
+    let mut cands = Vec::new();
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
+            if let InstData::Jump { dest } = *f.inst(t) {
+                if dest.block != b {
+                    cands.push((dest.block, b));
+                }
+            }
+        }
+    }
+    cands.retain(|&(h, b)| {
+        npreds[b.index()] == 1
+            && match f.terminator(h).map(|t| *f.inst(t)) {
+                Some(InstData::Brif { then_dest, else_dest, .. }) => {
+                    (then_dest.block == b) != (else_dest.block == b) && then_dest.block != h && else_dest.block != h
+                }
+                _ => false,
+            }
+    });
+    cands
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
