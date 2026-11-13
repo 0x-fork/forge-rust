@@ -148,6 +148,48 @@ impl State<'_> {
     }
 }
 
+/// `z <u n` (a dominating fact) implies `z + 1 <=u n`. Folds the comparisons
+/// that this decides, e.g. the `n < i + 1` slice-start check inside
+/// `for i in 0..n` (`&b[i + 1..]`).
+fn plus_one_bound(f: &Function, st: &State, cc: IntCC, x: Value, y: Value, b: Block) -> Option<bool> {
+    let plus_one = |v: Value| -> Option<Value> {
+        match f.value_inst_data(f.resolve(v)) {
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) => {
+                if iconst_of(f, q).is_some_and(|(_, k)| k == 1) {
+                    Some(f.resolve(p))
+                } else if iconst_of(f, p).is_some_and(|(_, k)| k == 1) {
+                    Some(f.resolve(q))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let (x, y) = (f.resolve(x), f.resolve(y));
+    // y = z + 1 with z <u x  =>  y <=u x.
+    if let Some(z) = plus_one(y) {
+        if st.query(IntCC::Ult, z, x, b) == Some(true) {
+            match cc {
+                IntCC::Ult => return Some(false), // x < y
+                IntCC::Uge => return Some(true),  // x >= y
+                _ => {}
+            }
+        }
+    }
+    // x = z + 1 with z <u y  =>  x <=u y.
+    if let Some(z) = plus_one(x) {
+        if st.query(IntCC::Ult, z, y, b) == Some(true) {
+            match cc {
+                IntCC::Ugt => return Some(false),
+                IntCC::Ule => return Some(true),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Normalizes a pure instruction for hashing (in place).
 fn normalize(d: &mut InstData) {
     match d {
@@ -352,7 +394,7 @@ fn process_block(
         if d.is_pure() {
             // Conditions implied by dominating branches.
             let known = match d {
-                InstData::Icmp { cc, args: [x, y] } => st.query(cc, x, y, b).or_else(|| {
+                InstData::Icmp { cc, args: [x, y] } => st.query(cc, x, y, b).or_else(|| plus_one_bound(f, st, cc, x, y, b)).or_else(|| {
                     // icmp ne/eq x, 0 with a known truth of x.
                     if matches!(cc, IntCC::Ne | IntCC::Eq) && iconst_of(f, y).is_some_and(|(_, k)| k == 0) {
                         st.fact(x, b).map(|t| t == (cc == IntCC::Ne))

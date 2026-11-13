@@ -137,8 +137,12 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
+            // Unrolling makes addresses constant only after the folds above;
+            // promote the stack slots that became scalarizable.
+            "sroa",
             "instcombine",
             "cse",
+            "dse",
             "dce",
             "cfg_simplify",
             "layout",
