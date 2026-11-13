@@ -1033,11 +1033,154 @@ fn slp_stores(f: &mut Function) -> bool {
 // -------------------------------------------------------------- loop seeds
 
 fn slp_loops(f: &mut Function) -> bool {
-    let mut changed = false;
-    for (h, b) in crate::vectorize::two_block_loops(f) {
+    let loops = crate::vectorize::two_block_loops(f);
+    let mut changed = retype_float_params(f, &loops);
+    for (h, b) in loops {
         if f.block_params(h).len() >= 2 && slp_loop(f, h, b) {
             changed = true;
         }
+    }
+    changed
+}
+
+/// Loop-carried values kept as integer bits but only used as floats (SROA
+/// types memcpy'd fields as integers): a header param of int type whose
+/// every use is a `bitcast` to one float type, and whose incoming values
+/// are `bitcast`s from that float type, integer constants or the param
+/// itself, becomes a float param. Saves two register-file moves per
+/// iteration and lets such values pack with float neighbours.
+fn retype_float_params(f: &mut Function, loops: &[(Block, Block)]) -> bool {
+    // Candidate params -> float type they are bitcast to (None: no use yet).
+    let mut cand: FxHashMap<Value, Option<Type>> = FxHashMap::default();
+    for &(h, _) in loops {
+        for &p in f.block_params(h) {
+            if matches!(f.value_type(p), Type::I32 | Type::I64) {
+                cand.insert(p, None);
+            }
+        }
+    }
+    if cand.is_empty() {
+        return false;
+    }
+    let float_of = |t: Type| if t == Type::I32 { Type::F32 } else { Type::F64 };
+    let mut bad: FxHashSet<Value> = FxHashSet::default();
+    let mut casts: Vec<(Value, Value)> = Vec::new();
+    for (_, i) in f.layout_insts() {
+        let d = f.inst(i);
+        if let InstData::Unary { op: UnaryOp::Bitcast, ty, arg } = *d {
+            if let Some(e) = cand.get_mut(&arg) {
+                if ty == float_of(f.value_type(arg)) {
+                    *e = Some(ty);
+                    casts.push((arg, f.first_result(i)));
+                    continue;
+                }
+            }
+        }
+        if d.is_terminator() {
+            // Branch args are checked per edge below; other operands
+            // (conditions, switch selectors, returned values) disqualify.
+            let mut other: SmallVec<[Value; 4]> = SmallVec::new();
+            match *d {
+                InstData::Brif { cond, .. } => other.push(cond),
+                InstData::Switch { arg, .. } => other.push(arg),
+                InstData::Return { args } => other.extend(f.list(args).iter().copied()),
+                _ => {}
+            }
+            for v in other {
+                if cand.contains_key(&v) {
+                    bad.insert(v);
+                }
+            }
+            continue;
+        }
+        f.for_each_arg(i, |v| {
+            if cand.contains_key(&v) {
+                bad.insert(v);
+            }
+        });
+    }
+    // Incoming values, edge by edge.
+    let mut edges: FxHashMap<Block, Vec<(Inst, usize)>> = FxHashMap::default();
+    let headers: FxHashSet<Block> = loops.iter().map(|x| x.0).collect();
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            for e in 0..num_edges(f, t) {
+                let bc = edge(f, t, e);
+                if headers.contains(&bc.block) {
+                    edges.entry(bc.block).or_default().push((t, e));
+                }
+                for (pos, &a) in f.list(bc.args).iter().enumerate() {
+                    // A candidate passed to anything but its own position.
+                    if cand.contains_key(&a) && f.block_params(bc.block).get(pos) != Some(&a) {
+                        bad.insert(a);
+                    }
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    let mut dead_casts: FxHashSet<Inst> = FxHashSet::default();
+    for &(h, _) in loops {
+        let params: Vec<Value> = f.block_params(h).to_vec();
+        for (k, &p) in params.iter().enumerate() {
+            let Some(&Some(fty)) = cand.get(&p) else { continue };
+            if bad.contains(&p) {
+                continue;
+            }
+            let Some(es) = edges.get(&h) else { continue };
+            let ok = es.iter().all(|&(t, e)| {
+                let a = f.resolve(f.list(edge(f, t, e).args)[k]);
+                a == p
+                    || iconst_of(f, a).is_some()
+                    || matches!(f.value_inst_data(a), Some(&InstData::Unary { op: UnaryOp::Bitcast, arg, .. }) if f.value_type(arg) == fty)
+            });
+            if !ok {
+                continue;
+            }
+            // Retype in place (the param keeps its position, so bundles of
+            // neighbouring params still line up).
+            let es = es.clone();
+            for (t, e) in es {
+                let a = f.resolve(f.list(edge(f, t, e).args)[k]);
+                let na = if a == p {
+                    p
+                } else if let Some((_, bits)) = iconst_of(f, a) {
+                    let pb = f.layout.iter().copied().find(|&b| f.terminator(b) == Some(t)).unwrap();
+                    let (ci, cv) = make_const(f, fty, bits).unwrap();
+                    let insts = &mut f.blocks[pb.index()].insts;
+                    let term = insts.pop().unwrap();
+                    insts.push(ci);
+                    insts.push(term);
+                    cv
+                } else {
+                    let &InstData::Unary { arg, .. } = f.value_inst_data(a).unwrap() else { unreachable!() };
+                    f.resolve(arg)
+                };
+                let bc = edge(f, t, e);
+                let mut args: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
+                args[k] = na;
+                let l = f.make_list(&args);
+                edge_mut(f, t, e).args = l;
+            }
+            f.values[p.index()].ty = fty;
+            for &(src, r) in &casts {
+                if src == p {
+                    dead_casts.insert(f.value_inst(r).unwrap());
+                    f.replace_uses(r, p);
+                }
+            }
+            changed = true;
+        }
+    }
+    if !dead_casts.is_empty() {
+        // The casts now read a float: drop them (their results are aliased).
+        for bi in 0..f.layout.len() {
+            let b = f.layout[bi];
+            f.blocks[b.index()].insts.retain(|i| !dead_casts.contains(i));
+        }
+    }
+    if changed {
+        resolve_aliases(f);
     }
     changed
 }
