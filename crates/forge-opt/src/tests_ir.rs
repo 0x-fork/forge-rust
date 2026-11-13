@@ -2042,3 +2042,29 @@ block3(v9: i8):
     assert_not(&t, "brif");
     assert_has(&t, "select");
 }
+
+#[test]
+fn scoped_readonly_loads_lose_readonly_when_inlined() {
+    // `get` reads through a `&T` argument (readonly inside `get` only); the
+    // caller writes the memory between two inlined calls.
+    let src = r#"
+func @get(i64) -> i64 local {
+block0(v0: i64):
+  v1 = load.i64 notrap readonly scoped v0
+  return v1
+}
+decl @clobber(i64) import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @get(v0)
+  call @clobber(v0)
+  v2 = call @get(v0)
+  v3 = isub v2, v1
+  return v3
+}
+"#;
+    let m = opt(src, OptLevel::O3, &[]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "load"), 2, "{t}");
+    assert_not(&t, "readonly");
+}

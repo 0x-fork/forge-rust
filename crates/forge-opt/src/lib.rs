@@ -83,6 +83,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "ifconv", run: ifconv::run },
     Pass { name: "jump_thread", run: thread::run },
     Pass { name: "eqprop", run: eqprop::run },
+    Pass { name: "ro_args", run: |f, _| util::mark_ro_arg_loads(f) },
     Pass { name: "branch_dup", run: |f, _| thread::branch_tail_dup(f) },
     Pass { name: "unroll", run: unroll::run },
     Pass { name: "loop_vectorize", run: vectorize::run },
@@ -120,7 +121,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O0 => &[],
         OptLevel::O1 => &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"],
         OptLevel::O2 | OptLevel::O3 => {
-            &["cfg_simplify", "sroa", "instcombine", "cse", "eqprop", "dce", "jump_thread", "cfg_simplify", "compact"]
+            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "eqprop", "dce", "jump_thread", "cfg_simplify", "compact"]
         }
     }
 }
@@ -132,6 +133,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O0 => &[],
         OptLevel::O1 => &["layout", "compact"],
         OptLevel::O2 => &[
+            "ro_args",
             "licm",
             "instcombine",
             "cse",
@@ -149,6 +151,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "compact",
         ],
         OptLevel::O3 => &[
+            "ro_args",
             "licm",
             "unroll",
             "cfg_simplify",

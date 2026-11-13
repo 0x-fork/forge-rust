@@ -481,6 +481,9 @@ impl MemFlags {
     pub const VOLATILE: MemFlags = MemFlags(8);
     /// Points to a stack slot of the current function.
     pub const STACK: MemFlags = MemFlags(16);
+    /// `readonly` only holds inside this function (a load through a `&T`
+    /// argument): inlining drops `readonly` from such loads.
+    pub const SCOPED: MemFlags = MemFlags(32);
 
     pub const NAMES: &'static [(&'static str, MemFlags)] = &[
         ("notrap", MemFlags::NOTRAP),
@@ -488,8 +491,13 @@ impl MemFlags {
         ("readonly", MemFlags::READONLY),
         ("volatile", MemFlags::VOLATILE),
         ("stack", MemFlags::STACK),
+        ("scoped", MemFlags::SCOPED),
     ];
 
+    #[inline]
+    pub fn without(self, other: MemFlags) -> MemFlags {
+        MemFlags(self.0 & !other.0)
+    }
     pub fn trusted() -> Self {
         MemFlags(MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0)
     }

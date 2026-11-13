@@ -60,6 +60,10 @@ pub struct Function {
     pub slots: Vec<StackSlotData>,
     pub sigs: Vec<Signature>,
     pub switches: Vec<SwitchData>,
+    /// Entry params (by index) pointing to memory that stays unchanged and
+    /// dereferenceable for this many bytes while the function runs (`&T`
+    /// arguments with T free of interior mutability).
+    pub ro_args: Vec<(u32, u32)>,
 }
 
 impl Function {

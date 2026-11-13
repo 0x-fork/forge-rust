@@ -600,6 +600,12 @@ pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &
                 InstData::Jump { dest: BlockCall { block: cont, args: list(f, args, &mut buf) } }
             }
             InstData::StackAddr { slot, offset } => InstData::StackAddr { slot: smap[slot.index()], offset },
+            InstData::Load { ty, flags, addr, offset } if flags.contains(MemFlags::SCOPED) => InstData::Load {
+                ty,
+                flags: flags.without(MemFlags::SCOPED).without(MemFlags::READONLY),
+                addr: mv(addr),
+                offset,
+            },
             mut d => {
                 remap_fixed(&mut d, &mv);
                 d

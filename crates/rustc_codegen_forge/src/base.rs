@@ -530,6 +530,9 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         fx.bcx.finalize();
     }
     mcx.ssa = ssa;
+    if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
+        mark_readonly_arg_loads(tcx, &mut func, fn_abi);
+    }
 
     if let Some(filter) = &mcx.dump_ir
         && symbol_name.contains(filter.as_str())
@@ -543,6 +546,39 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         }
     }
     mcx.module.define_func(func_id, func);
+}
+
+/// Records the `&T` arguments rustc marks `noalias readonly` (T has no
+/// interior mutability) with their dereferenceable size: nothing changes
+/// that memory during the call and loads from it cannot fault. The
+/// `ro_args` pass flags such loads `readonly notrap scoped` (also after
+/// inlining), so LICM can hoist them, e.g. a sort pivot.
+fn mark_readonly_arg_loads<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    func: &mut forge_ir::Function,
+    fn_abi: &rustc_target::callconv::FnAbi<'tcx, rustc_middle::ty::Ty<'tcx>>,
+) {
+    use rustc_target::callconv::{ArgAttribute, PassMode};
+    if fn_abi.c_variadic {
+        return;
+    }
+    let Some(entry) = func.entry_block() else { return };
+    let params = func.block_params(entry).to_vec();
+    let mut idx = usize::from(matches!(fn_abi.ret.mode, PassMode::Indirect { .. }));
+    let mut ro: smallvec::SmallVec<[(Value, i64); 4]> = smallvec::SmallVec::new();
+    for arg in fn_abi.args.iter() {
+        let n = crate::abi::arg_abi_params(tcx, arg).len();
+        if let PassMode::Direct(attrs) = arg.mode {
+            let size = attrs.pointee_size.bytes() as i64;
+            if attrs.regular.contains(ArgAttribute::NoAlias | ArgAttribute::ReadOnly) && size > 0 && n == 1 {
+                if let Some(&p) = params.get(idx) {
+                    ro.push((p, size));
+                }
+            }
+        }
+        idx += n;
+    }
+    func.ro_args = ro.iter().map(|&(p, n)| (params.iter().position(|&q| q == p).unwrap() as u32, n as u32)).collect();
 }
 
 fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) {

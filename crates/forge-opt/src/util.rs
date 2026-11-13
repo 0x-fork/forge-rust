@@ -436,3 +436,55 @@ pub fn may_have_loops(f: &Function) -> bool {
 pub fn block_writes_memory(f: &Function, b: Block) -> bool {
     f.block_insts(b).iter().any(|&i| f.inst(i).writes_memory())
 }
+
+/// Flags loads through [`Function::ro_args`] (in bounds) `readonly notrap
+/// scoped`, including loads that inlining brought in. Returns true if any
+/// flag changed.
+pub fn mark_ro_arg_loads(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    if f.ro_args.is_empty() {
+        return false;
+    }
+    let params = f.block_params(entry);
+    let ro: SmallVec<[(Value, i64); 4]> =
+        f.ro_args.iter().filter_map(|&(i, n)| params.get(i as usize).map(|&p| (p, n as i64))).collect();
+    let mut changed = false;
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { continue };
+            let want = MemFlags::READONLY.with(MemFlags::NOTRAP).with(MemFlags::SCOPED);
+            if flags.contains(MemFlags::VOLATILE) || flags.contains(want) {
+                continue;
+            }
+            let (base, off) = crate::alias::decompose(f, addr, offset as i64);
+            let crate::alias::Base::Val(v) = base else { continue };
+            if let Some(&(_, n)) = ro.iter().find(|(p, _)| *p == v) {
+                if off >= 0 && off + ty.bytes() as i64 <= n {
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return false;
+    }
+    let layout = f.layout.clone();
+    for b in layout {
+        for k in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { continue };
+            if flags.contains(MemFlags::VOLATILE) {
+                continue;
+            }
+            let (base, off) = crate::alias::decompose(f, addr, offset as i64);
+            let crate::alias::Base::Val(v) = base else { continue };
+            if let Some(&(_, n)) = ro.iter().find(|(p, _)| *p == v) {
+                if off >= 0 && off + ty.bytes() as i64 <= n {
+                    let fl = flags.with(MemFlags::READONLY).with(MemFlags::NOTRAP).with(MemFlags::SCOPED);
+                    *f.inst_mut(i) = InstData::Load { ty, flags: fl, addr, offset };
+                }
+            }
+        }
+    }
+    true
+}
