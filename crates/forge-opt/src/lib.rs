@@ -295,3 +295,6 @@ mod tests;
 
 #[cfg(test)]
 mod tests_ir;
+
+#[cfg(test)]
+mod tests_vec;
