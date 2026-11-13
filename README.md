@@ -2,7 +2,7 @@
 
 A compiler backend for Rust, written in Rust, that replaces LLVM inside
 `rustc`. It only compiles Rust (through rustc's MIR), which keeps every layer
-small: ~30k lines for the IR, optimizer, AArch64 code generator, Mach-O
+small: ~42k lines for the IR, optimizer, AArch64 code generator, Mach-O
 writer and the rustc plugin. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Target today: `aarch64-apple-darwin`. The IR, optimizer, register allocator
@@ -23,7 +23,8 @@ RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib -C
 
 Passing `--target` keeps build scripts and proc-macros on LLVM (they run
 inside the compiler). Debug knobs: `FORGE_DUMP_IR=1` (+ `FORGE_DUMP_FILTER`),
-`FORGE_VERIFY=1`, `FORGE_OPT=0..3`, `FORGE_TIME=1`, `FORGE_PRINT_AFTER=<pass>`.
+`FORGE_VERIFY=1`, `FORGE_OPT=0..3`, `FORGE_TIME=1`, `FORGE_PRINT_AFTER=<pass>`,
+`FORGE_VECTORIZE=0`, `FORGE_NO_VECTOR_SIMD=1`.
 
 ## Results (Apple M4 Pro, CPU time, vs LLVM from the same nightly)
 
@@ -36,7 +37,7 @@ Measured on a busy machine (load average 40–70), so numbers are CPU time
 |---|---:|---:|---:|
 | `regex-automata` crate, -O0 (rustc CPU) | 1.99 s | 1.16 s | **1.7×** |
 | `regex-automata` crate, -O3 (rustc CPU) | 8.63 s | 1.93 s | **4.5×** |
-| `syn` + deps, `cargo build --release` (CPU / wall) | 15.3 s / 9.3 s | 3.9 s / 4.4 s | **3.9× / 2.1×** |
+| `syn` + deps, `cargo build --release` (CPU / wall) | 15.3 s / 12.3–13.0 s | 4.0 s / 5.7–5.9 s | **3.8× / 2.1–2.3×** |
 | `syn` + deps, `cargo build` (dev) (CPU / wall) | 4.2 s / 6.6 s | 2.9 s / 5.5 s | 1.4× / 1.2× |
 | `regex`+`serde_json`, `cargo build --release` (CPU / wall) | 23.2 s / 8.7 s | 11.8 s / 6.4 s | 2.0× / 1.3× |
 
@@ -51,26 +52,42 @@ linker is the largest remaining fixed cost.
 
 | program | Forge / LLVM runtime |
 |---|---:|
-| spectral_norm | 0.99× |
-| mandelbrot | 1.00× |
-| binary_trees | 1.03× |
-| fannkuch | 1.06× |
-| strings | 1.15× |
-| sieve | 1.19× |
-| hashmap | 1.31× |
-| nbody | 1.37× |
-| sort | 1.37× |
-| matmul | 2.10× |
-| **geometric mean** | **≈1.23×** |
+| binary_trees | 0.83–0.99× |
+| hashmap | 0.90–0.97× |
+| matmul | 0.99–1.06× |
+| spectral_norm | 1.03–1.05× |
+| mandelbrot | 1.04–1.06× |
+| nbody | 1.09–1.21× |
+| fannkuch | 1.09–1.13× |
+| sieve | 1.10–1.16× |
+| strings | 1.19–1.20× |
+| sort | 1.26–1.29× |
+| **geometric mean** | **≈1.07×** |
+
+Ranges are two runs, each best of 3–5.
 
 Every program prints byte-identical output to the LLVM build, and the ABI
 interop test (Forge code ↔ LLVM-compiled library) passes at -O0 and -O3.
-`syn` and `regex`+`serde_json` builds also produce identical output.
 
-**Where the gap comes from:** LLVM auto-vectorizes (SLP and loop
-vectorization with 2×f64 / 16×u8 NEON). Forge doesn't vectorize yet; that is
-most of matmul's and nbody's gap. Scalar code is at parity on several
-programs.
+**Vectorization.** The optimizer has a loop vectorizer (`loop_vectorize`:
+innermost counted loops, unit-stride accesses, runtime overlap checks,
+integer reductions) and an SLP vectorizer (`slp`: consecutive stores,
+loop-carried value pairs, pairwise sums). Both are on at O2/O3 and cost
+<1% of optimizer time (`FORGE_VECTORIZE=0` disables them). Portable SIMD
+and `core::arch` NEON intrinsics lower to NEON instructions instead of
+lane-by-lane emulation (`FORGE_NO_VECTOR_SIMD=1` restores the emulation);
+that is what makes `hashmap` (hashbrown's NEON groups) faster than LLVM.
+
+### Runtime on real crates (-O3)
+
+| workload | LLVM | Forge | Forge / LLVM |
+|---|---:|---:|---:|
+| `syn`: parse + print 11 MB of Rust | 1.19 s | 1.63–1.94 s | **1.4–1.6×** |
+| `regex` + `serde_json` (bench/realworld) | 0.011 s | 0.016 s | ~1.45× (too short to be precise) |
+
+Outputs are identical. Real-world code is further behind than the
+microbenchmarks: this is the main remaining runtime gap, and it is not
+about vectorization (syn without the vectorizers: 1.98 s).
 
 ## Reproduce
 
@@ -87,8 +104,10 @@ CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo +nightly test --relea
 ## Not supported yet
 
 * Unwinding (`panic=unwind`): use `-Cpanic=abort`.
-* Vectorization; SIMD intrinsics are emulated lane by lane (correct, slow).
-  Only the common `llvm.aarch64.neon.*` intrinsic families are emulated.
+* Vectorization of float reductions (would reorder sums: Rust has no
+  fast-math), strided or early-exit loops. Only the common
+  `llvm.aarch64.neon.*` intrinsic families are supported; 32-byte and
+  larger SIMD types are emulated lane by lane.
 * Inline assembly beyond comment-only templates and a few hints
   (`nop`/`yield`/`isb`/`dmb`); `global_asm!`, naked functions.
 * f16/f128, debug info, LTO, C-variadic function definitions.

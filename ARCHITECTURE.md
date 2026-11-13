@@ -50,6 +50,9 @@ every layer small and fast.
 * **Parallelism.** Each CGU is lowered on rustc's thread and compiled on a
   worker; functions inside a module are independent (`ModuleDecls` is shared
   read-only) so the backend can also fan out per function.
+* **Cheap vectorizers.** `loop_vectorize` finds loops by pattern (header +
+  one body block) instead of building analyses, and `slp` only looks at
+  store/loop-carried seeds; together they cost <1% of optimizer time.
 * **Direct encoding.** Instruction selection emits machine instructions that are
   encoded straight to bytes; no assembler, no textual round-trips.
 
@@ -65,6 +68,8 @@ values are passed and maps it onto IR signatures.
 
 * Unwinding: panics abort (build with `-Cpanic=abort`). Cleanup blocks are not
   emitted.
-* SIMD: `simd_*` intrinsics are emulated lane by lane; only 64-bit vectors can
-  cross call boundaries until the IR gets a 128-bit vector type.
+* SIMD: 128-bit vectors only. One `v128` type; each vector instruction names
+  its lane shape (`f64x2`, `i8x16`, ...), so scalar passes never see vector
+  operands by accident. 8-byte SIMD types run in the low half of a `v128`;
+  32-byte and larger SIMD types are still emulated lane by lane.
 * No inline assembly, no `global_asm!`, no f16/f128, no debug info, no LTO.
