@@ -74,6 +74,11 @@ pub struct LowerCtx {
     pub num_mblock_ids: u32,
     pub outgoing_size: u32,
     pub has_calls: bool,
+    /// The function takes the address of a stack slot (no tail calls then:
+    /// the callee could still use the slot after the frame is gone).
+    pub has_stack_addr: bool,
+    /// Call to lower as a tail call (its block's `return` was skipped).
+    pub tail_call: Option<Inst>,
     pub uses_incoming_stack: bool,
     // scratch
     cur: Vec<MInst>,
@@ -223,6 +228,8 @@ impl<'a> Lower<'a> {
         c.outgoing_size = 0;
         c.has_calls = false;
         c.uses_incoming_stack = false;
+        c.tail_call = None;
+        c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }));
         c.aux.clear();
         c.aux_insts.clear();
 
@@ -814,6 +821,10 @@ impl<'a> Lower<'a> {
                 Ok(none)
             }
             InstData::Return { args } => {
+                if let Some(call) = self.tail_call_candidate(inst, args) {
+                    self.c.tail_call = Some(call);
+                    return Ok(none);
+                }
                 let abi = classify(&f.sig, &[], self.darwin)?;
                 let mut uses = PRegSet::EMPTY;
                 let mut moves: SmallVec<[(Reg, Reg, Type); 4]> = SmallVec::new();
@@ -852,6 +863,46 @@ impl<'a> Lower<'a> {
             }
             _ => Err(CodegenError::Invalid("block does not end in a terminator".into())),
         }
+    }
+
+    /// The direct call right before `ret` if it can become a tail call: the
+    /// return passes the call's results through unchanged, both signatures
+    /// return the same way, the callee takes no stack arguments, and no
+    /// stack slot address can outlive the frame.
+    fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
+        let f = self.f;
+        if self.c.has_stack_addr || crate::no_tail_calls() {
+            return None;
+        }
+        let insts = f.block_insts(Block::new(self.cur_block as usize));
+        let k = insts.iter().position(|&i| i == ret)?;
+        let call = *insts.get(k.checked_sub(1)?)?;
+        if !self.c.hoisted[self.cur_block as usize].is_empty() {
+            return None;
+        }
+        let InstData::Call { callee, args } = *f.inst(call) else { return None };
+        let lib_sig;
+        let sig = match forge_codegen::legalize::func_id_libcall(callee) {
+            Some(lc) => {
+                lib_sig = forge_codegen::legalize::libcall_signature(lc);
+                &lib_sig
+            }
+            None => &self.decls.func(callee).sig,
+        };
+        if sig.variadic_from.is_some() || sig.returns != f.sig.returns {
+            return None;
+        }
+        let results: SmallVec<[Value; 2]> = f.inst_results(call).collect();
+        if f.list(ret_args) != &results[..] {
+            return None;
+        }
+        let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
+        if nflat != f.list(args).len() {
+            return None;
+        }
+        let abi = classify(sig, &[], self.darwin).ok()?;
+        let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
+        (abi.stack_size == 0 && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)
     }
 
     fn add_info(&mut self, ci: CallInfo) -> u32 {
@@ -1250,6 +1301,7 @@ fn mem_effect(mi: &MInst) -> u8 {
         | MInst::Call { .. }
         | MInst::CallInd { .. }
         | MInst::Ret { .. }
+        | MInst::TailCall { .. }
         | MInst::Jump { .. }
         | MInst::CondBr { .. }
         | MInst::JumpTable { .. }

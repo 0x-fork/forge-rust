@@ -344,3 +344,99 @@ int main(void) {
     assert_eq!(v[0], v[1], "{out}");
     assert_eq!(v[0], v[2], "{out}");
 }
+
+/// Calls in tail position become `b` after the epilogue: 10M nested
+/// self-calls only fit in the stack that way. Also covers frames with
+/// callee-saved registers, 8 register arguments, narrow returns, and the
+/// cases that must stay normal calls (stack-slot address taken, stack
+/// arguments, results that are not passed through).
+#[test]
+fn tail_calls() {
+    require_cc!();
+    let ir = r#"
+decl @c_sum8(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 import
+decl @c_sum9(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 import
+decl @c_read(i64) -> i64 import
+decl @c_low(i64) -> i8 zext import
+func @count(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp eq v0, v2
+  brif v3, block1, block2
+block1:
+  return v1
+block2:
+  v4 = iconst.i64 1
+  v5 = isub v0, v4
+  v6 = iadd v1, v0
+  v7 = call @count(v5, v6)
+  return v7
+}
+func @keep(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = call @c_read(v0)
+  v3 = call @c_read(v1)
+  v4 = iadd v2, v0
+  v5 = iadd v3, v1
+  v6 = imul v4, v5
+  v7 = call @c_sum8(v0, v1, v2, v3, v4, v5, v6, v0)
+  return v7
+}
+func @nine(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @c_sum9(v0, v0, v0, v0, v0, v0, v0, v0, v0)
+  return v1
+}
+func @slot(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store v0, v1
+  v2 = call @c_read(v1)
+  return v2
+}
+func @low(i64) -> i8 zext export {
+block0(v0: i64):
+  v1 = call @c_low(v0)
+  return v1
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t count(int64_t, int64_t);
+int64_t keep(int64_t, int64_t);
+int64_t nine(int64_t);
+int64_t slot(int64_t);
+uint8_t low(int64_t);
+int64_t c_sum8(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h) {
+  return a + 10 * b + 100 * c + 1000 * d + 10000 * e + 100000 * f + 1000000 * g + 10000000 * h;
+}
+int64_t c_sum9(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h, int64_t i) {
+  return a + b + c + d + e + f + g + h + 2 * i;
+}
+int64_t c_read(int64_t x) { return x > 1000 ? *(int64_t *)x + 1 : x + 1; }
+uint8_t c_low(int64_t x) { return (uint8_t)x; }
+int main(void) {
+  printf("%lld %lld %lld %lld %u\n", count(10000000, 0), keep(1, 2), nine(3), slot(41), low(0x1ff));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        let out = common::run_opt("tail", ir, c, opt);
+        assert_eq!(out, "50000005000000 25533221 30 42 255\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    let body = |name: &str| {
+        let s = &dis[dis.find(&format!("<_{name}>:")).unwrap_or_else(|| panic!("{name} in\n{dis}"))..];
+        s[..s[1..].find("\n\n").map_or(s.len(), |e| e + 1)].to_string()
+    };
+    // Straight-line bodies: a `b` can only be the tail call.
+    for f in ["keep", "low"] {
+        assert!(body(f).contains("\tb\t"), "{f} should tail-call:\n{}", body(f));
+    }
+    assert!(!body("count").contains("\tbl\t"), "count should tail-call:\n{}", body("count"));
+    for f in ["nine", "slot"] {
+        assert!(!body(f).contains("\tb\t"), "{f} must keep a normal call:\n{}", body(f));
+    }
+}

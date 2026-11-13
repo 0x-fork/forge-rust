@@ -575,6 +575,9 @@ pub enum MInst {
     Call { target: RelocTarget, info: u32 },
     CallInd { rn: Reg, info: u32 },
     Ret { info: u32 },
+    /// Epilogue, then `b target`: a call in tail position. `info.uses` are
+    /// the argument registers.
+    TailCall { target: RelocTarget, info: u32 },
 
     Jump { target: u32 },
     CondBr { kind: CondBrKind, taken: u32, not_taken: u32 },
@@ -761,7 +764,7 @@ impl MInst {
             }
             MInst::Fence { .. } | MInst::Jump { .. } | MInst::Trap { .. } => {}
             MInst::SymbolAddr { rd, .. } | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::TlsAddr { info, .. } | MInst::Call { info, .. } | MInst::Ret { info } => {
+            MInst::TlsAddr { info, .. } | MInst::Call { info, .. } | MInst::Ret { info } | MInst::TailCall { info, .. } => {
                 let ci = infos[*info as usize];
                 for p in ci.uses.iter() {
                     v(&mut Reg::preg(p), Use)

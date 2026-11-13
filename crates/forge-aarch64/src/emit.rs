@@ -749,9 +749,15 @@ impl Emitter<'_> {
     }
 
     fn epilogue(&mut self) {
+        self.restore_frame();
+        self.put(RET);
+    }
+
+    /// Epilogue without the final `ret`: callee-saved registers, fp/lr and
+    /// sp are back to their values at entry.
+    fn restore_frame(&mut self) {
         let fr = self.frame;
         if !fr.needs_frame {
-            self.put(RET);
             return;
         }
         let cs = fr.cs_size;
@@ -771,7 +777,6 @@ impl Emitter<'_> {
             let (a, b) = fr.pairs[n - 1];
             self.put(enc_ldp_stp(true, is_fpr(a), 1, hw(b), hw(a), 31, (16 + cs) as i32));
         }
-        self.put(RET);
     }
 
     // ----------------------------------------------------------- moves
@@ -1273,6 +1278,11 @@ impl Emitter<'_> {
             }
             MInst::CallInd { rn, .. } => self.put(enc_blr(h(rn))),
             MInst::Ret { .. } => self.epilogue(),
+            MInst::TailCall { target, .. } => {
+                self.restore_frame();
+                self.reloc(RelocKind::Arm64Call26, target, 0);
+                self.put(enc_b(0));
+            }
             MInst::Jump { target } => {
                 let t = forward[target as usize];
                 if t != next {

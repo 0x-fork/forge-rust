@@ -1074,7 +1074,9 @@ impl<'a> Lower<'a> {
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
         let abi = classify(sig, &extra, self.darwin)?;
-        self.c.has_calls = true;
+        let tail = self.c.tail_call == Some(inst);
+        // A tail call leaves through the epilogue with LR intact.
+        self.c.has_calls |= !tail;
         self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
         // Expand pair locations: (location, value, param index).
         let mut locs: SmallVec<[(ArgLoc, Value, usize); 12]> = SmallVec::new();
@@ -1149,6 +1151,12 @@ impl<'a> Lower<'a> {
         }
         for &p in &rets {
             defs.insert(p);
+        }
+        if tail {
+            let Ok(t) = target else { unreachable!("indirect tail call") };
+            let info = self.add_info(CallInfo { uses, ..Default::default() });
+            self.emit(MInst::TailCall { target: t, info });
+            return Ok(());
         }
         let info = self.add_info(CallInfo { uses, defs, clobbers: caller_saved() });
         match (target, callee) {

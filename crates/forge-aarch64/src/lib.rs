@@ -72,3 +72,9 @@ impl TargetIsa for Aarch64Isa {
 pub fn isa(triple: Triple) -> Box<dyn TargetIsa> {
     Box::new(Aarch64Isa::new(triple))
 }
+
+/// `FORGE_NO_TAIL_CALLS=1` keeps calls in tail position as `bl` + `ret`.
+pub(crate) fn no_tail_calls() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_NO_TAIL_CALLS").is_ok_and(|v| v != "0"))
+}
