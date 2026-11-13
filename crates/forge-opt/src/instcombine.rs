@@ -580,6 +580,11 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         return Act::Rewrite(InstData::Binary { op, args: [b, a] });
     }
     let zero = |c: &mut Cx| c.konst(ty, 0).map_or(Act::Keep, Act::Replace);
+    if op == Band {
+        if let Some(act) = band_of_compares(c, a, b) {
+            return act;
+        }
+    }
     if a == b {
         match op {
             Isub | Bxor => return zero(c),
@@ -1222,10 +1227,71 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                     }
                 }
             }
+            // Niche-decoded discriminants: (c ? x : k2) == k with k2 != k
+            // is c && x == k (and the mirrored form).
+            Some(InstData::Select { cond, args: [x, y] }) => {
+                let arm = match (c.ic(x), c.ic(y)) {
+                    (_, Some(k2)) if k2 != k => Some((cond, x, false)),
+                    (Some(k1), _) if k1 != k => Some((cond, y, true)),
+                    _ => None,
+                };
+                if let Some((cond, v, negate)) = arm {
+                    let kv = c.konst(ty, k).unwrap();
+                    let e = c.ins(InstData::Icmp { cc: IntCC::Eq, args: [v, kv] }, Type::I8);
+                    let cond = if negate {
+                        let z = c.konst(c.ty(cond), 0).unwrap();
+                        c.ins(InstData::Icmp { cc: IntCC::Eq, args: [cond, z] }, Type::I8)
+                    } else if c.ty(cond) != Type::I8 {
+                        let z = c.konst(c.ty(cond), 0).unwrap();
+                        c.ins(InstData::Icmp { cc: IntCC::Ne, args: [cond, z] }, Type::I8)
+                    } else {
+                        cond
+                    };
+                    let both = c.bin(BinaryOp::Band, cond, e);
+                    if cc == IntCC::Eq {
+                        return Act::Replace(both);
+                    }
+                    let z = c.konst(Type::I8, 0).unwrap();
+                    return Act::Rewrite(InstData::Icmp { cc: IntCC::Eq, args: [both, z] });
+                }
+            }
             _ => {}
         }
     }
     Act::Keep
+}
+
+/// `x == k` and-ed with another compare of `x` (or of `x + k1`) against a
+/// constant: the other compare is decided by `x == k`.
+fn band_of_compares(c: &mut Cx, a: Value, b: Value) -> Option<Act> {
+    let cmp = |c: &Cx, v: Value| match c.def(v) {
+        Some(InstData::Icmp { cc, args: [x, y] }) => c.ic(y).map(|k| (cc, x, k)),
+        _ => None,
+    };
+    let (ea, eb) = (cmp(c, a)?, cmp(c, b)?);
+    for ((cc1, x1, k1), (cc2, x2, k2), keep) in [(ea, eb, a), (eb, ea, b)] {
+        if cc1 != IntCC::Eq {
+            continue;
+        }
+        // Value of x2 when x1 == k1.
+        let ty2 = c.ty(x2);
+        let at = if x2 == x1 {
+            Some(k1)
+        } else {
+            match c.def(x2) {
+                Some(InstData::Binary { op: BinaryOp::Iadd, args: [t, d] }) if t == x1 => c.ic(d).map(|d| mask(ty2, k1.wrapping_add(d))),
+                _ => None,
+            }
+        };
+        if let Some(v) = at {
+            return Some(if fold::icmp(cc2, ty2, v, k2) {
+                Act::Replace(keep)
+            } else {
+                c.konst(Type::I8, 0).map_or(Act::Keep, Act::Replace)
+            });
+        }
+    }
+    None
 }
 
 fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {

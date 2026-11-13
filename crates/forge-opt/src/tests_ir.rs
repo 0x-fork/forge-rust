@@ -1978,3 +1978,31 @@ block2:
     assert_not(&t, "select");
     assert_not(&t, "uext");
 }
+
+#[test]
+fn niche_discriminant_compare_folds() {
+    // d = if tag - 2 <= 3 { (tag - 2) + 1 } else { 0 };  d == 4  <=>  tag == 5
+    let src = r#"
+func @f(i32) -> i8 export {
+block0(v0: i32):
+  v1 = iconst.i32 4294967294
+  v2 = iadd v0, v1
+  v3 = uext.i64 v2
+  v4 = iconst.i32 3
+  v5 = icmp ule v2, v4
+  v6 = iconst.i64 1
+  v7 = iadd v3, v6
+  v8 = iconst.i64 0
+  v9 = select v5, v7, v8
+  v10 = iconst.i64 4
+  v11 = icmp eq v9, v10
+  return v11
+}
+"#;
+    let runs: Vec<(&str, Vec<forge_interp::Val>)> = [0u64, 1, 2, 4, 5, 6, 0xffff_ffff].iter().map(|&k| ("f", vec![forge_interp::Val::new(forge_ir::Type::I32, k as u128)])).collect();
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "select");
+    assert_eq!(count(&t, "icmp"), 1, "{t}");
+    assert_has(&t, "iconst.i32 5");
+}
