@@ -1,0 +1,258 @@
+//! Constants, statics, vtables and other data objects.
+
+use forge_ir::{DataId, DataKind, DataReloc, Linkage, Symbol as IrSym, Type, Value};
+use rustc_abi::Size;
+use rustc_attr_ir::Linkage as RLinkage;
+use rustc_const_eval::interpret::CTFE_ALLOC_SALT;
+use rustc_hir::def_id::DefId;
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, Scalar, read_target_uint};
+use rustc_middle::mir::{ConstOperand, ConstValue};
+use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf};
+use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty};
+use rustc_hir::Mutability;
+
+use crate::base::{FunctionCx, ModuleCx, TodoItem};
+use crate::place::{CPlace, CValue, Pointer};
+
+pub(crate) fn codegen_constant_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, constant: &ConstOperand<'tcx>) -> CValue<'tcx> {
+    let cv = fx.monomorphize(constant.const_);
+    let val = cv.eval(fx.tcx, fx.typing_env(), constant.span).expect("erroneous constant missed by mono item collection");
+    codegen_const_value(fx, val, cv.ty())
+}
+
+pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const_val: ConstValue, ty: Ty<'tcx>) -> CValue<'tcx> {
+    let layout = fx.layout_of(ty);
+    assert!(layout.is_sized(), "unsized const value");
+    if layout.is_zst() {
+        return CValue::zst(layout);
+    }
+    match const_val {
+        ConstValue::ZeroSized => unreachable!(),
+        ConstValue::Scalar(x) => match x {
+            Scalar::Int(int) => {
+                let bits = int.to_bits(int.size());
+                match layout.backend_repr {
+                    rustc_abi::BackendRepr::Scalar(_) => CValue::const_val(fx, layout, bits),
+                    _ => {
+                        // E.g. a struct with a single integer field but Memory repr.
+                        let ty = Type::int(int.size().bits() as u32).expect("odd scalar size");
+                        let v = fx.iconst_bits(ty, bits);
+                        let place = CPlace::new_stack_slot(fx, layout);
+                        place.to_ptr().store(fx, v, forge_ir::MemFlags::trusted());
+                        place.to_cvalue(fx)
+                    }
+                }
+            }
+            Scalar::Ptr(ptr, _size) => {
+                let (prov, offset) = ptr.prov_and_relative_offset();
+                let alloc_id = prov.alloc_id();
+                let base = match fx.tcx.global_alloc(alloc_id) {
+                    GlobalAlloc::Memory(alloc) => {
+                        if alloc.inner().len() == 0 {
+                            fx.bcx.iconst(Type::PTR, alloc.inner().align.bytes() as i64)
+                        } else {
+                            let id = data_id_for_alloc_id(fx.mcx, alloc_id, alloc.inner().mutability);
+                            fx.symbol_addr(IrSym::Data(id))
+                        }
+                    }
+                    GlobalAlloc::Function { instance, .. } => {
+                        let id = fx.mcx.get_func(instance);
+                        fx.symbol_addr(IrSym::Func(id))
+                    }
+                    GlobalAlloc::VTable(ty, dyn_ty) => {
+                        let tr = dyn_ty.principal().map(|p| fx.tcx.instantiate_bound_regions_with_erased(p));
+                        vtable_addr(fx, ty, tr)
+                    }
+                    GlobalAlloc::TypeId { .. } => {
+                        let v = fx.const_scalar_value(layout, offset.bytes() as u128);
+                        return CValue::by_val(v, layout);
+                    }
+                    GlobalAlloc::Static(def_id) => {
+                        let id = data_id_for_static(fx.mcx, def_id, false);
+                        if fx.tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
+                            fx.bcx.tls_addr(id)
+                        } else {
+                            fx.symbol_addr(IrSym::Data(id))
+                        }
+                    }
+                };
+                let val = if offset.bytes() != 0 { fx.bcx.iadd_imm(base, offset.bytes() as i64) } else { base };
+                CValue::by_val(val, layout)
+            }
+        },
+        ConstValue::Indirect { alloc_id, offset } => {
+            let p = pointer_for_allocation(fx, alloc_id);
+            CValue::by_ref(Pointer::new(p).offset_i64(fx, offset.bytes() as i64), layout)
+        }
+        ConstValue::Slice { alloc_id, meta } => {
+            let ptr = pointer_for_allocation(fx, alloc_id);
+            let len = fx.bcx.iconst(Type::PTR, meta as i64);
+            CValue::by_val_pair(ptr, len, layout)
+        }
+    }
+}
+
+fn pointer_for_allocation(fx: &mut FunctionCx<'_, '_, '_>, alloc_id: AllocId) -> Value {
+    let alloc = fx.tcx.global_alloc(alloc_id).unwrap_memory();
+    let id = data_id_for_alloc_id(fx.mcx, alloc_id, alloc.inner().mutability);
+    fx.symbol_addr(IrSym::Data(id))
+}
+
+pub(crate) fn pointer_for_anonymous_str(fx: &mut FunctionCx<'_, '_, '_>, msg: &str) -> Value {
+    let alloc_id = fx.tcx.allocate_bytes_dedup(msg.as_bytes(), CTFE_ALLOC_SALT);
+    pointer_for_allocation(fx, alloc_id)
+}
+
+pub(crate) fn data_id_for_alloc_id(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mutability) -> DataId {
+    if let Some(&id) = mcx.anon_allocs.get(&alloc_id) {
+        return id;
+    }
+    let kind = if mutability.is_mut() { DataKind::Writable } else { DataKind::ReadOnly };
+    let name = format!("__forge_alloc.{}", mcx.anon_allocs.len());
+    let id = mcx.module.declare_data(&name, Linkage::Local, kind);
+    mcx.anon_allocs.insert(alloc_id, id);
+    mcx.todo.push(TodoItem::Alloc(alloc_id));
+    id
+}
+
+pub(crate) fn vtable_addr<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    ty: Ty<'tcx>,
+    trait_ref: Option<ExistentialTraitRef<'tcx>>,
+) -> Value {
+    let alloc_id = fx.tcx.vtable_allocation((ty, trait_ref));
+    let id = data_id_for_alloc_id(fx.mcx, alloc_id, Mutability::Not);
+    fx.symbol_addr(IrSym::Data(id))
+}
+
+fn static_linkage(tcx: ty::TyCtxt<'_>, def_id: DefId) -> Linkage {
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    if let Some(linkage) = attrs.linkage {
+        match linkage {
+            RLinkage::External => Linkage::Export,
+            RLinkage::Internal => Linkage::Local,
+            RLinkage::ExternalWeak | RLinkage::WeakAny | RLinkage::WeakODR => Linkage::Weak,
+            l => tcx.dcx().fatal(format!("unsupported static linkage {l:?}")),
+        }
+    } else if tcx.is_reachable_non_generic(def_id) {
+        Linkage::Export
+    } else {
+        Linkage::Hidden
+    }
+}
+
+pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definition: bool) -> DataId {
+    let tcx = mcx.tcx;
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    let instance = Instance::mono(tcx, def_id);
+    let symbol_name = tcx.symbol_name(instance).name;
+    if attrs.import_linkage.is_some() {
+        tcx.dcx().fatal(format!("static `{symbol_name}` with #[linkage] import is not supported by rustc_codegen_forge"));
+    }
+    let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
+    let linkage = if definition { static_linkage(tcx, def_id) } else { Linkage::Import };
+    let kind = if tls {
+        DataKind::ThreadLocal
+    } else if tcx.is_mutable_static(def_id) || !tcx.type_of(def_id).skip_binder().is_freeze(tcx, ty::TypingEnv::fully_monomorphized()) {
+        DataKind::Writable
+    } else {
+        DataKind::ReadOnly
+    };
+    if mcx.module.decls.func_by_name(symbol_name).is_some() {
+        tcx.dcx().fatal(format!("`{symbol_name}` declared as both a static and a function"));
+    }
+    mcx.module.declare_data(symbol_name, linkage, kind)
+}
+
+pub(crate) fn codegen_static(mcx: &mut ModuleCx<'_>, def_id: DefId) {
+    mcx.todo.push(TodoItem::Static(def_id));
+    define_all_allocs(mcx);
+}
+
+pub(crate) fn codegen_tls_ref<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    def_id: DefId,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> CValue<'tcx> {
+    let ptr = if !def_id.is_local() && fx.tcx.needs_thread_local_shim(def_id) {
+        let instance = ty::Instance { def: ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(def_id)), args: ty::GenericArgs::empty() };
+        let id = fx.mcx.get_func(instance);
+        let inst = fx.bcx.call(id, &[], &[Type::PTR]);
+        fx.bcx.func.first_result(inst)
+    } else {
+        let id = data_id_for_static(fx.mcx, def_id, false);
+        fx.bcx.tls_addr(id)
+    };
+    CValue::by_val(ptr, layout)
+}
+
+/// Emits the contents of every allocation/static referenced so far.
+pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
+    let tcx = mcx.tcx;
+    while let Some(item) = mcx.todo.pop() {
+        if !mcx.done.insert(item) {
+            continue;
+        }
+        let (data_id, alloc) = match item {
+            TodoItem::Alloc(alloc_id) => {
+                let alloc = match tcx.global_alloc(alloc_id) {
+                    GlobalAlloc::Memory(a) => a,
+                    _ => unreachable!(),
+                };
+                (data_id_for_alloc_id(mcx, alloc_id, alloc.inner().mutability), alloc)
+            }
+            TodoItem::Static(def_id) => {
+                let attrs = tcx.codegen_fn_attrs(def_id);
+                if attrs.link_section.is_some() {
+                    // Custom sections are not supported yet; emit in the default section.
+                }
+                let alloc = tcx.eval_static_initializer(def_id).unwrap();
+                let id = data_id_for_static(mcx, def_id, true);
+                if alloc.inner().mutability == Mutability::Mut
+                    && mcx.module.decls.data(id).kind == DataKind::ReadOnly
+                {
+                    mcx.module.decls.datas[id.index()].kind = DataKind::Writable;
+                }
+                (id, alloc)
+            }
+        };
+        let alloc = alloc.inner();
+        let mut bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len()).to_vec();
+        let mut relocs = Vec::new();
+        let ptr_size = tcx.data_layout.pointer_size();
+        for &(offset, prov) in alloc.provenance().ptrs().iter() {
+            let alloc_id = prov.alloc_id();
+            let off = offset.bytes() as usize;
+            let addend = read_target_uint(tcx.data_layout.endian, &bytes[off..off + ptr_size.bytes() as usize]).unwrap();
+            let target = match tcx.global_alloc(alloc_id) {
+                GlobalAlloc::Function { instance, .. } => IrSym::Func(mcx.get_func(instance)),
+                GlobalAlloc::Memory(target_alloc) => {
+                    IrSym::Data(data_id_for_alloc_id(mcx, alloc_id, target_alloc.inner().mutability))
+                }
+                GlobalAlloc::VTable(ty, dyn_ty) => {
+                    let tr = dyn_ty.principal().map(|p| tcx.instantiate_bound_regions_with_erased(p));
+                    let vt = tcx.vtable_allocation((ty, tr));
+                    IrSym::Data(data_id_for_alloc_id(mcx, vt, Mutability::Not))
+                }
+                GlobalAlloc::TypeId { .. } => continue,
+                GlobalAlloc::Static(def_id) => {
+                    if tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
+                        tcx.dcx().fatal(format!("allocation {alloc_id:?} references thread-local static {def_id:?}"));
+                    }
+                    IrSym::Data(data_id_for_static(mcx, def_id, false))
+                }
+            };
+            bytes[off..off + ptr_size.bytes() as usize].fill(0);
+            relocs.push(DataReloc { offset: off as u32, target, addend: addend as i64 });
+        }
+        let kind = mcx.module.decls.data(data_id).kind;
+        if kind == DataKind::Writable && relocs.is_empty() && bytes.iter().all(|&b| b == 0) {
+            mcx.module.decls.datas[data_id.index()].kind = DataKind::Zeroed;
+        }
+        mcx.module.decls.define_data(data_id, alloc.align.bytes() as u32, bytes, relocs);
+    }
+}
+
+#[allow(dead_code)]
+fn _size(_: Size) {}

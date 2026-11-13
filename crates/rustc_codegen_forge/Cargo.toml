@@ -1,0 +1,23 @@
+[package]
+name = "rustc_codegen_forge"
+description = "rustc codegen backend that lowers MIR to Forge IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+forge = { workspace = true, optional = true }
+forge-ir.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[features]
+default = ["backend"]
+# Link the real Forge backend. Disable to type-check the frontend alone.
+backend = ["dep:forge"]

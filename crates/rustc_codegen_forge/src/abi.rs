@@ -1,0 +1,636 @@
+//! Calling convention: rustc `FnAbi` -> Forge signatures, function prelude,
+//! calls, returns and drops.
+
+use forge_ir::{AbiParam, ArgExt, Block, IntCC, MemFlags, Signature, Symbol as IrSym, Type, Value};
+use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Reg, RegKind, Size};
+use rustc_index::IndexVec;
+use rustc_middle::mir::{self, BasicBlock, Local, Operand, Place, RETURN_PLACE};
+use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, LayoutOf, TyAndLayout};
+use rustc_index::Idx;
+use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_span::Spanned;
+use rustc_target::callconv::{ArgAbi, ArgAttributes, ArgExtension, CastTarget, FnAbi, IndirectMode, PassMode};
+use smallvec::{SmallVec, smallvec};
+
+use crate::base::{FunctionCx, codegen_operand, codegen_place, scalar_to_ir};
+use crate::place::{CPlace, CValue, Pointer, bug};
+
+fn reg_to_types(reg: Reg) -> SmallVec<[Type; 2]> {
+    match (reg.kind, reg.size.bytes()) {
+        (RegKind::Integer, 1) => smallvec![Type::I8],
+        (RegKind::Integer, 2) => smallvec![Type::I16],
+        (RegKind::Integer, 3..=4) => smallvec![Type::I32],
+        (RegKind::Integer, 5..=8) => smallvec![Type::I64],
+        (RegKind::Integer, 9..=16) => smallvec![Type::I128],
+        (RegKind::Float, 4) => smallvec![Type::F32],
+        (RegKind::Float, 8) => smallvec![Type::F64],
+        _ => panic!("rustc_codegen_forge: unsupported ABI register {reg:?}"),
+    }
+}
+
+fn ext_of(attrs: ArgAttributes) -> ArgExt {
+    match attrs.arg_ext {
+        ArgExtension::None => ArgExt::None,
+        ArgExtension::Zext => ArgExt::Zext,
+        ArgExtension::Sext => ArgExt::Sext,
+    }
+}
+
+/// `(offset, type)` of each register a cast value is split into.
+fn cast_target_to_params(cast: &CastTarget) -> SmallVec<[(Size, Type); 4]> {
+    if let Some(offset_from_start) = cast.rest_offset {
+        assert_eq!(cast.prefix.len(), 1);
+        let first = reg_to_types(cast.prefix[0])[0];
+        let second = reg_to_types(cast.rest.unit)[0];
+        return smallvec![(Size::ZERO, first), (offset_from_start, second)];
+    }
+    let (rest_count, rem_bytes) = if cast.rest.unit.size.bytes() == 0 {
+        (0, 0)
+    } else {
+        (cast.rest.total.bytes() / cast.rest.unit.size.bytes(), cast.rest.total.bytes() % cast.rest.unit.size.bytes())
+    };
+    let mut res = SmallVec::new();
+    let mut offset = Size::ZERO;
+    let units = cast.prefix.iter().copied().chain((0..rest_count).map(|_| cast.rest.unit));
+    for reg in units {
+        for ty in reg_to_types(reg) {
+            res.push((offset, ty));
+            offset += Size::from_bytes(ty.bytes());
+        }
+    }
+    if rem_bytes != 0 {
+        assert_eq!(cast.rest.unit.kind, RegKind::Integer);
+        for ty in reg_to_types(Reg { kind: RegKind::Integer, size: Size::from_bytes(rem_bytes) }) {
+            res.push((offset, ty));
+        }
+    }
+    res
+}
+
+fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> SmallVec<[AbiParam; 2]> {
+    match arg.mode {
+        PassMode::Ignore => smallvec![],
+        PassMode::Direct(attrs) => match arg.layout.backend_repr {
+            BackendRepr::Scalar(s) => smallvec![AbiParam::ext(scalar_to_ir(tcx, s), ext_of(attrs))],
+            _ => tcx.dcx().fatal(format!("rustc_codegen_forge: unsupported direct argument {:?}", arg.layout.ty)),
+        },
+        PassMode::Pair(a_attrs, b_attrs) => match arg.layout.backend_repr {
+            BackendRepr::ScalarPair { a, b, .. } => smallvec![
+                AbiParam::ext(scalar_to_ir(tcx, a), ext_of(a_attrs)),
+                AbiParam::ext(scalar_to_ir(tcx, b), ext_of(b_attrs)),
+            ],
+            _ => bug(format_args!("pair pass mode on {:?}", arg.layout.ty)),
+        },
+        PassMode::Cast { ref cast, pad_i32_count } => {
+            let mut v: SmallVec<[AbiParam; 2]> = (0..pad_i32_count).map(|_| AbiParam::new(Type::I32)).collect();
+            v.extend(cast_target_to_params(cast).into_iter().map(|(_, t)| AbiParam::new(t)));
+            v
+        }
+        PassMode::Indirect { attrs, mode, .. } => {
+            if mode == IndirectMode::OnStack {
+                tcx.dcx().fatal("rustc_codegen_forge: byval (on-stack) arguments are not supported");
+            }
+            smallvec![AbiParam::ext(Type::PTR, ext_of(attrs))]
+        }
+        PassMode::IndirectUnsized { .. } => smallvec![AbiParam::new(Type::PTR), AbiParam::new(Type::PTR)],
+    }
+}
+
+fn ret_abi_params<'tcx>(tcx: TyCtxt<'tcx>, ret: &ArgAbi<'tcx, Ty<'tcx>>) -> (Option<AbiParam>, Vec<AbiParam>) {
+    match ret.mode {
+        PassMode::Indirect { .. } => (Some(AbiParam::sret()), vec![]),
+        PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return value")),
+        _ => (None, arg_abi_params(tcx, ret).into_vec()),
+    }
+}
+
+pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Signature {
+    match fn_abi.conv {
+        CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C | CanonAbi::Custom => {}
+        c => tcx.dcx().fatal(format!("rustc_codegen_forge: calling convention {c:?} is not supported")),
+    }
+    let (ret_ptr, returns) = ret_abi_params(tcx, &fn_abi.ret);
+    let mut params: Vec<AbiParam> = ret_ptr.into_iter().collect();
+    let mut variadic_from = None;
+    for (i, arg) in fn_abi.args.iter().enumerate() {
+        if fn_abi.c_variadic && i == fn_abi.fixed_count as usize {
+            variadic_from = Some(params.len() as u16);
+        }
+        params.extend(arg_abi_params(tcx, arg));
+    }
+    Signature { params, returns, call_conv: Default::default(), variadic_from }
+}
+
+// --------------------------------------------------------------- prelude
+
+fn make_local_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, local: Local, layout: TyAndLayout<'tcx>, not_ssa: bool) -> CPlace<'tcx> {
+    if layout.is_unsized() {
+        fx.tcx.dcx().span_fatal(fx.mir.local_decls[local].source_info.span, "unsized locals are not supported");
+    }
+    if !not_ssa {
+        match layout.backend_repr {
+            BackendRepr::Scalar(_) => return CPlace::new_var(fx, layout),
+            BackendRepr::ScalarPair { .. } => return CPlace::new_var_pair(fx, layout),
+            _ => {}
+        }
+    }
+    CPlace::new_stack_slot(fx, layout)
+}
+
+fn cvalue_for_param<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    arg_abi: &ArgAbi<'tcx, Ty<'tcx>>,
+    params: &mut impl Iterator<Item = Value>,
+) -> Option<CValue<'tcx>> {
+    let n = arg_abi_params(fx.tcx, arg_abi).len();
+    let vals: SmallVec<[Value; 4]> = (0..n).map(|_| params.next().unwrap()).collect();
+    Some(match arg_abi.mode {
+        PassMode::Ignore => return None,
+        PassMode::Direct(_) => CValue::by_val(vals[0], arg_abi.layout),
+        PassMode::Pair(..) => CValue::by_val_pair(vals[0], vals[1], arg_abi.layout),
+        PassMode::Cast { ref cast, pad_i32_count } => {
+            from_casted_value(fx, &vals[pad_i32_count as usize..], arg_abi.layout, cast)
+        }
+        PassMode::Indirect { .. } => CValue::by_ref(Pointer::new(vals[0]), arg_abi.layout),
+        PassMode::IndirectUnsized { .. } => CValue::by_ref_unsized(Pointer::new(vals[0]), vals[1], arg_abi.layout),
+    })
+}
+
+pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, not_ssa: &IndexVec<Local, bool>) {
+    let block_params: Vec<Value> = fx.bcx.func.block_params(start_block).to_vec();
+    let mut params = block_params.into_iter();
+
+    let ret_layout = fx.fn_abi.ret.layout;
+    let ret_place = match fx.fn_abi.ret.mode {
+        PassMode::Indirect { .. } => CPlace::for_ptr(Pointer::new(params.next().unwrap()), ret_layout),
+        _ => make_local_place(fx, RETURN_PLACE, ret_layout, not_ssa[RETURN_PLACE]),
+    };
+    assert_eq!(fx.local_map.push(ret_place), RETURN_PLACE);
+
+    if fx.fn_abi.c_variadic {
+        fx.tcx.dcx().span_fatal(fx.mir.span, "defining C-variadic functions is not supported by rustc_codegen_forge");
+    }
+
+    enum ArgKind<'tcx> {
+        Normal(Option<CValue<'tcx>>),
+        Spread(Vec<Option<CValue<'tcx>>>),
+    }
+
+    let fn_abi = fx.fn_abi;
+    let mut arg_abis = fn_abi.args.iter();
+    let mut func_params = Vec::new();
+    for local in fx.mir.args_iter() {
+        let arg_ty = fx.monomorphize(fx.mir.local_decls[local].ty);
+        if Some(local) == fx.mir.spread_arg {
+            let ty::Tuple(tys) = arg_ty.kind() else { bug(format_args!("spread arg isn't a tuple")) };
+            let mut vals = Vec::new();
+            for _ in tys.iter() {
+                let arg_abi = arg_abis.next().unwrap();
+                vals.push(cvalue_for_param(fx, arg_abi, &mut params));
+            }
+            func_params.push((local, ArgKind::Spread(vals), arg_ty));
+        } else {
+            let arg_abi = arg_abis.next().unwrap();
+            let v = cvalue_for_param(fx, arg_abi, &mut params);
+            func_params.push((local, ArgKind::Normal(v), arg_ty));
+        }
+    }
+    if fx.instance.def.requires_caller_location(fx.tcx) {
+        let arg_abi = arg_abis.next().unwrap();
+        fx.caller_location = cvalue_for_param(fx, arg_abi, &mut params);
+    }
+    assert!(arg_abis.next().is_none(), "ArgAbi left behind");
+    assert!(params.next().is_none(), "param left behind");
+
+    for (local, kind, ty) in func_params {
+        // Arguments passed by reference: use the caller's storage directly.
+        if let ArgKind::Normal(Some(val)) = &kind
+            && let Some((addr, meta)) = val.try_to_ptr()
+        {
+            let place = match meta {
+                Some(meta) => CPlace::for_ptr_with_extra(addr, meta, val.layout()),
+                None => CPlace::for_ptr(addr, val.layout()),
+            };
+            assert_eq!(fx.local_map.push(place), local);
+            continue;
+        }
+        let layout = fx.layout_of(ty);
+        let place = make_local_place(fx, local, layout, not_ssa[local]);
+        assert_eq!(fx.local_map.push(place), local);
+        match kind {
+            ArgKind::Normal(Some(v)) => place.write_cvalue(fx, v),
+            ArgKind::Normal(None) => {}
+            ArgKind::Spread(vals) => {
+                for (i, v) in vals.into_iter().enumerate() {
+                    if let Some(v) = v {
+                        let fp = place.place_field(fx, FieldIdx::new(i));
+                        fp.write_cvalue(fx, v);
+                    }
+                }
+            }
+        }
+    }
+
+    for local in fx.mir.vars_and_temps_iter() {
+        let ty = fx.monomorphize(fx.mir.local_decls[local].ty);
+        let layout = fx.layout_of(ty);
+        let place = make_local_place(fx, local, layout, not_ssa[local]);
+        assert_eq!(fx.local_map.push(place), local);
+    }
+
+    let first = fx.get_block(mir::START_BLOCK);
+    fx.bcx.jump(first, &[]);
+}
+
+// ----------------------------------------------------- casts across the ABI
+
+fn to_casted_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, arg: CValue<'tcx>, cast: &CastTarget) -> SmallVec<[Value; 2]> {
+    let (ptr, meta) = arg.force_stack(fx);
+    assert!(meta.is_none());
+    let size = arg.layout().size.bytes();
+    cast_target_to_params(cast)
+        .into_iter()
+        .map(|(offset, ty)| {
+            let off = offset.bytes();
+            if off + ty.bytes() as u64 <= size || ty.is_float() {
+                ptr.offset_i64(fx, off as i64).load(fx, ty, MemFlags::default())
+            } else {
+                // The register extends past the value (e.g. [u8; 3] in an i32):
+                // assemble the available bytes so we never read out of bounds.
+                let mut acc = fx.bcx.iconst(ty, 0);
+                for b in 0..size.saturating_sub(off) {
+                    let byte = ptr.offset_i64(fx, (off + b) as i64).load(fx, Type::I8, MemFlags::default());
+                    let wide = fx.bcx.int_cast(byte, ty, false);
+                    let sh = fx.bcx.iconst(ty, (b * 8) as i64);
+                    let wide = fx.bcx.ishl(wide, sh);
+                    acc = fx.bcx.bor(acc, wide);
+                }
+                acc
+            }
+        })
+        .collect()
+}
+
+fn from_casted_value<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    vals: &[Value],
+    layout: TyAndLayout<'tcx>,
+    cast: &CastTarget,
+) -> CValue<'tcx> {
+    let params = cast_target_to_params(cast);
+    let abi_size: u64 = params.iter().map(|(o, t)| o.bytes() + t.bytes() as u64).max().unwrap_or(0);
+    let size = abi_size.max(layout.size.bytes()).next_multiple_of(layout.align.bytes().max(1));
+    let ptr = fx.create_stack_slot(size as u32, layout.align.bytes().max(8) as u32);
+    for ((offset, _), &v) in params.iter().zip(vals) {
+        ptr.offset_i64(fx, offset.bytes() as i64).store(fx, v, MemFlags::default());
+    }
+    CValue::by_ref(ptr, layout)
+}
+
+/// Values to pass for one argument.
+fn adjust_arg_for_abi<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    arg: CValue<'tcx>,
+    arg_abi: &ArgAbi<'tcx, Ty<'tcx>>,
+    is_owned: bool,
+) -> SmallVec<[Value; 2]> {
+    match arg_abi.mode {
+        PassMode::Ignore => smallvec![],
+        PassMode::Direct(_) => {
+            let v = arg.load_scalar(fx);
+            let want = arg_abi_params(fx.tcx, arg_abi)[0].ty;
+            smallvec![fx.bitcast_to(v, want)]
+        }
+        PassMode::Pair(..) => {
+            let (a, b) = arg.load_scalar_pair(fx);
+            smallvec![a, b]
+        }
+        PassMode::Cast { ref cast, pad_i32_count } => {
+            let mut v: SmallVec<[Value; 2]> = (0..pad_i32_count).map(|_| fx.bcx.iconst(Type::I32, 0)).collect();
+            v.extend(to_casted_value(fx, arg, cast));
+            v
+        }
+        PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
+            if is_owned {
+                match arg.force_stack(fx) {
+                    (ptr, None) => smallvec![ptr.get_addr(fx)],
+                    (ptr, Some(meta)) => smallvec![ptr.get_addr(fx), meta],
+                }
+            } else {
+                // The callee owns the argument storage: pass a copy.
+                let place = CPlace::new_stack_slot(fx, arg.layout());
+                place.write_cvalue(fx, arg);
+                smallvec![place.to_ptr().get_addr(fx)]
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- calls
+
+#[derive(Copy, Clone)]
+enum CallTarget {
+    Direct(forge_ir::FuncId),
+    Indirect(Value),
+}
+
+fn emit_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    target: CallTarget,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    args: &[Value],
+) -> SmallVec<[Value; 2]> {
+    let inst = match target {
+        CallTarget::Direct(id) if !fn_abi.c_variadic => {
+            let rets: SmallVec<[Type; 2]> = fx.mcx.module.decls.func(id).sig.returns.iter().map(|r| r.ty).collect();
+            fx.bcx.call(id, args, &rets)
+        }
+        CallTarget::Direct(id) => {
+            let sig = sig_from_fn_abi(fx.tcx, fn_abi);
+            let sig = fx.bcx.func.import_signature(sig);
+            let addr = fx.symbol_addr(IrSym::Func(id));
+            fx.bcx.call_indirect(sig, addr, args)
+        }
+        CallTarget::Indirect(callee) => {
+            let sig = sig_from_fn_abi(fx.tcx, fn_abi);
+            let sig = fx.bcx.func.import_signature(sig);
+            fx.bcx.call_indirect(sig, callee, args)
+        }
+    };
+    fx.bcx.func.inst_results(inst).collect()
+}
+
+/// Calls `f` with the sret pointer (if any), then stores the call results into `ret_place`.
+fn with_call_return_arg<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    ret_abi: &ArgAbi<'tcx, Ty<'tcx>>,
+    ret_place: CPlace<'tcx>,
+    f: impl FnOnce(&mut FunctionCx<'_, '_, 'tcx>, Option<Value>) -> SmallVec<[Value; 2]>,
+) {
+    let (tmp_place, ret_ptr) = match ret_abi.mode {
+        PassMode::Indirect { .. } => match ret_place.try_to_ptr() {
+            Some(p) => (None, Some(p.get_addr(fx))),
+            None => {
+                let place = CPlace::new_stack_slot(fx, ret_abi.layout);
+                let a = place.to_ptr().get_addr(fx);
+                (Some(place), Some(a))
+            }
+        },
+        _ => (None, None),
+    };
+    let results = f(fx, ret_ptr);
+    match ret_abi.mode {
+        PassMode::Ignore => {}
+        PassMode::Direct(_) => ret_place.write_cvalue(fx, CValue::by_val(results[0], ret_abi.layout)),
+        PassMode::Pair(..) => ret_place.write_cvalue(fx, CValue::by_val_pair(results[0], results[1], ret_abi.layout)),
+        PassMode::Cast { ref cast, .. } => {
+            let v = from_casted_value(fx, &results, ret_place.layout(), cast);
+            ret_place.write_cvalue(fx, v);
+        }
+        PassMode::Indirect { .. } => {
+            if let Some(tmp) = tmp_place {
+                let v = tmp.to_cvalue(fx);
+                ret_place.write_cvalue(fx, v);
+            }
+        }
+        PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return")),
+    }
+}
+
+pub(crate) fn codegen_terminator_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    source_info: mir::SourceInfo,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    destination: Place<'tcx>,
+    target: Option<BasicBlock>,
+) {
+    let target = target.map(|t| fx.get_block(t));
+    codegen_terminator_call_to_block(fx, source_info, func, args, destination, target)
+}
+
+pub(crate) fn codegen_terminator_call_to_block<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    source_info: mir::SourceInfo,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    destination: Place<'tcx>,
+    target: Option<Block>,
+) {
+    let func = codegen_operand(fx, func);
+    let fn_sig = func.layout().ty.fn_sig(fx.tcx);
+    let ret_place = codegen_place(fx, destination);
+
+    let instance = if let ty::FnDef(def_id, fn_args) = *func.layout().ty.kind() {
+        let instance =
+            Instance::expect_resolve(fx.tcx, fx.typing_env(), def_id, fn_args.no_bound_vars().unwrap(), source_info.span);
+        if rustc_codegen_ssa::base::is_call_from_compiler_builtins_to_upstream_monomorphization(fx.tcx, instance) {
+            fx.bcx.trap(2);
+            return;
+        }
+        match instance.def {
+            InstanceKind::Intrinsic(_) => {
+                match crate::intrinsics::codegen_intrinsic_call(fx, instance, args, ret_place, target, source_info) {
+                    Ok(()) => return,
+                    Err(instance) => Some(instance),
+                }
+            }
+            InstanceKind::LlvmIntrinsic(_) => {
+                let name = fx.tcx.symbol_name(instance).name;
+                fx.tcx.dcx().span_fatal(
+                    source_info.span,
+                    format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"),
+                );
+            }
+            InstanceKind::Shim(ShimKind::DropGlue(_, None)) => {
+                match target {
+                    Some(t) => fx.bcx.jump(t, &[]),
+                    None => fx.bcx.trap(1),
+                }
+                return;
+            }
+            _ => Some(instance),
+        }
+    } else {
+        None
+    };
+
+    let extra_args = &args[fn_sig.inputs().skip_binder().len()..];
+    let extra_args = fx
+        .tcx
+        .mk_type_list_from_iter(extra_args.iter().map(|a| fx.monomorphize(a.node.ty(fx.mir, fx.tcx))));
+    let fn_abi = match instance {
+        Some(inst) => fx.fn_abi_of_instance(inst, extra_args),
+        None => fx.fn_abi_of_fn_ptr(fn_sig, extra_args),
+    };
+
+    let is_cold = fn_sig.abi() == ExternAbi::RustCold
+        || instance.is_some_and(|i| fx.tcx.codegen_instance_attrs(i.def).flags.contains(CodegenFnAttrFlags::COLD));
+    if is_cold {
+        let b = fx.bcx.current_block().unwrap();
+        fx.bcx.set_cold(b);
+    }
+
+    // Untuple the "rust-call" argument pack.
+    struct CallArg<'tcx> {
+        value: CValue<'tcx>,
+        is_owned: bool,
+    }
+    let mut call_args: Vec<CallArg<'tcx>> = if fn_sig.abi() == ExternAbi::RustCall {
+        let (self_arg, pack) = match args {
+            [pack] => (None, pack),
+            [self_arg, pack] => (Some(self_arg), pack),
+            _ => bug(format_args!("rust-call abi requires one or two arguments")),
+        };
+        let mut v = Vec::new();
+        if let Some(s) = self_arg {
+            v.push(CallArg { value: codegen_operand(fx, &s.node), is_owned: matches!(s.node, Operand::Move(_)) });
+        }
+        let pack_v = codegen_operand(fx, &pack.node);
+        let ty::Tuple(tys) = pack_v.layout().ty.kind() else { bug(format_args!("rust-call pack isn't a tuple")) };
+        for i in 0..tys.len() {
+            v.push(CallArg { value: pack_v.value_field(fx, FieldIdx::new(i)), is_owned: matches!(pack.node, Operand::Move(_)) });
+        }
+        v
+    } else {
+        args.iter()
+            .map(|a| CallArg { value: codegen_operand(fx, &a.node), is_owned: matches!(a.node, Operand::Move(_)) })
+            .collect()
+    };
+
+    if instance.is_some_and(|i| i.def.requires_caller_location(fx.tcx)) {
+        let loc = fx.get_caller_location(source_info);
+        call_args.push(CallArg { value: loc, is_owned: false });
+    }
+    assert_eq!(fn_abi.args.len(), call_args.len(), "argument count mismatch for {:?}", instance);
+
+    let (call_target, first_arg_override) = match instance {
+        Some(Instance { def: InstanceKind::Virtual(_, idx), .. }) => {
+            let (ptr, method) = get_ptr_and_method_ref(fx, call_args[0].value, idx);
+            (CallTarget::Indirect(method), Some(ptr.get_addr(fx)))
+        }
+        Some(instance) => (CallTarget::Direct(fx.mcx.get_func(instance)), None),
+        None => {
+            let f = func.load_scalar(fx);
+            (CallTarget::Indirect(f), None)
+        }
+    };
+
+    with_call_return_arg(fx, &fn_abi.ret, ret_place, |fx, ret_ptr| {
+        let mut vals: Vec<Value> = ret_ptr.into_iter().collect();
+        vals.extend(first_arg_override);
+        let skip = usize::from(first_arg_override.is_some());
+        for (i, a) in call_args.into_iter().enumerate().skip(skip) {
+            vals.extend(adjust_arg_for_abi(fx, a.value, &fn_abi.args[i], a.is_owned));
+        }
+        if fn_abi.c_variadic && fn_abi.conv != CanonAbi::C {
+            fx.tcx.dcx().span_fatal(source_info.span, "variadic call for non-C ABI");
+        }
+        emit_call(fx, call_target, fn_abi, &vals)
+    });
+
+    match target {
+        Some(t) => fx.bcx.jump(t, &[]),
+        None => fx.bcx.trap(1),
+    }
+}
+
+/// Splits a `dyn Trait` receiver into `(data pointer, method pointer)`.
+fn get_ptr_and_method_ref<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, mut arg: CValue<'tcx>, idx: usize) -> (Pointer, Value) {
+    if let BackendRepr::Scalar(_) = arg.layout().backend_repr {
+        while !arg.layout().ty.is_raw_ptr() && !arg.layout().ty.is_ref() {
+            let (idx, _) = arg.layout().non_1zst_field(fx).expect("DispatchFromDyn type with more than one field");
+            arg = arg.value_field(fx, idx);
+        }
+    }
+    let (ptr, vtable) = if let BackendRepr::ScalarPair { .. } = arg.layout().backend_repr {
+        let (p, v) = arg.load_scalar_pair(fx);
+        (Pointer::new(p), v)
+    } else {
+        let (p, v) = arg.try_to_ptr().unwrap();
+        (p, v.unwrap())
+    };
+    let method = crate::base::vtable_entry(fx, vtable, idx);
+    (ptr, method)
+}
+
+pub(crate) fn codegen_drop<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    source_info: mir::SourceInfo,
+    drop_place: CPlace<'tcx>,
+    target: BasicBlock,
+) {
+    let ty = drop_place.layout().ty;
+    let drop_instance = Instance::resolve_drop_glue(fx.tcx, ty);
+    let ret_block = fx.get_block(target);
+    if let InstanceKind::Shim(ShimKind::DropGlue(_, None)) = drop_instance.def {
+        fx.bcx.jump(ret_block, &[]);
+        return;
+    }
+    match ty.kind() {
+        ty::Dynamic(..) => {
+            let (ptr, vtable) = drop_place.to_ptr_unsized();
+            let ptr = ptr.get_addr(fx);
+            let drop_fn = crate::base::vtable_entry(fx, vtable, ty::COMMON_VTABLE_ENTRIES_DROPINPLACE);
+            let is_null = fx.bcx.icmp_imm(IntCC::Eq, drop_fn, 0);
+            let cont = fx.bcx.create_block();
+            fx.bcx.brif(is_null, ret_block, &[], cont, &[]);
+            fx.bcx.switch_to_block(cont);
+            fx.bcx.seal_block(cont);
+            let virtual_drop =
+                Instance { def: InstanceKind::Virtual(drop_instance.def_id(), 0), args: drop_instance.args };
+            let fn_abi = fx.fn_abi_of_instance(virtual_drop, ty::List::empty());
+            emit_call(fx, CallTarget::Indirect(drop_fn), fn_abi, &[ptr]);
+            fx.bcx.jump(ret_block, &[]);
+        }
+        _ => {
+            let fn_abi = fx.fn_abi_of_instance(drop_instance, ty::List::empty());
+            let arg_value = drop_place.place_ref(fx, fx.layout_of(Ty::new_mut_ref(fx.tcx, fx.tcx.lifetimes.re_erased, ty)));
+            let mut args: Vec<Value> = adjust_arg_for_abi(fx, arg_value, &fn_abi.args[0], true).into_vec();
+            if drop_instance.def.requires_caller_location(fx.tcx) {
+                let loc = fx.get_caller_location(source_info);
+                args.extend(adjust_arg_for_abi(fx, loc, &fn_abi.args[1], false));
+            }
+            let id = fx.mcx.get_func(drop_instance);
+            emit_call(fx, CallTarget::Direct(id), fn_abi, &args);
+            fx.bcx.jump(ret_block, &[]);
+        }
+    }
+}
+
+pub(crate) fn codegen_return(fx: &mut FunctionCx<'_, '_, '_>) {
+    let fn_abi = fx.fn_abi;
+    match fn_abi.ret.mode {
+        PassMode::Ignore | PassMode::Indirect { .. } => fx.bcx.ret(&[]),
+        PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return")),
+        PassMode::Direct(_) => {
+            let place = fx.get_local_place(RETURN_PLACE);
+            let v = place.to_cvalue(fx).load_scalar(fx);
+            let want = fx.bcx.func.sig.returns[0].ty;
+            let v = fx.bitcast_to(v, want);
+            fx.bcx.ret(&[v]);
+        }
+        PassMode::Pair(..) => {
+            let place = fx.get_local_place(RETURN_PLACE);
+            let (a, b) = place.to_cvalue(fx).load_scalar_pair(fx);
+            fx.bcx.ret(&[a, b]);
+        }
+        PassMode::Cast { ref cast, .. } => {
+            let place = fx.get_local_place(RETURN_PLACE);
+            let v = place.to_cvalue(fx);
+            let vals = to_casted_value(fx, v, cast);
+            fx.bcx.ret(&vals);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn instance_is_cold(tcx: TyCtxt<'_>, instance: Instance<'_>) -> bool {
+    tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::COLD)
+}
+
+#[allow(dead_code)]
+fn _assert_layout_helpers<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, t: Ty<'tcx>) -> TyAndLayout<'tcx> {
+    fx.layout_of(t)
+}

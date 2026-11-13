@@ -1,0 +1,555 @@
+//! Compiler intrinsics. Anything not handled here falls back to the
+//! intrinsic's Rust fallback body (returned as `Err(instance)`).
+
+use forge_ir::{
+    AtomicOrdering, AtomicRmwOp, BinaryOp, Block, IntCC, MemFlags, MemOpKind, Type, UnaryOp, Value,
+};
+use rustc_abi::{BackendRepr, Size};
+use rustc_middle::mir::{self, BinOp, Operand};
+use rustc_middle::ty::layout::{LayoutOf, ValidityRequirement};
+use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
+use rustc_middle::ty::{self, Instance};
+use rustc_middle::ty::layout::HasTypingEnv;
+use rustc_span::{Spanned, sym};
+
+use crate::base::{FunctionCx, codegen_operand, type_sign};
+use crate::place::{CPlace, CValue, Pointer};
+
+macro_rules! args {
+    ($fx:expr, $args:expr => ($($arg:ident),*)) => {
+        #[allow(unused_parens)]
+        let ($($arg),*) = if let [$($arg),*] = $args {
+            ($(codegen_operand($fx, &($arg).node)),*)
+        } else {
+            panic!("wrong intrinsic argument count")
+        };
+    };
+}
+
+pub(crate) fn codegen_intrinsic_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    instance: Instance<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    target: Option<Block>,
+    source_info: mir::SourceInfo,
+) -> Result<(), Instance<'tcx>> {
+    let intrinsic = fx.tcx.item_name(instance.def_id());
+    let generic_args = instance.args;
+    let usize_layout = fx.layout_of(fx.tcx.types.usize);
+    let name = intrinsic.as_str();
+
+    if name.starts_with("simd_") {
+        fx.tcx.dcx().span_fatal(source_info.span, format!("SIMD intrinsic `{name}` is not supported by rustc_codegen_forge yet"));
+    }
+
+    // Float math lowered to IR ops or libm calls.
+    if let Some(v) = codegen_float_intrinsic(fx, name, args) {
+        let v = CValue::by_val(v, ret.layout());
+        ret.write_cvalue(fx, v);
+        finish(fx, target);
+        return Ok(());
+    }
+
+    match intrinsic {
+        sym::abort_immediate => {
+            let b = fx.bcx.current_block().unwrap();
+            fx.bcx.set_cold(b);
+            fx.bcx.trap(2);
+            return Ok(());
+        }
+        sym::breakpoint => {
+            fx.bcx.trap(3);
+            return Ok(());
+        }
+        sym::cold_path => {
+            let b = fx.bcx.current_block().unwrap();
+            fx.bcx.set_cold(b);
+        }
+        sym::copy => {
+            args!(fx, args => (src, dst, count));
+            let elem = fx.layout_of(generic_args.type_at(0)).size.bytes();
+            let (s, d, c) = (src.load_scalar(fx), dst.load_scalar(fx), count.load_scalar(fx));
+            let bytes = fx.bcx.imul_imm(c, elem as i64);
+            fx.bcx.memop(MemOpKind::Move, d, s, bytes);
+        }
+        sym::volatile_copy_memory | sym::volatile_copy_nonoverlapping_memory => {
+            args!(fx, args => (dst, src, count));
+            let elem = fx.layout_of(generic_args.type_at(0)).size.bytes();
+            let (d, s, c) = (dst.load_scalar(fx), src.load_scalar(fx), count.load_scalar(fx));
+            let bytes = fx.bcx.imul_imm(c, elem as i64);
+            let kind = if intrinsic == sym::volatile_copy_memory { MemOpKind::Move } else { MemOpKind::Copy };
+            fx.bcx.memop(kind, d, s, bytes);
+        }
+        sym::write_bytes | sym::volatile_set_memory => {
+            args!(fx, args => (dst, val, count));
+            let pointee = dst.layout().ty.builtin_deref(true).unwrap();
+            let elem = fx.layout_of(pointee).size.bytes();
+            let v = val.load_scalar(fx);
+            let c = count.load_scalar(fx);
+            let bytes = fx.bcx.imul_imm(c, elem as i64);
+            let d = dst.load_scalar(fx);
+            fx.bcx.memop(MemOpKind::Set, d, v, bytes);
+        }
+        sym::size_of_val | sym::align_of_val => {
+            args!(fx, args => (ptr));
+            let layout = fx.layout_of(generic_args.type_at(0));
+            let meta =
+                if let BackendRepr::ScalarPair { .. } = ptr.layout().backend_repr { Some(ptr.load_scalar_pair(fx).1) } else { None };
+            let (size, align) = crate::base::size_and_align_of(fx, layout, meta);
+            let v = if intrinsic == sym::size_of_val { size } else { align };
+            ret.write_cvalue(fx, CValue::by_val(v, usize_layout));
+        }
+        sym::vtable_size | sym::vtable_align => {
+            args!(fx, args => (vtable));
+            let vt = vtable.load_scalar(fx);
+            let idx = if intrinsic == sym::vtable_size { ty::COMMON_VTABLE_ENTRIES_SIZE } else { ty::COMMON_VTABLE_ENTRIES_ALIGN };
+            let v = crate::base::vtable_entry(fx, vt, idx);
+            ret.write_cvalue(fx, CValue::by_val(v, usize_layout));
+        }
+        sym::exact_div => {
+            args!(fx, args => (x, y));
+            let r = crate::num::codegen_int_binop(fx, BinOp::Div, x, y);
+            ret.write_cvalue(fx, r);
+        }
+        sym::integer_max | sym::integer_min if ret.layout().size <= Size::from_bits(64) => {
+            args!(fx, args => (lhs, rhs));
+            let signed = type_sign(lhs.layout().ty);
+            let (a, b) = (lhs.load_scalar(fx), rhs.load_scalar(fx));
+            let op = match (intrinsic == sym::integer_max, signed) {
+                (true, false) => BinaryOp::Umax,
+                (true, true) => BinaryOp::Smax,
+                (false, false) => BinaryOp::Umin,
+                (false, true) => BinaryOp::Smin,
+            };
+            let v = fx.bcx.binary(op, a, b);
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        }
+        sym::saturating_add | sym::saturating_sub => {
+            args!(fx, args => (lhs, rhs));
+            let op = if intrinsic == sym::saturating_add { BinOp::Add } else { BinOp::Sub };
+            let r = crate::num::codegen_saturating_int_binop(fx, op, lhs, rhs);
+            ret.write_cvalue(fx, r);
+        }
+        sym::rotate_left | sym::rotate_right => {
+            args!(fx, args => (x, y));
+            let layout = x.layout();
+            let xv = x.load_scalar(fx);
+            let ty = fx.bcx.ty(xv);
+            let yv = y.load_scalar(fx);
+            let yv = fx.bcx.int_cast(yv, ty, false);
+            let op = if intrinsic == sym::rotate_left { BinaryOp::Rotl } else { BinaryOp::Rotr };
+            let v = fx.bcx.binary(op, xv, yv);
+            ret.write_cvalue(fx, CValue::by_val(v, layout));
+        }
+        sym::arith_offset => {
+            args!(fx, args => (base, offset));
+            let pointee = base.layout().ty.builtin_deref(true).unwrap();
+            let size = fx.layout_of(pointee).size.bytes() as i64;
+            let off = offset.load_scalar(fx);
+            let d = fx.bcx.imul_imm(off, size);
+            let b = base.load_scalar(fx);
+            let v = fx.bcx.iadd(b, d);
+            ret.write_cvalue(fx, CValue::by_val(v, base.layout()));
+        }
+        sym::ptr_mask => {
+            args!(fx, args => (ptr, mask));
+            let layout = ptr.layout();
+            let (p, m) = (ptr.load_scalar(fx), mask.load_scalar(fx));
+            let v = fx.bcx.band(p, m);
+            ret.write_cvalue(fx, CValue::by_val(v, layout));
+        }
+        sym::ctlz | sym::ctlz_nonzero | sym::cttz | sym::cttz_nonzero | sym::ctpop => {
+            args!(fx, args => (arg));
+            let v = arg.load_scalar(fx);
+            let ty = fx.bcx.ty(v);
+            let op = match intrinsic {
+                sym::ctlz | sym::ctlz_nonzero => UnaryOp::Clz,
+                sym::cttz | sym::cttz_nonzero => UnaryOp::Ctz,
+                _ => UnaryOp::Popcnt,
+            };
+            let r = fx.bcx.unary(op, ty, v);
+            let r = fx.bcx.int_cast(r, Type::I32, false);
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        sym::bitreverse | sym::bswap => {
+            args!(fx, args => (arg));
+            let v = arg.load_scalar(fx);
+            let ty = fx.bcx.ty(v);
+            let r = if intrinsic == sym::bswap && ty == Type::I8 {
+                v
+            } else {
+                fx.bcx.unary(if intrinsic == sym::bswap { UnaryOp::Bswap } else { UnaryOp::Bitrev }, ty, v)
+            };
+            ret.write_cvalue(fx, CValue::by_val(r, arg.layout()));
+        }
+        sym::assert_inhabited | sym::assert_zero_valid | sym::assert_mem_uninitialized_valid => {
+            let ty = generic_args.type_at(0);
+            if let Some(req) = ValidityRequirement::from_intrinsic(intrinsic) {
+                let ok = fx
+                    .tcx
+                    .check_validity_requirement((req, fx.typing_env().as_query_input(ty)))
+                    .expect("layout during codegen");
+                if !ok {
+                    let layout = fx.layout_of(ty);
+                    let msg = with_no_visible_paths!({
+                        with_no_trimmed_paths!({
+                            if layout.is_uninhabited() {
+                                format!("attempted to instantiate uninhabited type `{ty}`")
+                            } else if intrinsic == sym::assert_zero_valid {
+                                format!("attempted to zero-initialize type `{ty}`, which is invalid")
+                            } else {
+                                format!("attempted to leave type `{ty}` uninitialized, which is invalid")
+                            }
+                        })
+                    });
+                    crate::base::codegen_panic_nounwind(fx, &msg, source_info.span);
+                    return Ok(());
+                }
+            }
+        }
+        sym::volatile_load | sym::unaligned_volatile_load => {
+            args!(fx, args => (ptr));
+            let inner = fx.layout_of(ptr.layout().ty.builtin_deref(true).unwrap());
+            let p = ptr.load_scalar(fx);
+            match inner.backend_repr {
+                BackendRepr::Scalar(s) => {
+                    let ty = fx.scalar_ty(s);
+                    let v = fx.bcx.load(ty, MemFlags::VOLATILE, p, 0);
+                    ret.write_cvalue(fx, CValue::by_val(v, inner));
+                }
+                _ => {
+                    let v = CValue::by_ref(Pointer::new(p), inner);
+                    ret.write_cvalue(fx, v);
+                }
+            }
+        }
+        sym::volatile_store | sym::unaligned_volatile_store | sym::nontemporal_store => {
+            args!(fx, args => (ptr, val));
+            let p = ptr.load_scalar(fx);
+            match val.layout().backend_repr {
+                BackendRepr::Scalar(_) => {
+                    let v = val.load_scalar(fx);
+                    fx.bcx.store(MemFlags::VOLATILE, v, p, 0);
+                }
+                _ => {
+                    let dest = CPlace::for_ptr(Pointer::new(p), val.layout());
+                    dest.write_cvalue(fx, val);
+                }
+            }
+        }
+        sym::ptr_offset_from | sym::ptr_offset_from_unsigned => {
+            args!(fx, args => (ptr, base));
+            let (p, b) = (ptr.load_scalar(fx), base.load_scalar(fx));
+            let size = fx.layout_of(generic_args.type_at(0)).size.bytes() as i64;
+            let diff = fx.bcx.isub(p, b);
+            let c = fx.bcx.iconst(Type::PTR, size);
+            let (v, layout) = if intrinsic == sym::ptr_offset_from_unsigned {
+                (if size == 1 { diff } else { fx.bcx.binary(BinaryOp::Udiv, diff, c) }, usize_layout)
+            } else {
+                (if size == 1 { diff } else { fx.bcx.binary(BinaryOp::Sdiv, diff, c) }, fx.layout_of(fx.tcx.types.isize))
+            };
+            ret.write_cvalue(fx, CValue::by_val(v, layout));
+        }
+        sym::caller_location => {
+            let loc = fx.get_caller_location(source_info);
+            ret.write_cvalue(fx, loc);
+        }
+        _ if name.starts_with("atomic_fence") || name.starts_with("atomic_singlethreadfence") => {
+            fx.bcx.fence(AtomicOrdering::SeqCst);
+        }
+        sym::atomic_load => {
+            args!(fx, args => (ptr));
+            let p = ptr.load_scalar(fx);
+            let layout = fx.layout_of(generic_args.type_at(0));
+            let ty = atomic_ty(fx, layout, source_info);
+            let v = fx.bcx.atomic_load(ty, AtomicOrdering::SeqCst, p);
+            ret.write_cvalue(fx, CValue::by_val(v, layout));
+        }
+        sym::atomic_store => {
+            args!(fx, args => (ptr, val));
+            let p = ptr.load_scalar(fx);
+            atomic_ty(fx, val.layout(), source_info);
+            let v = val.load_scalar(fx);
+            fx.bcx.atomic_store(AtomicOrdering::SeqCst, v, p);
+        }
+        sym::atomic_xchg
+        | sym::atomic_xadd
+        | sym::atomic_xsub
+        | sym::atomic_and
+        | sym::atomic_nand
+        | sym::atomic_or
+        | sym::atomic_xor
+        | sym::atomic_max
+        | sym::atomic_min
+        | sym::atomic_umax
+        | sym::atomic_umin => {
+            args!(fx, args => (ptr, val));
+            let p = ptr.load_scalar(fx);
+            let layout = val.layout();
+            atomic_ty(fx, layout, source_info);
+            let v = val.load_scalar(fx);
+            let op = match intrinsic {
+                sym::atomic_xchg => AtomicRmwOp::Xchg,
+                sym::atomic_xadd => AtomicRmwOp::Add,
+                sym::atomic_xsub => AtomicRmwOp::Sub,
+                sym::atomic_and => AtomicRmwOp::And,
+                sym::atomic_nand => AtomicRmwOp::Nand,
+                sym::atomic_or => AtomicRmwOp::Or,
+                sym::atomic_xor => AtomicRmwOp::Xor,
+                sym::atomic_max => AtomicRmwOp::Smax,
+                sym::atomic_min => AtomicRmwOp::Smin,
+                sym::atomic_umax => AtomicRmwOp::Umax,
+                _ => AtomicRmwOp::Umin,
+            };
+            let old = fx.bcx.atomic_rmw(op, AtomicOrdering::SeqCst, p, v);
+            ret.write_cvalue(fx, CValue::by_val(old, layout));
+        }
+        sym::atomic_cxchg | sym::atomic_cxchgweak => {
+            args!(fx, args => (ptr, test_old, new));
+            let p = ptr.load_scalar(fx);
+            atomic_ty(fx, new.layout(), source_info);
+            let t = test_old.load_scalar(fx);
+            let n = new.load_scalar(fx);
+            let old = fx.bcx.atomic_cas(AtomicOrdering::SeqCst, p, t, n);
+            let eq = fx.bcx.icmp(IntCC::Eq, old, t);
+            ret.write_cvalue(fx, CValue::by_val_pair(old, eq, ret.layout()));
+        }
+        sym::fadd_fast
+        | sym::fsub_fast
+        | sym::fmul_fast
+        | sym::fdiv_fast
+        | sym::frem_fast
+        | sym::fadd_algebraic
+        | sym::fsub_algebraic
+        | sym::fmul_algebraic
+        | sym::fdiv_algebraic
+        | sym::frem_algebraic => {
+            args!(fx, args => (x, y));
+            let op = match intrinsic {
+                sym::fadd_fast | sym::fadd_algebraic => BinOp::Add,
+                sym::fsub_fast | sym::fsub_algebraic => BinOp::Sub,
+                sym::fmul_fast | sym::fmul_algebraic => BinOp::Mul,
+                sym::fdiv_fast | sym::fdiv_algebraic => BinOp::Div,
+                _ => BinOp::Rem,
+            };
+            let r = crate::num::codegen_float_binop(fx, op, x, y);
+            ret.write_cvalue(fx, r);
+        }
+        sym::float_to_int_unchecked => {
+            args!(fx, args => (f));
+            let v = f.load_scalar(fx);
+            let to = match ret.layout().backend_repr {
+                BackendRepr::Scalar(s) => fx.scalar_ty(s),
+                _ => unreachable!(),
+            };
+            let r = crate::num::int_or_float_cast(fx, v, false, to, type_sign(ret.layout().ty));
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        sym::raw_eq => {
+            args!(fx, args => (lhs, rhs));
+            let (l, r) = (lhs.load_scalar(fx), rhs.load_scalar(fx));
+            let size = fx.layout_of(generic_args.type_at(0)).size;
+            let v = if size == Size::ZERO {
+                fx.bcx.iconst(Type::I8, 1)
+            } else if let Some(t) = Type::int(size.bits() as u32).filter(|t| *t != Type::I128) {
+                let a = fx.bcx.load(t, MemFlags::NOTRAP, l, 0);
+                let b = fx.bcx.load(t, MemFlags::NOTRAP, r, 0);
+                fx.bcx.icmp(IntCC::Eq, a, b)
+            } else {
+                let n = fx.bcx.iconst(Type::PTR, size.bytes() as i64);
+                let c = fx.lib_call("memcmp", &[Type::PTR, Type::PTR, Type::PTR], &[Type::I32], &[l, r, n])[0];
+                fx.bcx.icmp_imm(IntCC::Eq, c, 0)
+            };
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        }
+        sym::compare_bytes => {
+            args!(fx, args => (lhs, rhs, n));
+            let (l, r, n) = (lhs.load_scalar(fx), rhs.load_scalar(fx), n.load_scalar(fx));
+            let c = fx.lib_call("memcmp", &[Type::PTR, Type::PTR, Type::PTR], &[Type::I32], &[l, r, n])[0];
+            ret.write_cvalue(fx, CValue::by_val(c, ret.layout()));
+        }
+        sym::black_box => {
+            args!(fx, args => (a));
+            // Optimization barrier: round-trip through a volatile stack slot.
+            let layout = a.layout();
+            if layout.is_zst() {
+                ret.write_cvalue(fx, a);
+            } else {
+                let tmp = CPlace::new_stack_slot(fx, layout);
+                tmp.write_cvalue(fx, a);
+                let v = escape_and_reload(fx, tmp, layout);
+                ret.write_cvalue(fx, v);
+            }
+        }
+        sym::catch_unwind => {
+            // Unwinding is not supported: just call `f(data)` and report "no panic".
+            args!(fx, args => (f, data, _catch_fn));
+            let f = f.load_scalar(fx);
+            let data = data.load_scalar(fx);
+            let sig = forge_ir::Signature::new(&[Type::PTR], &[]);
+            let sig = fx.bcx.func.import_signature(sig);
+            fx.bcx.call_indirect(sig, f, &[data]);
+            let z = fx.bcx.iconst(Type::I32, 0);
+            let z = match ret.layout().backend_repr {
+                BackendRepr::Scalar(s) => {
+                    let t = fx.scalar_ty(s);
+                    fx.bcx.int_cast(z, t, false)
+                }
+                _ => z,
+            };
+            ret.write_cvalue(fx, CValue::by_val(z, ret.layout()));
+        }
+        sym::va_arg | sym::va_copy | sym::va_end => {
+            fx.tcx.dcx().span_fatal(source_info.span, "C-variadic functions are not supported by rustc_codegen_forge");
+        }
+        _ => {
+            let def = fx.tcx.intrinsic(instance.def_id()).unwrap();
+            if def.must_be_overridden {
+                fx.tcx.dcx().span_fatal(
+                    source_info.span,
+                    format!("intrinsic `{}` is not supported by rustc_codegen_forge yet", def.name),
+                );
+            }
+            return Err(Instance::new_raw(instance.def_id(), instance.args));
+        }
+    }
+    finish(fx, target);
+    Ok(())
+}
+
+fn finish(fx: &mut FunctionCx<'_, '_, '_>, target: Option<Block>) {
+    match target {
+        Some(t) => fx.bcx.jump(t, &[]),
+        None => fx.bcx.trap(1),
+    }
+}
+
+/// Reads `tmp` back through a volatile load so its contents are opaque.
+fn escape_and_reload<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    tmp: CPlace<'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> CValue<'tcx> {
+    let ptr = tmp.to_ptr();
+    match layout.backend_repr {
+        BackendRepr::Scalar(s) => {
+            let ty = fx.scalar_ty(s);
+            let a = ptr.get_addr(fx);
+            let v = fx.bcx.load(ty, MemFlags::VOLATILE, a, 0);
+            CValue::by_val(v, layout)
+        }
+        BackendRepr::ScalarPair { a, b, b_offset } => {
+            let (ta, tb) = (fx.scalar_ty(a), fx.scalar_ty(b));
+            let p = ptr.get_addr(fx);
+            let va = fx.bcx.load(ta, MemFlags::VOLATILE, p, 0);
+            let vb = fx.bcx.load(tb, MemFlags::VOLATILE, p, b_offset.bytes() as i32);
+            CValue::by_val_pair(va, vb, layout)
+        }
+        _ => CValue::by_ref(ptr, layout),
+    }
+}
+
+fn atomic_ty<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    source_info: mir::SourceInfo,
+) -> Type {
+    match layout.backend_repr {
+        BackendRepr::Scalar(s) => {
+            let t = fx.scalar_ty(s);
+            if t == Type::I128 || t.is_float() {
+                fx.tcx.dcx().span_fatal(source_info.span, "128-bit and float atomics are not supported by rustc_codegen_forge");
+            }
+            t
+        }
+        _ => fx.tcx.dcx().span_fatal(source_info.span, "unsupported atomic type"),
+    }
+}
+
+/// Float intrinsics; returns `None` if `name` isn't one of them.
+fn codegen_float_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    name: &str,
+    args: &[Spanned<Operand<'tcx>>],
+) -> Option<Value> {
+    const GENERIC: &[&str] = &["fabs", "exp", "exp2", "log", "log2", "log10", "sin", "cos"];
+    let (base, ty) = if GENERIC.contains(&name) {
+        let l = codegen_operand(fx, &args[0].node).layout();
+        let t = match l.backend_repr {
+            BackendRepr::Scalar(s) => fx.scalar_ty(s),
+            _ => return None,
+        };
+        if !t.is_float() {
+            return None;
+        }
+        (name, t)
+    } else if let Some(b) = name.strip_suffix("f32") {
+        (b, Type::F32)
+    } else if let Some(b) = name.strip_suffix("f64") {
+        (b, Type::F64)
+    } else {
+        return None;
+    };
+    let base = base.trim_end_matches('_');
+    let f32 = ty == Type::F32;
+    let unary = |fx: &mut FunctionCx<'_, '_, 'tcx>, op: UnaryOp| -> Value {
+        let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+        fx.bcx.unary(op, ty, a)
+    };
+    let libcall = |fx: &mut FunctionCx<'_, '_, 'tcx>, n32: &str, n64: &str, nargs: usize| -> Value {
+        let vals: Vec<Value> = args[..nargs].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+        let tys = vec![ty; nargs];
+        fx.lib_call(if f32 { n32 } else { n64 }, &tys, &[ty], &vals)[0]
+    };
+    Some(match base {
+        "sqrt" => unary(fx, UnaryOp::Sqrt),
+        "floor" => unary(fx, UnaryOp::Floor),
+        "ceil" => unary(fx, UnaryOp::Ceil),
+        "trunc" => unary(fx, UnaryOp::FTrunc),
+        "round" => unary(fx, UnaryOp::Round),
+        "round_ties_even" | "rint" | "nearbyint" => unary(fx, UnaryOp::Nearest),
+        "fabs" => unary(fx, UnaryOp::Fabs),
+        "copysign" => {
+            let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
+            fx.bcx.binary(BinaryOp::Fcopysign, a, b)
+        }
+        "minimum_number_nsz" | "minnum" => {
+            let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
+            fx.bcx.binary(BinaryOp::Fmin, a, b)
+        }
+        "minimum" | "maximum" => {
+            // IEEE 754-2019: NaN-propagating.
+            let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
+            let op = if base == "minimum" { BinaryOp::Fmin } else { BinaryOp::Fmax };
+            let m = fx.bcx.binary(op, a, b);
+            let uno = fx.bcx.fcmp(forge_ir::FloatCC::Uno, a, b);
+            let nan = fx.bcx.binary(BinaryOp::Fadd, a, b);
+            fx.bcx.select(uno, nan, m)
+        }
+        "maximum_number_nsz" | "maxnum" => {
+            let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
+            fx.bcx.binary(BinaryOp::Fmax, a, b)
+        }
+        "powi" => {
+            let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
+            let n = if f32 { "__powisf2" } else { "__powidf2" };
+            fx.lib_call(n, &[ty, Type::I32], &[ty], &[a, b])[0]
+        }
+        "pow" => libcall(fx, "powf", "pow", 2),
+        "fma" | "fmuladd" => libcall(fx, "fmaf", "fma", 3),
+        "exp" => libcall(fx, "expf", "exp", 1),
+        "exp2" => libcall(fx, "exp2f", "exp2", 1),
+        "log" => libcall(fx, "logf", "log", 1),
+        "log2" => libcall(fx, "log2f", "log2", 1),
+        "log10" => libcall(fx, "log10f", "log10", 1),
+        "sin" => libcall(fx, "sinf", "sin", 1),
+        "cos" => libcall(fx, "cosf", "cos", 1),
+        _ => return None,
+    })
+}

@@ -1,0 +1,34 @@
+//! The Forge backend API used by the driver. With the `backend` feature
+//! disabled, a stub with the same API is used (lets the frontend be
+//! type-checked while the backend crates are being worked on).
+
+#[cfg(feature = "backend")]
+pub(crate) use forge::{CompileOptions, OptLevel, compile_module, ir};
+
+#[cfg(not(feature = "backend"))]
+mod stub {
+    pub(crate) use forge_ir as ir;
+
+    #[derive(Copy, Clone, Debug)]
+    pub(crate) enum OptLevel {
+        O0,
+        O1,
+        O2,
+        O3,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct CompileOptions {
+        pub triple: String,
+        pub opt_level: OptLevel,
+        pub verify: bool,
+        pub threads: usize,
+        pub function_sections: bool,
+    }
+
+    pub(crate) fn compile_module(_m: ir::Module, _o: &CompileOptions) -> Result<Vec<u8>, String> {
+        Err("rustc_codegen_forge was built without the `backend` feature".into())
+    }
+}
+#[cfg(not(feature = "backend"))]
+pub(crate) use stub::*;

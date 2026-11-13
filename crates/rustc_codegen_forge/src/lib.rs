@@ -1,0 +1,150 @@
+//! `rustc_codegen_forge`: a rustc codegen backend that lowers MIR to Forge IR
+//! and compiles it with the Forge backend.
+//!
+//! Usage:
+//! ```text
+//! RUSTFLAGS="-Zcodegen-backend=/path/to/librustc_codegen_forge.dylib -Cpanic=abort" cargo +nightly build
+//! ```
+//!
+//! Environment knobs:
+//! * `FORGE_DUMP_IR=1`      print the Forge IR of every function to stderr (before optimization)
+//! * `FORGE_DUMP_FILTER=s`  only dump functions whose symbol contains `s`
+//! * `FORGE_VERIFY=1`       run the IR verifier (always on in debug builds of this crate)
+//! * `FORGE_OPT=0..3`       override the optimization level
+//! * `FORGE_TIME=1`         print per-CGU timings
+
+#![feature(rustc_private)]
+#![allow(clippy::too_many_arguments)]
+
+extern crate rustc_abi;
+extern crate rustc_ast;
+extern crate rustc_attr_ir;
+extern crate rustc_codegen_ssa;
+extern crate rustc_const_eval;
+extern crate rustc_data_structures;
+extern crate rustc_errors;
+extern crate rustc_hir;
+extern crate rustc_index;
+extern crate rustc_middle;
+extern crate rustc_session;
+extern crate rustc_span;
+extern crate rustc_symbol_mangling;
+extern crate rustc_target;
+
+// Prevents duplicating functions and statics that are already part of the host rustc process.
+#[allow(unused_extern_crates)]
+extern crate rustc_driver;
+
+mod abi;
+mod backend;
+mod base;
+mod constant;
+mod driver;
+mod intrinsics;
+mod num;
+mod place;
+mod shims;
+
+use std::any::Any;
+
+use rustc_codegen_ssa::traits::CodegenBackend;
+use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
+use rustc_data_structures::unord::UnordSet;
+use rustc_middle::dep_graph::WorkProductMap;
+use rustc_middle::ty::TyCtxt;
+use rustc_session::config::OutputFilenames;
+use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
+use rustc_span::{Symbol, sym};
+use rustc_target::spec::{Arch, Os};
+
+pub struct ForgeCodegenBackend;
+
+impl CodegenBackend for ForgeCodegenBackend {
+    fn name(&self) -> &'static str {
+        "forge"
+    }
+
+    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
+        use rustc_session::config::LtoCli;
+        match (sess.target.requires_lto, sess.early_lto()) {
+            (true, _) | (false, LtoCli::Yes | LtoCli::Fat | LtoCli::NoParam | LtoCli::Thin) => {
+                sess.dcx().fatal("LTO is not supported by rustc_codegen_forge")
+            }
+            (false, LtoCli::Unspecified | LtoCli::No) => {}
+        }
+        CodegenBackendInit {
+            global_backend_features: vec![],
+            replaced_intrinsics: vec![],
+            fallback_intrinsics: vec![sym::type_id_eq],
+            thin_lto_supported: false,
+        }
+    }
+
+    fn target_config(&self, sess: &EarlySession) -> TargetConfig {
+        let target_features = match sess.target.arch {
+            Arch::AArch64 => match &sess.target.os {
+                Os::MacOs => vec![sym::neon, sym::aes, sym::sha2, sym::sha3, Symbol::intern("fp-armv8"), Symbol::intern("lse")],
+                Os::None => vec![],
+                _ => vec![sym::neon, Symbol::intern("fp-armv8")],
+            },
+            _ => vec![],
+        };
+        TargetConfig {
+            internal_target_features: UnordSet::from_iter(target_features),
+            has_reliable_f16: false,
+            has_reliable_f16_math: false,
+            has_reliable_f16b: false,
+            has_reliable_f128: false,
+            has_reliable_f128_math: false,
+        }
+    }
+
+    fn print_version(&self) {
+        println!("Forge backend version: {}", env!("CARGO_PKG_VERSION"));
+    }
+
+    fn has_mnemonic(&self, _sess: &Session, mnemonic: &str) -> bool {
+        mnemonic == "ret"
+    }
+
+    fn target_cpu(&self, sess: &Session) -> String {
+        match sess.opts.cg.target_cpu {
+            Some(ref name) => name,
+            None => sess.target.cpu.as_ref(),
+        }
+        .to_owned()
+    }
+
+    fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        Box::new(rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx))
+    }
+
+    fn join_codegen(
+        &self,
+        ongoing_codegen: Box<dyn Any>,
+        sess: &Session,
+        incr_comp_session: Option<&IncrCompSession>,
+        _outputs: &OutputFilenames,
+        crate_info: &CrateInfo,
+    ) -> (CompiledModules, WorkProductMap) {
+        ongoing_codegen
+            .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
+            .unwrap()
+            .join(sess, incr_comp_session, crate_info)
+    }
+}
+
+/// Entry point for a hot-plugged codegen backend (`-Zcodegen-backend=...`).
+#[unsafe(no_mangle)]
+pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
+    Box::new(ForgeCodegenBackend)
+}
+
+pub(crate) fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+#[allow(dead_code)]
+pub(crate) fn sym_name(s: Symbol) -> String {
+    s.as_str().to_string()
+}
