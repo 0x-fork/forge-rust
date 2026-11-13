@@ -162,6 +162,12 @@ fn store_v<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, v: Value,
     ret.write_cvalue(fx, CValue::by_val(s, ret.layout()));
 }
 
+/// `FORGE_NO_VECTOR_SIMD=1` forces lane-by-lane emulation (for A/B checks).
+fn vector_simd_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::env_flag("FORGE_NO_VECTOR_SIMD"))
+}
+
 /// Lowers `name` with vector instructions when the types allow it. Returns
 /// false (having emitted nothing) to fall back to lane-by-lane emulation.
 fn try_vector_intrinsic<'tcx>(
@@ -170,8 +176,7 @@ fn try_vector_intrinsic<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
-    // Opt-in until the NEON lowering of the vector instructions lands.
-    if !crate::env_flag("FORGE_VECTOR_SIMD") {
+    if !vector_simd_enabled() {
         return false;
     }
     if args.is_empty() {
@@ -934,7 +939,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
 /// Vector-instruction lowering of the common `llvm.aarch64.neon.*` families
 /// (same contract as [`try_vector_intrinsic`]).
 fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
-    if !crate::env_flag("FORGE_VECTOR_SIMD") || args.is_empty() {
+    if !vector_simd_enabled() || args.is_empty() {
         return false;
     }
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));

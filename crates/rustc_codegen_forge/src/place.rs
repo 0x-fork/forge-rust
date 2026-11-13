@@ -439,6 +439,13 @@ impl<'tcx> CPlace<'tcx> {
                                 to_ptr.store(fx, v, MemFlags::default());
                                 return;
                             }
+                            // SIMD vectors move as one register (`v128` / `f64`) so their
+                            // stack slots see uniform accesses and SROA can promote them.
+                            BackendRepr::SimdVector { .. } if matches!(dst_layout.size.bytes(), 8 | 16) => {
+                                let v = from.load_scalar(fx);
+                                to_ptr.store(fx, v, MemFlags::default());
+                                return;
+                            }
                             BackendRepr::ScalarPair { b_offset, .. } => {
                                 let (a, b) = from.load_scalar_pair(fx);
                                 to_ptr.store(fx, a, MemFlags::default());
