@@ -718,7 +718,13 @@ pub fn enc_ld1r(size: u8, rt: u32, rn: u32) -> u32 {
 
 /// ldr qt, <pc + off> (literal; `off` is a multiple of 4 within +-1 MiB)
 pub fn enc_ldr_q_literal(rt: u32, off: i64) -> u32 {
-    0x9C00_0000 | ((((off >> 2) as u32) & 0x7ffff) << 5) | rt
+    enc_ldr_fp_literal(4, rt, off)
+}
+
+/// ldr st / dt / qt (`log2` = 2, 3, 4), <pc + off> (literal)
+pub fn enc_ldr_fp_literal(log2: u32, rt: u32, off: i64) -> u32 {
+    let opc = log2 - 2;
+    0x1C00_0000 | (opc << 30) | ((((off >> 2) as u32) & 0x7ffff) << 5) | rt
 }
 
 /// Patches the 19-bit offset of an `ldr` literal; None if out of range.

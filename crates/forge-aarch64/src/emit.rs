@@ -883,17 +883,7 @@ impl Emitter<'_> {
             _ => return err("internal: bad remat definition"),
         };
         match to {
-            Loc::Reg(p) if is_fpr(p) => {
-                let fsz = if sz == Size::W { FSize::S } else { FSize::D };
-                if bits == 0 {
-                    self.put(enc_movi_zero(hw(p)));
-                } else if let Some(i8) = fp_imm8(bits, fsz) {
-                    self.put(enc_fmov_imm(fsz, hw(p), i8));
-                } else {
-                    materialize_const(16, bits, sz, |w| self.put(w));
-                    self.put(enc_mov_to_fpu(fsz, hw(p), 16));
-                }
-            }
+            Loc::Reg(p) if is_fpr(p) => self.fp_const(hw(p), bits, if sz == Size::W { FSize::S } else { FSize::D }),
             Loc::Reg(p) => materialize_const(hw(p), bits, sz, |w| self.put(w)),
             Loc::Scratch => materialize_const(16, bits, Size::X, |w| self.put(w)),
             Loc::Stack(s) => {
@@ -905,6 +895,36 @@ impl Emitter<'_> {
         }
         let _ = is_float;
         Ok(())
+    }
+
+    /// Materializes a scalar float constant into `rd`: `movi`/`fmov #imm`,
+    /// a single `mov` + `fmov`, else an `ldr s|d` literal (one instruction,
+    /// which keeps rematerialization under register pressure cheap).
+    fn fp_const(&mut self, rd: u32, bits: u64, sz: FSize) {
+        let (bits, isz) = if sz == FSize::S { (bits & 0xffff_ffff, Size::W) } else { (bits, Size::X) };
+        if bits == 0 {
+            self.put(enc_movi_zero(rd));
+        } else if let Some(i8) = fp_imm8(bits, sz) {
+            self.put(enc_fmov_imm(sz, rd, i8));
+        } else if self.no_pool || const_cost(bits, isz) <= 1 {
+            materialize_const(16, bits, isz, |w| self.put(w));
+            self.put(enc_mov_to_fpu(sz, rd, 16));
+        } else {
+            self.literal(rd, bits as u128, if sz == FSize::S { 2 } else { 3 });
+        }
+    }
+
+    /// `ldr` (s/d/q per `log2`) of `bits` from the literal pool.
+    fn literal(&mut self, rd: u32, bits: u128, log2: u32) {
+        let idx = match self.pool.iter().position(|&c| c == bits) {
+            Some(i) => i,
+            None => {
+                self.pool.push(bits);
+                self.pool.len() - 1
+            }
+        };
+        self.pool_fix.push((self.pos(), idx as u32));
+        self.put(enc_ldr_fp_literal(log2, rd, 0));
     }
 
     /// Materializes a 128-bit constant into vector register `rd` (may use x16).
@@ -939,15 +959,7 @@ impl Emitter<'_> {
             }
         }
         if !self.no_pool {
-            let idx = match self.pool.iter().position(|&c| c == bits) {
-                Some(i) => i,
-                None => {
-                    self.pool.push(bits);
-                    self.pool.len() - 1
-                }
-            };
-            self.pool_fix.push((self.pos(), idx as u32));
-            self.put(enc_ldr_q_literal(rd, 0));
+            self.literal(rd, bits, 4);
             return;
         }
         let (lo, hi) = (bits as u64, (bits >> 64) as u64);
@@ -1023,6 +1035,36 @@ impl Emitter<'_> {
         }
     }
 
+    /// ldp/stp of two 8- or 16-byte registers at `m` and `m + size`; two
+    /// single accesses when the offset is not a scaled 7-bit immediate.
+    #[allow(clippy::too_many_arguments)]
+    fn mem_pair(&mut self, load: bool, base_word: u32, log2: u32, fp: bool, r1: u32, r2: u32, m: AMode) -> R<()> {
+        let (base, off) = match m {
+            AMode::RegOff { rn, off } => (hw(rn.to_preg()), off),
+            AMode::Slot { slot, off } => (31, self.slot_off[slot as usize] as i64 + off),
+            AMode::OutArg { off } => (31, off),
+            AMode::InArg { off } => (29, 16 + off),
+            _ => return err("internal: register-offset load/store pair"),
+        };
+        let size = 1i64 << log2;
+        if off % size == 0 && (-64 * size..64 * size).contains(&off) {
+            self.put(if log2 == 4 {
+                enc_ldp_stp_q(load, r1, r2, base, off as i32)
+            } else {
+                enc_ldp_stp(load, fp, 2, r1, r2, base, off as i32)
+            });
+            return Ok(());
+        }
+        // A load overwriting the base register goes last.
+        if load && r1 == base && !fp {
+            self.access(base_word, log2, r2, base, off + size)?;
+            self.access(base_word, log2, r1, base, off)
+        } else {
+            self.access(base_word, log2, r1, base, off)?;
+            self.access(base_word, log2, r2, base, off + size)
+        }
+    }
+
     /// rd = rn + imm (any 64-bit immediate); rn may be SP (31). Uses x16
     /// for large values.
     fn add_imm(&mut self, rd: u32, rn: u32, imm: i64) {
@@ -1073,22 +1115,17 @@ impl Emitter<'_> {
             MInst::CCmp { sz, rn, rm, nzcv, cond } => self.put(enc_ccmp(sz, h(rn), h(rm), nzcv, cond)),
             MInst::Load { op, rd, mem } => self.mem(ldst_base_load(op), op.log2(), h(rd), mem)?,
             MInst::Store { op, rt, mem } => self.mem(ldst_base_store(op), op.log2(), h(rt), mem)?,
+            MInst::LoadPair { op, rd1, rd2, mem } => {
+                self.mem_pair(true, ldst_base_load(op), op.log2(), op != LoadOp::X64, h(rd1), h(rd2), mem)?
+            }
+            MInst::StorePair { op, rt1, rt2, mem } => {
+                self.mem_pair(false, ldst_base_store(op), op.log2(), op != StoreOp::X64, h(rt1), h(rt2), mem)?
+            }
             MInst::FpuRR { op, sz, rd, rn } => self.put(enc_fpu_rr(op, sz, h(rd), h(rn))),
             MInst::FpuRRR { op, sz, rd, rn, rm } => self.put(enc_fpu_rrr(op, sz, h(rd), h(rn), h(rm))),
             MInst::FpuCmp { sz, rn, rm } => self.put(enc_fcmp(sz, h(rn), h(rm))),
             MInst::FpuCsel { sz, cond, rd, rn, rm } => self.put(enc_fcsel(sz, cond, h(rd), h(rn), h(rm))),
-            MInst::FpuLoadConst { sz, rd, bits } => {
-                let bits = if sz == FSize::S { bits & 0xffff_ffff } else { bits };
-                if bits == 0 {
-                    self.put(enc_movi_zero(h(rd)));
-                } else if let Some(i8) = fp_imm8(bits, sz) {
-                    self.put(enc_fmov_imm(sz, h(rd), i8));
-                } else {
-                    let isz = if sz == FSize::S { Size::W } else { Size::X };
-                    materialize_const(16, bits, isz, |w| self.put(w));
-                    self.put(enc_mov_to_fpu(sz, h(rd), 16));
-                }
-            }
+            MInst::FpuLoadConst { sz, rd, bits } => self.fp_const(h(rd), bits, sz),
             MInst::MovToFpu { sz, rd, rn } => self.put(enc_mov_to_fpu(sz, h(rd), h(rn))),
             MInst::MovFromFpu { sz, rd, rn } => self.put(enc_mov_from_fpu(sz, h(rd), h(rn))),
             MInst::IntToFpu { signed, isz, fsz, rd, rn } => self.put(enc_int_to_fpu(signed, isz, fsz, h(rd), h(rn))),

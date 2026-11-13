@@ -481,6 +481,11 @@ pub enum MInst {
     CCmp { sz: Size, rn: Reg, rm: Reg, nzcv: u8, cond: Cond },
     Load { op: LoadOp, rd: Reg, mem: AMode },
     Store { op: StoreOp, rt: Reg, mem: AMode },
+    /// ldp (`op` is X64, F64 or Q128): rd1 = [mem], rd2 = [mem + size]
+    /// (two loads if the offset does not fit).
+    LoadPair { op: LoadOp, rd1: Reg, rd2: Reg, mem: AMode },
+    /// stp: [mem] = rt1, [mem + size] = rt2.
+    StorePair { op: StoreOp, rt1: Reg, rt2: Reg, mem: AMode },
 
     FpuRR { op: FpuOp1, sz: FSize, rd: Reg, rn: Reg },
     FpuRRR { op: FpuOp2, sz: FSize, rd: Reg, rn: Reg, rm: Reg },
@@ -713,6 +718,16 @@ impl MInst {
             }
             MInst::Store { rt, mem, .. } => {
                 v(rt, Use);
+                amode(mem, &mut v)
+            }
+            MInst::LoadPair { rd1, rd2, mem, .. } => {
+                v(rd1, Def);
+                v(rd2, Def);
+                amode(mem, &mut v)
+            }
+            MInst::StorePair { rt1, rt2, mem, .. } => {
+                v(rt1, Use);
+                v(rt2, Use);
                 amode(mem, &mut v)
             }
             MInst::FCopysign { rd, rn, rm, .. } => {

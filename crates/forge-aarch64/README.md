@@ -39,7 +39,8 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   `[x, w, sxtw|uxtw]`, stack slots `[sp, #off]`; extending loads
   (`ldrsb`, `ldrh`, ...); `mul` by power of two → `lsl`.
 * Constants: `movz/movn/movk` minimal sequences or `orr #bitmask`; floats via
-  `movi d, #0`, `fmov #imm8` or a GPR. Single-instruction constants are
+  `movi d, #0`, `fmov #imm8`, one `mov` + `fmov`, else an `ldr s|d` from the
+  function's literal pool (also when rematerialized under pressure). Single-instruction constants are
   rematerialized at each use **in their defining block**; uses in other blocks
   share the definition (so constants hoisted out of loops stay hoisted).
 * Switch: dense (≥4 cases, range ≤ 3·cases) → bounds check + inline relative
@@ -55,6 +56,11 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   sunk to the jump (so `i + 1` and `i` can share a register).
 * Machine DCE removes constant materializations whose uses all folded into
   immediates in later blocks.
+* Load/store pairing (`pair_accesses`, after lowering): 8-byte (x, d) and
+  16-byte (q) loads/stores off one base at adjacent offsets become
+  `ldp`/`stp` (a load moves up past instructions that write no memory, a
+  store down past instructions that touch none, within 12 instructions);
+  offsets outside the scaled 7-bit range fall back to two accesses.
 * MemOp: inline `ldp/stp` + overlapping tail for constant lengths ≤ 128
   (memcpy/memset) or ≤ 16 (memmove); otherwise calls `memcpy/memmove/memset`.
 * Atomics (LSE): `ldadd/ldclr/ldeor/ldset/ldsmax/ldsmin/ldumax/ldumin/swp`
@@ -204,8 +210,8 @@ through the descriptor for thread-locals.
 * A 128-bit parallel-move cycle costs a `str q`/`ldr q` pair through the
   stack (no free-register or `eor`-swap cycle breaking).
 * Spill slots beyond ~32 KiB of spill area (error), no spill-slot sharing.
-* No `ldp/stp` merging of ordinary loads/stores, no `adrp+ldr` folding of
-  global loads.
+* No `ldp/stp` merging of 4-byte or narrower accesses, no `adrp+ldr`
+  folding of global loads.
 * Very large functions with huge liveness (hundreds of values live across
   thousands of blocks) compile at ~0.6-1M IR insts/s instead of ~3M.
 * Stack probes are emitted inline (not `__chkstk`-style calls).

@@ -725,3 +725,72 @@ fn vec_loops_calls_pressure() {
         "func @vhelp(v128, v128) -> v128 local noinline {\nblock0(a: v128, b: v128):\n  x = viadd.i8x16 a, b\n  y = shuffle x, a, [15, 14, 13, 12, 11, 10, 9, 8, 23, 22, 21, 20, 19, 18, 17, 16]\n  r = vbxor.i8x16 y, b\n  return r\n}\n",
     );
 }
+
+/// The IR semantics agree with the hardware (clang's `<arm_neon.h>`
+/// intrinsics) on edge inputs: fminnm/fmaxnm signed zeros, saturating
+/// NaN -> 0 conversions, rounding ties, table lookups and permutes. (Rust's
+/// min/max also ignore signaling NaNs: the C side quiets operands first.)
+#[test]
+fn vec_vs_clang_neon() {
+    require_cc!();
+    // (IR body computing r from a, b; C expression over a, b; float lanes)
+    let cases: &[(&str, &str, u8)] = &[
+        ("r = vfmin.f32x4 a, b", "vreinterpretq_u8_f32(vminnmq_f32(vminnmq_f32(fa, fa), vminnmq_f32(fb, fb)))", 4),
+        ("r = vfmax.f64x2 a, b", "vreinterpretq_u8_f64(vmaxnmq_f64(vmaxnmq_f64(da, da), vmaxnmq_f64(db, db)))", 8),
+        ("r = vftos_sat.i32x4 a", "vreinterpretq_u8_s32(vcvtq_s32_f32(fa))", 0),
+        ("r = vftou_sat.i64x2 a", "vreinterpretq_u8_u64(vcvtq_u64_f64(da))", 0),
+        ("r = vround.f32x4 a", "vreinterpretq_u8_f32(vrndaq_f32(fa))", 4),
+        ("r = vnearest.f64x2 a", "vreinterpretq_u8_f64(vrndnq_f64(da))", 8),
+        ("r = vfloor.f32x4 a", "vreinterpretq_u8_f32(vrndmq_f32(fa))", 4),
+        ("r = vutof.f32x4 a", "vreinterpretq_u8_f32(vcvtq_f32_u32(vreinterpretq_u32_u8(a)))", 4),
+        ("r = vsqrt.f64x2 a", "vreinterpretq_u8_f64(vsqrtq_f64(da))", 8),
+        ("r = vfcopysign.f32x4 a, b", "vbslq_u8(vreinterpretq_u8_u32(vdupq_n_u32(0x7fffffff)), a, b)", 4),
+        ("r = vfcmp.f64x2 ne a, b", "vmvnq_u8(vreinterpretq_u8_u64(vceqq_f64(da, db)))", 0),
+        ("r = vicmp.i16x8 sle a, b", "vreinterpretq_u8_u16(vcleq_s16(vreinterpretq_s16_u8(a), vreinterpretq_s16_u8(b)))", 0),
+        ("r = vsmin.i64x2 a, b", "vreinterpretq_u8_s64(vbslq_s64(vcgtq_s64(vreinterpretq_s64_u8(b), vreinterpretq_s64_u8(a)), vreinterpretq_s64_u8(a), vreinterpretq_s64_u8(b)))", 0),
+        ("r = vimul.i16x8 a, b", "vreinterpretq_u8_u16(vmulq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)))", 0),
+        ("r = vpopcnt.i8x16 a", "vcntq_u8(a)", 0),
+        ("r = shuffle a, b, [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]", "vzip1q_u8(a, b)", 0),
+        ("r = shuffle a, b, [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31]", "vreinterpretq_u8_u16(vuzp2q_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)))", 0),
+        ("r = shuffle a, b, [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]", "vextq_u8(a, b, 5)", 0),
+        ("r = shuffle a, a, [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]", "vrev32q_u8(a)", 0),
+        ("r = shuffle a, a, [9, 0, 15, 15, 3, 4, 12, 1, 0, 0, 8, 7, 6, 5, 2, 11]", "vqtbl1q_u8(a, (uint8x16_t){9, 0, 15, 15, 3, 4, 12, 1, 0, 0, 8, 7, 6, 5, 2, 11})", 0),
+    ];
+    let ins = inputs();
+    let mut ir = String::new();
+    let mut c = String::from("#include <arm_neon.h>\n#include <stdio.h>\n#include <string.h>\n#include <stdint.h>\n#include <math.h>\ntypedef uint8x16_t V;\n");
+    for (k, (body, _, _)) in cases.iter().enumerate() {
+        ir += &format!("func @n{k}(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n  {body}\n  return r\n}}\n");
+        c += &format!("V n{k}(V, V);\n");
+    }
+    c += &format!("static const uint8_t IN[{}][48] = {{\n", ins.len());
+    for t in &ins {
+        let bytes: Vec<String> = t.iter().flat_map(|x| x.to_le_bytes()).map(|b| b.to_string()).collect();
+        c += &format!("  {{{}}},\n", bytes.join(","));
+    }
+    c += r#"};
+static int same(V x, V y, int fl) {
+  uint8_t p[16], q[16];
+  vst1q_u8(p, x); vst1q_u8(q, y);
+  if (!memcmp(p, q, 16)) return 1;
+  if (fl == 4) { for (int i = 0; i < 16; i += 4) { float u, v; memcpy(&u, p + i, 4); memcpy(&v, q + i, 4); if (memcmp(p + i, q + i, 4) && !(isnan(u) && isnan(v))) return 0; } return 1; }
+  if (fl == 8) { for (int i = 0; i < 16; i += 8) { double u, v; memcpy(&u, p + i, 8); memcpy(&v, q + i, 8); if (memcmp(p + i, q + i, 8) && !(isnan(u) && isnan(v))) return 0; } return 1; }
+  return 0;
+}
+int main(void) {
+  int bad = 0, n = 0;
+  for (int i = 0; i < (int)(sizeof IN / sizeof IN[0]); i++) {
+    V a = vld1q_u8(IN[i]), b = vld1q_u8(IN[i] + 16);
+    float32x4_t fa = vreinterpretq_f32_u8(a), fb = vreinterpretq_f32_u8(b);
+    float64x2_t da = vreinterpretq_f64_u8(a), db = vreinterpretq_f64_u8(b);
+    (void)fa; (void)fb; (void)da; (void)db;
+"#;
+    for (k, (_, expr, fl)) in cases.iter().enumerate() {
+        c += &format!("    n++; if (!same(n{k}(a, b), {expr}, {fl})) {{ bad++; printf(\"case {k} input %d differs\\n\", i); }}\n");
+    }
+    c += "  }\n  printf(\"checked %d bad %d\\n\", n, bad);\n  return 0;\n}\n";
+    for (opt, tag) in [(forge::OptLevel::O0, "o0"), (forge::OptLevel::O2, "o2")] {
+        let out = common::run_opt(&format!("vec_clang_{tag}"), &ir, &c, opt);
+        assert!(out.trim_end().ends_with("bad 0"), "{tag}:\n{out}");
+    }
+}

@@ -279,6 +279,11 @@ fn cases() -> Vec<(String, Vec<u32>)> {
         }
         c("rev16 v1.16b, v2.16b", enc_vec_rr(VecOp2::Rev16, 0, 1, 2));
         c("mla v1.16b, v2.16b, v3.16b", enc_mla(false, 0, 1, 2, 3));
+        c("ldp q1, q2, [x3, #-1024]", enc_ldp_stp_q(true, 1, 2, 3, -1024));
+        c("stp q1, q2, [sp, #1008]", enc_ldp_stp_q(false, 1, 2, 31, 1008));
+        c("ldp x1, x2, [x1, #504]", enc_ldp_stp(true, false, 2, 1, 2, 1, 504));
+        c("stp d1, d2, [x3, #-512]", enc_ldp_stp(false, true, 2, 1, 2, 3, -512));
+        c("ldp d30, d31, [x29, #16]", enc_ldp_stp(true, true, 2, 30, 31, 29, 16));
         c("mla v1.4s, v2.4s, v3.4s", enc_mla(false, 2, 1, 2, 3));
         c("mls v1.8h, v2.8h, v31.8h", enc_mla(true, 1, 1, 2, 31));
         c("and v1.16b, v2.16b, v3.16b", enc_vec_rrr(O3::And, 0, 1, 2, 3));
@@ -319,6 +324,8 @@ fn cases() -> Vec<(String, Vec<u32>)> {
             }
         }
         c("ldr q5, #-8", enc_ldr_q_literal(5, -8));
+        c("ldr d5, #64", enc_ldr_fp_literal(3, 5, 64));
+        c("ldr s31, #-1048576", enc_ldr_fp_literal(2, 31, -1048576));
         c("ldr q5, #4096", enc_ldr_q_literal(5, 4096));
         // modified immediates
         let mi = |bits: u128| {

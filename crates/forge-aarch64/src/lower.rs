@@ -59,6 +59,8 @@ pub struct LowerCtx {
     /// Constants created by the lowering itself inside loops: (preheader
     /// block, bits, vreg), materialized before the preheader's terminator.
     late_consts: Vec<(u32, u128, Reg)>,
+    /// Scratch of the load/store pairing pass.
+    pair_gone: Vec<bool>,
     reachable: Vec<bool>,
     order: Vec<Block>,
     // output
@@ -290,6 +292,8 @@ impl<'a> Lower<'a> {
             self.lower_block(b, b == entry)?;
         }
         self.insert_late_consts();
+        let c = &mut *self.c;
+        pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone);
         Ok(())
     }
 
@@ -1227,6 +1231,143 @@ impl<'a> Lower<'a> {
         self.tree_nodes(&cases[..mid], default, force, left, nodes, ndef);
         self.tree_nodes(&cases[mid..], default, force, right, nodes, ndef);
     }
+}
+
+/// Memory effect of a machine instruction for load/store pairing: 0 none,
+/// 1 reads memory, 2 writes (or is a barrier: calls, atomics, branches).
+fn mem_effect(mi: &MInst) -> u8 {
+    match mi {
+        MInst::Load { .. } | MInst::LoadPair { .. } | MInst::VecLd1r { .. } => 1,
+        MInst::Store { .. }
+        | MInst::StorePair { .. }
+        | MInst::AtomicRmw { .. }
+        | MInst::AtomicCas { .. }
+        | MInst::AtomicNand { .. }
+        | MInst::LoadAcquire { .. }
+        | MInst::StoreRelease { .. }
+        | MInst::Fence { .. }
+        | MInst::TlsAddr { .. }
+        | MInst::Call { .. }
+        | MInst::CallInd { .. }
+        | MInst::Ret { .. }
+        | MInst::Jump { .. }
+        | MInst::CondBr { .. }
+        | MInst::JumpTable { .. }
+        | MInst::Trap { .. }
+        | MInst::MemInline { .. } => 2,
+        _ => 0,
+    }
+}
+
+/// `b` addresses the `size` bytes right after `a` (same base).
+fn next_to(a: AMode, b: AMode, size: i64) -> bool {
+    match (a, b) {
+        (AMode::RegOff { rn, off }, AMode::RegOff { rn: rn2, off: off2 }) => rn == rn2 && rn.is_virtual() && off2 == off + size,
+        (AMode::Slot { slot, off }, AMode::Slot { slot: s2, off: off2 }) => slot == s2 && off2 == off + size,
+        (AMode::OutArg { off }, AMode::OutArg { off: off2 }) | (AMode::InArg { off }, AMode::InArg { off: off2 }) => {
+            off2 == off + size
+        }
+        _ => false,
+    }
+}
+
+/// Merges loads (stores) of 8- or 16-byte registers from adjacent addresses
+/// off one base into `ldp` (`stp`), like LLVM's load/store optimizer. A load
+/// moves up to its partner past instructions that do not write memory, a
+/// store moves down to its partner past instructions that do not touch it.
+fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<bool>) {
+    const WINDOW: usize = 12;
+    gone.clear();
+    gone.resize(insts.len(), false);
+    let mut any = false;
+    for mb in mblocks.iter() {
+        let (s, e) = (mb.start as usize, mb.end as usize);
+        for i in s..e {
+            if gone[i] {
+                continue;
+            }
+            match insts[i] {
+                MInst::Load { op: op @ (LoadOp::X64 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
+                    let size = 1i64 << op.log2();
+                    for j in i + 1..(i + WINDOW).min(e) {
+                        if gone[j] {
+                            continue;
+                        }
+                        if let MInst::Load { op: op2, rd: rd2, mem: m2 } = insts[j]
+                            && op2 == op
+                            && rd2.is_virtual()
+                            && rd2 != rd
+                        {
+                            let pair = if next_to(mem, m2, size) {
+                                Some(MInst::LoadPair { op, rd1: rd, rd2, mem })
+                            } else if next_to(m2, mem, size) {
+                                Some(MInst::LoadPair { op, rd1: rd2, rd2: rd, mem: m2 })
+                            } else {
+                                None
+                            };
+                            if let Some(p) = pair {
+                                insts[i] = p;
+                                gone[j] = true;
+                                any = true;
+                                break;
+                            }
+                        }
+                        if mem_effect(&insts[j]) == 2 {
+                            break;
+                        }
+                    }
+                }
+                MInst::Store { op: op @ (StoreOp::X64 | StoreOp::F64 | StoreOp::Q128), rt, mem }
+                    if rt.is_virtual() || rt == zr() =>
+                {
+                    let size = 1i64 << op.log2();
+                    for j in i + 1..(i + WINDOW).min(e) {
+                        if gone[j] {
+                            continue;
+                        }
+                        if let MInst::Store { op: op2, rt: rt2, mem: m2 } = insts[j]
+                            && op2 == op
+                        {
+                            let pair = if next_to(mem, m2, size) {
+                                Some(MInst::StorePair { op, rt1: rt, rt2, mem })
+                            } else if next_to(m2, mem, size) {
+                                Some(MInst::StorePair { op, rt1: rt2, rt2: rt, mem: m2 })
+                            } else {
+                                None
+                            };
+                            if let Some(p) = pair {
+                                insts[j] = p;
+                                gone[i] = true;
+                                any = true;
+                                break;
+                            }
+                        }
+                        if mem_effect(&insts[j]) != 0 {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    // Compact, fixing the block ranges (blocks are in instruction order).
+    let mut w = 0;
+    for mb in mblocks.iter_mut() {
+        let start = w;
+        for i in mb.start as usize..mb.end as usize {
+            if !gone[i] {
+                insts[w] = insts[i];
+                w += 1;
+            }
+        }
+        mb.start = start as u32;
+        mb.end = w as u32;
+    }
+    insts.truncate(w);
 }
 
 /// Loop rotation by block placement: for a loop `H: brif c, body, exit;
