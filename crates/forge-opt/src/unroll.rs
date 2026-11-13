@@ -91,25 +91,27 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
     }
     let init_args = init_args?;
     // Condition: `icmp cc i, N` with i a header param, or `brif i` itself
-    // (= `i != 0`, e.g. a one-chunk `swap_nonoverlapping` loop).
+    // (= `i != 0`, e.g. a one-chunk `swap_nonoverlapping` loop). N is a
+    // constant, or (for `eq`/`ne`, e.g. slice iterators `ptr == end`) any
+    // loop-invariant value with the same symbolic base as i's start.
     let params = f.block_params(h);
     let cond_r = f.resolve(cond);
-    let (cc, iv, k, iv_left) = if params.contains(&cond_r) {
-        (IntCC::Ne, cond_r, (f.value_type(cond_r), 0), true)
+    let (cc, iv, nval, iv_left) = if params.contains(&cond_r) {
+        (IntCC::Ne, cond_r, None, true)
     } else {
         let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(cond)? else { return None };
         let (a, b) = (f.resolve(a), f.resolve(b));
-        if let Some(k) = iconst_of(f, b) {
-            (cc, a, k, true)
-        } else if let Some(k) = iconst_of(f, a) {
-            (cc, b, k, false)
+        if params.contains(&a) && !params.contains(&b) {
+            (cc, a, Some(b), true)
+        } else if params.contains(&b) && !params.contains(&a) {
+            (cc, b, Some(a), false)
         } else {
             return None;
         }
     };
-    let (ty, n) = k;
+    let ty = f.value_type(iv);
     let pidx = params.iter().position(|&p| p == iv)?;
-    let (_, init) = iconst_of(f, f.list(init_args)[pidx])?;
+    let init_v = f.list(init_args)[pidx];
     // Every back edge advances iv by the same constant.
     let mut step: Option<u128> = None;
     for &b in &l.blocks {
@@ -137,22 +139,96 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
         }
     }
     let step = step?;
-    // Simulate.
-    let mut x = init;
+    let const_n = match nval {
+        None => Some(0),
+        Some(n) => iconst_of(f, n).map(|(_, k)| k),
+    };
     let mut trips = 0u32;
-    loop {
-        let c = if iv_left { fold::icmp(cc, ty, x, n) } else { fold::icmp(cc, ty, n, x) };
-        let stay = if exit_edge == 1 { c } else { !c };
-        if !stay {
-            break;
+    if let (Some(n), Some((_, init))) = (const_n, iconst_of(f, init_v)) {
+        // Constant bounds: simulate exactly in the IV's type.
+        let mut x = init;
+        loop {
+            let c = if iv_left { fold::icmp(cc, ty, x, n) } else { fold::icmp(cc, ty, n, x) };
+            let stay = if exit_edge == 1 { c } else { !c };
+            if !stay {
+                break;
+            }
+            trips += 1;
+            if trips > max_trips || (trips as usize + 1) * size > budget {
+                return None;
+            }
+            x = mask(ty, x.wrapping_add(step));
         }
-        trips += 1;
-        if trips > max_trips || (trips as usize + 1) * size > budget {
+    } else {
+        // Symbolic bounds: same base, constant offsets, equality exit.
+        let n = nval?;
+        if !matches!(cc, IntCC::Eq | IntCC::Ne) || ty != Type::I64 {
             return None;
         }
-        x = mask(ty, x.wrapping_add(step));
+        // N must be defined outside the loop.
+        if let Some(ni) = f.value_inst(n) {
+            if l.blocks.iter().any(|&b| f.block_insts(b).contains(&ni)) {
+                return None;
+            }
+        }
+        let (bi, mut x) = affine(f, init_v);
+        let (bn, nk) = affine(f, n);
+        if bi != bn || bi == AffBase::Const {
+            return None;
+        }
+        let step = step as u64 as i64;
+        if step == 0 {
+            return None;
+        }
+        loop {
+            let eq = x == nk;
+            let c = if cc == IntCC::Eq { eq } else { !eq };
+            let stay = if exit_edge == 1 { c } else { !c };
+            if !stay {
+                break;
+            }
+            trips += 1;
+            if trips > max_trips || (trips as usize + 1) * size > budget {
+                return None;
+            }
+            x = x.wrapping_add(step);
+        }
     }
     Some(Plan { header: h, blocks: l.blocks.clone(), trips, exit_edge })
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum AffBase {
+    Const,
+    Slot(StackSlot),
+    Val(Value),
+}
+
+/// `v` as `base + offset` (looking through constant adds, `stack_addr`
+/// offsets and `nonnull` markers).
+fn affine(f: &Function, v: Value) -> (AffBase, i64) {
+    let mut v = f.resolve(v);
+    let mut off = 0i64;
+    for _ in 0..32 {
+        match f.value_inst_data(v) {
+            Some(&InstData::Iconst { imm, .. }) => return (AffBase::Const, off.wrapping_add(imm)),
+            Some(&InstData::StackAddr { slot, offset }) => return (AffBase::Slot(slot), off.wrapping_add(offset as i64)),
+            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
+                if let Some((_, k)) = iconst_of(f, y) {
+                    off = off.wrapping_add(k as u64 as i64);
+                    v = f.resolve(x);
+                } else if let Some((_, k)) = iconst_of(f, x) {
+                    off = off.wrapping_add(k as u64 as i64);
+                    v = f.resolve(y);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (AffBase::Val(v), off)
 }
 
 pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
