@@ -216,6 +216,70 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         tb.cases.iter().find_map(|(_, bc)| check_bc(bc).err()).or_else(|| check_bc(&tb.default).err())
                     }
                 }
+                InstData::Vconst { .. } => (res(0) != Type::V128).then(|| "vconst result must be v128".into()),
+                InstData::Splat { shape, arg } => {
+                    (t(arg) != shape.lane_ty() || res(0) != Type::V128).then(|| "splat operand must be the lane type".into())
+                }
+                InstData::ExtractLane { shape, lane, arg } => (t(arg) != Type::V128
+                    || res(0) != shape.lane_ty()
+                    || lane as u32 >= shape.lanes())
+                .then(|| "extractlane types or lane".into()),
+                InstData::InsertLane { shape, lane, args } => (t(args[0]) != Type::V128
+                    || t(args[1]) != shape.lane_ty()
+                    || res(0) != Type::V128
+                    || lane as u32 >= shape.lanes())
+                .then(|| "insertlane types or lane".into()),
+                InstData::VUnary { op, shape, arg } => {
+                    if t(arg) != Type::V128 || res(0) != Type::V128 {
+                        Some("vector unary operand/result must be v128".into())
+                    } else {
+                        check_vunary(op, shape)
+                    }
+                }
+                InstData::VBinary { op, shape, args } => {
+                    if t(args[0]) != Type::V128 || t(args[1]) != Type::V128 || res(0) != Type::V128 {
+                        Some("vector binary operands/result must be v128".into())
+                    } else {
+                        check_vbinary(op, shape)
+                    }
+                }
+                InstData::VIcmp { shape, args, .. } => (t(args[0]) != Type::V128
+                    || t(args[1]) != Type::V128
+                    || res(0) != Type::V128
+                    || shape.is_float())
+                .then(|| "vicmp needs v128 operands and an integer shape".into()),
+                InstData::VFcmp { shape, args, .. } => (t(args[0]) != Type::V128
+                    || t(args[1]) != Type::V128
+                    || res(0) != Type::V128
+                    || !shape.is_float())
+                .then(|| "vfcmp needs v128 operands and a float shape".into()),
+                InstData::VSelect { args } => {
+                    (args.iter().any(|&a| t(a) != Type::V128) || res(0) != Type::V128).then(|| "vselect operands must be v128".into())
+                }
+                InstData::Shuffle { args, idx } => {
+                    if t(args[0]) != Type::V128 || t(args[1]) != Type::V128 || res(0) != Type::V128 {
+                        Some("shuffle operands must be v128".into())
+                    } else if idx.iter().any(|&i| i >= 32) {
+                        Some("shuffle index out of range".into())
+                    } else {
+                        None
+                    }
+                }
+                InstData::VReduce { op, shape, arg } => {
+                    use BinaryOp::*;
+                    let ok = if shape.is_float() {
+                        matches!(op, Fadd | Fmin | Fmax)
+                    } else {
+                        matches!(op, Iadd | Smin | Smax | Umin | Umax)
+                    };
+                    if t(arg) != Type::V128 || res(0) != shape.lane_ty() {
+                        Some("vreduce operand must be v128, result the lane type".into())
+                    } else if !ok {
+                        Some(format!("vreduce_{} on {shape}", op.name()))
+                    } else {
+                        None
+                    }
+                }
                 InstData::Return { args } => {
                     let a = f.list(args);
                     if a.len() != f.sig.returns.len() {
@@ -257,6 +321,29 @@ fn check_unary(op: UnaryOp, from: Type, to: Type) -> Option<String> {
         NonNull => from.is_int() && from == to,
     };
     (!ok).then(|| format!("{} from {from} to {to} is invalid", op.name()))
+}
+
+fn check_vunary(op: UnaryOp, shape: VecShape) -> Option<String> {
+    use UnaryOp::*;
+    let ok = match op {
+        Ineg | Bnot => !shape.is_float(),
+        Popcnt => shape == VecShape::I8x16,
+        Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => shape.is_float(),
+        SToF | UToF => shape.is_float(),
+        FToSSat | FToUSat => matches!(shape, VecShape::I32x4 | VecShape::I64x2),
+        _ => false,
+    };
+    (!ok).then(|| format!("v{}.{shape} is invalid", op.name()))
+}
+
+fn check_vbinary(op: BinaryOp, shape: VecShape) -> Option<String> {
+    use BinaryOp::*;
+    let ok = if shape.is_float() {
+        matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
+    } else {
+        matches!(op, Iadd | Isub | Imul | Band | Bor | Bxor | Ishl | Ushr | Sshr | Smin | Smax | Umin | Umax)
+    };
+    (!ok).then(|| format!("v{}.{shape} is invalid", op.name()))
 }
 
 fn check_call(f: &Function, sig: &Signature, args: &[Value], inst: Inst) -> Option<String> {

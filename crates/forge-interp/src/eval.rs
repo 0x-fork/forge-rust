@@ -370,11 +370,83 @@ pub fn atomic_rmw(op: AtomicRmwOp, ty: Type, old: u128, v: u128) -> u128 {
     )
 }
 
-/// Bits of an `iconst`/`fconst` instruction.
+// ---- 128-bit vectors ----
+
+/// Lane `i` of `v` viewed as `shape` (zero-extended bits).
+pub fn lane(shape: VecShape, v: u128, i: u32) -> u128 {
+    let w = shape.lane_bits();
+    (v >> (i * w)) & ty_mask(shape.lane_ty())
+}
+
+/// `v` with lane `i` replaced by `x`.
+pub fn set_lane(shape: VecShape, v: u128, i: u32, x: u128) -> u128 {
+    let w = shape.lane_bits();
+    let m = ty_mask(shape.lane_ty()) << (i * w);
+    (v & !m) | ((x << (i * w)) & m)
+}
+
+pub fn splat(shape: VecShape, x: u128) -> u128 {
+    (0..shape.lanes()).fold(0, |v, i| set_lane(shape, v, i, x))
+}
+
+fn lanewise(shape: VecShape, f: impl Fn(u32) -> u128) -> u128 {
+    (0..shape.lanes()).fold(0, |v, i| set_lane(shape, v, i, f(i)))
+}
+
+/// Lane-wise unary op; for conversions `shape` is the result shape and the
+/// operand has same-width lanes of the other kind.
+pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> u128 {
+    let from = match op {
+        UnaryOp::SToF | UnaryOp::UToF => shape.as_int(),
+        UnaryOp::FToSSat | UnaryOp::FToUSat => shape.as_float().expect("ftos on a shape without float lanes"),
+        _ => shape,
+    };
+    lanewise(shape, |i| unary(op, from.lane_ty(), shape.lane_ty(), lane(from, x, i)))
+}
+
+pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> u128 {
+    lanewise(shape, |i| {
+        binary(op, shape.lane_ty(), lane(shape, a, i), lane(shape, b, i)).expect("trapping vector binary op")
+    })
+}
+
+pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
+    let t = shape.lane_ty();
+    lanewise(shape, |i| if icmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ty_mask(t) } else { 0 })
+}
+
+pub fn vfcmp(cc: FloatCC, shape: VecShape, a: u128, b: u128) -> u128 {
+    let t = shape.lane_ty();
+    lanewise(shape, |i| if fcmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ty_mask(t) } else { 0 })
+}
+
+pub fn vselect(m: u128, a: u128, b: u128) -> u128 {
+    (m & a) | (!m & b)
+}
+
+pub fn shuffle(a: u128, b: u128, idx: &[u8; 16]) -> u128 {
+    let mut r = 0u128;
+    for (i, &k) in idx.iter().enumerate() {
+        let byte = if k < 16 { (a >> (k * 8)) & 0xff } else { (b >> ((k - 16) * 8)) & 0xff };
+        r |= byte << (i * 8);
+    }
+    r
+}
+
+/// Sequential left fold over the lanes: `op(op(l0, l1), l2) ...`.
+pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> u128 {
+    let t = shape.lane_ty();
+    (1..shape.lanes()).fold(lane(shape, v, 0), |acc, i| {
+        binary(op, t, acc, lane(shape, v, i)).expect("trapping vector reduction")
+    })
+}
+
+/// Bits of an `iconst`/`fconst`/`vconst` instruction.
 pub fn const_bits(d: &InstData) -> Option<u128> {
     match *d {
         InstData::Iconst { ty, imm } => Some(mask(ty, imm as i128 as u128)),
         InstData::Fconst { ty, bits } => Some(if ty == Type::F32 { bits as u32 as u128 } else { bits as u128 }),
+        InstData::Vconst { bits } => Some(bits[0] as u128 | (bits[1] as u128) << 64),
         _ => None,
     }
 }

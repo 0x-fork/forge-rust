@@ -334,6 +334,40 @@ impl<'a> FunctionBuilder<'a> {
         let ty = self.ty(a);
         self.ins1(InstData::Select { cond, args: [a, b] }, ty)
     }
+    // ---- 128-bit vectors (see `VecShape` for the ops allowed per shape) ----
+    pub fn vconst(&mut self, bits: u128) -> Value {
+        self.ins1(InstData::Vconst { bits: [bits as u64, (bits >> 64) as u64] }, Type::V128)
+    }
+    pub fn splat(&mut self, shape: VecShape, arg: Value) -> Value {
+        self.ins1(InstData::Splat { shape, arg }, Type::V128)
+    }
+    pub fn extract_lane(&mut self, shape: VecShape, v: Value, lane: u8) -> Value {
+        self.ins1(InstData::ExtractLane { shape, lane, arg: v }, shape.lane_ty())
+    }
+    pub fn insert_lane(&mut self, shape: VecShape, v: Value, lane: u8, x: Value) -> Value {
+        self.ins1(InstData::InsertLane { shape, lane, args: [v, x] }, Type::V128)
+    }
+    pub fn vunary(&mut self, op: UnaryOp, shape: VecShape, arg: Value) -> Value {
+        self.ins1(InstData::VUnary { op, shape, arg }, Type::V128)
+    }
+    pub fn vbinary(&mut self, op: BinaryOp, shape: VecShape, a: Value, b: Value) -> Value {
+        self.ins1(InstData::VBinary { op, shape, args: [a, b] }, Type::V128)
+    }
+    pub fn vicmp(&mut self, cc: IntCC, shape: VecShape, a: Value, b: Value) -> Value {
+        self.ins1(InstData::VIcmp { cc, shape, args: [a, b] }, Type::V128)
+    }
+    pub fn vfcmp(&mut self, cc: FloatCC, shape: VecShape, a: Value, b: Value) -> Value {
+        self.ins1(InstData::VFcmp { cc, shape, args: [a, b] }, Type::V128)
+    }
+    pub fn vselect(&mut self, mask: Value, a: Value, b: Value) -> Value {
+        self.ins1(InstData::VSelect { args: [mask, a, b] }, Type::V128)
+    }
+    pub fn shuffle(&mut self, a: Value, b: Value, idx: [u8; 16]) -> Value {
+        self.ins1(InstData::Shuffle { args: [a, b], idx }, Type::V128)
+    }
+    pub fn vreduce(&mut self, op: BinaryOp, shape: VecShape, v: Value) -> Value {
+        self.ins1(InstData::VReduce { op, shape, arg: v }, shape.lane_ty())
+    }
     /// Converts an integer to `ty` by sign/zero extension or truncation.
     pub fn int_cast(&mut self, v: Value, ty: Type, signed: bool) -> Value {
         let from = self.ty(v);

@@ -174,6 +174,19 @@ impl<'a> Lower<'a> {
                 AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
                 _ => self.emit(MInst::Fence { ld: false }),
             },
+            InstData::Vconst { .. }
+            | InstData::Splat { .. }
+            | InstData::ExtractLane { .. }
+            | InstData::InsertLane { .. }
+            | InstData::VUnary { .. }
+            | InstData::VBinary { .. }
+            | InstData::VIcmp { .. }
+            | InstData::VFcmp { .. }
+            | InstData::VSelect { .. }
+            | InstData::Shuffle { .. }
+            | InstData::VReduce { .. } => {
+                return Err(CodegenError::Unsupported(format!("vector op {} (NEON lowering not written yet)", f.inst(inst).opcode_name())));
+            }
             InstData::Jump { .. }
             | InstData::Brif { .. }
             | InstData::Switch { .. }

@@ -263,12 +263,27 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
+        | InstData::Vconst { .. }
         | InstData::Trap { .. } => {}
-        InstData::Unary { arg, .. } => r(arg),
+        InstData::Unary { arg, .. }
+        | InstData::Splat { arg, .. }
+        | InstData::ExtractLane { arg, .. }
+        | InstData::VUnary { arg, .. }
+        | InstData::VReduce { arg, .. } => r(arg),
+        InstData::VSelect { args } => {
+            for a in args.iter_mut() {
+                r(a);
+            }
+        }
         InstData::Binary { args, .. }
         | InstData::Overflow { args, .. }
         | InstData::Icmp { args, .. }
-        | InstData::Fcmp { args, .. } => {
+        | InstData::Fcmp { args, .. }
+        | InstData::InsertLane { args, .. }
+        | InstData::VBinary { args, .. }
+        | InstData::VIcmp { args, .. }
+        | InstData::VFcmp { args, .. }
+        | InstData::Shuffle { args, .. } => {
             let [a, b] = args;
             r(a);
             r(b);

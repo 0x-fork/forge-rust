@@ -366,6 +366,106 @@ impl FloatCC {
     }
 }
 
+/// Lane layout of a `v128` value, used by the lane-wise vector instructions.
+/// Lane 0 is the least significant lane (the lowest address in memory).
+///
+/// Ops allowed per shape (checked by the verifier):
+/// * `VBinary`, integer shapes: `iadd isub imul band bor bxor ishl ushr sshr
+///   smin smax umin umax`. Shift amounts are per lane, modulo the lane width.
+/// * `VBinary`, float shapes: `fadd fsub fmul fdiv fmin fmax fcopysign`
+///   (`fmin`/`fmax` are IEEE minNum/maxNum like the scalar ops).
+/// * `VUnary`, integer shapes: `ineg bnot`, and `popcnt` on `i8x16` only.
+/// * `VUnary`, float shapes: `fneg fabs sqrt floor ceil ftrunc nearest round`.
+/// * `VUnary` conversions between same-width lanes, `shape` = result shape:
+///   `stof utof` (result `f32x4`/`f64x2`), `ftos_sat ftou_sat` (result
+///   `i32x4`/`i64x2`, Rust `as` semantics: saturating, NaN -> 0).
+/// * `VReduce`: `iadd` (wrapping) `smin smax umin umax` on integer shapes;
+///   `fadd` (strictly in lane order: `((l0 + l1) + l2) + l3`), `fmin fmax` on
+///   float shapes.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum VecShape {
+    I8x16,
+    I16x8,
+    I32x4,
+    I64x2,
+    F32x4,
+    F64x2,
+}
+
+impl VecShape {
+    pub const ALL: &'static [VecShape] =
+        &[VecShape::I8x16, VecShape::I16x8, VecShape::I32x4, VecShape::I64x2, VecShape::F32x4, VecShape::F64x2];
+    pub fn lane_ty(self) -> Type {
+        match self {
+            VecShape::I8x16 => Type::I8,
+            VecShape::I16x8 => Type::I16,
+            VecShape::I32x4 => Type::I32,
+            VecShape::I64x2 => Type::I64,
+            VecShape::F32x4 => Type::F32,
+            VecShape::F64x2 => Type::F64,
+        }
+    }
+    #[inline]
+    pub fn lane_bits(self) -> u32 {
+        self.lane_ty().bits()
+    }
+    #[inline]
+    pub fn lanes(self) -> u32 {
+        128 / self.lane_bits()
+    }
+    #[inline]
+    pub fn is_float(self) -> bool {
+        matches!(self, VecShape::F32x4 | VecShape::F64x2)
+    }
+    /// The shape whose lanes are `lane` (128 / lane bits of them).
+    pub fn from_lane(lane: Type) -> Option<VecShape> {
+        Some(match lane {
+            Type::I8 => VecShape::I8x16,
+            Type::I16 => VecShape::I16x8,
+            Type::I32 => VecShape::I32x4,
+            Type::I64 => VecShape::I64x2,
+            Type::F32 => VecShape::F32x4,
+            Type::F64 => VecShape::F64x2,
+            _ => return None,
+        })
+    }
+    /// Integer lanes of the same width (identity for integer shapes).
+    pub fn as_int(self) -> VecShape {
+        match self {
+            VecShape::F32x4 => VecShape::I32x4,
+            VecShape::F64x2 => VecShape::I64x2,
+            s => s,
+        }
+    }
+    /// Float lanes of the same width, if there is such a shape.
+    pub fn as_float(self) -> Option<VecShape> {
+        match self {
+            VecShape::I32x4 | VecShape::F32x4 => Some(VecShape::F32x4),
+            VecShape::I64x2 | VecShape::F64x2 => Some(VecShape::F64x2),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            VecShape::I8x16 => "i8x16",
+            VecShape::I16x8 => "i16x8",
+            VecShape::I32x4 => "i32x4",
+            VecShape::I64x2 => "i64x2",
+            VecShape::F32x4 => "f32x4",
+            VecShape::F64x2 => "f64x2",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<VecShape> {
+        VecShape::ALL.iter().copied().find(|v| v.name() == s)
+    }
+}
+
+impl std::fmt::Display for VecShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// Memory access flags.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct MemFlags(pub u8);
@@ -540,6 +640,32 @@ pub enum InstData {
     AtomicCas { ty: Type, order: AtomicOrdering, addr: Value, expected: Value, replacement: Value },
     Fence { order: AtomicOrdering },
 
+    // ---- 128-bit vectors: every vector value is `v128`; `shape` says how
+    // ---- the instruction views its lanes (see [`VecShape`]).
+    /// 128-bit constant: `bits[0]` = bytes 0..8 (low lanes), `bits[1]` = bytes 8..16.
+    Vconst { bits: [u64; 2] },
+    /// Every lane = `arg` (of the lane type).
+    Splat { shape: VecShape, arg: Value },
+    /// Lane `lane` of `arg`, as a scalar of the lane type.
+    ExtractLane { shape: VecShape, lane: u8, arg: Value },
+    /// `args[0]` with lane `lane` replaced by `args[1]` (of the lane type).
+    InsertLane { shape: VecShape, lane: u8, args: [Value; 2] },
+    /// Lane-wise unary op or same-width conversion (`shape` = result shape).
+    VUnary { op: UnaryOp, shape: VecShape, arg: Value },
+    /// Lane-wise binary op.
+    VBinary { op: BinaryOp, shape: VecShape, args: [Value; 2] },
+    /// Lane-wise integer compare: each lane is all ones if true, zero if false.
+    VIcmp { cc: IntCC, shape: VecShape, args: [Value; 2] },
+    /// Lane-wise float compare (same `FloatCC` meaning as `fcmp`): all ones / zero.
+    VFcmp { cc: FloatCC, shape: VecShape, args: [Value; 2] },
+    /// Bitwise select, `args = [mask, a, b]`: `(mask & a) | (!mask & b)`.
+    VSelect { args: [Value; 3] },
+    /// Byte shuffle: result byte `i` = byte `idx[i]` of `args[0] ++ args[1]`
+    /// (`idx[i] < 32`; 0..16 select from `args[0]`).
+    Shuffle { args: [Value; 2], idx: [u8; 16] },
+    /// Horizontal reduction of all lanes to a scalar of the lane type.
+    VReduce { op: BinaryOp, shape: VecShape, arg: Value },
+
     // ---- terminators ----
     Jump { dest: BlockCall },
     Brif { cond: Value, then_dest: BlockCall, else_dest: BlockCall },
@@ -574,7 +700,18 @@ impl InstData {
             | InstData::Fcmp { .. }
             | InstData::Select { .. }
             | InstData::StackAddr { .. }
-            | InstData::SymbolAddr { .. } => true,
+            | InstData::SymbolAddr { .. }
+            | InstData::Vconst { .. }
+            | InstData::Splat { .. }
+            | InstData::ExtractLane { .. }
+            | InstData::InsertLane { .. }
+            | InstData::VUnary { .. }
+            | InstData::VBinary { .. }
+            | InstData::VIcmp { .. }
+            | InstData::VFcmp { .. }
+            | InstData::VSelect { .. }
+            | InstData::Shuffle { .. }
+            | InstData::VReduce { .. } => true,
             InstData::Binary { op, .. } => !op.can_trap(),
             _ => false,
         }
@@ -648,6 +785,17 @@ impl InstData {
             InstData::AtomicRmw { .. } => "atomic_rmw",
             InstData::AtomicCas { .. } => "atomic_cas",
             InstData::Fence { .. } => "fence",
+            InstData::Vconst { .. } => "vconst",
+            InstData::Splat { .. } => "splat",
+            InstData::ExtractLane { .. } => "extractlane",
+            InstData::InsertLane { .. } => "insertlane",
+            InstData::VUnary { .. } => "vunary",
+            InstData::VBinary { .. } => "vbinary",
+            InstData::VIcmp { .. } => "vicmp",
+            InstData::VFcmp { .. } => "vfcmp",
+            InstData::VSelect { .. } => "vselect",
+            InstData::Shuffle { .. } => "shuffle",
+            InstData::VReduce { .. } => "vreduce",
             InstData::Jump { .. } => "jump",
             InstData::Brif { .. } => "brif",
             InstData::Switch { .. } => "switch",

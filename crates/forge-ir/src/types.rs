@@ -12,10 +12,10 @@ pub enum Type {
     I128,
     F32,
     F64,
-    /// 128 opaque bits held in a SIMD register (q register on AArch64). Only
-    /// moved around: load/store, block params, call args/returns and
-    /// `bitcast` to/from `i128`. Used for 16-byte SIMD vectors at ABI
-    /// boundaries; lane operations happen in memory.
+    /// 128 bits held in a SIMD register (q register on AArch64). Moved by
+    /// load/store, block params, call args/returns and `bitcast` to/from
+    /// `i128`; the lane-wise vector instructions (`VBinary`, `Splat`, ...)
+    /// give it a lane layout per instruction (`VecShape`).
     V128,
 }
 

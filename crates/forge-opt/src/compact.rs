@@ -92,11 +92,25 @@ pub fn compact(f: &mut Function) {
 
 fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
     match d {
-        InstData::Unary { arg, .. } => *arg = mv(*arg),
+        InstData::Unary { arg, .. }
+        | InstData::Splat { arg, .. }
+        | InstData::ExtractLane { arg, .. }
+        | InstData::VUnary { arg, .. }
+        | InstData::VReduce { arg, .. } => *arg = mv(*arg),
+        InstData::VSelect { args } => {
+            for a in args.iter_mut() {
+                *a = mv(*a);
+            }
+        }
         InstData::Binary { args, .. }
         | InstData::Overflow { args, .. }
         | InstData::Icmp { args, .. }
-        | InstData::Fcmp { args, .. } => {
+        | InstData::Fcmp { args, .. }
+        | InstData::InsertLane { args, .. }
+        | InstData::VBinary { args, .. }
+        | InstData::VIcmp { args, .. }
+        | InstData::VFcmp { args, .. }
+        | InstData::Shuffle { args, .. } => {
             args[0] = mv(args[0]);
             args[1] = mv(args[1]);
         }
@@ -130,6 +144,7 @@ fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
+        | InstData::Vconst { .. }
         | InstData::Trap { .. } => {}
         InstData::Call { .. }
         | InstData::CallIndirect { .. }

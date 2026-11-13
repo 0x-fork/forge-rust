@@ -294,12 +294,23 @@ impl Function {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
+            | InstData::Vconst { .. }
             | InstData::Trap { .. } => {}
-            InstData::Unary { arg, .. } => f(*arg),
+            InstData::Unary { arg, .. }
+            | InstData::Splat { arg, .. }
+            | InstData::ExtractLane { arg, .. }
+            | InstData::VUnary { arg, .. }
+            | InstData::VReduce { arg, .. } => f(*arg),
+            InstData::VSelect { args } => args.iter().for_each(|&v| f(v)),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
             | InstData::Icmp { args, .. }
-            | InstData::Fcmp { args, .. } => {
+            | InstData::Fcmp { args, .. }
+            | InstData::InsertLane { args, .. }
+            | InstData::VBinary { args, .. }
+            | InstData::VIcmp { args, .. }
+            | InstData::VFcmp { args, .. }
+            | InstData::Shuffle { args, .. } => {
                 f(args[0]);
                 f(args[1])
             }
@@ -368,12 +379,23 @@ impl Function {
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
+            | InstData::Vconst { .. }
             | InstData::Trap { .. } => {}
-            InstData::Unary { arg, .. } => *arg = f(*arg),
+            InstData::Unary { arg, .. }
+            | InstData::Splat { arg, .. }
+            | InstData::ExtractLane { arg, .. }
+            | InstData::VUnary { arg, .. }
+            | InstData::VReduce { arg, .. } => *arg = f(*arg),
+            InstData::VSelect { args } => args.iter_mut().for_each(|v| *v = f(*v)),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
             | InstData::Icmp { args, .. }
-            | InstData::Fcmp { args, .. } => {
+            | InstData::Fcmp { args, .. }
+            | InstData::InsertLane { args, .. }
+            | InstData::VBinary { args, .. }
+            | InstData::VIcmp { args, .. }
+            | InstData::VFcmp { args, .. }
+            | InstData::Shuffle { args, .. } => {
                 args[0] = f(args[0]);
                 args[1] = f(args[1])
             }

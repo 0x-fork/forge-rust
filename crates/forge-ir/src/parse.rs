@@ -595,6 +595,101 @@ fn parse_inst(p: &mut P<'_>, f: &mut Function, cx: &mut FnCtx, decls: &ModuleDec
         decls.data_by_name(&name).map(Symbol::Data).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)
     };
 
+    if let Some(shape) = suffix.and_then(VecShape::from_name) {
+        let lane_u8 = |p: &mut P<'_>| -> R<u8> {
+            let l = p.int()?;
+            if l < 0 || l as u32 >= shape.lanes() { p.err("lane index out of range") } else { Ok(l as u8) }
+        };
+        let inst = match base {
+            "splat" => {
+                let arg = val!();
+                f.make_inst(InstData::Splat { shape, arg }, &[Type::V128])
+            }
+            "extractlane" => {
+                let arg = val!();
+                comma!();
+                let lane = lane_u8(p)?;
+                f.make_inst(InstData::ExtractLane { shape, lane, arg }, &[shape.lane_ty()])
+            }
+            "insertlane" => {
+                let a = val!();
+                comma!();
+                let b = val!();
+                comma!();
+                let lane = lane_u8(p)?;
+                f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[Type::V128])
+            }
+            "vicmp" | "vfcmp" => {
+                let s = p.ident()?;
+                let a = val!();
+                comma!();
+                let b = val!();
+                let data = if base == "vicmp" {
+                    let cc = IntCC::ALL.iter().copied().find(|c| c.name() == s).map_or_else(|| p.err("bad intcc"), Ok)?;
+                    InstData::VIcmp { cc, shape, args: [a, b] }
+                } else {
+                    let cc =
+                        FloatCC::ALL.iter().copied().find(|c| c.name() == s).map_or_else(|| p.err("bad floatcc"), Ok)?;
+                    InstData::VFcmp { cc, shape, args: [a, b] }
+                };
+                f.make_inst(data, &[Type::V128])
+            }
+            _ => {
+                if let Some(&op) = base.strip_prefix("vreduce_").and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
+                    let arg = val!();
+                    f.make_inst(InstData::VReduce { op, shape, arg }, &[shape.lane_ty()])
+                } else if let Some(&op) = base.strip_prefix('v').and_then(|n| UnaryOp::ALL.iter().find(|o| o.name() == n)) {
+                    let arg = val!();
+                    f.make_inst(InstData::VUnary { op, shape, arg }, &[Type::V128])
+                } else if let Some(&op) = base.strip_prefix('v').and_then(|n| BinaryOp::ALL.iter().find(|o| o.name() == n)) {
+                    let a = val!();
+                    comma!();
+                    let b = val!();
+                    f.make_inst(InstData::VBinary { op, shape, args: [a, b] }, &[Type::V128])
+                } else {
+                    return p.err(format!("unknown vector instruction {opname}"));
+                }
+            }
+        };
+        return Ok(inst);
+    }
+    match base {
+        "vconst" => {
+            let lo = p.int()? as u64;
+            comma!();
+            let hi = p.int()? as u64;
+            return Ok(f.make_inst(InstData::Vconst { bits: [lo, hi] }, &[Type::V128]));
+        }
+        "vselect" => {
+            let m = val!();
+            comma!();
+            let a = val!();
+            comma!();
+            let b = val!();
+            return Ok(f.make_inst(InstData::VSelect { args: [m, a, b] }, &[Type::V128]));
+        }
+        "shuffle" => {
+            let a = val!();
+            comma!();
+            let b = val!();
+            comma!();
+            p.expect_punct('[')?;
+            let mut idx = [0u8; 16];
+            for (i, slot) in idx.iter_mut().enumerate() {
+                if i > 0 {
+                    comma!();
+                }
+                let v = p.int()?;
+                if !(0..32).contains(&v) {
+                    return p.err("shuffle index out of range");
+                }
+                *slot = v as u8;
+            }
+            p.expect_punct(']')?;
+            return Ok(f.make_inst(InstData::Shuffle { args: [a, b], idx }, &[Type::V128]));
+        }
+        _ => {}
+    }
     if let Some(&op) = UnaryOp::ALL.iter().find(|o| o.name() == base) {
         let ty = suffix_ty(p)?;
         let arg = val!();

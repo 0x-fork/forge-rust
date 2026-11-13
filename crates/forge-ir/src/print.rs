@@ -289,6 +289,25 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             r(replacement)
         ),
         InstData::Fence { order } => write!(out, "fence {}", order.name()),
+        InstData::Vconst { bits } => write!(out, "vconst {:#x}, {:#x}", bits[0], bits[1]),
+        InstData::Splat { shape, arg } => write!(out, "splat.{shape} {}", r(arg)),
+        InstData::ExtractLane { shape, lane, arg } => write!(out, "extractlane.{shape} {}, {lane}", r(arg)),
+        InstData::InsertLane { shape, lane, args } => {
+            write!(out, "insertlane.{shape} {}, {}, {lane}", r(args[0]), r(args[1]))
+        }
+        InstData::VUnary { op, shape, arg } => write!(out, "v{}.{shape} {}", op.name(), r(arg)),
+        InstData::VBinary { op, shape, args } => write!(out, "v{}.{shape} {}, {}", op.name(), r(args[0]), r(args[1])),
+        InstData::VIcmp { cc, shape, args } => write!(out, "vicmp.{shape} {} {}, {}", cc.name(), r(args[0]), r(args[1])),
+        InstData::VFcmp { cc, shape, args } => write!(out, "vfcmp.{shape} {} {}, {}", cc.name(), r(args[0]), r(args[1])),
+        InstData::VSelect { args } => write!(out, "vselect {}, {}, {}", r(args[0]), r(args[1]), r(args[2])),
+        InstData::Shuffle { args, idx } => {
+            write!(out, "shuffle {}, {}, [", r(args[0]), r(args[1]))?;
+            for (i, b) in idx.iter().enumerate() {
+                write!(out, "{}{b}", if i > 0 { ", " } else { "" })?;
+            }
+            write!(out, "]")
+        }
+        InstData::VReduce { op, shape, arg } => write!(out, "vreduce_{}.{shape} {}", op.name(), r(arg)),
         InstData::Jump { ref dest } => {
             out.push_str("jump ");
             write_bc(out, f, dest)

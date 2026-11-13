@@ -131,3 +131,42 @@ fn generated_programs_verify_and_run() {
     }
     assert!(ran > 100, "too few successful runs: {ran}");
 }
+
+#[test]
+fn vector_ops() {
+    // Round-trips through the printer and checks lane semantics.
+    let src = r#"
+func @v(i64, f64) -> i64, f64, i32, i64 export {
+block0(v0: i64, v1: f64):
+  v2 = splat.i64x2 v0
+  v3 = vconst 0x5, 0xfffffffffffffffd
+  v4 = viadd.i64x2 v2, v3
+  v5 = extractlane.i64x2 v4, 1
+  v6 = splat.f64x2 v1
+  v7 = vfmul.f64x2 v6, v6
+  v8 = insertlane.f64x2 v7, v1, 0
+  v9 = vreduce_fadd.f64x2 v8
+  v10 = vconst 0x200000001, 0x400000003
+  v11 = vicmp.i32x4 ugt v10, v10
+  v12 = vbnot.i32x4 v11
+  v13 = vselect v12, v10, v11
+  v14 = shuffle v13, v13, [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3]
+  v15 = vreduce_umax.i32x4 v14
+  v16 = extractlane.i32x4 v14, 0
+  v17 = vstof.f64x2 v4
+  v18 = vftos_sat.i64x2 v17
+  v19 = vreduce_iadd.i64x2 v18
+  return v5, v9, v16, v19
+}
+"#;
+    let m = parse_module(src).unwrap_or_else(|e| panic!("{e}"));
+    verify_module(&m).unwrap();
+    let printed = forge_ir::print::module_to_string(&m);
+    let m2 = parse_module(&printed).unwrap_or_else(|e| panic!("{e}\n{printed}"));
+    assert_eq!(printed, forge_ir::print::module_to_string(&m2));
+    let r = run(src, "v", &[Val::i64(10), Val::f64(3.0)]).unwrap();
+    assert_eq!(r[0], Val::i64(7));
+    assert_eq!(r[1], Val::f64(3.0 + 9.0));
+    assert_eq!(r[2], Val::i32(4));
+    assert_eq!(r[3], Val::i64(15 + 7));
+}

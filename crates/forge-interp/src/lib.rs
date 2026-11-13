@@ -519,9 +519,23 @@ impl<'m> Interpreter<'m> {
                     (regs[f.resolve(a).index()] as u64).wrapping_add(off as i64 as u64)
                 };
                 match *f.inst(inst) {
-                    ref d @ (InstData::Iconst { .. } | InstData::Fconst { .. }) => {
+                    ref d @ (InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. }) => {
                         set!(0, eval::const_bits(d).unwrap())
                     }
+                    InstData::Splat { shape, arg } => set!(0, eval::splat(shape, get!(arg))),
+                    InstData::ExtractLane { shape, lane, arg } => set!(0, eval::lane(shape, get!(arg), lane as u32)),
+                    InstData::InsertLane { shape, lane, args } => {
+                        set!(0, eval::set_lane(shape, get!(args[0]), lane as u32, get!(args[1])))
+                    }
+                    InstData::VUnary { op, shape, arg } => set!(0, eval::vunary(op, shape, get!(arg))),
+                    InstData::VBinary { op, shape, args } => {
+                        set!(0, eval::vbinary(op, shape, get!(args[0]), get!(args[1])))
+                    }
+                    InstData::VIcmp { cc, shape, args } => set!(0, eval::vicmp(cc, shape, get!(args[0]), get!(args[1]))),
+                    InstData::VFcmp { cc, shape, args } => set!(0, eval::vfcmp(cc, shape, get!(args[0]), get!(args[1]))),
+                    InstData::VSelect { args } => set!(0, eval::vselect(get!(args[0]), get!(args[1]), get!(args[2]))),
+                    InstData::Shuffle { args, ref idx } => set!(0, eval::shuffle(get!(args[0]), get!(args[1]), idx)),
+                    InstData::VReduce { op, shape, arg } => set!(0, eval::vreduce(op, shape, get!(arg))),
                     InstData::Unary { op, ty, arg } => set!(0, eval::unary(op, ty!(arg), ty, get!(arg))),
                     InstData::Binary { op, args } => {
                         set!(0, eval::binary(op, ty!(args[0]), get!(args[0]), get!(args[1]))?)
