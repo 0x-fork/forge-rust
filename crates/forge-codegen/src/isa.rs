@@ -1,0 +1,198 @@
+//! The ISA interface and its output: compiled functions with symbolic
+//! relocations.
+
+use std::any::Any;
+use std::fmt;
+
+use forge_ir::{DataId, FuncId, Function, ModuleDecls};
+
+use crate::triple::Triple;
+
+/// Runtime-library functions the backend may call on its own (memcpy for
+/// large copies, i128 division, ...). Names are C-level symbol names; the
+/// object writer adds the platform prefix (`_` on Mach-O).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum LibCall {
+    Memcpy,
+    Memmove,
+    Memset,
+    /// `u128 / u128` (compiler-builtins).
+    Udivti3,
+    /// `i128 / i128`
+    Divti3,
+    /// `u128 % u128`
+    Umodti3,
+    /// `i128 % i128`
+    Modti3,
+    /// f64 -> i128 (saturating in compiler-builtins' Rust implementation)
+    FixDfTi,
+    FixUnsDfTi,
+    FixSfTi,
+    FixUnsSfTi,
+    FloatTiDf,
+    FloatUnTiDf,
+    FloatTiSf,
+    FloatUnTiSf,
+}
+
+impl LibCall {
+    pub fn symbol_name(self) -> &'static str {
+        match self {
+            LibCall::Memcpy => "memcpy",
+            LibCall::Memmove => "memmove",
+            LibCall::Memset => "memset",
+            LibCall::Udivti3 => "__udivti3",
+            LibCall::Divti3 => "__divti3",
+            LibCall::Umodti3 => "__umodti3",
+            LibCall::Modti3 => "__modti3",
+            LibCall::FixDfTi => "__fixdfti",
+            LibCall::FixUnsDfTi => "__fixunsdfti",
+            LibCall::FixSfTi => "__fixsfti",
+            LibCall::FixUnsSfTi => "__fixunssfti",
+            LibCall::FloatTiDf => "__floattidf",
+            LibCall::FloatUnTiDf => "__floatuntidf",
+            LibCall::FloatTiSf => "__floattisf",
+            LibCall::FloatUnTiSf => "__floatuntisf",
+        }
+    }
+}
+
+/// What a relocation points at.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum RelocTarget {
+    Func(FuncId),
+    Data(DataId),
+    LibCall(LibCall),
+}
+
+/// Relocation kinds. Names follow the instruction field being patched, not a
+/// particular object format; the object writer maps them to e.g.
+/// `ARM64_RELOC_*` (Mach-O) or `R_AARCH64_*` (ELF).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum RelocKind {
+    /// AArch64 `bl`/`b` imm26.
+    Arm64Call26,
+    /// AArch64 `adrp` page of the symbol.
+    Arm64Page21,
+    /// AArch64 low 12 bits of the symbol address (`add`/`ldr`/`str` imm12).
+    Arm64PageOff12,
+    /// AArch64 `adrp` page of the symbol's GOT entry.
+    Arm64GotPage21,
+    /// AArch64 `ldr` offset of the symbol's GOT entry.
+    Arm64GotPageOff12,
+    /// AArch64 `adrp` page of a thread-local variable descriptor (Mach-O TLVP).
+    Arm64TlvPage21,
+    /// AArch64 `ldr` offset of a thread-local variable descriptor.
+    Arm64TlvPageOff12,
+    /// Absolute 64-bit address.
+    Abs64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Reloc {
+    /// Byte offset in the function's code.
+    pub offset: u32,
+    pub kind: RelocKind,
+    pub target: RelocTarget,
+    pub addend: i64,
+}
+
+/// Unwind information for one function.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum UnwindInfo {
+    #[default]
+    None,
+    /// Mach-O compact unwind encoding (`__LD,__compact_unwind`).
+    CompactUnwind(u32),
+}
+
+/// The output of compiling one function.
+#[derive(Clone, Debug, Default)]
+pub struct CompiledFunction {
+    pub code: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+    /// Required alignment of the code in bytes.
+    pub align: u32,
+    pub unwind: UnwindInfo,
+    /// Number of machine instructions emitted (statistics).
+    pub num_insts: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodegenError {
+    /// The IR uses a feature this backend does not support (yet).
+    Unsupported(String),
+    /// The ABI cannot express the signature (e.g. too many return values).
+    Abi(String),
+    /// Malformed input or internal consistency failure.
+    Invalid(String),
+    /// The register allocator failed (too many simultaneously live fixed operands).
+    RegAlloc(String),
+}
+
+impl fmt::Display for CodegenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CodegenError::Unsupported(s) => write!(f, "unsupported: {s}"),
+            CodegenError::Abi(s) => write!(f, "ABI error: {s}"),
+            CodegenError::Invalid(s) => write!(f, "invalid input: {s}"),
+            CodegenError::RegAlloc(s) => write!(f, "register allocation failed: {s}"),
+        }
+    }
+}
+impl std::error::Error for CodegenError {}
+
+/// Per-thread scratch state reused across function compilations so the
+/// steady state allocates (almost) nothing.
+#[derive(Default)]
+pub struct CodegenContext {
+    isa_scratch: Option<Box<dyn Any + Send>>,
+    /// Scratch for the i128 legalizer.
+    pub legalize: crate::legalize::LegalizeScratch,
+}
+
+impl CodegenContext {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// The ISA-specific scratch of type `T`, created on first use.
+    pub fn isa_scratch<T: Any + Send + Default>(&mut self) -> &mut T {
+        let fresh = match &self.isa_scratch {
+            Some(b) => !b.is::<T>(),
+            None => true,
+        };
+        if fresh {
+            self.isa_scratch = Some(Box::new(T::default()));
+        }
+        self.isa_scratch.as_mut().unwrap().downcast_mut::<T>().unwrap()
+    }
+    /// Takes the ISA scratch out (so it can be borrowed alongside other
+    /// fields); put it back with [`CodegenContext::put_isa_scratch`].
+    pub fn take_isa_scratch<T: Any + Send + Default>(&mut self) -> Box<T> {
+        match self.isa_scratch.take() {
+            Some(b) => b.downcast::<T>().unwrap_or_default(),
+            None => Box::default(),
+        }
+    }
+    pub fn put_isa_scratch<T: Any + Send>(&mut self, b: Box<T>) {
+        self.isa_scratch = Some(b);
+    }
+}
+
+/// An instruction-set backend. Object safe; shared by all compilation
+/// threads.
+pub trait TargetIsa: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn triple(&self) -> &Triple;
+    fn pointer_bytes(&self) -> u32 {
+        8
+    }
+    /// Compiles one function. `decls` describes every symbol the function
+    /// may reference; it is shared read-only between threads.
+    fn compile_function(
+        &self,
+        decls: &ModuleDecls,
+        func: &Function,
+        ctx: &mut CodegenContext,
+    ) -> Result<CompiledFunction, CodegenError>;
+}

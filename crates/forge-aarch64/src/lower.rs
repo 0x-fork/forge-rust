@@ -1,0 +1,1269 @@
+//! Instruction selection: Forge IR -> [`MInst`] with virtual registers.
+//!
+//! Each IR block is lowered *backwards* (terminator first) so that when an
+//! instruction is reached, every same-block user has already decided whether
+//! it folded the instruction into itself (compare+branch, shifted operands,
+//! address modes, madd, ...). Each IR instruction's machine code is produced
+//! forward into a small chunk; chunks are reversed at the end of the block.
+//!
+//! Narrow-integer invariant: an `i8`/`i16`/`i32` value lives in a 64-bit
+//! register whose bits above the type width are **undefined**. Instructions
+//! whose result depends on those bits (compares, division, right shifts,
+//! extensions, int->float, min/max, ...) extend explicitly; values known to
+//! be zero-extended (narrow loads, compare results, `uext`, masked `and`,
+//! constants) skip that extension.
+
+use forge_codegen::{CodegenError, PReg, PRegSet, Reg, RegClass, RelocTarget, VReg};
+use forge_ir::*;
+use smallvec::SmallVec;
+
+use crate::abi::{ArgLoc, classify};
+use crate::encode::{const_cost, fp_imm8, imm12, logical_imm};
+use crate::inst::*;
+use crate::regs::*;
+
+mod ops;
+
+/// A machine block produced by lowering.
+#[derive(Clone, Debug, Default)]
+pub struct MBlock {
+    /// Label id (branch targets refer to ids, not positions).
+    pub id: u32,
+    pub start: u32,
+    pub end: u32,
+    pub params: (u32, u32),
+    pub args: (u32, u32),
+}
+
+/// Reusable lowering state and output.
+#[derive(Default)]
+pub struct LowerCtx {
+    // per value
+    vreg_of: Vec<u32>,
+    uses: Vec<u32>,
+    alias: Vec<u32>,
+    // per inst
+    fused: Vec<bool>,
+    inst_block: Vec<u32>,
+    inst_color: Vec<u32>,
+    // per block
+    in_edges: Vec<u32>,
+    mblock_of: Vec<u32>,
+    /// Constants hoisted out of loops: per inst, the block it is emitted in
+    /// (NONE = not hoisted); per block, the hoisted constants.
+    hoist_to: Vec<u32>,
+    hoisted: Vec<Vec<Inst>>,
+    reachable: Vec<bool>,
+    order: Vec<Block>,
+    // output
+    pub insts: Vec<MInst>,
+    pub mblocks: Vec<MBlock>,
+    pub params_pool: Vec<VReg>,
+    pub args_pool: Vec<VReg>,
+    pub jt_targets: Vec<u32>,
+    pub call_infos: Vec<CallInfo>,
+    pub vreg_class: Vec<RegClass>,
+    pub num_mblock_ids: u32,
+    pub outgoing_size: u32,
+    pub has_calls: bool,
+    pub uses_incoming_stack: bool,
+    // scratch
+    cur: Vec<MInst>,
+    rev: Vec<MInst>,
+    aux: Vec<AuxBlock>,
+    aux_insts: Vec<MInst>,
+    cases: Vec<(u64, BlockCall)>,
+    stack: Vec<Block>,
+}
+
+struct AuxBlock {
+    id: u32,
+    start: u32,
+    end: u32,
+    args: (u32, u32),
+}
+
+const NONE: u32 = u32::MAX;
+
+pub struct Lower<'a> {
+    pub f: &'a Function,
+    pub decls: &'a ModuleDecls,
+    pub c: &'a mut LowerCtx,
+    pub darwin: bool,
+    /// IR block being lowered (index).
+    pub cur_block: u32,
+}
+
+type R<T> = Result<T, CodegenError>;
+
+fn unsupported<T>(s: impl Into<String>) -> R<T> {
+    Err(CodegenError::Unsupported(s.into()))
+}
+
+#[inline]
+fn size_of(ty: Type) -> Size {
+    if ty.bits() > 32 { Size::X } else { Size::W }
+}
+
+fn ordering(o: AtomicOrdering) -> Ordering {
+    match o {
+        AtomicOrdering::Relaxed => Ordering { acquire: false, release: false },
+        AtomicOrdering::Acquire => Ordering { acquire: true, release: false },
+        AtomicOrdering::Release => Ordering { acquire: false, release: true },
+        AtomicOrdering::AcqRel | AtomicOrdering::SeqCst => Ordering { acquire: true, release: true },
+    }
+}
+
+fn int_cond(cc: IntCC) -> Cond {
+    match cc {
+        IntCC::Eq => Cond::Eq,
+        IntCC::Ne => Cond::Ne,
+        IntCC::Slt => Cond::Lt,
+        IntCC::Sle => Cond::Le,
+        IntCC::Sgt => Cond::Gt,
+        IntCC::Sge => Cond::Ge,
+        IntCC::Ult => Cond::Lo,
+        IntCC::Ule => Cond::Ls,
+        IntCC::Ugt => Cond::Hi,
+        IntCC::Uge => Cond::Hs,
+    }
+}
+
+/// Condition after `fcmp a, b` that is true iff `a cc b`.
+fn float_cond(cc: FloatCC) -> Cond {
+    match cc {
+        FloatCC::Eq => Cond::Eq,
+        FloatCC::Ne => Cond::Ne,
+        FloatCC::Lt => Cond::Mi,
+        FloatCC::Le => Cond::Ls,
+        FloatCC::Gt => Cond::Gt,
+        FloatCC::Ge => Cond::Ge,
+        FloatCC::Ord => Cond::Vc,
+        FloatCC::Uno => Cond::Vs,
+    }
+}
+
+fn sext_bits(v: u64, bits: u32) -> i64 {
+    if bits >= 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
+}
+
+impl<'a> Lower<'a> {
+    // ------------------------------------------------------------ setup
+
+    pub fn run(&mut self) -> R<()> {
+        let f = self.f;
+        let c = &mut *self.c;
+        let nv = f.values.len();
+        let ni = f.insts.len();
+        let nb = f.blocks.len();
+        c.vreg_of.clear();
+        c.vreg_of.resize(nv, NONE);
+        c.uses.clear();
+        c.uses.resize(nv, 0);
+        c.alias.clear();
+        c.alias.resize(nv, NONE);
+        c.fused.clear();
+        c.fused.resize(ni, false);
+        c.inst_block.clear();
+        c.inst_block.resize(ni, NONE);
+        c.inst_color.clear();
+        c.inst_color.resize(ni, 0);
+        c.in_edges.clear();
+        c.in_edges.resize(nb, 0);
+        c.mblock_of.clear();
+        c.mblock_of.resize(nb, NONE);
+        c.reachable.clear();
+        c.reachable.resize(nb, false);
+        c.hoist_to.clear();
+        c.hoist_to.resize(ni, NONE);
+        for h in &mut c.hoisted {
+            h.clear();
+        }
+        if c.hoisted.len() < nb {
+            c.hoisted.resize_with(nb, Vec::new);
+        }
+        c.order.clear();
+        c.insts.clear();
+        c.mblocks.clear();
+        c.params_pool.clear();
+        c.args_pool.clear();
+        c.jt_targets.clear();
+        c.call_infos.clear();
+        c.vreg_class.clear();
+        c.outgoing_size = 0;
+        c.has_calls = false;
+        c.uses_incoming_stack = false;
+        c.aux.clear();
+        c.aux_insts.clear();
+
+        let Some(entry) = f.entry_block() else { return Err(CodegenError::Invalid("function without blocks".into())) };
+        // Reachability (DFS).
+        c.stack.clear();
+        c.stack.push(entry);
+        c.reachable[entry.index()] = true;
+        while let Some(b) = c.stack.pop() {
+            if let Some(t) = f.terminator(b) {
+                f.for_each_dest(t, |bc| {
+                    if !c.reachable[bc.block.index()] {
+                        c.reachable[bc.block.index()] = true;
+                        c.stack.push(bc.block);
+                    }
+                });
+            } else {
+                return Err(CodegenError::Invalid(format!("{b} has no terminator")));
+            }
+        }
+        // Block order: layout order, cold blocks last.
+        for &b in &f.layout {
+            if c.reachable[b.index()] && (!f.blocks[b.index()].cold || b == entry) {
+                c.order.push(b);
+            }
+        }
+        for &b in &f.layout {
+            if c.reachable[b.index()] && f.blocks[b.index()].cold && b != entry {
+                c.order.push(b);
+            }
+        }
+        rotate_loops(f, &mut c.order, &mut c.stack);
+        for (i, &b) in c.order.iter().enumerate() {
+            c.mblock_of[b.index()] = i as u32;
+        }
+        c.num_mblock_ids = c.order.len() as u32;
+
+        // Uses, colors, aliases, edges.
+        for &b in &c.order {
+            let mut color = 0u32;
+            for &inst in f.block_insts(b) {
+                c.inst_block[inst.index()] = b.0;
+                let d = f.inst(inst);
+                if d.writes_memory() || matches!(d, InstData::Trap { .. }) {
+                    color += 1;
+                }
+                c.inst_color[inst.index()] = color;
+                f.for_each_arg(inst, |v| c.uses[f.resolve(v).index()] += 1);
+                if let InstData::Unary { op: UnaryOp::Trunc, arg, .. } = *d {
+                    let r = f.first_result(inst);
+                    c.alias[r.index()] = f.resolve(arg).0;
+                }
+                f.for_each_dest(inst, |bc| c.in_edges[bc.block.index()] += 1);
+            }
+        }
+        for v in &f.values {
+            if v.ty == Type::I128 {
+                return unsupported("i128 values must be legalized before instruction selection");
+            }
+        }
+
+        self.plan_constant_hoisting();
+
+        // Lower blocks.
+        for k in 0..self.c.order.len() {
+            let b = self.c.order[k];
+            self.lower_block(b, b == entry)?;
+        }
+        Ok(())
+    }
+
+    /// Loop-invariant constant hoisting (forge-opt leaves constants in
+    /// place): every constant defined inside a loop is materialized at the
+    /// end of the outermost enclosing loop's preheader (the immediate
+    /// dominator of its header). Under register pressure the allocator
+    /// rematerializes spilled constants at their uses.
+    fn plan_constant_hoisting(&mut self) {
+        let f = self.f;
+        // Any back edge in layout order? (cheap filter)
+        let has_loop = self.c.order.iter().any(|&b| {
+            let p = self.c.mblock_of[b.index()];
+            f.successors(b).iter().any(|s| self.c.mblock_of[s.index()] <= p)
+        });
+        if !has_loop {
+            return;
+        }
+        let cfg = forge_ir::analysis::Cfg::compute(f);
+        let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
+        let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+        if li.loops.is_empty() {
+            return;
+        }
+        for &b in &self.c.order {
+            let Some(mut l) = li.block_loop[b.index()] else { continue };
+            while let Some(p) = li.loops[l as usize].parent {
+                l = p;
+            }
+            let Some(pre) = dt.idom(li.loops[l as usize].header) else { continue };
+            if !self.c.reachable[pre.index()] {
+                continue;
+            }
+            for &inst in f.block_insts(b) {
+                if matches!(f.inst(inst), InstData::Iconst { .. } | InstData::Fconst { .. }) {
+                    self.c.hoist_to[inst.index()] = pre.0;
+                    self.c.hoisted[pre.index()].push(inst);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_hoisted(&self, v: Value) -> bool {
+        self.f.value_inst(v).is_some_and(|d| self.c.hoist_to[d.index()] != NONE)
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    #[inline]
+    fn emit(&mut self, i: MInst) {
+        self.c.cur.push(i);
+    }
+
+    fn new_vreg(&mut self, class: RegClass) -> Reg {
+        let v = VReg(self.c.vreg_class.len() as u32);
+        self.c.vreg_class.push(class);
+        Reg::vreg(v)
+    }
+    #[inline]
+    fn new_int(&mut self) -> Reg {
+        self.new_vreg(RegClass::Int)
+    }
+
+    #[inline]
+    fn ty(&self, v: Value) -> Type {
+        self.f.value_type(v)
+    }
+
+    /// The canonical virtual register of `v` (follows trunc aliases).
+    fn vreg(&mut self, v: Value) -> Reg {
+        let mut v = self.f.resolve(v);
+        while self.c.alias[v.index()] != NONE {
+            v = Value(self.c.alias[v.index()]);
+        }
+        let e = self.c.vreg_of[v.index()];
+        if e != NONE {
+            return Reg::vreg(VReg(e));
+        }
+        let class = if self.ty(v).is_float() { RegClass::Float } else { RegClass::Int };
+        let r = self.new_vreg(class);
+        self.c.vreg_of[v.index()] = r.as_vreg().unwrap().0;
+        r
+    }
+
+    /// Integer constant value of `v` (bit pattern masked to its type).
+    fn iconst(&self, v: Value) -> Option<u64> {
+        let v = self.f.resolve(v);
+        let ty = self.ty(v);
+        match self.f.value_inst_data(v)? {
+            InstData::Iconst { imm, .. } => Some(*imm as u64 & ty.mask()),
+            InstData::Unary { op: UnaryOp::Trunc, arg, .. } => self.iconst(*arg).map(|c| c & ty.mask()),
+            _ => None,
+        }
+    }
+
+    /// Cheap (single instruction) constants are rematerialized at each use
+    /// in their defining block (shorter live ranges, better immediates);
+    /// uses in other blocks share the value computed at the definition, so
+    /// constants hoisted out of loops stay hoisted.
+    fn is_cheap_const(&self, v: Value) -> bool {
+        let v = self.f.resolve(v);
+        match self.f.value_inst_data(v) {
+            Some(InstData::Iconst { .. }) | Some(InstData::Unary { op: UnaryOp::Trunc, .. }) => {
+                self.iconst(v).is_some_and(|c| const_cost(c, size_of(self.ty(v))) <= 1)
+            }
+            Some(InstData::Fconst { ty, bits }) => {
+                let sz = if *ty == Type::F32 { FSize::S } else { FSize::D };
+                *bits == 0 || fp_imm8(*bits, sz).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// `v` in a register at the current point.
+    fn reg(&mut self, v: Value) -> Reg {
+        let v = self.f.resolve(v);
+        if self.is_cheap_const(v)
+            && !self.is_hoisted(v)
+            && self.f.value_inst(v).is_some_and(|d| self.c.inst_block[d.index()] == self.cur_block)
+        {
+            self.consume(v);
+            let ty = self.ty(v);
+            if ty.is_float() {
+                let Some(InstData::Fconst { bits, .. }) = self.f.value_inst_data(v).copied() else { unreachable!() };
+                let r = self.new_vreg(RegClass::Float);
+                let sz = if ty == Type::F32 { FSize::S } else { FSize::D };
+                self.emit(MInst::FpuLoadConst { sz, rd: r, bits });
+                return r;
+            }
+            let c = self.iconst(v).unwrap();
+            let r = self.new_int();
+            self.emit(MInst::LoadConst { sz: size_of(ty), rd: r, value: c });
+            return r;
+        }
+        self.vreg(v)
+    }
+
+    #[inline]
+    fn consume(&mut self, v: Value) {
+        let v = self.f.resolve(v);
+        let u = &mut self.c.uses[v.index()];
+        *u = u.saturating_sub(1);
+    }
+
+    /// If `v` is defined by an instruction that may be folded into `user`
+    /// (same block, single use, pure or a load with no intervening side
+    /// effect), returns that instruction.
+    fn fusable(&self, v: Value, user: Inst) -> Option<Inst> {
+        let v = self.f.resolve(v);
+        let d = self.f.value_inst(v)?;
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != 1 {
+            return None;
+        }
+        if self.c.fused[d.index()] {
+            return None;
+        }
+        let data = self.f.inst(d);
+        match data {
+            InstData::Load { flags, .. } => {
+                (!flags.contains(MemFlags::VOLATILE) && self.c.inst_color[d.index()] == self.c.inst_color[user.index()]).then_some(d)
+            }
+            InstData::Overflow { .. } => None,
+            _ => data.is_pure().then_some(d),
+        }
+    }
+
+    fn fuse(&mut self, d: Inst) {
+        self.c.fused[d.index()] = true;
+        for r in self.f.inst_results(d) {
+            self.c.uses[r.index()] = 0;
+        }
+    }
+
+    /// True if the 64-bit register of `v` is known to hold the zero-extended value.
+    fn known_zext(&self, v: Value) -> bool {
+        let v = self.f.resolve(v);
+        let ty = self.ty(v);
+        match self.f.value_def(v) {
+            ValueDef::Result(i, n) => match self.f.inst(i) {
+                InstData::Load { ty, .. } => ty.is_int(),
+                InstData::Icmp { .. } | InstData::Fcmp { .. } => true,
+                InstData::Unary { op: UnaryOp::Uext, .. } => true,
+                InstData::Iconst { .. } => true,
+                InstData::Overflow { .. } => n == 1,
+                InstData::AtomicLoad { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
+                InstData::Binary { op: BinaryOp::Band, args } => {
+                    ty.bits() <= 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some())
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `v` (an int of <= 32 bits) extended to 32 bits in a register.
+    fn ext32(&mut self, v: Value, signed: bool) -> Reg {
+        let ty = self.ty(v);
+        if ty.bits() >= 32 || (!signed && self.known_zext(v)) {
+            return self.reg(v);
+        }
+        if let Some(c) = self.iconst(v) {
+            let val = if signed { sext_bits(c, ty.bits()) as u64 & 0xffff_ffff } else { c };
+            self.consume(v);
+            let r = self.new_int();
+            self.emit(MInst::LoadConst { sz: Size::W, rd: r, value: val });
+            return r;
+        }
+        let rn = self.reg(v);
+        let rd = self.new_int();
+        self.emit(MInst::Bfm { signed, sz: Size::W, rd, rn, immr: 0, imms: (ty.bits() - 1) as u8 });
+        rd
+    }
+
+    /// `v` (any int <= 64 bits) zero- or sign-extended to 64 bits.
+    fn ext64(&mut self, v: Value, signed: bool) -> Reg {
+        let ty = self.ty(v);
+        if ty.bits() == 64 || (!signed && self.known_zext(v)) {
+            return self.reg(v);
+        }
+        if let Some(c) = self.iconst(v) {
+            let val = if signed { sext_bits(c, ty.bits()) as u64 } else { c };
+            self.consume(v);
+            let r = self.new_int();
+            self.emit(MInst::LoadConst { sz: Size::X, rd: r, value: val });
+            return r;
+        }
+        let rn = self.reg(v);
+        let rd = self.new_int();
+        if signed {
+            self.emit(MInst::Bfm { signed: true, sz: Size::X, rd, rn, immr: 0, imms: (ty.bits() - 1) as u8 });
+        } else if ty.bits() == 32 {
+            self.emit(MInst::AluRRR { op: AluOp::Orr, sz: Size::W, rd, rn: zr(), rm: rn });
+        } else {
+            self.emit(MInst::Bfm { signed: false, sz: Size::W, rd, rn, immr: 0, imms: (ty.bits() - 1) as u8 });
+        }
+        rd
+    }
+
+    fn load_const(&mut self, sz: Size, value: u64) -> Reg {
+        let r = self.new_int();
+        self.emit(MInst::LoadConst { sz, rd: r, value });
+        r
+    }
+
+    // ------------------------------------------------------------ blocks
+
+    fn mblock(&self, b: Block) -> u32 {
+        self.c.mblock_of[b.index()]
+    }
+
+    fn new_mblock_id(&mut self) -> u32 {
+        let id = self.c.num_mblock_ids;
+        self.c.num_mblock_ids += 1;
+        id
+    }
+
+    /// Target block id for an edge out of a block with several successors:
+    /// the real block when no edge block is needed, otherwise a new edge
+    /// block holding the argument passing.
+    fn edge_target(&mut self, bc: BlockCall) -> u32 {
+        self.edge_target_ex(bc, false)
+    }
+
+    /// Like [`Self::edge_target`]; `force` always creates an edge block
+    /// (for targets the lowering branches to from several machine blocks).
+    fn edge_target_ex(&mut self, bc: BlockCall, force: bool) -> u32 {
+        if !force && bc.args.is_empty() && self.c.in_edges[bc.block.index()] == 1 {
+            return self.mblock(bc.block);
+        }
+        let target = self.mblock(bc.block);
+        let id = self.new_mblock_id();
+        let saved = std::mem::take(&mut self.c.cur);
+        let a0 = self.c.args_pool.len() as u32;
+        for k in 0..bc.args.len() {
+            let a = self.f.list(bc.args)[k];
+            let r = self.reg(a);
+            self.c.args_pool.push(r.as_vreg().unwrap());
+        }
+        let a1 = self.c.args_pool.len() as u32;
+        self.emit(MInst::Jump { target });
+        self.push_aux(id, (a0, a1));
+        self.c.cur = saved;
+        id
+    }
+
+    /// The lowering references `bc`'s arguments once more than the IR does
+    /// (a switch default reached from several machine blocks): keep the use
+    /// counts exact.
+    fn dup_args(&mut self, bc: BlockCall) {
+        for k in 0..bc.args.len() {
+            let a = self.f.resolve(self.f.list(bc.args)[k]);
+            self.c.uses[a.index()] += 1;
+        }
+    }
+
+    /// Finishes an auxiliary block whose code is in `cur`.
+    fn push_aux(&mut self, id: u32, args: (u32, u32)) {
+        let start = self.c.aux_insts.len() as u32;
+        let cur = std::mem::take(&mut self.c.cur);
+        self.c.aux_insts.extend_from_slice(&cur);
+        self.c.cur = cur;
+        self.c.cur.clear();
+        let end = self.c.aux_insts.len() as u32;
+        self.c.aux.push(AuxBlock { id, start, end, args });
+    }
+
+    fn lower_block(&mut self, b: Block, is_entry: bool) -> R<()> {
+        let f = self.f;
+        self.cur_block = b.0;
+        self.c.rev.clear();
+        self.c.aux.clear();
+        self.c.aux_insts.clear();
+        let mut block_args = (self.c.args_pool.len() as u32, self.c.args_pool.len() as u32);
+        let insts = f.block_insts(b);
+        for (k, &inst) in insts.iter().enumerate().rev() {
+            let is_term = k + 1 == insts.len();
+            if !is_term {
+                if self.c.fused[inst.index()] || self.c.hoist_to[inst.index()] != NONE {
+                    continue;
+                }
+                let d = f.inst(inst);
+                let dead = d.is_removable_if_unused() && f.inst_results(inst).all(|r| self.c.uses[r.index()] == 0);
+                if dead {
+                    let mut ops: SmallVec<[Value; 4]> = SmallVec::new();
+                    f.for_each_arg(inst, |v| ops.push(v));
+                    for v in ops {
+                        self.consume(v);
+                    }
+                    continue;
+                }
+            }
+            self.c.cur.clear();
+            if is_term {
+                block_args = self.lower_terminator(inst)?;
+            } else {
+                self.lower_inst(inst)?;
+            }
+            let cur = std::mem::take(&mut self.c.cur);
+            self.c.rev.extend(cur.iter().rev());
+            self.c.cur = cur;
+            if is_term && !self.c.hoisted[b.index()].is_empty() {
+                // Constants hoisted into this block go just before its
+                // terminator (dead ones are removed by machine DCE).
+                self.c.cur.clear();
+                let hs = std::mem::take(&mut self.c.hoisted[b.index()]);
+                for &h in &hs {
+                    let r = f.first_result(h);
+                    if self.c.uses[r.index()] > 0 {
+                        self.lower_inst(h)?;
+                    }
+                }
+                self.c.hoisted[b.index()] = hs;
+                let cur = std::mem::take(&mut self.c.cur);
+                self.c.rev.extend(cur.iter().rev());
+                self.c.cur = cur;
+            }
+        }
+        if is_entry {
+            self.c.cur.clear();
+            self.lower_params()?;
+            let cur = std::mem::take(&mut self.c.cur);
+            self.c.rev.extend(cur.iter().rev());
+            self.c.cur = cur;
+        }
+        // Main block.
+        let start = self.c.insts.len() as u32;
+        let rev = std::mem::take(&mut self.c.rev);
+        self.c.insts.extend(rev.iter().rev());
+        self.c.rev = rev;
+        let end = self.c.insts.len() as u32;
+        let p0 = self.c.params_pool.len() as u32;
+        if !is_entry {
+            for k in 0..f.block_params(b).len() {
+                let p = f.block_params(b)[k];
+                let r = self.vreg(p);
+                self.c.params_pool.push(r.as_vreg().unwrap());
+            }
+        }
+        let p1 = self.c.params_pool.len() as u32;
+        let id = self.mblock(b);
+        self.c.mblocks.push(MBlock { id, start, end, params: (p0, p1), args: block_args });
+        // Auxiliary blocks (edge blocks, switch trees).
+        for k in 0..self.c.aux.len() {
+            let a = &self.c.aux[k];
+            let (id, s, e, args) = (a.id, a.start, a.end, a.args);
+            let start = self.c.insts.len() as u32;
+            for i in s..e {
+                let mi = self.c.aux_insts[i as usize];
+                self.c.insts.push(mi);
+            }
+            let end = self.c.insts.len() as u32;
+            let np = self.c.params_pool.len() as u32;
+            self.c.mblocks.push(MBlock { id, start, end, params: (np, np), args });
+        }
+        Ok(())
+    }
+
+    /// Moves incoming arguments into their virtual registers. An `i128`
+    /// signature parameter covers two consecutive (lo, hi) block params.
+    fn lower_params(&mut self) -> R<()> {
+        let f = self.f;
+        let abi = classify(&f.sig, &[], self.darwin)?;
+        let entry = f.entry_block().unwrap();
+        let params = f.block_params(entry);
+        let mut pi = 0;
+        for loc in abi.args.iter().copied() {
+            let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
+                ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
+                ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
+                l => ([(l, params[pi]), (l, params[pi])], 1),
+            };
+            pi += n;
+            for &(l, p) in &slots[..n] {
+                if self.c.uses[p.index()] == 0 {
+                    continue;
+                }
+                let ty = self.ty(p);
+                let rd = self.vreg(p);
+                match l {
+                    ArgLoc::Reg(preg) => {
+                        if ty.is_float() {
+                            self.emit(MInst::FMov { rd, rn: Reg::preg(preg) });
+                        } else {
+                            self.emit(MInst::Mov { rd, rm: Reg::preg(preg) });
+                        }
+                    }
+                    ArgLoc::Stack(off) => {
+                        self.c.uses_incoming_stack = true;
+                        self.emit(MInst::Load { op: load_op(ty), rd, mem: AMode::InArg { off: off as i64 } });
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        if pi != params.len() {
+            return Err(CodegenError::Invalid("entry block params do not match the signature".into()));
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------- terminators
+
+    /// Lowers a terminator; returns the block-argument range of the block.
+    fn lower_terminator(&mut self, inst: Inst) -> R<(u32, u32)> {
+        let f = self.f;
+        let none = (self.c.args_pool.len() as u32, self.c.args_pool.len() as u32);
+        match *f.inst(inst) {
+            InstData::Jump { dest } => {
+                let target = self.mblock(dest.block);
+                // Sink single-use pure computations feeding only the jump
+                // (e.g. `i + 1` computed at the top of a loop body) to just
+                // before it: the old and new values then don't overlap and
+                // the allocator can keep both in one register.
+                for k in 0..dest.args.len() {
+                    let a = f.list(dest.args)[k];
+                    // (No side effect may lie between `d` and the jump: `d`
+                    // may itself fold loads.)
+                    if let Some(d) = self.fusable(a, inst)
+                        && f.num_results(d) == 1
+                        && self.c.inst_color[d.index()] == self.c.inst_color[inst.index()]
+                        && !matches!(f.inst(d), InstData::Iconst { .. } | InstData::Fconst { .. })
+                    {
+                        self.c.fused[d.index()] = true;
+                        self.lower_inst(d)?;
+                    }
+                }
+                let a0 = self.c.args_pool.len() as u32;
+                for k in 0..dest.args.len() {
+                    let a = f.list(dest.args)[k];
+                    let r = self.reg(a);
+                    self.c.args_pool.push(r.as_vreg().unwrap());
+                }
+                let a1 = self.c.args_pool.len() as u32;
+                self.emit(MInst::Jump { target });
+                Ok((a0, a1))
+            }
+            InstData::Brif { cond, then_dest, else_dest } => {
+                let t = self.edge_target(then_dest);
+                let e = self.edge_target(else_dest);
+                let kind = self.lower_cond(cond, inst);
+                self.emit(MInst::CondBr { kind, taken: t, not_taken: e });
+                Ok(none)
+            }
+            InstData::Switch { arg, table } => {
+                self.lower_switch(arg, table, inst)?;
+                Ok(none)
+            }
+            InstData::Return { args } => {
+                let abi = classify(&f.sig, &[], self.darwin)?;
+                let mut uses = PRegSet::EMPTY;
+                let mut moves: SmallVec<[(Reg, Reg, bool); 4]> = SmallVec::new();
+                let vals = f.list(args);
+                let mut vi = 0;
+                for (k, loc) in abi.rets.iter().copied().enumerate() {
+                    let regs: SmallVec<[PReg; 2]> = match loc {
+                        ArgLoc::Reg(p) => smallvec::smallvec![p],
+                        ArgLoc::RegPair(a, b) => smallvec::smallvec![a, b],
+                        _ => return unsupported("stack return value"),
+                    };
+                    for p in regs {
+                        let a = vals[vi];
+                        vi += 1;
+                        let ty = self.ty(a);
+                        let ext = f.sig.returns[k].ext;
+                        let r = if ty.is_int() && ty.bits() < 32 && ext != ArgExt::None {
+                            self.ext32(a, ext == ArgExt::Sext)
+                        } else {
+                            self.reg(a)
+                        };
+                        moves.push((Reg::preg(p), r, ty.is_float()));
+                        uses.insert(p);
+                    }
+                }
+                for (p, r, fl) in moves {
+                    if fl {
+                        self.emit(MInst::FMov { rd: p, rn: r });
+                    } else {
+                        self.emit(MInst::Mov { rd: p, rm: r });
+                    }
+                }
+                let info = self.add_info(CallInfo { uses, ..Default::default() });
+                self.emit(MInst::Ret { info });
+                Ok(none)
+            }
+            InstData::Trap { code } => {
+                self.emit(MInst::Trap { code: code.0 });
+                Ok(none)
+            }
+            _ => Err(CodegenError::Invalid("block does not end in a terminator".into())),
+        }
+    }
+
+    fn add_info(&mut self, ci: CallInfo) -> u32 {
+        self.c.call_infos.push(ci);
+        (self.c.call_infos.len() - 1) as u32
+    }
+
+    /// Lowers the branch condition `cond` (an integer, nonzero = true).
+    fn lower_cond(&mut self, cond: Value, user: Inst) -> CondBrKind {
+        if let Some(c) = self.fuse_overflow_flag(cond, user) {
+            return CondBrKind::Cond(c);
+        }
+        if let Some(d) = self.fusable(cond, user) {
+            match *self.f.inst(d) {
+                InstData::Icmp { cc, args } => {
+                    self.fuse(d);
+                    return self.lower_icmp_branch(cc, args[0], args[1], d);
+                }
+                InstData::Fcmp { cc, args } => {
+                    self.fuse(d);
+                    let c = self.emit_fcmp(cc, args[0], args[1]);
+                    return CondBrKind::Cond(c);
+                }
+                _ => {}
+            }
+        }
+        self.test_nonzero(cond)
+    }
+
+    /// `brif (overflow flag)`: compute the overflow op at the branch and
+    /// branch on the flags directly (b.vs / b.hs / ...), when the op's value
+    /// result is not used between the op and the branch.
+    fn fuse_overflow_flag(&mut self, cond: Value, user: Inst) -> Option<Cond> {
+        let f = self.f;
+        let cond = f.resolve(cond);
+        let ValueDef::Result(d, 1) = f.value_def(cond) else { return None };
+        let InstData::Overflow { op, args } = *f.inst(d) else { return None };
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[cond.index()] != 1 || self.c.fused[d.index()] {
+            return None;
+        }
+        let val = f.result(d, 0);
+        let insts = f.block_insts(Block(self.c.inst_block[d.index()]));
+        let pos = insts.iter().position(|&i| i == d)?;
+        let mut used_between = false;
+        for &i in &insts[pos + 1..] {
+            if i == user {
+                break;
+            }
+            f.for_each_arg(i, |v| used_between |= f.resolve(v) == val);
+            if used_between {
+                return None;
+            }
+        }
+        self.c.fused[d.index()] = true;
+        self.c.uses[cond.index()] = 0;
+        Some(self.emit_overflow(d, op, args[0], args[1]))
+    }
+
+    fn test_nonzero(&mut self, v: Value) -> CondBrKind {
+        let ty = self.ty(v);
+        match ty.bits() {
+            64 => CondBrKind::NotZero(self.reg(v), Size::X),
+            32 => CondBrKind::NotZero(self.reg(v), Size::W),
+            _ if self.known_zext(v) => CondBrKind::NotZero(self.reg(v), Size::W),
+            bits => {
+                let r = self.reg(v);
+                let mask = logical_imm((1u64 << bits) - 1, 32).unwrap();
+                self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz: Size::W, rd: zr(), rn: r, bits: mask });
+                CondBrKind::Cond(Cond::Ne)
+            }
+        }
+    }
+
+    fn lower_icmp_branch(&mut self, cc: IntCC, a: Value, b: Value, icmp: Inst) -> CondBrKind {
+        let ty = self.ty(a);
+        let bits = ty.bits();
+        let (mut a, mut b, mut cc) = (a, b, cc);
+        if self.iconst(a).is_some() && self.iconst(b).is_none() {
+            std::mem::swap(&mut a, &mut b);
+            cc = cc.swap();
+        }
+        if let Some(0) = self.iconst(b) {
+            if bits >= 32 {
+                let sz = size_of(ty);
+                match cc {
+                    IntCC::Eq | IntCC::Ne => {
+                        // tbz/tbnz for single-bit masks.
+                        if let Some(d) = self.fusable(a, icmp)
+                            && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
+                        {
+                            let (x, m) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
+                            if let Some(mask) = self.iconst(m)
+                                && mask.is_power_of_two()
+                            {
+                                self.fuse(d);
+                                self.consume(b);
+                                self.consume(m);
+                                let r = self.reg(x);
+                                return CondBrKind::TestBit(r, mask.trailing_zeros() as u8, cc == IntCC::Ne);
+                            }
+                        }
+                        self.consume(b);
+                        let r = self.reg(a);
+                        return if cc == IntCC::Eq { CondBrKind::Zero(r, sz) } else { CondBrKind::NotZero(r, sz) };
+                    }
+                    IntCC::Slt | IntCC::Sge => {
+                        self.consume(b);
+                        let r = self.reg(a);
+                        return CondBrKind::TestBit(r, (bits - 1) as u8, cc == IntCC::Slt);
+                    }
+                    _ => {}
+                }
+            } else if matches!(cc, IntCC::Eq | IntCC::Ne) {
+                // Narrow compare against zero: test the low bits.
+                if let Some(d) = self.fusable(a, icmp)
+                    && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
+                {
+                    let (x, m) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
+                    if let Some(mask) = self.iconst(m)
+                        && mask.is_power_of_two()
+                    {
+                        self.fuse(d);
+                        self.consume(b);
+                        self.consume(m);
+                        let r = self.reg(x);
+                        return CondBrKind::TestBit(r, mask.trailing_zeros() as u8, cc == IntCC::Ne);
+                    }
+                }
+                self.consume(b);
+                if self.known_zext(a) {
+                    let r = self.reg(a);
+                    return if cc == IntCC::Eq { CondBrKind::Zero(r, Size::W) } else { CondBrKind::NotZero(r, Size::W) };
+                }
+                let r = self.reg(a);
+                let mask = logical_imm((1u64 << bits) - 1, 32).unwrap();
+                self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz: Size::W, rd: zr(), rn: r, bits: mask });
+                return CondBrKind::Cond(int_cond(cc));
+            }
+        }
+        let c = self.emit_icmp(cc, a, b, Some(icmp));
+        CondBrKind::Cond(c)
+    }
+
+    /// Emits a flag-setting comparison for `a cc b`; returns the condition.
+    fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>) -> Cond {
+        let ty = self.ty(a);
+        let bits = ty.bits();
+        let (mut a, mut b, mut cc) = (a, b, cc);
+        if self.iconst(a).is_some() && self.iconst(b).is_none() {
+            std::mem::swap(&mut a, &mut b);
+            cc = cc.swap();
+        }
+        let signed = cc.is_signed();
+        if bits >= 32 {
+            let sz = size_of(ty);
+            let rn = self.reg(a);
+            if let Some(c) = self.iconst(b) {
+                let cv = if bits == 32 { (c as u32 as i32) as i64 } else { c as i64 };
+                if let Some((imm, lsl12)) = imm12(cv as u64) {
+                    self.consume(b);
+                    self.emit(MInst::AluRRImm12 { op: AluOp::Subs, sz, rd: zr(), rn, imm, lsl12 });
+                    return int_cond(cc);
+                }
+                if cv != i64::MIN
+                    && let Some((imm, lsl12)) = imm12(cv.wrapping_neg() as u64)
+                {
+                    self.consume(b);
+                    self.emit(MInst::AluRRImm12 { op: AluOp::Adds, sz, rd: zr(), rn, imm, lsl12 });
+                    return int_cond(cc);
+                }
+            }
+            // Shifted / extended second operand.
+            if let Some(u) = user
+                && let Some((rm, shift, amt)) = self.shifted_operand(b, u, ty)
+            {
+                self.emit(MInst::AluRRRShift { op: AluOp::Subs, sz, rd: zr(), rn, rm, shift, amt });
+                return int_cond(cc);
+            }
+            let rm = self.reg(b);
+            self.emit(MInst::AluRRR { op: AluOp::Subs, sz, rd: zr(), rn, rm });
+            return int_cond(cc);
+        }
+        // Narrow: extend the first operand, use an extended-register or
+        // immediate compare for the second.
+        let ra = self.ext32(a, signed);
+        if let Some(c) = self.iconst(b) {
+            let cv = if signed { sext_bits(c, bits) } else { c as i64 };
+            if let Some((imm, lsl12)) = imm12(cv as u64) {
+                self.consume(b);
+                self.emit(MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: ra, imm, lsl12 });
+                return int_cond(cc);
+            }
+            if let Some((imm, lsl12)) = imm12(cv.wrapping_neg() as u64) {
+                self.consume(b);
+                self.emit(MInst::AluRRImm12 { op: AluOp::Adds, sz: Size::W, rd: zr(), rn: ra, imm, lsl12 });
+                return int_cond(cc);
+            }
+        }
+        let rb = self.reg(b);
+        let ext = match (bits, signed) {
+            (8, false) => ExtOp::Uxtb,
+            (8, true) => ExtOp::Sxtb,
+            (16, false) => ExtOp::Uxth,
+            _ => ExtOp::Sxth,
+        };
+        self.emit(MInst::AluRRRExt { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: ra, rm: rb, ext, amt: 0 });
+        int_cond(cc)
+    }
+
+    fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Cond {
+        let sz = if self.ty(a) == Type::F32 { FSize::S } else { FSize::D };
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        self.emit(MInst::FpuCmp { sz, rn, rm });
+        float_cond(cc)
+    }
+
+    /// Sets flags for a select/branch condition value; returns the condition
+    /// that is true when `cond` is nonzero.
+    fn cond_flags(&mut self, cond: Value, user: Inst) -> Cond {
+        if let Some(d) = self.fusable(cond, user) {
+            match *self.f.inst(d) {
+                InstData::Icmp { cc, args } => {
+                    self.fuse(d);
+                    return self.emit_icmp(cc, args[0], args[1], Some(d));
+                }
+                InstData::Fcmp { cc, args } => {
+                    self.fuse(d);
+                    return self.emit_fcmp(cc, args[0], args[1]);
+                }
+                _ => {}
+            }
+        }
+        let ty = self.ty(cond);
+        let r = self.reg(cond);
+        match ty.bits() {
+            64 | 32 => {
+                self.emit(MInst::AluRRImm12 { op: AluOp::Subs, sz: size_of(ty), rd: zr(), rn: r, imm: 0, lsl12: false });
+            }
+            bits => {
+                let mask = logical_imm((1u64 << bits) - 1, 32).unwrap();
+                self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz: Size::W, rd: zr(), rn: r, bits: mask });
+            }
+        }
+        Cond::Ne
+    }
+
+    fn lower_switch(&mut self, arg: Value, table: SwitchRef, inst: Inst) -> R<()> {
+        let f = self.f;
+        let data = &f.switches[table.index()];
+        let mut cases = std::mem::take(&mut self.c.cases);
+        cases.clear();
+        cases.extend(data.cases.iter().copied());
+        cases.sort_by_key(|c| c.0);
+        let default = data.default;
+        if cases.is_empty() {
+            // Degenerates to a jump; reuse the edge machinery.
+            let t = self.edge_target(default);
+            self.emit(MInst::Jump { target: t });
+            self.c.cases = cases;
+            return Ok(());
+        }
+        let _ = inst;
+        let sel = self.ext64(arg, false);
+        let n = cases.len() as u64;
+        let min = cases[0].0;
+        let max = cases[cases.len() - 1].0;
+        let range = max.wrapping_sub(min).wrapping_add(1);
+        if n >= 4 && range != 0 && range <= 3 * n && range <= 1 << 16 {
+            // Dense: bounds check + jump table.
+            let idx = if min == 0 {
+                sel
+            } else {
+                let rd = self.new_int();
+                if let Some((imm, lsl12)) = imm12(min) {
+                    self.emit(MInst::AluRRImm12 { op: AluOp::Sub, sz: Size::X, rd, rn: sel, imm, lsl12 });
+                } else {
+                    let c = self.load_const(Size::X, min);
+                    self.emit(MInst::AluRRR { op: AluOp::Sub, sz: Size::X, rd, rn: sel, rm: c });
+                }
+                rd
+            };
+            let def_main = self.edge_target_ex(default, true);
+            let jt_id = self.new_mblock_id();
+            self.cmp_imm(idx, range - 1, Size::X);
+            self.emit(MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: def_main, not_taken: jt_id });
+            // Jump-table block.
+            let main_cur = std::mem::take(&mut self.c.cur);
+            self.dup_args(default);
+            let def_jt = self.edge_target_ex(default, true);
+            let start = self.c.jt_targets.len() as u32;
+            let mut ci = 0;
+            for v in 0..range {
+                let key = min.wrapping_add(v);
+                let t = if ci < cases.len() && cases[ci].0 == key {
+                    ci += 1;
+                    self.edge_target(cases[ci - 1].1)
+                } else {
+                    def_jt
+                };
+                self.c.jt_targets.push(t);
+            }
+            self.emit(MInst::JumpTable { idx, start, len: range as u32 });
+            // The jump-table block must come before the edge blocks it
+            // created? Order does not matter for correctness.
+            self.push_aux(jt_id, (0, 0));
+            self.c.cur = main_cur;
+        } else {
+            self.switch_tree(sel, &cases, default);
+        }
+        self.c.cases = cases;
+        Ok(())
+    }
+
+    fn cmp_imm(&mut self, rn: Reg, c: u64, sz: Size) {
+        if let Some((imm, lsl12)) = imm12(c) {
+            self.emit(MInst::AluRRImm12 { op: AluOp::Subs, sz, rd: zr(), rn, imm, lsl12 });
+        } else {
+            let r = self.load_const(sz, c);
+            self.emit(MInst::AluRRR { op: AluOp::Subs, sz, rd: zr(), rn, rm: r });
+        }
+    }
+
+    /// Emits a binary/linear compare tree for `cases`; the first test goes
+    /// into the current (main) block, the others into auxiliary blocks.
+    fn switch_tree(&mut self, sel: Reg, cases: &[(u64, BlockCall)], default: BlockCall) {
+        let mut nodes: Vec<(u32, u64, Cond, u32, u32)> = Vec::new();
+        // With more than one leaf chain, several blocks fall back to default.
+        let force = cases.len() > 3;
+        let mut ndef = 0;
+        self.tree_nodes(cases, default, force, NONE, &mut nodes, &mut ndef);
+        for (id, val, cond, t, e) in nodes {
+            if id == NONE {
+                self.cmp_imm(sel, val, Size::X);
+                self.emit(MInst::CondBr { kind: CondBrKind::Cond(cond), taken: t, not_taken: e });
+            } else {
+                let saved = std::mem::take(&mut self.c.cur);
+                self.cmp_imm(sel, val, Size::X);
+                self.emit(MInst::CondBr { kind: CondBrKind::Cond(cond), taken: t, not_taken: e });
+                self.push_aux(id, (0, 0));
+                self.c.cur = saved;
+            }
+        }
+    }
+
+    fn tree_nodes(
+        &mut self,
+        cases: &[(u64, BlockCall)],
+        default: BlockCall,
+        force: bool,
+        id: u32,
+        nodes: &mut Vec<(u32, u64, Cond, u32, u32)>,
+        ndef: &mut u32,
+    ) {
+        if cases.len() <= 3 {
+            let mut cur_id = id;
+            for (k, &(val, bc)) in cases.iter().enumerate() {
+                let t = self.edge_target(bc);
+                let next = if k + 1 == cases.len() {
+                    if *ndef > 0 {
+                        self.dup_args(default);
+                    }
+                    *ndef += 1;
+                    self.edge_target_ex(default, force)
+                } else {
+                    self.new_mblock_id()
+                };
+                nodes.push((cur_id, val, Cond::Eq, t, next));
+                cur_id = next;
+            }
+            return;
+        }
+        let mid = cases.len() / 2;
+        let left = self.new_mblock_id();
+        let right = self.new_mblock_id();
+        nodes.push((id, cases[mid].0, Cond::Lo, left, right));
+        self.tree_nodes(&cases[..mid], default, force, left, nodes, ndef);
+        self.tree_nodes(&cases[mid..], default, force, right, nodes, ndef);
+    }
+}
+
+/// Loop rotation by block placement: for a loop `H: brif c, body, exit;
+/// ...; L: jump H` laid out header-first, move `H` right after its last
+/// latch `L`. The latch then falls through into the header test, and the
+/// loop runs one taken branch per iteration instead of two (the entry pays
+/// one extra jump).
+fn rotate_loops(f: &Function, order: &mut Vec<Block>, scratch: &mut Vec<Block>) {
+    let n = f.blocks.len();
+    if order.len() < 3 {
+        return;
+    }
+    let mut pos = vec![u32::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        pos[b.index()] = i as u32;
+    }
+    // header -> position of its last latch
+    let mut move_after = vec![u32::MAX; n];
+    let mut any = false;
+    for (li, &l) in order.iter().enumerate() {
+        let Some(t) = f.terminator(l) else { continue };
+        let InstData::Jump { dest } = *f.inst(t) else { continue };
+        let h = dest.block;
+        let hp = pos[h.index()];
+        if hp == 0 || hp >= li as u32 || f.blocks[h.index()].cold {
+            continue;
+        }
+        let Some(ht) = f.terminator(h) else { continue };
+        let InstData::Brif { then_dest, else_dest, .. } = *f.inst(ht) else { continue };
+        // The header must fall into the loop body (the block after it).
+        let next = order[hp as usize + 1];
+        if then_dest.block != next && else_dest.block != next {
+            continue;
+        }
+        // Only small header blocks (the loop test) are moved.
+        if f.block_insts(h).len() > 8 {
+            continue;
+        }
+        let m = &mut move_after[h.index()];
+        if *m == u32::MAX || *m < li as u32 {
+            *m = li as u32;
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    scratch.clear();
+    // After moving, headers keyed by their latch.
+    let mut at: Vec<(u32, Block)> = Vec::new();
+    for &b in order.iter() {
+        let m = move_after[b.index()];
+        if m != u32::MAX {
+            at.push((m, b));
+        }
+    }
+    at.sort_by_key(|x| std::cmp::Reverse(x.0));
+    for (i, &b) in order.iter().enumerate() {
+        if move_after[b.index()] == u32::MAX {
+            scratch.push(b);
+        }
+        while let Some(&(m, h)) = at.last() {
+            if m as usize != i {
+                break;
+            }
+            scratch.push(h);
+            at.pop();
+        }
+    }
+    debug_assert!(at.is_empty());
+    std::mem::swap(order, scratch);
+}
+
+pub(crate) fn load_op(ty: Type) -> LoadOp {
+    match ty {
+        Type::I8 => LoadOp::U8,
+        Type::I16 => LoadOp::U16,
+        Type::I32 => LoadOp::U32,
+        Type::I64 => LoadOp::X64,
+        Type::F32 => LoadOp::F32,
+        Type::F64 => LoadOp::F64,
+        Type::I128 => unreachable!(),
+    }
+}
+
+pub(crate) fn store_op(ty: Type) -> StoreOp {
+    match ty {
+        Type::I8 => StoreOp::B8,
+        Type::I16 => StoreOp::H16,
+        Type::I32 => StoreOp::W32,
+        Type::I64 => StoreOp::X64,
+        Type::F32 => StoreOp::F32,
+        Type::F64 => StoreOp::F64,
+        Type::I128 => unreachable!(),
+    }
+}

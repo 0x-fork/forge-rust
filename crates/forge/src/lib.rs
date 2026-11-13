@@ -1,7 +1,14 @@
 //! Forge facade: IR module in, object file out.
 //!
-//! STUB: API contract used by `rustc_codegen_forge`; being implemented.
+//! ```text
+//! verify -> forge_opt::optimize_module -> verify -> per-function codegen
+//! (parallel, one CodegenContext per thread) -> object writer
+//! ```
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub use forge_codegen as codegen;
+pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, Triple};
 pub use forge_ir as ir;
 pub use forge_opt::OptLevel;
 
@@ -14,8 +21,22 @@ pub struct CompileOptions {
     pub verify: bool,
     /// Worker threads for per-function work (0 = available parallelism).
     pub threads: usize,
-    /// Put each function in its own section (enables dead-stripping).
+    /// Put each function in its own section (enables dead-stripping). On
+    /// Mach-O every object uses `MH_SUBSECTIONS_VIA_SYMBOLS`, which gives
+    /// the same effect, so this flag is currently a no-op there.
     pub function_sections: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        CompileOptions {
+            triple: Triple::host().text,
+            opt_level: OptLevel::O0,
+            verify: false,
+            threads: 0,
+            function_sections: true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -28,9 +49,129 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+impl From<CodegenError> for Error {
+    fn from(e: CodegenError) -> Self {
+        Error(e.to_string())
+    }
+}
+
+/// Looks up the instruction-set backend for `triple`.
+pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
+    let t = Triple::parse(triple).map_err(Error)?;
+    match t.arch {
+        codegen::Arch::Aarch64 => Ok(forge_aarch64::isa(t)),
+        a => Err(Error(format!("no backend for architecture {a:?} yet"))),
+    }
+}
+
+/// Statistics of one [`compile_module_with_stats`] run.
+#[derive(Clone, Debug, Default)]
+pub struct CompileStats {
+    pub functions: usize,
+    /// IR instructions placed in function layouts (after optimization).
+    pub ir_insts: usize,
+    pub machine_insts: usize,
+    pub code_bytes: usize,
+    pub threads_used: usize,
+}
+
 /// Optimizes and compiles `module`, returning the bytes of a relocatable
 /// object file for `opts.triple`.
 pub fn compile_module(module: ir::Module, opts: &CompileOptions) -> Result<Vec<u8>, Error> {
-    let _ = (module, opts);
-    Err(Error("forge::compile_module: not implemented yet".into()))
+    compile_module_with_stats(module, opts).map(|(o, _)| o)
+}
+
+pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) -> Result<(Vec<u8>, CompileStats), Error> {
+    let isa = lookup_isa(&opts.triple)?;
+    if opts.verify {
+        ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
+    }
+    forge_opt::optimize_module(&mut module, opts.opt_level);
+    if opts.verify {
+        ir::verify::verify_module(&module).map_err(|e| Error(format!("after optimization: {e}")))?;
+    }
+    let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
+    let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &forge_object::ObjectOptions { unwind_info: true })
+        .map_err(|e| Error(e.to_string()))?;
+    stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
+    Ok((obj, stats))
+}
+
+/// Runs the optimizer on `module` (exposed for tools and benchmarks).
+pub fn optimize_module(module: &mut ir::Module, level: OptLevel) {
+    forge_opt::optimize_module(module, level);
+}
+
+/// Writes the object file for already compiled functions.
+pub fn codegen_object(isa: &dyn TargetIsa, module: &ir::Module, funcs: &[(ir::FuncId, CompiledFunction)]) -> Vec<u8> {
+    forge_object::write_object(isa.triple(), &module.decls, funcs, &forge_object::ObjectOptions { unwind_info: true })
+        .expect("object writing failed")
+}
+
+impl CompileStats {
+    pub fn code_bytes_or(&self, funcs: &[(ir::FuncId, CompiledFunction)]) -> usize {
+        if self.code_bytes > 0 { self.code_bytes } else { funcs.iter().map(|(_, f)| f.code.len()).sum() }
+    }
+}
+
+/// Compiles every defined function of `module` (in parallel when worth it).
+/// Results are in `FuncId` order.
+pub fn compile_functions(
+    isa: &dyn TargetIsa,
+    module: &ir::Module,
+    threads: usize,
+) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
+    let work: Vec<(ir::FuncId, &ir::Function)> = module.defined_funcs().collect();
+    let sizes: Vec<usize> = work.iter().map(|(_, f)| f.num_live_insts()).collect();
+    let total: usize = sizes.iter().sum();
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let max_threads = if threads == 0 { avail } else { threads };
+    // Small modules don't pay thread start-up (~20-50us per thread).
+    let nthreads = max_threads.min(work.len()).min(1 + total / 2000).max(1);
+    let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
+    let decls = &module.decls;
+    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
+    if nthreads <= 1 {
+        let mut ctx = codegen::CodegenContext::new();
+        for (k, (_, f)) in work.iter().enumerate() {
+            out[k] = Some(isa.compile_function(decls, f, &mut ctx));
+        }
+    } else {
+        // Biggest functions first for better load balance.
+        let mut order: Vec<usize> = (0..work.len()).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
+        let next = AtomicUsize::new(0);
+        let results: Vec<Vec<(usize, Result<CompiledFunction, CodegenError>)>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..nthreads)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut ctx = codegen::CodegenContext::new();
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= order.len() {
+                                break;
+                            }
+                            let k = order[i];
+                            local.push((k, isa.compile_function(decls, work[k].1, &mut ctx)));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().expect("codegen thread panicked")).collect()
+        });
+        for v in results {
+            for (k, r) in v {
+                out[k] = Some(r);
+            }
+        }
+    }
+    let mut funcs = Vec::with_capacity(work.len());
+    for (k, r) in out.into_iter().enumerate() {
+        let cf = r.unwrap()?;
+        stats.machine_insts += cf.num_insts as usize;
+        funcs.push((work[k].0, cf));
+    }
+    Ok((funcs, stats))
 }

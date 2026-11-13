@@ -1,1 +1,303 @@
-fn main() { eprintln!("TODO"); }
+//! `forge` command-line driver.
+//!
+//! ```text
+//! forge compile in.fir -o out.o [-O0|-O1|-O2|-O3] [--verify] [--target TRIPLE] [-j N]
+//! forge disasm  in.fir [-O..]        # compile and print llvm-objdump output
+//! forge opt     in.fir -O2           # print optimized IR
+//! forge bench   in.fir [-O..] [-n ITERS] [-j N]
+//! forge gen     out.fir [N]          # synthetic benchmark module (N functions)
+//! ```
+
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+use forge::{CompileOptions, OptLevel};
+
+struct Args {
+    cmd: String,
+    input: Option<String>,
+    output: Option<String>,
+    opt: OptLevel,
+    verify: bool,
+    triple: Option<String>,
+    threads: usize,
+    iters: usize,
+    rest: Vec<String>,
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [NUM_FUNCS] [--big]"
+    );
+    ExitCode::from(2)
+}
+
+fn parse_args() -> Option<Args> {
+    let mut it = std::env::args().skip(1);
+    let cmd = it.next()?;
+    let mut a = Args {
+        cmd,
+        input: None,
+        output: None,
+        opt: OptLevel::O0,
+        verify: false,
+        triple: None,
+        threads: 1,
+        iters: 5,
+        rest: Vec::new(),
+    };
+    while let Some(s) = it.next() {
+        match s.as_str() {
+            "-o" => a.output = Some(it.next()?),
+            "-O0" => a.opt = OptLevel::O0,
+            "-O1" => a.opt = OptLevel::O1,
+            "-O2" => a.opt = OptLevel::O2,
+            "-O3" => a.opt = OptLevel::O3,
+            "--verify" => a.verify = true,
+            "--target" => a.triple = Some(it.next()?),
+            "-j" => a.threads = it.next()?.parse().ok()?,
+            "-n" => a.iters = it.next()?.parse().ok()?,
+            _ if a.input.is_none() => a.input = Some(s),
+            _ => a.rest.push(s),
+        }
+    }
+    Some(a)
+}
+
+fn load(path: &str) -> Result<forge::ir::Module, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    forge::ir::parse::parse_module(&src).map_err(|e| format!("{path}:{e}"))
+}
+
+fn options(a: &Args) -> CompileOptions {
+    let mut o = CompileOptions { opt_level: a.opt, verify: a.verify, threads: a.threads, ..Default::default() };
+    if let Some(t) = &a.triple {
+        o.triple = t.clone();
+    }
+    o
+}
+
+fn objdump() -> Option<String> {
+    if let Ok(home) = std::env::var("HOME") {
+        let p = format!("{home}/.rustup/toolchains/nightly-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-objdump");
+        if std::path::Path::new(&p).exists() {
+            return Some(p);
+        }
+    }
+    Command::new("llvm-objdump").arg("--version").output().ok().map(|_| "llvm-objdump".to_string())
+}
+
+fn run(a: Args) -> Result<(), String> {
+    match a.cmd.as_str() {
+        "compile" => {
+            let input = a.input.clone().ok_or("missing input")?;
+            let out = a.output.clone().unwrap_or_else(|| input.trim_end_matches(".fir").to_string() + ".o");
+            let m = load(&input)?;
+            let obj = forge::compile_module(m, &options(&a)).map_err(|e| e.to_string())?;
+            std::fs::write(&out, obj).map_err(|e| format!("{out}: {e}"))
+        }
+        "disasm" => {
+            let input = a.input.clone().ok_or("missing input")?;
+            let m = load(&input)?;
+            let obj = forge::compile_module(m, &options(&a)).map_err(|e| e.to_string())?;
+            let tmp = std::env::temp_dir().join(format!("forge-disasm-{}.o", std::process::id()));
+            std::fs::write(&tmp, obj).map_err(|e| e.to_string())?;
+            let od = objdump().ok_or("llvm-objdump not found")?;
+            let o = Command::new(od).args(["-d", "-r", "--no-show-raw-insn"]).arg(&tmp).output().map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(&tmp);
+            print!("{}", String::from_utf8_lossy(&o.stdout));
+            Ok(())
+        }
+        "opt" => {
+            // Print the optimized IR (like `opt -S`).
+            let input = a.input.clone().ok_or("missing input")?;
+            let mut m = load(&input)?;
+            forge::optimize_module(&mut m, a.opt);
+            print!("{}", forge::ir::print::module_to_string(&m));
+            Ok(())
+        }
+        "bench" => {
+            let input = a.input.clone().ok_or("missing input")?;
+            let m = load(&input)?;
+            bench(m, &a);
+            Ok(())
+        }
+        "gen" => {
+            let out = a.input.clone().ok_or("missing output path")?;
+            let n: usize = a.rest.first().and_then(|s| s.parse().ok()).unwrap_or(1000);
+            let text = if a.rest.iter().any(|s| s == "--big") { gen_big(n) } else { gen_module(n) };
+            std::fs::write(&out, text).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unknown command {}", a.cmd)),
+    }
+}
+
+/// CPU time of the calling thread (robust against machine load).
+fn thread_cpu_secs() -> f64 {
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clk: u32, ts: *mut Timespec) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK_THREAD_CPUTIME_ID: u32 = 3;
+    let mut ts = Timespec { sec: 0, nsec: 0 };
+    unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.sec as f64 + ts.nsec as f64 * 1e-9
+}
+
+fn bench(m: forge::ir::Module, a: &Args) {
+    let opts = options(a);
+    let isa = forge::lookup_isa(&opts.triple).unwrap();
+    // Optimize once (the optimizer is measured separately).
+    let mut m2 = m.clone();
+    let t0 = Instant::now();
+    forge_opt_optimize(&mut m2, opts.opt_level);
+    let opt_time = t0.elapsed();
+    let mut best = f64::MAX;
+    let mut best_cpu = f64::MAX;
+    let mut stats = None;
+    for _ in 0..a.iters.max(1) {
+        let t = Instant::now();
+        let c0 = thread_cpu_secs();
+        let (funcs, st) = forge::compile_functions(&*isa, &m2, opts.threads).unwrap();
+        let dt = t.elapsed().as_secs_f64();
+        best_cpu = best_cpu.min(thread_cpu_secs() - c0);
+        best = best.min(dt);
+        std::hint::black_box(&funcs);
+        stats = Some(st);
+    }
+    let st = stats.unwrap();
+    let t = Instant::now();
+    let (funcs, _) = forge::compile_functions(&*isa, &m2, opts.threads).unwrap();
+    let obj = forge::codegen_object(&*isa, &m2, &funcs);
+    let obj_time = t.elapsed().as_secs_f64() - best;
+    println!(
+        "{} functions, {} IR insts -> {} machine insts, {} code bytes",
+        st.functions, st.ir_insts, st.machine_insts, st.code_bytes_or(&funcs)
+    );
+    println!("optimizer ({:?}): {:.2} ms", opts.opt_level, opt_time.as_secs_f64() * 1e3);
+    println!(
+        "codegen (isel+regalloc+emit, {} thread(s)): {:.2} ms = {:.2} M IR insts/s",
+        st.threads_used,
+        best * 1e3,
+        st.ir_insts as f64 / best / 1e6
+    );
+    if st.threads_used == 1 {
+        println!(
+            "codegen thread CPU time: {:.2} ms = {:.2} M IR insts/s per thread",
+            best_cpu * 1e3,
+            st.ir_insts as f64 / best_cpu / 1e6
+        );
+    }
+    println!("object writing: ~{:.2} ms ({} bytes)", obj_time.max(0.0) * 1e3, obj.len());
+}
+
+fn forge_opt_optimize(m: &mut forge::ir::Module, level: OptLevel) {
+    forge::optimize_module(m, level);
+}
+
+/// Synthetic module: a mix of arithmetic, loops, calls, memory and
+/// branches, sized to look like real compiled Rust.
+fn gen_module(n: usize) -> String {
+    let mut s = String::new();
+    s.push_str("decl @ext(i64, i64) -> i64 import\n");
+    for k in 0..n {
+        s.push_str(&format!(
+            r#"func @f{k}(i64, i64, i64) -> i64 export {{
+  ss0 = slot 64 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 {c1}
+  jump block1(v3, v0)
+block1(v5: i64, v6: i64):
+  v7 = imul v6, v4
+  v8 = iadd v7, v1
+  v9 = ushr v8, v4
+  v10 = bxor v8, v9
+  v11 = iconst.i64 7
+  v12 = band v5, v11
+  v13 = ishl v12, v11
+  v14 = stack_addr ss0
+  v15 = iadd v14, v13
+  store v10, v14+8
+  v16 = load.i64 v14+8
+  v17 = iadd v16, v5
+  v18 = iconst.i64 1
+  v19 = iadd v5, v18
+  v20 = icmp ult v19, v2
+  brif v20, block1(v19, v17), block2
+block2:
+  v21 = icmp eq v17, v3
+  brif v21, block3, block4
+block3:
+  v22 = call @ext(v17, v1)
+  v23 = iadd v22, v0
+  return v23
+block4:
+  v24 = sdiv v17, v4
+  v25 = select v21, v24, v6
+  v26 = smax v25, v1
+  return v26
+}}
+"#,
+            c1 = 3 + k % 7
+        ));
+    }
+    s
+}
+
+/// One big function: `n` diamond segments; each segment uses values defined
+/// in earlier segments (long live ranges across many blocks), plus calls.
+fn gen_big(n: usize) -> String {
+    let mut s = String::from("decl @ext(i64, i64) -> i64 import\nfunc @big(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n");
+    let mut vals: Vec<String> = vec!["a".into(), "b".into()];
+    let mut blk = 0;
+    let mut x = 12345u64;
+    let mut rnd = |m: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % m as u64) as usize
+    };
+    for k in 0..n {
+        let p = vals[vals.len() - 1 - rnd(vals.len().min(40))].clone();
+        let q = vals[vals.len() - 1 - rnd(vals.len().min(200))].clone();
+        s += &format!("  c{k} = iconst.i64 {}\n  m{k} = imul {p}, c{k}\n  x{k} = bxor m{k}, {q}\n", k % 97 + 3);
+        s += &format!("  t{k} = icmp ult x{k}, {p}\n");
+        let (bt, be, bj) = (blk + 1, blk + 2, blk + 3);
+        blk += 3;
+        s += &format!("  brif t{k}, block{bt}, block{be}\nblock{bt}:\n  y{k} = iadd x{k}, {q}\n  jump block{bj}(y{k})\n");
+        if k % 8 == 0 {
+            s += &format!("block{be}:\n  z{k} = call @ext(x{k}, {p})\n  jump block{bj}(z{k})\n");
+        } else {
+            s += &format!("block{be}:\n  z{k} = isub x{k}, {q}\n  jump block{bj}(z{k})\n");
+        }
+        s += &format!("block{bj}(w{k}: i64):\n");
+        vals.push(format!("x{k}"));
+        vals.push(format!("w{k}"));
+    }
+    let mut acc = "a".to_string();
+    for k in (0..n).step_by((n / 50).max(1)) {
+        s += &format!("  r{k} = iadd {acc}, w{k}\n");
+        acc = format!("r{k}");
+    }
+    s += &format!("  return {acc}\n}}\n");
+    s
+}
+
+fn main() -> ExitCode {
+    let Some(a) = parse_args() else { return usage() };
+    match run(a) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("forge: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

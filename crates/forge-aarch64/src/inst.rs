@@ -1,0 +1,582 @@
+//! AArch64 machine instructions (before and after register allocation).
+//!
+//! Instructions are created with virtual registers by `lower.rs`; after
+//! allocation, `visit_operands` rewrites them in place to physical
+//! registers and `emit.rs` encodes them. A few variants are pseudo
+//! instructions expanded at emission time using the reserved scratch
+//! registers x16/x17 (constant materialization, CAS, memcpy, ...).
+
+use forge_codegen::{OperandKind, PRegSet, Reg, RelocTarget};
+
+use crate::regs::is_ra_preg;
+
+/// Operand size of an integer instruction.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Size {
+    W,
+    X,
+}
+
+impl Size {
+    #[inline]
+    pub fn sf(self) -> u32 {
+        match self {
+            Size::W => 0,
+            Size::X => 1,
+        }
+    }
+    #[inline]
+    pub fn bits(self) -> u32 {
+        match self {
+            Size::W => 32,
+            Size::X => 64,
+        }
+    }
+    pub fn from_bits(bits: u32) -> Size {
+        if bits > 32 { Size::X } else { Size::W }
+    }
+}
+
+/// Scalar float size.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum FSize {
+    S,
+    D,
+}
+
+impl FSize {
+    #[inline]
+    pub fn ftype(self) -> u32 {
+        match self {
+            FSize::S => 0,
+            FSize::D => 1,
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AluOp {
+    Add,
+    Sub,
+    Adds,
+    Subs,
+    And,
+    Orr,
+    Eor,
+    Ands,
+    Bic,
+    Orn,
+    Eon,
+    // 2-source data processing (register form only)
+    Udiv,
+    Sdiv,
+    Lslv,
+    Lsrv,
+    Asrv,
+    Rorv,
+    Smulh,
+    Umulh,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Alu3Op {
+    Madd,
+    Msub,
+    /// 64 = 32 x 32 signed
+    Smaddl,
+    Umaddl,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum BitOp {
+    Rbit,
+    Rev16,
+    Rev32,
+    Rev,
+    Clz,
+    Cls,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ShiftOp {
+    Lsl = 0,
+    Lsr = 1,
+    Asr = 2,
+    Ror = 3,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ExtOp {
+    Uxtb = 0,
+    Uxth = 1,
+    Uxtw = 2,
+    Uxtx = 3,
+    Sxtb = 4,
+    Sxth = 5,
+    Sxtw = 6,
+    Sxtx = 7,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CselOp {
+    Csel,
+    Csinc,
+    Csinv,
+    Csneg,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
+#[repr(u8)]
+pub enum Cond {
+    Eq = 0,
+    Ne = 1,
+    Hs = 2,
+    Lo = 3,
+    Mi = 4,
+    Pl = 5,
+    Vs = 6,
+    Vc = 7,
+    Hi = 8,
+    Ls = 9,
+    Ge = 10,
+    Lt = 11,
+    Gt = 12,
+    Le = 13,
+    Al = 14,
+}
+
+impl Cond {
+    #[inline]
+    pub fn invert(self) -> Cond {
+        use Cond::*;
+        match self {
+            Eq => Ne,
+            Ne => Eq,
+            Hs => Lo,
+            Lo => Hs,
+            Mi => Pl,
+            Pl => Mi,
+            Vs => Vc,
+            Vc => Vs,
+            Hi => Ls,
+            Ls => Hi,
+            Ge => Lt,
+            Lt => Ge,
+            Gt => Le,
+            Le => Gt,
+            Al => Al,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        use Cond::*;
+        match self {
+            Eq => "eq",
+            Ne => "ne",
+            Hs => "hs",
+            Lo => "lo",
+            Mi => "mi",
+            Pl => "pl",
+            Vs => "vs",
+            Vc => "vc",
+            Hi => "hi",
+            Ls => "ls",
+            Ge => "ge",
+            Lt => "lt",
+            Gt => "gt",
+            Le => "le",
+            Al => "al",
+        }
+    }
+}
+
+/// Load kinds (destination width / extension).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LoadOp {
+    /// ldrb (zero-extends)
+    U8,
+    /// ldrsb into W
+    S8W,
+    /// ldrsb into X
+    S8X,
+    U16,
+    S16W,
+    S16X,
+    /// ldr w (zero-extends)
+    U32,
+    /// ldrsw
+    S32,
+    X64,
+    F32,
+    F64,
+}
+
+impl LoadOp {
+    /// log2 of the access size.
+    pub fn log2(self) -> u32 {
+        match self {
+            LoadOp::U8 | LoadOp::S8W | LoadOp::S8X => 0,
+            LoadOp::U16 | LoadOp::S16W | LoadOp::S16X => 1,
+            LoadOp::U32 | LoadOp::S32 | LoadOp::F32 => 2,
+            LoadOp::X64 | LoadOp::F64 => 3,
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum StoreOp {
+    B8,
+    H16,
+    W32,
+    X64,
+    F32,
+    F64,
+}
+
+impl StoreOp {
+    pub fn log2(self) -> u32 {
+        match self {
+            StoreOp::B8 => 0,
+            StoreOp::H16 => 1,
+            StoreOp::W32 | StoreOp::F32 => 2,
+            StoreOp::X64 | StoreOp::F64 => 3,
+        }
+    }
+}
+
+/// Addressing modes.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AMode {
+    /// `[rn, #off]` (scaled, unscaled or materialized offset).
+    RegOff { rn: Reg, off: i64 },
+    /// `[rn, rm{, lsl #log2(size)}]`
+    RegReg { rn: Reg, rm: Reg, scaled: bool },
+    /// `[rn, wm, uxtw|sxtw {#log2(size)}]`
+    RegExt { rn: Reg, rm: Reg, signed: bool, scaled: bool },
+    /// IR stack slot + offset (SP-relative once the frame is laid out).
+    Slot { slot: u32, off: i64 },
+    /// Outgoing argument area: `[sp, #off]`.
+    OutArg { off: i64 },
+    /// Incoming stack argument: offset from the caller's SP at the call.
+    InArg { off: i64 },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum FpuOp1 {
+    Abs,
+    Neg,
+    Sqrt,
+    /// frintn (nearest, ties even)
+    RintN,
+    /// frintp (ceil)
+    RintP,
+    /// frintm (floor)
+    RintM,
+    /// frintz (trunc)
+    RintZ,
+    /// frinta (nearest, ties away)
+    RintA,
+    /// fcvt to the other size (the `sz` is the source size)
+    Cvt,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum FpuOp2 {
+    Mul,
+    Div,
+    Add,
+    Sub,
+    Max,
+    Min,
+    MaxNm,
+    MinNm,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AtomicOp {
+    Add,
+    Clr,
+    Eor,
+    Set,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+    Swp,
+}
+
+/// Memory ordering suffix of LSE / CAS instructions.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Ordering {
+    pub acquire: bool,
+    pub release: bool,
+}
+
+/// Conditional branch kinds.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CondBrKind {
+    Cond(Cond),
+    Zero(Reg, Size),
+    NotZero(Reg, Size),
+    /// tbz (`set == false`) / tbnz (`set == true`)
+    TestBit(Reg, u8, bool),
+}
+
+impl CondBrKind {
+    pub fn invert(self) -> CondBrKind {
+        match self {
+            CondBrKind::Cond(c) => CondBrKind::Cond(c.invert()),
+            CondBrKind::Zero(r, s) => CondBrKind::NotZero(r, s),
+            CondBrKind::NotZero(r, s) => CondBrKind::Zero(r, s),
+            CondBrKind::TestBit(r, b, s) => CondBrKind::TestBit(r, b, !s),
+        }
+    }
+}
+
+/// Register uses/defs/clobbers of a call or return (side table).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub struct CallInfo {
+    pub uses: PRegSet,
+    pub defs: PRegSet,
+    pub clobbers: PRegSet,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum MemKind {
+    Copy,
+    Move,
+    Set,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum MInst {
+    AluRRR { op: AluOp, sz: Size, rd: Reg, rn: Reg, rm: Reg },
+    AluRRRShift { op: AluOp, sz: Size, rd: Reg, rn: Reg, rm: Reg, shift: ShiftOp, amt: u8 },
+    AluRRRExt { op: AluOp, sz: Size, rd: Reg, rn: Reg, rm: Reg, ext: ExtOp, amt: u8 },
+    AluRRImm12 { op: AluOp, sz: Size, rd: Reg, rn: Reg, imm: u16, lsl12: bool },
+    /// Logical immediate; `bits` is the 13-bit N:immr:imms field.
+    AluRRImmLogic { op: AluOp, sz: Size, rd: Reg, rn: Reg, bits: u16 },
+    AluRRRR { op: Alu3Op, sz: Size, rd: Reg, rn: Reg, rm: Reg, ra: Reg },
+    BitRR { op: BitOp, sz: Size, rd: Reg, rn: Reg },
+    /// sbfm (`signed`) / ubfm
+    Bfm { signed: bool, sz: Size, rd: Reg, rn: Reg, immr: u8, imms: u8 },
+    Extr { sz: Size, rd: Reg, rn: Reg, rm: Reg, lsb: u8 },
+    /// Materialize an integer constant (movz/movn/movk/orr sequence).
+    LoadConst { sz: Size, rd: Reg, value: u64 },
+    /// 64-bit register copy.
+    Mov { rd: Reg, rm: Reg },
+    CSel { op: CselOp, sz: Size, cond: Cond, rd: Reg, rn: Reg, rm: Reg },
+    /// ccmp rn, rm, #nzcv, cond
+    CCmp { sz: Size, rn: Reg, rm: Reg, nzcv: u8, cond: Cond },
+    Load { op: LoadOp, rd: Reg, mem: AMode },
+    Store { op: StoreOp, rt: Reg, mem: AMode },
+
+    FpuRR { op: FpuOp1, sz: FSize, rd: Reg, rn: Reg },
+    FpuRRR { op: FpuOp2, sz: FSize, rd: Reg, rn: Reg, rm: Reg },
+    FpuCmp { sz: FSize, rn: Reg, rm: Reg },
+    FpuCsel { sz: FSize, cond: Cond, rd: Reg, rn: Reg, rm: Reg },
+    /// 64-bit FP register copy.
+    FMov { rd: Reg, rn: Reg },
+    FpuLoadConst { sz: FSize, rd: Reg, bits: u64 },
+    /// fmov s/d <- w/x
+    MovToFpu { sz: FSize, rd: Reg, rn: Reg },
+    /// fmov w/x <- s/d
+    MovFromFpu { sz: FSize, rd: Reg, rn: Reg },
+    /// scvtf / ucvtf
+    IntToFpu { signed: bool, isz: Size, fsz: FSize, rd: Reg, rn: Reg },
+    /// fcvtzs / fcvtzu
+    FpuToInt { signed: bool, isz: Size, fsz: FSize, rd: Reg, rn: Reg },
+    /// rd (early def) = copysign(rn, rm)
+    FCopysign { sz: FSize, rd: Reg, rn: Reg, rm: Reg },
+    /// cnt v.8b
+    VecCnt { rd: Reg, rn: Reg },
+    /// addv b, v.8b
+    VecAddv { rd: Reg, rn: Reg },
+
+    /// LSE atomic: rt = old value of [rn]; [rn] = op([rn], rs).
+    AtomicRmw { op: AtomicOp, size: u8, ord: Ordering, rs: Reg, rt: Reg, rn: Reg },
+    /// rd = old value; expanded as `mov x16, rexp; cas x16, rnew, [rn]; mov rd, x16`.
+    AtomicCas { size: u8, ord: Ordering, rd: Reg, rexp: Reg, rnew: Reg, rn: Reg },
+    /// rd (early def) = old value; [rn] = !(old & rv), via a CAS loop.
+    AtomicNand { size: u8, ord: Ordering, rd: Reg, rn: Reg, rv: Reg },
+    /// ldar
+    LoadAcquire { size: u8, rt: Reg, rn: Reg },
+    /// stlr
+    StoreRelease { size: u8, rt: Reg, rn: Reg },
+    /// dmb ish (`ld == false`) / dmb ishld
+    Fence { ld: bool },
+
+    SymbolAddr { rd: Reg, target: RelocTarget, offset: i64, got: bool },
+    /// x0 = address of the thread-local `target` (Mach-O TLV call).
+    TlsAddr { target: RelocTarget, info: u32 },
+    /// rd = sp + offset of IR stack slot + off
+    StackAddr { rd: Reg, slot: u32, off: i64 },
+
+    Call { target: RelocTarget, info: u32 },
+    CallInd { rn: Reg, info: u32 },
+    Ret { info: u32 },
+
+    Jump { target: u32 },
+    CondBr { kind: CondBrKind, taken: u32, not_taken: u32 },
+    /// Indirect jump through an inline table; `idx` must be in range and
+    /// zero-extended to 64 bits. Targets are `jt_targets[start..start+len]`.
+    JumpTable { idx: Reg, start: u32, len: u32 },
+    Trap { code: u16 },
+
+    /// Inline memcpy/memmove/memset of `len` constant bytes. For `Set`, `src`
+    /// holds the byte value.
+    MemInline { kind: MemKind, dst: Reg, src: Reg, len: u32 },
+}
+
+const _: () = assert!(std::mem::size_of::<MInst>() <= 32);
+
+impl MInst {
+    /// Calls `f` for each register operand, in a fixed order, skipping
+    /// physical registers the allocator does not manage. For moves the
+    /// destination comes first.
+    pub fn visit_operands(&mut self, infos: &[CallInfo], f: &mut impl FnMut(&mut Reg, OperandKind)) {
+        use OperandKind::*;
+        let mut v = |r: &mut Reg, k: OperandKind| {
+            if r.is_virtual() || is_ra_preg(r.to_preg()) {
+                f(r, k)
+            }
+        };
+        let amode = |m: &mut AMode, v: &mut dyn FnMut(&mut Reg, OperandKind)| match m {
+            AMode::RegOff { rn, .. } => v(rn, Use),
+            AMode::RegReg { rn, rm, .. } | AMode::RegExt { rn, rm, .. } => {
+                v(rn, Use);
+                v(rm, Use)
+            }
+            AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } => {}
+        };
+        match self {
+            MInst::AluRRR { rd, rn, rm, .. }
+            | MInst::AluRRRShift { rd, rn, rm, .. }
+            | MInst::AluRRRExt { rd, rn, rm, .. }
+            | MInst::Extr { rd, rn, rm, .. }
+            | MInst::CSel { rd, rn, rm, .. }
+            | MInst::FpuRRR { rd, rn, rm, .. }
+            | MInst::FpuCsel { rd, rn, rm, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::AluRRImm12 { rd, rn, .. }
+            | MInst::AluRRImmLogic { rd, rn, .. }
+            | MInst::BitRR { rd, rn, .. }
+            | MInst::Bfm { rd, rn, .. }
+            | MInst::FpuRR { rd, rn, .. }
+            | MInst::MovToFpu { rd, rn, .. }
+            | MInst::MovFromFpu { rd, rn, .. }
+            | MInst::IntToFpu { rd, rn, .. }
+            | MInst::FpuToInt { rd, rn, .. }
+            | MInst::VecCnt { rd, rn }
+            | MInst::VecAddv { rd, rn } => {
+                v(rd, Def);
+                v(rn, Use)
+            }
+            MInst::Mov { rd, rm } => {
+                v(rd, Def);
+                v(rm, Use)
+            }
+            MInst::FMov { rd, rn } => {
+                v(rd, Def);
+                v(rn, Use)
+            }
+            MInst::AluRRRR { rd, rn, rm, ra, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use);
+                v(ra, Use)
+            }
+            MInst::LoadConst { rd, .. } | MInst::FpuLoadConst { rd, .. } => v(rd, Def),
+            MInst::CCmp { rn, rm, .. } | MInst::FpuCmp { rn, rm, .. } => {
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::Load { rd, mem, .. } => {
+                v(rd, Def);
+                amode(mem, &mut v)
+            }
+            MInst::Store { rt, mem, .. } => {
+                v(rt, Use);
+                amode(mem, &mut v)
+            }
+            MInst::FCopysign { rd, rn, rm, .. } => {
+                v(rd, EarlyDef);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::AtomicRmw { rs, rt, rn, .. } => {
+                v(rt, Def);
+                v(rs, Use);
+                v(rn, Use)
+            }
+            MInst::AtomicCas { rd, rexp, rnew, rn, .. } => {
+                v(rd, Def);
+                v(rexp, Use);
+                v(rnew, Use);
+                v(rn, Use)
+            }
+            MInst::AtomicNand { rd, rn, rv, .. } => {
+                v(rd, EarlyDef);
+                v(rn, Use);
+                v(rv, Use)
+            }
+            MInst::LoadAcquire { rt, rn, .. } => {
+                v(rt, Def);
+                v(rn, Use)
+            }
+            MInst::StoreRelease { rt, rn, .. } => {
+                v(rt, Use);
+                v(rn, Use)
+            }
+            MInst::Fence { .. } | MInst::Jump { .. } | MInst::Trap { .. } => {}
+            MInst::SymbolAddr { rd, .. } | MInst::StackAddr { rd, .. } => v(rd, Def),
+            MInst::TlsAddr { info, .. } | MInst::Call { info, .. } | MInst::Ret { info } => {
+                let ci = infos[*info as usize];
+                for p in ci.uses.iter() {
+                    v(&mut Reg::preg(p), Use)
+                }
+                for p in ci.defs.iter() {
+                    v(&mut Reg::preg(p), Def)
+                }
+            }
+            MInst::CallInd { rn, info } => {
+                v(rn, Use);
+                let ci = infos[*info as usize];
+                for p in ci.uses.iter() {
+                    v(&mut Reg::preg(p), Use)
+                }
+                for p in ci.defs.iter() {
+                    v(&mut Reg::preg(p), Def)
+                }
+            }
+            MInst::CondBr { kind, .. } => match kind {
+                CondBrKind::Cond(_) => {}
+                CondBrKind::Zero(r, _) | CondBrKind::NotZero(r, _) | CondBrKind::TestBit(r, _, _) => v(r, Use),
+            },
+            MInst::JumpTable { idx, .. } => v(idx, Use),
+            MInst::MemInline { dst, src, .. } => {
+                v(dst, Use);
+                v(src, Use)
+            }
+        }
+    }
+
+    pub fn is_move(&self) -> bool {
+        matches!(self, MInst::Mov { .. } | MInst::FMov { .. })
+    }
+
+    pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {
+        match self {
+            MInst::Call { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
+                Some(infos[*info as usize].clobbers)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_call(&self) -> bool {
+        matches!(self, MInst::Call { .. } | MInst::CallInd { .. } | MInst::TlsAddr { .. })
+    }
+}

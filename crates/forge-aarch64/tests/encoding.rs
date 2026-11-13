@@ -1,0 +1,342 @@
+//! Compares our encoder against the system assembler (`cc -c -x assembler`,
+//! i.e. LLVM's integrated assembler) instruction by instruction.
+
+use std::process::Command;
+
+use forge_aarch64::encode::*;
+use forge_aarch64::inst::*;
+use object::{Object, ObjectSection};
+
+fn assemble(asm: &str) -> Option<Vec<u32>> {
+    let dir = std::env::temp_dir().join(format!("forge-enc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let s = dir.join("t.s");
+    let o = dir.join("t.o");
+    std::fs::write(&s, asm).ok()?;
+    let out = Command::new("cc")
+        .args(["-c", "-x", "assembler", "-arch", "arm64", "-march=armv8.1-a+lse"])
+        .arg(&s)
+        .arg("-o")
+        .arg(&o)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        panic!("assembler failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let data = std::fs::read(&o).ok()?;
+    let file = object::File::parse(&*data).unwrap();
+    let text = file.section_by_name("__text").unwrap();
+    let bytes = text.data().unwrap();
+    Some(bytes.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
+fn cases() -> Vec<(String, Vec<u32>)> {
+    use AluOp::*;
+    let mut v: Vec<(String, Vec<u32>)> = Vec::new();
+    let mut c = |asm: &str, w: u32| v.push((asm.to_string(), vec![w]));
+    // add/sub/logical register
+    c("add x1, x2, x3", enc_alu_rrr(Add, Size::X, 1, 2, 3));
+    c("add w1, w2, w3", enc_alu_rrr(Add, Size::W, 1, 2, 3));
+    c("sub x9, x10, x28", enc_alu_rrr(Sub, Size::X, 9, 10, 28));
+    c("subs xzr, x0, x1", enc_alu_rrr(Subs, Size::X, 31, 0, 1));
+    c("adds w5, w6, w7", enc_alu_rrr(Adds, Size::W, 5, 6, 7));
+    c("and x1, x2, x3", enc_alu_rrr(And, Size::X, 1, 2, 3));
+    c("orr w1, wzr, w3", enc_alu_rrr(Orr, Size::W, 1, 31, 3));
+    c("eor x1, x2, x3", enc_alu_rrr(Eor, Size::X, 1, 2, 3));
+    c("ands x1, x2, x3", enc_alu_rrr(Ands, Size::X, 1, 2, 3));
+    c("bic x1, x2, x3", enc_alu_rrr(Bic, Size::X, 1, 2, 3));
+    c("orn w1, wzr, w3", enc_alu_rrr(Orn, Size::W, 1, 31, 3));
+    c("eon x1, x2, x3", enc_alu_rrr(Eon, Size::X, 1, 2, 3));
+    c("udiv x1, x2, x3", enc_alu_rrr(Udiv, Size::X, 1, 2, 3));
+    c("sdiv w1, w2, w3", enc_alu_rrr(Sdiv, Size::W, 1, 2, 3));
+    c("lsl x1, x2, x3", enc_alu_rrr(Lslv, Size::X, 1, 2, 3));
+    c("lsr w1, w2, w3", enc_alu_rrr(Lsrv, Size::W, 1, 2, 3));
+    c("asr x1, x2, x3", enc_alu_rrr(Asrv, Size::X, 1, 2, 3));
+    c("ror w1, w2, w3", enc_alu_rrr(Rorv, Size::W, 1, 2, 3));
+    c("smulh x1, x2, x3", enc_alu_rrr(Smulh, Size::X, 1, 2, 3));
+    c("umulh x1, x2, x3", enc_alu_rrr(Umulh, Size::X, 1, 2, 3));
+    // shifted
+    c("add x1, x2, x3, lsl #5", enc_alu_rrr_shift(Add, Size::X, 1, 2, 3, ShiftOp::Lsl, 5));
+    c("sub w1, w2, w3, lsr #31", enc_alu_rrr_shift(Sub, Size::W, 1, 2, 3, ShiftOp::Lsr, 31));
+    c("subs xzr, x2, x3, asr #63", enc_alu_rrr_shift(Subs, Size::X, 31, 2, 3, ShiftOp::Asr, 63));
+    c("orr x1, x2, x3, ror #7", enc_alu_rrr_shift(Orr, Size::X, 1, 2, 3, ShiftOp::Ror, 7));
+    c("bic w1, w2, w3, lsl #2", enc_alu_rrr_shift(Bic, Size::W, 1, 2, 3, ShiftOp::Lsl, 2));
+    // extended
+    c("add x1, x2, w3, sxtw", enc_alu_rrr_ext(Add, Size::X, 1, 2, 3, ExtOp::Sxtw, 0));
+    c("add x1, x2, w3, uxtw #2", enc_alu_rrr_ext(Add, Size::X, 1, 2, 3, ExtOp::Uxtw, 2));
+    c("subs wzr, w2, w3, uxtb", enc_alu_rrr_ext(Subs, Size::W, 31, 2, 3, ExtOp::Uxtb, 0));
+    c("subs xzr, x2, w3, sxtw", enc_alu_rrr_ext(Subs, Size::X, 31, 2, 3, ExtOp::Sxtw, 0));
+    c("subs wzr, w2, w3, sxth", enc_alu_rrr_ext(Subs, Size::W, 31, 2, 3, ExtOp::Sxth, 0));
+    c("add sp, sp, x16, uxtx", enc_alu_rrr_ext(Add, Size::X, 31, 31, 16, ExtOp::Uxtx, 0));
+    // immediates
+    c("add x1, x2, #4095", enc_alu_imm12(Add, Size::X, 1, 2, 4095, false));
+    c("sub sp, sp, #1, lsl #12", enc_alu_imm12(Sub, Size::X, 31, 31, 1, true));
+    c("add x29, sp, #32", enc_alu_imm12(Add, Size::X, 29, 31, 32, false));
+    c("subs wzr, w3, #12", enc_alu_imm12(Subs, Size::W, 31, 3, 12, false));
+    c("adds xzr, x3, #1", enc_alu_imm12(Adds, Size::X, 31, 3, 1, false));
+    for (imm, w) in [(0xffu64, 32u32), (0xff00, 32), (0x5555555555555555, 64), (0xfffffffffffffff0, 64), (0x8000000000000000, 64), (1 << 8, 32), (0x0f0f0f0f, 32), (0x7fffffff, 32), (0xffff_0000_0000_ffff, 64)] {
+        let bits = logical_imm(imm, w).unwrap_or_else(|| panic!("{imm:#x} not encodable"));
+        let r = if w == 64 { "x" } else { "w" };
+        c(&format!("and {r}1, {r}2, #{imm:#x}"), enc_logic_imm(And, Size::from_bits(w), 1, 2, bits));
+        c(&format!("orr {r}1, {r}zr, #{imm:#x}"), enc_logic_imm(Orr, Size::from_bits(w), 1, 31, bits));
+        c(&format!("eor {r}1, {r}2, #{imm:#x}"), enc_logic_imm(Eor, Size::from_bits(w), 1, 2, bits));
+        c(&format!("tst {r}2, #{imm:#x}"), enc_logic_imm(Ands, Size::from_bits(w), 31, 2, bits));
+    }
+    c("and sp, x16, #0xffffffffffffffc0", enc_logic_imm(And, Size::X, 31, 16, logical_imm(!63, 64).unwrap()));
+    assert!(logical_imm(0, 64).is_none() && logical_imm(u64::MAX, 64).is_none() && logical_imm(0x1234, 64).is_none());
+    // 3-source
+    c("madd x1, x2, x3, x4", enc_alu3(Alu3Op::Madd, Size::X, 1, 2, 3, 4));
+    c("mul w1, w2, w3", enc_alu3(Alu3Op::Madd, Size::W, 1, 2, 3, 31));
+    c("msub x1, x2, x3, x4", enc_alu3(Alu3Op::Msub, Size::X, 1, 2, 3, 4));
+    c("smull x1, w2, w3", enc_alu3(Alu3Op::Smaddl, Size::X, 1, 2, 3, 31));
+    c("umull x1, w2, w3", enc_alu3(Alu3Op::Umaddl, Size::X, 1, 2, 3, 31));
+    // bit ops
+    c("rbit x1, x2", enc_bit(BitOp::Rbit, Size::X, 1, 2));
+    c("rbit w1, w2", enc_bit(BitOp::Rbit, Size::W, 1, 2));
+    c("rev16 w1, w2", enc_bit(BitOp::Rev16, Size::W, 1, 2));
+    c("rev w1, w2", enc_bit(BitOp::Rev, Size::W, 1, 2));
+    c("rev x1, x2", enc_bit(BitOp::Rev, Size::X, 1, 2));
+    c("clz x1, x2", enc_bit(BitOp::Clz, Size::X, 1, 2));
+    c("clz w1, w2", enc_bit(BitOp::Clz, Size::W, 1, 2));
+    c("cls x1, x2", enc_bit(BitOp::Cls, Size::X, 1, 2));
+    // bitfield
+    c("sxtb w1, w2", enc_bfm(true, Size::W, 1, 2, 0, 7));
+    c("sxth x1, w2", enc_bfm(true, Size::X, 1, 2, 0, 15));
+    c("sxtw x1, w2", enc_bfm(true, Size::X, 1, 2, 0, 31));
+    c("uxtb w1, w2", enc_bfm(false, Size::W, 1, 2, 0, 7));
+    c("uxth w1, w2", enc_bfm(false, Size::W, 1, 2, 0, 15));
+    c("lsl x1, x2, #3", enc_bfm(false, Size::X, 1, 2, 61, 60));
+    c("lsl w1, w2, #31", enc_bfm(false, Size::W, 1, 2, 1, 0));
+    c("lsr x1, x2, #32", enc_bfm(false, Size::X, 1, 2, 32, 63));
+    c("asr w1, w2, #5", enc_bfm(true, Size::W, 1, 2, 5, 31));
+    c("ubfx w1, w2, #3, #5", enc_bfm(false, Size::W, 1, 2, 3, 7));
+    c("sbfx w1, w2, #3, #5", enc_bfm(true, Size::W, 1, 2, 3, 7));
+    c("ror x1, x2, #13", enc_extr(Size::X, 1, 2, 2, 13));
+    c("ror w1, w2, #13", enc_extr(Size::W, 1, 2, 2, 13));
+    // move wide
+    c("movz x1, #0x1234, lsl #16", enc_movwide(2, Size::X, 1, 0x1234, 1));
+    c("movn w1, #0x0", enc_movwide(0, Size::W, 1, 0, 0));
+    c("movk x1, #0xbeef, lsl #48", enc_movwide(3, Size::X, 1, 0xbeef, 3));
+    // csel
+    c("csel x1, x2, x3, lt", enc_csel(CselOp::Csel, Size::X, Cond::Lt, 1, 2, 3));
+    c("cset w1, eq", enc_csel(CselOp::Csinc, Size::W, Cond::Ne, 1, 31, 31));
+    c("csetm x1, hi", enc_csel(CselOp::Csinv, Size::X, Cond::Ls, 1, 31, 31));
+    c("csneg w1, w2, w3, ge", enc_csel(CselOp::Csneg, Size::W, Cond::Ge, 1, 2, 3));
+    c("ccmp x1, x2, #4, ne", enc_ccmp(Size::X, 1, 2, 4, Cond::Ne));
+    // loads / stores
+    c("ldr x1, [x2, #8]", enc_ldst_uimm(ldst_base_load(LoadOp::X64), 1, 2, 1));
+    c("ldr w1, [sp, #4092]", enc_ldst_uimm(ldst_base_load(LoadOp::U32), 1, 31, 1023));
+    c("ldrb w1, [x2, #4095]", enc_ldst_uimm(ldst_base_load(LoadOp::U8), 1, 2, 4095));
+    c("ldrsb x1, [x2]", enc_ldst_uimm(ldst_base_load(LoadOp::S8X), 1, 2, 0));
+    c("ldrsb w1, [x2]", enc_ldst_uimm(ldst_base_load(LoadOp::S8W), 1, 2, 0));
+    c("ldrh w1, [x2, #2]", enc_ldst_uimm(ldst_base_load(LoadOp::U16), 1, 2, 1));
+    c("ldrsh x1, [x2, #2]", enc_ldst_uimm(ldst_base_load(LoadOp::S16X), 1, 2, 1));
+    c("ldrsh w1, [x2, #2]", enc_ldst_uimm(ldst_base_load(LoadOp::S16W), 1, 2, 1));
+    c("ldrsw x1, [x2, #4]", enc_ldst_uimm(ldst_base_load(LoadOp::S32), 1, 2, 1));
+    c("ldr s1, [x2, #4]", enc_ldst_uimm(ldst_base_load(LoadOp::F32), 1, 2, 1));
+    c("ldr d1, [x2, #8]", enc_ldst_uimm(ldst_base_load(LoadOp::F64), 1, 2, 1));
+    c("str x1, [sp, #16]", enc_ldst_uimm(ldst_base_store(StoreOp::X64), 1, 31, 2));
+    c("strb wzr, [x2]", enc_ldst_uimm(ldst_base_store(StoreOp::B8), 31, 2, 0));
+    c("strh w1, [x2, #6]", enc_ldst_uimm(ldst_base_store(StoreOp::H16), 1, 2, 3));
+    c("str w1, [x2, #8]", enc_ldst_uimm(ldst_base_store(StoreOp::W32), 1, 2, 2));
+    c("str s1, [x2, #8]", enc_ldst_uimm(ldst_base_store(StoreOp::F32), 1, 2, 2));
+    c("str d1, [x2, #8]", enc_ldst_uimm(ldst_base_store(StoreOp::F64), 1, 2, 1));
+    c("ldur x1, [x2, #-8]", enc_ldst_simm9(ldst_base_load(LoadOp::X64), 1, 2, -8));
+    c("ldur w1, [x2, #3]", enc_ldst_simm9(ldst_base_load(LoadOp::U32), 1, 2, 3));
+    c("stur d1, [x2, #-256]", enc_ldst_simm9(ldst_base_store(StoreOp::F64), 1, 2, -256));
+    c("ldursh w1, [x2, #255]", enc_ldst_simm9(ldst_base_load(LoadOp::S16W), 1, 2, 255));
+    c("ldr x1, [x2, x3]", enc_ldst_reg(ldst_base_load(LoadOp::X64), 1, 2, 3, 3, false));
+    c("ldr x1, [x2, x3, lsl #3]", enc_ldst_reg(ldst_base_load(LoadOp::X64), 1, 2, 3, 3, true));
+    c("ldrsw x17, [x16, x9, lsl #2]", enc_ldst_reg(ldst_base_load(LoadOp::S32), 17, 16, 9, 3, true));
+    c("ldrb w1, [x2, w3, sxtw]", enc_ldst_reg(ldst_base_load(LoadOp::U8), 1, 2, 3, 6, false));
+    c("str w1, [x2, w3, uxtw #2]", enc_ldst_reg(ldst_base_store(StoreOp::W32), 1, 2, 3, 2, true));
+    c("str d1, [sp, x17]", enc_ldst_reg(ldst_base_store(StoreOp::F64), 1, 31, 17, 3, false));
+    c("stp x29, x30, [sp, #-16]!", enc_ldp_stp(false, false, 3, 29, 30, 31, -16));
+    c("stp x20, x19, [sp, #-48]!", enc_ldp_stp(false, false, 3, 20, 19, 31, -48));
+    c("stp x29, x30, [sp, #32]", enc_ldp_stp(false, false, 2, 29, 30, 31, 32));
+    c("ldp x29, x30, [sp], #16", enc_ldp_stp(true, false, 1, 29, 30, 31, 16));
+    c("ldp d9, d8, [sp, #16]", enc_ldp_stp(true, true, 2, 9, 8, 31, 16));
+    c("stp d9, d8, [sp, #-32]!", enc_ldp_stp(false, true, 3, 9, 8, 31, -32));
+    c("ldp x16, x17, [x1, #112]", enc_ldp_stp(true, false, 2, 16, 17, 1, 112));
+    c("stp q0, q1, [x1, #32]", enc_ldp_stp_q(false, 0, 1, 1, 32));
+    // FP
+    c("fadd d1, d2, d3", enc_fpu_rrr(FpuOp2::Add, FSize::D, 1, 2, 3));
+    c("fsub s1, s2, s3", enc_fpu_rrr(FpuOp2::Sub, FSize::S, 1, 2, 3));
+    c("fmul d1, d2, d3", enc_fpu_rrr(FpuOp2::Mul, FSize::D, 1, 2, 3));
+    c("fdiv s1, s2, s3", enc_fpu_rrr(FpuOp2::Div, FSize::S, 1, 2, 3));
+    c("fminnm d1, d2, d3", enc_fpu_rrr(FpuOp2::MinNm, FSize::D, 1, 2, 3));
+    c("fmaxnm s1, s2, s3", enc_fpu_rrr(FpuOp2::MaxNm, FSize::S, 1, 2, 3));
+    c("fabs d1, d2", enc_fpu_rr(FpuOp1::Abs, FSize::D, 1, 2));
+    c("fneg s1, s2", enc_fpu_rr(FpuOp1::Neg, FSize::S, 1, 2));
+    c("fsqrt d1, d2", enc_fpu_rr(FpuOp1::Sqrt, FSize::D, 1, 2));
+    c("frintn d1, d2", enc_fpu_rr(FpuOp1::RintN, FSize::D, 1, 2));
+    c("frintp s1, s2", enc_fpu_rr(FpuOp1::RintP, FSize::S, 1, 2));
+    c("frintm d1, d2", enc_fpu_rr(FpuOp1::RintM, FSize::D, 1, 2));
+    c("frintz s1, s2", enc_fpu_rr(FpuOp1::RintZ, FSize::S, 1, 2));
+    c("frinta d1, d2", enc_fpu_rr(FpuOp1::RintA, FSize::D, 1, 2));
+    c("fcvt d1, s2", enc_fpu_rr(FpuOp1::Cvt, FSize::S, 1, 2));
+    c("fcvt s1, d2", enc_fpu_rr(FpuOp1::Cvt, FSize::D, 1, 2));
+    c("fmov d1, d2", enc_fmov_rr(1, 2));
+    c("fcmp d1, d2", enc_fcmp(FSize::D, 1, 2));
+    c("fcmp s1, s2", enc_fcmp(FSize::S, 1, 2));
+    c("fcsel d1, d2, d3, mi", enc_fcsel(FSize::D, Cond::Mi, 1, 2, 3));
+    c("fmov d1, #1.0", enc_fmov_imm(FSize::D, 1, fp_imm8(1.0f64.to_bits(), FSize::D).unwrap()));
+    c("fmov s1, #-2.5", enc_fmov_imm(FSize::S, 1, fp_imm8((-2.5f32).to_bits() as u64, FSize::S).unwrap()));
+    c("fmov d1, #0.125", enc_fmov_imm(FSize::D, 1, fp_imm8(0.125f64.to_bits(), FSize::D).unwrap()));
+    c("fmov s1, #31.0", enc_fmov_imm(FSize::S, 1, fp_imm8(31.0f32.to_bits() as u64, FSize::S).unwrap()));
+    assert!(fp_imm8(0.1f64.to_bits(), FSize::D).is_none() && fp_imm8(0, FSize::D).is_none());
+    c("movi d1, #0", enc_movi_zero(1));
+    c("fmov s1, w2", enc_mov_to_fpu(FSize::S, 1, 2));
+    c("fmov d1, x2", enc_mov_to_fpu(FSize::D, 1, 2));
+    c("fmov w1, s2", enc_mov_from_fpu(FSize::S, 1, 2));
+    c("fmov x1, d2", enc_mov_from_fpu(FSize::D, 1, 2));
+    c("scvtf d1, x2", enc_int_to_fpu(true, Size::X, FSize::D, 1, 2));
+    c("scvtf s1, w2", enc_int_to_fpu(true, Size::W, FSize::S, 1, 2));
+    c("ucvtf d1, w2", enc_int_to_fpu(false, Size::W, FSize::D, 1, 2));
+    c("ucvtf s1, x2", enc_int_to_fpu(false, Size::X, FSize::S, 1, 2));
+    c("fcvtzs x1, d2", enc_fpu_to_int(true, Size::X, FSize::D, 1, 2));
+    c("fcvtzs w1, s2", enc_fpu_to_int(true, Size::W, FSize::S, 1, 2));
+    c("fcvtzu w1, d2", enc_fpu_to_int(false, Size::W, FSize::D, 1, 2));
+    c("fcvtzu x1, s2", enc_fpu_to_int(false, Size::X, FSize::S, 1, 2));
+    c("cnt v1.8b, v2.8b", enc_cnt8b(1, 2));
+    c("addv b1, v2.8b", enc_addv8b(1, 2));
+    c("bsl v1.8b, v2.8b, v3.8b", enc_bsl8b(1, 2, 3));
+    // atomics
+    let al = Ordering { acquire: true, release: true };
+    let a = Ordering { acquire: true, release: false };
+    let l = Ordering { acquire: false, release: true };
+    let rx = Ordering { acquire: false, release: false };
+    c("ldaddal x1, x2, [x3]", enc_lse(AtomicOp::Add, 3, al, 1, 2, 3));
+    c("ldaddab w1, w2, [x3]", enc_lse(AtomicOp::Add, 0, a, 1, 2, 3));
+    c("ldclrlh w1, w2, [x3]", enc_lse(AtomicOp::Clr, 1, l, 1, 2, 3));
+    c("ldeor w1, w2, [x3]", enc_lse(AtomicOp::Eor, 2, rx, 1, 2, 3));
+    c("ldsetal x1, x2, [x3]", enc_lse(AtomicOp::Set, 3, al, 1, 2, 3));
+    c("ldsmaxal x1, x2, [x3]", enc_lse(AtomicOp::Smax, 3, al, 1, 2, 3));
+    c("ldsminb w1, w2, [x3]", enc_lse(AtomicOp::Smin, 0, rx, 1, 2, 3));
+    c("ldumaxa w1, w2, [x3]", enc_lse(AtomicOp::Umax, 2, a, 1, 2, 3));
+    c("lduminalh w1, w2, [x3]", enc_lse(AtomicOp::Umin, 1, al, 1, 2, 3));
+    c("swpal x1, x2, [x3]", enc_lse(AtomicOp::Swp, 3, al, 1, 2, 3));
+    c("swpb w1, w2, [x3]", enc_lse(AtomicOp::Swp, 0, rx, 1, 2, 3));
+    c("casal x16, x2, [x3]", enc_cas(3, al, 16, 2, 3));
+    c("casa w16, w2, [x3]", enc_cas(2, a, 16, 2, 3));
+    c("caslb w16, w2, [x3]", enc_cas(0, l, 16, 2, 3));
+    c("cash w16, w2, [x3]", enc_cas(1, rx, 16, 2, 3));
+    c("ldar x1, [x2]", enc_ldar(3, 1, 2));
+    c("ldarb w1, [x2]", enc_ldar(0, 1, 2));
+    c("ldarh w1, [x2]", enc_ldar(1, 1, 2));
+    c("stlr w1, [x2]", enc_stlr(2, 1, 2));
+    c("stlrb w1, [x2]", enc_stlr(0, 1, 2));
+    c("dmb ish", DMB_ISH);
+    c("dmb ishld", DMB_ISHLD);
+    // control flow
+    c("ret", RET);
+    c("brk #1", enc_brk(1));
+    c("br x16", enc_br(16));
+    c("blr x9", enc_blr(9));
+    c("nop", NOP);
+    c("b #8", enc_b(8));
+    c("b #-4", enc_b(-4));
+    c("bl #16", enc_bl(16));
+    c("b.ne #-8", enc_bcond(Cond::Ne, -8));
+    c("b.hs #1024", enc_bcond(Cond::Hs, 1024));
+    c("cbz x3, #12", enc_cbz(false, Size::X, 3, 12));
+    c("cbnz w3, #-12", enc_cbz(true, Size::W, 3, -12));
+    c("tbz x3, #45, #16", enc_tbz(false, 3, 45, 16));
+    c("tbnz w3, #3, #-16", enc_tbz(true, 3, 3, -16));
+    c("adr x16, #16", enc_adr(16, 16));
+    c("adrp x5, #0", enc_adrp(5));
+    // patching
+    c("b.lt #64", patch_branch(enc_bcond(Cond::Lt, 0), 64).unwrap());
+    c("tbz w5, #7, #-32", patch_branch(enc_tbz(false, 5, 7, 0), -32).unwrap());
+    c("cbz x5, #4096", patch_branch(enc_cbz(false, Size::X, 5, 0), 4096).unwrap());
+    c("b #-1048576", patch_branch(enc_b(0), -1048576).unwrap());
+    // constant materialization sequences
+    let mut seq = |asm: &str, val: u64, sz: Size| {
+        let mut w = Vec::new();
+        materialize_const(7, val, sz, |x| w.push(x));
+        v.push((asm.to_string(), w));
+    };
+    seq("mov x7, #0", 0, Size::X);
+    seq("mov x7, #-1", u64::MAX, Size::X);
+    seq("mov w7, #-1", 0xffff_ffff, Size::W);
+    seq("mov x7, #0x12340000", 0x1234_0000, Size::X);
+    seq("mov x7, #-2", (-2i64) as u64, Size::X);
+    seq("mov x7, #0x5555555555555555", 0x5555_5555_5555_5555, Size::X);
+    seq("movz x7, #0x5678\nmovk x7, #0x1234, lsl #16", 0x1234_5678, Size::X);
+    seq("movn x7, #0xa987\nmovk x7, #0xedcc, lsl #16", 0xffff_ffff_edcc_5678, Size::X);
+    seq("movz x7, #0xdef0\nmovk x7, #0x9abc, lsl #16\nmovk x7, #0x5678, lsl #32\nmovk x7, #0x1234, lsl #48", 0x1234_5678_9abc_def0, Size::X);
+    v
+}
+
+#[test]
+fn encodings_match_assembler() {
+    let cases = cases();
+    let mut asm = String::from(".text\n");
+    for (a, _) in &cases {
+        asm.push_str(a);
+        asm.push('\n');
+    }
+    let Some(words) = assemble(&asm) else {
+        eprintln!("skipping: no assembler");
+        return;
+    };
+    let mut k = 0;
+    let mut bad = Vec::new();
+    for (a, ours) in &cases {
+        let theirs = &words[k..k + ours.len()];
+        if theirs != &ours[..] {
+            bad.push(format!(
+                "{a}: ours {:08x?} assembler {:08x?}",
+                ours,
+                theirs
+            ));
+        }
+        k += ours.len();
+    }
+    assert_eq!(k, words.len(), "instruction count mismatch");
+    assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn logical_imm_roundtrip() {
+    // Decode every encodable pattern and re-encode it.
+    fn decode(n: u32, immr: u32, imms: u32, reg: u32) -> Option<u64> {
+        let x = (n << 6) | (!imms & 0x3f);
+        if x < 2 {
+            return None;
+        }
+        let len = 31 - x.leading_zeros();
+        let esize = 1u32 << len;
+        let levels = esize - 1;
+        let s = imms & levels;
+        let r = immr & levels;
+        if s == levels {
+            return None;
+        }
+        let welem: u64 = (1u64 << (s + 1)) - 1;
+        let elem = if esize == 64 { welem.rotate_right(r) } else {
+            let m = (1u64 << esize) - 1;
+            ((welem >> r) | (welem << (esize - r))) & m
+        };
+        let mut v = 0u64;
+        let mut i = 0;
+        while i < reg {
+            v |= elem << i;
+            i += esize;
+        }
+        Some(v)
+    }
+    for reg in [32u32, 64] {
+        for n in 0..(if reg == 64 { 2 } else { 1 }) {
+            for immr in 0..64 {
+                for imms in 0..64 {
+                    if let Some(val) = decode(n, immr, imms, reg) {
+                        let enc = logical_imm(val, reg).unwrap_or_else(|| panic!("{val:#x}/{reg} not re-encodable"));
+                        let (n2, r2, s2) = ((enc >> 12) as u32, ((enc >> 6) & 63) as u32, (enc & 63) as u32);
+                        assert_eq!(decode(n2, r2, s2, reg), Some(val), "{val:#x}");
+                    }
+                }
+            }
+        }
+    }
+}

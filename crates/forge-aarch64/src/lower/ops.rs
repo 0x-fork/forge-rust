@@ -1,0 +1,1177 @@
+//! Lowering of non-terminator instructions.
+//!
+//! Operand discipline (keeps use counts exact): every IR operand reference
+//! is turned into exactly one of `reg(v)`, `ext32/ext64(v)` or an absorbed
+//! immediate (`consume(v)`), never two of them.
+
+use super::*;
+
+impl<'a> Lower<'a> {
+    pub(super) fn lower_inst(&mut self, inst: Inst) -> R<()> {
+        let f = self.f;
+        match *f.inst(inst) {
+            InstData::Iconst { ty, imm } => {
+                let r = f.first_result(inst);
+                let rd = self.vreg(r);
+                self.emit(MInst::LoadConst { sz: size_of(ty), rd, value: imm as u64 & ty.mask() });
+            }
+            InstData::Fconst { ty, bits } => {
+                let r = f.first_result(inst);
+                {
+                    let rd = self.vreg(r);
+                    let sz = if ty == Type::F32 { FSize::S } else { FSize::D };
+                    self.emit(MInst::FpuLoadConst { sz, rd, bits });
+                }
+            }
+            InstData::Unary { op, ty, arg } => self.lower_unary(inst, op, ty, arg)?,
+            InstData::Binary { op, args } => self.lower_binary(inst, op, args[0], args[1])?,
+            InstData::Overflow { op, args } => self.lower_overflow(inst, op, args[0], args[1]),
+            InstData::Icmp { cc, args } => {
+                let rd = self.vreg(f.first_result(inst));
+                let c = self.emit_icmp(cc, args[0], args[1], Some(inst));
+                self.cset(rd, c);
+            }
+            InstData::Fcmp { cc, args } => {
+                let rd = self.vreg(f.first_result(inst));
+                let c = self.emit_fcmp(cc, args[0], args[1]);
+                self.cset(rd, c);
+            }
+            InstData::Select { cond, args } => self.lower_select(inst, cond, args[0], args[1]),
+            InstData::Load { ty, addr, offset, .. } => {
+                let rd = self.vreg(f.first_result(inst));
+                let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
+                self.emit(MInst::Load { op: load_op(ty), rd, mem });
+            }
+            InstData::Store { value, addr, offset, .. } => {
+                let ty = self.ty(value);
+                let rt = if ty.is_int() && self.iconst(value) == Some(0) {
+                    self.consume(value);
+                    zr()
+                } else {
+                    self.reg(value)
+                };
+                let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
+                self.emit(MInst::Store { op: store_op(ty), rt, mem });
+            }
+            InstData::StackAddr { slot, offset } => {
+                let rd = self.vreg(f.first_result(inst));
+                self.emit(MInst::StackAddr { rd, slot: slot.0, off: offset as i64 });
+            }
+            InstData::SymbolAddr { sym, offset } => {
+                let rd = self.vreg(f.first_result(inst));
+                let (target, got) = self.symbol_target(sym)?;
+                self.emit(MInst::SymbolAddr { rd, target, offset: offset as i64, got });
+            }
+            InstData::TlsAddr { data } => {
+                let rd = self.vreg(f.first_result(inst));
+                self.c.has_calls = true;
+                let info = self.add_info(CallInfo {
+                    uses: PRegSet::EMPTY,
+                    defs: PRegSet::EMPTY.with(x(0)),
+                    clobbers: caller_saved(),
+                });
+                self.emit(MInst::TlsAddr { target: RelocTarget::Data(data), info });
+                self.emit(MInst::Mov { rd, rm: xr(0) });
+            }
+            InstData::Call { callee, args } => {
+                let args: SmallVec<[Value; 8]> = f.list(args).iter().copied().collect();
+                if let Some(lc) = forge_codegen::legalize::func_id_libcall(callee) {
+                    let sig = forge_codegen::legalize::libcall_signature(lc);
+                    self.lower_call(inst, &sig, Ok(RelocTarget::LibCall(lc)), &args)?;
+                } else {
+                    let sig = &self.decls.func(callee).sig;
+                    self.lower_call(inst, sig, Ok(RelocTarget::Func(callee)), &args)?;
+                }
+            }
+            InstData::CallIndirect { sig, callee, args } => {
+                let sig = &f.sigs[sig.index()];
+                let args: SmallVec<[Value; 8]> = f.list(args).iter().copied().collect();
+                self.lower_call(inst, sig, Err(callee), &args)?;
+            }
+            InstData::MemOp { kind, args } => self.lower_memop(kind, args)?,
+            InstData::AtomicLoad { ty, order, addr } => {
+                let rd = self.vreg(f.first_result(inst));
+                if ty.is_float() || ty == Type::I128 {
+                    return unsupported(format!("atomic load of {ty}"));
+                }
+                if order == AtomicOrdering::Relaxed {
+                    let mem = self.amode(addr, 0, ty.bytes(), inst);
+                    self.emit(MInst::Load { op: load_op(ty), rd, mem });
+                } else {
+                    let rn = self.reg(addr);
+                    self.emit(MInst::LoadAcquire { size: ty.bytes().trailing_zeros() as u8, rt: rd, rn });
+                }
+            }
+            InstData::AtomicStore { order, value, addr } => {
+                let ty = self.ty(value);
+                if ty.is_float() || ty == Type::I128 {
+                    return unsupported(format!("atomic store of {ty}"));
+                }
+                let rt = if self.iconst(value) == Some(0) {
+                    self.consume(value);
+                    zr()
+                } else {
+                    self.reg(value)
+                };
+                if order == AtomicOrdering::Relaxed {
+                    let mem = self.amode(addr, 0, ty.bytes(), inst);
+                    self.emit(MInst::Store { op: store_op(ty), rt, mem });
+                } else {
+                    let rn = self.reg(addr);
+                    self.emit(MInst::StoreRelease { size: ty.bytes().trailing_zeros() as u8, rt, rn });
+                }
+            }
+            InstData::AtomicRmw { op, ty, order, addr, value } => {
+                if ty.is_float() || ty == Type::I128 {
+                    return unsupported(format!("atomic rmw of {ty}"));
+                }
+                let rd = self.vreg(f.first_result(inst));
+                let size = ty.bytes().trailing_zeros() as u8;
+                let ord = ordering(order);
+                let rn = self.reg(addr);
+                let sz = size_of(ty);
+                let (aop, rs) = match op {
+                    AtomicRmwOp::Nand => {
+                        let rv = self.reg(value);
+                        self.emit(MInst::AtomicNand { size, ord, rd, rn, rv });
+                        return Ok(());
+                    }
+                    AtomicRmwOp::Xchg => (AtomicOp::Swp, self.reg(value)),
+                    AtomicRmwOp::Add => (AtomicOp::Add, self.reg(value)),
+                    AtomicRmwOp::Sub => {
+                        let v = self.reg(value);
+                        let t = self.new_int();
+                        self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd: t, rn: zr(), rm: v });
+                        (AtomicOp::Add, t)
+                    }
+                    AtomicRmwOp::And => {
+                        let v = self.reg(value);
+                        let t = self.new_int();
+                        self.emit(MInst::AluRRR { op: AluOp::Orn, sz, rd: t, rn: zr(), rm: v });
+                        (AtomicOp::Clr, t)
+                    }
+                    AtomicRmwOp::Or => (AtomicOp::Set, self.reg(value)),
+                    AtomicRmwOp::Xor => (AtomicOp::Eor, self.reg(value)),
+                    AtomicRmwOp::Smax => (AtomicOp::Smax, self.reg(value)),
+                    AtomicRmwOp::Smin => (AtomicOp::Smin, self.reg(value)),
+                    AtomicRmwOp::Umax => (AtomicOp::Umax, self.reg(value)),
+                    AtomicRmwOp::Umin => (AtomicOp::Umin, self.reg(value)),
+                };
+                self.emit(MInst::AtomicRmw { op: aop, size, ord, rs, rt: rd, rn });
+            }
+            InstData::AtomicCas { ty, order, addr, expected, replacement } => {
+                if ty.is_float() || ty == Type::I128 {
+                    return unsupported(format!("atomic cas of {ty}"));
+                }
+                let rd = self.vreg(f.first_result(inst));
+                let rn = self.reg(addr);
+                let rexp = self.reg(expected);
+                let rnew = self.reg(replacement);
+                self.emit(MInst::AtomicCas { size: ty.bytes().trailing_zeros() as u8, ord: ordering(order), rd, rexp, rnew, rn });
+            }
+            InstData::Fence { order } => match order {
+                AtomicOrdering::Relaxed => {}
+                AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
+                _ => self.emit(MInst::Fence { ld: false }),
+            },
+            InstData::Jump { .. }
+            | InstData::Brif { .. }
+            | InstData::Switch { .. }
+            | InstData::Return { .. }
+            | InstData::Trap { .. } => {
+                return Err(CodegenError::Invalid("terminator in the middle of a block".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn cset(&mut self, rd: Reg, c: Cond) {
+        self.emit(MInst::CSel { op: CselOp::Csinc, sz: Size::W, cond: c.invert(), rd, rn: zr(), rm: zr() });
+    }
+
+    fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
+        Ok(match sym {
+            Symbol::Func(id) => {
+                let l = self.decls.func(id).linkage;
+                (RelocTarget::Func(id), matches!(l, Linkage::Import | Linkage::Weak))
+            }
+            Symbol::Data(id) => {
+                let d = self.decls.data(id);
+                if d.kind == DataKind::ThreadLocal {
+                    return Err(CodegenError::Invalid(format!("symbol_addr of thread-local @{}; use tls_addr", d.name)));
+                }
+                (RelocTarget::Data(id), matches!(d.linkage, Linkage::Import | Linkage::Weak))
+            }
+        })
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    /// A shift by a constant that can be folded into the second operand of
+    /// an ALU instruction operating on `ty`.
+    pub(super) fn shifted_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<(Reg, ShiftOp, u8)> {
+        let d = self.fusable(v, user)?;
+        let InstData::Binary { op, args } = *self.f.inst(d) else { return None };
+        let bits = ty.bits();
+        let sh = match op {
+            BinaryOp::Ishl => ShiftOp::Lsl,
+            BinaryOp::Ushr if bits >= 32 => ShiftOp::Lsr,
+            BinaryOp::Sshr if bits >= 32 => ShiftOp::Asr,
+            _ => return None,
+        };
+        let k = self.iconst(args[1])? & (bits as u64 - 1);
+        if k == 0 {
+            return None;
+        }
+        self.fuse(d);
+        self.consume(args[1]);
+        let r = self.reg(args[0]);
+        Some((r, sh, k as u8))
+    }
+
+    /// Address mode for an access of `size` bytes at `addr + offset`.
+    fn amode(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> AMode {
+        let addr = self.f.resolve(addr);
+        if let Some(d) = self.f.value_inst(addr) {
+            match *self.f.inst(d) {
+                InstData::StackAddr { slot, offset: o } => {
+                    self.consume(addr);
+                    return AMode::Slot { slot: slot.0, off: o as i64 + offset };
+                }
+                InstData::Binary { op: BinaryOp::Iadd, args } if self.fusable(addr, user) == Some(d) => {
+                    for (x, y) in [(args[0], args[1]), (args[1], args[0])] {
+                        if let Some(c) = self.iconst(y) {
+                            let c = c as i64;
+                            // stack_addr + const
+                            if let Some(InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(x).copied() {
+                                self.fuse(d);
+                                self.consume(y);
+                                self.consume(x);
+                                return AMode::Slot { slot: slot.0, off: o as i64 + c + offset };
+                            }
+                            self.fuse(d);
+                            self.consume(y);
+                            let rn = self.reg(x);
+                            return AMode::RegOff { rn, off: c + offset };
+                        }
+                    }
+                    if offset == 0 {
+                        let log2 = size.trailing_zeros() as u64;
+                        for (base, idx) in [(args[0], args[1]), (args[1], args[0])] {
+                            // A scaled shift is folded into the address even
+                            // when shared (it is free there).
+                            if let Some(di) = self.f.value_inst(self.f.resolve(idx))
+                                && let InstData::Binary { op: BinaryOp::Ishl, args: sa } = *self.f.inst(di)
+                                && self.iconst(sa[1]).map(|k| k & 63) == Some(log2)
+                                && log2 > 0
+                                && self.c.uses[self.f.resolve(idx).index()] > 1
+                                && !self.c.fused[di.index()]
+                            {
+                                self.fuse(d);
+                                self.consume(idx);
+                                let x = self.f.resolve(sa[0]);
+                                self.c.uses[x.index()] += 1;
+                                let rn = self.reg(base);
+                                let rm = self.reg(x);
+                                return AMode::RegReg { rn, rm, scaled: true };
+                            }
+                            if let Some(di) = self.fusable(idx, d) {
+                                match *self.f.inst(di) {
+                                    InstData::Binary { op: BinaryOp::Ishl, args: sa }
+                                        if self.iconst(sa[1]).map(|k| k & 63) == Some(log2) && log2 > 0 =>
+                                    {
+                                        self.fuse(d);
+                                        self.fuse(di);
+                                        self.consume(sa[1]);
+                                        let rn = self.reg(base);
+                                        let rm = self.reg(sa[0]);
+                                        return AMode::RegReg { rn, rm, scaled: true };
+                                    }
+                                    InstData::Unary { op: op @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. }
+                                        if self.ty(arg) == Type::I32 =>
+                                    {
+                                        self.fuse(d);
+                                        self.fuse(di);
+                                        let rn = self.reg(base);
+                                        let rm = self.reg(arg);
+                                        return AMode::RegExt { rn, rm, signed: op == UnaryOp::Sext, scaled: false };
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        self.fuse(d);
+                        let rn = self.reg(args[0]);
+                        let rm = self.reg(args[1]);
+                        return AMode::RegReg { rn, rm, scaled: false };
+                    }
+                }
+                _ => {}
+            }
+        }
+        let rn = self.reg(addr);
+        AMode::RegOff { rn, off: offset }
+    }
+
+    // ------------------------------------------------------------- unary
+
+    fn lower_unary(&mut self, inst: Inst, op: UnaryOp, ty: Type, arg: Value) -> R<()> {
+        let f = self.f;
+        let res = f.first_result(inst);
+        let aty = self.ty(arg);
+        if op == UnaryOp::Trunc {
+            return Ok(()); // register alias, see `alias`
+        }
+        let rd = self.vreg(res);
+        let bits = ty.bits();
+        let sz = size_of(ty);
+        match op {
+            UnaryOp::Ineg => {
+                let rn = self.reg(arg);
+                self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm: rn });
+            }
+            UnaryOp::Bnot => {
+                let rn = self.reg(arg);
+                self.emit(MInst::AluRRR { op: AluOp::Orn, sz, rd, rn: zr(), rm: rn });
+            }
+            UnaryOp::Clz => {
+                if bits >= 32 {
+                    let rn = self.reg(arg);
+                    self.emit(MInst::BitRR { op: BitOp::Clz, sz, rd, rn });
+                } else {
+                    let t = self.ext32(arg, false);
+                    let c = self.new_int();
+                    self.emit(MInst::BitRR { op: BitOp::Clz, sz: Size::W, rd: c, rn: t });
+                    self.emit(MInst::AluRRImm12 { op: AluOp::Sub, sz: Size::W, rd, rn: c, imm: (32 - bits) as u16, lsl12: false });
+                }
+            }
+            UnaryOp::Ctz => {
+                let rn = self.reg(arg);
+                let src = if bits >= 32 {
+                    rn
+                } else {
+                    let t = self.new_int();
+                    let b = logical_imm(1u64 << bits, 32).unwrap();
+                    self.emit(MInst::AluRRImmLogic { op: AluOp::Orr, sz: Size::W, rd: t, rn, bits: b });
+                    t
+                };
+                let rsz = if bits == 64 { Size::X } else { Size::W };
+                let t = self.new_int();
+                self.emit(MInst::BitRR { op: BitOp::Rbit, sz: rsz, rd: t, rn: src });
+                self.emit(MInst::BitRR { op: BitOp::Clz, sz: rsz, rd, rn: t });
+            }
+            UnaryOp::Popcnt => {
+                let src = if bits >= 32 { self.reg(arg) } else { self.ext32(arg, false) };
+                let fsz = if bits == 64 { FSize::D } else { FSize::S };
+                let t1 = self.new_vreg(RegClass::Float);
+                let t2 = self.new_vreg(RegClass::Float);
+                let t3 = self.new_vreg(RegClass::Float);
+                self.emit(MInst::MovToFpu { sz: fsz, rd: t1, rn: src });
+                self.emit(MInst::VecCnt { rd: t2, rn: t1 });
+                self.emit(MInst::VecAddv { rd: t3, rn: t2 });
+                self.emit(MInst::MovFromFpu { sz: FSize::S, rd, rn: t3 });
+            }
+            UnaryOp::Bswap => {
+                let rn = self.reg(arg);
+                match bits {
+                    64 => self.emit(MInst::BitRR { op: BitOp::Rev, sz: Size::X, rd, rn }),
+                    32 => self.emit(MInst::BitRR { op: BitOp::Rev, sz: Size::W, rd, rn }),
+                    16 => self.emit(MInst::BitRR { op: BitOp::Rev16, sz: Size::W, rd, rn }),
+                    _ => self.emit(MInst::Mov { rd, rm: rn }),
+                }
+            }
+            UnaryOp::Bitrev => {
+                let rn = self.reg(arg);
+                if bits >= 32 {
+                    self.emit(MInst::BitRR { op: BitOp::Rbit, sz, rd, rn });
+                } else {
+                    let t = self.new_int();
+                    self.emit(MInst::BitRR { op: BitOp::Rbit, sz: Size::W, rd: t, rn });
+                    self.emit(MInst::Bfm { signed: false, sz: Size::W, rd, rn: t, immr: (32 - bits) as u8, imms: 31 });
+                }
+            }
+            UnaryOp::Sext | UnaryOp::Uext => {
+                let signed = op == UnaryOp::Sext;
+                let fb = aty.bits();
+                // Extending loads.
+                if let Some(d) = self.fusable(arg, inst)
+                    && let InstData::Load { ty: lty, addr, offset, .. } = *f.inst(d)
+                {
+                    let lop = match (lty, signed, bits) {
+                        (Type::I8, false, _) => Some(LoadOp::U8),
+                        (Type::I16, false, _) => Some(LoadOp::U16),
+                        (Type::I32, false, _) => Some(LoadOp::U32),
+                        (Type::I8, true, 64) => Some(LoadOp::S8X),
+                        (Type::I8, true, _) => Some(LoadOp::S8W),
+                        (Type::I16, true, 64) => Some(LoadOp::S16X),
+                        (Type::I16, true, _) => Some(LoadOp::S16W),
+                        (Type::I32, true, _) => Some(LoadOp::S32),
+                        _ => None,
+                    };
+                    if let Some(lop) = lop {
+                        self.fuse(d);
+                        let mem = self.amode(addr, offset as i64, lty.bytes(), d);
+                        self.emit(MInst::Load { op: lop, rd, mem });
+                        return Ok(());
+                    }
+                }
+                if !signed && self.known_zext(arg) {
+                    let rn = self.reg(arg);
+                    self.emit(MInst::Mov { rd, rm: rn });
+                } else if !signed && fb == 32 {
+                    let rn = self.reg(arg);
+                    self.emit(MInst::AluRRR { op: AluOp::Orr, sz: Size::W, rd, rn: zr(), rm: rn });
+                } else {
+                    let rn = self.reg(arg);
+                    let esz = if signed && bits == 64 { Size::X } else { Size::W };
+                    self.emit(MInst::Bfm { signed, sz: esz, rd, rn, immr: 0, imms: (fb - 1) as u8 });
+                }
+            }
+            UnaryOp::Trunc => unreachable!(),
+            UnaryOp::Fneg
+            | UnaryOp::Fabs
+            | UnaryOp::Sqrt
+            | UnaryOp::Floor
+            | UnaryOp::Ceil
+            | UnaryOp::FTrunc
+            | UnaryOp::Nearest
+            | UnaryOp::Round => {
+                let fop = match op {
+                    UnaryOp::Fneg => FpuOp1::Neg,
+                    UnaryOp::Fabs => FpuOp1::Abs,
+                    UnaryOp::Sqrt => FpuOp1::Sqrt,
+                    UnaryOp::Floor => FpuOp1::RintM,
+                    UnaryOp::Ceil => FpuOp1::RintP,
+                    UnaryOp::FTrunc => FpuOp1::RintZ,
+                    UnaryOp::Nearest => FpuOp1::RintN,
+                    _ => FpuOp1::RintA,
+                };
+                let rn = self.reg(arg);
+                self.emit(MInst::FpuRR { op: fop, sz: fsize(ty), rd, rn });
+            }
+            UnaryOp::SToF | UnaryOp::UToF => {
+                let signed = op == UnaryOp::SToF;
+                let fb = aty.bits();
+                let rn = if fb < 32 { self.ext32(arg, signed) } else { self.reg(arg) };
+                let isz = if fb == 64 { Size::X } else { Size::W };
+                self.emit(MInst::IntToFpu { signed, isz, fsz: fsize(ty), rd, rn });
+            }
+            UnaryOp::FToSSat | UnaryOp::FToUSat => {
+                let signed = op == UnaryOp::FToSSat;
+                let rn = self.reg(arg);
+                let fsz = fsize(aty);
+                if bits >= 32 {
+                    self.emit(MInst::FpuToInt { signed, isz: sz, fsz, rd, rn });
+                } else {
+                    let t = self.new_int();
+                    self.emit(MInst::FpuToInt { signed, isz: Size::W, fsz, rd: t, rn });
+                    if signed {
+                        let hi = (1u64 << (bits - 1)) - 1;
+                        let lo = (-(1i64 << (bits - 1))) as u64 & 0xffff_ffff;
+                        let chi = self.load_const(Size::W, hi);
+                        let t1 = self.new_int();
+                        self.emit(MInst::AluRRR { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: t, rm: chi });
+                        self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::W, cond: Cond::Lt, rd: t1, rn: t, rm: chi });
+                        let clo = self.load_const(Size::W, lo);
+                        self.emit(MInst::AluRRR { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: t1, rm: clo });
+                        self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::W, cond: Cond::Gt, rd, rn: t1, rm: clo });
+                    } else {
+                        let m = self.load_const(Size::W, (1u64 << bits) - 1);
+                        self.emit(MInst::AluRRR { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: t, rm: m });
+                        self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::W, cond: Cond::Lo, rd, rn: t, rm: m });
+                    }
+                }
+            }
+            UnaryOp::FPromote => {
+                let rn = self.reg(arg);
+                self.emit(MInst::FpuRR { op: FpuOp1::Cvt, sz: FSize::S, rd, rn });
+            }
+            UnaryOp::FDemote => {
+                let rn = self.reg(arg);
+                self.emit(MInst::FpuRR { op: FpuOp1::Cvt, sz: FSize::D, rd, rn });
+            }
+            UnaryOp::Bitcast => {
+                let rn = self.reg(arg);
+                if ty.is_float() {
+                    self.emit(MInst::MovToFpu { sz: fsize(ty), rd, rn });
+                } else {
+                    self.emit(MInst::MovFromFpu { sz: fsize(aty), rd, rn });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ binary
+
+    fn lower_binary(&mut self, inst: Inst, op: BinaryOp, a: Value, b: Value) -> R<()> {
+        let f = self.f;
+        let ty = self.ty(a);
+        let rd = self.vreg(f.first_result(inst));
+        let bits = ty.bits();
+        let sz = size_of(ty);
+        match op {
+            BinaryOp::Iadd | BinaryOp::Isub => self.lower_addsub(inst, op == BinaryOp::Iadd, rd, a, b, ty),
+            BinaryOp::Imul => {
+                for (x, y) in [(a, b), (b, a)] {
+                    if let Some(c) = self.iconst(y)
+                        && c.is_power_of_two()
+                    {
+                        let k = c.trailing_zeros();
+                        self.consume(y);
+                        let rn = self.reg(x);
+                        let size = sz.bits();
+                        self.emit(MInst::Bfm {
+                            signed: false,
+                            sz,
+                            rd,
+                            rn,
+                            immr: ((size - k) % size) as u8,
+                            imms: (size - 1 - k) as u8,
+                        });
+                        return Ok(());
+                    }
+                }
+                let rn = self.reg(a);
+                let rm = self.reg(b);
+                self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz, rd, rn, rm, ra: zr() });
+            }
+            BinaryOp::Smulhi | BinaryOp::Umulhi => {
+                let signed = op == BinaryOp::Smulhi;
+                match bits {
+                    64 => {
+                        let rn = self.reg(a);
+                        let rm = self.reg(b);
+                        let o = if signed { AluOp::Smulh } else { AluOp::Umulh };
+                        self.emit(MInst::AluRRR { op: o, sz: Size::X, rd, rn, rm });
+                    }
+                    32 => {
+                        let rn = self.reg(a);
+                        let rm = self.reg(b);
+                        let t = self.new_int();
+                        let o = if signed { Alu3Op::Smaddl } else { Alu3Op::Umaddl };
+                        self.emit(MInst::AluRRRR { op: o, sz: Size::X, rd: t, rn, rm, ra: zr() });
+                        self.emit(MInst::Bfm { signed, sz: Size::X, rd, rn: t, immr: 32, imms: 63 });
+                    }
+                    _ => {
+                        let rn = self.ext32(a, signed);
+                        let rm = self.ext32(b, signed);
+                        let t = self.new_int();
+                        self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz: Size::W, rd: t, rn, rm, ra: zr() });
+                        self.emit(MInst::Bfm { signed, sz: Size::W, rd, rn: t, immr: bits as u8, imms: 31 });
+                    }
+                }
+            }
+            BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem => {
+                let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
+                let (rn, rm) = if bits < 32 {
+                    (self.ext32(a, signed), self.ext32(b, signed))
+                } else {
+                    (self.reg(a), self.reg(b))
+                };
+                let dop = if signed { AluOp::Sdiv } else { AluOp::Udiv };
+                if matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv) {
+                    self.emit(MInst::AluRRR { op: dop, sz, rd, rn, rm });
+                } else {
+                    let q = self.new_int();
+                    self.emit(MInst::AluRRR { op: dop, sz, rd: q, rn, rm });
+                    self.emit(MInst::AluRRRR { op: Alu3Op::Msub, sz, rd, rn: q, rm, ra: rn });
+                }
+            }
+            BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => self.lower_logic(inst, op, rd, a, b, ty),
+            BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr => {
+                self.lower_shift(op, rd, a, b, ty)
+            }
+            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
+                let signed = matches!(op, BinaryOp::Smin | BinaryOp::Smax);
+                let (rn, rm) = if bits < 32 {
+                    (self.ext32(a, signed), self.ext32(b, signed))
+                } else {
+                    (self.reg(a), self.reg(b))
+                };
+                self.emit(MInst::AluRRR { op: AluOp::Subs, sz, rd: zr(), rn, rm });
+                let cond = match op {
+                    BinaryOp::Smin => Cond::Lt,
+                    BinaryOp::Smax => Cond::Gt,
+                    BinaryOp::Umin => Cond::Lo,
+                    _ => Cond::Hi,
+                };
+                self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd, rn, rm });
+            }
+            BinaryOp::Fadd
+            | BinaryOp::Fsub
+            | BinaryOp::Fmul
+            | BinaryOp::Fdiv
+            | BinaryOp::Fmin
+            | BinaryOp::Fmax => {
+                let fop = match op {
+                    BinaryOp::Fadd => FpuOp2::Add,
+                    BinaryOp::Fsub => FpuOp2::Sub,
+                    BinaryOp::Fmul => FpuOp2::Mul,
+                    BinaryOp::Fdiv => FpuOp2::Div,
+                    BinaryOp::Fmin => FpuOp2::MinNm,
+                    _ => FpuOp2::MaxNm,
+                };
+                let rn = self.reg(a);
+                let rm = self.reg(b);
+                self.emit(MInst::FpuRRR { op: fop, sz: fsize(ty), rd, rn, rm });
+            }
+            BinaryOp::Fcopysign => {
+                let rn = self.reg(a);
+                let rm = self.reg(b);
+                self.emit(MInst::FCopysign { sz: fsize(ty), rd, rn, rm });
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_addsub(&mut self, inst: Inst, is_add: bool, rd: Reg, a: Value, b: Value, ty: Type) {
+        let bits = ty.bits();
+        let sz = size_of(ty);
+        let (mut a, mut b) = (a, b);
+        if is_add && self.iconst(a).is_some() && self.iconst(b).is_none() {
+            std::mem::swap(&mut a, &mut b);
+        }
+        // Immediate forms.
+        if let Some(c) = self.iconst(b) {
+            let cv = sext_bits(c, bits.min(64));
+            let cv = if bits == 32 { cv as i32 as i64 } else { cv };
+            let (pos, mag) = if cv >= 0 { (is_add, cv as u64) } else { (!is_add, cv.unsigned_abs()) };
+            if let Some((imm, lsl12)) = imm12(mag) {
+                self.consume(b);
+                let rn = self.reg(a);
+                let op = if pos { AluOp::Add } else { AluOp::Sub };
+                self.emit(MInst::AluRRImm12 { op, sz, rd, rn, imm, lsl12 });
+                return;
+            }
+        }
+        // Negation: 0 - x.
+        if !is_add && self.iconst(a) == Some(0) {
+            self.consume(a);
+            if let Some((rm, shift, amt)) = self.shifted_operand(b, inst, ty) {
+                self.emit(MInst::AluRRRShift { op: AluOp::Sub, sz, rd, rn: zr(), rm, shift, amt });
+            } else {
+                let rm = self.reg(b);
+                self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm });
+            }
+            return;
+        }
+        // Multiply-add / multiply-subtract.
+        let cands: &[(Value, Value)] = if is_add { &[(b, a), (a, b)] } else { &[(b, a)] };
+        for &(m, other) in cands {
+            if let Some(d) = self.fusable(m, inst)
+                && let InstData::Binary { op: BinaryOp::Imul, args } = *self.f.inst(d)
+            {
+                self.fuse(d);
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                let ra = self.reg(other);
+                let op = if is_add { Alu3Op::Madd } else { Alu3Op::Msub };
+                self.emit(MInst::AluRRRR { op, sz, rd, rn, rm, ra });
+                return;
+            }
+        }
+        let op = if is_add { AluOp::Add } else { AluOp::Sub };
+        // Shifted second operand.
+        let cands: &[(Value, Value)] = if is_add { &[(a, b), (b, a)] } else { &[(a, b)] };
+        for &(x, y) in cands {
+            if let Some((rm, shift, amt)) = self.shifted_operand(y, inst, ty) {
+                let rn = self.reg(x);
+                self.emit(MInst::AluRRRShift { op, sz, rd, rn, rm, shift, amt });
+                return;
+            }
+        }
+        // Extended second operand.
+        if bits >= 32 {
+            for &(x, y) in cands {
+                if let Some(d) = self.fusable(y, inst)
+                    && let InstData::Unary { op: eop @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } = *self.f.inst(d)
+                {
+                    let fb = self.ty(arg).bits();
+                    let ext = match (eop, fb) {
+                        (UnaryOp::Uext, 8) => ExtOp::Uxtb,
+                        (UnaryOp::Uext, 16) => ExtOp::Uxth,
+                        (UnaryOp::Uext, 32) => ExtOp::Uxtw,
+                        (UnaryOp::Sext, 8) => ExtOp::Sxtb,
+                        (UnaryOp::Sext, 16) => ExtOp::Sxth,
+                        (UnaryOp::Sext, 32) => ExtOp::Sxtw,
+                        _ => continue,
+                    };
+                    self.fuse(d);
+                    let rn = self.reg(x);
+                    let rm = self.reg(arg);
+                    self.emit(MInst::AluRRRExt { op, sz, rd, rn, rm, ext, amt: 0 });
+                    return;
+                }
+            }
+        }
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        self.emit(MInst::AluRRR { op, sz, rd, rn, rm });
+    }
+
+    fn lower_logic(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
+        let sz = size_of(ty);
+        let (aop, nop) = match op {
+            BinaryOp::Band => (AluOp::And, AluOp::Bic),
+            BinaryOp::Bor => (AluOp::Orr, AluOp::Orn),
+            _ => (AluOp::Eor, AluOp::Eon),
+        };
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some(c) = self.iconst(y)
+                && let Some(bits) = logical_imm(c, sz.bits())
+            {
+                self.consume(y);
+                let rn = self.reg(x);
+                self.emit(MInst::AluRRImmLogic { op: aop, sz, rd, rn, bits });
+                return;
+            }
+        }
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some(d) = self.fusable(y, inst)
+                && let InstData::Unary { op: UnaryOp::Bnot, arg, .. } = *self.f.inst(d)
+            {
+                self.fuse(d);
+                let rn = self.reg(x);
+                let rm = self.reg(arg);
+                self.emit(MInst::AluRRR { op: nop, sz, rd, rn, rm });
+                return;
+            }
+        }
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some((rm, shift, amt)) = self.shifted_operand(y, inst, ty) {
+                let rn = self.reg(x);
+                self.emit(MInst::AluRRRShift { op: aop, sz, rd, rn, rm, shift, amt });
+                return;
+            }
+        }
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        self.emit(MInst::AluRRR { op: aop, sz, rd, rn, rm });
+    }
+
+    fn lower_shift(&mut self, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
+        let bits = ty.bits();
+        let sz = size_of(ty);
+        let size = sz.bits();
+        if let Some(k) = self.iconst(b) {
+            self.consume(b);
+            let k = (k & (bits as u64 - 1)) as u32;
+            let k = match op {
+                BinaryOp::Rotl => (bits - k) % bits,
+                _ => k,
+            };
+            let rn = self.reg(a);
+            if k == 0 {
+                self.emit(MInst::Mov { rd, rm: rn });
+                return;
+            }
+            match op {
+                BinaryOp::Ishl => self.emit(MInst::Bfm {
+                    signed: false,
+                    sz,
+                    rd,
+                    rn,
+                    immr: ((size - k) % size) as u8,
+                    imms: (size - 1 - k) as u8,
+                }),
+                BinaryOp::Ushr => self.emit(MInst::Bfm { signed: false, sz, rd, rn, immr: k as u8, imms: (bits - 1) as u8 }),
+                BinaryOp::Sshr => self.emit(MInst::Bfm { signed: true, sz, rd, rn, immr: k as u8, imms: (bits - 1) as u8 }),
+                _ => {
+                    // rotate right by k
+                    if bits >= 32 {
+                        self.emit(MInst::Extr { sz, rd, rn, rm: rn, lsb: k as u8 });
+                    } else {
+                        let t = self.new_int();
+                        self.emit(MInst::Bfm { signed: false, sz: Size::W, rd: t, rn, immr: k as u8, imms: (bits - 1) as u8 });
+                        self.emit(MInst::AluRRRShift {
+                            op: AluOp::Orr,
+                            sz: Size::W,
+                            rd,
+                            rn: t,
+                            rm: rn,
+                            shift: ShiftOp::Lsl,
+                            amt: (bits - k) as u8,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        if bits >= 32 {
+            let rn = self.reg(a);
+            let rm = self.reg(b);
+            match op {
+                BinaryOp::Ishl => self.emit(MInst::AluRRR { op: AluOp::Lslv, sz, rd, rn, rm }),
+                BinaryOp::Ushr => self.emit(MInst::AluRRR { op: AluOp::Lsrv, sz, rd, rn, rm }),
+                BinaryOp::Sshr => self.emit(MInst::AluRRR { op: AluOp::Asrv, sz, rd, rn, rm }),
+                BinaryOp::Rotr => self.emit(MInst::AluRRR { op: AluOp::Rorv, sz, rd, rn, rm }),
+                _ => {
+                    let t = self.new_int();
+                    self.emit(MInst::AluRRR { op: AluOp::Sub, sz: Size::W, rd: t, rn: zr(), rm });
+                    self.emit(MInst::AluRRR { op: AluOp::Rorv, sz, rd, rn, rm: t });
+                }
+            }
+            return;
+        }
+        // Narrow variable shifts: mask the amount, extend the value.
+        let mask = logical_imm(bits as u64 - 1, 32).unwrap();
+        let (val, sop) = match op {
+            BinaryOp::Ishl => (self.reg(a), AluOp::Lslv),
+            BinaryOp::Ushr => (self.ext32(a, false), AluOp::Lsrv),
+            BinaryOp::Sshr => (self.ext32(a, true), AluOp::Asrv),
+            _ => (self.ext32(a, false), AluOp::Lslv),
+        };
+        let amt = self.reg(b);
+        let m = self.new_int();
+        self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd: m, rn: amt, bits: mask });
+        if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) {
+            self.emit(MInst::AluRRR { op: sop, sz: Size::W, rd, rn: val, rm: m });
+            return;
+        }
+        // rotates: (x << n) | (x >> (bits - n)) with n masked; rotr = rotl by -n.
+        let neg = self.new_int();
+        self.emit(MInst::AluRRR { op: AluOp::Sub, sz: Size::W, rd: neg, rn: zr(), rm: m });
+        let negm = self.new_int();
+        self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd: negm, rn: neg, bits: mask });
+        let (l, r) = if op == BinaryOp::Rotl { (m, negm) } else { (negm, m) };
+        let t1 = self.new_int();
+        let t2 = self.new_int();
+        self.emit(MInst::AluRRR { op: AluOp::Lslv, sz: Size::W, rd: t1, rn: val, rm: l });
+        self.emit(MInst::AluRRR { op: AluOp::Lsrv, sz: Size::W, rd: t2, rn: val, rm: r });
+        self.emit(MInst::AluRRR { op: AluOp::Orr, sz: Size::W, rd, rn: t1, rm: t2 });
+    }
+
+    // ------------------------------------------------------- overflow ops
+
+    fn lower_overflow(&mut self, inst: Inst, op: OverflowOp, a: Value, b: Value) {
+        let flag = self.f.result(inst, 1);
+        let flag_used = self.c.uses[flag.index()] > 0;
+        let cond = self.emit_overflow(inst, op, a, b);
+        if flag_used {
+            let fd = self.vreg(flag);
+            self.cset(fd, cond);
+        }
+    }
+
+    /// Emits an overflow op; defines its value result (if used) and returns
+    /// the condition that is true on overflow.
+    pub(super) fn emit_overflow(&mut self, inst: Inst, op: OverflowOp, a: Value, b: Value) -> Cond {
+        let f = self.f;
+        let val = f.result(inst, 0);
+        let ty = self.ty(a);
+        let bits = ty.bits();
+        let sz = size_of(ty);
+        let val_used = self.c.uses[val.index()] > 0;
+        let vd = if val_used { self.vreg(val) } else { self.new_int() };
+        let cond = match (op, bits) {
+            (OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Usub | OverflowOp::Ssub, 32 | 64) => {
+                let rn = self.reg(a);
+                let rm = self.reg(b);
+                let add = matches!(op, OverflowOp::Uadd | OverflowOp::Sadd);
+                let o = if add { AluOp::Adds } else { AluOp::Subs };
+                self.emit(MInst::AluRRR { op: o, sz, rd: if val_used { vd } else { zr() }, rn, rm });
+                match op {
+                    OverflowOp::Uadd => Cond::Hs,
+                    OverflowOp::Usub => Cond::Lo,
+                    _ => Cond::Vs,
+                }
+            }
+            (OverflowOp::Umul | OverflowOp::Smul, 64) => {
+                let rn = self.reg(a);
+                let rm = self.reg(b);
+                let hi = self.new_int();
+                let signed = op == OverflowOp::Smul;
+                self.emit(MInst::AluRRR { op: if signed { AluOp::Smulh } else { AluOp::Umulh }, sz: Size::X, rd: hi, rn, rm });
+                self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz: Size::X, rd: vd, rn, rm, ra: zr() });
+                if signed {
+                    self.emit(MInst::AluRRRShift {
+                        op: AluOp::Subs,
+                        sz: Size::X,
+                        rd: zr(),
+                        rn: hi,
+                        rm: vd,
+                        shift: ShiftOp::Asr,
+                        amt: 63,
+                    });
+                } else {
+                    self.emit(MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: hi, imm: 0, lsl12: false });
+                }
+                Cond::Ne
+            }
+            (OverflowOp::Umul | OverflowOp::Smul, 32) => {
+                let rn = self.reg(a);
+                let rm = self.reg(b);
+                let signed = op == OverflowOp::Smul;
+                self.emit(MInst::AluRRRR {
+                    op: if signed { Alu3Op::Smaddl } else { Alu3Op::Umaddl },
+                    sz: Size::X,
+                    rd: vd,
+                    rn,
+                    rm,
+                    ra: zr(),
+                });
+                let ext = if signed { ExtOp::Sxtw } else { ExtOp::Uxtw };
+                self.emit(MInst::AluRRRExt { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: vd, rm: vd, ext, amt: 0 });
+                Cond::Ne
+            }
+            _ => {
+                // 8/16-bit: compute exactly in 32 bits.
+                let signed = matches!(op, OverflowOp::Sadd | OverflowOp::Ssub | OverflowOp::Smul);
+                let rn = self.ext32(a, signed);
+                let rm = self.ext32(b, signed);
+                let ext = match (bits, signed) {
+                    (8, false) => ExtOp::Uxtb,
+                    (8, true) => ExtOp::Sxtb,
+                    (16, false) => ExtOp::Uxth,
+                    _ => ExtOp::Sxth,
+                };
+                match op {
+                    OverflowOp::Uadd => {
+                        self.emit(MInst::AluRRR { op: AluOp::Add, sz: Size::W, rd: vd, rn, rm });
+                        let bit = logical_imm(1 << bits, 32).unwrap();
+                        self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz: Size::W, rd: zr(), rn: vd, bits: bit });
+                        Cond::Ne
+                    }
+                    OverflowOp::Usub => {
+                        self.emit(MInst::AluRRR { op: AluOp::Subs, sz: Size::W, rd: vd, rn, rm });
+                        Cond::Lo
+                    }
+                    _ => {
+                        let o = match op {
+                            OverflowOp::Sadd => MInst::AluRRR { op: AluOp::Add, sz: Size::W, rd: vd, rn, rm },
+                            OverflowOp::Ssub => MInst::AluRRR { op: AluOp::Sub, sz: Size::W, rd: vd, rn, rm },
+                            _ => MInst::AluRRRR { op: Alu3Op::Madd, sz: Size::W, rd: vd, rn, rm, ra: zr() },
+                        };
+                        self.emit(o);
+                        self.emit(MInst::AluRRRExt { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: vd, rm: vd, ext, amt: 0 });
+                        Cond::Ne
+                    }
+                }
+            }
+        };
+        cond
+    }
+
+    // ------------------------------------------------------------ select
+
+    fn lower_select(&mut self, inst: Inst, cond: Value, a: Value, b: Value) {
+        let f = self.f;
+        let ty = self.ty(a);
+        let rd = self.vreg(f.first_result(inst));
+        if ty.is_float() {
+            let rn = self.reg(a);
+            let rm = self.reg(b);
+            let c = self.cond_flags(cond, inst);
+            self.emit(MInst::FpuCsel { sz: fsize(ty), cond: c, rd, rn, rm });
+            return;
+        }
+        let (ca, cb) = (self.iconst(a), self.iconst(b));
+        let mask = ty.mask();
+        match (ca, cb) {
+            (Some(1), Some(0)) | (Some(0), Some(1)) => {
+                self.consume(a);
+                self.consume(b);
+                let c = self.cond_flags(cond, inst);
+                let c = if ca == Some(1) { c } else { c.invert() };
+                self.cset(rd, c);
+            }
+            (Some(m1), Some(0)) if m1 == mask => {
+                self.consume(a);
+                self.consume(b);
+                let c = self.cond_flags(cond, inst);
+                self.emit(MInst::CSel { op: CselOp::Csinv, sz: size_of(ty), cond: c.invert(), rd, rn: zr(), rm: zr() });
+            }
+            _ => {
+                let rn = if ca == Some(0) {
+                    self.consume(a);
+                    zr()
+                } else {
+                    self.reg(a)
+                };
+                let rm = if cb == Some(0) {
+                    self.consume(b);
+                    zr()
+                } else {
+                    self.reg(b)
+                };
+                let c = self.cond_flags(cond, inst);
+                self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: c, rd, rn, rm });
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- calls
+
+    /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
+    /// takes two consecutive (lo, hi) values; same for `i128` results.
+    fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
+        let f = self.f;
+        let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
+        let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
+        let abi = classify(sig, &extra, self.darwin)?;
+        self.c.has_calls = true;
+        self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
+        // Expand pair locations: (location, value, param index).
+        let mut locs: SmallVec<[(ArgLoc, Value, usize); 12]> = SmallVec::new();
+        let mut ai = 0;
+        for (k, loc) in abi.args.iter().copied().enumerate() {
+            match loc {
+                ArgLoc::RegPair(a, b) => {
+                    locs.push((ArgLoc::Reg(a), args[ai], k));
+                    locs.push((ArgLoc::Reg(b), args[ai + 1], k));
+                    ai += 2;
+                }
+                ArgLoc::StackPair(off) => {
+                    locs.push((ArgLoc::Stack(off), args[ai], k));
+                    locs.push((ArgLoc::Stack(off + 8), args[ai + 1], k));
+                    ai += 2;
+                }
+                l => {
+                    locs.push((l, args[ai], k));
+                    ai += 1;
+                }
+            }
+        }
+        if ai != args.len() {
+            return Err(CodegenError::Invalid("call arguments do not match the signature".into()));
+        }
+        // Stack arguments.
+        for &(loc, a, _) in &locs {
+            if let ArgLoc::Stack(off) = loc {
+                let ty = self.ty(a);
+                let rt = if ty.is_int() && self.iconst(a) == Some(0) {
+                    self.consume(a);
+                    zr()
+                } else {
+                    self.reg(a)
+                };
+                self.emit(MInst::Store { op: store_op(ty), rt, mem: AMode::OutArg { off: off as i64 } });
+            }
+        }
+        // Register arguments: compute values first, then move into place.
+        let mut moves: SmallVec<[(Reg, Reg, bool); 8]> = SmallVec::new();
+        let mut uses = PRegSet::EMPTY;
+        for &(loc, a, k) in &locs {
+            let ArgLoc::Reg(p) = loc else { continue };
+            let ty = self.ty(a);
+            let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
+            let r = if ty.is_int() && ty.bits() < 32 && ext != ArgExt::None {
+                self.ext32(a, ext == ArgExt::Sext)
+            } else {
+                self.reg(a)
+            };
+            moves.push((Reg::preg(p), r, ty.is_float()));
+            uses.insert(p);
+        }
+        let callee = match target {
+            Err(v) => Some(self.reg(v)),
+            Ok(_) => None,
+        };
+        for (p, r, fl) in moves {
+            if fl {
+                self.emit(MInst::FMov { rd: p, rn: r });
+            } else {
+                self.emit(MInst::Mov { rd: p, rm: r });
+            }
+        }
+        let mut defs = PRegSet::EMPTY;
+        let mut rets: SmallVec<[PReg; 4]> = SmallVec::new();
+        for r in &abi.rets {
+            match *r {
+                ArgLoc::Reg(p) => rets.push(p),
+                ArgLoc::RegPair(a, b) => {
+                    rets.push(a);
+                    rets.push(b);
+                }
+                _ => return unsupported("stack call result"),
+            }
+        }
+        for &p in &rets {
+            defs.insert(p);
+        }
+        let info = self.add_info(CallInfo { uses, defs, clobbers: caller_saved() });
+        match (target, callee) {
+            (Ok(t), _) => self.emit(MInst::Call { target: t, info }),
+            (Err(_), Some(rn)) => self.emit(MInst::CallInd { rn, info }),
+            _ => unreachable!(),
+        }
+        for (k, r) in f.inst_results(inst).enumerate() {
+            if self.c.uses[r.index()] == 0 {
+                continue;
+            }
+            let p = rets[k];
+            let rd = self.vreg(r);
+            if self.ty(r).is_float() {
+                self.emit(MInst::FMov { rd, rn: Reg::preg(p) });
+            } else {
+                self.emit(MInst::Mov { rd, rm: Reg::preg(p) });
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ memops
+
+    fn lower_memop(&mut self, kind: MemOpKind, args: [Value; 3]) -> R<()> {
+        let [dst, src, len] = args;
+        let limit = match kind {
+            MemOpKind::Move => 16,
+            _ => 128,
+        };
+        if let Some(n) = self.iconst(len)
+            && n <= limit
+        {
+            self.consume(len);
+            if n == 0 {
+                // Still evaluate nothing: memcpy of 0 bytes is a no-op.
+                self.consume(dst);
+                self.consume(src);
+                return Ok(());
+            }
+            let d = self.reg(dst);
+            let (mk, s) = match kind {
+                MemOpKind::Copy => (MemKind::Copy, self.reg(src)),
+                MemOpKind::Move => (MemKind::Move, self.reg(src)),
+                MemOpKind::Set => {
+                    let s = if let Some(byte) = self.iconst(src) {
+                        self.consume(src);
+                        let pat = (byte & 0xff).wrapping_mul(0x0101_0101_0101_0101);
+                        if pat == 0 { zr() } else { self.load_const(Size::X, pat) }
+                    } else {
+                        let b = self.ext32(src, false);
+                        let k = self.load_const(Size::X, 0x0101_0101_0101_0101);
+                        let t = self.new_int();
+                        self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz: Size::X, rd: t, rn: b, rm: k, ra: zr() });
+                        t
+                    };
+                    (MemKind::Set, s)
+                }
+            };
+            self.emit(MInst::MemInline { kind: mk, dst: d, src: s, len: n as u32 });
+            return Ok(());
+        }
+        let lc = match kind {
+            MemOpKind::Copy => LibCall::Memcpy,
+            MemOpKind::Move => LibCall::Memmove,
+            MemOpKind::Set => LibCall::Memset,
+        };
+        let d = self.reg(dst);
+        let s = if kind == MemOpKind::Set { self.ext32(src, false) } else { self.reg(src) };
+        let l = self.reg(len);
+        self.emit(MInst::Mov { rd: xr(0), rm: d });
+        self.emit(MInst::Mov { rd: xr(1), rm: s });
+        self.emit(MInst::Mov { rd: xr(2), rm: l });
+        self.c.has_calls = true;
+        let uses = PRegSet::EMPTY.with(x(0)).with(x(1)).with(x(2));
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(x(0)), clobbers: caller_saved() });
+        self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
+        Ok(())
+    }
+}
+
+fn fsize(ty: Type) -> FSize {
+    if ty == Type::F32 { FSize::S } else { FSize::D }
+}
+
+use forge_codegen::LibCall;

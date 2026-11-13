@@ -11,3 +11,7 @@ forge-opt.workspace = true
 forge-codegen.workspace = true
 forge-aarch64.workspace = true
 forge-object.workspace = true
+
+[dev-dependencies]
+object = { workspace = true, features = ["read"] }
+forge-interp = { path = "../forge-interp" }

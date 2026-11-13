@@ -1,0 +1,597 @@
+//! Memory, data objects, linkage, switches, atomics, TLS, register pressure.
+
+mod common;
+
+#[test]
+fn loads_stores_address_modes() {
+    require_cc!();
+    let ir = r#"
+func @ld(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.i8 v0+3
+  v3 = sext.i64 v2
+  v4 = load.i16 v0-2
+  v5 = uext.i64 v4
+  v6 = iconst.i64 3
+  v7 = ishl v1, v6
+  v8 = iadd v0, v7
+  v9 = load.i64 v8
+  v10 = load.i32 v0+4092
+  v11 = sext.i64 v10
+  v12 = load.i64 v0+40000
+  v13 = load.i64 v0+5
+  v14 = trunc.i32 v1
+  v15 = sext.i64 v14
+  v16 = iadd v0, v15
+  v17 = load.i8 v16
+  v18 = uext.i64 v17
+  v19 = iadd v3, v5
+  v20 = iadd v19, v9
+  v21 = iadd v20, v11
+  v22 = iadd v21, v12
+  v23 = bxor v22, v13
+  v24 = iadd v23, v18
+  return v24
+}
+func @st(i64, i64) export {
+block0(v0: i64, v1: i64):
+  v2 = trunc.i8 v1
+  store v2, v0+1
+  v3 = trunc.i16 v1
+  store v3, v0+3
+  v4 = trunc.i32 v1
+  store v4, v0+5
+  store v1, v0+9
+  v5 = iconst.i64 0
+  store v5, v0+17
+  v6 = bitcast.f64 v1
+  store v6, v0+25
+  v7 = fconst.f32 0x40490fdb
+  store v7, v0+33
+  v8 = iconst.i64 2
+  v9 = iconst.i64 3
+  v10 = ishl v8, v9
+  v11 = iadd v0, v10
+  v12 = iconst.i64 40000
+  v13 = iadd v0, v12
+  store v1, v13
+  v14 = load.f32 v0+33
+  v15 = fpromote.f64 v14
+  store v15, v0+48
+  return
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+int64_t ld(uint8_t *, int64_t);
+void st(uint8_t *, int64_t);
+static uint8_t buf[50000];
+int main(void) {
+  for (int i = 0; i < 50000; i++) buf[i] = (uint8_t)(i * 7 + 3);
+  uint8_t *p = buf + 1000;
+  int64_t a, b, c, d, e, f; int16_t h; int32_t w;
+  memcpy(&h, p - 2, 2); memcpy(&a, p + 5 * 8, 8); memcpy(&w, p + 4092, 4); memcpy(&b, p + 40000, 8); memcpy(&c, p + 5, 8);
+  int64_t want = (int64_t)(int8_t)p[3] + (uint16_t)h + a + w + b;
+  want ^= c;
+  want += p[-3];
+  printf("%d\n", ld(p, 5) == ld(p, 5) && ld(p, -3) == (( (int64_t)(int8_t)p[3] + (uint16_t)h + ({ int64_t t; memcpy(&t, p - 24, 8); t; }) + w + b) ^ c) + p[-3]);
+  memset(buf, 0, sizeof buf);
+  st(buf, 0x1122334455667788);
+  uint64_t x; memcpy(&x, buf + 9, 8);
+  double dd; memcpy(&dd, buf + 48, 8);
+  printf("%02x %02x%02x %02x%02x%02x%02x %llx %d %.5f %llx\n", buf[1], buf[4], buf[3], buf[8], buf[7], buf[6], buf[5],
+         (unsigned long long)x, buf[17] | buf[24], dd, (unsigned long long)*(uint64_t *)(buf + 40000));
+  (void)want; (void)d; (void)e; (void)f;
+  return 0;
+}
+"#;
+    let out = common::run("ldst", ir, c);
+    assert_eq!(out, "1\n88 7788 55667788 1122334455667788 0 3.14159 1122334455667788\n");
+}
+
+#[test]
+fn memops_inline_and_libcall() {
+    require_cc!();
+    let mut ir = String::new();
+    let sizes = [1u32, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 100, 127, 128, 129, 1000];
+    for &n in &sizes {
+        ir += &format!(
+            "func @cpy{n}(i64, i64) export {{\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 {n}\n  memcpy v0, v1, v2\n  return\n}}\n\
+             func @set{n}(i64, i8) export {{\nblock0(v0: i64, v1: i8):\n  v2 = iconst.i64 {n}\n  memset v0, v1, v2\n  return\n}}\n\
+             func @setc{n}(i64) export {{\nblock0(v0: i64):\n  v1 = iconst.i8 -85\n  v2 = iconst.i64 {n}\n  memset v0, v1, v2\n  return\n}}\n\
+             func @mov{n}(i64, i64) export {{\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 {n}\n  memmove v0, v1, v2\n  return\n}}\n"
+        );
+    }
+    ir += "func @cpyv(i64, i64, i64) export {\nblock0(v0: i64, v1: i64, v2: i64):\n  memcpy v0, v1, v2\n  return\n}\n";
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n");
+    for &n in &sizes {
+        c += &format!("void cpy{n}(void*, const void*); void set{n}(void*, uint8_t); void setc{n}(void*); void mov{n}(void*, const void*);\n");
+    }
+    c += "void cpyv(void*, const void*, uint64_t);\n";
+    c += r#"
+static uint8_t src[2048], a[2048], b[2048];
+static int fails;
+static void check(const char *what, int n) { if (memcmp(a, b, sizeof a)) { printf("FAIL %s %d\n", what, n); fails++; } }
+static void reset(void) { for (int i = 0; i < 2048; i++) { src[i] = (uint8_t)(i * 13 + 1); a[i] = b[i] = (uint8_t)(i * 5); } }
+int main(void) {
+"#;
+    for &n in &sizes {
+        c += &format!(
+            "  reset(); cpy{n}(a + 3, src + 1); memcpy(b + 3, src + 1, {n}); check(\"cpy\", {n});\n\
+               reset(); set{n}(a + 1, 0x5c); memset(b + 1, 0x5c, {n}); check(\"set\", {n});\n\
+               reset(); setc{n}(a + 2); memset(b + 2, 0xab, {n}); check(\"setc\", {n});\n\
+               reset(); mov{n}(a + 7, a + 3); memmove(b + 7, b + 3, {n}); check(\"movfwd\", {n});\n\
+               reset(); mov{n}(a + 3, a + 7); memmove(b + 3, b + 7, {n}); check(\"movback\", {n});\n"
+        );
+    }
+    c += "  reset(); cpyv(a, src, 777); memcpy(b, src, 777); check(\"cpyv\", 777);\n  printf(\"%d\\n\", fails);\n  return 0;\n}\n";
+    assert_eq!(common::run("memops", &ir, &c), "0\n");
+}
+
+#[test]
+fn data_relocs_and_linkage() {
+    require_cc!();
+    let ir = r#"
+decl @c_helper(i64) -> i64 import
+data @table hidden rodata align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 0 @c_helper reloc 8 @counter reloc 16 @msg+6
+data @msg local rodata align 1 = "hello world\00"
+data @counter export data align 8 = "\05\00\00\00\00\00\00\00"
+data @zeros export bss align 16 zero 4096
+data @weak_val weak data align 4 = "\2a\00\00\00"
+data @c_data import data align 8 zero 8
+func @get_counter_addr() -> i64 export {
+block0:
+  v0 = symbol_addr @counter
+  return v0
+}
+func @bump() -> i64 export {
+block0:
+  v0 = symbol_addr @counter
+  v1 = load.i64 v0
+  v2 = iconst.i64 1
+  v3 = iadd v1, v2
+  store v3, v0
+  return v3
+}
+func @via_table(i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(v0: i64):
+  v1 = symbol_addr @table
+  v2 = load.i64 v1
+  v3 = call_indirect sig0, v2(v0)
+  v4 = load.i64 v1+8
+  v5 = load.i64 v4
+  v6 = iadd v3, v5
+  v7 = load.i64 v1+16
+  v8 = load.i8 v7
+  v9 = uext.i64 v8
+  v10 = iadd v6, v9
+  return v10
+}
+func @zeros_sum() -> i64 export {
+block0:
+  v0 = symbol_addr @zeros+4088
+  v1 = load.i64 v0
+  v2 = symbol_addr @zeros
+  v3 = iconst.i64 9
+  store v3, v2+4000
+  v4 = load.i64 v2+4000
+  v5 = iadd v1, v4
+  return v5
+}
+func @local_fn(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = imul v0, v1
+  return v2
+}
+func @hidden_fn(i64) -> i64 hidden {
+block0(v0: i64):
+  v1 = call @local_fn(v0)
+  return v1
+}
+func @weak_fn() -> i64 weak {
+block0:
+  v0 = symbol_addr @weak_val
+  v1 = load.i32 v0
+  v2 = uext.i64 v1
+  v3 = symbol_addr @c_data
+  v4 = load.i64 v3
+  v5 = iadd v2, v4
+  return v5
+}
+func @far_offset() -> i64 export {
+block0:
+  v0 = symbol_addr @zeros+1048576
+  v1 = symbol_addr @zeros
+  v2 = isub v0, v1
+  return v2
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t c_helper(int64_t x) { return x + 1000; }
+int64_t c_data = 77;
+extern int64_t counter;
+int64_t *get_counter_addr(void);
+int64_t bump(void);
+int64_t via_table(int64_t);
+int64_t zeros_sum(void);
+int64_t hidden_fn(int64_t);
+int64_t weak_fn(void);
+int64_t far_offset(void);
+int main(void) {
+  int64_t b1 = bump(), b2 = bump();
+  printf("%d %lld %lld %lld %lld %lld %lld %lld %lld\n", get_counter_addr() == &counter, b1, b2, counter,
+         via_table(5), zeros_sum(), hidden_fn(21), weak_fn(), far_offset());
+  return 0;
+}
+"#;
+    // via_table: c_helper(5)=1005 + counter(7) + 'w'(119) = 1131
+    assert_eq!(common::run("data", ir, c), "1 6 7 7 1131 9 42 119 1048576\n");
+}
+
+#[test]
+fn switches_dense_sparse() {
+    require_cc!();
+    let mut ir = String::from("func @dense(i32) -> i64 export {\nblock0(v0: i32):\n  switch v0, block99 [");
+    let cases: Vec<String> = (0..20).filter(|k| k % 7 != 3).map(|k| format!("{}: block{}", k + 10, k + 1)).collect();
+    ir += &cases.join(", ");
+    ir += "]\n";
+    for k in 0..20 {
+        if k % 7 != 3 {
+            ir += &format!("block{}:\n  r{k} = iconst.i64 {}\n  return r{k}\n", k + 1, k * 11 + 1);
+        }
+    }
+    ir += "block99:\n  d = iconst.i64 -1\n  return d\n}\n";
+    ir += r#"
+func @sparse(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 1
+  switch v0, block9(v1) [0: block1, 7: block2, 100: block3, 4096: block4, 100000: block5, 18446744073709551615: block6, 9223372036854775808: block7, 33: block8(v0)]
+block1:
+  v10 = iconst.i64 10
+  return v10
+block2:
+  v11 = iconst.i64 11
+  return v11
+block3:
+  v12 = iconst.i64 12
+  return v12
+block4:
+  v13 = iconst.i64 13
+  return v13
+block5:
+  v14 = iconst.i64 14
+  return v14
+block6:
+  v15 = iconst.i64 15
+  return v15
+block7:
+  v16 = iconst.i64 16
+  return v16
+block8(v17: i64):
+  v18 = iconst.i64 1000
+  v19 = iadd v17, v18
+  jump block9(v19)
+block9(v20: i64):
+  return v20
+}
+func @narrow_sw(i8) -> i64 export {
+block0(v0: i8):
+  switch v0, block3 [255: block1, 1: block2, 2: block2, 3: block1, 4: block2]
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2:
+  v2 = iconst.i64 2
+  return v2
+block3:
+  v3 = iconst.i64 3
+  return v3
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t dense(int32_t); int64_t sparse(int64_t); int64_t narrow_sw(int64_t);
+int main(void) {
+  for (int i = 5; i < 35; i++) printf("%lld ", dense(i));
+  printf("%lld\n", dense(-2147483647 - 1));
+  int64_t xs[] = { 0, 7, 100, 4096, 100000, -1, (int64_t)0x8000000000000000ull, 33, 34, 5 };
+  for (int i = 0; i < 10; i++) printf("%lld ", sparse(xs[i]));
+  printf("\n");
+  int64_t ns[] = { 0x7700, 0x01, 0x102, 0x3, 0xff04, 0xff, 0x5 };
+  for (int i = 0; i < 7; i++) printf("%lld ", narrow_sw(ns[i]));
+  printf("\n");
+  return 0;
+}
+"#;
+    let out = common::run("switch", &ir, c);
+    let mut want = String::new();
+    for i in 5..35 {
+        let k = i - 10;
+        if (0..20).contains(&k) && k % 7 != 3 {
+            want += &format!("{} ", k * 11 + 1);
+        } else {
+            want += "-1 ";
+        }
+    }
+    want += "-1\n10 11 12 13 14 15 16 1033 1 1 \n3 2 2 1 2 1 3 \n";
+    assert_eq!(out, want);
+}
+
+#[test]
+fn atomics() {
+    require_cc!();
+    let mut ir = String::new();
+    let ops = ["xchg", "add", "sub", "and", "nand", "or", "xor", "smin", "smax", "umin", "umax"];
+    for ty in ["i8", "i16", "i32", "i64"] {
+        for op in ops {
+            ir += &format!(
+                "func @rmw_{op}_{ty}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = trunc.{ty} v1\n  v3 = atomic_rmw.{ty} {op} seqcst v0, v2\n  v4 = uext.i64 v3\n  return v4\n}}\n"
+            )
+            .replace("trunc.i64 v1", "band v1, v1")
+            .replace("v4 = uext.i64 v3\n  return v4", if ty == "i64" { "return v3" } else { "v4 = uext.i64 v3\n  return v4" });
+        }
+        ir += &format!(
+            "func @cas_{ty}(i64, i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64, v2: i64):\n  v3 = trunc.{ty} v1\n  v4 = trunc.{ty} v2\n  v5 = atomic_cas.{ty} acqrel v0, v3, v4\n  v6 = uext.i64 v5\n  return v6\n}}\n\
+             func @ld_{ty}(i64) -> i64 export {{\nblock0(v0: i64):\n  v1 = atomic_load.{ty} acquire v0\n  v2 = uext.i64 v1\n  return v2\n}}\n\
+             func @ldr_{ty}(i64) -> i64 export {{\nblock0(v0: i64):\n  v1 = atomic_load.{ty} relaxed v0\n  v2 = uext.i64 v1\n  return v2\n}}\n\
+             func @st_{ty}(i64, i64) export {{\nblock0(v0: i64, v1: i64):\n  v2 = trunc.{ty} v1\n  atomic_store seqcst v2, v0\n  fence seqcst\n  fence acquire\n  return\n}}\n"
+        )
+        .replace("trunc.i64 v1", "band v1, v1")
+        .replace("trunc.i64 v2", "band v2, v2")
+        .replace("uext.i64 v5\n  return v6", if ty == "i64" { "band v5, v5\n  return v6" } else { "uext.i64 v5\n  return v6" })
+        .replace("v2 = uext.i64 v1\n  return v2", if ty == "i64" { "v2 = band v1, v1\n  return v2" } else { "v2 = uext.i64 v1\n  return v2" });
+    }
+    ir += r#"
+func @counter_thread(i64, i64) export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2)
+block1(v3: i64):
+  v4 = iconst.i64 1
+  v5 = atomic_rmw.i64 add relaxed v0, v4
+  v6 = iadd v3, v4
+  v7 = icmp ult v6, v1
+  brif v7, block1(v6), block2
+block2:
+  return
+}
+"#;
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\n#include <pthread.h>\n");
+    for ty in ["i8", "i16", "i32", "i64"] {
+        for op in ops {
+            c += &format!("uint64_t rmw_{op}_{ty}(void *, uint64_t);\n");
+        }
+        c += &format!("uint64_t cas_{ty}(void *, uint64_t, uint64_t); uint64_t ld_{ty}(void *); uint64_t ldr_{ty}(void *); void st_{ty}(void *, uint64_t);\n");
+    }
+    c += "void counter_thread(int64_t *, int64_t);\n";
+    c += "static int64_t ctr; static void *worker(void *p) { counter_thread(&ctr, 100000); return 0; }\n";
+    c += "int main(void) {\n  uint64_t m; uint64_t old;\n";
+    let vals: [(u64, u64); 3] = [(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210), (5, 3), (0x80, 0x7f)];
+    for (ty, bits, cty) in [("i8", 8, "uint8_t"), ("i16", 16, "uint16_t"), ("i32", 32, "uint32_t"), ("i64", 64, "uint64_t")] {
+        let mask: u64 = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+        for op in ops {
+            for &(a, b) in &vals {
+                // expected new value
+                let (am, bm) = (a & mask, b & mask);
+                let sx = |v: u64| -> i64 { if bits == 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) } };
+                let new = match op {
+                    "xchg" => bm,
+                    "add" => am.wrapping_add(bm),
+                    "sub" => am.wrapping_sub(bm),
+                    "and" => am & bm,
+                    "nand" => !(am & bm),
+                    "or" => am | bm,
+                    "xor" => am ^ bm,
+                    "smin" => if sx(am) < sx(bm) { am } else { bm },
+                    "smax" => if sx(am) > sx(bm) { am } else { bm },
+                    "umin" => am.min(bm),
+                    _ => am.max(bm),
+                } & mask;
+                c += &format!(
+                    "  {{ {cty} x = ({cty}){am:#x}ull; old = rmw_{op}_{ty}(&x, {b:#x}ull | 0xdead000000000000ull * ({bits} < 64)); if (old != {am:#x}ull || x != ({cty}){new:#x}ull) printf(\"FAIL {op} {ty} old=%llx new=%llx\\n\", (unsigned long long)old, (unsigned long long)x); }}\n"
+                );
+            }
+        }
+        c += &format!(
+            "  {{ {cty} x = 7; old = cas_{ty}(&x, 7 | ({bits} < 64 ? 0xbeef000000000000ull : 0), 9); if (old != 7 || x != 9) printf(\"FAIL cas1 {ty}\\n\");\n    old = cas_{ty}(&x, 7, 11); if (old != 9 || x != 9) printf(\"FAIL cas2 {ty}\\n\");\n    st_{ty}(&x, {mask:#x}ull); if (ld_{ty}(&x) != {mask:#x}ull || ldr_{ty}(&x) != {mask:#x}ull) printf(\"FAIL ldst {ty}\\n\"); }}\n"
+        );
+    }
+    c += "  pthread_t t[4]; for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, worker, 0);\n  for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n  printf(\"%lld\\n\", ctr);\n  return 0;\n}\n";
+    assert_eq!(common::run("atomics", &ir, &c), "400000\n");
+}
+
+#[test]
+fn thread_locals() {
+    require_cc!();
+    let ir = r#"
+data @tls_counter export tls align 8 = "\07\00\00\00\00\00\00\00"
+data @tls_zero hidden tls align 8 zero 16
+data @c_tls import tls align 8 zero 8
+func @tls_bump(i64) -> i64 export {
+block0(v0: i64):
+  v1 = tls_addr @tls_counter
+  v2 = load.i64 v1
+  v3 = iadd v2, v0
+  store v3, v1
+  v4 = tls_addr @tls_zero
+  v5 = load.i64 v4+8
+  v6 = iconst.i64 1
+  v7 = iadd v5, v6
+  store v7, v4+8
+  v8 = iadd v3, v7
+  v9 = tls_addr @c_tls
+  v10 = load.i64 v9
+  v11 = iadd v8, v10
+  return v11
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <pthread.h>
+_Thread_local int64_t c_tls = 1000;
+extern _Thread_local int64_t tls_counter;
+int64_t tls_bump(int64_t);
+static void *th(void *p) { int64_t a = tls_bump(1); int64_t b = tls_bump(2); return (void *)(intptr_t)(a * 100000 + b); }
+int main(void) {
+  int64_t a = tls_bump(10), b = tls_bump(10);
+  pthread_t t; void *r; pthread_create(&t, 0, th, 0); pthread_join(t, &r);
+  printf("%lld %lld %lld %lld\n", a, b, (int64_t)(intptr_t)r, tls_counter);
+  return 0;
+}
+"#;
+    // main: counter 7+10=17, zero 1 -> 17+1+1000 = 1018; then 27+2+1000 = 1029
+    // thread: 8+1+1000=1009, 10+2+1000=1012
+    assert_eq!(common::run("tls", ir, c), "1018 1029 100901012 27\n");
+}
+
+#[test]
+fn register_pressure_and_calls() {
+    require_cc!();
+    // 40 live int values + 20 live float values across calls and a loop.
+    let n = 40;
+    let nf = 20;
+    let mut ir = String::from("decl @c_mix(i64, f64) -> i64 import\nfunc @pressure(i64, f64) -> i64 export {\nblock0(a: i64, fa: f64):\n");
+    for k in 0..n {
+        ir += &format!("  k{k} = iconst.i64 {}\n  x{k} = imul a, k{k}\n", k * 7 + 3);
+    }
+    for k in 0..nf {
+        ir += &format!("  fk{k} = fconst.f64 {:#x}\n  f{k} = fmul fa, fk{k}\n", (k as f64 + 1.5).to_bits());
+    }
+    ir += "  z = iconst.i64 0\n  jump block1(z, z)\nblock1(i: i64, acc: i64):\n";
+    ir += "  r = call @c_mix(i, fa)\n  acc2 = iadd acc, r\n";
+    // use everything after the call
+    let mut prev = "acc2".to_string();
+    for k in 0..n {
+        ir += &format!("  s{k} = bxor {prev}, x{k}\n  t{k} = rotl s{k}, k{k}\n");
+        prev = format!("t{k}");
+    }
+    let mut fprev = "fa".to_string();
+    for k in 0..nf {
+        ir += &format!("  g{k} = fadd {fprev}, f{k}\n");
+        fprev = format!("g{k}");
+    }
+    ir += &format!("  gi = ftos_sat.i64 {fprev}\n  acc3 = iadd {prev}, gi\n  one = iconst.i64 1\n  i2 = iadd i, one\n  lim = iconst.i64 10\n  c = icmp ult i2, lim\n  brif c, block1(i2, acc3), block2\nblock2:\n");
+    // use all values again after the loop
+    let mut prev = "acc3".to_string();
+    for k in 0..n {
+        ir += &format!("  u{k} = iadd {prev}, x{k}\n");
+        prev = format!("u{k}");
+    }
+    let mut fprev = "fa".to_string();
+    for k in 0..nf {
+        ir += &format!("  h{k} = fsub {fprev}, f{k}\n");
+        fprev = format!("h{k}");
+    }
+    ir += &format!("  hi = ftos_sat.i64 {fprev}\n  res = iadd {prev}, hi\n  return res\n}}\n");
+    // C reference implementation
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\nint64_t pressure(int64_t, double);\nint64_t c_mix(int64_t i, double f) { return i * 1000003 + (int64_t)(f * 3); }\n");
+    c += "static uint64_t rotl(uint64_t x, uint64_t k) { k &= 63; return k ? (x << k) | (x >> (64 - k)) : x; }\n";
+    c += &format!("int64_t ref(int64_t a, double fa) {{\n  int64_t x[{n}]; double f[{nf}];\n");
+    c += &format!("  for (int k = 0; k < {n}; k++) x[k] = a * (k * 7 + 3);\n  for (int k = 0; k < {nf}; k++) f[k] = fa * (k + 1.5);\n");
+    c += &format!(
+        "  int64_t acc = 0;\n  for (int64_t i = 0; i < 10; i++) {{\n    uint64_t p = acc + c_mix(i, fa);\n    for (int k = 0; k < {n}; k++) p = rotl(p ^ x[k], k * 7 + 3);\n    double g = fa; for (int k = 0; k < {nf}; k++) g = g + f[k];\n    acc = (int64_t)p + (int64_t)g;\n  }}\n  uint64_t u = acc; for (int k = 0; k < {n}; k++) u += x[k];\n  double h = fa; for (int k = 0; k < {nf}; k++) h = h - f[k];\n  return (int64_t)u + (int64_t)h;\n}}\n"
+    );
+    c += "int main(void) { printf(\"%d %d\\n\", pressure(12345, 2.25) == ref(12345, 2.25), pressure(-7, -0.5) == ref(-7, -0.5)); return 0; }\n";
+    assert_eq!(common::run("pressure", &ir, &c), "1 1\n");
+}
+
+#[test]
+fn big_frames_and_overaligned_slots() {
+    require_cc!();
+    let ir = r#"
+decl @c_check(i64, i64) -> i64 import
+func @bigframe(i64) -> i64 export {
+  ss0 = slot 100000 align 8
+  ss1 = slot 64 align 64
+  ss2 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0+99992
+  store v0, v1
+  v2 = stack_addr ss1
+  store v0, v2+8
+  v3 = stack_addr ss2
+  store v0, v3
+  v4 = iconst.i64 64
+  v5 = call @c_check(v2, v4)
+  v6 = load.i64 ss0_addr_dummy
+  return v5
+}
+"#;
+    // (the dummy line is replaced below; IR parser has no slot-relative load)
+    let ir = ir.replace("  v6 = load.i64 ss0_addr_dummy\n", "  v6 = load.i64 v1\n  v7 = load.i64 v3\n  v8 = iadd v6, v7\n  v9 = iadd v5, v8\n").replace("return v5", "return v9");
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t bigframe(int64_t);
+int64_t c_check(int64_t p, int64_t align) { return (p % align == 0) ? 1000 : -1000; }
+int main(void) { printf("%lld\n", bigframe(21)); return 0; }
+"#;
+    assert_eq!(common::run("bigframe", &ir, c), "1042\n");
+}
+
+#[test]
+fn trap_and_unreachable() {
+    require_cc!();
+    let ir = r#"
+func @maybe_trap(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp eq v0, v1
+  brif v2, block1, block2
+block1: cold
+  trap 0
+block2:
+  return v0
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+int64_t maybe_trap(int64_t);
+static void on_trap(int s) { (void)s; printf("trapped\n"); fflush(stdout); _exit(0); }
+int main(void) { signal(SIGTRAP, on_trap); printf("%lld\n", maybe_trap(5)); fflush(stdout); maybe_trap(0); printf("not reached\n"); return 1; }
+"#;
+    assert_eq!(common::run("trap", ir, c), "5\ntrapped\n");
+}
+
+#[test]
+fn long_branches() {
+    require_cc!();
+    // tbz over ~48 KiB and b.cond over ~1.2 MiB of straight-line code.
+    let mut ir = String::new();
+    for (name, n, cond) in [("mid", 12_000, "tb"), ("huge", 300_000, "cmp")] {
+        ir += &format!("func @{name}(i64, i64) -> i64 export {{\nblock0(a: i64, b: i64):\n");
+        if cond == "tb" {
+            ir += "  m = iconst.i64 4\n  t = band a, m\n  z = iconst.i64 0\n  c = icmp ne t, z\n";
+        } else {
+            ir += "  c = icmp slt a, b\n";
+        }
+        ir += "  brif c, block2, block1\nblock1:\n  x0 = iadd a, b\n";
+        for k in 1..n {
+            ir += &format!("  x{k} = iadd x{}, a\n", k - 1);
+        }
+        ir += &format!("  jump block2\nblock2:\n  r = iadd a, b\n  return r\n}}\n");
+        // make block1's work observable: return it through a store-free path
+        ir = ir.replace(&format!("  jump block2\nblock2:\n  r = iadd a, b\n  return r\n}}\n"), &format!("  return x{}\nblock2:\n  r = iadd a, b\n  return r\n}}\n", n - 1));
+    }
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t mid(int64_t, int64_t); int64_t huge(int64_t, int64_t);
+int main(void) { printf("%lld %lld %lld %lld\n", mid(4, 1), mid(3, 1), huge(1, 2), huge(2, 1)); return 0; }
+"#;
+    // mid(4,1): bit set -> a+b = 5; mid(3,1): 3+1 + 3*11999 = 36001
+    // huge(1,2): 1<2 -> 3; huge(2,1): 3 + 2*299999 = 600001
+    assert_eq!(common::run("longbr", &ir, c), "5 36001 3 600001\n");
+}

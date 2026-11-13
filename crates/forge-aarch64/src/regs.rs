@@ -1,0 +1,108 @@
+//! AArch64 register numbering and the allocator's register description.
+//!
+//! Physical register numbers: `0..=30` are x0-x30, `31` is the zero register
+//! (XZR/WZR), `32..=63` are v0-v31, `64` is SP.
+
+use forge_codegen::{PReg, PRegSet, Reg, RegEnv};
+
+pub const XZR: PReg = PReg(31);
+pub const SP: PReg = PReg(64);
+pub const FP: PReg = PReg(29);
+pub const LR: PReg = PReg(30);
+/// Scratch registers reserved for the emitter (never allocated): x16 is the
+/// parallel-move cycle breaker and general emission temp, x17 the address /
+/// stack-to-stack temp. Both are also clobbered by linker veneers.
+pub const X16: PReg = PReg(16);
+pub const X17: PReg = PReg(17);
+/// Indirect result (sret) register.
+pub const X8: PReg = PReg(8);
+
+#[inline]
+pub const fn x(n: u8) -> PReg {
+    PReg(n)
+}
+#[inline]
+pub const fn v(n: u8) -> PReg {
+    PReg(32 + n)
+}
+#[inline]
+pub fn xr(n: u8) -> Reg {
+    Reg::preg(x(n))
+}
+#[inline]
+pub fn vr(n: u8) -> Reg {
+    Reg::preg(v(n))
+}
+pub fn zr() -> Reg {
+    Reg::preg(XZR)
+}
+pub fn sp() -> Reg {
+    Reg::preg(SP)
+}
+
+#[inline]
+pub fn is_fpr(p: PReg) -> bool {
+    (32..64).contains(&p.0)
+}
+
+/// Hardware register number (0-31) of a physical register.
+#[inline]
+pub fn hw(p: PReg) -> u32 {
+    (p.0 & 31) as u32
+}
+
+/// Registers clobbered by a call (AAPCS64): x0-x17, lr, v0-v7, v16-v31
+/// (v8-v15 are callee-saved in their low 64 bits, which is all we use).
+pub fn caller_saved() -> PRegSet {
+    let mut s = PRegSet::EMPTY;
+    for i in 0..=17 {
+        s.insert(x(i));
+    }
+    s.insert(LR);
+    for i in (0..8).chain(16..32) {
+        s.insert(v(i));
+    }
+    s
+}
+
+pub fn callee_saved() -> PRegSet {
+    let mut s = PRegSet::EMPTY;
+    for i in 19..=28 {
+        s.insert(x(i));
+    }
+    for i in 8..16 {
+        s.insert(v(i));
+    }
+    s
+}
+
+pub fn reg_env() -> RegEnv {
+    let mut ints: Vec<PReg> = (9..=15).map(x).collect();
+    ints.push(x(8));
+    ints.extend((0..8).rev().map(x));
+    ints.extend((19..=28).map(x));
+    let mut floats: Vec<PReg> = (16..32).map(v).collect();
+    floats.extend((0..8).rev().map(v));
+    floats.extend((8..16).map(v));
+    RegEnv { allocatable: [ints, floats], callee_saved: callee_saved() }
+}
+
+/// Allocatable-or-ABI register (appears as an allocator operand).
+#[inline]
+pub fn is_ra_preg(p: PReg) -> bool {
+    p.0 < 64 && p != XZR && p != X16 && p != X17 && p != FP && p != LR && p.0 != 18
+}
+
+pub fn reg_name(p: PReg, is64: bool) -> String {
+    if p == SP {
+        return "sp".into();
+    }
+    if p == XZR {
+        return if is64 { "xzr".into() } else { "wzr".into() };
+    }
+    if is_fpr(p) {
+        format!("{}{}", if is64 { "d" } else { "s" }, p.0 - 32)
+    } else {
+        format!("{}{}", if is64 { "x" } else { "w" }, p.0)
+    }
+}

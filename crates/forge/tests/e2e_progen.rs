@@ -1,0 +1,230 @@
+//! Differential fuzzing against the reference interpreter: random modules
+//! from `forge_interp::progen` (floats, i128, memory, globals, calls,
+//! indirect calls, recursion, imports) are compiled natively and every test
+//! case runs in a forked child; the import log and results must match the
+//! interpreter's.
+
+mod common;
+
+use forge::ir::*;
+use forge_interp::{Val, progen};
+
+/// Text for an i64-typed operand holding `v`'s bits (lo, hi) ...
+fn val_ir(name: &str, v: &Val, out: &mut String) {
+    let lo = v.bits as u64;
+    let hi = (v.bits >> 64) as u64;
+    match v.ty {
+        Type::F32 => out.push_str(&format!("  {name} = fconst.f32 {:#x}\n", lo as u32)),
+        Type::F64 => out.push_str(&format!("  {name} = fconst.f64 {lo:#x}\n")),
+        Type::I128 => out.push_str(&format!(
+            "  {name}l = iconst.i64 {}\n  {name}h = iconst.i64 {}\n  {name}a = uext.i128 {name}l\n  {name}b = uext.i128 {name}h\n  {name}s = iconst.i128 64\n  {name}c = ishl {name}b, {name}s\n  {name} = bor {name}a, {name}c\n",
+            lo as i64, hi as i64
+        )),
+        t => out.push_str(&format!("  {name} = iconst.{t} {}\n", lo as i64)),
+    }
+}
+
+/// Code reporting value `v` (of type `ty`) through `@rep(kind, lo, hi)`.
+fn report_ir(v: &str, ty: Type, k: usize, out: &mut String) {
+    let (kind, lo, hi) = match ty {
+        Type::I64 => (0, v.to_string(), format!("z{k}")),
+        Type::I8 | Type::I16 | Type::I32 => {
+            out.push_str(&format!("  e{k} = uext.i64 {v}\n"));
+            (0, format!("e{k}"), format!("z{k}"))
+        }
+        Type::I128 => {
+            out.push_str(&format!("  l{k} = trunc.i64 {v}\n  s{k} = iconst.i128 64\n  t{k} = ushr {v}, s{k}\n  h{k} = trunc.i64 t{k}\n"));
+            (1, format!("l{k}"), format!("h{k}"))
+        }
+        Type::F32 => {
+            out.push_str(&format!("  b{k} = bitcast.i32 {v}\n  e{k} = uext.i64 b{k}\n"));
+            (2, format!("e{k}"), format!("z{k}"))
+        }
+        Type::F64 => {
+            out.push_str(&format!("  e{k} = bitcast.i64 {v}\n"));
+            (3, format!("e{k}"), format!("z{k}"))
+        }
+    };
+    out.push_str(&format!("  z{k} = iconst.i64 0\n  kk{k} = iconst.i64 {kind}\n  call @rep(kk{k}, {lo}, {hi})\n"));
+}
+
+fn expected(o: &forge_interp::Outcome) -> Option<String> {
+    let mut s = String::new();
+    for e in &o.log {
+        match e.name.as_str() {
+            "sink_mem" => {
+                s += &format!("L sink_mem {:x}", e.args[0].bits as u64);
+                for b in &e.mem {
+                    s += &format!(" {b:02x}");
+                }
+                s += "\n";
+            }
+            "clobber" => s += &format!("L clobber {:x}\n", e.args[0].bits as u64),
+            name => {
+                s += &format!("L {name}");
+                for a in &e.args {
+                    s += &format!(" {:x}", a.bits as u64);
+                }
+                s += "\n";
+            }
+        }
+    }
+    match &o.result {
+        Ok(vals) => {
+            for v in vals {
+                let kind = match v.ty {
+                    Type::I128 => 1,
+                    Type::F32 => 2,
+                    Type::F64 => 3,
+                    _ => 0,
+                };
+                s += &format!("R {kind} {:x} {:x}\n", v.bits as u64, (v.bits >> 64) as u64);
+            }
+        }
+        Err(t) if t.is_ub() => return None,
+        Err(forge_interp::Trap::User(_)) | Err(forge_interp::Trap::Abort) => s += "T\n",
+        Err(_) => return None,
+    }
+    Some(s)
+}
+
+const DRIVER_HEAD: &str = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/wait.h>
+static uint64_t counter;
+static uint64_t next_val(void) { counter++; uint64_t x = counter * 0x9E3779B97F4A7C15ull; return (x << 17) | (x >> 47); }
+void sink(int64_t v) { printf("L sink %llx\n", (unsigned long long)v); }
+void sink_mem(uint8_t *p, int64_t n) { printf("L sink_mem %llx", (unsigned long long)n); for (int64_t i = 0; i < n; i++) printf(" %02x", p[i]); printf("\n"); }
+void clobber(uint8_t *p, int64_t n) { counter++; for (int64_t i = 0; i < n; i++) p[i] = (uint8_t)(counter * 31 + (uint64_t)i * 7); printf("L clobber %llx\n", (unsigned long long)n); }
+void panic_bounds(int64_t a, int64_t b) { printf("L panic_bounds %llx %llx\n", (unsigned long long)a, (unsigned long long)b); }
+int64_t ext_val(int64_t a) { printf("L ext_val %llx\n", (unsigned long long)a); return (int64_t)next_val(); }
+void rep(int64_t kind, int64_t lo, int64_t hi) { printf("R %lld %llx %llx\n", (long long)kind, (unsigned long long)lo, (unsigned long long)hi); }
+"#;
+
+fn run_seed(seed: u64, opt: forge::OptLevel) -> usize {
+    let mut cfg = progen::GenConfig::default();
+    if std::env::var_os("FORGE_PROGEN_BIG").is_some() || seed % 10 == 9 {
+        cfg.funcs = 5;
+        cfg.stmts = 90;
+        cfg.max_nest = 4;
+    }
+    let tp = progen::generate(seed, &cfg);
+    let mut ir = forge::ir::print::module_to_string(&tp.module);
+    ir += "decl @rep(i64, i64, i64) import\n";
+    let mut cases = Vec::new();
+    for (ci, (fid, args)) in tp.cases.iter().enumerate() {
+        let o = forge_interp::run_outcome(&tp.module, *fid, args, 2_000_000);
+        let Some(exp) = expected(&o) else { continue };
+        let decl = tp.module.decls.func(*fid);
+        let mut w = format!("func @case{ci}() export {{\nblock0:\n");
+        let mut names = Vec::new();
+        for (k, a) in args.iter().enumerate() {
+            let n = format!("a{k}");
+            val_ir(&n, a, &mut w);
+            names.push(n);
+        }
+        let rets: Vec<String> = (0..decl.sig.returns.len()).map(|k| format!("r{k}")).collect();
+        if rets.is_empty() {
+            w += &format!("  call @{}({})\n", decl.name, names.join(", "));
+        } else {
+            w += &format!("  {} = call @{}({})\n", rets.join(", "), decl.name, names.join(", "));
+        }
+        for (k, r) in decl.sig.returns.iter().enumerate() {
+            report_ir(&rets[k], r.ty, k, &mut w);
+        }
+        w += "  return\n}\n";
+        ir += &w;
+        cases.push((ci, exp));
+    }
+    if cases.is_empty() {
+        return 0;
+    }
+    let mut c = String::from(DRIVER_HEAD);
+    for (ci, _) in &cases {
+        c += &format!("void case{ci}(void);\n");
+    }
+    c += "int main(void) {\n  setvbuf(stdout, NULL, _IONBF, 0);\n";
+    for (ci, _) in &cases {
+        c += &format!(
+            "  printf(\"C {ci}\\n\");\n  {{ pid_t p = fork(); if (p == 0) {{ counter = 0; case{ci}(); fflush(stdout); _exit(0); }} int st; waitpid(p, &st, 0); if (WIFSIGNALED(st)) printf(WTERMSIG(st) == SIGTRAP ? \"T\\n\" : \"CRASH %d\\n\", WTERMSIG(st)); }}\n"
+        );
+    }
+    c += "  return 0;\n}\n";
+    let c = c.replace("#include <sys/wait.h>", "#include <sys/wait.h>\n#include <signal.h>");
+    let out = common::run_opt(&format!("progen{seed}"), &ir, &c, opt);
+    // Split native output per case.
+    let mut got: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let mut cur = None;
+    for line in out.lines() {
+        if let Some(n) = line.strip_prefix("C ") {
+            cur = Some(n.parse::<usize>().unwrap());
+            got.insert(cur.unwrap(), String::new());
+        } else if let Some(k) = cur {
+            let e = got.get_mut(&k).unwrap();
+            e.push_str(line);
+            e.push('\n');
+        }
+    }
+    for (ci, exp) in &cases {
+        let g = got.get(ci).cloned().unwrap_or_default();
+        if !same_output(exp, &g) {
+            let (fid, args) = &tp.cases[*ci];
+            panic!(
+                "seed {seed} opt {opt:?} case {ci} (@{} args {:?}):\nexpected:\n{exp}got:\n{g}\nmodule:\n{}",
+                tp.module.decls.func(*fid).name,
+                args,
+                forge::ir::print::module_to_string(&tp.module)
+            );
+        }
+    }
+    cases.len()
+}
+
+/// Line-by-line comparison; float results compare NaN-insensitively.
+fn same_output(exp: &str, got: &str) -> bool {
+    let (e, g): (Vec<&str>, Vec<&str>) = (exp.lines().collect(), got.lines().collect());
+    if e.len() != g.len() {
+        return false;
+    }
+    e.iter().zip(&g).all(|(a, b)| {
+        if a == b {
+            return true;
+        }
+        let pa: Vec<&str> = a.split(' ').collect();
+        let pb: Vec<&str> = b.split(' ').collect();
+        if pa.len() == 4 && pb.len() == 4 && pa[0] == "R" && pa[1] == pb[1] {
+            let (x, y) = (u64::from_str_radix(pa[2], 16).unwrap_or(0), u64::from_str_radix(pb[2], 16).unwrap_or(1));
+            return match pa[1] {
+                "2" => f32::from_bits(x as u32).is_nan() && f32::from_bits(y as u32).is_nan(),
+                "3" => f64::from_bits(x).is_nan() && f64::from_bits(y).is_nan(),
+                _ => false,
+            };
+        }
+        false
+    })
+}
+
+#[test]
+fn progen_differential_o0() {
+    require_cc!();
+    let n: u64 = std::env::var("FORGE_PROGEN_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+    let mut total = 0;
+    for seed in 0..n {
+        total += run_seed(seed, forge::OptLevel::O0);
+    }
+    eprintln!("{total} cases matched");
+}
+
+#[test]
+fn progen_differential_o2() {
+    require_cc!();
+    let n: u64 = std::env::var("FORGE_PROGEN_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    let mut total = 0;
+    for seed in 1000..1000 + n {
+        total += run_seed(seed, forge::OptLevel::O2);
+    }
+    eprintln!("{total} cases matched");
+}

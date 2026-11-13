@@ -1,8 +1,12 @@
 [package]
 name = "forge-object"
+description = "Object file emission for Forge (Mach-O now; ELF/COFF later)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 forge-ir.workspace = true
+forge-codegen.workspace = true
+object.workspace = true
+rustc-hash.workspace = true

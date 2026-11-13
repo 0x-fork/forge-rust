@@ -1,0 +1,346 @@
+//! Calling-convention tests against clang-compiled C (Apple arm64 ABI).
+
+mod common;
+
+/// IR body computing sum(ext(arg_k) * (k+1)) over a mixed signature.
+/// Signature: (i64, i32, i8 sext, i16 zext, f64, f32, i64, i8 zext, i64, i64,
+///             f64, i32, i16 sext, f32, i8 sext, i64, f64, f64, f64, f64, f64,
+///             f64, f64, f32, i32)
+const SIG: &str = "(i64, i32, i8 sext, i16 zext, f64, f32, i64, i8 zext, i64, i64, f64, i32, i16 sext, f32, i8 sext, i64, f64, f64, f64, f64, f64, f64, f64, f32, i32) -> i64";
+const TYS: &[(&str, &str)] = &[
+    ("i64", "s"),
+    ("i32", "s"),
+    ("i8", "s"),
+    ("i16", "u"),
+    ("f64", "f"),
+    ("f32", "f"),
+    ("i64", "s"),
+    ("i8", "u"),
+    ("i64", "s"),
+    ("i64", "s"),
+    ("f64", "f"),
+    ("i32", "s"),
+    ("i16", "s"),
+    ("f32", "f"),
+    ("i8", "s"),
+    ("i64", "s"),
+    ("f64", "f"),
+    ("f64", "f"),
+    ("f64", "f"),
+    ("f64", "f"),
+    ("f64", "f"),
+    ("f64", "f"),
+    ("f64", "f"),
+    ("f32", "f"),
+    ("i32", "s"),
+];
+const CTYS: &[&str] = &[
+    "int64_t", "int32_t", "int8_t", "uint16_t", "double", "float", "int64_t", "uint8_t", "int64_t", "int64_t", "double",
+    "int32_t", "int16_t", "float", "int8_t", "int64_t", "double", "double", "double", "double", "double", "double",
+    "double", "float", "int32_t",
+];
+
+fn weighted_sum_body(params: &[String]) -> String {
+    let mut s = String::from("  acc0 = iconst.i64 0\n");
+    for (k, ((ty, kind), p)) in TYS.iter().zip(params).enumerate() {
+        let x = match (*ty, *kind) {
+            ("i64", _) => p.clone(),
+            (_, "s") => {
+                s += &format!("  e{k} = sext.i64 {p}\n");
+                format!("e{k}")
+            }
+            (_, "u") => {
+                s += &format!("  e{k} = uext.i64 {p}\n");
+                format!("e{k}")
+            }
+            _ => {
+                s += &format!("  e{k} = ftos_sat.i64 {p}\n");
+                format!("e{k}")
+            }
+        };
+        s += &format!("  w{k} = iconst.i64 {}\n  m{k} = imul {x}, w{k}\n  acc{} = iadd acc{k}, m{k}\n", k + 1, k + 1);
+    }
+    s
+}
+
+fn c_weighted(name: &str) -> String {
+    let mut s = format!("int64_t {name}(");
+    for (k, t) in CTYS.iter().enumerate() {
+        if k > 0 {
+            s += ", ";
+        }
+        s += &format!("{t} a{k}");
+    }
+    s += ") {\n  int64_t acc = 0;\n";
+    for k in 0..CTYS.len() {
+        // (float -> int64 truncation matches the IR's ftos_sat for these values)
+        s += &format!("  acc += (int64_t)a{k} * {};\n", k + 1);
+    }
+    s += "  return acc;\n}\n";
+    s
+}
+
+const C_ARGS: &str = "-5, -100000, -7, 60000, 2.75, -3.5f, 1234567890123, 250, -1, 42, 1e6, 77, -30000, 9.25f, 100, -99, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.5, -8.25f, -123456";
+
+#[test]
+fn many_mixed_args_both_directions() {
+    require_cc!();
+    let params: Vec<String> = (0..TYS.len()).map(|k| format!("p{k}")).collect();
+    let mut ir = format!("decl @c_weighted{SIG} import\n");
+    // IR callee.
+    ir += &format!("func @ir_weighted{SIG} export {{\nblock0(");
+    ir += &params.iter().zip(TYS).map(|(p, (t, _))| format!("{p}: {t}")).collect::<Vec<_>>().join(", ");
+    ir += "):\n";
+    ir += &weighted_sum_body(&params);
+    ir += &format!("  return acc{}\n}}\n", TYS.len());
+    // IR caller: forwards its arguments to C, then adds 1.
+    ir += &format!("func @ir_forward{SIG} export {{\nblock0(");
+    ir += &params.iter().zip(TYS).map(|(p, (t, _))| format!("{p}: {t}")).collect::<Vec<_>>().join(", ");
+    ir += "):\n";
+    ir += &format!("  r = call @c_weighted({})\n  one = iconst.i64 1\n  r2 = iadd r, one\n  return r2\n}}\n", params.join(", "));
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\n");
+    c += &c_weighted("c_weighted");
+    let proto: String = CTYS.join(", ");
+    c += &format!("int64_t ir_weighted({proto});\nint64_t ir_forward({proto});\n");
+    c += &format!(
+        "int main(void) {{\n  int64_t a = c_weighted({C_ARGS});\n  int64_t b = ir_weighted({C_ARGS});\n  int64_t d = ir_forward({C_ARGS});\n  printf(\"%lld %lld %lld\\n\", a, b, d - 1);\n  return 0;\n}}\n"
+    );
+    let out = common::run("many_args", &ir, &c);
+    let v: Vec<i64> = out.split_whitespace().map(|x| x.parse().unwrap()).collect();
+    assert_eq!(v[0], v[1], "IR callee disagrees with C: {out}");
+    assert_eq!(v[0], v[2], "IR caller disagrees with C: {out}");
+}
+
+#[test]
+fn narrow_returns_sret_multi_indirect_recursion() {
+    require_cc!();
+    let ir = r#"
+decl @c_pair() -> i64, i64 import
+decl @c_fpair() -> f64, f64 import
+decl @c_add3(i64, i64, i64) -> i64 import
+func @ret_s8(i64) -> i8 sext export {
+block0(v0: i64):
+  v1 = trunc.i8 v0
+  return v1
+}
+func @ret_u16(i64) -> i16 zext export {
+block0(v0: i64):
+  v1 = trunc.i16 v0
+  return v1
+}
+func @sret(i64 sret, i64) export {
+block0(v0: i64, v1: i64):
+  store v1, v0
+  v2 = iconst.i64 1
+  v3 = iadd v1, v2
+  store v3, v0+8
+  v4 = iadd v3, v2
+  store v4, v0+16
+  return
+}
+func @pair(i64) -> i64, i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = imul v0, v1
+  return v0, v2
+}
+func @mixed(i64, f64) -> i64, f64 export {
+block0(v0: i64, v1: f64):
+  v2 = fadd v1, v1
+  return v0, v2
+}
+func @use_mixed() -> i64 export {
+block0:
+  v0 = iconst.i64 -3
+  v1 = fconst.f64 0x3ff4000000000000
+  v2, v3 = call @mixed(v0, v1)
+  v4 = fconst.f64 0x4059000000000000
+  v5 = fmul v3, v4
+  v6 = ftos_sat.i64 v5
+  v7 = iadd v2, v6
+  return v7
+}
+func @use_pairs() -> i64 export {
+block0:
+  v0, v1 = call @c_pair()
+  v2, v3 = call @c_fpair()
+  v4 = isub v0, v1
+  v5 = fsub v2, v3
+  v6 = ftos_sat.i64 v5
+  v7 = iadd v4, v6
+  return v7
+}
+func @indirect(i64, i64) -> i64 export {
+  sig0 = (i64, i64, i64) -> i64
+block0(v0: i64, v1: i64):
+  v2 = symbol_addr @c_add3
+  v3 = iconst.i64 100
+  v4 = call_indirect sig0, v2(v0, v1, v3)
+  return v4
+}
+func @call_ptr(i64, i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(v0: i64, v1: i64):
+  v2 = call_indirect sig0, v0(v1)
+  return v2
+}
+func @fib(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = icmp slt v0, v1
+  brif v2, block1, block2
+block1:
+  return v0
+block2:
+  v3 = iconst.i64 1
+  v4 = isub v0, v3
+  v5 = call @fib(v4)
+  v6 = isub v0, v1
+  v7 = call @fib(v6)
+  v8 = iadd v5, v7
+  return v8
+}
+func @fptr_self() -> i64 export {
+block0:
+  v0 = symbol_addr @fib
+  v1 = iconst.i64 20
+  v2 = call @call_ptr(v0, v1)
+  return v2
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+typedef struct { int64_t a, b, c; } S3;
+typedef struct { int64_t a, b; } P2;
+typedef struct { double a, b; } F2;
+typedef struct { int64_t a; double b; } M2;
+int8_t ret_s8(int64_t);
+uint16_t ret_u16(int64_t);
+S3 sret(int64_t);
+P2 pair(int64_t);
+int64_t use_mixed(void);
+int64_t use_pairs(void);
+int64_t indirect(int64_t, int64_t);
+int64_t fib(int64_t);
+int64_t fptr_self(void);
+P2 c_pair(void) { P2 p = { 1000, 1 }; return p; }
+F2 c_fpair(void) { F2 p = { 10.5, 0.25 }; return p; }
+int64_t c_add3(int64_t a, int64_t b, int64_t c) { return a * 10000 + b * 100 + c; }
+int main(void) {
+  int x = ret_s8(300), y = ret_s8(200);
+  unsigned z = ret_u16(0x12345678);
+  S3 s = sret(7);
+  P2 p = pair(14);
+  printf("%d %d %u %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\n", x, y, z, s.a, s.b, s.c, p.a, p.b, use_mixed(),
+         use_pairs(), indirect(5, 6), fib(25), fptr_self());
+  return 0;
+}
+"#;
+    let out = common::run("abi2", ir, c);
+    assert_eq!(out, "44 -56 22136 7 8 9 14 42 247 1009 50700 75025 6765\n");
+}
+
+#[test]
+fn variadic_and_imports() {
+    require_cc!();
+    let ir = r#"
+decl @snprintf(i64, i64, i64, ... i64, f64, i32, i64) -> i32 import
+decl @strlen(i64) -> i64 import
+decl @puts(i64) -> i32 import
+data @fmt local rodata align 1 = "%lld|%.3f|%d|%s\00"
+data @hello local rodata align 1 = "hello from forge\00"
+data @environ import data align 8 zero 8
+func @fmt_it(i64, i64) -> i64 export {
+  ss0 = slot 128 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 128
+  v4 = symbol_addr @fmt
+  v5 = fconst.f64 0x400921f9f01b866e
+  v6 = iconst.i32 -17
+  v7 = symbol_addr @hello
+  v8 = call @snprintf(v2, v3, v4, v0, v5, v6, v7)
+  v9 = call @puts(v2)
+  v10 = call @strlen(v2)
+  return v10
+}
+func @env_nonnull() -> i64 export {
+block0:
+  v0 = symbol_addr @environ
+  v1 = load.i64 v0
+  v2 = iconst.i64 0
+  v3 = icmp ne v1, v2
+  v4 = uext.i64 v3
+  return v4
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t fmt_it(int64_t, int64_t);
+int64_t env_nonnull(void);
+int main(void) {
+  int64_t n = fmt_it(-42, 0);
+  fflush(stdout);
+  printf("%lld %lld\n", n, env_nonnull());
+  return 0;
+}
+"#;
+    let out = common::run("vararg", ir, c);
+    assert_eq!(out, "-42|3.142|-17|hello from forge\n30 1\n");
+}
+
+#[test]
+fn stack_args_narrow_packing() {
+    require_cc!();
+    // 12 i8/i16/i32 args: the last 4 go on the stack, packed (Darwin).
+    let ir = r#"
+decl @c_narrow(i64, i64, i64, i64, i64, i64, i64, i64, i8 sext, i16 sext, i8 zext, i32) -> i64 import
+func @ir_narrow(i64, i64, i64, i64, i64, i64, i64, i64, i8 sext, i16 sext, i8 zext, i32) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i8, v9: i16, v10: i8, v11: i32):
+  v12 = sext.i64 v8
+  v13 = sext.i64 v9
+  v14 = uext.i64 v10
+  v15 = sext.i64 v11
+  v16 = iconst.i64 1000
+  v17 = imul v12, v16
+  v18 = iadd v17, v13
+  v19 = imul v18, v16
+  v20 = iadd v19, v14
+  v21 = imul v20, v16
+  v22 = iadd v21, v15
+  v23 = iadd v22, v7
+  return v23
+}
+func @ir_call_narrow() -> i64 export {
+block0:
+  v0 = iconst.i64 0
+  v1 = iconst.i8 -3
+  v2 = iconst.i16 -300
+  v3 = iconst.i8 200
+  v4 = iconst.i32 -77
+  v5 = iconst.i64 9
+  v6 = call @c_narrow(v0, v0, v0, v0, v0, v0, v0, v5, v1, v2, v3, v4)
+  return v6
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t c_narrow(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t a7,
+                 int8_t b, int16_t c, uint8_t d, int32_t e) {
+  return (((int64_t)b * 1000 + c) * 1000 + d) * 1000 + e + a7;
+}
+int64_t ir_narrow(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int8_t, int16_t, uint8_t, int32_t);
+int64_t ir_call_narrow(void);
+int main(void) {
+  printf("%lld %lld %lld\n", c_narrow(0,0,0,0,0,0,0,9,-3,-300,200,-77), ir_narrow(0,0,0,0,0,0,0,9,-3,-300,200,-77), ir_call_narrow());
+  return 0;
+}
+"#;
+    let out = common::run("narrow_stack", ir, c);
+    let v: Vec<&str> = out.split_whitespace().collect();
+    assert_eq!(v[0], v[1], "{out}");
+    assert_eq!(v[0], v[2], "{out}");
+}

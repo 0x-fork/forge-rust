@@ -1,1 +1,44 @@
-//! TODO
+//! # forge-object
+//!
+//! Writes relocatable object files from compiled functions and data
+//! declarations. The entry point ([`write_object`]) is format-agnostic;
+//! each binary format has its own module (only Mach-O so far).
+//!
+//! Symbol names in Forge IR are C-level names (what rustc's `symbol_name`
+//! returns); the writer adds the platform prefix (`_` on Mach-O).
+
+use forge_codegen::{BinaryFormat, CompiledFunction, Triple};
+use forge_ir::{FuncId, ModuleDecls};
+
+mod macho;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectError(pub String);
+
+impl std::fmt::Display for ObjectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "object writer: {}", self.0)
+    }
+}
+impl std::error::Error for ObjectError {}
+
+#[derive(Clone, Debug, Default)]
+pub struct ObjectOptions {
+    /// Emit unwind tables (compact unwind on Mach-O).
+    pub unwind_info: bool,
+}
+
+/// Writes an object file for `triple` containing the compiled `funcs` and
+/// every data object defined in `decls`. Functions declared in `decls` but
+/// not present in `funcs` become undefined (imported) symbols.
+pub fn write_object(
+    triple: &Triple,
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    opts: &ObjectOptions,
+) -> Result<Vec<u8>, ObjectError> {
+    match triple.format {
+        BinaryFormat::MachO => macho::write(triple, decls, funcs, opts),
+        f => Err(ObjectError(format!("binary format {f:?} is not supported yet"))),
+    }
+}

@@ -1,1 +1,74 @@
-//! TODO
+//! # forge-aarch64
+//!
+//! The AArch64 backend of Forge (Apple arm64 / DarwinPCS first; AAPCS64
+//! ELF targets share almost everything).
+//!
+//! Pipeline per function: (i128 legalization) -> instruction selection
+//! ([`lower`]) -> register allocation (`forge_codegen::regalloc`) -> frame
+//! layout and encoding ([`emit`]). See `README.md` for the invariants.
+
+pub mod abi;
+pub mod emit;
+pub mod encode;
+pub mod inst;
+pub mod lower;
+pub mod regs;
+
+use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, Triple};
+use forge_ir::{Function, ModuleDecls};
+
+/// The AArch64 ISA.
+pub struct Aarch64Isa {
+    triple: Triple,
+    env: RegEnv,
+    darwin: bool,
+}
+
+#[derive(Default)]
+struct Scratch {
+    lower: lower::LowerCtx,
+    emit: emit::EmitCtx,
+}
+
+impl Aarch64Isa {
+    pub fn new(triple: Triple) -> Self {
+        let darwin = triple.is_darwin();
+        Aarch64Isa { triple, env: regs::reg_env(), darwin }
+    }
+}
+
+impl TargetIsa for Aarch64Isa {
+    fn name(&self) -> &'static str {
+        "aarch64"
+    }
+    fn triple(&self) -> &Triple {
+        &self.triple
+    }
+    fn compile_function(
+        &self,
+        decls: &ModuleDecls,
+        func: &Function,
+        ctx: &mut CodegenContext,
+    ) -> Result<CompiledFunction, CodegenError> {
+        let legal = forge_codegen::legalize::legalize_i128(func, decls, &mut ctx.legalize)?;
+        let func = legal.as_ref().unwrap_or(func);
+        let mut s = ctx.take_isa_scratch::<Scratch>();
+        let r = (|| {
+            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0 };
+            l.run()?;
+            emit::finish(&mut s.lower, &mut s.emit, &self.env, func)
+        })();
+        ctx.put_isa_scratch(s);
+        r.map_err(|e| match e {
+            CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", func.name)),
+            CodegenError::Unsupported(m) => CodegenError::Unsupported(format!("{}: {m}", func.name)),
+            CodegenError::RegAlloc(m) => CodegenError::RegAlloc(format!("{}: {m}", func.name)),
+            CodegenError::Abi(m) => CodegenError::Abi(format!("{}: {m}", func.name)),
+        })
+    }
+}
+
+/// Creates the AArch64 ISA for `triple`.
+pub fn isa(triple: Triple) -> Box<dyn TargetIsa> {
+    Box::new(Aarch64Isa::new(triple))
+}
