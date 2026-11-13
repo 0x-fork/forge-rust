@@ -613,13 +613,29 @@ pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &
     (blocks, cont)
 }
 
+/// Remaps the inline (non-list) operands. Exhaustive on purpose: a new
+/// instruction kind must decide here how its operands are remapped.
 fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
     match d {
-        InstData::Unary { arg, .. } => *arg = mv(*arg),
+        InstData::Unary { arg, .. }
+        | InstData::Splat { arg, .. }
+        | InstData::ExtractLane { arg, .. }
+        | InstData::VUnary { arg, .. }
+        | InstData::VReduce { arg, .. } => *arg = mv(*arg),
+        InstData::VSelect { args } => {
+            for a in args.iter_mut() {
+                *a = mv(*a);
+            }
+        }
         InstData::Binary { args, .. }
         | InstData::Overflow { args, .. }
         | InstData::Icmp { args, .. }
-        | InstData::Fcmp { args, .. } => {
+        | InstData::Fcmp { args, .. }
+        | InstData::InsertLane { args, .. }
+        | InstData::VBinary { args, .. }
+        | InstData::VIcmp { args, .. }
+        | InstData::VFcmp { args, .. }
+        | InstData::Shuffle { args, .. } => {
             args[0] = mv(args[0]);
             args[1] = mv(args[1]);
         }
@@ -647,7 +663,21 @@ fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
                 *a = mv(*a);
             }
         }
-        _ => {}
+        InstData::Iconst { .. }
+        | InstData::Fconst { .. }
+        | InstData::Vconst { .. }
+        | InstData::StackAddr { .. }
+        | InstData::SymbolAddr { .. }
+        | InstData::TlsAddr { .. }
+        | InstData::Fence { .. }
+        | InstData::Trap { .. } => {}
+        // Operands in value lists / block calls / switch tables are remapped by the caller.
+        InstData::Call { .. }
+        | InstData::CallIndirect { .. }
+        | InstData::Jump { .. }
+        | InstData::Brif { .. }
+        | InstData::Switch { .. }
+        | InstData::Return { .. } => {}
     }
 }
 
