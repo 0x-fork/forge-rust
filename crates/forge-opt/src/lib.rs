@@ -31,6 +31,7 @@ pub mod sroa;
 pub mod thread;
 pub mod unroll;
 pub mod util;
+pub mod vectorize;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,9 +79,17 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "ifconv", run: ifconv::run },
     Pass { name: "jump_thread", run: thread::run },
     Pass { name: "unroll", run: unroll::run },
+    Pass { name: "loop_vectorize", run: vectorize::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
 ];
+
+/// Tests: run the vectorizers in the pipelines regardless of the environment.
+pub static FORCE_VECTORIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Passes that create vector instructions (skipped by the pipelines unless
+/// enabled, see [`Options::vectorize`]).
+const VECTORIZERS: &[&str] = &["loop_vectorize", "slp"];
 
 pub fn pass_by_name(name: &str) -> Option<&'static Pass> {
     PASSES.iter().find(|p| p.name == name)
@@ -120,6 +129,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
+            "loop_vectorize",
             "instcombine",
             "dce",
             "cfg_simplify",
@@ -137,6 +147,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
+            "loop_vectorize",
             // Unrolling makes addresses constant only after the folds above;
             // promote the stack slots that became scalarizable.
             "sroa",
@@ -158,6 +169,8 @@ pub(crate) struct Options {
     pub disabled: Vec<String>,
     pub print_after: Option<String>,
     pub time: bool,
+    /// Run the vectorizers in the pipelines (`FORGE_VECTORIZE=0|1`).
+    pub vectorize: bool,
 }
 
 pub(crate) fn options() -> &'static Options {
@@ -171,6 +184,8 @@ pub(crate) fn options() -> &'static Options {
                 .unwrap_or_default(),
             print_after: env("FORGE_PRINT_AFTER"),
             time: env("FORGE_OPT_TIME").is_some_and(|s| s != "0"),
+            // Off by default until the NEON backend lowers vector instructions.
+            vectorize: env("FORGE_VECTORIZE").is_some_and(|s| s != "0"),
         }
     })
 }
@@ -219,7 +234,11 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
     }
     let mut epoch = 0u32;
     let mut clean_at = [u32::MAX; 32];
+    let vectorize = options().vectorize || FORCE_VECTORIZE.load(Ordering::Relaxed);
     for n in names {
+        if !vectorize && VECTORIZERS.contains(n) {
+            continue;
+        }
         let idx = PASSES.iter().position(|p| p.name == *n).unwrap_or(31);
         if clean_at[idx] == epoch {
             continue;

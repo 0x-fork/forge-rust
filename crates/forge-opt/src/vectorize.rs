@@ -1,0 +1,1067 @@
+//! Loop vectorizer (`loop_vectorize`).
+//!
+//! Handles innermost counted loops of the shape left by rustc lowering plus
+//! the scalar pipeline (top-tested, the body is one block):
+//!
+//! ```text
+//! H(p, r, ..):  c = icmp ult p, n ; brif c, B, E(..)
+//! B:            ... ; jump H(p + 1, r + x, ..)
+//! ```
+//!
+//! * `p` is an induction (`p + step`, step a power of two) compared with a
+//!   loop-invariant bound (`ult`, `slt` or `ne`). Other header params must be
+//!   inductions too, integer reductions (`iadd isub smin smax umin umax` of
+//!   the param and a value, the param used nowhere else) or unchanged.
+//!   Float reductions are never vectorized (no reassociation without
+//!   fast-math).
+//! * Only what the stores and reductions need is vectorized: unit-stride
+//!   loads and stores (address = loop-invariant base + induction * element
+//!   size), lane-wise arithmetic expressible with the vector instructions,
+//!   compares feeding selects. Address arithmetic stays scalar (computed for
+//!   lane 0, lanes are lane 0 + k * stride). Loop-invariant scalars are
+//!   splatted before the vector loop. All vector values have lanes of one
+//!   width `W`; `VF = 128 / W`, interleaved by 2 (`UF`) when the body is small.
+//!
+//! The loop itself becomes the scalar epilogue. Every entry edge goes to a
+//! new guard block that computes the trip count `T` and `K = T & -(VF*UF)`,
+//! and checks at run time that each stored range `[start, start + K*W/8)`
+//! is disjoint from every other accessed range (an access with the same
+//! address as the store is fine: it touches the same lane in the same
+//! iteration). If `K == 0` or a check fails the original loop runs alone;
+//! otherwise the vector loop runs `K` iterations, then a middle block
+//! reduces the accumulators and enters the scalar loop with the advanced
+//! inductions, which runs the remaining `T - K` iterations (and the exit
+//! test).
+
+use forge_ir::analysis::{Cfg, LoopInfo};
+use forge_ir::*;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use crate::PassCtx;
+use crate::alias::{Base, decompose};
+use crate::util::*;
+
+/// Largest loop body (header + body instructions) considered.
+const MAX_BODY: usize = 96;
+/// Most runtime overlap checks per loop.
+const MAX_CHECKS: usize = 16;
+/// Interleave by 2 when at most this many vector instructions per part.
+const MAX_VEC_FOR_UF2: usize = 24;
+
+pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+    loop_vectorize(f)
+}
+
+pub fn loop_vectorize(f: &mut Function) -> bool {
+    if !may_have_loops(f) {
+        return false;
+    }
+    // Cheap pre-filter: a two-block loop has a block that jumps back to an
+    // earlier block holding a `brif`; skip functions without small loops.
+    let (cfg, dt) = cfg_dom(f);
+    let li = LoopInfo::compute(f, &cfg, &dt);
+    let mut has_child = vec![false; li.loops.len()];
+    for l in &li.loops {
+        if let Some(p) = l.parent {
+            has_child[p as usize] = true;
+        }
+    }
+    let cands: Vec<(Block, Vec<Block>)> = li
+        .loops
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| !has_child[*i] && l.blocks.len() == 2)
+        .map(|(_, l)| (l.header, l.blocks.clone()))
+        .collect();
+    let mut changed = false;
+    let mut cfg = cfg;
+    for (h, blocks) in cands {
+        if let Some(plan) = analyze(f, &cfg, h, &blocks) {
+            transform(f, &plan);
+            changed = true;
+            cfg = Cfg::compute(f);
+        }
+    }
+    changed
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum ParamKind {
+    /// `p' = p + step`.
+    Ind { step: i64 },
+    /// `r' = op(r, x)` (`isub`: r on the left); `upd` is `r'`.
+    Red { op: BinaryOp, upd: Value, x: Value },
+    /// Not changed by the loop.
+    Same,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Kind {
+    /// Scalar computed for lane 0; lane `k` = lane 0 + k * stride. `hoist`:
+    /// depends only on loop-invariant values (computable before the loop).
+    Uni { stride: i64, hoist: bool },
+    /// Lane-wise vector value.
+    Vec,
+    /// Lane mask (result of a compare), only used as a select condition.
+    Mask,
+}
+
+struct Plan {
+    h: Block,
+    /// Outside edges entering the header.
+    entries: Vec<(Inst, u32)>,
+    params: Vec<ParamKind>,
+    /// Index of the exit induction param, the bound, and the stay condition
+    /// `p cc n` (`Ult`, `Slt` or `Ne`).
+    iv: usize,
+    bound: Value,
+    cc: IntCC,
+    kinds: FxHashMap<Value, Kind>,
+    /// Loop instructions (header then body, terminators excluded).
+    body: Vec<Inst>,
+    in_loop: FxHashMap<Inst, ()>,
+    /// Pairs of accesses `(store, other)` needing a runtime disjointness check.
+    checks: Vec<(Inst, Inst)>,
+    w: u32,
+    uf: u32,
+}
+
+impl Plan {
+    fn vf(&self) -> u32 {
+        128 / self.w
+    }
+    fn vw(&self) -> u32 {
+        self.vf() * self.uf
+    }
+}
+
+struct Analyzer<'a> {
+    f: &'a Function,
+    h: Block,
+    in_loop: FxHashMap<Inst, ()>,
+    params: &'a [ParamKind],
+    kinds: FxHashMap<Value, Kind>,
+    w: Option<u32>,
+    nvec: usize,
+}
+
+impl Analyzer<'_> {
+    fn set_width(&mut self, ty: Type) -> Option<()> {
+        if !(ty.is_int() || ty.is_float()) || ty.bits() > 64 {
+            return None;
+        }
+        match self.w {
+            None => self.w = Some(ty.bits()),
+            Some(w) if w == ty.bits() => {}
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn shape(ty: Type) -> Option<VecShape> {
+        VecShape::from_lane(ty)
+    }
+
+    /// Classifies `v` (memoized). `None` = cannot vectorize.
+    fn cls(&mut self, v: Value, depth: u32) -> Option<Kind> {
+        let f = self.f;
+        let v = f.resolve(v);
+        if let Some(&k) = self.kinds.get(&v) {
+            return Some(k);
+        }
+        if depth > 64 {
+            return None;
+        }
+        let k = match f.values[v.index()].def {
+            ValueDef::Param(b, i) if b == self.h => match self.params[i as usize] {
+                ParamKind::Ind { step } => Kind::Uni { stride: step, hoist: false },
+                ParamKind::Same => Kind::Uni { stride: 0, hoist: true },
+                ParamKind::Red { .. } => return None,
+            },
+            ValueDef::Param(..) => Kind::Uni { stride: 0, hoist: true },
+            ValueDef::Result(i, _) if !self.in_loop.contains_key(&i) => Kind::Uni { stride: 0, hoist: true },
+            ValueDef::Result(i, r) => {
+                if r != 0 {
+                    return None;
+                }
+                self.cls_inst(i, v, depth)?
+            }
+            ValueDef::Alias(_) => unreachable!(),
+        };
+        if k == Kind::Vec {
+            self.nvec += 1;
+        }
+        self.kinds.insert(v, k);
+        Some(k)
+    }
+
+    /// The vector form of operand `v` can be produced (vector value, or a
+    /// scalar of lane width `W` to splat).
+    fn vec_operand(&mut self, v: Value, depth: u32) -> Option<()> {
+        match self.cls(v, depth + 1)? {
+            Kind::Vec => Some(()),
+            Kind::Mask => None,
+            Kind::Uni { stride, .. } => {
+                let ty = self.f.value_type(v);
+                self.set_width(ty)?;
+                if stride != 0 && !ty.is_int() {
+                    return None;
+                }
+                Some(())
+            }
+        }
+    }
+
+    fn cls_inst(&mut self, i: Inst, v: Value, depth: u32) -> Option<Kind> {
+        let f = self.f;
+        let ty = f.value_type(v);
+        let uni = |s: Option<i64>, h: bool| s.map(|stride| Kind::Uni { stride, hoist: h });
+        match *f.inst(i) {
+            InstData::Iconst { .. } | InstData::Fconst { .. } => Some(Kind::Uni { stride: 0, hoist: true }),
+            InstData::Binary { op, args: [a, b] } => {
+                let ka = self.cls(a, depth + 1)?;
+                let kb = self.cls(b, depth + 1)?;
+                if let (Kind::Uni { stride: sa, hoist: ha }, Kind::Uni { stride: sb, hoist: hb }) = (ka, kb) {
+                    let both0 = sa == 0 && sb == 0;
+                    let s = if both0 {
+                        Some(0)
+                    } else if !ty.is_int() {
+                        None
+                    } else {
+                        let c = |x: Value| iconst_of(f, x).map(|(_, k)| sext(f.value_type(x), k) as i64);
+                        match op {
+                            BinaryOp::Iadd => sa.checked_add(sb),
+                            BinaryOp::Isub => sa.checked_sub(sb),
+                            BinaryOp::Imul => match (c(a), c(b)) {
+                                (_, Some(k)) => sa.checked_mul(k),
+                                (Some(k), _) => sb.checked_mul(k),
+                                _ => None,
+                            },
+                            BinaryOp::Ishl if sb == 0 => match c(b) {
+                                Some(k) if (0..32).contains(&(k % ty.bits() as i64)) => {
+                                    sa.checked_mul(1i64 << (k % ty.bits() as i64))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    };
+                    if let Some(k) = uni(s, ha && hb) {
+                        return Some(k);
+                    }
+                }
+                // Lane-wise vector op.
+                let shape = Self::shape(ty)?;
+                vbinary_ok(op, shape)?;
+                self.set_width(ty)?;
+                self.vec_operand(a, depth)?;
+                self.vec_operand(b, depth)?;
+                Some(Kind::Vec)
+            }
+            InstData::Unary { op, ty: rt, arg } => {
+                let ka = self.cls(arg, depth + 1)?;
+                if let Kind::Uni { stride, hoist } = ka {
+                    let s = match op {
+                        _ if stride == 0 => Some(0),
+                        UnaryOp::Ineg | UnaryOp::Bnot => stride.checked_neg(),
+                        UnaryOp::NonNull => Some(stride),
+                        _ => None,
+                    };
+                    if let Some(k) = uni(s, hoist) {
+                        return Some(k);
+                    }
+                }
+                let from = f.value_type(arg);
+                match op {
+                    UnaryOp::NonNull => {}
+                    UnaryOp::Bitcast if from.bits() == rt.bits() && rt.bits() <= 64 => {}
+                    _ => {
+                        vunary_shape(op, from, rt)?;
+                    }
+                }
+                self.set_width(rt)?;
+                self.vec_operand(arg, depth)?;
+                Some(Kind::Vec)
+            }
+            InstData::Icmp { args: [a, b], .. } | InstData::Fcmp { args: [a, b], .. } => {
+                let ka = self.cls(a, depth + 1)?;
+                let kb = self.cls(b, depth + 1)?;
+                if let (Kind::Uni { stride: 0, hoist: ha }, Kind::Uni { stride: 0, hoist: hb }) = (ka, kb) {
+                    return Some(Kind::Uni { stride: 0, hoist: ha && hb });
+                }
+                let ot = f.value_type(a);
+                Self::shape(ot)?;
+                self.set_width(ot)?;
+                self.vec_operand(a, depth)?;
+                self.vec_operand(b, depth)?;
+                Some(Kind::Mask)
+            }
+            InstData::Select { cond, args: [a, b] } => {
+                let kc = self.cls(cond, depth + 1)?;
+                let ka = self.cls(a, depth + 1)?;
+                let kb = self.cls(b, depth + 1)?;
+                match (kc, ka, kb) {
+                    (Kind::Uni { stride: 0, hoist: h0 }, Kind::Uni { stride: 0, hoist: h1 }, Kind::Uni { stride: 0, hoist: h2 }) => {
+                        Some(Kind::Uni { stride: 0, hoist: h0 && h1 && h2 })
+                    }
+                    (Kind::Mask, ..) => {
+                        Self::shape(ty)?;
+                        self.set_width(ty)?;
+                        self.vec_operand(a, depth)?;
+                        self.vec_operand(b, depth)?;
+                        Some(Kind::Vec)
+                    }
+                    _ => None,
+                }
+            }
+            InstData::Load { ty: lt, flags, addr, .. } => {
+                if flags.contains(MemFlags::VOLATILE) {
+                    return None;
+                }
+                Self::shape(lt)?;
+                match self.cls(addr, depth + 1)? {
+                    Kind::Uni { stride, .. } if stride == lt.bytes() as i64 => {}
+                    _ => return None,
+                }
+                self.set_width(lt)?;
+                Some(Kind::Vec)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn vbinary_ok(op: BinaryOp, shape: VecShape) -> Option<()> {
+    use BinaryOp::*;
+    let ok = if shape.is_float() {
+        matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
+    } else {
+        match op {
+            // No 64-bit lane multiply on NEON.
+            Imul => shape != VecShape::I64x2,
+            Iadd | Isub | Band | Bor | Bxor | Ishl | Ushr | Sshr | Smin | Smax | Umin | Umax => true,
+            _ => false,
+        }
+    };
+    ok.then_some(())
+}
+
+/// Result shape of a lane-wise unary op from `from` to `to` lanes.
+fn vunary_shape(op: UnaryOp, from: Type, to: Type) -> Option<VecShape> {
+    use UnaryOp::*;
+    let shape = VecShape::from_lane(to)?;
+    let ok = match op {
+        Ineg | Bnot => from == to && to.is_int(),
+        Popcnt => from == to && to == Type::I8,
+        Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => from == to && to.is_float(),
+        SToF | UToF => from.is_int() && to.is_float() && from.bits() == to.bits(),
+        FToSSat | FToUSat => from.is_float() && to.is_int() && from.bits() == to.bits(),
+        _ => false,
+    };
+    ok.then_some(shape)
+}
+
+fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> {
+    let b = if blocks[0] == h { blocks[1] } else { blocks[0] };
+    if b == h || !f.blocks[b.index()].params.is_empty() || cfg.preds(b) != [h] {
+        return None;
+    }
+    let nb = f.block_insts(h).len() + f.block_insts(b).len();
+    if nb > MAX_BODY {
+        return None;
+    }
+    // Latch: B jumps to H.
+    let bt = f.terminator(b)?;
+    let InstData::Jump { dest: latch } = *f.inst(bt) else { return None };
+    if latch.block != h {
+        return None;
+    }
+    // Exit: H's brif, one edge to B.
+    let ht = f.terminator(h)?;
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { return None };
+    let stay_then = match (then_dest.block == b, else_dest.block == b) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => return None,
+    };
+    let exit = if stay_then { else_dest.block } else { then_dest.block };
+    if exit == h || exit == b {
+        return None;
+    }
+    let stay_args = if stay_then { then_dest.args } else { else_dest.args };
+    if !stay_args.is_empty() {
+        return None;
+    }
+    // Entry edges.
+    let mut entries: Vec<(Inst, u32)> = Vec::new();
+    for &p in cfg.preds(h) {
+        if p == b {
+            continue;
+        }
+        let t = f.terminator(p)?;
+        for e in 0..num_edges(f, t) {
+            if edge(f, t, e).block == h {
+                entries.push((t, e as u32));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let mut in_loop: FxHashMap<Inst, ()> = FxHashMap::default();
+    let mut body: Vec<Inst> = Vec::with_capacity(nb);
+    for blk in [h, b] {
+        let insts = f.block_insts(blk);
+        for &i in &insts[..insts.len() - 1] {
+            in_loop.insert(i, ());
+            body.push(i);
+        }
+    }
+    let defined_in_loop = |v: Value| match f.value_def(v) {
+        ValueDef::Param(pb, _) => pb == h || pb == b,
+        ValueDef::Result(i, _) => in_loop.contains_key(&i),
+        ValueDef::Alias(_) => unreachable!(),
+    };
+
+    // Use counts inside the loop (the header's exit edge args excluded).
+    let mut uses: FxHashMap<Value, u32> = FxHashMap::default();
+    for &i in &body {
+        f.for_each_arg(i, |v| *uses.entry(f.resolve(v)).or_default() += 1);
+    }
+    f.for_each_arg(bt, |v| *uses.entry(f.resolve(v)).or_default() += 1);
+    {
+        // The header's brif condition counts; its exit args don't.
+        *uses.entry(f.resolve(cond)).or_default() += 1;
+    }
+
+    // Header params.
+    let hparams = f.block_params(h);
+    let largs: SmallVec<[Value; 8]> = f.list(latch.args).iter().map(|&v| f.resolve(v)).collect();
+    let mut params: Vec<ParamKind> = Vec::with_capacity(hparams.len());
+    for (k, &p) in hparams.iter().enumerate() {
+        let a = largs[k];
+        let ty = f.value_type(p);
+        if a == p {
+            params.push(ParamKind::Same);
+            continue;
+        }
+        if !ty.is_int() || ty.bits() > 64 {
+            // Float accumulators would need reassociation; v128/i128 params are left alone.
+            return None;
+        }
+        let &InstData::Binary { op, args: [x, y] } = f.value_inst_data(a)? else { return None };
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        if op == BinaryOp::Iadd {
+            let other = if x == p {
+                Some(y)
+            } else if y == p {
+                Some(x)
+            } else {
+                None
+            };
+            if let Some(o) = other {
+                if let Some((_, s)) = iconst_of(f, o) {
+                    params.push(ParamKind::Ind { step: sext(ty, s) as i64 });
+                    continue;
+                }
+            }
+        }
+        let other = match op {
+            BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax if x == p => y,
+            BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax if y == p => x,
+            BinaryOp::Isub if x == p && y != p => y,
+            _ => return None,
+        };
+        // `r` feeds only its update, the update only the latch.
+        let upd = a;
+        if !defined_in_loop(upd) || uses.get(&p).copied().unwrap_or(0) != 1 || uses.get(&upd).copied().unwrap_or(0) != 1 {
+            return None;
+        }
+        params.push(ParamKind::Red { op, upd, x: other });
+    }
+
+    // Exit condition: `p cc n` with p an induction param.
+    let cond = f.resolve(cond);
+    let &InstData::Icmp { cc, args: [ca, cb] } = f.value_inst_data(cond)? else { return None };
+    let (ca, cb) = (f.resolve(ca), f.resolve(cb));
+    let pidx = |v: Value| hparams.iter().position(|&p| p == v);
+    let (iv, bound, mut cc) = match (pidx(ca), pidx(cb)) {
+        (Some(i), _) if matches!(params[i], ParamKind::Ind { .. }) => (i, cb, cc),
+        (_, Some(i)) if matches!(params[i], ParamKind::Ind { .. }) => (i, ca, cc.swap()),
+        _ => return None,
+    };
+    if !stay_then {
+        cc = cc.inverse();
+    }
+    let ParamKind::Ind { step } = params[iv] else { unreachable!() };
+    if !matches!(cc, IntCC::Ult | IntCC::Slt | IntCC::Ne) || step <= 0 || !(step as u64).is_power_of_two() || step > 64 {
+        return None;
+    }
+
+    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0 };
+    // The bound must be loop invariant.
+    match an.cls(bound, 0)? {
+        Kind::Uni { stride: 0, hoist: true } => {}
+        _ => return None,
+    }
+    // Roots: stores, then reductions.
+    let mut accesses: Vec<(Inst, bool)> = Vec::new();
+    let mut nstores = 0;
+    for &i in &body {
+        match *f.inst(i) {
+            InstData::Store { flags, value, addr, .. } => {
+                if flags.contains(MemFlags::VOLATILE) {
+                    return None;
+                }
+                let ty = f.value_type(value);
+                Analyzer::shape(ty)?;
+                match an.cls(addr, 0)? {
+                    Kind::Uni { stride, .. } if stride == ty.bytes() as i64 => {}
+                    _ => return None,
+                }
+                an.set_width(ty)?;
+                an.vec_operand(value, 0)?;
+                accesses.push((i, true));
+                nstores += 1;
+            }
+            InstData::Load { .. } => accesses.push((i, false)),
+            ref d if d.reads_memory() || d.writes_memory() => return None,
+            _ => {}
+        }
+    }
+    let mut nred = 0;
+    for pk in &params {
+        if let ParamKind::Red { x, upd, .. } = *pk {
+            an.set_width(f.value_type(upd))?;
+            an.vec_operand(x, 0)?;
+            nred += 1;
+        }
+    }
+    if nstores == 0 && nred == 0 {
+        return None;
+    }
+    let w = an.w?;
+    if w < 8 {
+        return None;
+    }
+    // Loads that are not part of the vector computation still execute in
+    // the scalar loop only; they need no check but must not be dropped:
+    // they are removable, so ignoring them is fine. Keep only classified
+    // loads among the accesses.
+    let kinds = an.kinds;
+    let in_loop = an.in_loop;
+    accesses.retain(|&(i, st)| st || kinds.contains_key(&f.first_result(i)));
+    // Runtime checks: each store against every other access.
+    let mut checks: Vec<(Inst, Inst)> = Vec::new();
+    let addr_of = |i: Inst| match *f.inst(i) {
+        InstData::Load { addr, offset, .. } | InstData::Store { addr, offset, .. } => (f.resolve(addr), offset),
+        _ => unreachable!(),
+    };
+    for (si, &(s, st)) in accesses.iter().enumerate() {
+        if !st {
+            continue;
+        }
+        for (ai, &(a, ast)) in accesses.iter().enumerate() {
+            if ai == si || (ast && ai < si) {
+                continue;
+            }
+            let (sa, so) = addr_of(s);
+            let (aa, ao) = addr_of(a);
+            if sa == aa && so == ao {
+                continue;
+            }
+            // Distinct objects never overlap.
+            let (bs, _) = decompose(f, sa, 0);
+            let (ba, _) = decompose(f, aa, 0);
+            let distinct = match (bs, ba) {
+                (Base::Slot(x), Base::Slot(y)) => x != y,
+                (Base::Sym(x), Base::Sym(y)) => x != y,
+                (Base::Slot(_), Base::Sym(_)) | (Base::Sym(_), Base::Slot(_)) => true,
+                _ => false,
+            };
+            if !distinct {
+                checks.push((s, a));
+            }
+        }
+    }
+    if checks.len() > MAX_CHECKS {
+        return None;
+    }
+    let uf = if an.nvec <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
+    Some(Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, uf })
+}
+
+// ---------------------------------------------------------------- transform
+
+struct Emitter<'p> {
+    plan: &'p Plan,
+    /// Header params' values in the guard block.
+    gparams: Vec<Value>,
+    /// Vector loop params for inductions (by header param index).
+    vparams: Vec<Value>,
+    g_insts: Vec<Inst>,
+    vph_insts: Vec<Inst>,
+    vb_insts: Vec<Inst>,
+    /// Scalar clones: in the guard block, in the vector loop.
+    uni_g: FxHashMap<Value, Value>,
+    uni_v: FxHashMap<Value, Value>,
+    /// Hoisted scalars and splats (vector preheader).
+    uni_h: FxHashMap<Value, Value>,
+    splat_h: FxHashMap<Value, Value>,
+    /// Per-part vector values.
+    vecs: FxHashMap<Value, [Value; 2]>,
+    /// Lane-step constants `[0, s, 2s, ..] + part offset`, by (stride bits, ty, part).
+    steps: FxHashMap<(i64, Type, u32), Value>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Ctx {
+    Guard,
+    Hoist,
+    Body,
+}
+
+fn push(f: &mut Function, out: &mut Vec<Inst>, d: InstData, ty: Type) -> Value {
+    let (i, v) = make1(f, d, ty);
+    out.push(i);
+    v
+}
+
+fn konst(f: &mut Function, out: &mut Vec<Inst>, ty: Type, bits: u128) -> Value {
+    let (i, v) = make_const(f, ty, bits).expect("scalar constant");
+    out.push(i);
+    v
+}
+
+impl Emitter<'_> {
+    fn out(&mut self, cx: Ctx) -> &mut Vec<Inst> {
+        match cx {
+            Ctx::Guard => &mut self.g_insts,
+            Ctx::Hoist => &mut self.vph_insts,
+            Ctx::Body => &mut self.vb_insts,
+        }
+    }
+
+    /// Scalar value of `v` (lane 0 in the vector loop) in context `cx`.
+    fn uni(&mut self, f: &mut Function, v: Value, cx: Ctx) -> Value {
+        let v = f.resolve(v);
+        let kind = self.plan.kinds.get(&v).copied();
+        let h = self.plan.h;
+        match f.values[v.index()].def {
+            ValueDef::Param(b, i) if b == h => {
+                let i = i as usize;
+                return match (cx, self.plan.params[i]) {
+                    (Ctx::Guard, _) | (_, ParamKind::Same) => self.gparams[i],
+                    (Ctx::Body, ParamKind::Ind { .. }) => self.vparams[i],
+                    _ => unreachable!("induction param needed outside the vector loop"),
+                };
+            }
+            ValueDef::Result(i, _) if self.plan.in_loop.contains_key(&i) => {
+                // In-loop instruction: clone below.
+            }
+            _ => return v,
+        }
+        // Hoistable values go to the vector preheader when needed in the body.
+        let hoist = matches!(kind, Some(Kind::Uni { hoist: true, .. }));
+        let cx = if cx == Ctx::Body && hoist { Ctx::Hoist } else { cx };
+        let memo = match cx {
+            Ctx::Guard => &self.uni_g,
+            Ctx::Hoist => &self.uni_h,
+            Ctx::Body => &self.uni_v,
+        };
+        if let Some(&r) = memo.get(&v) {
+            return r;
+        }
+        let i = f.value_inst(v).unwrap();
+        let d = *f.inst(i);
+        let args = f.inst_args(i);
+        let mapped: SmallVec<[Value; 4]> = args.iter().map(|&a| self.uni(f, a, cx)).collect();
+        let ty = f.value_type(v);
+        let (ni, nv) = make1(f, d, ty);
+        let mut k = 0;
+        f.map_args(ni, |_| {
+            k += 1;
+            mapped[k - 1]
+        });
+        self.out(cx).push(ni);
+        match cx {
+            Ctx::Guard => self.uni_g.insert(v, nv),
+            Ctx::Hoist => self.uni_h.insert(v, nv),
+            Ctx::Body => self.uni_v.insert(v, nv),
+        };
+        nv
+    }
+
+    /// Vector value of `v` for part `u` (in the vector loop).
+    fn vec(&mut self, f: &mut Function, v: Value, u: u32) -> Value {
+        let v = f.resolve(v);
+        if let Some(p) = self.vecs.get(&v) {
+            return p[u as usize];
+        }
+        let ty = f.value_type(v);
+        let shape = VecShape::from_lane(ty).expect("lane type");
+        let (stride, hoist) = match self.plan.kinds.get(&v) {
+            Some(&Kind::Uni { stride, hoist }) => (stride, hoist),
+            None => (0, true),
+            Some(k) => unreachable!("vector value {v} not emitted ({k:?})"),
+        };
+        if stride == 0 && hoist {
+            if let Some(&s) = self.splat_h.get(&v) {
+                return s;
+            }
+            let s = if let Some((_, bits)) = const_of(f, v) {
+                let (i, s) = make_vconst(f, crate::fold::vsplat(shape, bits));
+                self.vph_insts.push(i);
+                s
+            } else {
+                let x = self.uni(f, v, Ctx::Hoist);
+                push(f, &mut self.vph_insts, InstData::Splat { shape, arg: x }, Type::V128)
+            };
+            self.splat_h.insert(v, s);
+            return s;
+        }
+        // Lane k of part u = lane0 + (u * VF + k) * stride.
+        let x = self.uni(f, v, Ctx::Body);
+        let s = push(f, &mut self.vb_insts, InstData::Splat { shape, arg: x }, Type::V128);
+        if stride == 0 {
+            return s;
+        }
+        let vf = self.plan.vf();
+        let key = (stride, ty, u);
+        let st = match self.steps.get(&key) {
+            Some(&c) => c,
+            None => {
+                let mut bits = 0u128;
+                for k in 0..vf {
+                    let lane = (stride as i128).wrapping_mul((u * vf + k) as i128) as u128;
+                    bits = crate::fold::set_lane(shape, bits, k, lane);
+                }
+                let (i, c) = make_vconst(f, bits);
+                self.vph_insts.push(i);
+                self.steps.insert(key, c);
+                c
+            }
+        };
+        push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [s, st] }, Type::V128)
+    }
+
+    /// Emits the vector form of a body instruction classified `Vec`/`Mask`.
+    fn emit_vec_inst(&mut self, f: &mut Function, i: Inst) {
+        let r = f.first_result(i);
+        let ty = f.value_type(r);
+        let uf = self.plan.uf;
+        let mut parts = [Value::INVALID; 2];
+        let d = *f.inst(i);
+        for u in 0..uf {
+            let nv = match d {
+                InstData::Load { ty: lt, flags, addr, offset } => {
+                    let a = self.uni(f, addr, Ctx::Body);
+                    let flags = MemFlags(flags.0 & !MemFlags::ALIGNED.0);
+                    let _ = lt;
+                    let offset = offset + 16 * u as i32;
+                    push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr: a, offset }, Type::V128)
+                }
+                InstData::Binary { op, args: [a, b] } => {
+                    let shape = VecShape::from_lane(ty).unwrap();
+                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                    push(f, &mut self.vb_insts, InstData::VBinary { op, shape, args: [va, vb] }, Type::V128)
+                }
+                InstData::Unary { op, ty: rt, arg } => {
+                    let va = self.vec(f, arg, u);
+                    match op {
+                        UnaryOp::NonNull | UnaryOp::Bitcast => va,
+                        _ => {
+                            let shape = VecShape::from_lane(rt).unwrap();
+                            push(f, &mut self.vb_insts, InstData::VUnary { op, shape, arg: va }, Type::V128)
+                        }
+                    }
+                }
+                InstData::Icmp { cc, args: [a, b] } => {
+                    let shape = VecShape::from_lane(f.value_type(a)).unwrap();
+                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                    push(f, &mut self.vb_insts, InstData::VIcmp { cc, shape, args: [va, vb] }, Type::V128)
+                }
+                InstData::Fcmp { cc, args: [a, b] } => {
+                    let shape = VecShape::from_lane(f.value_type(a)).unwrap();
+                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                    push(f, &mut self.vb_insts, InstData::VFcmp { cc, shape, args: [va, vb] }, Type::V128)
+                }
+                InstData::Select { cond, args: [a, b] } => {
+                    let m = self.vecs[&f.resolve(cond)][u as usize];
+                    let (va, vb) = (self.vec(f, a, u), self.vec(f, b, u));
+                    push(f, &mut self.vb_insts, InstData::VSelect { args: [m, va, vb] }, Type::V128)
+                }
+                _ => unreachable!("not vectorizable: {d:?}"),
+            };
+            parts[u as usize] = nv;
+        }
+        self.vecs.insert(r, parts);
+    }
+}
+
+fn transform(f: &mut Function, plan: &Plan) {
+    let h = plan.h;
+    let hparams: Vec<Value> = f.block_params(h).to_vec();
+    let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
+    let vf = plan.vf();
+    let vw = plan.vw();
+    let uf = plan.uf;
+    let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
+
+    // Guard block with the header's params; entry edges go there.
+    let g = f.create_block();
+    let gparams: Vec<Value> = ptys.iter().map(|&t| f.append_block_param(g, t)).collect();
+    for &(t, e) in &plan.entries {
+        edge_mut(f, t, e as usize).block = g;
+    }
+    let vph = f.create_block();
+    let vb = f.create_block();
+    let mid = f.create_block();
+    // Vector loop params: inductions (scalar), reductions (UF vectors each).
+    let mut vparams = vec![Value::INVALID; hparams.len()];
+    let mut vacc: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
+    for (k, pk) in plan.params.iter().enumerate() {
+        match pk {
+            ParamKind::Ind { .. } => vparams[k] = f.append_block_param(vb, ptys[k]),
+            ParamKind::Red { .. } => {
+                for u in 0..uf {
+                    vacc[k][u as usize] = f.append_block_param(vb, Type::V128);
+                }
+            }
+            ParamKind::Same => {}
+        }
+    }
+    let mut em = Emitter {
+        plan,
+        gparams,
+        vparams,
+        g_insts: Vec::new(),
+        vph_insts: Vec::new(),
+        vb_insts: Vec::new(),
+        uni_g: FxHashMap::default(),
+        uni_v: FxHashMap::default(),
+        uni_h: FxHashMap::default(),
+        splat_h: FxHashMap::default(),
+        vecs: FxHashMap::default(),
+        steps: FxHashMap::default(),
+    };
+
+    // ---- guard: trip count, vector iterations, overlap checks.
+    let ivt = ptys[plan.iv];
+    let ParamKind::Ind { step } = plan.params[plan.iv] else { unreachable!() };
+    let p0 = em.gparams[plan.iv];
+    let n = em.uni(f, plan.bound, Ctx::Guard);
+    let gi = &mut em.g_insts;
+    let d = match plan.cc {
+        IntCC::Ult | IntCC::Slt => {
+            let op = if plan.cc == IntCC::Ult { BinaryOp::Umax } else { BinaryOp::Smax };
+            let m = push(f, gi, InstData::Binary { op, args: [n, p0] }, ivt);
+            push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [m, p0] }, ivt)
+        }
+        _ => push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [n, p0] }, ivt),
+    };
+    let lg = step.trailing_zeros() as u128;
+    let trips = if step == 1 {
+        d
+    } else {
+        let sh = konst(f, gi, ivt, lg);
+        let q = push(f, gi, InstData::Binary { op: BinaryOp::Ushr, args: [d, sh] }, ivt);
+        if plan.cc == IntCC::Ne {
+            q
+        } else {
+            let mk = konst(f, gi, ivt, step as u128 - 1);
+            let rem = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [d, mk] }, ivt);
+            let z = konst(f, gi, ivt, 0);
+            let nz = push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [rem, z] }, Type::I8);
+            let nz = if ivt == Type::I8 { nz } else { push(f, gi, InstData::Unary { op: UnaryOp::Uext, ty: ivt, arg: nz }, ivt) };
+            push(f, gi, InstData::Binary { op: BinaryOp::Iadd, args: [q, nz] }, ivt)
+        }
+    };
+    let negvw = konst(f, gi, ivt, mask(ivt, (vw as u128).wrapping_neg()));
+    let kv = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [trips, negvw] }, ivt);
+    let z = konst(f, gi, ivt, 0);
+    let mut guard = push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [kv, z] }, Type::I8);
+    // End value of every induction after K iterations: p0 + K*step.
+    let mut ind_end = vec![Value::INVALID; hparams.len()];
+    for (k, pk) in plan.params.iter().enumerate() {
+        if let ParamKind::Ind { step } = *pk {
+            let t = ptys[k];
+            let kk = if t == ivt {
+                kv
+            } else if t.bits() > ivt.bits() {
+                push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Uext, ty: t, arg: kv }, t)
+            } else {
+                push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Trunc, ty: t, arg: kv }, t)
+            };
+            let sc = konst(f, &mut em.g_insts, t, mask(t, step as i128 as u128));
+            let adv = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Imul, args: [kk, sc] }, t);
+            ind_end[k] = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.gparams[k], adv] }, t);
+        }
+    }
+    if !plan.checks.is_empty() {
+        // Byte length of every accessed range: K * W/8 (as i64).
+        let k64 = if ivt == Type::I64 {
+            kv
+        } else {
+            push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: kv }, Type::I64)
+        };
+        let esz = konst(f, &mut em.g_insts, Type::I64, (plan.w / 8).trailing_zeros() as u128);
+        let len = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Ishl, args: [k64, esz] }, Type::I64);
+        let mut starts: FxHashMap<Inst, (Value, Value)> = FxHashMap::default();
+        let mut range = |f: &mut Function, em: &mut Emitter, i: Inst| -> (Value, Value) {
+            if let Some(&r) = starts.get(&i) {
+                return r;
+            }
+            let (addr, offset) = match *f.inst(i) {
+                InstData::Load { addr, offset, .. } | InstData::Store { addr, offset, .. } => (addr, offset),
+                _ => unreachable!(),
+            };
+            let a = em.uni(f, addr, Ctx::Guard);
+            let lo = if offset != 0 {
+                let o = konst(f, &mut em.g_insts, Type::I64, offset as i64 as u64 as u128);
+                push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [a, o] }, Type::I64)
+            } else {
+                a
+            };
+            let hi = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, len] }, Type::I64);
+            starts.insert(i, (lo, hi));
+            (lo, hi)
+        };
+        for &(s, a) in &plan.checks {
+            let (s0, s1) = range(f, &mut em, s);
+            let (a0, a1) = range(f, &mut em, a);
+            let gi = &mut em.g_insts;
+            let c1 = push(f, gi, InstData::Icmp { cc: IntCC::Ule, args: [s1, a0] }, Type::I8);
+            let c2 = push(f, gi, InstData::Icmp { cc: IntCC::Ule, args: [a1, s0] }, Type::I8);
+            let ok = push(f, gi, InstData::Binary { op: BinaryOp::Bor, args: [c1, c2] }, Type::I8);
+            guard = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [guard, ok] }, Type::I8);
+        }
+    }
+
+    // ---- vector loop body, in program order.
+    for &i in &plan.body {
+        match *f.inst(i) {
+            InstData::Store { flags, value, addr, offset } => {
+                let a = em.uni(f, addr, Ctx::Body);
+                let flags = MemFlags(flags.0 & !MemFlags::ALIGNED.0);
+                for u in 0..uf {
+                    let v = em.vec(f, value, u);
+                    let si = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: offset + 16 * u as i32 }, &[]);
+                    em.vb_insts.push(si);
+                }
+            }
+            _ => {
+                if f.num_results(i) == 1 {
+                    let r = f.first_result(i);
+                    if matches!(plan.kinds.get(&r), Some(Kind::Vec | Kind::Mask)) {
+                        em.emit_vec_inst(f, i);
+                    }
+                }
+            }
+        }
+    }
+    // Reductions.
+    let mut vacc_next: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
+    let mut acc_init: Vec<[Value; 2]> = vec![[Value::INVALID; 2]; hparams.len()];
+    for (k, pk) in plan.params.iter().enumerate() {
+        if let ParamKind::Red { op, x, upd } = *pk {
+            let t = lane_ty_of(f, upd);
+            let shape = VecShape::from_lane(t).unwrap();
+            for u in 0..uf {
+                let vx = em.vec(f, x, u);
+                vacc_next[k][u as usize] =
+                    push(f, &mut em.vb_insts, InstData::VBinary { op, shape, args: [vacc[k][u as usize], vx] }, Type::V128);
+            }
+            // Initial accumulators: zero for sums (r0 added at the end),
+            // splat(r0) for min/max.
+            let init = match op {
+                BinaryOp::Iadd | BinaryOp::Isub => {
+                    let (i, z) = make_vconst(f, 0);
+                    em.vph_insts.push(i);
+                    z
+                }
+                _ => push(f, &mut em.vph_insts, InstData::Splat { shape, arg: em.gparams[k] }, Type::V128),
+            };
+            acc_init[k] = [init, init];
+        }
+    }
+    // Vector loop latch.
+    let mut next_iv = vec![Value::INVALID; hparams.len()];
+    for (k, pk) in plan.params.iter().enumerate() {
+        if let ParamKind::Ind { step } = *pk {
+            let t = ptys[k];
+            let inc = konst(f, &mut em.vb_insts, t, mask(t, (step as i128 * vw as i128) as u128));
+            next_iv[k] = push(f, &mut em.vb_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.vparams[k], inc] }, t);
+        }
+    }
+    let cont = push(f, &mut em.vb_insts, InstData::Icmp { cc: IntCC::Ne, args: [next_iv[plan.iv], ind_end[plan.iv]] }, Type::I8);
+    let mut loop_args: Vec<Value> = Vec::new();
+    let mut init_args: Vec<Value> = Vec::new();
+    for (k, pk) in plan.params.iter().enumerate() {
+        match pk {
+            ParamKind::Ind { .. } => {
+                loop_args.push(next_iv[k]);
+                init_args.push(em.gparams[k]);
+            }
+            ParamKind::Red { .. } => {
+                for u in 0..uf as usize {
+                    loop_args.push(vacc_next[k][u]);
+                    init_args.push(acc_init[k][u]);
+                }
+            }
+            ParamKind::Same => {}
+        }
+    }
+    let then_dest = f.block_call(vb, &loop_args);
+    let else_dest = f.block_call(mid, &[]);
+    let bi = f.make_inst(InstData::Brif { cond: cont, then_dest, else_dest }, &[]);
+    em.vb_insts.push(bi);
+
+    // ---- middle block: reduce, re-enter the scalar loop.
+    let mut mid_insts: Vec<Inst> = Vec::new();
+    let mut final_args: Vec<Value> = Vec::new();
+    for (k, pk) in plan.params.iter().enumerate() {
+        match *pk {
+            ParamKind::Ind { .. } => final_args.push(next_iv[k]),
+            ParamKind::Same => final_args.push(em.gparams[k]),
+            ParamKind::Red { op, upd, .. } => {
+                let t = lane_ty_of(f, upd);
+                let shape = VecShape::from_lane(t).unwrap();
+                let comb = if op == BinaryOp::Isub { BinaryOp::Iadd } else { op };
+                let mut v = vacc_next[k][0];
+                if uf == 2 {
+                    v = push(f, &mut mid_insts, InstData::VBinary { op: comb, shape, args: [v, vacc_next[k][1]] }, Type::V128);
+                }
+                let r = push(f, &mut mid_insts, InstData::VReduce { op: comb, shape, arg: v }, t);
+                let fin = match op {
+                    BinaryOp::Iadd | BinaryOp::Isub => {
+                        push(f, &mut mid_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.gparams[k], r] }, t)
+                    }
+                    _ => r,
+                };
+                final_args.push(fin);
+            }
+        }
+    }
+    let dest = f.block_call(h, &final_args);
+    let j = f.make_inst(InstData::Jump { dest }, &[]);
+    mid_insts.push(j);
+    // Vector preheader.
+    let dest = f.block_call(vb, &init_args);
+    let j = f.make_inst(InstData::Jump { dest }, &[]);
+    em.vph_insts.push(j);
+    // Guard terminator.
+    let then_dest = f.block_call(vph, &[]);
+    let else_dest = f.block_call(h, &em.gparams.clone());
+    let t = f.make_inst(InstData::Brif { cond: guard, then_dest, else_dest }, &[]);
+    em.g_insts.push(t);
+
+    f.blocks[g.index()].insts = std::mem::take(&mut em.g_insts);
+    f.blocks[vph.index()].insts = std::mem::take(&mut em.vph_insts);
+    f.blocks[vb.index()].insts = std::mem::take(&mut em.vb_insts);
+    f.blocks[mid.index()].insts = mid_insts;
+    let pos = f.layout.iter().position(|&x| x == h).unwrap();
+    f.layout.splice(pos..pos, [g, vph, vb, mid]);
+    let _ = vf;
+}

@@ -1185,3 +1185,346 @@ block0(v0: i64, v1: f64, v2: v128, v3: v128):
     // extractlane(v15, 0) reads bytes 16..24 = lane 0 of v3.
     assert_has(&t, "extractlane.i64x2 v3, 0");
 }
+
+// ------------------------------------------------------- loop vectorizer
+
+/// Runs `drive(args)` before/after for every argument tuple.
+fn check_all(src: &str, m: &Module, func: &str, cases: &[Vec<Val>]) {
+    let runs: Vec<(&str, Vec<Val>)> = cases.iter().map(|a| (func, a.clone())).collect();
+    check_runs(src, m, &runs);
+}
+
+/// Trip counts around the vector width (VF = 2, 4, 16; UF = 2) and offsets
+/// (in elements) of the two pointers, overlapping in both directions.
+fn trip_offset_cases(max_off: i64) -> Vec<Vec<Val>> {
+    let mut v = Vec::new();
+    for n in [0i64, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100] {
+        for (a, b) in [(0, 200), (200, 0), (0, 0), (10, 11), (11, 10), (10, 13), (13, 10), (10, 30), (30, 10), (0, 1), (1, 0)] {
+            if a.max(b) + n <= max_off {
+                v.push(vec![Val::i64(n), Val::i64(a), Val::i64(b)]);
+            }
+        }
+    }
+    v
+}
+
+/// The matmul inner loop as emitted by the frontend + scalar pipeline:
+/// `c[j] += aik * b[j]`, plus a driver that lays out `c` and `b` in one
+/// buffer at the given element offsets.
+const MATMUL_LOOP: &str = r#"
+decl @malloc(i64) -> i64 import
+
+func @kern(i64, i64, f64, i64) local {
+block0(v0: i64, v1: i64, v2: f64, v3: i64):
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 3
+  jump block1(v4)
+block1(v10: i64):
+  v11 = icmp ult v10, v3
+  brif v11, block2, block3
+block2:
+  v12 = iadd v5, v10
+  v13 = ishl v10, v6
+  v14 = iadd v1, v13
+  v15 = load.f64 notrap v14
+  v16 = fmul v2, v15
+  v17 = iadd v0, v13
+  v18 = load.f64 notrap v17
+  v19 = fadd v18, v16
+  store notrap v19, v17
+  jump block1(v12)
+block3:
+  return
+}
+
+func @drive(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 4096
+  v4 = call @malloc(v3)
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = iconst.i64 3
+  v8 = iconst.i64 512
+  v9 = fconst.f64 0x3fe0000000000000
+  jump block1(v5)
+block1(v10: i64):
+  v11 = icmp ult v10, v8
+  brif v11, block2, block3
+block2:
+  v12 = ishl v10, v7
+  v13 = iadd v4, v12
+  v14 = utof.f64 v10
+  v15 = fmul v14, v9
+  store v15, v13
+  v16 = iadd v10, v6
+  jump block1(v16)
+block3:
+  v20 = ishl v1, v7
+  v21 = iadd v4, v20
+  v22 = ishl v2, v7
+  v23 = iadd v4, v22
+  v24 = fconst.f64 0x3ff8000000000000
+  call @kern(v21, v23, v24, v0)
+  return v4
+}
+"#;
+
+#[test]
+fn loop_vectorize_matmul_inner_loop() {
+    let m = passes(MATMUL_LOOP, &["loop_vectorize"]);
+    let t = text(&m, "kern");
+    assert_has(&t, "load.v128 notrap");
+    assert_has(&t, "vfmul.f64x2");
+    assert_has(&t, "vfadd.f64x2");
+    assert_has(&t, "store notrap");
+    assert_has(&t, "splat.f64x2 v2");
+    // Interleaved by 2: offsets 0 and 16.
+    assert_has(&t, "+16");
+    // The driver's init loop (utof of the induction) is vectorized too.
+    assert_has(&text(&m, "drive"), "vutof.f64x2");
+    check_all(MATMUL_LOOP, &m, "drive", &trip_offset_cases(500));
+    // Full pipeline with the vectorizer.
+    FORCE_VECTORIZE.store(true, std::sync::atomic::Ordering::Relaxed);
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let orig = parse(MATMUL_LOOP);
+        let mut m = orig.clone();
+        optimize_module(&mut m, level);
+        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        let t = text(&m, "drive");
+        assert_has(&t, "vfmul.f64x2");
+        check_all(MATMUL_LOOP, &m, "drive", &trip_offset_cases(500));
+    }
+}
+
+/// Driver shared by the integer kernels: a 4 KiB buffer filled with
+/// pseudo-random bytes, `kern(buf + a*ESZ, buf + b*ESZ, n)`, result returned.
+fn int_driver(kern: &str, esz_log: u32, ret: &str) -> String {
+    format!(
+        r#"
+decl @malloc(i64) -> i64 import
+{kern}
+func @drive(i64, i64, i64) -> {ret} export {{
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 4096
+  v4 = call @malloc(v3)
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = iconst.i64 {esz_log}
+  v8 = iconst.i64 512
+  v9 = iconst.i64 -7046029254386353131
+  v30 = iconst.i64 29
+  jump block1(v5)
+block1(v10: i64):
+  v11 = icmp ult v10, v8
+  brif v11, block2, block3
+block2:
+  v12 = iconst.i64 3
+  v13 = ishl v10, v12
+  v14 = iadd v4, v13
+  v15 = iadd v10, v6
+  v16 = imul v15, v9
+  v17 = ushr v16, v30
+  v18 = bxor v16, v17
+  store v18, v14
+  jump block1(v15)
+block3:
+  v20 = ishl v1, v7
+  v21 = iadd v4, v20
+  v22 = ishl v2, v7
+  v23 = iadd v4, v22
+  v24 = call @kern(v21, v23, v0)
+  return v24
+}}
+"#
+    )
+}
+
+#[track_caller]
+fn check_vectorized(src: &str, expect: &[&str], cases: &[Vec<Val>]) -> Module {
+    let m = passes(src, &["loop_vectorize"]);
+    let t = text(&m, "kern");
+    for e in expect {
+        assert_has(&t, e);
+    }
+    check_all(src, &m, "drive", cases);
+    // And through the whole pipeline.
+    FORCE_VECTORIZE.store(true, std::sync::atomic::Ordering::Relaxed);
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let mut o = parse(src);
+        optimize_module(&mut o, level);
+        verify_module(&o).unwrap_or_else(|e| panic!("{e}\n{o}"));
+        check_all(src, &o, "drive", cases);
+    }
+    m
+}
+
+#[test]
+fn loop_vectorize_int_reductions() {
+    // s = sum(a[i]) (wrapping), mn = smin(a[i]), mx = umax(a[i]), d = d - a[i];
+    // also b[i] = a[i] ^ 5 in the same loop.
+    let kern = r#"
+func @kern(i64, i64, i64) -> i32 local {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i32 7
+  v5 = iconst.i32 2147483647
+  v6 = iconst.i32 0
+  v7 = iconst.i32 100
+  jump block1(v3, v4, v5, v6, v7)
+block1(v10: i64, v11: i32, v12: i32, v13: i32, v14: i32):
+  v15 = icmp slt v10, v2
+  brif v15, block2, block3
+block2:
+  v16 = iconst.i64 2
+  v17 = ishl v10, v16
+  v18 = iadd v0, v17
+  v19 = load.i32 v18
+  v20 = iadd v11, v19
+  v21 = smin v19, v12
+  v22 = umax v13, v19
+  v23 = isub v14, v19
+  v24 = iconst.i32 5
+  v25 = bxor v19, v24
+  v26 = iadd v1, v17
+  store v25, v26
+  v27 = iconst.i64 1
+  v28 = iadd v10, v27
+  jump block1(v28, v20, v21, v22, v23)
+block3:
+  v30 = bxor v11, v12
+  v31 = imul v13, v14
+  v32 = iadd v30, v31
+  return v32
+}
+"#;
+    let src = int_driver(kern, 2, "i32");
+    check_vectorized(&src, &["vreduce_iadd.i32x4", "vreduce_smin.i32x4", "vreduce_umax.i32x4", "visub.i32x4", "vbxor.i32x4"], &trip_offset_cases(900));
+}
+
+#[test]
+fn loop_vectorize_bytes_and_select() {
+    // b[i] = max(a[i] + 3, 10) as bytes (i8x16), via icmp + select.
+    let kern = r#"
+func @kern(i64, i64, i64) -> i64 local {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v10: i64):
+  v11 = icmp ult v10, v2
+  brif v11, block2, block3(v10)
+block2:
+  v12 = iadd v0, v10
+  v13 = load.i8 notrap v12
+  v14 = iconst.i8 3
+  v15 = iadd v13, v14
+  v16 = iconst.i8 10
+  v17 = icmp sgt v15, v16
+  v18 = select v17, v15, v16
+  v19 = iadd v1, v10
+  store notrap v18, v19
+  v20 = iconst.i64 1
+  v21 = iadd v10, v20
+  jump block1(v21)
+block3(v30: i64):
+  return v30
+}
+"#;
+    let src = int_driver(kern, 0, "i64");
+    check_vectorized(&src, &["load.v128", "viadd.i8x16", "vicmp.i8x16 sgt", "vselect"], &trip_offset_cases(4000));
+}
+
+#[test]
+fn loop_vectorize_pointer_induction_and_iv_data() {
+    // for (p, q) in zip(src, dst): *q = (*p as f64 bits) ... with pointer IVs
+    // `p != end` (step 8), and dst2[i] = i * 3 (induction used as data).
+    let kern = r#"
+func @kern(i64, i64, i64) -> i64 local {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 3
+  v4 = ishl v2, v3
+  v5 = iadd v0, v4
+  v6 = iconst.i64 0
+  jump block1(v0, v1, v6)
+block1(v10: i64, v11: i64, v12: i64):
+  v13 = icmp eq v10, v5
+  brif v13, block3, block2
+block2:
+  v14 = load.i64 notrap v10
+  v15 = iconst.i64 3
+  v16 = imul v12, v15
+  v17 = iadd v14, v16
+  store notrap v17, v11
+  v18 = iconst.i64 8
+  v19 = iadd v10, v18
+  v20 = iadd v11, v18
+  v21 = iconst.i64 1
+  v22 = iadd v12, v21
+  jump block1(v19, v20, v22)
+block3:
+  return v12
+}
+"#;
+    let src = int_driver(kern, 3, "i64");
+    check_vectorized(&src, &["load.v128 notrap", "viadd.i64x2"], &trip_offset_cases(500));
+}
+
+#[test]
+fn loop_vectorize_rejects_float_reductions() {
+    // s += a[i] (f64): sequential order must be kept.
+    let src = r#"
+func @kern(i64, i64) -> f64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = fconst.f64 0x0
+  jump block1(v2, v3)
+block1(v10: i64, v11: f64):
+  v12 = icmp ult v10, v1
+  brif v12, block2, block3
+block2:
+  v13 = iconst.i64 3
+  v14 = ishl v10, v13
+  v15 = iadd v0, v14
+  v16 = load.f64 v15
+  v17 = fadd v11, v16
+  v18 = iconst.i64 1
+  v19 = iadd v10, v18
+  jump block1(v19, v17)
+block3:
+  return v11
+}
+"#;
+    let m = passes(src, &["loop_vectorize"]);
+    assert_not(&text(&m, "kern"), "v128");
+}
+
+#[test]
+fn loop_vectorize_recurrence_falls_back() {
+    // a[i+1] = a[i] + 1 through two pointers into the same buffer: the
+    // runtime check sends overlapping calls to the scalar loop.
+    let kern = r#"
+func @kern(i64, i64, i64) -> i64 local {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v10: i64):
+  v11 = icmp ne v10, v2
+  brif v11, block2, block3
+block2:
+  v12 = iconst.i64 3
+  v13 = ishl v10, v12
+  v14 = iadd v0, v13
+  v15 = load.i64 v14
+  v16 = iconst.i64 1
+  v17 = iadd v15, v16
+  v18 = iadd v1, v13
+  store v17, v18
+  v19 = iadd v10, v16
+  jump block1(v19)
+block3:
+  return v10
+}
+"#;
+    let src = int_driver(kern, 3, "i64");
+    check_vectorized(&src, &["load.v128", "viadd.i64x2"], &trip_offset_cases(500));
+}
