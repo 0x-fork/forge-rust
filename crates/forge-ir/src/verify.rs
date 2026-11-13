@@ -205,8 +205,8 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 InstData::Switch { arg, table } => {
                     if table.index() >= f.switches.len() {
                         Some("bad switch table".into())
-                    } else if !t(arg).is_int() {
-                        Some("switch on non-integer".into())
+                    } else if !t(arg).is_int() || t(arg) == Type::I128 {
+                        Some("switch selector must be an integer of at most 64 bits".into())
                     } else {
                         let tb = &f.switches[table.index()];
                         tb.cases.iter().find_map(|(_, bc)| check_bc(bc).err()).or_else(|| check_bc(&tb.default).err())

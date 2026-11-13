@@ -120,7 +120,9 @@ impl UnaryOp {
 }
 
 /// Binary ops. Both operands have the same type, which is also the result
-/// type. Shift/rotate amounts are taken modulo the bit width.
+/// type. Shift/rotate amounts are taken modulo the bit width. Division and
+/// remainder are UB for a zero divisor and for signed `MIN / -1` (rustc
+/// always guards both with explicit checks).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum BinaryOp {
     Iadd,
@@ -489,7 +491,8 @@ pub struct TrapCode(pub u16);
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct SwitchData {
     /// `(case value, target)`. Case values are compared against the
-    /// selector's bit pattern zero-extended to u64. Must be unique.
+    /// selector's bit pattern zero-extended to u64. Must be unique. The
+    /// selector must be at most 64 bits wide (no i128 switches).
     pub cases: Vec<(u64, BlockCall)>,
     pub default: BlockCall,
 }

@@ -106,3 +106,26 @@ fn dominators_and_loops() {
     assert!(dt.dominates(b(1), b(2)));
     assert!(!dt.dominates(b(2), b(3)));
 }
+
+#[test]
+fn parse_forward_reference_types() {
+    // v9 is used (in block1) before it is defined (in block2): the inferred
+    // result types must still come from the real operand types.
+    let src = r#"
+func @f(i32) -> i32 export {
+block0(v0: i32):
+  jump block2
+block1:
+  v5 = iadd v9, v9
+  v6 = select v0, v9, v5
+  return v6
+block2:
+  v9 = iconst.i32 -1
+  jump block1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    let f = m.defined_funcs().next().unwrap().1;
+    assert!(f.insts.iter().any(|i| matches!(i, InstData::Iconst { ty: Type::I32, imm: 0xffff_ffff })));
+}

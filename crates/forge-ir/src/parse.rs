@@ -516,7 +516,36 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         }
     }
     f.resolve_all_aliases();
+    fix_inferred_types(&mut f);
     Ok(f)
+}
+
+/// Result types of `binary`/`overflow`/`select` are inferred from operands.
+/// Operands that were forward references had placeholder types while parsing,
+/// so recompute the inferred types until they are stable.
+fn fix_inferred_types(f: &mut Function) {
+    loop {
+        let mut changed = false;
+        for i in 0..f.insts.len() {
+            let inst = Inst::new(i);
+            if f.num_results(inst) == 0 {
+                continue;
+            }
+            let want = match f.insts[i] {
+                InstData::Binary { args, .. } | InstData::Overflow { args, .. } => f.value_type(args[0]),
+                InstData::Select { args, .. } => f.value_type(args[0]),
+                _ => continue,
+            };
+            let r = f.first_result(inst);
+            if f.values[r.index()].ty != want {
+                f.values[r.index()].ty = want;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 fn parse_inst(p: &mut P<'_>, f: &mut Function, cx: &mut FnCtx, decls: &ModuleDecls, opname: &str) -> R<Inst> {
@@ -588,8 +617,9 @@ fn parse_inst(p: &mut P<'_>, f: &mut Function, cx: &mut FnCtx, decls: &ModuleDec
     let inst = match base {
         "iconst" => {
             let ty = suffix_ty(p)?;
-            let v = p.int()?;
-            f.make_inst(InstData::Iconst { ty, imm: v as i64 }, &[ty])
+            let v = p.int()? as i64;
+            let imm = if ty.bits() < 64 { (v as u64 & ty.mask()) as i64 } else { v };
+            f.make_inst(InstData::Iconst { ty, imm }, &[ty])
         }
         "fconst" => {
             let ty = suffix_ty(p)?;
