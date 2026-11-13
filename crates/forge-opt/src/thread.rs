@@ -26,7 +26,84 @@ use crate::fold;
 use crate::util::*;
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    jump_thread(f)
+    let a = branch_tail_dup(f);
+    jump_thread(f) | a
+}
+
+/// A block that holds nothing but `brif p` on one of its own params is
+/// merged into predecessors that jump to it: they branch on their incoming
+/// value directly (`cset` + jump + `tst` + `b.ne` becomes compare + branch).
+/// Values the targets receive are B's params (mapped to the incoming args)
+/// or values that dominate B, hence also each predecessor.
+pub fn branch_tail_dup(f: &mut Function) -> bool {
+    let entry = f.entry_block();
+    let mut changed = false;
+    let mut cands: SmallVec<[Block; 8]> = SmallVec::new();
+    for &b in &f.layout {
+        if Some(b) == entry {
+            continue;
+        }
+        let insts = f.block_insts(b);
+        if let [t] = insts {
+            if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(*t) {
+                if f.block_params(b).contains(&cond) && then_dest.block != b && else_dest.block != b {
+                    cands.push(b);
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    // B's params must not be used outside B's own branch.
+    let mut owner: rustc_hash::FxHashMap<Value, Block> = rustc_hash::FxHashMap::default();
+    for &b in &cands {
+        for &p in f.block_params(b) {
+            owner.insert(p, b);
+        }
+    }
+    let mut bad = BitSet::new(f.blocks.len());
+    for &blk in &f.layout {
+        for &i in f.block_insts(blk) {
+            f.for_each_arg(i, |v| {
+                if let Some(&o) = owner.get(&f.resolve(v)) {
+                    if o != blk {
+                        bad.insert(o.index());
+                    }
+                }
+            });
+        }
+    }
+    let mut is_cand = BitSet::new(f.blocks.len());
+    for &b in &cands {
+        if !bad.contains(b.index()) {
+            is_cand.insert(b.index());
+        }
+    }
+    let layout = f.layout.clone();
+    for p in layout {
+        let Some(term) = f.terminator(p) else { continue };
+        let InstData::Jump { dest } = *f.inst(term) else { continue };
+        let b = dest.block;
+        if b == p || !is_cand.contains(b.index()) {
+            continue;
+        }
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(f.terminator(b).unwrap()) else { continue };
+        let params: SmallVec<[Value; 4]> = f.block_params(b).iter().copied().collect();
+        let incoming: SmallVec<[Value; 4]> = f.list(dest.args).iter().copied().collect();
+        let map = |v: Value| params.iter().position(|&q| q == v).map_or(v, |k| incoming[k]);
+        let c = map(cond);
+        let ta: SmallVec<[Value; 4]> = f.list(then_dest.args).iter().map(|&v| map(v)).collect();
+        let ea: SmallVec<[Value; 4]> = f.list(else_dest.args).iter().map(|&v| map(v)).collect();
+        let t = f.block_call(then_dest.block, &ta);
+        let e = f.block_call(else_dest.block, &ea);
+        *f.inst_mut(term) = InstData::Brif { cond: c, then_dest: t, else_dest: e };
+        changed = true;
+    }
+    if changed {
+        remove_unreachable_blocks(f);
+    }
+    changed
 }
 
 const MAX_ROUNDS: usize = 32;
