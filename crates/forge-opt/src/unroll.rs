@@ -19,10 +19,23 @@ use crate::{OptLevel, PassCtx, fold};
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let (max_trips, budget) = match cx.level {
-        OptLevel::O3 => (16, 160),
+        OptLevel::O3 => (16, 400),
         _ => (8, 48),
     };
-    unroll(f, max_trips, budget)
+    // Unrolling an outer loop gives its inner loops constant bounds (e.g.
+    // `for i in 0..5 { for j in i+1..5 {..} }`); fold constants and retry.
+    let mut changed = false;
+    for _ in 0..3 {
+        if !unroll(f, max_trips, budget) {
+            break;
+        }
+        changed = true;
+        // Copies' header params have one constant incoming value; CFG
+        // simplification turns them into constants, then fold.
+        crate::run_pass("cfg_simplify", f, cx);
+        crate::run_pass("instcombine", f, cx);
+    }
+    changed
 }
 
 struct Plan {
@@ -39,10 +52,9 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
     for &b in &l.blocks {
         in_loop.insert(b.index());
     }
-    // Innermost loops only (no nested loop inside).
-    if li.loops.iter().any(|o| o.header != h && in_loop.contains(o.header.index())) {
-        return None;
-    }
+    // Nested loops are cloned along with the outer body (their own trip
+    // counts are handled by a later round); `size` counts all their blocks.
+    let _ = li;
     let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
     // Single exit, from the header.
     for &b in &l.blocks {
@@ -109,10 +121,15 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
             }
             let arg = f.resolve(f.list(bc.args)[pidx]);
             let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(arg)? else { return None };
-            if f.resolve(x) != iv {
+            // `iv + k` or `k + iv`.
+            let k = if f.resolve(x) == iv {
+                y
+            } else if f.resolve(y) == iv {
+                x
+            } else {
                 return None;
-            }
-            let (_, s) = iconst_of(f, y)?;
+            };
+            let (_, s) = iconst_of(f, k)?;
             if step.is_some_and(|p| p != s) {
                 return None;
             }
@@ -149,7 +166,7 @@ pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
     if li.loops.is_empty() {
         return removed;
     }
-    // Pick non-overlapping innermost loops.
+    // Pick non-overlapping loops, innermost first.
     let mut plans = Vec::new();
     let mut taken = BitSet::new(f.blocks.len());
     for l in li.loops.iter().rev() {
