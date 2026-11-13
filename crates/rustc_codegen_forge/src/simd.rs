@@ -522,6 +522,38 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             let acc = if acc_ty == rty { acc } else { fx.bcx.int_cast(acc, rty, signed) };
             ret.write_cvalue(fx, CValue::by_val(acc, ret.layout()));
         }
+        // Saturating (rounding) doubling multiply returning high half:
+        // sat((2*a*b [+ 2^(n-1)]) >> n) per lane (i16/i32 lanes).
+        "sqdmulh" | "sqrdmulh" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let n = l.ty.bits();
+            let wide = Type::int(n * 2).unwrap_or(Type::I64);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let min = fx.iconst_bits(l.ty, 1u128 << (n - 1));
+            let max = fx.iconst_bits(l.ty, (1u128 << (n - 1)) - 1);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let wa = fx.bcx.int_cast(a, wide, true);
+                let wb = fx.bcx.int_cast(b, wide, true);
+                let mut p = fx.bcx.imul(wa, wb);
+                if base == "sqrdmulh" {
+                    p = fx.bcx.iadd_imm(p, 1i64 << (n - 2));
+                }
+                let sh = fx.bcx.iconst(wide, (n - 1) as i64);
+                let hi = fx.bcx.sshr(p, sh);
+                let hi = fx.bcx.int_cast(hi, l.ty, true);
+                // Only MIN * MIN overflows: saturate to MAX.
+                let am = fx.bcx.icmp(IntCC::Eq, a, min);
+                let bm = fx.bcx.icmp(IntCC::Eq, b, min);
+                let both = fx.bcx.band(am, bm);
+                let v = fx.bcx.select(both, max, hi);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
         // Table lookup: result[i] = idx[i] < 16 ? table[idx[i]] : 0.
         "tbl1" => {
             let (t, idx) = (op(fx, 0), op(fx, 1));
