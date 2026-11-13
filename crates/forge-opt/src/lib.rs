@@ -27,6 +27,7 @@ pub mod instcombine;
 pub mod layout;
 pub mod licm;
 pub mod magic;
+pub mod slp;
 pub mod sroa;
 pub mod thread;
 pub mod unroll;
@@ -80,6 +81,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "jump_thread", run: thread::run },
     Pass { name: "unroll", run: unroll::run },
     Pass { name: "loop_vectorize", run: vectorize::run },
+    Pass { name: "slp", run: slp::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
 ];
@@ -130,6 +132,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dce",
             "cfg_simplify",
             "loop_vectorize",
+            "slp",
             "instcombine",
             "dce",
             "cfg_simplify",
@@ -154,6 +157,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "instcombine",
             "cse",
             "dse",
+            "slp",
             "dce",
             "cfg_simplify",
             "layout",

@@ -348,7 +348,7 @@ fn vbinary_ok(op: BinaryOp, shape: VecShape) -> Option<()> {
 }
 
 /// Result shape of a lane-wise unary op from `from` to `to` lanes.
-fn vunary_shape(op: UnaryOp, from: Type, to: Type) -> Option<VecShape> {
+pub(crate) fn vunary_shape(op: UnaryOp, from: Type, to: Type) -> Option<VecShape> {
     use UnaryOp::*;
     let shape = VecShape::from_lane(to)?;
     let ok = match op {
@@ -809,12 +809,23 @@ fn transform(f: &mut Function, plan: &Plan) {
     let uf = plan.uf;
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
 
-    // Guard block with the header's params; entry edges go there.
+    // Guard block on the entry edges. With one entry edge it uses the
+    // edge's arguments directly (constant starts fold); otherwise it gets
+    // the header's params.
     let g = f.create_block();
-    let gparams: Vec<Value> = ptys.iter().map(|&t| f.append_block_param(g, t)).collect();
-    for &(t, e) in &plan.entries {
-        edge_mut(f, t, e as usize).block = g;
-    }
+    let gparams: Vec<Value> = if let [(t, e)] = plan.entries[..] {
+        let args: Vec<Value> = f.list(edge(f, t, e as usize).args).iter().map(|&v| f.resolve(v)).collect();
+        let bc = edge_mut(f, t, e as usize);
+        bc.block = g;
+        bc.args = ValueList::EMPTY;
+        args
+    } else {
+        let gp: Vec<Value> = ptys.iter().map(|&t| f.append_block_param(g, t)).collect();
+        for &(t, e) in &plan.entries {
+            edge_mut(f, t, e as usize).block = g;
+        }
+        gp
+    };
     let vph = f.create_block();
     let vb = f.create_block();
     let mid = f.create_block();

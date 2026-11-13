@@ -405,3 +405,331 @@ fn fuzz_vector_long() {
     let (v, n) = fuzz_loop_kernels(start..start + n);
     eprintln!("vectorized {v} of {n} loop kernels");
 }
+
+// ------------------------------------------------------------------- SLP
+
+/// Random expression tree for one lane; `lane` selects per-lane leaves
+/// (`a[lane]`), `div` makes this lane's shape differ (not isomorphic).
+fn slp_expr(g: &mut Gen, ty: Type, shape_seed: u64, lane: usize, depth: u32, div: bool, out: &mut Vec<String>) -> String {
+    let mut r = Rng::new(shape_seed);
+    let int = ty.is_int();
+    let esz = ty.bytes() as usize;
+    let kind = if depth == 0 { 4 + r.below(3) } else { r.below(7) };
+    let kind = if div && depth == 0 { (kind + 1) % 7 } else { kind };
+    fn ins(g: &mut Gen, out: &mut Vec<String>, rhs: String) -> String {
+        let v = g.v();
+        out.push(format!("{v} = {rhs}"));
+        v
+    }
+    match kind {
+        0..=2 => {
+            let ops = if int { &["iadd", "isub", "imul", "band", "bor", "bxor", "smin", "umax", "ishl"][..] } else { FLOAT_OPS };
+            let op = ops[r.below(ops.len() as u64) as usize];
+            let a = slp_expr(g, ty, r.next_u64(), lane, depth.saturating_sub(1), div && r.chance(1, 2), out);
+            let b = slp_expr(g, ty, r.next_u64(), lane, depth.saturating_sub(1), div && r.chance(1, 2), out);
+            ins(g, out, format!("{op} {a}, {b}"))
+        }
+        3 => {
+            let op = if int { ["ineg", "bnot"][r.below(2) as usize] } else { ["fneg", "fabs", "sqrt"][r.below(3) as usize] };
+            let a = slp_expr(g, ty, r.next_u64(), lane, depth.saturating_sub(1), div, out);
+            ins(g, out, format!("{op}.{ty} {a}"))
+        }
+        4 | 5 => {
+            // Load lane `lane` of one of the inputs (sometimes a shifted lane).
+            let p = ["v1", "v2"][r.below(2) as usize];
+            let shift = if r.chance(1, 6) { 1 } else { 0 };
+            ins(g, out, format!("load.{ty} {p}+{}", (lane + shift) * esz))
+        }
+        _ => {
+            if r.chance(1, 2) {
+                "v3".to_string()
+            } else {
+                ins(g, out, if int { format!("iconst.{ty} {}", 3 + lane as i64 * r.below(2) as i64) } else { format!("fconst.{ty} {:#x}", if ty == Type::F64 { (1.5f64 + lane as f64 * r.below(2) as f64).to_bits() } else { (1.5f32 + lane as f32).to_bits() as u64 }) })
+            }
+        }
+    }
+}
+
+/// Straight-line kernel `kern(p, a, b, x) -> T`: `p[l] = expr_l(a, b, x)`
+/// for every lane, statements of the lanes interleaved at random, an extra
+/// store through `b` sometimes, and a scalar result using some lanes.
+pub(crate) fn gen_slp_block(seed: u64) -> String {
+    let mut g = Gen { rng: Rng::new(seed), out: String::new(), next: 10 };
+    let ty = [Type::F64, Type::I64, Type::F32, Type::I32][g.rng.below(4) as usize];
+    let lanes = (16 / ty.bytes()) as usize;
+    let esz = ty.bytes() as usize;
+    let shape = g.rng.next_u64();
+    let depth = 1 + g.rng.below(3) as u32;
+    let mut per_lane: Vec<Vec<String>> = Vec::new();
+    let mut results = Vec::new();
+    for l in 0..lanes {
+        let div = g.rng.chance(1, 8);
+        let mut out = Vec::new();
+        let r = slp_expr(&mut g, ty, shape, l, depth, div, &mut out);
+        let r = if r == "v3" {
+            let v = g.v();
+            out.push(format!("{v} = {} v3, v3", if ty.is_int() { "iadd" } else { "fadd" }));
+            v
+        } else {
+            r
+        };
+        out.push(format!("store {r}, v0+{}", l * esz));
+        results.push(r);
+        per_lane.push(out);
+    }
+    // Interleave the lanes' statements (each lane keeps its order).
+    let mut body = Vec::new();
+    let mut idx = vec![0usize; lanes];
+    let grouped = g.rng.chance(1, 2);
+    loop {
+        let live: Vec<usize> = (0..lanes).filter(|&l| idx[l] < per_lane[l].len()).collect();
+        if live.is_empty() {
+            break;
+        }
+        let l = if grouped { live[0] } else { live[g.rng.below(live.len() as u64) as usize] };
+        body.push(per_lane[l][idx[l]].clone());
+        idx[l] += 1;
+        if g.rng.chance(1, 40) {
+            body.push(format!("store v3, v2+{}", esz * g.rng.below(4) as usize));
+        }
+    }
+    let mut ret = results[0].clone();
+    if g.rng.chance(1, 2) {
+        let v = g.v();
+        body.push(format!("{v} = {} {ret}, {}", if ty.is_int() { "bxor" } else { "fsub" }, results[lanes - 1]));
+        ret = v;
+    }
+    let mut src = format!("decl @malloc(i64) -> i64 import\n\nfunc @kern(i64, i64, i64, {ty}) -> {ty} local {{\nblock0(v0: i64, v1: i64, v2: i64, v3: {ty}):\n");
+    for s in &body {
+        writeln!(src, "  {s}").unwrap();
+    }
+    writeln!(src, "  return {ret}\n}}").unwrap();
+    let (inv, rt) = match ty {
+        Type::F32 => (format!("fconst.f32 {:#x}", 0.75f32.to_bits()), "f32"),
+        Type::F64 => (format!("fconst.f64 {:#x}", 0.75f64.to_bits()), "f64"),
+        Type::I32 => ("iconst.i32 1234567".to_string(), "i32"),
+        _ => ("iconst.i64 -98765432123".to_string(), "i64"),
+    };
+    write!(
+        src,
+        r#"
+func @drive(i64, i64, i64, i64) -> {rt} export {{
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = iconst.i64 1024
+  v5 = call @malloc(v4)
+  v6 = iconst.i64 0
+  v7 = iconst.i64 1
+  v9 = iconst.i64 128
+  v10 = iconst.i64 -7046029254386353131
+  v11 = iconst.i64 29
+  jump block1(v6)
+block1(v20: i64):
+  v21 = icmp ult v20, v9
+  brif v21, block2, block3
+block2:
+  v22 = iconst.i64 3
+  v23 = ishl v20, v22
+  v24 = iadd v5, v23
+  v25 = iadd v20, v7
+  v26 = imul v25, v10
+  v27 = ushr v26, v11
+  v28 = bxor v26, v27
+  v29 = iconst.i64 {mask}
+  v30 = band v28, v29
+  store v30, v24
+  jump block1(v25)
+block3:
+  v40 = iconst.i64 {lg}
+  v41 = ishl v1, v40
+  v42 = iadd v5, v41
+  v43 = ishl v2, v40
+  v44 = iadd v5, v43
+  v45 = ishl v3, v40
+  v46 = iadd v5, v45
+  v47 = {inv}
+  v48 = call @kern(v42, v44, v46, v47)
+  return v48
+}}
+"#,
+        lg = esz.trailing_zeros(),
+        mask = match ty {
+            Type::F64 => 0x3fff_ffff_ffff_ffffu64 as i64,
+            Type::F32 => 0x3fff_ffff_3fff_ffffu64 as i64,
+            _ => -1,
+        }
+    )
+    .unwrap();
+    src
+}
+
+fn slp_cases(seed: u64) -> Vec<Vec<Val>> {
+    let mut r = Rng::new(seed ^ 0x5151);
+    let mut v = Vec::new();
+    for _ in 0..24 {
+        let base = 8 + r.below(16) as i64;
+        let mut pick = || if r.chance(1, 2) { base + r.below(6) as i64 - 3 } else { r.below(100) as i64 };
+        v.push(vec![Val::i64(0), Val::i64(pick()), Val::i64(pick()), Val::i64(pick())]);
+    }
+    v
+}
+
+/// Loop with loop-carried lanes `s_l' = expr_l(s, x)` and a horizontal
+/// combination used after the loop.
+pub(crate) fn gen_slp_loop(seed: u64) -> String {
+    let mut g = Gen { rng: Rng::new(seed), out: String::new(), next: 30 };
+    let ty = [Type::F64, Type::I64, Type::F32, Type::I32][g.rng.below(4) as usize];
+    let lanes = (16 / ty.bytes()) as usize;
+    let int = ty.is_int();
+    let as_bits = !int && g.rng.chance(1, 2);
+    let pty = if as_bits { ty.as_int() } else { ty };
+    let shape = g.rng.next_u64();
+    // Params: i, then the lanes, then an extra scalar accumulator.
+    let ps: Vec<String> = (0..lanes).map(|_| g.v()).collect();
+    let acc = g.v();
+    let iv = g.v();
+    let mut body = Vec::new();
+    let mut vals = Vec::new();
+    // Lane values as `ty`.
+    for (l, p) in ps.iter().enumerate() {
+        if as_bits {
+            let v = g.v();
+            body.push(format!("{v} = bitcast.{ty} {p}"));
+            vals.push(v);
+        } else {
+            vals.push(p.clone());
+        }
+        let _ = l;
+    }
+    let mut next = Vec::new();
+    let div_lane = if g.rng.chance(1, 6) { Some(g.rng.below(lanes as u64) as usize) } else { None };
+    for l in 0..lanes {
+        let mut r = Rng::new(shape);
+        let op1 = if int { ["iadd", "isub", "bxor", "imul", "smax"][r.below(5) as usize] } else { ["fadd", "fsub", "fmul", "fmin"][r.below(4) as usize] };
+        let op2 = if int { ["iadd", "bor", "umin"][r.below(3) as usize] } else { ["fadd", "fmul", "fsub"][r.below(3) as usize] };
+        let k = g.v();
+        body.push(if int { format!("{k} = iconst.{ty} {}", 3 + l) } else { format!("{k} = fconst.{ty} {:#x}", if ty == Type::F64 { (0.5f64 + l as f64 * 0.25).to_bits() } else { (0.5f32 + l as f32 * 0.25).to_bits() as u64 }) });
+        let other = if r.chance(1, 3) { vals[(l + 1) % lanes].clone() } else { "v1".into() };
+        let t = g.v();
+        let op1 = if Some(l) == div_lane { op2 } else { op1 };
+        body.push(format!("{t} = {op1} {}, {other}", vals[l]));
+        let u = g.v();
+        body.push(format!("{u} = {op2} {t}, {k}"));
+        let nb = if as_bits {
+            let b = g.v();
+            body.push(format!("{b} = bitcast.{pty} {u}"));
+            b
+        } else {
+            u.clone()
+        };
+        next.push((u, nb));
+    }
+    // Horizontal op of the first two new lanes into the accumulator.
+    let h = g.v();
+    let hop = if int { "iadd" } else { "fadd" };
+    body.push(format!("{h} = {hop} {}, {}", next[0].0, next[1].0));
+    let acc2 = g.v();
+    body.push(format!("{acc2} = {hop} {acc}, {h}"));
+    let one = g.v();
+    let iv2 = g.v();
+    body.push(format!("{one} = iconst.i64 1"));
+    body.push(format!("{iv2} = iadd {iv}, {one}"));
+    let mut src = format!("func @kern(i64, {ty}) -> {ty} export {{\nblock0(v0: i64, v1: {ty}):\n");
+    let mut init = Vec::new();
+    for l in 0..lanes {
+        let c = format!("v{}", 2 + l);
+        writeln!(src, "  {c} = {}", if pty.is_int() { format!("iconst.{pty} {}", 7 * l as i64 - 5) } else { format!("fconst.{pty} {:#x}", if pty == Type::F64 { (1.0f64 - l as f64).to_bits() } else { (1.0f32 - l as f32).to_bits() as u64 }) }).unwrap();
+        init.push(c);
+    }
+    writeln!(src, "  v20 = {}", if int { format!("iconst.{ty} 0") } else { format!("fconst.{ty} 0x0") }).unwrap();
+    writeln!(src, "  v21 = iconst.i64 0").unwrap();
+    writeln!(src, "  jump block1({}, v20, v21)", init.join(", ")).unwrap();
+    let mut params: Vec<String> = ps.iter().map(|p| format!("{p}: {pty}")).collect();
+    params.push(format!("{acc}: {ty}"));
+    params.push(format!("{iv}: i64"));
+    writeln!(src, "block1({}):", params.join(", ")).unwrap();
+    writeln!(src, "  v22 = icmp ult {iv}, v0\n  brif v22, block2, block3").unwrap();
+    writeln!(src, "block2:").unwrap();
+    for s in &body {
+        writeln!(src, "  {s}").unwrap();
+    }
+    let mut largs: Vec<String> = next.iter().map(|x| x.1.clone()).collect();
+    largs.push(acc2);
+    largs.push(iv2);
+    writeln!(src, "  jump block1({})", largs.join(", ")).unwrap();
+    writeln!(src, "block3:").unwrap();
+    // Use every lane after the loop.
+    let mut r = acc.clone();
+    for p in &ps {
+        let x = if as_bits {
+            let v = g.v();
+            writeln!(src, "  {v} = bitcast.{ty} {p}").unwrap();
+            v
+        } else {
+            p.clone()
+        };
+        let v = g.v();
+        writeln!(src, "  {v} = {} {r}, {x}", if int { "bxor" } else { "fsub" }).unwrap();
+        r = v;
+    }
+    writeln!(src, "  return {r}\n}}").unwrap();
+    src
+}
+
+pub(crate) fn fuzz_slp(seeds: std::ops::Range<u64>) -> (usize, usize) {
+    let mut packed = 0;
+    let n = (seeds.end - seeds.start) as usize;
+    for seed in seeds {
+        let src = gen_slp_block(seed);
+        if check_program(seed, &src, &["slp", "dce"], &slp_cases(seed)) {
+            packed += 1;
+        }
+        let src = gen_slp_loop(seed);
+        let m = parse_module(&src).unwrap_or_else(|e| panic!("seed {seed}: parse: {e}\n{src}"));
+        verify_module(&m).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{src}"));
+        let mut t = m.clone();
+        let decls = t.decls.clone();
+        let cx = PassCtx { decls: &decls, level: OptLevel::O2 };
+        let changed = t.bodies.iter_mut().flatten().fold(false, |c, b| {
+            let r = run_pass("slp", b, &cx);
+            run_pass("dce", b, &cx);
+            forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("seed {seed}: slp loop: {e}\n{b}\n--- source:\n{src}"));
+            c | r
+        });
+        if changed {
+            packed += 1;
+        }
+        let id = m.decls.func_by_name("kern").unwrap();
+        let ty = m.decls.func(id).sig.params[1].ty;
+        for nn in [0i64, 1, 2, 5, 33] {
+            for x in [0.5f64, -3.0, f64::NAN, 1e200] {
+                let xv = match ty {
+                    Type::F64 => Val::f64(x),
+                    Type::F32 => Val::f32(x as f32),
+                    t => Val::new(t, x as i64 as u128),
+                };
+                let args = vec![Val::i64(nn), xv];
+                let a = run_outcome(&m, id, &args, 1_000_000);
+                let b = run_outcome(&t, id, &args, 4_000_000);
+                if let Err(e) = check_refines(&a, &b) {
+                    panic!("seed {seed}: kern({args:?}): {e}\n--- source:\n{src}\n--- after slp:\n{t}");
+                }
+            }
+        }
+    }
+    (packed, 2 * n)
+}
+
+#[test]
+fn fuzz_slp_kernels() {
+    let (p, n) = fuzz_slp(0..300);
+    assert!(p * 6 > n, "only {p} of {n} SLP programs packed");
+}
+
+#[test]
+#[ignore]
+fn fuzz_slp_long() {
+    let n: u64 = std::env::var("FORGE_FUZZ_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(5000);
+    let start: u64 = std::env::var("FORGE_FUZZ_START").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
+    let (p, n) = fuzz_slp(start..start + n);
+    eprintln!("packed {p} of {n} SLP programs");
+}

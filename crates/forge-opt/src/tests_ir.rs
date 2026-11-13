@@ -1528,3 +1528,293 @@ block3:
     let src = int_driver(kern, 3, "i64");
     check_vectorized(&src, &["load.v128", "viadd.i64x2"], &trip_offset_cases(500));
 }
+
+// ------------------------------------------------------------------- SLP
+
+/// `p[0..2] = a[0..2] * k + b[0..2]` (f64) as straight-line code, in two
+/// orders: grouped (all loads first) and interleaved (lane 0 stored before
+/// lane 1 is loaded, so the vector load moves above a store).
+fn slp_pair_src(interleaved: bool) -> String {
+    let body = if interleaved {
+        r#"
+  v10 = load.f64 v1
+  v11 = fmul v10, v3
+  v12 = load.f64 v2
+  v13 = fadd v11, v12
+  store v13, v0
+  v14 = load.f64 v1+8
+  v15 = fmul v14, v3
+  v16 = load.f64 v2+8
+  v17 = fadd v15, v16
+  store v17, v0+8"#
+    } else {
+        r#"
+  v10 = load.f64 v1
+  v14 = load.f64 v1+8
+  v12 = load.f64 v2
+  v16 = load.f64 v2+8
+  v11 = fmul v10, v3
+  v15 = fmul v14, v3
+  v13 = fadd v11, v12
+  v17 = fadd v15, v16
+  store v13, v0
+  store v17, v0+8"#
+    };
+    format!(
+        r#"
+decl @malloc(i64) -> i64 import
+
+func @kern(i64, i64, i64, f64) -> f64 local {{
+block0(v0: i64, v1: i64, v2: i64, v3: f64):{body}
+  v18 = fsub v13, v17
+  return v18
+}}
+
+func @drive(i64, i64, i64) -> f64 export {{
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 512
+  v4 = call @malloc(v3)
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = iconst.i64 3
+  v8 = iconst.i64 64
+  jump block1(v5)
+block1(v10: i64):
+  v11 = icmp ult v10, v8
+  brif v11, block2, block3
+block2:
+  v12 = ishl v10, v7
+  v13 = iadd v4, v12
+  v14 = imul v10, v10
+  v15 = utof.f64 v14
+  store v15, v13
+  v16 = iadd v10, v6
+  jump block1(v16)
+block3:
+  v20 = ishl v0, v7
+  v21 = iadd v4, v20
+  v22 = ishl v1, v7
+  v23 = iadd v4, v22
+  v24 = ishl v2, v7
+  v25 = iadd v4, v24
+  v26 = fconst.f64 0x3ff8000000000000
+  v27 = call @kern(v21, v23, v25, v26)
+  return v27
+}}
+"#
+    )
+}
+
+fn slp_offset_cases() -> Vec<Vec<Val>> {
+    let mut v = Vec::new();
+    for p in 0..6i64 {
+        for a in 0..6i64 {
+            for b in [0i64, 3, 10] {
+                v.push(vec![Val::i64(p + 10), Val::i64(a + 10), Val::i64(b + 10)]);
+            }
+        }
+    }
+    v.push(vec![Val::i64(1), Val::i64(20), Val::i64(40)]);
+    v
+}
+
+#[test]
+fn slp_store_pairs() {
+    for interleaved in [false, true] {
+        let src = slp_pair_src(interleaved);
+        let m = passes(&src, &["slp", "dce"]);
+        let t = text(&m, "kern");
+        if interleaved {
+            // The lane-1 load cannot move above the lane-0 store (may alias):
+            // stays scalar.
+            assert_not(&t, "vfmul");
+        } else {
+            assert_has(&t, "load.v128 v1");
+            assert_has(&t, "vfmul.f64x2");
+            assert_has(&t, "vfadd.f64x2");
+            assert_has(&t, "store v");
+            // The scalar results are still needed by the fsub: extracts.
+            assert_has(&t, "extractlane.f64x2");
+        }
+        check_all(&src, &m, "drive", &slp_offset_cases());
+        FORCE_VECTORIZE.store(true, std::sync::atomic::Ordering::Relaxed);
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut o = parse(&src);
+            optimize_module(&mut o, level);
+            verify_module(&o).unwrap_or_else(|e| panic!("{e}\n{o}"));
+            check_all(&src, &o, "drive", &slp_offset_cases());
+        }
+    }
+}
+
+#[test]
+fn slp_i32_quads_and_aliasing_store_between() {
+    // q[0..4] = (a[0..4] ^ 7) + c; a store to r[0] between the loads may
+    // alias a[2]: the vector load would move above it, so no packing when
+    // r is not provably distinct; runs check both outcomes.
+    let src = r#"
+decl @malloc(i64) -> i64 import
+
+func @kern(i64, i64, i64, i32) local {
+block0(v0: i64, v1: i64, v2: i64, v3: i32):
+  v4 = iconst.i32 7
+  v10 = load.i32 v1
+  v11 = load.i32 v1+4
+  v12 = load.i32 v1+8
+  v13 = load.i32 v1+12
+  v20 = bxor v10, v4
+  v21 = bxor v11, v4
+  v22 = bxor v12, v4
+  v23 = bxor v13, v4
+  v30 = iadd v20, v3
+  v31 = iadd v21, v3
+  v32 = iadd v22, v3
+  v33 = iadd v23, v3
+  store v30, v0
+  store v31, v0+4
+  store v32, v0+8
+  store v33, v0+12
+  return
+}
+
+func @kern2(i64, i64, i64, i32) local {
+block0(v0: i64, v1: i64, v2: i64, v3: i32):
+  v4 = iconst.i32 7
+  v10 = load.i32 v1
+  v11 = load.i32 v1+4
+  store v3, v2
+  v12 = load.i32 v1+8
+  v13 = load.i32 v1+12
+  v20 = bxor v10, v4
+  v21 = bxor v11, v4
+  v22 = bxor v12, v4
+  v23 = bxor v13, v4
+  store v20, v0
+  store v21, v0+4
+  store v22, v0+8
+  store v23, v0+12
+  return
+}
+
+func @drive(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 512
+  v4 = call @malloc(v3)
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = iconst.i64 2
+  v8 = iconst.i64 128
+  jump block1(v5)
+block1(v10: i64):
+  v11 = icmp ult v10, v8
+  brif v11, block2, block3
+block2:
+  v12 = ishl v10, v7
+  v13 = iadd v4, v12
+  v14 = imul v10, v10
+  v15 = trunc.i32 v14
+  store v15, v13
+  v16 = iadd v10, v6
+  jump block1(v16)
+block3:
+  v20 = ishl v0, v7
+  v21 = iadd v4, v20
+  v22 = ishl v1, v7
+  v23 = iadd v4, v22
+  v24 = ishl v2, v7
+  v25 = iadd v4, v24
+  v26 = iconst.i32 1000
+  call @kern(v21, v23, v25, v26)
+  call @kern2(v23, v25, v21, v26)
+  return v4
+}
+"#;
+    let m = passes(src, &["slp", "dce"]);
+    let t = text(&m, "kern");
+    assert_has(&t, "vbxor.i32x4");
+    assert_has(&t, "viadd.i32x4");
+    assert_has(&t, "splat.i32x4 v3");
+    assert_not(&t, "extractlane");
+    assert_not(&text(&m, "kern2"), "load.v128");
+    check_all(src, &m, "drive", &slp_offset_cases());
+}
+
+/// An n-body-like time loop whose state lives in loop-carried params:
+/// positions (x, y, z) as i64 bits, velocities as f64, one pairwise force.
+const SLP_LOOP: &str = r#"
+func @sim(i64, f64, f64, f64, f64) -> f64 export {
+block0(v0: i64, v1: f64, v2: f64, v3: f64, v4: f64):
+  v5 = iconst.i64 0
+  v6 = bitcast.i64 v1
+  v7 = bitcast.i64 v2
+  v8 = fconst.f64 0x3ff0000000000000
+  v9 = fconst.f64 0x0
+  jump block1(v5, v6, v7, v9, v3, v4, v8, v9)
+block1(v10: i64, v11: i64, v12: i64, v13: f64, v14: f64, v15: f64, v16: f64, v17: f64):
+  v18 = icmp ult v10, v0
+  brif v18, block2, block3
+block2:
+  v20 = fconst.f64 0x3f847ae147ae147b
+  v21 = bitcast.f64 v11
+  v22 = bitcast.f64 v12
+  v23 = fsub v21, v16
+  v24 = fsub v22, v17
+  v25 = fmul v23, v23
+  v26 = fmul v24, v24
+  v27 = fadd v25, v26
+  v28 = sqrt.f64 v27
+  v29 = fadd v28, v8
+  v30 = fdiv v20, v29
+  v31 = fmul v23, v30
+  v32 = fmul v24, v30
+  v33 = fsub v14, v31
+  v34 = fsub v15, v32
+  v35 = fmul v20, v33
+  v36 = fmul v20, v34
+  v37 = fadd v21, v35
+  v38 = fadd v22, v36
+  v39 = bitcast.i64 v37
+  v40 = bitcast.i64 v38
+  v41 = fadd v13, v29
+  v42 = iconst.i64 1
+  v43 = iadd v10, v42
+  jump block1(v43, v39, v40, v41, v33, v34, v16, v17)
+block3:
+  v50 = bitcast.f64 v11
+  v51 = fmul v50, v14
+  v52 = fadd v51, v13
+  v53 = bitcast.f64 v12
+  v54 = fadd v52, v53
+  v55 = fadd v54, v15
+  return v55
+}
+"#;
+
+#[test]
+fn slp_loop_carried_pairs() {
+    let m = passes(SLP_LOOP, &["slp", "dce"]);
+    let t = text(&m, "sim");
+    assert_has(&t, "v128");
+    assert_has(&t, "vfsub.f64x2");
+    assert_has(&t, "vreduce_fadd.f64x2");
+    assert_has(&t, "vfmul.f64x2");
+    // The scalar pairs (and their int<->float moves) are gone from the loop body.
+    let body = &t[t.find("block2:").unwrap()..t.find("block3:").unwrap()];
+    assert_eq!(count(body, "bitcast"), 0, "{t}");
+    assert_eq!(count(body, "extractlane"), 0, "{t}");
+    let mut cases = Vec::new();
+    for n in [0i64, 1, 2, 3, 10, 57] {
+        for (x, y) in [(1.0f64, 2.0f64), (-3.5, 0.25), (f64::NAN, 1.0), (0.0, -0.0), (1e300, -1e-300)] {
+            cases.push(vec![Val::i64(n), Val::f64(x), Val::f64(y), Val::f64(0.5), Val::f64(-1.5)]);
+        }
+    }
+    check_all(SLP_LOOP, &m, "sim", &cases);
+    FORCE_VECTORIZE.store(true, std::sync::atomic::Ordering::Relaxed);
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let mut o = parse(SLP_LOOP);
+        optimize_module(&mut o, level);
+        verify_module(&o).unwrap_or_else(|e| panic!("{e}\n{o}"));
+        assert_has(&text(&o, "sim"), "vreduce_fadd.f64x2");
+        check_all(SLP_LOOP, &o, "sim", &cases);
+    }
+}
