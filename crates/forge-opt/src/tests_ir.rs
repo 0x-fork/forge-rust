@@ -1946,3 +1946,35 @@ block2:
     assert_has(&t, "iconst.i64 30");
     check_runs(src, &m, &[("f", vec![forge_interp::Val::u64(3)]), ("f", vec![forge_interp::Val::u64(4)])]);
 }
+
+#[test]
+fn niche_discriminant_test_folds() {
+    // Option-like niche decoding: d = if tag - 2 <= 3 { tag - 1 } else { 0 };
+    // `d != 0` is just the range check.
+    let src = r#"
+func @f(i32) -> i8 export {
+block0(v0: i32):
+  v1 = iconst.i32 4294967294
+  v2 = iadd v0, v1
+  v3 = uext.i64 v2
+  v4 = iconst.i32 3
+  v5 = icmp ule v2, v4
+  v6 = iconst.i64 1
+  v7 = iadd v3, v6
+  v8 = iconst.i64 0
+  v9 = select v5, v7, v8
+  brif v9, block1, block2
+block1:
+  v10 = iconst.i8 1
+  return v10
+block2:
+  v11 = iconst.i8 0
+  return v11
+}
+"#;
+    let runs: Vec<(&str, Vec<forge_interp::Val>)> = [0u64, 1, 2, 5, 6, 0xffff_ffff].iter().map(|&k| ("f", vec![forge_interp::Val::new(forge_ir::Type::I32, k as u128)])).collect();
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "select");
+    assert_not(&t, "uext");
+}

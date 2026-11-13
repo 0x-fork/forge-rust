@@ -43,6 +43,17 @@ pub fn known_nonzero(f: &Function, v: Value) -> bool {
             | Some(InstData::TlsAddr { .. }) => true,
             Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) if d < 4 => go(f, arg, d + 1),
             Some(&InstData::Select { args: [a, b], .. }) if d < 4 => go(f, a, d + 1) && go(f, b, d + 1),
+            // x + k with k != 0 that cannot wrap (niche-encoded enum
+            // discriminants: `uext(tag - base) + 1`).
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) => {
+                let ty = f.value_type(v);
+                let full = mask(ty, u128::MAX);
+                let no_wrap = |x: Value, k: Value| {
+                    iconst_of(f, k).is_some_and(|(_, k)| k != 0 && crate::instcombine::umax_of(f, x, 0).checked_add(k).is_some_and(|s| s <= full))
+                };
+                no_wrap(a, b) || no_wrap(b, a)
+            }
+            Some(&InstData::Binary { op: BinaryOp::Bor, args: [a, b] }) if d < 4 => go(f, a, d + 1) || go(f, b, d + 1),
             _ => false,
         }
     }

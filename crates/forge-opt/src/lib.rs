@@ -182,6 +182,8 @@ pub(crate) struct Options {
     /// Only print functions whose name contains this (`FORGE_PRINT_FUNC`).
     pub print_func: Option<String>,
     pub time: bool,
+    /// Base inlining threshold at O2/O3 (`FORGE_INLINE_THRESHOLD`, tuning).
+    pub inline_threshold: Option<usize>,
     /// Run the vectorizers in the pipelines (default; `FORGE_VECTORIZE=0` disables).
     pub vectorize: bool,
 }
@@ -204,6 +206,7 @@ pub(crate) fn options() -> &'static Options {
             print_after: env("FORGE_PRINT_AFTER"),
             print_func: env("FORGE_PRINT_FUNC"),
             time: env("FORGE_OPT_TIME").is_some_and(|s| s != "0"),
+            inline_threshold: env("FORGE_INLINE_THRESHOLD").and_then(|s| s.parse().ok()),
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
         }
     })

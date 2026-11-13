@@ -396,6 +396,7 @@ fn should_inline(
         OptLevel::O2 => 45,
         OptLevel::O3 => 110,
     };
+    let base = crate::options().inline_threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
     let mut threshold = base;
     if d.inline == InlineHint::Hint {
         threshold *= 2;
