@@ -57,11 +57,12 @@ def main():
     ap.add_argument("--filter", default="")
     ap.add_argument("--plugin", default=str(ROOT / "target-plugin/release/librustc_codegen_forge.dylib"))
     ap.add_argument("--json", default="")
+    ap.add_argument("--dir", default=str(PROGRAMS), help="directory of single-file programs")
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
     rows = []
-    for src in sorted(PROGRAMS.glob("*.rs")):
+    for src in sorted(Path(args.dir).glob("*.rs")):
         name = src.stem
         if args.filter and args.filter not in name:
             continue

@@ -475,7 +475,10 @@ fn codegen_float_intrinsic<'tcx>(
     name: &str,
     args: &[Spanned<Operand<'tcx>>],
 ) -> Option<Value> {
-    const GENERIC: &[&str] = &["fabs", "exp", "exp2", "log", "log2", "log10", "sin", "cos"];
+    const GENERIC: &[&str] = &[
+        "fabs", "exp", "exp2", "log", "log2", "log10", "sin", "cos", "sqrt", "powi", "powf", "fma", "fmuladd", "floor",
+        "ceil", "trunc", "round_ties_even", "round",
+    ];
     let (base, ty) = if GENERIC.contains(&name) {
         let l = codegen_operand(fx, &args[0].node).layout();
         let t = match l.backend_repr {
@@ -543,7 +546,7 @@ fn codegen_float_intrinsic<'tcx>(
             let n = if f32 { "__powisf2" } else { "__powidf2" };
             fx.lib_call(n, &[ty, Type::I32], &[ty], &[a, b])[0]
         }
-        "pow" => libcall(fx, "powf", "pow", 2),
+        "pow" | "powf" => libcall(fx, "powf", "pow", 2),
         "fma" | "fmuladd" => libcall(fx, "fmaf", "fma", 3),
         "exp" => libcall(fx, "expf", "exp", 1),
         "exp2" => libcall(fx, "exp2f", "exp2", 1),
