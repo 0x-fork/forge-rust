@@ -1,0 +1,639 @@
+//! Module optimization driver: bottom-up inlining over the call graph plus
+//! the per-function pipeline, scheduled in parallel.
+//!
+//! * Call graph from direct `call`s; SCCs (Tarjan). Edges inside an SCC
+//!   (recursion) are never inlined.
+//! * A function is processed once all its callees in other SCCs are final:
+//!   cheap pre-cleanup, inline call sites by cost model, then the full
+//!   per-function pipeline. Independent functions run on worker threads
+//!   (dependency-counting scheduler), so the only serialization is along
+//!   call chains.
+//! * Cost model on the callee's *optimized* body: `InlineHint::Always`
+//!   always (unless recursive), `Never` never; skip cold/noreturn callees and
+//!   call sites in cold blocks; threshold per level, doubled for `Hint`,
+//!   raised for single-call-site local functions and calls inside loops;
+//!   caller growth is capped.
+//! * Afterwards, `Local` functions with no remaining references (calls,
+//!   `symbol_addr`, data relocations) have their bodies removed.
+
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Instant;
+
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use forge_ir::*;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use crate::{OptLevel, PassCtx, run_passes};
+
+/// Inlining cost of a function body (roughly: machine instructions added).
+pub fn inline_cost(f: &Function) -> usize {
+    let mut c = 0;
+    for (_, i) in f.layout_insts() {
+        c += match f.inst(i) {
+            InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } => 0,
+            InstData::Call { args, .. } => 2 + args.len() / 2,
+            InstData::CallIndirect { args, .. } => 3 + args.len() / 2,
+            InstData::Switch { table, .. } => 2 + f.switches[table.index()].cases.len() / 2,
+            _ => 1,
+        };
+    }
+    c
+}
+
+struct ModInfo {
+    scc: Vec<u32>,
+    call_sites: Vec<u32>,
+    addr_taken: BitSet,
+}
+
+struct Done {
+    body: Function,
+    cost: usize,
+}
+
+fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
+    f.layout_insts().filter_map(move |(_, i)| match f.inst(i) {
+        InstData::Call { callee, .. } => Some(*callee),
+        _ => None,
+    })
+}
+
+/// Tarjan's SCC algorithm (iterative). Returns the SCC id of each node.
+fn sccs(n: usize, succ: &[Vec<FuncId>]) -> Vec<u32> {
+    let mut index = vec![u32::MAX; n];
+    let mut low = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut comp = vec![u32::MAX; n];
+    let mut next_index = 0u32;
+    let mut next_comp = 0u32;
+    let mut call: Vec<(usize, usize)> = Vec::new();
+    for root in 0..n {
+        if index[root] != u32::MAX {
+            continue;
+        }
+        call.push((root, 0));
+        while let Some(&mut (v, ref mut ei)) = call.last_mut() {
+            if *ei == 0 && index[v] == u32::MAX {
+                index[v] = next_index;
+                low[v] = next_index;
+                next_index += 1;
+                stack.push(v);
+                on_stack[v] = true;
+            }
+            if *ei < succ[v].len() {
+                let w = succ[v][*ei].index();
+                *ei += 1;
+                if index[w] == u32::MAX {
+                    call.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            // Done with v.
+            call.pop();
+            if let Some(&(p, _)) = call.last() {
+                low[p] = low[p].min(low[v]);
+            }
+            if low[v] == index[v] {
+                loop {
+                    let w = stack.pop().unwrap();
+                    on_stack[w] = false;
+                    comp[w] = next_comp;
+                    if w == v {
+                        break;
+                    }
+                }
+                next_comp += 1;
+            }
+        }
+    }
+    comp
+}
+
+pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
+    let nf = m.decls.funcs.len();
+    m.bodies.resize_with(nf, || None);
+    let decls = &m.decls;
+
+    // Call graph.
+    let mut succ: Vec<Vec<FuncId>> = vec![Vec::new(); nf];
+    let mut call_sites = vec![0u32; nf];
+    let mut addr_taken = BitSet::new(nf);
+    for (id, f) in m.bodies.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (i, b))) {
+        for (_, i) in f.layout_insts() {
+            match f.inst(i) {
+                InstData::Call { callee, .. } => {
+                    call_sites[callee.index()] += 1;
+                    if m.bodies[callee.index()].is_some() && !succ[id].contains(callee) {
+                        succ[id].push(*callee);
+                    }
+                }
+                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
+                    addr_taken.insert(g.index());
+                }
+                _ => {}
+            }
+        }
+    }
+    for d in &decls.datas {
+        for r in &d.relocs {
+            if let Symbol::Func(g) = r.target {
+                addr_taken.insert(g.index());
+            }
+        }
+    }
+    let scc = sccs(nf, &succ);
+    let info = ModInfo { scc, call_sites, addr_taken };
+
+    // Dependencies: callees in other SCCs.
+    let mut deps = vec![0u32; nf];
+    let mut rdeps: Vec<Vec<FuncId>> = vec![Vec::new(); nf];
+    for f in 0..nf {
+        for &g in &succ[f] {
+            if info.scc[g.index()] != info.scc[f] {
+                deps[f] += 1;
+                rdeps[g.index()].push(FuncId::new(f));
+            }
+        }
+    }
+    let todo: Vec<FuncId> = (0..nf).filter(|&i| m.bodies[i].is_some()).map(FuncId::new).collect();
+    let total_size: usize = m.bodies.iter().flatten().map(|b| b.insts.len()).sum();
+
+    let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
+    let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
+
+    let process = |fid: FuncId| {
+        let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
+        let cx = PassCtx { decls, level };
+        devirtualize(&mut body, decls);
+        let t0 = Instant::now();
+        let inlined = inline_into(&mut body, fid, decls, &info, &done, level);
+        crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") {
+            eprintln!("; after inline\n{}", forge_ir::print::function_to_string(&body, Some(decls)));
+        }
+        let _ = inlined;
+        run_passes(crate::pipeline_early(level), &mut body, &cx);
+        let cost = inline_cost(&body);
+        let _ = done[fid.index()].set(Done { body, cost });
+    };
+
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
+    if threads <= 1 || total_size < 20_000 {
+        // Sequential: process in dependency order.
+        let mut deps = deps;
+        let mut q: VecDeque<FuncId> = todo.iter().copied().filter(|f| deps[f.index()] == 0).collect();
+        while let Some(f) = q.pop_front() {
+            process(f);
+            for &c in &rdeps[f.index()] {
+                deps[c.index()] -= 1;
+                if deps[c.index()] == 0 {
+                    q.push_back(c);
+                }
+            }
+        }
+    } else {
+        struct Sched {
+            ready: VecDeque<FuncId>,
+            deps: Vec<u32>,
+            remaining: usize,
+        }
+        let ready: VecDeque<FuncId> = todo.iter().copied().filter(|f| deps[f.index()] == 0).collect();
+        let sched = Mutex::new(Sched { ready, deps, remaining: todo.len() });
+        let cv = Condvar::new();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let f = {
+                            let mut g = sched.lock().unwrap();
+                            loop {
+                                if let Some(f) = g.ready.pop_front() {
+                                    break Some(f);
+                                }
+                                if g.remaining == 0 {
+                                    break None;
+                                }
+                                g = cv.wait(g).unwrap();
+                            }
+                        };
+                        let Some(f) = f else { break };
+                        process(f);
+                        let mut g = sched.lock().unwrap();
+                        g.remaining -= 1;
+                        for &c in &rdeps[f.index()] {
+                            g.deps[c.index()] -= 1;
+                            if g.deps[c.index()] == 0 {
+                                g.ready.push_back(c);
+                            }
+                        }
+                        cv.notify_all();
+                    }
+                });
+            }
+        });
+    }
+
+    for (i, d) in done.into_iter().enumerate() {
+        if let Some(d) = d.into_inner() {
+            m.bodies[i] = Some(d.body);
+        }
+    }
+    remove_dead_functions(m);
+    // Phase 2: the rest of the pipeline on the surviving functions.
+    let late = crate::pipeline_late(level);
+    let decls = &m.decls;
+    let mut bodies: Vec<&mut Function> = m.bodies.iter_mut().flatten().collect();
+    let total: usize = bodies.iter().map(|b| b.insts.len()).sum();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(bodies.len() / 4 + 1);
+    let cx = PassCtx { decls, level };
+    if threads <= 1 || total < 20_000 {
+        for b in bodies {
+            run_passes(late, b, &cx);
+        }
+    } else {
+        // Largest first for load balance; workers pull from a shared index.
+        bodies.sort_by_key(|b| std::cmp::Reverse(b.insts.len()));
+        let slots: Vec<Mutex<Option<&mut Function>>> = bodies.into_iter().map(|b| Mutex::new(Some(b))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(slot) = slots.get(i) else { break };
+                        let f = slot.lock().unwrap().take().unwrap();
+                        run_passes(late, f, &cx);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// `call_indirect` of `symbol_addr @f` with a matching signature becomes a
+/// direct call (so it can be inlined).
+pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        for k in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            if let InstData::CallIndirect { sig, callee, args } = *f.inst(i) {
+                if let Some(&InstData::SymbolAddr { sym: Symbol::Func(g), offset: 0 }) = f.value_inst_data(callee) {
+                    if g.index() < decls.funcs.len() && decls.func(g).sig == f.sigs[sig.index()] {
+                        f.insts[i.index()] = InstData::Call { callee: g, args };
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_cold_block(f: &Function, b: Block, decls: &ModuleDecls) -> bool {
+    if f.blocks[b.index()].cold {
+        return true;
+    }
+    let insts = f.block_insts(b);
+    match insts.last().map(|&i| f.inst(i)) {
+        Some(InstData::Trap { .. }) => return true,
+        _ => {}
+    }
+    insts.iter().any(|&i| match f.inst(i) {
+        InstData::Call { callee, .. } => {
+            let d = decls.func(*callee);
+            d.noreturn || d.cold
+        }
+        _ => false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_inline(
+    caller: FuncId,
+    callee: FuncId,
+    decls: &ModuleDecls,
+    info: &ModInfo,
+    done: &[OnceLock<Done>],
+    level: OptLevel,
+    cold_site: bool,
+    loop_depth: u32,
+    nconst_args: usize,
+) -> Option<usize> {
+    if callee == caller || info.scc[callee.index()] == info.scc[caller.index()] {
+        return None;
+    }
+    let d = decls.func(callee);
+    let cd = done.get(callee.index())?.get()?;
+    if d.inline == InlineHint::Never || cd.body.sig.variadic_from.is_some() || cd.body.sig != d.sig {
+        return None;
+    }
+    if cd.body.entry_block().is_none() {
+        return None;
+    }
+    if d.inline == InlineHint::Always {
+        return Some(cd.cost);
+    }
+    if cold_site || d.cold || d.noreturn {
+        return None;
+    }
+    let base = match level {
+        OptLevel::O0 => return None,
+        OptLevel::O1 => 6,
+        OptLevel::O2 => 45,
+        OptLevel::O3 => 110,
+    };
+    let mut threshold = base;
+    if d.inline == InlineHint::Hint {
+        threshold *= 2;
+    }
+    let single_site = d.linkage == Linkage::Local
+        && info.call_sites[callee.index()] == 1
+        && !info.addr_taken.contains(callee.index());
+    if single_site {
+        threshold = threshold.max(match level {
+            OptLevel::O1 => 40,
+            _ => 1000,
+        });
+    }
+    if loop_depth > 0 {
+        threshold += threshold / 2;
+    }
+    threshold += 4 * nconst_args;
+    (cd.cost <= threshold).then_some(cd.cost)
+}
+
+/// Inlines the profitable direct calls of `f`. Returns true if anything was inlined.
+fn inline_into(
+    f: &mut Function,
+    fid: FuncId,
+    decls: &ModuleDecls,
+    info: &ModInfo,
+    done: &[OnceLock<Done>],
+    level: OptLevel,
+) -> bool {
+    // Quick exit: no call has an inlinable callee.
+    let any = direct_callees(f).any(|g| {
+        info.scc[g.index()] != info.scc[fid.index()] && done.get(g.index()).is_some_and(|d| d.get().is_some())
+    });
+    if !any {
+        return false;
+    }
+    let orig_size = crate::inline::inline_cost(f).max(1);
+    let max_size = (orig_size * 4).max(orig_size + 3000).min(60_000);
+    let mut size = orig_size;
+
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let li = LoopInfo::compute(f, &cfg, &dt);
+    let mut depth: Vec<u32> = (0..f.blocks.len()).map(|b| li.loop_depth(Block::new(b))).collect();
+
+    let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
+    let mut work: Vec<Block> = f.layout.iter().rev().copied().collect();
+    let mut changed = false;
+    let mut count = 0usize;
+    while let Some(b) = work.pop() {
+        let cold = is_cold_block(f, b, decls);
+        let mut pick = None;
+        for (pos, &i) in f.block_insts(b).iter().enumerate() {
+            if let InstData::Call { callee, args } = *f.inst(i) {
+                let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
+                let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
+                if let Some(cost) = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst) {
+                    let always = decls.func(callee).inline == InlineHint::Always;
+                    if size + cost <= max_size || (always && size + cost <= 200_000) {
+                        pick = Some((pos, i, callee, cost));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((pos, call, callee, cost)) = pick else { continue };
+        let body = &done[callee.index()].get().unwrap().body;
+        let (mut blocks, cont) = inline_call(f, b, pos, call, body);
+        size += cost;
+        count += 1;
+        let d = depth.get(b.index()).copied().unwrap_or(0);
+        depth.resize(f.blocks.len(), d);
+        for &nb in blocks.iter() {
+            depth[nb.index()] = d;
+        }
+        depth[cont.index()] = d;
+        blocks.push(cont);
+        after.entry(b).or_default().extend(blocks);
+        work.push(cont);
+        changed = true;
+        if count > 10_000 {
+            break;
+        }
+    }
+    if changed {
+        // Rebuild the layout: inlined blocks follow their call site.
+        let mut layout = Vec::with_capacity(f.blocks.len());
+        let mut stack: Vec<Block> = Vec::new();
+        for &b in f.layout.iter() {
+            stack.push(b);
+            while let Some(x) = stack.pop() {
+                layout.push(x);
+                if let Some(list) = after.get(&x) {
+                    for &y in list.iter().rev() {
+                        stack.push(y);
+                    }
+                }
+            }
+        }
+        f.layout = layout;
+    }
+    changed
+}
+
+/// Inlines `callee` at `call` (the `pos`-th instruction of `b`). Returns the
+/// cloned blocks (in callee layout order) and the continuation block.
+pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &Function) -> (SmallVec<[Block; 4]>, Block) {
+    let InstData::Call { args, .. } = *f.inst(call) else { unreachable!() };
+    let args: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
+    let cold = f.blocks[b.index()].cold;
+
+    // Split the block after the call.
+    let tail = f.blocks[b.index()].insts.split_off(pos + 1);
+    let popped = f.blocks[b.index()].insts.pop();
+    debug_assert_eq!(popped, Some(call));
+    let cont = f.create_block();
+    f.blocks[cont.index()].insts = tail;
+    f.blocks[cont.index()].cold = cold;
+    // The call results become the continuation's params (no aliases needed;
+    // the call instruction is dropped).
+    let results: SmallVec<[Value; 2]> = f.inst_results(call).collect();
+    for (k, r) in results.into_iter().enumerate() {
+        f.values[r.index()].def = ValueDef::Param(cont, k as u16);
+        f.blocks[cont.index()].params.push(r);
+    }
+
+    // Clone the callee.
+    let mut bmap = vec![Block::INVALID; callee.blocks.len()];
+    let mut blocks: SmallVec<[Block; 4]> = SmallVec::new();
+    for &cb in &callee.layout {
+        let nb = f.create_block();
+        f.blocks[nb.index()].cold = cold || callee.blocks[cb.index()].cold;
+        bmap[cb.index()] = nb;
+        blocks.push(nb);
+    }
+    let mut vmap = vec![Value::INVALID; callee.values.len()];
+    let centry = callee.layout[0];
+    for (&p, &a) in callee.block_params(centry).iter().zip(&args) {
+        vmap[p.index()] = a;
+    }
+    for &cb in &callee.layout[1..] {
+        for &p in callee.block_params(cb) {
+            vmap[p.index()] = f.append_block_param(bmap[cb.index()], callee.value_type(p));
+        }
+    }
+    let smap: Vec<StackSlot> = callee.slots.iter().map(|s| f.create_stack_slot(s.size, s.align)).collect();
+    let sigmap: Vec<SigRef> = callee.sigs.iter().map(|s| f.import_signature(s.clone())).collect();
+    // Pass 1: create instructions and map results.
+    let mut pairs: Vec<(Inst, Inst)> = Vec::with_capacity(callee.insts.len());
+    for &cb in &callee.layout {
+        let nb = bmap[cb.index()];
+        for &ci in callee.block_insts(cb) {
+            let tys: SmallVec<[Type; 2]> = callee.inst_results(ci).map(|v| callee.value_type(v)).collect();
+            let ni = f.make_inst(InstData::Trap { code: TrapCode(0) }, &tys);
+            for (k, r) in callee.inst_results(ci).enumerate() {
+                vmap[r.index()] = f.result(ni, k);
+            }
+            f.append_inst(nb, ni);
+            pairs.push((ci, ni));
+        }
+    }
+    // Pass 2: remap operands.
+    let mv = |v: Value| -> Value {
+        let r = vmap[callee.resolve(v).index()];
+        debug_assert!(r.is_valid(), "inline: unmapped value {v} in {}", callee.name);
+        r
+    };
+    let mut buf: SmallVec<[Value; 8]> = SmallVec::new();
+    for (ci, ni) in pairs {
+        let list = |f: &mut Function, l: ValueList, buf: &mut SmallVec<[Value; 8]>| -> ValueList {
+            buf.clear();
+            buf.extend(callee.list(l).iter().map(|&v| mv(v)));
+            f.make_list(buf)
+        };
+        let d = match *callee.inst(ci) {
+            InstData::Call { callee: g, args } => InstData::Call { callee: g, args: list(f, args, &mut buf) },
+            InstData::CallIndirect { sig, callee: c, args } => {
+                InstData::CallIndirect { sig: sigmap[sig.index()], callee: mv(c), args: list(f, args, &mut buf) }
+            }
+            InstData::Jump { dest } => {
+                InstData::Jump { dest: BlockCall { block: bmap[dest.block.index()], args: list(f, dest.args, &mut buf) } }
+            }
+            InstData::Brif { cond, then_dest, else_dest } => InstData::Brif {
+                cond: mv(cond),
+                then_dest: BlockCall { block: bmap[then_dest.block.index()], args: list(f, then_dest.args, &mut buf) },
+                else_dest: BlockCall { block: bmap[else_dest.block.index()], args: list(f, else_dest.args, &mut buf) },
+            },
+            InstData::Switch { arg, table } => {
+                let t = &callee.switches[table.index()];
+                let mut cases = Vec::with_capacity(t.cases.len());
+                for &(v, bc) in &t.cases {
+                    cases.push((v, BlockCall { block: bmap[bc.block.index()], args: list(f, bc.args, &mut buf) }));
+                }
+                let default = BlockCall { block: bmap[t.default.block.index()], args: list(f, t.default.args, &mut buf) };
+                let table = f.create_switch(SwitchData { cases, default });
+                InstData::Switch { arg: mv(arg), table }
+            }
+            InstData::Return { args } => {
+                InstData::Jump { dest: BlockCall { block: cont, args: list(f, args, &mut buf) } }
+            }
+            InstData::StackAddr { slot, offset } => InstData::StackAddr { slot: smap[slot.index()], offset },
+            mut d => {
+                remap_fixed(&mut d, &mv);
+                d
+            }
+        };
+        f.insts[ni.index()] = d;
+    }
+    // Enter the inlined body.
+    let entry_call = f.block_call(bmap[centry.index()], &[]);
+    let j = f.make_inst(InstData::Jump { dest: entry_call }, &[]);
+    f.append_inst(b, j);
+    (blocks, cont)
+}
+
+fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
+    match d {
+        InstData::Unary { arg, .. } => *arg = mv(*arg),
+        InstData::Binary { args, .. }
+        | InstData::Overflow { args, .. }
+        | InstData::Icmp { args, .. }
+        | InstData::Fcmp { args, .. } => {
+            args[0] = mv(args[0]);
+            args[1] = mv(args[1]);
+        }
+        InstData::Select { cond, args } => {
+            *cond = mv(*cond);
+            args[0] = mv(args[0]);
+            args[1] = mv(args[1]);
+        }
+        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => *addr = mv(*addr),
+        InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
+            *value = mv(*value);
+            *addr = mv(*addr);
+        }
+        InstData::AtomicRmw { addr, value, .. } => {
+            *addr = mv(*addr);
+            *value = mv(*value);
+        }
+        InstData::AtomicCas { addr, expected, replacement, .. } => {
+            *addr = mv(*addr);
+            *expected = mv(*expected);
+            *replacement = mv(*replacement);
+        }
+        InstData::MemOp { args, .. } => {
+            for a in args.iter_mut() {
+                *a = mv(*a);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Removes the bodies of local functions that are no longer referenced.
+pub fn remove_dead_functions(m: &mut Module) {
+    let nf = m.decls.funcs.len();
+    let mut refs = vec![0u32; nf];
+    let refs_of = |f: &Function| -> Vec<FuncId> {
+        f.layout_insts()
+            .filter_map(|(_, i)| match f.inst(i) {
+                InstData::Call { callee, .. } => Some(*callee),
+                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => Some(*g),
+                _ => None,
+            })
+            .collect()
+    };
+    for b in m.bodies.iter().flatten() {
+        for g in refs_of(b) {
+            refs[g.index()] += 1;
+        }
+    }
+    for d in &m.decls.datas {
+        for r in &d.relocs {
+            if let Symbol::Func(g) = r.target {
+                refs[g.index()] += 1;
+            }
+        }
+    }
+    let removable = |m: &Module, i: usize| m.decls.funcs[i].linkage == Linkage::Local && m.bodies[i].is_some();
+    let mut work: Vec<usize> = (0..nf).filter(|&i| refs[i] == 0 && removable(m, i)).collect();
+    while let Some(i) = work.pop() {
+        let Some(body) = m.bodies[i].take() else { continue };
+        for g in refs_of(&body) {
+            refs[g.index()] -= 1;
+            if refs[g.index()] == 0 && removable(m, g.index()) {
+                work.push(g.index());
+            }
+        }
+    }
+}

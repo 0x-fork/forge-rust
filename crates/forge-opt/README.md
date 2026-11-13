@@ -1,0 +1,152 @@
+# forge-opt
+
+Target-independent optimizer for Forge IR. Two entry points (the contract
+used by `forge` and `rustc_codegen_forge`):
+
+* `optimize_module(&mut Module, OptLevel)`: bottom-up inlining over the call
+  graph, the per-function pipeline on every function (in parallel), then
+  removal of unreferenced `Local` functions.
+* `optimize_function(&mut Function, &ModuleDecls, OptLevel)`: the
+  per-function pipeline only (no inlining).
+
+Every pass keeps the IR verifier-clean. Every pass is near-linear in the
+function size (no O(n²) on blocks/instructions; dominator-scoped tables,
+worklists, bitsets, bounded searches).
+
+## Pipelines
+
+The per-function pipeline is split in two phases. `optimize_module` runs the
+early phase on every function bottom-up (callees first) before the function
+is inlined anywhere, removes the local functions that became unreferenced,
+then runs the late phase in parallel on the survivors only (inlined-away
+callees never pay for it). `optimize_function` runs both phases.
+
+| level | inlining | early phase | late phase |
+|---|---|---|---|
+| O0 | none (identity) | – | – |
+| O1 | `alwaysinline`, tiny callees (cost ≤ 6), single-call-site local callees (cost ≤ 40) | `cfg_simplify sroa instcombine cse dce cfg_simplify` | `layout compact` |
+| O2 | threshold 45 (×2 `inlinehint`, ≥1000 for single-call-site local, +50% in loops, +4 per constant argument) | `cfg_simplify sroa instcombine cse dce jump_thread cfg_simplify compact` | `licm instcombine cse dse ifconv dce cfg_simplify instcombine dce cfg_simplify layout compact` |
+| O3 | as O2, threshold 110 | as O2 | `licm unroll cfg_simplify sroa instcombine cse dse ifconv dce cfg_simplify instcombine cse dce cfg_simplify layout compact` |
+
+Before inlining, `call_indirect` of a known function is devirtualized. A pass
+that already ran without changing anything is skipped if nothing changed
+since (passes are deterministic, so this is exact).
+
+## Module driver and inliner (`inline.rs`)
+
+* Call graph from direct `call`s, SCCs with Tarjan. Calls inside an SCC
+  (recursion) are never inlined.
+* Scheduling: a function is processed once all its callees in other SCCs
+  are final. Worker threads pull ready functions from a queue
+  (dependency counting), so independent functions (and whole independent
+  sub-graphs) run in parallel; only call chains serialize. Small modules
+  (< 20k instructions) run on the calling thread.
+* Per function: devirtualize, inline, early phase. The callee cost is
+  measured on its early-phase body (constants, jumps, returns are free;
+  calls cost 2 + args/2).
+* Never inlined: `noinline`, variadic, signature mismatch, recursion.
+  Skipped unless `alwaysinline`: `cold` or `noreturn` callees, call sites in
+  cold blocks (flagged cold, ending in `trap`, or calling cold/noreturn).
+* Growth cap per caller: max(4 × original, original + 3000), at most 60k
+  (`alwaysinline` up to 200k).
+* Cloning remaps values, blocks, stack slots, signatures and switch tables;
+  `return` becomes a jump to a continuation block whose params are the call
+  results; inlined blocks are laid out right after the call site.
+* Afterwards `Local` functions with no remaining references (direct calls,
+  `symbol_addr`, data relocations) get their body removed (`bodies[id] =
+  None`, declaration kept).
+
+## Passes
+
+| name | what it does | guarantees / limits |
+|---|---|---|
+| `cfg_simplify` | folds constant `brif`/`switch`; drops impossible or default-equivalent switch cases; 1-case switch → `brif`; removes unreachable blocks; threads edges through empty forwarding blocks; duplicates `return`/`trap`-only blocks into jump predecessors; merges a block into its single jump predecessor; removes trivial block params (all incoming args identical) | forwarding blocks whose params are used elsewhere are not threaded; bounded outer loop (6) |
+| `sroa` | promotes stack slots to SSA (see below) | bails on any escaping use |
+| `instcombine` | constant folding of every op (exact IR semantics: wrapping, masked shifts, saturating float→int, NaN payloads preserved); identities (x+0, x*1, x*0, x&0, x\|-1, x^x, x-x, double neg/not, ext-of-ext, trunc-of-ext, icmp x,x, select with equal/constant arms, bool ops on 0/1); canonicalization (constants right for integer commutative ops, `isub x,c` → `iadd x,-c`, icmp constants right); reassociation of constant chains (add/mul/and/or/xor/shl/shr); strength reduction (mul by 2^k → shl; udiv/urem by 2^k → shr/and; sdiv/srem by ±2^k → shift sequence; udiv/urem/sdiv/srem by other constants → `umulhi`/`smulhi` magic numbers, i8/i16 widened to i32; udiv by c > 2^(n-1) → compare); range facts (upper bounds through and/urem/ushr/uext/umin/…) fold `icmp`s such as masked-index bounds checks; constant offsets folded into load/store offsets and `stack_addr`/`symbol_addr`; loads from defined read-only data fold to constants (or `symbol_addr` for relocated words); `call_indirect` of a known function → `call`; `switch` on `select c, k1, k2` / 0-1 values → `brif`, on `uext` → narrower switch; `(x+k)*n - x*n` → `k*n` (also for shifts: slice lengths of `&v[i*n..(i+1)*n]`); `bxor (icmp), 1` → inverted compare; `brif` on `icmp ne x,0` / `uext` / select-of-constants simplified; memcpy/memmove/memset of constant length ≤ 64 between non-stack pointers → loads/stores | float algebra limited to constant folding (bit-exact); `sdiv MIN,-1` and division by zero never folded; float operands are never swapped |
+| `cse` | dominator-tree scoped CSE of pure instructions (commutative/`icmp` normalized); dominating-branch facts: a block entered only through one edge of `brif c` knows `c` and the `icmp` relation behind it, so implied `icmp`s fold (e.g. `i < len` re-checked inside `if i < len`, and the bounds check in `for i in 0..len { a[i] }`), and `brif`/`select` on known conditions fold; load forwarding from dominating stores/loads (same base, offset, size; int/float punning via `bitcast`) | memory facts flow from the immediate dominator only if it is the single predecessor or no block on any path between them writes memory (bounded 32-block search); `readonly` facts always flow; volatile accesses never forwarded; at most 48 live memory facts |
+| `dce` | aggressive DCE from side-effect roots; removes dead instructions and dead block params (including dead loop-carried cycles) | loads, divisions and `tls_addr` are removable when unused |
+| `dse` | stores/memops into never-read non-escaping slots; stores overwritten later in the same block with no possible read in between; stores to non-escaping slots not read before a `return`/`trap` | calls, atomics and fences block elimination of non-local stores (they may read memory or not return) |
+| `licm` | creates preheaders, hoists (innermost loops first) pure loop-invariant instructions, division by constants other than 0/−1, and `readonly`+`notrap` loads | constants are copied, not moved; never hoists stores, calls, plain loads, possibly trapping divisions |
+| `jump_thread` | threads predecessors whose arguments make the block's branch condition constant straight to the known successor (inlined `Option`-returning `next()` followed by `match`) | only blocks with ≤4 pure instructions used locally, not loop headers; params used later are re-plumbed through new params of the (single-predecessor) successor; 32 rounds max |
+| `ifconv` | small diamonds/triangles (≤3 pure instructions per side, ≤3 differing values) and `brif c, j(a), j(b)` → `select`; also both-sides-return diamonds | side blocks must have a single predecessor and not be cold |
+| `unroll` | (O3) full unrolling of innermost loops with a single exit at the header, an induction param starting at a constant, constant step on every back edge, compared to a constant; trip count by simulation | ≤16 trips and ≤160 instructions total (O3) |
+| `layout` | derives cold blocks (flag, `trap`, cold/noreturn calls, all-successors-cold) and writes the flag back; reverse post-order with the `then` successor placed right after its branch; cold blocks last | entry stays first |
+| `compact` | renumbers blocks/values/instructions densely in layout order; drops dead instructions, aliases, unused pool entries, stack slots, signatures and switch tables | run last |
+
+### SROA / mem2reg (`sroa.rs`)
+
+A slot is promoted when every use of its address (through `stack_addr` +
+constant `iadd`/`isub` chains) is the address of a non-volatile load or store
+(not the stored value), or an operand of a memcpy/memmove/memset with a
+constant length ≤ 128. If the address does escape (passed to a call, stored,
+used as a block argument, ...), the blocks reachable from the escaping uses
+keep memory semantics and everything else is still promoted: on every edge
+entering that escaped region the promoted fields are stored back to the slot.
+This keeps accumulators in registers when their address is only taken after
+the loop (`let mut sum = 0; for .. { sum += x } println!("{}", sum)`). Such memory operations are first expanded into
+loads/stores chunked along the field boundaries of the slots involved.
+Accesses are partitioned into fields: identical `(offset, size)` accesses
+form one field (int/float punning via `bitcast`); overlapping accesses of
+different sizes form one integer field of ≤ 8 bytes accessed with
+shift/trunc/mask (little-endian). Each field becomes an SSA variable: block
+params are placed on the iterated dominance frontier of its stores, pruned by
+liveness, and loads are renamed in one dominator-tree walk. Reads of
+never-written bytes yield zero. Out-of-bounds accesses leave the slot alone.
+
+### Alias rules (`alias.rs`)
+
+Addresses are decomposed into `base + constant offset` (through `iadd`/`isub`
+with constants and the offsets of `stack_addr`/`symbol_addr`/`tls_addr`;
+chains longer than 64 are "unknown" and alias everything).
+
+* Two distinct stack slots never alias. Two distinct symbols never alias. A
+  stack slot never aliases a symbol or TLS object.
+* A slot whose address does not escape (only used as a load/store/memop
+  address, possibly via constant offsets) aliases nothing but accesses to the
+  same slot, and calls/atomics/fences cannot touch it.
+* Same base: aliasing iff the constant byte ranges overlap.
+* Everything else (different SSA pointer values, symbol vs. pointer value,
+  escaped slot vs. pointer value) may alias.
+* Memory marked `readonly` is never written while the function runs.
+
+## Debugging
+
+Environment variables (read once):
+
+* `FORGE_VERIFY_EACH_PASS=1`: verify after every pass, panic naming the pass
+  and printing the function.
+* `FORGE_OPT_DISABLE=licm,dse`: skip passes (bisecting miscompiles).
+* `FORGE_PRINT_AFTER=pass` (or `all`, or `inline`): print the function after a pass.
+* With `FORGE_VERIFY_EACH_PASS=1` the pass manager also checks the invariant
+  that no placed instruction keeps an aliased operand.
+* `FORGE_OPT_TIME=1`: per-pass timings at the end of `optimize_module`.
+
+Examples (all `cargo run --release -p forge-opt --example <name> -- ...`):
+
+* `fuzzone <seed> <O1|O2|O3|pass,pass,...> [func]`: generated program
+  before/after plus interpreter outcomes.
+* `optfile <file.fir> [O1|O2|O3]`: optimize an IR text file.
+* `realir <dump.log> [O2] [name-filter]`: optimize modules dumped by
+  `FORGE_DUMP_MODULE=1 FORGE_OPT=0 rustc -Zcodegen-backend=...` and print
+  statistics / chosen functions (`REPS=n` repeats for profiling).
+* `runir <file.fir> <func> ty:val...`: run a function in the interpreter.
+* `bench [funcs] [stmts]`: throughput on a large generated module.
+* `optstats [pass,...]`: instruction mix before/after over 300 programs.
+* `profile [iters] [passes]`: single-thread loop for sampling profilers.
+
+## Testing
+
+```
+CARGO_TARGET_DIR=target-opt cargo test -p forge-interp -p forge-opt
+FORGE_FUZZ_SEEDS=20000 CARGO_TARGET_DIR=target-opt cargo test --release -p forge-opt fuzz_long -- --ignored
+```
+
+* `tests_ir.rs`: per-pass tests on hand-written IR shaped like rustc's
+  lowering (struct memcpy, enum tags, bounds checks, closures, iterators…),
+  checked textually and differentially in the interpreter.
+* `tests.rs`: differential fuzzing with `forge_interp::progen` programs:
+  every pass alone, pass combinations, and the module pipeline at O1/O2/O3,
+  comparing results, the log of external calls (including memory passed to
+  them) and final global/heap memory. Runs whose original execution hits
+  undefined behaviour are skipped.
+* `magic.rs`: exhaustive i8/i16 checks of the division magic numbers.

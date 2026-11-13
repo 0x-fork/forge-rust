@@ -1,0 +1,367 @@
+//! Full unrolling of small loops with a constant trip count (O3).
+//!
+//! Handles loops whose only exit is the header's `brif` on
+//! `icmp cc i, N` (either operand order), where `i` is a header param that
+//! starts at a constant and is advanced by `iadd i, step` (constant) on every
+//! back edge, and `N` is a constant. The trip count is found by simulating
+//! the induction variable (bounded). The loop body is cloned once per
+//! iteration (back edges go to the next copy's header) followed by a final
+//! header copy that jumps to the exit; constant folding and CFG
+//! simplification then clean up the copies.
+
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use forge_ir::*;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use crate::util::*;
+use crate::{OptLevel, PassCtx, fold};
+
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let (max_trips, budget) = match cx.level {
+        OptLevel::O3 => (16, 160),
+        _ => (8, 48),
+    };
+    unroll(f, max_trips, budget)
+}
+
+struct Plan {
+    header: Block,
+    blocks: Vec<Block>,
+    trips: u32,
+    /// Edge of the header's brif that exits the loop (0 = then, 1 = else).
+    exit_edge: usize,
+}
+
+fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop, max_trips: u32, budget: usize) -> Option<Plan> {
+    let h = l.header;
+    let mut in_loop = BitSet::new(f.blocks.len());
+    for &b in &l.blocks {
+        in_loop.insert(b.index());
+    }
+    // Innermost loops only (no nested loop inside).
+    if li.loops.iter().any(|o| o.header != h && in_loop.contains(o.header.index())) {
+        return None;
+    }
+    let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
+    // Single exit, from the header.
+    for &b in &l.blocks {
+        for s in f.successors(b) {
+            if !in_loop.contains(s.index()) && b != h {
+                return None;
+            }
+        }
+    }
+    let t = f.terminator(h)?;
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return None };
+    let (tin, ein) = (in_loop.contains(then_dest.block.index()), in_loop.contains(else_dest.block.index()));
+    if tin == ein {
+        return None;
+    }
+    let exit_edge = if tin { 1 } else { 0 };
+    // One entering edge.
+    let outside: SmallVec<[Block; 2]> = cfg.preds(h).iter().copied().filter(|p| !in_loop.contains(p.index())).collect();
+    if outside.len() != 1 {
+        return None;
+    }
+    let pt = f.terminator(outside[0])?;
+    let mut entry_edges = 0;
+    let mut init_args: Option<ValueList> = None;
+    for e in 0..num_edges(f, pt) {
+        let bc = edge(f, pt, e);
+        if bc.block == h {
+            entry_edges += 1;
+            init_args = Some(bc.args);
+        }
+    }
+    if entry_edges != 1 {
+        return None;
+    }
+    let init_args = init_args?;
+    // Condition: icmp cc i, N with i a header param.
+    let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(cond)? else { return None };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    let params = f.block_params(h);
+    let (iv, k, iv_left) = if let Some(k) = iconst_of(f, b) {
+        (a, k, true)
+    } else if let Some(k) = iconst_of(f, a) {
+        (b, k, false)
+    } else {
+        return None;
+    };
+    let (ty, n) = k;
+    let pidx = params.iter().position(|&p| p == iv)?;
+    let (_, init) = iconst_of(f, f.list(init_args)[pidx])?;
+    // Every back edge advances iv by the same constant.
+    let mut step: Option<u128> = None;
+    for &b in &l.blocks {
+        let Some(bt) = f.terminator(b) else { return None };
+        for e in 0..num_edges(f, bt) {
+            let bc = edge(f, bt, e);
+            if bc.block != h {
+                continue;
+            }
+            let arg = f.resolve(f.list(bc.args)[pidx]);
+            let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(arg)? else { return None };
+            if f.resolve(x) != iv {
+                return None;
+            }
+            let (_, s) = iconst_of(f, y)?;
+            if step.is_some_and(|p| p != s) {
+                return None;
+            }
+            step = Some(s);
+        }
+    }
+    let step = step?;
+    // Simulate.
+    let mut x = init;
+    let mut trips = 0u32;
+    loop {
+        let c = if iv_left { fold::icmp(cc, ty, x, n) } else { fold::icmp(cc, ty, n, x) };
+        let stay = if exit_edge == 1 { c } else { !c };
+        if !stay {
+            break;
+        }
+        trips += 1;
+        if trips > max_trips || (trips as usize + 1) * size > budget {
+            return None;
+        }
+        x = mask(ty, x.wrapping_add(step));
+    }
+    Some(Plan { header: h, blocks: l.blocks.clone(), trips, exit_edge })
+}
+
+pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
+    if !may_have_loops(f) {
+        return false;
+    }
+    let removed = remove_unreachable_blocks(f);
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let li = LoopInfo::compute(f, &cfg, &dt);
+    if li.loops.is_empty() {
+        return removed;
+    }
+    // Pick non-overlapping innermost loops.
+    let mut plans = Vec::new();
+    let mut taken = BitSet::new(f.blocks.len());
+    for l in li.loops.iter().rev() {
+        if l.blocks.iter().any(|b| taken.contains(b.index())) {
+            continue;
+        }
+        if let Some(p) = analyze(f, &cfg, &li, l, max_trips, budget) {
+            for &b in &p.blocks {
+                taken.insert(b.index());
+            }
+            plans.push(p);
+        }
+    }
+    if plans.is_empty() {
+        return removed;
+    }
+    for p in &plans {
+        apply(f, p, &dt);
+    }
+    crate::util::resolve_aliases(f);
+    remove_unreachable_blocks(f);
+    true
+}
+
+fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {
+    let h = p.header;
+    let mut in_loop = BitSet::new(f.blocks.len());
+    for &b in &p.blocks {
+        in_loop.insert(b.index());
+    }
+    // Loop blocks in RPO (defs before uses).
+    let order: Vec<Block> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
+    let k = p.trips as usize;
+    // Block copies: copies[j][b] for j in 0..=k (copy k: header only).
+    let mut copies: Vec<FxHashMap<Block, Block>> = Vec::with_capacity(k + 1);
+    for j in 0..=k {
+        let mut m = FxHashMap::default();
+        for &b in &order {
+            if j == k && b != h {
+                continue;
+            }
+            let nb = f.create_block();
+            f.blocks[nb.index()].cold = f.blocks[b.index()].cold;
+            m.insert(b, nb);
+        }
+        copies.push(m);
+    }
+    let mut vmaps: Vec<FxHashMap<Value, Value>> = vec![FxHashMap::default(); k + 1];
+    for j in 0..=k {
+        for &b in &order {
+            let Some(&nb) = copies[j].get(&b) else { continue };
+            let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
+            for pv in params {
+                let np = f.append_block_param(nb, f.value_type(pv));
+                vmaps[j].insert(pv, np);
+            }
+        }
+    }
+    let ht = f.terminator(h).unwrap();
+    let exit_bc = edge(f, ht, p.exit_edge);
+    let stay_bc = edge(f, ht, 1 - p.exit_edge);
+    for j in 0..=k {
+        for &b in &order {
+            let Some(&nb) = copies[j].get(&b) else { continue };
+            let insts: Vec<Inst> = f.block_insts(b).to_vec();
+            for i in insts {
+                let d = *f.inst(i);
+                if d.is_terminator() && b == h {
+                    // The header's branch outcome is known in every copy:
+                    // stay in the loop for copies 0..k, exit in copy k.
+                    let (bc, target) = if j == k {
+                        (exit_bc, exit_bc.block)
+                    } else if stay_bc.block == h {
+                        (stay_bc, copies[j + 1][&h])
+                    } else {
+                        (stay_bc, copies[j][&stay_bc.block])
+                    };
+                    let vals: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| map_v(f, &vmaps[j], v)).collect();
+                    let dest = f.block_call(target, &vals);
+                    let ni = f.make_inst(InstData::Jump { dest }, &[]);
+                    f.append_inst(nb, ni);
+                    continue;
+                }
+                let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
+                let ni = f.make_inst(d, &tys);
+                let olds: SmallVec<[Value; 2]> = f.inst_results(i).collect();
+                for (r, o) in olds.iter().enumerate() {
+                    let nr = f.result(ni, r);
+                    vmaps[j].insert(*o, nr);
+                }
+                // Remap operands and successors.
+                remap_inst(f, ni, &vmaps[j]);
+                if d.is_terminator() {
+                    let n = num_edges(f, ni);
+                    for e in 0..n {
+                        let bc = edge(f, ni, e);
+                        let target = if bc.block == h {
+                            copies[j + 1][&h]
+                        } else if let Some(&c) = copies[j].get(&bc.block) {
+                            c
+                        } else {
+                            bc.block
+                        };
+                        edge_mut(f, ni, e).block = target;
+                    }
+                }
+                f.append_inst(nb, ni);
+            }
+        }
+    }
+    // Enter copy 0 instead of the loop.
+    let c0 = copies[0][&h];
+    for &pb in f.layout.clone().iter() {
+        if in_loop.contains(pb.index()) {
+            continue;
+        }
+        if let Some(t) = f.terminator(pb) {
+            for e in 0..num_edges(f, t) {
+                if edge(f, t, e).block == h {
+                    edge_mut(f, t, e).block = c0;
+                }
+            }
+        }
+    }
+    // Outside uses of header values now refer to the last header copy.
+    let hvals: Vec<Value> = f
+        .block_params(h)
+        .iter()
+        .copied()
+        .chain(f.block_insts(h).iter().flat_map(|&i| f.inst_results(i).collect::<SmallVec<[Value; 2]>>()))
+        .collect();
+    for v in hvals {
+        if let Some(&nv) = vmaps[k].get(&v) {
+            f.replace_uses(v, nv);
+        }
+    }
+    // Layout: copies replace the loop at the header's position.
+    let mut layout = Vec::with_capacity(f.layout.len() + (k + 1) * order.len());
+    for &b in &f.layout {
+        if b == h {
+            for j in 0..=k {
+                for &ob in &order {
+                    if let Some(&c) = copies[j].get(&ob) {
+                        layout.push(c);
+                    }
+                }
+            }
+        } else if !in_loop.contains(b.index()) {
+            layout.push(b);
+        }
+    }
+    f.layout = layout;
+}
+
+fn map_v(f: &Function, m: &FxHashMap<Value, Value>, v: Value) -> Value {
+    let v = f.resolve(v);
+    m.get(&v).copied().unwrap_or(v)
+}
+
+/// Remaps operands (incl. branch args, which get fresh lists) of a cloned
+/// instruction.
+fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>) {
+    // Fresh value lists so the original instruction is untouched.
+    match *f.inst(i) {
+        InstData::Call { callee, args } => {
+            let vals: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| map_v(f, m, v)).collect();
+            let args = f.make_list(&vals);
+            f.insts[i.index()] = InstData::Call { callee, args };
+            return;
+        }
+        InstData::CallIndirect { sig, callee, args } => {
+            let vals: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| map_v(f, m, v)).collect();
+            let args = f.make_list(&vals);
+            f.insts[i.index()] = InstData::CallIndirect { sig, callee: map_v(f, m, callee), args };
+            return;
+        }
+        InstData::Return { args } => {
+            let vals: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| map_v(f, m, v)).collect();
+            let args = f.make_list(&vals);
+            f.insts[i.index()] = InstData::Return { args };
+            return;
+        }
+        InstData::Switch { arg, table } => {
+            let t = f.switches[table.index()].clone();
+            let mut nt = t.clone();
+            for (k, (_, bc)) in t.cases.iter().enumerate() {
+                let vals: SmallVec<[Value; 8]> = f.list(bc.args).iter().map(|&v| map_v(f, m, v)).collect();
+                nt.cases[k].1.args = f.make_list(&vals);
+            }
+            let vals: SmallVec<[Value; 8]> = f.list(t.default.args).iter().map(|&v| map_v(f, m, v)).collect();
+            nt.default.args = f.make_list(&vals);
+            let table = f.create_switch(nt);
+            f.insts[i.index()] = InstData::Switch { arg: map_v(f, m, arg), table };
+            return;
+        }
+        _ => {}
+    }
+    if f.inst(i).is_terminator() {
+        let n = num_edges(f, i);
+        for e in 0..n {
+            let bc = edge(f, i, e);
+            let vals: SmallVec<[Value; 8]> = f.list(bc.args).iter().map(|&v| map_v(f, m, v)).collect();
+            edge_mut(f, i, e).args = f.make_list(&vals);
+        }
+        if let InstData::Brif { cond, .. } = *f.inst(i) {
+            let c = map_v(f, m, cond);
+            if let InstData::Brif { cond, .. } = f.inst_mut(i) {
+                *cond = c;
+            }
+        }
+        return;
+    }
+    let args = f.inst_args(i);
+    let mapped: SmallVec<[Value; 4]> = args.iter().map(|&v| map_v(f, m, v)).collect();
+    let mut k = 0;
+    f.map_args(i, |_| {
+        let r = mapped[k];
+        k += 1;
+        r
+    });
+}

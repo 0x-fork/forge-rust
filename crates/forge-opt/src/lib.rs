@@ -1,7 +1,40 @@
 //! Target-independent optimization passes for Forge IR.
 //!
-//! STUB: the public API below is the contract used by `forge` and
-//! `rustc_codegen_forge`; the passes are being implemented.
+//! Entry points:
+//! * [`optimize_module`]: bottom-up inlining over the call graph plus the
+//!   per-function pipeline on every function, in parallel; removes local
+//!   functions that end up unreferenced.
+//! * [`optimize_function`]: the per-function pipeline only.
+//!
+//! See `README.md` for the pipeline per [`OptLevel`] and what every pass
+//! guarantees. Debugging knobs (environment variables, read once):
+//! * `FORGE_VERIFY_EACH_PASS=1`: run the verifier after every pass and panic
+//!   naming the offending pass.
+//! * `FORGE_OPT_DISABLE=pass1,pass2`: skip passes (bisecting miscompiles).
+//! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass.
+//! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
+
+pub mod alias;
+pub mod cfg_simplify;
+pub mod compact;
+pub mod cse;
+pub mod dce;
+pub mod dse;
+pub mod fold;
+pub mod ifconv;
+pub mod inline;
+pub mod instcombine;
+pub mod layout;
+pub mod licm;
+pub mod magic;
+pub mod sroa;
+pub mod thread;
+pub mod unroll;
+pub mod util;
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use forge_ir::{Function, Module, ModuleDecls};
 
@@ -19,13 +52,223 @@ pub enum OptLevel {
     O3,
 }
 
+/// Read-only context handed to every pass.
+pub struct PassCtx<'a> {
+    pub decls: &'a ModuleDecls,
+    pub level: OptLevel,
+}
+
+pub type PassFn = fn(&mut Function, &PassCtx) -> bool;
+
+/// A named per-function pass.
+pub struct Pass {
+    pub name: &'static str,
+    pub run: PassFn,
+}
+
+/// Every per-function pass, by name.
+pub const PASSES: &[Pass] = &[
+    Pass { name: "cfg_simplify", run: cfg_simplify::run },
+    Pass { name: "sroa", run: sroa::run },
+    Pass { name: "instcombine", run: instcombine::run },
+    Pass { name: "cse", run: cse::run },
+    Pass { name: "dce", run: dce::run },
+    Pass { name: "dse", run: dse::run },
+    Pass { name: "licm", run: licm::run },
+    Pass { name: "ifconv", run: ifconv::run },
+    Pass { name: "jump_thread", run: thread::run },
+    Pass { name: "unroll", run: unroll::run },
+    Pass { name: "layout", run: layout::run },
+    Pass { name: "compact", run: compact::run },
+];
+
+pub fn pass_by_name(name: &str) -> Option<&'static Pass> {
+    PASSES.iter().find(|p| p.name == name)
+}
+
+/// The per-function pipeline for a level (pass names, in order):
+/// [`pipeline_early`] followed by [`pipeline_late`].
+pub fn pipeline(level: OptLevel) -> Vec<&'static str> {
+    let mut v = pipeline_early(level).to_vec();
+    v.extend_from_slice(pipeline_late(level));
+    v
+}
+
+/// Cleanups run on a function before it is inlined into its callers (and
+/// before its own size is measured for inlining decisions).
+pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
+    match level {
+        OptLevel::O0 => &[],
+        OptLevel::O1 => &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"],
+        OptLevel::O2 | OptLevel::O3 => {
+            &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "jump_thread", "cfg_simplify", "compact"]
+        }
+    }
+}
+
+/// The rest of the pipeline, run by `optimize_module` only on functions that
+/// survive inlining (in parallel, after dead functions are removed).
+pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
+    match level {
+        OptLevel::O0 => &[],
+        OptLevel::O1 => &["layout", "compact"],
+        OptLevel::O2 => &[
+            "licm",
+            "instcombine",
+            "cse",
+            "dse",
+            "ifconv",
+            "dce",
+            "cfg_simplify",
+            "instcombine",
+            "dce",
+            "cfg_simplify",
+            "layout",
+            "compact",
+        ],
+        OptLevel::O3 => &[
+            "licm",
+            "unroll",
+            "cfg_simplify",
+            "sroa",
+            "instcombine",
+            "cse",
+            "dse",
+            "ifconv",
+            "dce",
+            "cfg_simplify",
+            "instcombine",
+            "cse",
+            "dce",
+            "cfg_simplify",
+            "layout",
+            "compact",
+        ],
+    }
+}
+
+// ------------------------------------------------------------------ options
+
+pub(crate) struct Options {
+    pub verify_each: bool,
+    pub disabled: Vec<String>,
+    pub print_after: Option<String>,
+    pub time: bool,
+}
+
+pub(crate) fn options() -> &'static Options {
+    static O: OnceLock<Options> = OnceLock::new();
+    O.get_or_init(|| {
+        let env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
+        Options {
+            verify_each: env("FORGE_VERIFY_EACH_PASS").is_some_and(|s| s != "0"),
+            disabled: env("FORGE_OPT_DISABLE")
+                .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+                .unwrap_or_default(),
+            print_after: env("FORGE_PRINT_AFTER"),
+            time: env("FORGE_OPT_TIME").is_some_and(|s| s != "0"),
+        }
+    })
+}
+
+static PASS_NANOS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static PASS_RUNS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+pub(crate) static INLINE_NANOS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PIPELINE_INSTS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs one named pass with the debugging hooks (verify / print / timing).
+pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
+    let opts = options();
+    if opts.disabled.iter().any(|d| d == name) {
+        return false;
+    }
+    let idx = PASSES.iter().position(|p| p.name == name).unwrap_or_else(|| panic!("unknown pass {name}"));
+    let t0 = opts.time.then(Instant::now);
+    let changed = (PASSES[idx].run)(func, cx);
+    if let Some(t0) = t0 {
+        PASS_NANOS[idx].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        PASS_RUNS[idx].fetch_add(1, Ordering::Relaxed);
+    }
+    if opts.print_after.as_deref().is_some_and(|p| p == name || p == "all") {
+        eprintln!("; after {name}\n{}", forge_ir::print::function_to_string(func, Some(cx.decls)));
+    }
+    if opts.verify_each {
+        if let Some((b, i, v)) = util::find_aliased_operand(func) {
+            panic!("forge-opt: pass `{name}` left aliased operand {v} in {i} ({b}) of {}", func.name);
+        }
+        if let Err(e) = forge_ir::verify::verify_function(func, Some(cx.decls)) {
+            panic!(
+                "forge-opt: pass `{name}` produced invalid IR: {e}\n{}",
+                forge_ir::print::function_to_string(func, Some(cx.decls))
+            );
+        }
+    }
+    changed
+}
+
+/// Runs a list of passes in order. A pass is skipped when it already ran
+/// without changing anything and no pass changed the function since
+/// (passes are deterministic, so this is exactly equivalent).
+pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
+    if options().time {
+        PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
+    }
+    let mut epoch = 0u32;
+    let mut clean_at = [u32::MAX; 32];
+    for n in names {
+        let idx = PASSES.iter().position(|p| p.name == *n).unwrap_or(31);
+        if clean_at[idx] == epoch {
+            continue;
+        }
+        if run_pass(n, func, cx) {
+            epoch += 1;
+        } else {
+            clean_at[idx] = epoch;
+        }
+    }
+}
+
+pub fn print_timings() {
+    let mut rows: Vec<(String, f64, u64)> = PASSES
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            (p.name.to_string(), PASS_NANOS[i].load(Ordering::Relaxed) as f64 / 1e6, PASS_RUNS[i].load(Ordering::Relaxed))
+        })
+        .collect();
+    rows.push(("inline(clone)".into(), INLINE_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0));
+    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    eprintln!(
+        "forge-opt pass timings (cpu ms, summed over threads); pipeline input volume {} insts:",
+        PIPELINE_INSTS.load(Ordering::Relaxed)
+    );
+    for (n, ms, runs) in rows {
+        eprintln!("  {n:<14} {ms:>10.2} ms  {runs:>8} runs");
+    }
+}
+
+// ------------------------------------------------------------------ entry points
+
 /// Optimizes a whole module: interprocedural passes (inlining) plus the
 /// per-function pipeline on every defined function (in parallel).
 pub fn optimize_module(module: &mut Module, level: OptLevel) {
-    let _ = (module, level);
+    if level == OptLevel::O0 {
+        return;
+    }
+    inline::optimize_module_with_inlining(module, level);
+    if options().time {
+        print_timings();
+    }
 }
 
 /// Runs the per-function pipeline on one function.
 pub fn optimize_function(func: &mut Function, decls: &ModuleDecls, level: OptLevel) {
-    let _ = (func, decls, level);
+    let cx = PassCtx { decls, level };
+    run_passes(&pipeline(level), func, &cx);
 }
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod tests_ir;

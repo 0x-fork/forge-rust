@@ -1,0 +1,133 @@
+use forge_ir::parse::parse_module;
+use forge_ir::verify::verify_module;
+
+use super::*;
+
+fn run(src: &str, name: &str, args: &[Val]) -> Result<Vec<Val>, Trap> {
+    let m = parse_module(src).unwrap_or_else(|e| panic!("{e}"));
+    verify_module(&m).unwrap();
+    let mut it = Interpreter::new(&m);
+    it.call(name, args)
+}
+
+#[test]
+fn loop_sum() {
+    let src = r#"
+func @sum(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1, v1)
+block1(v2: i64, v3: i64):
+  v4 = icmp ult v2, v0
+  brif v4, block2, block3
+block2:
+  v5 = iadd v3, v2
+  v6 = iconst.i64 1
+  v7 = iadd v2, v6
+  jump block1(v7, v5)
+block3:
+  return v3
+}
+"#;
+    assert_eq!(run(src, "sum", &[Val::i64(10)]).unwrap(), vec![Val::i64(45)]);
+}
+
+#[test]
+fn memory_and_calls() {
+    let src = r#"
+decl @malloc(i64) -> i64 import
+data @g local data align 8 = "\01\00\00\00\00\00\00\00"
+func @callee(i64, i64) -> i64 local {
+block0(v0: i64, v1: i64):
+  v2 = imul v0, v1
+  return v2
+}
+func @main(i64) -> i64, i8 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store v0, v1+8
+  v2 = load.i64 v1+8
+  v3 = symbol_addr @g
+  v4 = load.i64 v3
+  v5 = call @callee(v2, v4)
+  v6 = iconst.i64 3
+  v7 = iadd v5, v6
+  store v7, v3
+  v8 = iconst.i64 16
+  v9 = call @malloc(v8)
+  store v7, v9
+  v10 = load.i8 v9
+  return v7, v10
+}
+"#;
+    let r = run(src, "main", &[Val::i64(4)]).unwrap();
+    assert_eq!(r, vec![Val::i64(7), Val::i8(7)]);
+}
+
+#[test]
+fn semantics_edge_cases() {
+    use eval::*;
+    use forge_ir::{BinaryOp::*, Type::*, UnaryOp::*};
+    assert_eq!(binary(Ishl, I32, 1, 33).unwrap(), 2);
+    assert_eq!(binary(Sshr, I8, 0x80, 7).unwrap(), 0xff);
+    assert_eq!(binary(Rotl, I8, 0x81, 1).unwrap(), 0x03);
+    assert_eq!(binary(Rotr, I8, 0x81, 1).unwrap(), 0xc0);
+    assert_eq!(binary(Sdiv, I32, (-7i32) as u32 as u128, 2).unwrap(), (-3i32) as u32 as u128);
+    assert_eq!(binary(Srem, I32, (-7i32) as u32 as u128, 2).unwrap(), (-1i32) as u32 as u128);
+    assert_eq!(binary(Udiv, I8, 5, 0), Err(Trap::DivByZero));
+    assert_eq!(binary(Sdiv, I8, 0x80, 0xff), Err(Trap::IntOverflow));
+    assert_eq!(binary(Umulhi, I64, u64::MAX as u128, 2).unwrap(), 1);
+    assert_eq!(binary(Smulhi, I64, u64::MAX as u128, 2).unwrap(), u64::MAX as u128);
+    assert_eq!(binary(Umulhi, I128, u128::MAX, 2).unwrap(), 1);
+    assert_eq!(binary(Smulhi, I128, u128::MAX, 2).unwrap(), u128::MAX);
+    assert_eq!(unary(Clz, I32, I32, 1), 31);
+    assert_eq!(unary(Ctz, I16, I16, 0), 16);
+    assert_eq!(unary(Bswap, I32, I32, 0x11223344), 0x44332211);
+    assert_eq!(unary(Bitrev, I8, I8, 1), 0x80);
+    assert_eq!(unary(Sext, I8, I32, 0x80), 0xffffff80);
+    assert_eq!(unary(FToSSat, F64, I8, (1000.0f64).to_bits() as u128), 127);
+    assert_eq!(unary(FToUSat, F64, I8, (-5.0f64).to_bits() as u128), 0);
+    assert_eq!(unary(FToSSat, F64, I32, f64::NAN.to_bits() as u128), 0);
+    assert_eq!(overflow(forge_ir::OverflowOp::Sadd, I8, 127, 1), (0x80, true));
+    assert_eq!(overflow(forge_ir::OverflowOp::Usub, I8, 0, 1), (0xff, true));
+    assert_eq!(overflow(forge_ir::OverflowOp::Umul, I64, 1 << 32, 1 << 32), (0, true));
+    assert!(icmp(forge_ir::IntCC::Slt, I8, 0xff, 0));
+    assert!(fcmp(forge_ir::FloatCC::Ne, F64, f64::NAN.to_bits() as u128, 0));
+    assert!(!fcmp(forge_ir::FloatCC::Eq, F64, f64::NAN.to_bits() as u128, f64::NAN.to_bits() as u128));
+}
+
+#[test]
+fn trap_and_oob() {
+    let src = r#"
+func @t(i64) -> i64 export {
+block0(v0: i64):
+  v1 = load.i64 v0
+  return v1
+}
+func @u() export {
+block0:
+  trap 7
+}
+"#;
+    assert!(matches!(run(src, "t", &[Val::i64(0)]), Err(Trap::OutOfBounds { .. })));
+    assert_eq!(run(src, "u", &[]), Err(Trap::User(7)));
+}
+
+#[test]
+fn generated_programs_verify_and_run() {
+    let mut ran = 0;
+    for seed in 0..300 {
+        let p = progen::generate(seed, &progen::GenConfig::default());
+        if let Err(e) = verify_module(&p.module) {
+            panic!("seed {seed}: {e}\n{}", p.module);
+        }
+        for (f, args) in &p.cases {
+            let o = run_outcome(&p.module, *f, args, 1_000_000);
+            if o.result.is_ok() {
+                ran += 1;
+            }
+        }
+    }
+    assert!(ran > 100, "too few successful runs: {ran}");
+}

@@ -1,0 +1,252 @@
+//! If-conversion: turns small diamonds and triangles into `select`s.
+//!
+//! ```text
+//! h: brif c, t, e        h: ...t insts...; ...e insts...
+//! t: x = ...; jump j(x)   =>   v = select c, x, y; jump j(v)
+//! e: y = ...; jump j(y)
+//! ```
+//! Applies when the side blocks have a single predecessor, are not cold,
+//! contain at most a few pure instructions, and the join receives at most a
+//! few differing values. Triangles (`brif c, t, j` with `t: ...; jump j`)
+//! are handled the same way.
+
+use forge_ir::*;
+use smallvec::SmallVec;
+
+use crate::PassCtx;
+use crate::util::*;
+
+pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+    ifconv(f)
+}
+
+const MAX_SIDE_INSTS: usize = 3;
+const MAX_SELECTS: usize = 3;
+
+/// If `b` is a candidate side block, returns its jump target.
+fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<BlockCall> {
+    if npreds[b.index()] != 1 || f.blocks[b.index()].cold || b == h {
+        return None;
+    }
+    let insts = f.block_insts(b);
+    if insts.len() > MAX_SIDE_INSTS + 1 {
+        return None;
+    }
+    let (&last, body) = insts.split_last()?;
+    if !body.iter().all(|&i| f.inst(i).is_pure()) {
+        return None;
+    }
+    match *f.inst(last) {
+        InstData::Jump { dest } if dest.block != b && dest.block != h => Some(dest),
+        _ => None,
+    }
+}
+
+pub fn ifconv(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let mut npreds = vec![0u32; f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
+        }
+    }
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let h = f.layout[bi];
+        let Some(t) = f.terminator(h) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { continue };
+        let (tb, eb) = (then_dest.block, else_dest.block);
+        if tb == eb {
+            // brif c, j(a..), j(b..)  =>  jump j(select c, a, b ..)
+            let ta: SmallVec<[Value; 4]> = f.list(then_dest.args).iter().map(|&v| f.resolve(v)).collect();
+            let ea: SmallVec<[Value; 4]> = f.list(else_dest.args).iter().map(|&v| f.resolve(v)).collect();
+            if ta.iter().zip(&ea).filter(|(a, b)| a != b).count() > MAX_SELECTS {
+                continue;
+            }
+            let cond = f.resolve(cond);
+            let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
+            let mut new_insts: Vec<Inst> = Vec::new();
+            for (&a, &b) in ta.iter().zip(&ea) {
+                if a == b {
+                    vals.push(a);
+                } else {
+                    let (si, sv) = make1(f, InstData::Select { cond, args: [a, b] }, f.value_type(a));
+                    new_insts.push(si);
+                    vals.push(sv);
+                }
+            }
+            let dest = f.block_call(tb, &vals);
+            let insts = &mut f.blocks[h.index()].insts;
+            let term = insts.pop().unwrap();
+            insts.extend(new_insts);
+            insts.push(term);
+            f.insts[term.index()] = InstData::Jump { dest };
+            npreds[tb.index()] -= 1;
+            changed = true;
+            continue;
+        }
+        if tb == entry || eb == entry {
+            continue;
+        }
+        if let (Some(tr), Some(er)) = (side_return(f, tb, &npreds, h), side_return(f, eb, &npreds, h)) {
+            // Both sides return: merge them into one select + return.
+            let targs = subst(f, tb, then_dest.args, tr);
+            let eargs = subst(f, eb, else_dest.args, er);
+            if targs.iter().zip(&eargs).filter(|(a, b)| a != b).count() > MAX_SELECTS {
+                continue;
+            }
+            for (side, bc) in [(tb, then_dest), (eb, else_dest)] {
+                let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(side));
+                let args: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
+                for (&p, &a) in params.iter().zip(&args) {
+                    f.replace_uses(p, a);
+                }
+            }
+            let mut moved: Vec<Inst> = Vec::new();
+            for side in [tb, eb] {
+                let insts = std::mem::take(&mut f.blocks[side.index()].insts);
+                let (&last, body) = insts.split_last().unwrap();
+                moved.extend_from_slice(body);
+                f.blocks[side.index()].insts = vec![last];
+                npreds[side.index()] = 0;
+            }
+            let cond = f.resolve(cond);
+            let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
+            for (&a, &b) in targs.iter().zip(&eargs) {
+                let (a, b) = (f.resolve(a), f.resolve(b));
+                if a == b {
+                    vals.push(a);
+                } else {
+                    let (si, sv) = make1(f, InstData::Select { cond, args: [a, b] }, f.value_type(a));
+                    moved.push(si);
+                    vals.push(sv);
+                }
+            }
+            let args = f.make_list(&vals);
+            let insts = &mut f.blocks[h.index()].insts;
+            insts.pop();
+            insts.extend(moved);
+            let r = f.make_inst(InstData::Return { args }, &[]);
+            f.append_inst(h, r);
+            changed = true;
+            continue;
+        }
+        let ts = side_block(f, tb, &npreds, h);
+        let es = side_block(f, eb, &npreds, h);
+        // (then side, else side, join call args from each side)
+        let (join, targs, eargs, t_side, e_side): (Block, SmallVec<[Value; 4]>, SmallVec<[Value; 4]>, Option<Block>, Option<Block>) =
+            match (ts, es) {
+                (Some(tj), Some(ej)) if tj.block == ej.block => (
+                    tj.block,
+                    subst(f, tb, then_dest.args, tj.args),
+                    subst(f, eb, else_dest.args, ej.args),
+                    Some(tb),
+                    Some(eb),
+                ),
+                (Some(tj), _) if tj.block == eb => (
+                    eb,
+                    subst(f, tb, then_dest.args, tj.args),
+                    f.list(else_dest.args).iter().map(|&v| f.resolve(v)).collect(),
+                    Some(tb),
+                    None,
+                ),
+                (_, Some(ej)) if ej.block == tb => (
+                    tb,
+                    f.list(then_dest.args).iter().map(|&v| f.resolve(v)).collect(),
+                    subst(f, eb, else_dest.args, ej.args),
+                    None,
+                    Some(eb),
+                ),
+                _ => continue,
+            };
+        if join == h || join == entry {
+            continue;
+        }
+        let nsel = targs.iter().zip(&eargs).filter(|(a, b)| a != b).count();
+        if nsel > MAX_SELECTS {
+            continue;
+        }
+        // Side blocks' params become the branch args.
+        for (side, bc) in [(t_side, then_dest), (e_side, else_dest)] {
+            if let Some(s) = side {
+                let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(s));
+                let args: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
+                for (&p, &a) in params.iter().zip(&args) {
+                    f.replace_uses(p, a);
+                }
+            }
+        }
+        let mut moved: Vec<Inst> = Vec::new();
+        for s in [t_side, e_side].into_iter().flatten() {
+            let insts = std::mem::take(&mut f.blocks[s.index()].insts);
+            let (&last, body) = insts.split_last().unwrap();
+            moved.extend_from_slice(body);
+            // Keep the (now unreachable) side block well-formed.
+            f.blocks[s.index()].insts = vec![last];
+            npreds[s.index()] = 0;
+        }
+        let cond = f.resolve(cond);
+        let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
+        for (&a, &b) in targs.iter().zip(&eargs) {
+            let (a, b) = (f.resolve(a), f.resolve(b));
+            if a == b {
+                vals.push(a);
+            } else {
+                let ty = f.value_type(a);
+                let (si, sv) = make1(f, InstData::Select { cond, args: [a, b] }, ty);
+                moved.push(si);
+                vals.push(sv);
+            }
+        }
+        let dest = f.block_call(join, &vals);
+        let insts = &mut f.blocks[h.index()].insts;
+        insts.pop();
+        insts.extend(moved);
+        let j = f.make_inst(InstData::Jump { dest }, &[]);
+        f.append_inst(h, j);
+        // The join keeps the same number of incoming edges from h's side.
+        npreds[join.index()] = npreds[join.index()].saturating_sub(1);
+        changed = true;
+    }
+    if changed {
+        remove_unreachable_blocks(f);
+        crate::util::resolve_aliases(f);
+    }
+    changed
+}
+
+/// If `b` is a small single-predecessor block of pure instructions ending in
+/// `return`, returns the return args.
+fn side_return(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<ValueList> {
+    if npreds[b.index()] != 1 || f.blocks[b.index()].cold || b == h {
+        return None;
+    }
+    let insts = f.block_insts(b);
+    if insts.len() > MAX_SIDE_INSTS + 1 {
+        return None;
+    }
+    let (&last, body) = insts.split_last()?;
+    if !body.iter().all(|&i| f.inst(i).is_pure()) {
+        return None;
+    }
+    match *f.inst(last) {
+        InstData::Return { args } => Some(args),
+        _ => None,
+    }
+}
+
+/// Join args of side block `s` with its params replaced by the branch args.
+fn subst(f: &Function, s: Block, branch_args: ValueList, join_args: ValueList) -> SmallVec<[Value; 4]> {
+    let params = f.block_params(s);
+    let bargs = f.list(branch_args);
+    f.list(join_args)
+        .iter()
+        .map(|&v| {
+            let v = f.resolve(v);
+            match params.iter().position(|&p| p == v) {
+                Some(i) => f.resolve(bargs[i]),
+                None => v,
+            }
+        })
+        .collect()
+}

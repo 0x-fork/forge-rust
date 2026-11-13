@@ -9,3 +9,6 @@ license.workspace = true
 forge-ir.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
+
+[dev-dependencies]
+forge-interp = { path = "../forge-interp" }

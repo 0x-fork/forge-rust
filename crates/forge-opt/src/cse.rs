@@ -1,0 +1,486 @@
+//! Dominator-scoped common subexpression elimination ("EarlyCSE").
+//!
+//! One pre-order walk of the dominator tree with scoped tables:
+//! * pure instructions are hashed (commutative operands and `icmp` operand
+//!   order normalized); a dominated duplicate is replaced;
+//! * conditions of dominating `brif`s are recorded on the edges that are the
+//!   only way into a block; dominated `icmp`s implied by them fold to
+//!   constants and dominated `brif`/`select` on known conditions fold. This
+//!   removes repeated bounds checks such as `i < len` inside `if i < len`;
+//! * loads are forwarded from dominating stores/loads of the same location
+//!   when no may-alias write intervenes (see [`crate::alias`]). Memory facts
+//!   flow into a block from its immediate dominator if the block's only
+//!   predecessor is that dominator, or if no block on any path between them
+//!   writes memory (bounded search); facts from `readonly` loads always flow.
+
+use forge_ir::analysis::DomTree;
+use forge_ir::*;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use crate::PassCtx;
+use crate::alias::{AliasInfo, Base, Loc, decompose};
+use crate::util::*;
+
+pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+    cse(f)
+}
+
+#[derive(Copy, Clone, Debug)]
+struct MemFact {
+    loc: Loc,
+    val: Value,
+    readonly: bool,
+}
+
+const MAX_MEM_FACTS: usize = 48;
+
+fn implies(known: IntCC, q: IntCC) -> bool {
+    use IntCC::*;
+    known == q
+        || matches!(
+            (known, q),
+            (Eq, Ule | Uge | Sle | Sge) | (Ult, Ule | Ne) | (Ugt, Uge | Ne) | (Slt, Sle | Ne) | (Sgt, Sge | Ne)
+        )
+}
+
+/// Scoped tables without undo logs: every entry remembers the block that
+/// established it and is only valid where that block dominates (O(1) check).
+/// Visiting blocks in dominator-tree pre-order and overwriting only invalid
+/// entries keeps every valid entry reachable.
+struct State<'a> {
+    dt: &'a DomTree,
+    pure: FxHashMap<InstData, (Inst, Block)>,
+    /// Known truth of condition values.
+    facts: FxHashMap<Value, (bool, Block)>,
+    /// Known relations `a cc b`.
+    rel: FxHashMap<(Value, Value), SmallVec<[(IntCC, Block); 2]>>,
+    /// Upper bounds by value: `x cc y` with cc in {ult, ule, slt, sle}.
+    upper: FxHashMap<Value, SmallVec<[(IntCC, Value, Block); 2]>>,
+}
+
+impl State<'_> {
+    fn fact(&self, v: Value, cur: Block) -> Option<bool> {
+        self.facts.get(&v).filter(|(_, b)| self.dt.dominates(*b, cur)).map(|x| x.0)
+    }
+    fn set_fact(&mut self, v: Value, t: bool, at: Block) {
+        if self.fact(v, at).is_none() {
+            self.facts.insert(v, (t, at));
+        }
+    }
+    fn add_rel(&mut self, cc: IntCC, a: Value, b: Value, at: Block) {
+        let dt = self.dt;
+        let e = self.rel.entry((a, b)).or_default();
+        e.retain(|(_, blk)| dt.dominates(*blk, at));
+        e.push((cc, at));
+        let mut ub = |x: Value, cc: IntCC, y: Value| {
+            let e = self.upper.entry(x).or_default();
+            e.retain(|(_, _, blk)| dt.dominates(*blk, at));
+            e.push((cc, y, at));
+        };
+        match cc {
+            IntCC::Ult | IntCC::Ule | IntCC::Slt | IntCC::Sle => ub(a, cc, b),
+            IntCC::Ugt | IntCC::Uge | IntCC::Sgt | IntCC::Sge => ub(b, cc.swap(), a),
+            IntCC::Eq => {
+                ub(a, IntCC::Ule, b);
+                ub(b, IntCC::Ule, a);
+            }
+            IntCC::Ne => {}
+        }
+    }
+    /// True if `x + k` (k > 0) provably does not overflow, in the unsigned
+    /// range (`signed == false`) or the signed range.
+    fn add_no_overflow(&self, f: &Function, x: Value, k: u128, signed: bool, cur: Block) -> bool {
+        let ty = f.value_type(x);
+        let umax = mask(ty, u128::MAX);
+        let smax = crate::fold::signed_max_bits(ty);
+        let max = if signed { smax } else { umax };
+        let Some(bounds) = self.upper.get(&x) else { return false };
+        for &(cc, y, blk) in bounds {
+            if !self.dt.dominates(blk, cur) {
+                continue;
+            }
+            let strict = matches!(cc, IntCC::Ult | IntCC::Slt);
+            let fact_signed = matches!(cc, IntCC::Slt | IntCC::Sle);
+            // Upper bound of x valid in the queried range, if any.
+            let bound: Option<u128> = match (iconst_of(f, y), fact_signed, signed) {
+                // x <=u c (unsigned fact, constant).
+                (Some((_, c)), false, _) => {
+                    let b = if strict { c.checked_sub(1) } else { Some(c) };
+                    // For a signed query x is in [0, b] only if b <= smax.
+                    b.filter(|&b| !signed || b <= smax)
+                }
+                // x <=s c (signed fact, constant): no unsigned bound (x may be negative).
+                (Some((_, c)), true, true) => {
+                    let cs = sext(ty, c);
+                    let b = if strict { cs - 1 } else { cs };
+                    Some(if b < 0 { 0 } else { b as u128 })
+                }
+                (Some(_), true, false) => None,
+                // x < y for some y in the same domain: x <= max - 1.
+                (None, fs, s) if strict && fs == s => Some(max - 1),
+                (None, ..) => None,
+            };
+            if bound.is_some_and(|b| b.checked_add(k).is_some_and(|s| s <= max)) {
+                return true;
+            }
+        }
+        false
+    }
+    fn query(&self, cc: IntCC, a: Value, b: Value, cur: Block) -> Option<bool> {
+        for (key, swapped) in [((a, b), false), ((b, a), true)] {
+            if let Some(ks) = self.rel.get(&key) {
+                for &(k, blk) in ks {
+                    if !self.dt.dominates(blk, cur) {
+                        continue;
+                    }
+                    let k = if swapped { k.swap() } else { k };
+                    if implies(k, cc) {
+                        return Some(true);
+                    }
+                    if implies(k, cc.inverse()) {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Normalizes a pure instruction for hashing (in place).
+fn normalize(d: &mut InstData) {
+    match d {
+        // Float operands are never swapped: NaN payload propagation depends on order.
+        InstData::Binary { op, args } if op.is_commutative() && !op.is_float() && args[0] > args[1] => args.swap(0, 1),
+        InstData::Overflow { op, args }
+            if matches!(op, OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Umul | OverflowOp::Smul)
+                && args[0] > args[1] =>
+        {
+            args.swap(0, 1)
+        }
+        InstData::Icmp { cc, args } if args[0] > args[1] => {
+            args.swap(0, 1);
+            *cc = cc.swap();
+        }
+        InstData::Fcmp { cc: FloatCC::Eq | FloatCC::Ne | FloatCC::Ord | FloatCC::Uno, args } if args[0] > args[1] => {
+            args.swap(0, 1)
+        }
+        _ => {}
+    }
+}
+
+pub fn cse(f: &mut Function) -> bool {
+    let removed = remove_unreachable_blocks(f);
+    let (cfg, dt) = cfg_dom(f);
+    let has_loads = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. }));
+    let alias = if has_loads { Some(AliasInfo::compute_with_order(f, &dt.rpo)) } else { None };
+    let nblocks = f.blocks.len();
+    // Incoming edge counts.
+    let mut npreds = vec![0u32; nblocks];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
+        }
+    }
+    let clobbers: Vec<bool> = if has_loads {
+        (0..nblocks)
+            .map(|b| {
+                f.blocks[b].insts.iter().any(|&i| {
+                    let d = f.inst(i);
+                    d.writes_memory() || matches!(d, InstData::AtomicLoad { .. })
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut st = State {
+        dt: &dt,
+        pure: FxHashMap::default(),
+        facts: FxHashMap::default(),
+        rel: FxHashMap::default(),
+        upper: FxHashMap::default(),
+    };
+    let mut changed = removed;
+    let Some(&entry) = dt.rpo.first() else { return removed };
+
+    struct Frame {
+        block: Block,
+        child: usize,
+        mem_out: Vec<MemFact>,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut out: Vec<Inst> = Vec::new();
+    let mut visit_stamp = vec![0u32; if has_loads { nblocks } else { 0 }];
+    let mut stamp = 0u32;
+    let mut replaced = false;
+
+    let mut pending: Option<(Block, Option<usize>)> = Some((entry, None));
+    loop {
+        if let Some((b, parent)) = pending.take() {
+            let mut mem: Vec<MemFact> = Vec::new();
+            if let Some(pi) = parent {
+                let p = stack[pi].block;
+                // Facts from the dominating branch.
+                if npreds[b.index()] == 1 {
+                    if let Some(t) = f.terminator(p) {
+                        if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) {
+                            if then_dest.block != else_dest.block {
+                                let cond = f.resolve(cond);
+                                let truth = then_dest.block == b;
+                                st.set_fact(cond, truth, b);
+                                if let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) {
+                                    let (x, y) = (f.resolve(x), f.resolve(y));
+                                    st.add_rel(if truth { cc } else { cc.inverse() }, x, y, b);
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_loads {
+                    let pmem = &stack[pi].mem_out;
+                    if !pmem.is_empty() {
+                        let single = npreds[b.index()] == 1 && cfg.preds(b) == [p];
+                        let inherit = single || {
+                            stamp += 1;
+                            region_clean(&cfg, b, p, &clobbers, &mut visit_stamp, stamp)
+                        };
+                        if inherit {
+                            mem.extend_from_slice(pmem);
+                        } else {
+                            mem.extend(pmem.iter().filter(|m| m.readonly));
+                        }
+                    }
+                }
+            }
+            let (c, r) = process_block(f, b, &mut st, alias.as_ref(), &mut mem, &mut out, replaced);
+            changed |= c;
+            replaced |= r;
+            stack.push(Frame { block: b, child: 0, mem_out: mem });
+        }
+        let Some(top) = stack.last_mut() else { break };
+        let b = top.block;
+        if top.child < dt.children[b.index()].len() {
+            let c = dt.children[b.index()][top.child];
+            top.child += 1;
+            pending = Some((c, Some(stack.len() - 1)));
+            continue;
+        }
+        stack.pop();
+    }
+    // Every use was visited after its definition (dominator pre-order) and
+    // resolved, so no aliased operands remain.
+    changed
+}
+
+/// True if no block on a path from `dom` (exclusive) to `b` (inclusive of
+/// loops through `b`) writes memory. Bounded backward search.
+fn region_clean(
+    cfg: &forge_ir::analysis::Cfg,
+    b: Block,
+    dom: Block,
+    clobbers: &[bool],
+    seen: &mut [u32],
+    stamp: u32,
+) -> bool {
+    let mut work: SmallVec<[Block; 16]> = SmallVec::new();
+    let mut count = 0;
+    for &p in cfg.preds(b) {
+        if p != dom && seen[p.index()] != stamp {
+            seen[p.index()] = stamp;
+            work.push(p);
+        }
+    }
+    while let Some(x) = work.pop() {
+        count += 1;
+        if count > 32 || clobbers[x.index()] {
+            return false;
+        }
+        for &p in cfg.preds(x) {
+            if p != dom && seen[p.index()] != stamp {
+                seen[p.index()] = stamp;
+                work.push(p);
+            }
+        }
+    }
+    true
+}
+
+/// Returns `(changed, created aliases)`.
+fn process_block(
+    f: &mut Function,
+    b: Block,
+    st: &mut State,
+    alias: Option<&AliasInfo>,
+    mem: &mut Vec<MemFact>,
+    out: &mut Vec<Inst>,
+    replaced_before: bool,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut replaced = false;
+    let mut insts = std::mem::take(&mut f.blocks[b.index()].insts);
+    out.clear();
+    for k in 0..insts.len() {
+        let inst = insts[k];
+        if replaced_before || replaced {
+            resolve_args(f, inst);
+        }
+        let d = *f.inst(inst);
+        if d.is_pure() {
+            // Conditions implied by dominating branches.
+            let known = match d {
+                InstData::Icmp { cc, args: [x, y] } => st.query(cc, x, y, b).or_else(|| {
+                    // icmp ne/eq x, 0 with a known truth of x.
+                    if matches!(cc, IntCC::Ne | IntCC::Eq) && iconst_of(f, y).is_some_and(|(_, k)| k == 0) {
+                        st.fact(x, b).map(|t| t == (cc == IntCC::Ne))
+                    } else {
+                        None
+                    }
+                }),
+                InstData::Select { cond, args } => {
+                    if let Some(t) = st.fact(cond, b) {
+                        let r = f.first_result(inst);
+                        f.replace_uses(r, if t { args[0] } else { args[1] });
+                        changed = true;
+                        replaced = true;
+                        continue;
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(t) = known {
+                let (ci, cv) = make_const(f, Type::I8, t as u128).unwrap();
+                out.push(ci);
+                let r = f.first_result(inst);
+                f.replace_uses(r, cv);
+                changed = true;
+                replaced = true;
+                continue;
+            }
+            // Overflow flags disproved by dominating bounds (`i + 1` inside `i < n`).
+            if let InstData::Overflow { op: op @ (OverflowOp::Uadd | OverflowOp::Sadd), args: [x, y] } = d {
+                let flag = f.result(inst, 1);
+                let k = iconst_of(f, y).map(|(t, k)| (k, sext(t, k)));
+                if let Some((k, ks)) = k {
+                    let signed = op == OverflowOp::Sadd;
+                    if (k != 0 && (!signed || ks > 0)) && st.add_no_overflow(f, x, k, signed, b) {
+                        // Keep the value result; the flag becomes 0 (dce turns the op into an add).
+                        if !matches!(f.values[flag.index()].def, ValueDef::Alias(_)) {
+                            let (ci, cv) = make_const(f, Type::I8, 0).unwrap();
+                            out.push(ci);
+                            f.replace_uses(flag, cv);
+                            changed = true;
+                            replaced = true;
+                        }
+                    }
+                }
+            }
+            let mut key = d;
+            normalize(&mut key);
+            if key != d {
+                f.insts[inst.index()] = key;
+            }
+            match st.pure.get(&key) {
+                Some(&(prev, pb)) if st.dt.dominates(pb, b) => {
+                    for k in 0..f.num_results(inst) {
+                        let (r, pr) = (f.result(inst, k), f.result(prev, k));
+                        f.replace_uses(r, pr);
+                    }
+                    changed = true;
+                    replaced = true;
+                    continue;
+                }
+                _ => {
+                    st.pure.insert(key, (inst, b));
+                }
+            }
+            out.push(inst);
+            continue;
+        }
+        let Some(alias) = alias else {
+            if let InstData::Brif { cond, then_dest, else_dest } = d {
+                if let Some(t) = st.fact(cond, b) {
+                    f.insts[inst.index()] = InstData::Jump { dest: if t { then_dest } else { else_dest } };
+                    changed = true;
+                }
+            }
+            out.push(inst);
+            continue;
+        };
+        match d {
+            InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                let (base, off) = decompose(f, addr, offset as i64);
+                let l = Loc { base, off, size: ty.bytes() as u64 };
+                if base == Base::Unknown {
+                    out.push(inst);
+                    continue;
+                }
+                if let Some(m) = mem.iter().rev().find(|m| m.loc == l) {
+                    let v = m.val;
+                    let vt = f.value_type(v);
+                    let r = f.first_result(inst);
+                    if vt == ty {
+                        f.replace_uses(r, v);
+                        changed = true;
+                        replaced = true;
+                        continue;
+                    }
+                    if vt.bits() == ty.bits() && vt.is_float() != ty.is_float() {
+                        let (bi, bv) = make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: v }, ty);
+                        out.push(bi);
+                        f.replace_uses(r, bv);
+                        changed = true;
+                        replaced = true;
+                        continue;
+                    }
+                }
+                push_fact(mem, MemFact { loc: l, val: f.first_result(inst), readonly: flags.contains(MemFlags::READONLY) });
+            }
+            InstData::Store { flags, value, addr, offset } => {
+                let ty = f.value_type(value);
+                let (base, off) = decompose(f, addr, offset as i64);
+                let l = Loc { base, off, size: ty.bytes() as u64 };
+                mem.retain(|m| !alias.may_alias(&m.loc, &l));
+                if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown {
+                    push_fact(mem, MemFact { loc: l, val: value, readonly: false });
+                }
+            }
+            InstData::MemOp { args: [dst, _, len], .. } => {
+                let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
+                let (base, off) = decompose(f, dst, 0);
+                let l = Loc { base, off, size };
+                mem.retain(|m| !alias.may_alias(&m.loc, &l));
+            }
+            InstData::Call { .. }
+            | InstData::CallIndirect { .. }
+            | InstData::AtomicLoad { .. }
+            | InstData::AtomicStore { .. }
+            | InstData::AtomicRmw { .. }
+            | InstData::AtomicCas { .. }
+            | InstData::Fence { .. } => {
+                mem.retain(|m| m.readonly || !alias.call_may_touch(&m.loc));
+            }
+            InstData::Brif { cond, then_dest, else_dest } => {
+                if let Some(t) = st.fact(cond, b) {
+                    f.insts[inst.index()] = InstData::Jump { dest: if t { then_dest } else { else_dest } };
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+        out.push(inst);
+    }
+    insts.clear();
+    f.blocks[b.index()].insts = std::mem::replace(out, insts);
+    (changed, replaced)
+}
+
+fn push_fact(mem: &mut Vec<MemFact>, m: MemFact) {
+    if mem.len() >= MAX_MEM_FACTS {
+        mem.remove(0);
+    }
+    mem.push(m);
+}

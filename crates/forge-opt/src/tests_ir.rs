@@ -1,0 +1,1114 @@
+//! Pass unit tests on hand-written IR shaped like rustc's lowering output.
+//! Each test checks the optimized text (substring checks) and runs the
+//! program before/after in the interpreter.
+
+use forge_interp::{Val, check_refines, run_outcome};
+use forge_ir::parse::parse_module;
+use forge_ir::print::function_to_string;
+use forge_ir::verify::verify_module;
+
+use crate::*;
+
+fn parse(src: &str) -> Module {
+    let m = parse_module(src).unwrap_or_else(|e| panic!("parse: {e}\n{src}"));
+    verify_module(&m).unwrap_or_else(|e| panic!("input does not verify: {e}"));
+    m
+}
+
+fn text(m: &Module, name: &str) -> String {
+    let id = m.decls.func_by_name(name).unwrap();
+    match m.body(id) {
+        Some(f) => function_to_string(f, Some(&m.decls)),
+        None => String::from("<removed>"),
+    }
+}
+
+/// Optimizes a copy at `level` and checks it against the original on `runs`.
+fn opt(src: &str, level: OptLevel, runs: &[(&str, Vec<Val>)]) -> Module {
+    let orig = parse(src);
+    let mut m = orig.clone();
+    optimize_module(&mut m, level);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    for (name, args) in runs {
+        let id = orig.decls.func_by_name(name).unwrap();
+        let a = run_outcome(&orig, id, args, 1_000_000);
+        let b = run_outcome(&m, id, args, 1_000_000);
+        check_refines(&a, &b).unwrap_or_else(|e| panic!("{name}({args:?}): {e}\n{m}"));
+    }
+    m
+}
+
+/// Checks a transformed module against the original source on `runs`.
+fn check_runs(src: &str, m: &Module, runs: &[(&str, Vec<Val>)]) {
+    let orig = parse(src);
+    for (name, args) in runs {
+        let id = orig.decls.func_by_name(name).unwrap();
+        let a = run_outcome(&orig, id, args, 1_000_000);
+        let b = run_outcome(m, id, args, 1_000_000);
+        check_refines(&a, &b).unwrap_or_else(|e| panic!("{name}({args:?}): {e}\n{m}"));
+    }
+}
+
+/// Applies a list of passes to every function.
+fn passes(src: &str, list: &[&str]) -> Module {
+    let mut m = parse(src);
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2 };
+    for b in m.bodies.iter_mut().flatten() {
+        for p in list {
+            run_pass(p, b, &cx);
+            forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("{p}: {e}\n{b}"));
+        }
+    }
+    m
+}
+
+fn has(t: &str, s: &str) -> bool {
+    t.contains(s)
+}
+
+#[track_caller]
+fn assert_has(t: &str, s: &str) {
+    assert!(has(t, s), "expected `{s}` in:\n{t}");
+}
+
+#[track_caller]
+fn assert_not(t: &str, s: &str) {
+    assert!(!has(t, s), "unexpected `{s}` in:\n{t}");
+}
+
+fn count(t: &str, s: &str) -> usize {
+    t.matches(s).count()
+}
+
+#[test]
+fn struct_copy_by_memcpy_is_scalarized() {
+    // fn get_y(p: &Point3) -> i64 { let q = *p; q.y }
+    let src = r#"
+func @get_y(i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 24
+  memcpy v1, v0, v2
+  v3 = load.i64 v1+8
+  return v3
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[]);
+    let t = text(&m, "get_y");
+    assert_not(&t, "memcpy");
+    assert_not(&t, "stack_addr");
+    assert_not(&t, "slot");
+    assert_has(&t, "load.i64 notrap aligned v0+8");
+    assert_eq!(count(&t, "load"), 1, "{t}");
+}
+
+#[test]
+fn enum_tag_switch_folds() {
+    // let x: Option<u32> = Some(v); match x { Some(y) => y + 1, None => 0 }
+    let src = r#"
+func @f(i32) -> i32 export {
+  ss0 = slot 8 align 4
+block0(v0: i32):
+  v1 = stack_addr ss0
+  v2 = iconst.i32 1
+  store v2, v1
+  store v0, v1+4
+  v3 = load.i32 v1
+  switch v3, block2 [0: block1, 1: block3]
+block1:
+  v4 = iconst.i32 0
+  return v4
+block2:
+  trap 0
+block3:
+  v5 = load.i32 v1+4
+  v6 = iconst.i32 1
+  v7 = iadd v5, v6
+  return v7
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("f", vec![Val::i32(41)])]);
+    let t = text(&m, "f");
+    assert_not(&t, "switch");
+    assert_not(&t, "load");
+    assert_not(&t, "trap 0");
+    assert_eq!(t.lines().filter(|l| l.starts_with("block")).count(), 1, "{t}");
+}
+
+#[test]
+fn bounds_check_in_counted_loop_is_removed() {
+    // for i in 0..len { acc += a[i] }   (a: &[i64], len == a.len())
+    let src = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @sum(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = icmp ult v3, v1
+  brif v5, block2, block4
+block2:
+  v6 = icmp ult v3, v1
+  brif v6, block3, block5
+block3:
+  v7 = iconst.i64 8
+  v8 = imul v3, v7
+  v9 = iadd v0, v8
+  v10 = load.i64 notrap aligned v9
+  v11 = iadd v4, v10
+  v12 = iconst.i64 1
+  v13 = iadd v3, v12
+  jump block1(v13, v11)
+block4:
+  return v4
+block5: cold
+  call @panic_bounds(v3, v1)
+  trap 1
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[]);
+    let t = text(&m, "sum");
+    assert_not(&t, "panic_bounds(");
+    assert_not(&t, "trap 1");
+    assert_eq!(count(&t, "icmp"), 1, "{t}");
+    assert_has(&t, "ishl");
+}
+
+#[test]
+fn masked_index_bounds_check_is_removed() {
+    // let a: [u8; 16]; a[i & 15]
+    let src = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @f(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 15
+  v3 = band v1, v2
+  v4 = iconst.i64 16
+  v5 = icmp ult v3, v4
+  brif v5, block1, block2
+block1:
+  v6 = iadd v0, v3
+  v7 = load.i8 v6
+  return v7
+block2: cold
+  call @panic_bounds(v3, v4)
+  trap 1
+}
+"#;
+    let m = opt(src, OptLevel::O1, &[]);
+    let t = text(&m, "f");
+    assert_not(&t, "panic_bounds(");
+    assert_not(&t, "icmp");
+}
+
+#[test]
+fn small_helpers_are_inlined_and_removed() {
+    let src = r#"
+func @add1(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iadd v0, v1
+  return v2
+}
+func @twice(i64) -> i64 local inlinehint {
+block0(v0: i64):
+  v1 = call @add1(v0)
+  v2 = call @add1(v1)
+  return v2
+}
+func @main(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @twice(v0)
+  v2 = call @twice(v1)
+  return v2
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("main", vec![Val::i64(5)])]);
+    let t = text(&m, "main");
+    assert_not(&t, "call");
+    assert_has(&t, "iconst.i64 4");
+    assert_eq!(count(&t, "iadd"), 1, "{t}");
+    assert_eq!(text(&m, "add1"), "<removed>");
+    assert_eq!(text(&m, "twice"), "<removed>");
+}
+
+#[test]
+fn inliner_respects_noinline_recursion_and_cold() {
+    let src = r#"
+func @rec(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp eq v0, v1
+  brif v2, block1, block2
+block1:
+  return v0
+block2:
+  v3 = iconst.i64 1
+  v4 = isub v0, v3
+  v5 = call @rec(v4)
+  return v5
+}
+func @never(i64) -> i64 local noinline {
+block0(v0: i64):
+  return v0
+}
+func @coldfn(i64) -> i64 local cold {
+block0(v0: i64):
+  return v0
+}
+func @main(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @rec(v0)
+  v2 = call @never(v1)
+  v3 = call @coldfn(v2)
+  return v3
+}
+"#;
+    let m = opt(src, OptLevel::O3, &[("main", vec![Val::i64(5)])]);
+    let t = text(&m, "main");
+    assert_has(&t, "call @never");
+    assert_has(&t, "call @coldfn");
+    assert_ne!(text(&m, "rec"), "<removed>");
+}
+
+#[test]
+fn closure_env_slot_disappears_after_inlining() {
+    // let k = 3; v.map(|x| x * k) -- the closure takes a pointer to its env.
+    let src = r#"
+func @closure(i64, i64) -> i64 local {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 notrap aligned v0
+  v3 = imul v1, v2
+  return v3
+}
+func @apply(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 3
+  store v2, v1
+  v3 = call @closure(v1, v0)
+  return v3
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("apply", vec![Val::i64(7)])]);
+    let t = text(&m, "apply");
+    assert_not(&t, "call");
+    assert_not(&t, "slot");
+    assert_not(&t, "load");
+    assert_has(&t, "imul");
+}
+
+#[test]
+fn division_by_constants_is_strength_reduced() {
+    let src = r#"
+func @f(i64, i32, i8, i64) -> i64, i32, i8, i64, i64 export {
+block0(v0: i64, v1: i32, v2: i8, v3: i64):
+  v4 = iconst.i64 10
+  v5 = udiv v0, v4
+  v6 = iconst.i32 7
+  v7 = sdiv v1, v6
+  v8 = iconst.i8 3
+  v9 = urem v2, v8
+  v10 = iconst.i64 16
+  v11 = sdiv v3, v10
+  v12 = iconst.i64 -1000
+  v13 = srem v3, v12
+  return v5, v7, v9, v11, v13
+}
+"#;
+    let mut runs = Vec::new();
+    for &(a, b, c, d) in &[(0i64, 0i32, 0i8, 0i64), (12345, -7, -1, -17), (i64::MAX, i32::MIN, 127, i64::MIN), (-1, 99, -128, 99999)] {
+        runs.push(("f", vec![Val::i64(a), Val::i32(b), Val::i8(c), Val::i64(d)]));
+    }
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "f");
+    for op in ["udiv", "sdiv", "urem", "srem"] {
+        assert_not(&t, &format!("= {op} "));
+    }
+    assert_has(&t, "umulhi");
+    assert_has(&t, "smulhi");
+}
+
+#[test]
+fn licm_hoists_invariant_computation() {
+    let src = r#"
+decl @sink(i64) import
+func @f(i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v4: i64):
+  v5 = icmp ult v4, v0
+  brif v5, block2, block3
+block2:
+  v6 = imul v1, v2
+  v7 = iconst.i64 12
+  v8 = udiv v6, v7
+  v9 = iadd v8, v4
+  call @sink(v9)
+  v10 = iconst.i64 1
+  v11 = iadd v4, v10
+  jump block1(v11)
+block3:
+  return
+}
+"#;
+    let m = passes(src, &["licm"]);
+    let t = text(&m, "f");
+    // imul and the (safe) udiv by 12 now precede the loop header.
+    let header = t.find("block1(").unwrap();
+    let imul = t.find("imul").unwrap();
+    let udiv = t.find("udiv").unwrap();
+    assert!(imul < header && udiv < header, "{t}");
+    let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(3), Val::i64(5), Val::i64(7)])]);
+}
+
+#[test]
+fn licm_does_not_hoist_unsafe_division_or_plain_loads() {
+    let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3, v3)
+block1(v4: i64, v20: i64):
+  v5 = icmp ult v4, v0
+  brif v5, block2, block3
+block2:
+  v6 = udiv v1, v2
+  v7 = load.i64 v1
+  v8 = iadd v6, v7
+  v9 = iadd v20, v8
+  v10 = iconst.i64 1
+  v11 = iadd v4, v10
+  jump block1(v11, v9)
+block3:
+  return v20
+}
+"#;
+    let m = passes(src, &["licm"]);
+    let t = text(&m, "f");
+    let header = t.find("block1(").unwrap();
+    assert!(t.find("udiv").unwrap() > header, "{t}");
+    assert!(t.find("load").unwrap() > header, "{t}");
+}
+
+#[test]
+fn store_to_load_forwarding_and_dse() {
+    let src = r#"
+decl @g(i64) import
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  store v1, v0
+  store v2, v0+8
+  v3 = load.i64 v0
+  store v3, v0
+  v4 = load.i64 v0+8
+  v5 = iadd v3, v4
+  store v5, v0+16
+  store v4, v0+16
+  return v5
+}
+"#;
+    let m = passes(src, &["cse", "dse", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "load");
+    // `store v3, v0` and the first store to v0+16 are dead.
+    assert_eq!(count(&t, "store"), 3, "{t}");
+    let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(0x3_0000_0100), Val::i64(1), Val::i64(2)])]);
+}
+
+#[test]
+fn calls_block_forwarding_of_escaped_memory_only() {
+    let src = r#"
+decl @ext(i64) import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store v1, v2
+  v3 = stack_addr ss1
+  store v1, v3
+  store v1, v0
+  call @ext(v3)
+  v4 = load.i64 v2
+  v5 = load.i64 v3
+  v6 = load.i64 v0
+  v7 = iadd v4, v5
+  v8 = iadd v7, v6
+  return v8
+}
+"#;
+    let m = passes(src, &["cse", "dce"]);
+    let t = text(&m, "f");
+    // ss0 does not escape: its load is forwarded; ss1 escapes; v0 may alias.
+    assert_eq!(count(&t, "load"), 2, "{t}");
+}
+
+#[test]
+fn if_conversion_forms_select() {
+    // fn max(a, b) { if a > b { a } else { b } }  plus a triangle.
+    let src = r#"
+func @max(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp sgt v0, v1
+  brif v2, block1, block2
+block1:
+  jump block3(v0)
+block2:
+  jump block3(v1)
+block3(v3: i64):
+  return v3
+}
+func @clamp_add(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp slt v0, v1
+  brif v2, block1, block2(v0)
+block1:
+  v3 = iconst.i64 3
+  v4 = iadd v0, v3
+  jump block2(v4)
+block2(v5: i64):
+  return v5
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("max", vec![Val::i64(3), Val::i64(-4)]), ("clamp_add", vec![Val::i64(1), Val::i64(9)])]);
+    for f in ["max", "clamp_add"] {
+        let t = text(&m, f);
+        assert_has(&t, "select");
+        assert_not(&t, "brif");
+    }
+}
+
+#[test]
+fn constant_trip_loop_is_fully_unrolled_at_o3() {
+    let src = r#"
+func @dot4(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = iconst.i64 4
+  v6 = icmp ult v3, v5
+  brif v6, block2, block3
+block2:
+  v7 = iconst.i64 3
+  v8 = ishl v3, v7
+  v9 = iadd v0, v8
+  v10 = load.i64 v9
+  v11 = iadd v1, v8
+  v12 = load.i64 v11
+  v13 = imul v10, v12
+  v14 = iadd v4, v13
+  v15 = iconst.i64 1
+  v16 = iadd v3, v15
+  jump block1(v16, v14)
+block3:
+  return v4
+}
+"#;
+    let m = opt(src, OptLevel::O3, &[]);
+    let t = text(&m, "dot4");
+    assert_not(&t, "brif");
+    assert_eq!(count(&t, "imul"), 4, "{t}");
+    assert_eq!(count(&t, "load"), 8, "{t}");
+    // O2 keeps the loop.
+    let m2 = opt(src, OptLevel::O2, &[]);
+    assert_has(&text(&m2, "dot4"), "brif");
+}
+
+#[test]
+fn instcombine_identities_and_folding() {
+    let src = r#"
+func @f(i64, i32) -> i64, i32, i8, i64 export {
+block0(v0: i64, v1: i32):
+  v2 = iconst.i64 0
+  v3 = iadd v0, v2
+  v4 = iconst.i64 1
+  v5 = imul v3, v4
+  v6 = isub v5, v5
+  v7 = bor v6, v0
+  v8 = iconst.i64 5
+  v9 = iadd v7, v8
+  v10 = iconst.i64 7
+  v11 = iadd v9, v10
+  v12 = uext.i64 v1
+  v13 = trunc.i32 v12
+  v14 = icmp eq v0, v0
+  v15 = iconst.i64 8
+  v16 = imul v0, v15
+  return v11, v13, v14, v16
+}
+"#;
+    let m = passes(src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert_has(&t, "iconst.i64 12");
+    assert_eq!(count(&t, "iadd"), 1, "{t}");
+    assert_not(&t, "uext");
+    assert_not(&t, "trunc");
+    assert_not(&t, "icmp");
+    assert_has(&t, "ishl");
+    assert_not(&t, "imul");
+}
+
+#[test]
+fn cfg_simplify_threads_and_merges() {
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i8 1
+  brif v1, block1, block2
+block1:
+  jump block3
+block2:
+  v2 = iconst.i64 9
+  jump block4(v2)
+block3:
+  jump block4(v0)
+block4(v3: i64):
+  v4 = iconst.i64 1
+  v5 = iadd v3, v4
+  return v5
+}
+"#;
+    let m = passes(src, &["cfg_simplify"]);
+    let t = text(&m, "f");
+    assert_eq!(t.lines().filter(|l| l.starts_with("block")).count(), 1, "{t}");
+    assert_not(&t, "brif");
+}
+
+#[test]
+fn dce_removes_dead_loop_carried_values() {
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1, v1)
+block1(v2: i64, v3: i64):
+  v4 = icmp ult v2, v0
+  brif v4, block2, block3
+block2:
+  v5 = imul v3, v3
+  v6 = iconst.i64 1
+  v7 = iadd v2, v6
+  jump block1(v7, v5)
+block3:
+  return v2
+}
+"#;
+    let m = passes(src, &["dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "imul");
+    assert_has(&t, "block1(v2: i64):");
+}
+
+#[test]
+fn sroa_mixed_size_accesses() {
+    // store i64, read back the halves and a byte; partial overwrite.
+    let src = r#"
+func @f(i64, i8) -> i32, i32, i8, i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i8):
+  v2 = stack_addr ss0
+  store v0, v2
+  v3 = load.i32 v2
+  v4 = load.i32 v2+4
+  store v1, v2+2
+  v5 = load.i8 v2+3
+  v6 = load.i64 v2
+  return v3, v4, v5, v6
+}
+"#;
+    let runs = vec![("f", vec![Val::i64(0x1122_3344_5566_7788), Val::i8(-1)]), ("f", vec![Val::i64(-2), Val::i8(5)])];
+    let m = opt(src, OptLevel::O1, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "load");
+    assert_not(&t, "store");
+}
+
+#[test]
+fn sroa_promotes_across_loops_and_diamonds() {
+    // let mut s = (0, 0); for i in 0..n { if i & 1 { s.0 += i } else { s.1 += i } }
+    let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 0
+  store v2, v1
+  store v2, v1+8
+  jump block1(v2)
+block1(v3: i64):
+  v4 = icmp ult v3, v0
+  brif v4, block2, block5
+block2:
+  v5 = iconst.i64 1
+  v6 = band v3, v5
+  brif v6, block3, block4
+block3:
+  v7 = load.i64 v1
+  v8 = iadd v7, v3
+  store v8, v1
+  jump block6
+block4:
+  v9 = load.i64 v1+8
+  v10 = iadd v9, v3
+  store v10, v1+8
+  jump block6
+block6:
+  v11 = iconst.i64 1
+  v12 = iadd v3, v11
+  jump block1(v12)
+block5:
+  v13 = load.i64 v1
+  v14 = load.i64 v1+8
+  v15 = imul v13, v14
+  return v15
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("f", vec![Val::i64(10)]), ("f", vec![Val::i64(0)])]);
+    let t = text(&m, "f");
+    assert_not(&t, "load");
+    assert_not(&t, "store");
+    assert_not(&t, "slot");
+}
+
+#[test]
+fn escaping_slot_is_not_promoted() {
+    let src = r#"
+decl @ext(i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store v0, v1
+  call @ext(v1)
+  v2 = load.i64 v1
+  return v2
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[]);
+    let t = text(&m, "f");
+    assert_has(&t, "load");
+    assert_has(&t, "call @ext");
+}
+
+#[test]
+fn layout_moves_cold_blocks_last() {
+    let src = r#"
+decl @panic() import cold noreturn
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 100
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block2:
+  call @panic()
+  trap 0
+block1:
+  v3 = iconst.i64 1
+  v4 = iadd v0, v3
+  return v4
+}
+"#;
+    let m = passes(src, &["layout"]);
+    let t = text(&m, "f");
+    let p = t.find("call @panic").unwrap();
+    let r = t.find("return").unwrap();
+    assert!(r < p, "{t}");
+    assert_has(&t, ": cold");
+}
+
+#[test]
+fn dead_local_functions_are_removed() {
+    let src = r#"
+func @unused(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @used_by_ptr(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @main(i64) -> i64 export {
+block0(v0: i64):
+  v1 = symbol_addr @used_by_ptr
+  v2 = iadd v1, v0
+  return v2
+}
+"#;
+    let m = opt(src, OptLevel::O1, &[]);
+    assert_eq!(text(&m, "unused"), "<removed>");
+    assert_ne!(text(&m, "used_by_ptr"), "<removed>");
+}
+
+#[test]
+fn indirect_call_to_known_function_is_devirtualized() {
+    let src = r#"
+func @callee(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = imul v0, v1
+  return v2
+}
+func @main(i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(v0: i64):
+  v1 = symbol_addr @callee
+  v2 = call_indirect sig0, v1(v0)
+  return v2
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("main", vec![Val::i64(21)])]);
+    let t = text(&m, "main");
+    assert_not(&t, "call");
+    assert_has(&t, "ishl");
+}
+
+#[test]
+fn volatile_and_atomics_are_preserved() {
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  store volatile v1, v0
+  store volatile v1, v0
+  v2 = load.i64 volatile v0
+  v3 = load.i64 volatile v0
+  v4 = atomic_rmw.i64 add seqcst v0, v1
+  v5 = atomic_load.i64 acquire v0
+  v6 = iadd v2, v3
+  v7 = iadd v6, v5
+  return v7
+}
+"#;
+    let m = opt(src, OptLevel::O3, &[]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "store volatile"), 2, "{t}");
+    assert_eq!(count(&t, "load.i64 volatile"), 2, "{t}");
+    assert_has(&t, "atomic_rmw");
+    assert_has(&t, "atomic_load");
+}
+
+#[test]
+fn o0_is_identity() {
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iadd v0, v1
+  return v2
+}
+"#;
+    let orig = parse(src);
+    let mut m = orig.clone();
+    optimize_module(&mut m, OptLevel::O0);
+    assert_eq!(format!("{orig}"), format!("{m}"));
+}
+
+#[test]
+fn jump_threading_through_option_tag() {
+    // while let Some(x) = it.next() { acc += x }  with Range::next inlined.
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1, v1)
+block1(v2: i64, v3: i64):
+  v4 = icmp ult v2, v0
+  brif v4, block2, block3
+block2:
+  v5 = iconst.i64 1
+  v6 = iadd v2, v5
+  v7 = iconst.i8 1
+  jump block4(v7, v2, v6)
+block3:
+  v8 = iconst.i8 0
+  v9 = iconst.i64 0
+  jump block4(v8, v9, v2)
+block4(v10: i8, v11: i64, v12: i64):
+  switch v10, block7 [0: block5, 1: block6]
+block5:
+  return v3
+block6:
+  v13 = iadd v3, v11
+  jump block1(v12, v13)
+block7:
+  trap 0
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("f", vec![Val::i64(10)]), ("f", vec![Val::i64(0)])]);
+    let t = text(&m, "f");
+    assert_not(&t, "switch");
+    assert_not(&t, "i8");
+    assert_eq!(count(&t, "icmp"), 1, "{t}");
+    let m = passes(src, &["jump_thread", "cfg_simplify", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "switch");
+}
+
+#[test]
+fn loads_from_rodata_fold_and_switch_on_bools() {
+    let src = r#"
+decl @ext() import
+data @layout local rodata align 8 = "\08\00\00\00\00\00\00\00\10\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 16 @ext+4
+func @f(i64) -> i64, i64, i64 export {
+block0(v0: i64):
+  v1 = symbol_addr @layout
+  v2 = load.i64 notrap v1
+  v3 = load.i32 notrap v1+8
+  v4 = uext.i64 v3
+  v5 = load.i64 notrap v1+16
+  v6 = select v0, v2, v4
+  v7 = iconst.i64 1
+  v8 = iconst.i64 0
+  v9 = select v0, v7, v8
+  switch v9, block3 [0: block1, 1: block2]
+block1:
+  return v6, v5, v8
+block2:
+  return v6, v5, v7
+block3:
+  trap 0
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("f", vec![Val::i64(0)]), ("f", vec![Val::i64(5)])]);
+    let t = text(&m, "f");
+    assert_not(&t, "load");
+    assert_not(&t, "switch");
+    assert_has(&t, "symbol_addr @ext+4");
+}
+
+#[test]
+fn dse_keeps_store_read_by_overlapping_memmove() {
+    // Regression (fuzz seed 609042): the memmove reads the stored bytes
+    // before overwriting part of them.
+    let src = r#"
+decl @sink_mem(i64, i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i8 204
+  v3 = iconst.i64 24
+  memset v1, v2, v3
+  store v0, v1+8
+  v4 = stack_addr ss0+5
+  v5 = stack_addr ss0+10
+  v6 = iconst.i64 14
+  memmove v4, v5, v6
+  call @sink_mem(v1, v3)
+  return v0
+}
+"#;
+    let m = passes(src, &["dse"]);
+    assert_has(&text(&m, "f"), "store v0");
+    let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(0x1122334455667788)])]);
+}
+
+#[test]
+fn row_slice_length_folds_and_bounds_check_goes() {
+    // let row = &v[i*n..(i+1)*n]; for j in 0..n { row[j] }
+    let src = r#"
+decl @panic_bounds(i64, i64) import cold noreturn
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 1
+  v4 = iadd v2, v3
+  v5 = imul v4, v1
+  v6 = imul v2, v1
+  v7 = isub v5, v6
+  v8 = iconst.i64 3
+  v9 = ishl v6, v8
+  v10 = iadd v0, v9
+  v11 = iconst.i64 0
+  jump block1(v11, v11)
+block1(v12: i64, v13: i64):
+  v14 = icmp ult v12, v1
+  brif v14, block2, block4
+block2:
+  v15 = icmp ult v12, v7
+  brif v15, block3, block5
+block3:
+  v16 = ishl v12, v8
+  v17 = iadd v10, v16
+  v18 = load.i64 v17
+  v19 = iadd v13, v18
+  v20 = iadd v12, v3
+  jump block1(v20, v19)
+block4:
+  return v13
+block5: cold
+  call @panic_bounds(v12, v7)
+  trap 1
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[]);
+    let t = text(&m, "f");
+    assert_not(&t, "panic_bounds(");
+    assert_not(&t, "isub");
+}
+
+#[test]
+fn sroa_promotes_before_late_escape() {
+    // let mut sum = 0; for i in 0..n { sum += i } ; print(&sum)
+    let src = r#"
+decl @sink_mem(i64, i64) import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 0
+  brif v1, block5, block6
+block5:
+  store v3, v2
+  jump block1(v3)
+block6:
+  v20 = iconst.i64 7
+  store v20, v2
+  jump block1(v3)
+block1(v4: i64):
+  v5 = icmp ult v4, v0
+  brif v5, block2, block3
+block2:
+  v6 = load.i64 v2
+  v7 = iadd v6, v4
+  store v7, v2
+  v8 = iconst.i64 1
+  v9 = iadd v4, v8
+  jump block1(v9)
+block3:
+  v10 = iconst.i64 8
+  call @sink_mem(v2, v10)
+  v11 = load.i64 v2
+  return v11
+}
+"#;
+    let runs = vec![("f", vec![Val::i64(10), Val::i64(0)]), ("f", vec![Val::i64(3), Val::i64(1)]), ("f", vec![Val::i64(0), Val::i64(0)])];
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "f");
+    // The loop body has no memory traffic; one store-back before the call.
+    assert_eq!(count(&t, "store"), 1, "{t}");
+    assert_eq!(count(&t, "load"), 1, "{t}");
+}
+
+#[test]
+fn sroa_store_back_merges_values_from_both_paths() {
+    // The slot is written on two paths that join before it escapes, and it is
+    // never loaded before: the store-back must see the merged value.
+    let src = r#"
+decl @sink(i64) import
+decl @sink_mem(i64, i64) import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  brif v1, block1, block2
+block1:
+  store v0, v2
+  store v1, v2+8
+  jump block3
+block2:
+  v3 = iconst.i64 42
+  store v3, v2
+  store v3, v2+8
+  jump block3
+block3:
+  call @sink(v0)
+  jump block4
+block4:
+  v4 = iconst.i64 16
+  call @sink_mem(v2, v4)
+  return v0
+}
+"#;
+    let runs = vec![("f", vec![Val::i64(5), Val::i64(0)]), ("f", vec![Val::i64(5), Val::i64(9)])];
+    let m = passes(src, &["sroa"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "store"), 2, "{t}");
+    check_runs(src, &m, &runs);
+    let _ = opt(src, OptLevel::O2, &runs);
+}
+
+#[test]
+fn overflow_check_on_loop_counter_is_removed() {
+    // debug-style `i += 1` with overflow check inside `while i < n`
+    let src = r#"
+decl @panic_overflow() import cold noreturn
+func @f(i64, i32) -> i64, i32 export {
+block0(v0: i64, v1: i32):
+  v2 = iconst.i64 0
+  v20 = iconst.i32 0
+  jump block1(v2, v20)
+block1(v3: i64, v21: i32):
+  v4 = icmp ult v3, v0
+  brif v4, block2, block4
+block2:
+  v5 = iconst.i64 1
+  v6, v7 = uadd_overflow v3, v5
+  brif v7, block5, block3
+block3:
+  v22 = iconst.i32 100
+  v23 = icmp slt v21, v22
+  v24 = iconst.i32 1
+  v25, v26 = sadd_overflow v21, v24
+  v27 = select v23, v25, v21
+  v28 = select v23, v26, v26
+  brif v28, block5, block6
+block6:
+  jump block1(v6, v27)
+block4:
+  return v3, v21
+block5: cold
+  call @panic_overflow()
+  trap 1
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("f", vec![Val::i64(5), Val::i32(0)]), ("f", vec![Val::i64(1000), Val::i32(0)])]);
+    let t = text(&m, "f");
+    assert_not(&t, "uadd_overflow");
+    // The signed counter is not guarded on every path: its check stays.
+    assert_has(&t, "sadd_overflow");
+}
+
+#[test]
+fn overflow_facts_respect_signedness_and_strictness() {
+    // x <s 5 says nothing about unsigned overflow of x + 1 (x = -1);
+    // x <=u y says nothing about x + 1 (x = y = MAX).
+    let src = r#"
+decl @sink(i64) import
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 5
+  v3 = icmp slt v0, v2
+  brif v3, block1, block2
+block1:
+  v4 = iconst.i64 1
+  v5, v6 = uadd_overflow v0, v4
+  v7 = uext.i64 v6
+  call @sink(v7)
+  v8 = icmp ule v0, v1
+  brif v8, block3, block2
+block3:
+  v9, v10 = uadd_overflow v0, v4
+  v11 = uext.i64 v10
+  call @sink(v11)
+  v12, v13 = sadd_overflow v0, v4
+  v14 = uext.i64 v13
+  call @sink(v14)
+  jump block2
+block2:
+  return v0
+}
+"#;
+    let runs = vec![
+        ("f", vec![Val::i64(-1), Val::i64(-1)]),
+        ("f", vec![Val::i64(i64::MAX), Val::i64(-1)]),
+        ("f", vec![Val::i64(3), Val::i64(4)]),
+    ];
+    let m = passes(src, &["cse", "dce"]);
+    check_runs(src, &m, &runs);
+    let _ = opt(src, OptLevel::O2, &runs);
+}

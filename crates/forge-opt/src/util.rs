@@ -1,0 +1,372 @@
+//! Shared helpers for the passes: constants, edges, use counts, CFG utilities.
+
+use forge_ir::analysis::{Cfg, DomTree};
+use forge_ir::*;
+use smallvec::SmallVec;
+
+// ------------------------------------------------------------------ constants
+
+#[inline]
+pub fn mask(ty: Type, bits: u128) -> u128 {
+    let w = ty.bits();
+    if w >= 128 { bits } else { bits & ((1u128 << w) - 1) }
+}
+
+#[inline]
+pub fn sext(ty: Type, bits: u128) -> i128 {
+    let s = 128 - ty.bits();
+    ((bits << s) as i128) >> s
+}
+
+/// Canonical bits of an `iconst` / `fconst` instruction.
+pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
+    match *d {
+        InstData::Iconst { ty, imm } => Some((ty, mask(ty, imm as i128 as u128))),
+        InstData::Fconst { ty, bits } => {
+            Some((ty, if ty == Type::F32 { bits as u32 as u128 } else { bits as u64 as u128 }))
+        }
+        _ => None,
+    }
+}
+
+/// If `v` is an integer constant, its type and (masked) bits.
+#[inline]
+pub fn iconst_of(f: &Function, v: Value) -> Option<(Type, u128)> {
+    match f.value_inst_data(v)? {
+        &InstData::Iconst { ty, imm } => Some((ty, mask(ty, imm as i128 as u128))),
+        _ => None,
+    }
+}
+
+/// Integer or float constant bits.
+#[inline]
+pub fn const_of(f: &Function, v: Value) -> Option<(Type, u128)> {
+    inst_const_bits(f.value_inst_data(v)?)
+}
+
+/// The `InstData` materializing a constant, or `None` if an i128 value does
+/// not fit the sign-extended 64-bit immediate.
+pub fn const_data(ty: Type, bits: u128) -> Option<InstData> {
+    match ty {
+        Type::F32 => Some(InstData::Fconst { ty, bits: bits as u32 as u64 }),
+        Type::F64 => Some(InstData::Fconst { ty, bits: bits as u64 }),
+        Type::I128 => {
+            let imm = bits as u64 as i64;
+            (imm as i128 as u128 == bits).then_some(InstData::Iconst { ty, imm })
+        }
+        Type::I64 => Some(InstData::Iconst { ty, imm: bits as u64 as i64 }),
+        _ => Some(InstData::Iconst { ty, imm: mask(ty, bits) as i64 }),
+    }
+}
+
+/// Creates (but does not place) a constant instruction.
+pub fn make_const(f: &mut Function, ty: Type, bits: u128) -> Option<(Inst, Value)> {
+    let d = const_data(ty, bits)?;
+    let i = f.make_inst(d, &[ty]);
+    Some((i, f.first_result(i)))
+}
+
+/// Creates (but does not place) a one-result instruction.
+pub fn make1(f: &mut Function, d: InstData, ty: Type) -> (Inst, Value) {
+    let i = f.make_inst(d, &[ty]);
+    (i, f.first_result(i))
+}
+
+// ---------------------------------------------------------------------- edges
+
+/// The `idx`-th successor edge of terminator `term`.
+pub fn edge(f: &Function, term: Inst, idx: usize) -> BlockCall {
+    match f.insts[term.index()] {
+        InstData::Jump { dest } => dest,
+        InstData::Brif { then_dest, else_dest, .. } => {
+            if idx == 0 {
+                then_dest
+            } else {
+                else_dest
+            }
+        }
+        InstData::Switch { table, .. } => {
+            let t = &f.switches[table.index()];
+            if idx < t.cases.len() { t.cases[idx].1 } else { t.default }
+        }
+        _ => unreachable!("not a branch"),
+    }
+}
+
+pub fn edge_mut(f: &mut Function, term: Inst, idx: usize) -> &mut BlockCall {
+    if let InstData::Switch { table, .. } = f.insts[term.index()] {
+        let t = &mut f.switches[table.index()];
+        let n = t.cases.len();
+        return if idx < n { &mut t.cases[idx].1 } else { &mut t.default };
+    }
+    match &mut f.insts[term.index()] {
+        InstData::Jump { dest } => dest,
+        InstData::Brif { then_dest, else_dest, .. } => {
+            if idx == 0 {
+                then_dest
+            } else {
+                else_dest
+            }
+        }
+        _ => unreachable!("not a branch"),
+    }
+}
+
+pub fn num_edges(f: &Function, term: Inst) -> usize {
+    match f.insts[term.index()] {
+        InstData::Jump { .. } => 1,
+        InstData::Brif { .. } => 2,
+        InstData::Switch { table, .. } => f.switches[table.index()].cases.len() + 1,
+        _ => 0,
+    }
+}
+
+/// Incoming edges of every block: `(terminator, edge index)`.
+pub fn incoming_edges(f: &Function) -> Vec<SmallVec<[(Inst, u32); 4]>> {
+    let mut inc: Vec<SmallVec<[(Inst, u32); 4]>> = vec![SmallVec::new(); f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            let mut i = 0u32;
+            f.for_each_dest(t, |bc| {
+                inc[bc.block.index()].push((t, i));
+                i += 1;
+            });
+        }
+    }
+    inc
+}
+
+/// Removes the block params of `b` where `keep[i]` is false and drops the
+/// corresponding arguments on all incoming edges.
+pub fn remove_block_params(f: &mut Function, b: Block, keep: &[bool], incoming: &[(Inst, u32)]) {
+    if keep.iter().all(|&k| k) {
+        return;
+    }
+    f.retain_block_params(b, keep);
+    let mut buf: SmallVec<[Value; 8]> = SmallVec::new();
+    for &(t, e) in incoming {
+        let bc = edge(f, t, e as usize);
+        debug_assert_eq!(bc.block, b);
+        buf.clear();
+        buf.extend(f.list(bc.args).iter().zip(keep).filter(|&(_, &k)| k).map(|(&v, _)| v));
+        let l = f.make_list(&buf);
+        edge_mut(f, t, e as usize).args = l;
+    }
+}
+
+/// Appends `vals` to the args of edge `(term, idx)`.
+pub fn append_edge_args(f: &mut Function, term: Inst, idx: usize, vals: &[Value]) {
+    if vals.is_empty() {
+        return;
+    }
+    let bc = edge(f, term, idx);
+    let mut buf: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
+    buf.extend_from_slice(vals);
+    let l = f.make_list(&buf);
+    edge_mut(f, term, idx).args = l;
+}
+
+// ----------------------------------------------------------------- analyses
+
+/// Block containing each placed instruction (`INVALID` for unplaced ones).
+pub fn inst_blocks(f: &Function) -> Vec<Block> {
+    let mut m = vec![Block::INVALID; f.insts.len()];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            m[i.index()] = b;
+        }
+    }
+    m
+}
+
+/// Number of uses of every (resolved) value among placed instructions.
+pub fn use_counts(f: &Function) -> Vec<u32> {
+    let mut c = vec![0u32; f.values.len()];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| c[f.resolve(v).index()] += 1);
+        }
+    }
+    c
+}
+
+/// Removes blocks not reachable from the entry. Returns true if any was removed.
+pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let mut seen = BitSet::new(f.blocks.len());
+    let mut stack = vec![entry];
+    seen.insert(entry.index());
+    while let Some(b) = stack.pop() {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| {
+                if seen.insert(bc.block.index()) {
+                    stack.push(bc.block);
+                }
+            });
+        }
+    }
+    let before = f.layout.len();
+    f.layout.retain(|b| seen.contains(b.index()));
+    f.layout.len() != before
+}
+
+/// CFG + dominator tree of the current function.
+pub fn cfg_dom(f: &Function) -> (Cfg, DomTree) {
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    (cfg, dt)
+}
+
+#[inline(always)]
+fn res(values: &[ValueData], mut v: Value) -> Value {
+    while let ValueDef::Alias(t) = values[v.index()].def {
+        v = t;
+    }
+    v
+}
+
+#[inline]
+fn res_list(values: &[ValueData], pool: &mut [Value], l: ValueList) {
+    for v in &mut pool[l.start as usize..(l.start + l.len) as usize] {
+        *v = res(values, *v);
+    }
+}
+
+/// Resolves the operands of `inst` in place (no allocation).
+pub fn resolve_args(f: &mut Function, inst: Inst) {
+    let Function { insts, values, pool, switches, .. } = f;
+    let r = |v: &mut Value| *v = res(values, *v);
+    match &mut insts[inst.index()] {
+        InstData::Iconst { .. }
+        | InstData::Fconst { .. }
+        | InstData::StackAddr { .. }
+        | InstData::SymbolAddr { .. }
+        | InstData::TlsAddr { .. }
+        | InstData::Fence { .. }
+        | InstData::Trap { .. } => {}
+        InstData::Unary { arg, .. } => r(arg),
+        InstData::Binary { args, .. }
+        | InstData::Overflow { args, .. }
+        | InstData::Icmp { args, .. }
+        | InstData::Fcmp { args, .. } => {
+            let [a, b] = args;
+            r(a);
+            r(b);
+        }
+        InstData::Select { cond, args } => {
+            r(cond);
+            let [a, b] = args;
+            r(a);
+            r(b);
+        }
+        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => r(addr),
+        InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
+            r(value);
+            r(addr);
+        }
+        InstData::AtomicRmw { addr, value, .. } => {
+            r(addr);
+            r(value);
+        }
+        InstData::AtomicCas { addr, expected, replacement, .. } => {
+            r(addr);
+            r(expected);
+            r(replacement);
+        }
+        InstData::MemOp { args, .. } => {
+            for a in args.iter_mut() {
+                r(a);
+            }
+        }
+        InstData::Call { args, .. } => res_list(values, pool, *args),
+        InstData::CallIndirect { callee, args, .. } => {
+            r(callee);
+            res_list(values, pool, *args);
+        }
+        InstData::Jump { dest } => res_list(values, pool, dest.args),
+        InstData::Brif { cond, then_dest, else_dest } => {
+            r(cond);
+            res_list(values, pool, then_dest.args);
+            res_list(values, pool, else_dest.args);
+        }
+        InstData::Switch { arg, table } => {
+            r(arg);
+            let t = &switches[table.index()];
+            for (_, bc) in &t.cases {
+                res_list(values, pool, bc.args);
+            }
+            res_list(values, pool, t.default.args);
+        }
+        InstData::Return { args } => res_list(values, pool, *args),
+    }
+}
+
+/// The invariant every pass maintains: no placed instruction has an
+/// aliased operand (passes rely on it to skip resolution). Returns the first
+/// offending instruction.
+pub fn find_aliased_operand(f: &Function) -> Option<(Block, Inst, Value)> {
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let mut bad = None;
+            f.for_each_arg(i, |v| {
+                if bad.is_none() && matches!(f.values[v.index()].def, ValueDef::Alias(_)) {
+                    bad = Some(v);
+                }
+            });
+            if let Some(v) = bad {
+                return Some((b, i, v));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves every operand of every placed instruction (cheaper than
+/// `Function::resolve_all_aliases`: ignores dead instructions and lists).
+pub fn resolve_aliases(f: &mut Function) {
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        for k in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            resolve_args(f, i);
+        }
+    }
+}
+
+/// Pre-order traversal of the dominator tree (iterative).
+pub fn dom_preorder(dt: &DomTree) -> Vec<Block> {
+    let mut out = Vec::with_capacity(dt.rpo.len());
+    let Some(&entry) = dt.rpo.first() else { return out };
+    let mut stack = vec![entry];
+    while let Some(b) = stack.pop() {
+        out.push(b);
+        for &c in dt.children[b.index()].iter().rev() {
+            stack.push(c);
+        }
+    }
+    out
+}
+
+/// Conservative loop test: false only if every edge goes forward in layout
+/// order (then the layout is a topological order and there is no cycle).
+pub fn may_have_loops(f: &Function) -> bool {
+    let mut pos = vec![u32::MAX; f.blocks.len()];
+    for (i, &b) in f.layout.iter().enumerate() {
+        pos[b.index()] = i as u32;
+    }
+    for (i, &b) in f.layout.iter().enumerate() {
+        if let Some(t) = f.terminator(b) {
+            let mut back = false;
+            f.for_each_dest(t, |bc| back |= pos[bc.block.index()] <= i as u32);
+            if back {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True if a block's instructions contain anything that writes memory.
+pub fn block_writes_memory(f: &Function, b: Block) -> bool {
+    f.block_insts(b).iter().any(|&i| f.inst(i).writes_memory())
+}

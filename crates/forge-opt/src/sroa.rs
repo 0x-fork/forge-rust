@@ -1,0 +1,729 @@
+//! Scalar replacement of aggregates + mem2reg.
+//!
+//! A stack slot is promoted when every use of its address (through constant
+//! offsets) is a non-volatile load or store address, or a `memcpy`/`memmove`/
+//! `memset` operand with a small constant length. Memory operations touching
+//! such slots are first expanded into loads/stores, chunked along the field
+//! boundaries of the slots involved. Accesses are then partitioned into
+//! fields: identical `(offset, size)` accesses form a field of that type
+//! (int/float punning via `bitcast`); overlapping accesses of different sizes
+//! form an integer field (≤ 8 bytes) accessed with shifts/masks
+//! (little-endian). Each field becomes an SSA variable: block params are
+//! placed at the iterated dominance frontier of its stores, pruned by
+//! liveness, and uses are renamed in one dominator-tree walk. Reads of
+//! never-written bytes produce zero.
+
+use forge_ir::analysis::{Cfg, DomTree};
+use forge_ir::*;
+use smallvec::SmallVec;
+
+use crate::PassCtx;
+use crate::util::*;
+
+pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+    sroa(f)
+}
+
+const MAX_MEMOP_EXPAND: u64 = 128;
+
+#[derive(Copy, Clone, Debug)]
+struct Access {
+    inst: Inst,
+    block: Block,
+    off: i64,
+    ty: Type,
+    store: bool,
+}
+
+#[derive(Default)]
+struct SlotUses {
+    /// Not promotable at all (volatile or out-of-bounds accesses).
+    bad: bool,
+    /// Blocks where the address escapes. Everything reachable from them
+    /// (the "escaped region") keeps using memory; the rest is promoted and
+    /// the values are stored back on edges entering the escaped region.
+    escapes: SmallVec<[Block; 2]>,
+    accesses: Vec<Access>,
+    memops: Vec<(Inst, Block)>,
+}
+
+impl SlotUses {
+    fn escape(&mut self, b: Block) {
+        if !self.escapes.contains(&b) {
+            self.escapes.push(b);
+        }
+    }
+}
+
+struct Analysis {
+    slots: Vec<SlotUses>,
+    /// (slot, offset) each derived address value points to.
+    derived: Vec<(StackSlot, i64)>,
+}
+
+impl Analysis {
+    fn derived(&self, f: &Function, v: Value) -> Option<(StackSlot, i64)> {
+        let d = self.derived[f.resolve(v).index()];
+        d.0.is_valid().then_some(d)
+    }
+}
+
+fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
+    let mut a = Analysis {
+        slots: (0..f.slots.len()).map(|_| SlotUses::default()).collect(),
+        derived: vec![(StackSlot::INVALID, 0); f.values.len()],
+    };
+    for &b in rpo {
+        for &i in f.block_insts(b) {
+            let bad = |a: &mut Analysis, v: Value| {
+                if let Some((s, _)) = a.derived(f, v) {
+                    a.slots[s.index()].escape(b);
+                }
+            };
+            match *f.inst(i) {
+                InstData::StackAddr { slot, offset } => {
+                    a.derived[f.first_result(i).index()] = (slot, offset as i64);
+                }
+                InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
+                    let r = f.first_result(i);
+                    match (a.derived(f, x), a.derived(f, y), iconst_of(f, x), iconst_of(f, y)) {
+                        (Some((s, o)), None, _, Some((_, k))) => {
+                            let k = k as u64 as i64;
+                            a.derived[r.index()] = (s, if op == BinaryOp::Iadd { o.wrapping_add(k) } else { o.wrapping_sub(k) });
+                        }
+                        (None, Some((s, o)), Some((_, k)), _) if op == BinaryOp::Iadd => {
+                            a.derived[r.index()] = (s, o.wrapping_add(k as u64 as i64));
+                        }
+                        _ => {
+                            bad(&mut a, x);
+                            bad(&mut a, y);
+                        }
+                    }
+                }
+                InstData::Load { ty, flags, addr, offset } => {
+                    if let Some((s, o)) = a.derived(f, addr) {
+                        let su = &mut a.slots[s.index()];
+                        if flags.contains(MemFlags::VOLATILE) {
+                            su.bad = true;
+                        } else {
+                            su.accesses.push(Access { inst: i, block: b, off: o + offset as i64, ty, store: false });
+                        }
+                    }
+                }
+                InstData::Store { flags, value, addr, offset } => {
+                    bad(&mut a, value);
+                    if let Some((s, o)) = a.derived(f, addr) {
+                        let ty = f.value_type(value);
+                        let su = &mut a.slots[s.index()];
+                        if flags.contains(MemFlags::VOLATILE) {
+                            su.bad = true;
+                        } else {
+                            su.accesses.push(Access { inst: i, block: b, off: o + offset as i64, ty, store: true });
+                        }
+                    }
+                }
+                InstData::MemOp { kind, args: [dst, src, len] } => {
+                    bad(&mut a, len);
+                    let small = iconst_of(f, len).is_some_and(|(_, k)| k as u64 <= MAX_MEMOP_EXPAND);
+                    let mut sides: SmallVec<[Value; 2]> = SmallVec::new();
+                    sides.push(dst);
+                    if kind != MemOpKind::Set {
+                        sides.push(src);
+                    } else {
+                        bad(&mut a, src);
+                    }
+                    for v in sides {
+                        if let Some((s, _)) = a.derived(f, v) {
+                            let su = &mut a.slots[s.index()];
+                            if small {
+                                if !su.memops.iter().any(|&(m, _)| m == i) {
+                                    su.memops.push((i, b));
+                                }
+                            } else {
+                                su.escape(b);
+                            }
+                        }
+                    }
+                }
+                _ => f.for_each_arg(i, |v| {
+                    if let Some((s, _)) = a.derived(f, v) {
+                        a.slots[s.index()].escape(b);
+                    }
+                }),
+            }
+        }
+    }
+    // Out-of-bounds accesses: leave such slots alone.
+    for (si, su) in a.slots.iter_mut().enumerate() {
+        let size = f.slots[si].size as i64;
+        if su.accesses.iter().any(|x| x.off < 0 || x.off + x.ty.bytes() as i64 > size) {
+            su.bad = true;
+        }
+    }
+    a
+}
+
+/// Blocks reachable from the slot's escape points (where memory semantics
+/// must be kept). `None` if the slot never escapes.
+fn escaped_region(f: &Function, su: &SlotUses) -> Option<BitSet> {
+    if su.escapes.is_empty() {
+        return None;
+    }
+    let mut m = BitSet::new(f.blocks.len());
+    let mut work: Vec<Block> = Vec::new();
+    for &b in &su.escapes {
+        if m.insert(b.index()) {
+            work.push(b);
+        }
+    }
+    while let Some(b) = work.pop() {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| {
+                if m.insert(bc.block.index()) {
+                    work.push(bc.block);
+                }
+            });
+        }
+    }
+    Some(m)
+}
+
+/// Restricts each slot to the accesses outside its escaped region.
+fn restrict(f: &Function, an: &mut Analysis) -> Vec<Option<BitSet>> {
+    let mut regions = Vec::with_capacity(an.slots.len());
+    for su in an.slots.iter_mut() {
+        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, su) };
+        if let Some(m) = &r {
+            su.accesses.retain(|a| !m.contains(a.block.index()));
+            su.memops.retain(|&(_, b)| !m.contains(b.index()));
+        }
+        regions.push(r);
+    }
+    regions
+}
+
+pub fn sroa(f: &mut Function) -> bool {
+    if f.slots.is_empty() {
+        return false;
+    }
+    let removed = remove_unreachable_blocks(f);
+    let cfg = Cfg::compute(f);
+    let rpo = forge_ir::analysis::reverse_postorder(f, &cfg);
+    let mut an = analyze(f, &rpo);
+    let mut regions = restrict(f, &mut an);
+    if an.slots.iter().all(|s| s.bad || (s.accesses.is_empty() && s.memops.is_empty())) {
+        return removed;
+    }
+    let mut changed = removed;
+    if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) {
+        if expand_memops(f, &an) {
+            changed = true;
+            an = analyze(f, &rpo);
+            regions = restrict(f, &mut an);
+        }
+    }
+    changed |= promote(f, &an, &cfg, &regions);
+    if changed {
+        crate::dce::dce(f);
+    }
+    changed
+}
+
+// ------------------------------------------------------------ memop expansion
+
+/// Expands small constant-length memory operations touching promotable slots
+/// into loads and stores.
+fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
+    let mut todo = BitSet::new(f.insts.len());
+    for su in &an.slots {
+        if !su.bad {
+            for &(i, _) in &su.memops {
+                todo.insert(i.index());
+            }
+        }
+    }
+    if todo.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        if !f.block_insts(b).iter().any(|i| todo.contains(i.index())) {
+            continue;
+        }
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut out = Vec::with_capacity(old.len() + 8);
+        for i in old {
+            if todo.contains(i.index()) {
+                if let InstData::MemOp { kind, args: [dst, src, len] } = *f.inst(i) {
+                    let len = iconst_of(f, len).unwrap().1 as u64;
+                    // Breakpoints from the field layouts of the slots involved.
+                    let mut cuts: Vec<i64> = vec![0, len as i64];
+                    let mut add_cuts = |v: Value| {
+                        if let Some((s, o)) = an.derived(f, v) {
+                            for acc in &an.slots[s.index()].accesses {
+                                for p in [acc.off - o, acc.off + acc.ty.bytes() as i64 - o] {
+                                    if p > 0 && p < len as i64 {
+                                        cuts.push(p);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    add_cuts(dst);
+                    if kind != MemOpKind::Set {
+                        add_cuts(src);
+                    }
+                    cuts.sort_unstable();
+                    cuts.dedup();
+                    let mut chunks: Vec<(i64, Type)> = Vec::new();
+                    for w in cuts.windows(2) {
+                        let (mut p, end) = (w[0], w[1]);
+                        while p < end {
+                            let rem = end - p;
+                            let sz = [8i64, 4, 2, 1].into_iter().find(|&s| s <= rem).unwrap();
+                            chunks.push((p, Type::int(sz as u32 * 8).unwrap()));
+                            p += sz;
+                        }
+                    }
+                    let fl = MemFlags::trusted();
+                    match kind {
+                        MemOpKind::Set => {
+                            let byte = f.resolve(src);
+                            let cb = iconst_of(f, byte).map(|(_, k)| k as u8);
+                            for &(off, ty) in &chunks {
+                                let splat = |n: u32| (0..n).fold(0u128, |acc, _| (acc << 8) | 1);
+                                let v = match cb {
+                                    Some(k) => {
+                                        let (ci, cv) = make_const(f, ty, splat(ty.bytes()) * k as u128).unwrap();
+                                        out.push(ci);
+                                        cv
+                                    }
+                                    None => {
+                                        let x = if ty == Type::I8 {
+                                            byte
+                                        } else {
+                                            let (ei, ev) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty, arg: byte }, ty);
+                                            out.push(ei);
+                                            let (ci, cv) = make_const(f, ty, splat(ty.bytes())).unwrap();
+                                            out.push(ci);
+                                            let (mi, mv) = make1(f, InstData::Binary { op: BinaryOp::Imul, args: [ev, cv] }, ty);
+                                            out.push(mi);
+                                            mv
+                                        };
+                                        x
+                                    }
+                                };
+                                let si = f.make_inst(InstData::Store { flags: fl, value: v, addr: dst, offset: off as i32 }, &[]);
+                                out.push(si);
+                            }
+                        }
+                        MemOpKind::Copy | MemOpKind::Move => {
+                            let mut vals = Vec::with_capacity(chunks.len());
+                            for &(off, ty) in &chunks {
+                                let (li, lv) = make1(f, InstData::Load { ty, flags: fl, addr: src, offset: off as i32 }, ty);
+                                out.push(li);
+                                vals.push(lv);
+                            }
+                            for (&(off, _), &v) in chunks.iter().zip(&vals) {
+                                let si = f.make_inst(InstData::Store { flags: fl, value: v, addr: dst, offset: off as i32 }, &[]);
+                                out.push(si);
+                            }
+                        }
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+            out.push(i);
+        }
+        f.blocks[b.index()].insts = out;
+    }
+    changed
+}
+
+// ---------------------------------------------------------------- promotion
+
+#[derive(Copy, Clone, Debug)]
+struct Field {
+    off: i64,
+    ty: Type,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct AccInfo {
+    var: u32,
+    /// Bit offset of the access inside the field.
+    shift: u32,
+    ty: Type,
+    store: bool,
+}
+
+/// Partitions a slot's accesses into fields. Returns `None` if impossible.
+fn partition(accs: &[Access]) -> Option<(Vec<Field>, Vec<(usize, u32)>)> {
+    let mut idx: Vec<usize> = (0..accs.len()).collect();
+    idx.sort_by_key(|&i| (accs[i].off, accs[i].ty.bytes()));
+    let mut fields: Vec<Field> = Vec::new();
+    let mut map = vec![(0usize, 0u32); accs.len()];
+    let mut i = 0;
+    while i < idx.len() {
+        let start = accs[idx[i]].off;
+        let mut end = start + accs[idx[i]].ty.bytes() as i64;
+        let mut j = i + 1;
+        while j < idx.len() && accs[idx[j]].off < end {
+            end = end.max(accs[idx[j]].off + accs[idx[j]].ty.bytes() as i64);
+            j += 1;
+        }
+        let group = &idx[i..j];
+        let exact = group.iter().all(|&g| accs[g].off == start && accs[g].ty.bytes() as i64 == end - start);
+        let ty = if exact {
+            group.iter().map(|&g| accs[g].ty).find(|t| t.is_int()).unwrap_or(accs[group[0]].ty)
+        } else {
+            let span = (end - start) as u32;
+            if span > 8 {
+                return None;
+            }
+            Type::int(span.next_power_of_two() * 8)?
+        };
+        let fi = fields.len();
+        fields.push(Field { off: start, ty });
+        for &g in group {
+            map[g] = (fi, ((accs[g].off - start) * 8) as u32);
+        }
+        i = j;
+    }
+    Some((fields, map))
+}
+
+fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>]) -> bool {
+    let mut var_ty: Vec<Type> = Vec::new();
+    let mut acc_of: Vec<u32> = vec![u32::MAX; f.insts.len()];
+    let mut accs: Vec<AccInfo> = Vec::new();
+    // Slots promoted only outside their escaped region: (slot, first var, fields).
+    let mut partial: Vec<(StackSlot, u32, Vec<Field>)> = Vec::new();
+    for (si, su) in an.slots.iter().enumerate() {
+        if su.bad || !su.memops.is_empty() || su.accesses.is_empty() {
+            continue;
+        }
+        let Some((fields, map)) = partition(&su.accesses) else { continue };
+        let base = var_ty.len() as u32;
+        var_ty.extend(fields.iter().map(|fl| fl.ty));
+        if regions[si].is_some() {
+            partial.push((StackSlot::new(si), base, fields.clone()));
+        }
+        for (a, &(fi, shift)) in su.accesses.iter().zip(&map) {
+            acc_of[a.inst.index()] = accs.len() as u32;
+            accs.push(AccInfo { var: base + fi as u32, shift, ty: a.ty, store: a.store });
+        }
+    }
+    if var_ty.is_empty() {
+        return false;
+    }
+    let nvars = var_ty.len();
+    let dt = DomTree::compute(f, cfg);
+    let nb = f.blocks.len();
+
+    // Per-var def blocks and upward-exposed use blocks.
+    let mut def_blocks: Vec<Vec<Block>> = vec![Vec::new(); nvars];
+    let mut ue_blocks: Vec<Vec<Block>> = vec![Vec::new(); nvars];
+    let mut def_stamp = vec![u32::MAX; nvars];
+    let mut use_stamp = vec![u32::MAX; nvars];
+    for &b in &dt.rpo {
+        let bs = b.0;
+        for &i in f.block_insts(b) {
+            let ai = acc_of[i.index()];
+            if ai == u32::MAX {
+                continue;
+            }
+            let a = accs[ai as usize];
+            let v = a.var as usize;
+            let full = a.store && a.shift == 0 && a.ty.bytes() == var_ty[v].bytes();
+            if !full && def_stamp[v] != bs && use_stamp[v] != bs {
+                use_stamp[v] = bs;
+                ue_blocks[v].push(b);
+            }
+            if a.store && def_stamp[v] != bs {
+                def_stamp[v] = bs;
+                def_blocks[v].push(b);
+            }
+        }
+    }
+
+    // Store-backs on edges entering a slot's escaped region read the fields:
+    // the source blocks are use points (live-out) for those variables.
+    for (slot, base, fields) in &partial {
+        let m = regions[slot.index()].as_ref().unwrap();
+        for &b in &dt.rpo {
+            if m.contains(b.index()) || !f.successors(b).iter().any(|s| m.contains(s.index())) {
+                continue;
+            }
+            for k in 0..fields.len() {
+                let v = *base as usize + k;
+                if !def_blocks[v].contains(&b) && !ue_blocks[v].contains(&b) {
+                    ue_blocks[v].push(b);
+                }
+            }
+        }
+    }
+
+    // Dominance frontiers.
+    let mut df: Vec<SmallVec<[Block; 2]>> = vec![SmallVec::new(); nb];
+    for &b in &dt.rpo {
+        let preds = cfg.preds(b);
+        if preds.len() < 2 {
+            continue;
+        }
+        let idom = dt.idom[b.index()];
+        for &p in preds {
+            if !dt.is_reachable(p) {
+                continue;
+            }
+            let mut r = p;
+            while r != idom && r.is_valid() {
+                if df[r.index()].last() != Some(&b) {
+                    df[r.index()].push(b);
+                }
+                r = dt.idom[r.index()];
+            }
+        }
+    }
+
+    // Param placement (pruned by liveness).
+    let mut phis: Vec<SmallVec<[(u32, Value); 2]>> = vec![SmallVec::new(); nb];
+    let mut live = vec![u32::MAX; nb];
+    let mut defb = vec![u32::MAX; nb];
+    let mut placed = vec![u32::MAX; nb];
+    let mut work: Vec<Block> = Vec::new();
+    for v in 0..nvars {
+        let tag = v as u32;
+        if ue_blocks[v].is_empty() {
+            continue; // never read before written in any block: no params needed
+        }
+        for &b in &def_blocks[v] {
+            defb[b.index()] = tag;
+        }
+        // Live-in blocks.
+        work.clear();
+        for &b in &ue_blocks[v] {
+            if live[b.index()] != tag {
+                live[b.index()] = tag;
+                work.push(b);
+            }
+        }
+        while let Some(b) = work.pop() {
+            for &p in cfg.preds(b) {
+                if live[p.index()] != tag && defb[p.index()] != tag && dt.is_reachable(p) {
+                    live[p.index()] = tag;
+                    work.push(p);
+                }
+            }
+        }
+        // Iterated dominance frontier of the def blocks.
+        work.clear();
+        work.extend_from_slice(&def_blocks[v]);
+        while let Some(x) = work.pop() {
+            for &y in &df[x.index()] {
+                if placed[y.index()] != tag {
+                    placed[y.index()] = tag;
+                    if live[y.index()] == tag {
+                        let p = f.append_block_param(y, var_ty[v]);
+                        phis[y.index()].push((tag, p));
+                    }
+                    if defb[y.index()] != tag {
+                        work.push(y);
+                    }
+                }
+            }
+        }
+    }
+
+    // Zero values for reads of never-written bytes.
+    let entry = dt.rpo[0];
+    let mut zero_of: [Option<Value>; 7] = [None; 7];
+    let mut entry_prefix: Vec<Inst> = Vec::new();
+    let mut cur: Vec<Value> = Vec::with_capacity(nvars);
+    for v in 0..nvars {
+        let ty = var_ty[v];
+        let slot = &mut zero_of[ty as usize];
+        if slot.is_none() {
+            let (i, z) = make_const(f, ty, 0).unwrap();
+            entry_prefix.push(i);
+            *slot = Some(z);
+        }
+        cur.push(slot.unwrap());
+    }
+
+    // Renaming walk over the dominator tree.
+    let mut log: Vec<(u32, Value)> = Vec::new();
+    struct Frame {
+        block: Block,
+        child: usize,
+        mark: usize,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut pending = Some(entry);
+    let mut out: Vec<Inst> = Vec::new();
+    loop {
+        if let Some(b) = pending.take() {
+            let mark = log.len();
+            for &(v, p) in &phis[b.index()] {
+                log.push((v, cur[v as usize]));
+                cur[v as usize] = p;
+            }
+            let old = std::mem::take(&mut f.blocks[b.index()].insts);
+            out.clear();
+            if b == entry {
+                out.extend(entry_prefix.drain(..));
+            }
+            for i in old {
+                let ai = acc_of[i.index()];
+                if ai == u32::MAX {
+                    // Loads replaced earlier in this walk dominate their uses.
+                    resolve_args(f, i);
+                    if f.inst(i).is_terminator() {
+                        let n = num_edges(f, i);
+                        for e in 0..n {
+                            let s = edge(f, i, e).block;
+                            if !phis[s.index()].is_empty() {
+                                let vals: SmallVec<[Value; 4]> =
+                                    phis[s.index()].iter().map(|&(v, _)| cur[v as usize]).collect();
+                                append_edge_args(f, i, e, &vals);
+                            }
+                            // Entering a slot's escaped region: store the
+                            // promoted fields back on a split edge.
+                            let mut back: SmallVec<[(StackSlot, i64, Value); 4]> = SmallVec::new();
+                            for (slot, base, fields) in &partial {
+                                let m = regions[slot.index()].as_ref().unwrap();
+                                if m.contains(s.index()) && !m.contains(b.index()) {
+                                    for (k, fl) in fields.iter().enumerate() {
+                                        back.push((*slot, fl.off, cur[*base as usize + k]));
+                                    }
+                                }
+                            }
+                            if !back.is_empty() {
+                                let bc = edge(f, i, e);
+                                let sb = f.create_block();
+                                f.blocks[sb.index()].cold = f.blocks[s.index()].cold;
+                                f.layout.push(sb);
+                                let mut addr: Option<(StackSlot, Value)> = None;
+                                for (slot, off, v) in back {
+                                    let a = match addr {
+                                        Some((s0, a)) if s0 == slot => a,
+                                        _ => {
+                                            let (ai, a) = make1(f, InstData::StackAddr { slot, offset: 0 }, Type::PTR);
+                                            f.append_inst(sb, ai);
+                                            addr = Some((slot, a));
+                                            a
+                                        }
+                                    };
+                                    let st = f.make_inst(
+                                        InstData::Store { flags: MemFlags::trusted().with(MemFlags::STACK), value: v, addr: a, offset: off as i32 },
+                                        &[],
+                                    );
+                                    f.append_inst(sb, st);
+                                }
+                                let j = f.make_inst(InstData::Jump { dest: bc }, &[]);
+                                f.append_inst(sb, j);
+                                *edge_mut(f, i, e) = BlockCall { block: sb, args: ValueList::EMPTY };
+                            }
+                        }
+                    }
+                    out.push(i);
+                    continue;
+                }
+                let a = accs[ai as usize];
+                let v = a.var as usize;
+                let fty = var_ty[v];
+                if a.store {
+                    let InstData::Store { value, .. } = *f.inst(i) else { unreachable!() };
+                    let value = f.resolve(value);
+                    let nv = if a.shift == 0 && a.ty.bytes() == fty.bytes() {
+                        convert(f, &mut out, value, fty)
+                    } else {
+                        insert_bits(f, &mut out, cur[v], value, a.shift)
+                    };
+                    log.push((a.var, cur[v]));
+                    cur[v] = nv;
+                } else {
+                    let x = extract_bits(f, &mut out, cur[v], a.shift, a.ty);
+                    let r = f.first_result(i);
+                    f.replace_uses(r, x);
+                }
+            }
+            f.blocks[b.index()].insts = std::mem::take(&mut out);
+            stack.push(Frame { block: b, child: 0, mark });
+        }
+        let Some(top) = stack.last_mut() else { break };
+        let b = top.block;
+        if top.child < dt.children[b.index()].len() {
+            pending = Some(dt.children[b.index()][top.child]);
+            top.child += 1;
+            continue;
+        }
+        let fr = stack.pop().unwrap();
+        while log.len() > fr.mark {
+            let (v, old) = log.pop().unwrap();
+            cur[v as usize] = old;
+        }
+    }
+    true
+}
+
+fn push1(f: &mut Function, out: &mut Vec<Inst>, d: InstData, ty: Type) -> Value {
+    let (i, v) = make1(f, d, ty);
+    out.push(i);
+    v
+}
+
+/// Converts between same-sized int and float types.
+fn convert(f: &mut Function, out: &mut Vec<Inst>, v: Value, to: Type) -> Value {
+    let from = f.value_type(v);
+    if from == to {
+        return v;
+    }
+    debug_assert_eq!(from.bits(), to.bits());
+    push1(f, out, InstData::Unary { op: UnaryOp::Bitcast, ty: to, arg: v }, to)
+}
+
+fn extract_bits(f: &mut Function, out: &mut Vec<Inst>, field: Value, shift: u32, ty: Type) -> Value {
+    let fty = f.value_type(field);
+    if shift == 0 && fty.bits() == ty.bits() {
+        return convert(f, out, field, ty);
+    }
+    let mut x = field;
+    if fty.is_float() {
+        x = convert(f, out, x, fty.as_int());
+    }
+    let xt = f.value_type(x);
+    if shift > 0 {
+        let (ci, cv) = make_const(f, xt, shift as u128).unwrap();
+        out.push(ci);
+        x = push1(f, out, InstData::Binary { op: BinaryOp::Ushr, args: [x, cv] }, xt);
+    }
+    let ity = ty.as_int();
+    if xt.bits() > ity.bits() {
+        x = push1(f, out, InstData::Unary { op: UnaryOp::Trunc, ty: ity, arg: x }, ity);
+    }
+    convert(f, out, x, ty)
+}
+
+fn insert_bits(f: &mut Function, out: &mut Vec<Inst>, old: Value, val: Value, shift: u32) -> Value {
+    let fty = f.value_type(old);
+    debug_assert!(fty.is_int());
+    let vty = f.value_type(val);
+    let mut x = convert(f, out, val, vty.as_int());
+    if vty.bits() < fty.bits() {
+        x = push1(f, out, InstData::Unary { op: UnaryOp::Uext, ty: fty, arg: x }, fty);
+    }
+    if shift > 0 {
+        let (ci, cv) = make_const(f, fty, shift as u128).unwrap();
+        out.push(ci);
+        x = push1(f, out, InstData::Binary { op: BinaryOp::Ishl, args: [x, cv] }, fty);
+    }
+    let vmask = if vty.bits() >= 128 { u128::MAX } else { (1u128 << vty.bits()) - 1 };
+    let keep = mask(fty, !(vmask << shift));
+    let (ki, kv) = make_const(f, fty, keep).unwrap();
+    out.push(ki);
+    let cleared = push1(f, out, InstData::Binary { op: BinaryOp::Band, args: [old, kv] }, fty);
+    push1(f, out, InstData::Binary { op: BinaryOp::Bor, args: [cleared, x] }, fty)
+}

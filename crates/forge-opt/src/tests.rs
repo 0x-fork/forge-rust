@@ -1,0 +1,139 @@
+//! Differential tests: run generated programs through the interpreter before
+//! and after optimization and compare everything observable.
+
+use forge_interp::progen::{self, GenConfig};
+use forge_interp::{Outcome, check_refines, run_outcome};
+use forge_ir::verify::{verify_function, verify_module};
+use forge_ir::*;
+
+use crate::*;
+
+const STEPS: u64 = 2_000_000;
+
+pub(crate) fn outcomes(m: &Module, cases: &[(FuncId, Vec<forge_interp::Val>)]) -> Vec<Outcome> {
+    cases.iter().map(|(f, a)| run_outcome(m, *f, a, STEPS)).collect()
+}
+
+pub(crate) fn compare(
+    what: &str,
+    seed: u64,
+    orig: &Module,
+    new: &Module,
+    cases: &[(FuncId, Vec<forge_interp::Val>)],
+    base: &[Outcome],
+) {
+    if let Err(e) = verify_module(new) {
+        panic!("seed {seed} {what}: verifier: {e}\n--- before:\n{orig}\n--- after:\n{new}");
+    }
+    for ((f, args), o) in cases.iter().zip(base) {
+        if new.body(*f).is_none() {
+            continue;
+        }
+        let n = run_outcome(new, *f, args, STEPS * 4);
+        if let Err(e) = check_refines(o, &n) {
+            panic!(
+                "seed {seed} {what}: miscompile calling {} with {args:?}: {e}\n--- before:\n{orig}\n--- after:\n{new}",
+                orig.decls.func(*f).name
+            );
+        }
+    }
+}
+
+/// Applies `passes` to every function of a clone of `m`, verifying after each.
+pub(crate) fn apply_passes(seed: u64, m: &Module, passes: &[&str], level: OptLevel) -> Module {
+    let mut out = m.clone();
+    let decls = out.decls.clone();
+    let cx = PassCtx { decls: &decls, level };
+    for body in out.bodies.iter_mut().flatten() {
+        for p in passes {
+            run_pass(p, body, &cx);
+            if let Some((b, i, v)) = crate::util::find_aliased_operand(body) {
+                panic!("seed {seed}: pass {p} (in {passes:?}) left aliased operand {v} in {i} ({b})\n{body}");
+            }
+            if let Err(e) = verify_function(body, Some(&decls)) {
+                panic!("seed {seed}: pass {p} (in {passes:?}) produced invalid IR: {e}\n{}", print::function_to_string(body, Some(&decls)));
+            }
+        }
+    }
+    out
+}
+
+fn gen_cfg(seed: u64) -> GenConfig {
+    let mut c = GenConfig::default();
+    match seed % 4 {
+        0 => {}
+        1 => {
+            c.funcs = 5;
+            c.stmts = 16;
+        }
+        2 => {
+            c.floats = false;
+            c.wide = false;
+            c.stmts = 40;
+        }
+        _ => {
+            c.funcs = 2;
+            c.max_nest = 4;
+            c.stmts = 30;
+        }
+    }
+    c
+}
+
+fn fuzz_passes(seeds: std::ops::Range<u64>, sequences: &[&[&str]]) {
+    for seed in seeds {
+        let p = progen::generate(seed, &gen_cfg(seed));
+        let base = outcomes(&p.module, &p.cases);
+        for seq in sequences {
+            let new = apply_passes(seed, &p.module, seq, OptLevel::O2);
+            compare(&format!("{seq:?}"), seed, &p.module, &new, &p.cases, &base);
+        }
+    }
+}
+
+fn fuzz_levels(seeds: std::ops::Range<u64>) {
+    for seed in seeds {
+        let p = progen::generate(seed, &gen_cfg(seed));
+        let base = outcomes(&p.module, &p.cases);
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut m = p.module.clone();
+            optimize_module(&mut m, level);
+            compare(&format!("{level:?}"), seed, &p.module, &m, &p.cases, &base);
+        }
+    }
+}
+
+#[test]
+fn fuzz_each_pass() {
+    let seqs: Vec<Vec<&str>> = PASSES.iter().map(|p| vec![p.name]).collect();
+    let seqs: Vec<&[&str]> = seqs.iter().map(|v| v.as_slice()).collect();
+    fuzz_passes(0..150, &seqs);
+}
+
+#[test]
+fn fuzz_pass_pairs() {
+    let seqs: &[&[&str]] = &[
+        &["sroa", "instcombine", "dce"],
+        &["sroa", "cse", "dse", "dce"],
+        &["instcombine", "cse", "licm", "dce", "cfg_simplify"],
+        &["cfg_simplify", "ifconv", "cfg_simplify"],
+        &["sroa", "instcombine", "cse", "unroll", "cfg_simplify", "instcombine", "dce"],
+    ];
+    fuzz_passes(1000..1100, seqs);
+}
+
+#[test]
+fn fuzz_pipeline_levels() {
+    fuzz_levels(2000..2150);
+}
+
+#[test]
+#[ignore]
+fn fuzz_long() {
+    let n: u64 = std::env::var("FORGE_FUZZ_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(5000);
+    let start: u64 = std::env::var("FORGE_FUZZ_START").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
+    let seqs: Vec<Vec<&str>> = PASSES.iter().map(|p| vec![p.name]).collect();
+    let seqs: Vec<&[&str]> = seqs.iter().map(|v| v.as_slice()).collect();
+    fuzz_passes(start..start + n, &seqs);
+    fuzz_levels(start..start + n);
+}

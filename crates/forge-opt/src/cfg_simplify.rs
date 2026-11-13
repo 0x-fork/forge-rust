@@ -1,0 +1,311 @@
+//! CFG simplification.
+//!
+//! * folds `brif`/`switch` on constants, `brif` with identical targets,
+//!   `switch` with 0/1 distinct case targets, drops impossible switch cases;
+//! * removes unreachable blocks;
+//! * threads edges through empty forwarding blocks (`block: jump other(args)`);
+//! * duplicates tiny `return`/`trap`-only blocks into their jump predecessors;
+//! * merges a block into its single predecessor when that predecessor ends
+//!   in an unconditional jump;
+//! * removes trivial block parameters (all incoming args are the same value or
+//!   the parameter itself).
+//!
+//! Every step is linear in the function size; the outer loop is bounded.
+
+use forge_ir::*;
+use smallvec::SmallVec;
+
+use crate::PassCtx;
+use crate::util::*;
+
+pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+    simplify(f)
+}
+
+pub fn simplify(f: &mut Function) -> bool {
+    let mut changed = false;
+    let mut replaced = false;
+    for _ in 0..6 {
+        let mut c = fold_branches(f);
+        c |= remove_unreachable_blocks(f);
+        c |= thread_and_merge(f, &mut replaced);
+        changed |= c;
+        if !c {
+            break;
+        }
+    }
+    if remove_trivial_params(f) {
+        changed = true;
+        replaced = true;
+    }
+    if changed {
+        remove_unreachable_blocks(f);
+    }
+    if replaced {
+        crate::util::resolve_aliases(f);
+    }
+    changed
+}
+
+fn same_args(f: &Function, a: &BlockCall, b: &BlockCall) -> bool {
+    a.block == b.block && {
+        let (x, y) = (f.list(a.args), f.list(b.args));
+        x.len() == y.len() && x.iter().zip(y).all(|(&p, &q)| f.resolve(p) == f.resolve(q))
+    }
+}
+
+/// Folds terminators whose outcome is known.
+pub fn fold_branches(f: &mut Function) -> bool {
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let Some(t) = f.terminator(b) else { continue };
+        match f.insts[t.index()] {
+            InstData::Brif { cond, then_dest, else_dest } => {
+                if let Some((ty, c)) = iconst_of(f, cond) {
+                    let dest = if mask(ty, c) != 0 { then_dest } else { else_dest };
+                    f.insts[t.index()] = InstData::Jump { dest };
+                    changed = true;
+                } else if same_args(f, &then_dest, &else_dest) {
+                    f.insts[t.index()] = InstData::Jump { dest: then_dest };
+                    changed = true;
+                }
+            }
+            InstData::Switch { arg, table } => {
+                let ty = f.value_type(arg);
+                if let Some((_, c)) = iconst_of(f, arg) {
+                    let tb = &f.switches[table.index()];
+                    let dest = tb.cases.iter().find(|(v, _)| *v as u128 == c).map_or(tb.default, |(_, bc)| *bc);
+                    f.insts[t.index()] = InstData::Jump { dest };
+                    changed = true;
+                    continue;
+                }
+                // Drop cases that can never match or that behave like the default.
+                let default = f.switches[table.index()].default;
+                let cases = std::mem::take(&mut f.switches[table.index()].cases);
+                let n0 = cases.len();
+                let kept: Vec<(u64, BlockCall)> = cases
+                    .into_iter()
+                    .filter(|&(v, ref bc)| (v as u128) <= mask(ty, u128::MAX) && !same_args(f, bc, &default))
+                    .collect();
+                changed |= kept.len() != n0;
+                f.switches[table.index()].cases = kept;
+                let tb = &f.switches[table.index()];
+                if tb.cases.is_empty() {
+                    f.insts[t.index()] = InstData::Jump { dest: tb.default };
+                    changed = true;
+                } else if tb.cases.iter().all(|(_, bc)| same_args(f, bc, &tb.cases[0].1)) && tb.cases.len() == 1 {
+                    // One case: brif (arg == v), case, default
+                    let (v, case_bc) = tb.cases[0];
+                    if let Some((ci, cv)) = make_const(f, ty, v as u128) {
+                        let (cmp_i, cmp) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [arg, cv] }, Type::I8);
+                        let insts = &mut f.blocks[b.index()].insts;
+                        let pos = insts.len() - 1;
+                        insts.insert(pos, ci);
+                        insts.insert(pos + 1, cmp_i);
+                        f.insts[t.index()] = InstData::Brif { cond: cmp, then_dest: case_bc, else_dest: default };
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Is `b` a forwarding block: only `jump c(args)` with `c != b`, and its
+/// params are used nowhere else?
+fn forward_target(f: &Function, b: Block, uses: &mut Option<Vec<u32>>) -> Option<BlockCall> {
+    let insts = f.block_insts(b);
+    if insts.len() != 1 {
+        return None;
+    }
+    match f.insts[insts[0].index()] {
+        InstData::Jump { dest } if dest.block != b => {
+            let args = f.list(dest.args);
+            if f.block_params(b).is_empty() {
+                return Some(dest);
+            }
+            let uses = uses.get_or_insert_with(|| use_counts(f));
+            for &p in f.block_params(b) {
+                let local = args.iter().filter(|&&a| f.resolve(a) == p).count() as u32;
+                if uses[p.index()] != local {
+                    return None;
+                }
+            }
+            Some(dest)
+        }
+        _ => None,
+    }
+}
+
+/// Substitutes `b`'s params by `args` in `vals`.
+fn subst_params(f: &Function, b: Block, args: &[Value], vals: &[Value], out: &mut SmallVec<[Value; 8]>) {
+    out.clear();
+    let params = f.block_params(b);
+    for &v in vals {
+        let v = f.resolve(v);
+        match f.values[v.index()].def {
+            ValueDef::Param(pb, i) if pb == b && params.get(i as usize) == Some(&v) => out.push(args[i as usize]),
+            _ => out.push(v),
+        }
+    }
+}
+
+fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let mut changed = false;
+    // Incoming edge counts.
+    let mut npreds = vec![0u32; f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
+        }
+    }
+    let mut buf: SmallVec<[Value; 8]> = SmallVec::new();
+    let mut args_buf: SmallVec<[Value; 8]> = SmallVec::new();
+    let mut uses: Option<Vec<u32>> = None;
+
+    // 1. Thread edges through forwarding blocks and duplicate return/trap blocks.
+    for bi in 0..f.layout.len() {
+        let p = f.layout[bi];
+        let Some(t) = f.terminator(p) else { continue };
+        let n = num_edges(f, t);
+        for e in 0..n {
+            let mut hops = 0;
+            loop {
+                let bc = edge(f, t, e);
+                if bc.block == entry || bc.block == p || hops > 8 {
+                    break;
+                }
+                let Some(fwd) = forward_target(f, bc.block, &mut uses) else { break };
+                if fwd.block == bc.block || fwd.block == entry {
+                    break;
+                }
+                hops += 1;
+                args_buf.clear();
+                args_buf.extend(f.list(bc.args).iter().copied());
+                subst_params(f, bc.block, &args_buf, f.list(fwd.args), &mut buf);
+                let l = f.make_list(&buf);
+                npreds[bc.block.index()] -= 1;
+                npreds[fwd.block.index()] += 1;
+                *edge_mut(f, t, e) = BlockCall { block: fwd.block, args: l };
+                changed = true;
+            }
+        }
+        // Jump to a block that only returns / traps: duplicate it.
+        if let InstData::Jump { dest } = f.insts[t.index()] {
+            let d = dest.block;
+            if d != p && npreds[d.index()] > 1 && f.block_insts(d).len() == 1 {
+                let di = f.block_insts(d)[0];
+                match f.insts[di.index()] {
+                    InstData::Return { args } => {
+                        args_buf.clear();
+                        args_buf.extend(f.list(dest.args).iter().copied());
+                        subst_params(f, d, &args_buf, f.list(args), &mut buf);
+                        let l = f.make_list(&buf);
+                        f.insts[t.index()] = InstData::Return { args: l };
+                        npreds[d.index()] -= 1;
+                        changed = true;
+                    }
+                    InstData::Trap { code } => {
+                        f.insts[t.index()] = InstData::Trap { code };
+                        npreds[d.index()] -= 1;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 2. Merge blocks into their single predecessor.
+    let mut removed = BitSet::new(f.blocks.len());
+    for bi in 0..f.layout.len() {
+        let p = f.layout[bi];
+        if removed.contains(p.index()) {
+            continue;
+        }
+        loop {
+            let Some(t) = f.terminator(p) else { break };
+            let InstData::Jump { dest } = f.insts[t.index()] else { break };
+            let b = dest.block;
+            if b == p || b == entry || npreds[b.index()] != 1 || removed.contains(b.index()) {
+                break;
+            }
+            // Replace b's params by the jump args.
+            let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
+            let args: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(dest.args));
+            for (&pv, &a) in params.iter().zip(&args) {
+                f.replace_uses(pv, a);
+                *replaced = true;
+            }
+            f.blocks[b.index()].params.clear();
+            let moved = std::mem::take(&mut f.blocks[b.index()].insts);
+            let pinsts = &mut f.blocks[p.index()].insts;
+            pinsts.pop();
+            pinsts.extend(moved);
+            removed.insert(b.index());
+            changed = true;
+        }
+    }
+    if !removed.is_empty() {
+        f.layout.retain(|b| !removed.contains(b.index()));
+    }
+    changed
+}
+
+/// Removes block params whose incoming values are all identical (ignoring
+/// the param itself). Iterates to a fixpoint (bounded).
+pub fn remove_trivial_params(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let mut changed = false;
+    for _ in 0..8 {
+        let incoming = incoming_edges(f);
+        let mut any = false;
+        for bi in 0..f.layout.len() {
+            let b = f.layout[bi];
+            if b == entry || f.blocks[b.index()].params.is_empty() {
+                continue;
+            }
+            let inc = &incoming[b.index()];
+            if inc.is_empty() {
+                continue;
+            }
+            let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
+            let mut keep: SmallVec<[bool; 8]> = SmallVec::from_elem(true, params.len());
+            for (pi, &p) in params.iter().enumerate() {
+                let mut same: Option<Value> = None;
+                let mut trivial = true;
+                for &(t, e) in inc.iter() {
+                    let bc = edge(f, t, e as usize);
+                    let a = f.resolve(f.list(bc.args)[pi]);
+                    if a == p || Some(a) == same {
+                        continue;
+                    }
+                    if same.is_some() {
+                        trivial = false;
+                        break;
+                    }
+                    same = Some(a);
+                }
+                if trivial {
+                    if let Some(s) = same {
+                        f.replace_uses(p, s);
+                        keep[pi] = false;
+                    }
+                }
+            }
+            if keep.iter().any(|k| !k) {
+                remove_block_params(f, b, &keep, inc);
+                any = true;
+            }
+        }
+        changed |= any;
+        if !any {
+            break;
+        }
+    }
+    changed
+}

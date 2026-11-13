@@ -1,0 +1,341 @@
+//! Jump threading on block parameters.
+//!
+//! ```text
+//! p1: jump b(1, x)            p1: jump some(x)
+//! p2: jump b(0, 0)     =>     p2: jump none
+//! b(tag, v): switch tag [0: none, 1: some]     (b removed if all edges thread)
+//! some: use(v)                some(v'): use(v')
+//! ```
+//! This is the shape of an inlined `Iterator::next()` returning an `Option`
+//! that the caller immediately matches on.
+//!
+//! A block `b` qualifies when its non-terminator instructions are pure and
+//! used only inside `b`, its branch condition folds to a constant once the
+//! params are replaced by an incoming edge's (constant) arguments, it is not
+//! a loop header, and every use of its params outside `b` lies in the
+//! dominator subtree of a successor whose only predecessor is `b`. Such a
+//! successor receives new params carrying `b`'s params, so dominance is
+//! preserved. One block is threaded per round (analyses are recomputed);
+//! rounds are bounded.
+
+use forge_ir::*;
+use smallvec::SmallVec;
+
+use crate::PassCtx;
+use crate::fold;
+use crate::util::*;
+
+pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+    jump_thread(f)
+}
+
+const MAX_ROUNDS: usize = 32;
+const MAX_BODY: usize = 4;
+
+pub fn jump_thread(f: &mut Function) -> bool {
+    // Candidates need params and a conditional terminator.
+    let entry = f.entry_block();
+    let any = f.layout.iter().any(|&b| {
+        Some(b) != entry
+            && !f.blocks[b.index()].params.is_empty()
+            && f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. }))
+    });
+    if !any {
+        return false;
+    }
+    let mut changed = false;
+    let mut skip = BitSet::new(f.blocks.len());
+    for _ in 0..MAX_ROUNDS {
+        match thread_one(f, &mut skip) {
+            Some(true) => changed = true,
+            Some(false) => continue,
+            None => break,
+        }
+    }
+    if changed {
+        remove_unreachable_blocks(f);
+    }
+    changed
+}
+
+/// Evaluates `v` at the end of `b` given the incoming `args` for its params.
+fn eval(f: &Function, b: Block, body: &[Inst], v: Value, args: &[Value], depth: u32) -> Option<(Type, u128)> {
+    let v = f.resolve(v);
+    if depth > 8 {
+        return None;
+    }
+    match f.values[v.index()].def {
+        ValueDef::Param(pb, i) if pb == b => const_of(f, f.resolve(*args.get(i as usize)?)),
+        ValueDef::Result(inst, 0) if body.contains(&inst) => {
+            let ty = f.value_type(v);
+            match *f.inst(inst) {
+                InstData::Iconst { .. } | InstData::Fconst { .. } => const_of(f, v),
+                InstData::Unary { op, ty, arg } => {
+                    let (at, x) = eval(f, b, body, arg, args, depth + 1)?;
+                    Some((ty, fold::unary(op, at, ty, x)?))
+                }
+                InstData::Binary { op, args: [x, y] } => {
+                    let (_, a) = eval(f, b, body, x, args, depth + 1)?;
+                    let (_, c) = eval(f, b, body, y, args, depth + 1)?;
+                    Some((ty, fold::binary(op, ty, a, c)?))
+                }
+                InstData::Icmp { cc, args: [x, y] } => {
+                    let (t, a) = eval(f, b, body, x, args, depth + 1)?;
+                    let (_, c) = eval(f, b, body, y, args, depth + 1)?;
+                    Some((Type::I8, fold::icmp(cc, t, a, c) as u128))
+                }
+                InstData::Select { cond, args: [x, y] } => {
+                    let (_, c) = eval(f, b, body, cond, args, depth + 1)?;
+                    eval(f, b, body, if c != 0 { x } else { y }, args, depth + 1)
+                }
+                _ => None,
+            }
+        }
+        ValueDef::Result(..) => const_of(f, v),
+        _ => None,
+    }
+}
+
+/// Returns `Some(true)` if a block was threaded, `Some(false)` if a
+/// candidate was rejected (marked in `skip`), `None` if nothing is left.
+fn thread_one(f: &mut Function, skip: &mut BitSet) -> Option<bool> {
+    let entry = f.entry_block()?;
+    let (cfg, dt) = cfg_dom(f);
+    let incoming = incoming_edges(f);
+    // Find a candidate.
+    let mut cand: Option<(Block, SmallVec<[(Inst, u32, usize); 4]>)> = None;
+    for &b in &dt.rpo {
+        if b == entry || skip.contains(b.index()) || f.blocks[b.index()].params.is_empty() {
+            continue;
+        }
+        let insts = f.block_insts(b);
+        if insts.len() > MAX_BODY + 1 {
+            continue;
+        }
+        let (&term, body) = insts.split_last()?;
+        if !body.iter().all(|&i| f.inst(i).is_pure()) {
+            continue;
+        }
+        let cond = match *f.inst(term) {
+            InstData::Brif { cond, .. } => cond,
+            InstData::Switch { arg, .. } => arg,
+            _ => continue,
+        };
+        // Not a loop header, no self-successor.
+        if cfg.preds(b).iter().any(|&p| dt.dominates(b, p)) || cfg.succs(b).contains(&b) {
+            continue;
+        }
+        let mut threads: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
+        for &(pt, e) in &incoming[b.index()] {
+            let args: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(edge(f, pt, e as usize).args));
+            let Some((_, c)) = eval(f, b, body, cond, &args, 0) else { continue };
+            let target = match *f.inst(term) {
+                InstData::Brif { .. } => {
+                    if c != 0 {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                InstData::Switch { table, .. } => {
+                    let t = &f.switches[table.index()];
+                    t.cases.iter().position(|(k, _)| *k as u128 == c).unwrap_or(t.cases.len())
+                }
+                _ => unreachable!(),
+            };
+            // Args of the target edge must be computable on the threaded edge.
+            let tbc = edge(f, term, target);
+            let ok = f.list(tbc.args).iter().all(|&a| {
+                let a = f.resolve(a);
+                match f.values[a.index()].def {
+                    ValueDef::Result(i, _) if body.contains(&i) => {
+                        eval(f, b, body, a, &args, 0).is_some_and(|(t, c)| const_data(t, c).is_some())
+                    }
+                    _ => true,
+                }
+            });
+            if ok {
+                threads.push((pt, e, target));
+            }
+        }
+        if threads.is_empty() {
+            skip.insert(b.index());
+            continue;
+        }
+        cand = Some((b, threads));
+        break;
+    }
+    let (b, threads) = cand?;
+    let insts: SmallVec<[Inst; 8]> = SmallVec::from_slice(f.block_insts(b));
+    let (&term, body) = insts.split_last().unwrap();
+    let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
+
+    // Locate uses of b's values outside b.
+    let is_b_val = |f: &Function, v: Value| -> Option<usize> {
+        match f.values[v.index()].def {
+            ValueDef::Param(pb, i) if pb == b => Some(i as usize),
+            ValueDef::Result(i, _) if body.contains(&i) => Some(usize::MAX),
+            _ => None,
+        }
+    };
+    // For each successor edge index: the B-only successor block owning uses.
+    let nsucc = num_edges(f, term);
+    let succ_blocks: SmallVec<[Block; 4]> = (0..nsucc).map(|k| edge(f, term, k).block).collect();
+    let b_only = |s: Block| cfg.preds(s) == [b];
+    // needs[s_block] = params of b used in s's region
+    let mut needs: Vec<(Block, SmallVec<[usize; 4]>)> = Vec::new();
+    let mut bad = false;
+    for &ub in &f.layout {
+        if ub == b {
+            continue;
+        }
+        for &i in f.block_insts(ub) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                match is_b_val(f, v) {
+                    None => {}
+                    Some(usize::MAX) => bad = true,
+                    Some(pi) => {
+                        // Child of b in the dominator tree that dominates ub.
+                        let mut x = ub;
+                        while dt.idom(x).is_some_and(|d| d != b) {
+                            x = dt.idom(x).unwrap();
+                        }
+                        if dt.idom(x) != Some(b) || !succ_blocks.contains(&x) || !b_only(x) {
+                            bad = true;
+                            return;
+                        }
+                        match needs.iter_mut().find(|(s, _)| *s == x) {
+                            Some((_, l)) => {
+                                if !l.contains(&pi) {
+                                    l.push(pi)
+                                }
+                            }
+                            None => needs.push((x, SmallVec::from_slice(&[pi]))),
+                        }
+                    }
+                }
+            });
+        }
+    }
+    if bad {
+        skip.insert(b.index());
+        return Some(false);
+    }
+    // Successors receiving threaded edges get params for the b values they use.
+    let mut new_params: Vec<(Block, SmallVec<[(usize, Value); 4]>)> = Vec::new();
+    for &(_, _, k) in &threads {
+        let s = succ_blocks[k];
+        if new_params.iter().any(|(x, _)| *x == s) {
+            continue;
+        }
+        let used: SmallVec<[usize; 4]> = needs.iter().find(|(x, _)| *x == s).map(|(_, l)| l.clone()).unwrap_or_default();
+        let mut np: SmallVec<[(usize, Value); 4]> = SmallVec::new();
+        for &pi in &used {
+            let p = f.append_block_param(s, f.value_type(params[pi]));
+            np.push((pi, p));
+        }
+        new_params.push((s, np));
+    }
+    // b's own edges to those successors pass its params.
+    for k in 0..nsucc {
+        let s = succ_blocks[k];
+        if let Some((_, np)) = new_params.iter().find(|(x, _)| *x == s) {
+            let vals: SmallVec<[Value; 4]> = np.iter().map(|&(pi, _)| params[pi]).collect();
+            append_edge_args(f, term, k, &vals);
+        }
+    }
+    // Rewrite uses inside the successors' regions.
+    for (s, np) in &new_params {
+        if np.is_empty() {
+            continue;
+        }
+        for bi in 0..f.layout.len() {
+            let ub = f.layout[bi];
+            if ub == b || !dt.dominates(*s, ub) {
+                continue;
+            }
+            for k in 0..f.blocks[ub.index()].insts.len() {
+                let i = f.blocks[ub.index()].insts[k];
+                let mut hit = false;
+                f.for_each_arg(i, |v| hit |= np.iter().any(|&(pi, _)| f.resolve(v) == params[pi]));
+                if hit {
+                    // Fresh lists for branch args so other users are unaffected.
+                    if f.inst(i).is_terminator() || f.inst(i).is_call() || matches!(f.inst(i), InstData::Return { .. }) {
+                        clone_lists(f, i);
+                    }
+                    f.map_args(i, |v| match np.iter().find(|&&(pi, _)| v == params[pi]) {
+                        Some(&(_, p)) => p,
+                        None => v,
+                    });
+                }
+            }
+        }
+    }
+    // Retarget the threaded edges.
+    for &(pt, e, k) in &threads {
+        let args: SmallVec<[Value; 4]> = f.list(edge(f, pt, e as usize).args).iter().map(|&v| f.resolve(v)).collect();
+        let tbc = edge(f, term, k);
+        let mut vals: SmallVec<[Value; 8]> = SmallVec::new();
+        let mut consts: SmallVec<[Inst; 2]> = SmallVec::new();
+        let n_orig = f.list(tbc.args).len()
+            - new_params.iter().find(|(x, _)| *x == tbc.block).map_or(0, |(_, np)| np.len());
+        for idx in 0..n_orig {
+            let a = f.resolve(f.list(tbc.args)[idx]);
+            let v = match f.values[a.index()].def {
+                ValueDef::Param(pb, i) if pb == b => args[i as usize],
+                ValueDef::Result(i, _) if body.contains(&i) => {
+                    let (ty, c) = eval(f, b, body, a, &args, 0).unwrap();
+                    let (ci, cv) = make_const(f, ty, c)?;
+                    consts.push(ci);
+                    cv
+                }
+                _ => a,
+            };
+            vals.push(v);
+        }
+        if let Some((_, np)) = new_params.iter().find(|(x, _)| *x == tbc.block) {
+            for &(pi, _) in np {
+                vals.push(args[pi]);
+            }
+        }
+        let l = f.make_list(&vals);
+        *edge_mut(f, pt, e as usize) = BlockCall { block: tbc.block, args: l };
+        if !consts.is_empty() {
+            let pb = f.layout.iter().copied().find(|&x| f.terminator(x) == Some(pt)).unwrap();
+            let pinsts = &mut f.blocks[pb.index()].insts;
+            let t = pinsts.pop().unwrap();
+            pinsts.extend(consts);
+            pinsts.push(t);
+        }
+    }
+    Some(true)
+}
+
+/// Gives instruction `i` private copies of its value lists.
+fn clone_lists(f: &mut Function, i: Inst) {
+    match *f.inst(i) {
+        InstData::Call { callee, args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            let args = f.make_list(&v);
+            f.insts[i.index()] = InstData::Call { callee, args };
+        }
+        InstData::CallIndirect { sig, callee, args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            let args = f.make_list(&v);
+            f.insts[i.index()] = InstData::CallIndirect { sig, callee, args };
+        }
+        InstData::Return { args } => {
+            let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));
+            let args = f.make_list(&v);
+            f.insts[i.index()] = InstData::Return { args };
+        }
+        _ => {
+            for e in 0..num_edges(f, i) {
+                let bc = edge(f, i, e);
+                let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
+                edge_mut(f, i, e).args = f.make_list(&v);
+            }
+        }
+    }
+}
