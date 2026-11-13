@@ -44,6 +44,7 @@ mod intrinsics;
 mod num;
 mod place;
 mod shims;
+mod simd;
 
 use std::any::Any;
 

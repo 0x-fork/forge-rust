@@ -73,6 +73,7 @@ fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> Smal
         PassMode::Ignore => smallvec![],
         PassMode::Direct(attrs) => match arg.layout.backend_repr {
             BackendRepr::Scalar(s) => smallvec![AbiParam::ext(scalar_to_ir(tcx, s), ext_of(attrs))],
+            BackendRepr::SimdVector { .. } => smallvec![AbiParam::new(crate::simd::simd_abi_type(tcx, arg.layout))],
             _ => tcx.dcx().fatal(format!("rustc_codegen_forge: unsupported direct argument {:?}", arg.layout.ty)),
         },
         PassMode::Pair(a_attrs, b_attrs) => match arg.layout.backend_repr {

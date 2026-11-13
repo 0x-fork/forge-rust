@@ -1,0 +1,458 @@
+//! Portable SIMD intrinsics (`simd_*`), emulated lane by lane through memory.
+//!
+//! SIMD values always live in memory inside a function. At call boundaries a
+//! 64-bit vector is passed as an `f64` (same `d` register, bit-exact moves),
+//! which matches the AAPCS64 short-vector convention used by LLVM.
+
+use forge_ir::{BinaryOp, FloatCC, IntCC, MemFlags, Type, UnaryOp, Value};
+use rustc_abi::BackendRepr;
+use rustc_middle::mir::ConstValue;
+use rustc_middle::mir::interpret::{alloc_range, read_target_uint};
+use rustc_middle::mir::{self, Operand};
+use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf, TyAndLayout};
+use rustc_middle::ty::{self, Ty};
+use rustc_span::{Span, Spanned, Symbol};
+
+use crate::base::{FunctionCx, codegen_operand};
+use crate::place::{CPlace, CValue, Pointer};
+
+/// IR type used to pass a SIMD vector of this layout in a register.
+pub(crate) fn simd_abi_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Type {
+    match layout.size.bytes() {
+        8 => Type::F64,
+        n => tcx.dcx().fatal(format!(
+            "rustc_codegen_forge: {n}-byte SIMD vectors ({}) are not supported yet",
+            layout.ty
+        )),
+    }
+}
+
+struct Lanes<'tcx> {
+    count: u64,
+    layout: TyAndLayout<'tcx>,
+    ty: Type,
+}
+
+fn lanes<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Lanes<'tcx> {
+    let (count, lane_ty) = ty.simd_size_and_type(fx.tcx);
+    let layout = fx.layout_of(lane_ty);
+    let ir = match layout.backend_repr {
+        BackendRepr::Scalar(s) => fx.scalar_ty(s),
+        _ => panic!("non-scalar SIMD lane"),
+    };
+    Lanes { count, layout, ty: ir }
+}
+
+fn lane_ptr(fx: &mut FunctionCx<'_, '_, '_>, base: Pointer, l: &Lanes<'_>, i: u64) -> Pointer {
+    base.offset_i64(fx, (i * l.layout.size.bytes()) as i64)
+}
+
+fn read_lane(fx: &mut FunctionCx<'_, '_, '_>, base: Pointer, l: &Lanes<'_>, i: u64) -> Value {
+    let p = lane_ptr(fx, base, l, i);
+    p.load(fx, l.ty, MemFlags::default())
+}
+
+fn write_lane(fx: &mut FunctionCx<'_, '_, '_>, base: Pointer, l: &Lanes<'_>, i: u64, v: Value) {
+    let p = lane_ptr(fx, base, l, i);
+    p.store(fx, v, MemFlags::default())
+}
+
+fn mem<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>) -> Pointer {
+    v.force_stack(fx).0
+}
+
+/// Destination memory for a SIMD result; writes go through a temporary if `ret` is not memory.
+struct Dest<'tcx> {
+    ret: CPlace<'tcx>,
+    tmp: Option<CPlace<'tcx>>,
+    ptr: Pointer,
+}
+
+fn dest<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>) -> Dest<'tcx> {
+    match ret.try_to_ptr() {
+        Some(ptr) => Dest { ret, tmp: None, ptr },
+        None => {
+            let tmp = CPlace::new_stack_slot(fx, ret.layout());
+            Dest { ret, tmp: Some(tmp), ptr: tmp.to_ptr() }
+        }
+    }
+}
+
+fn finish_dest<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, d: Dest<'tcx>) {
+    if let Some(tmp) = d.tmp {
+        let v = tmp.to_cvalue(fx);
+        d.ret.write_cvalue(fx, v);
+    }
+}
+
+fn bool_to_mask(fx: &mut FunctionCx<'_, '_, '_>, b: Value, ty: Type) -> Value {
+    let w = fx.bcx.int_cast(b, ty.as_int(), false);
+    let m = fx.bcx.unary(UnaryOp::Ineg, ty.as_int(), w);
+    fx.bitcast_to(m, ty)
+}
+
+fn is_signed(ty: Ty<'_>) -> bool {
+    matches!(ty.kind(), ty::Int(_))
+}
+
+fn const_operand_bytes<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &Operand<'tcx>, len: u64) -> Vec<u8> {
+    let Some(c) = op.constant() else { fx.tcx.dcx().fatal("SIMD shuffle index must be a constant") };
+    let cv = fx.monomorphize(c.const_);
+    let val = cv.eval(fx.tcx, fx.typing_env(), c.span).expect("const eval");
+    match val {
+        ConstValue::Indirect { alloc_id, offset } => {
+            let alloc = fx.tcx.global_alloc(alloc_id).unwrap_memory();
+            alloc
+                .inner()
+                .get_bytes_strip_provenance(fx, alloc_range(offset, rustc_abi::Size::from_bytes(len)))
+                .unwrap()
+                .to_vec()
+        }
+        ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(i)) => {
+            i.to_bits(i.size()).to_le_bytes()[..len as usize].to_vec()
+        }
+        other => fx.tcx.dcx().fatal(format!("unsupported shuffle index constant {other:?}")),
+    }
+}
+
+pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    name: Symbol,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) {
+    let n = name.as_str();
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    match n {
+        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let signed = is_signed(l.layout.ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let c = if l.ty.is_float() {
+                    let cc = match n {
+                        "simd_eq" => FloatCC::Eq,
+                        "simd_ne" => FloatCC::Ne,
+                        "simd_lt" => FloatCC::Lt,
+                        "simd_le" => FloatCC::Le,
+                        "simd_gt" => FloatCC::Gt,
+                        _ => FloatCC::Ge,
+                    };
+                    fx.bcx.fcmp(cc, a, b)
+                } else {
+                    let cc = match (n, signed) {
+                        ("simd_eq", _) => IntCC::Eq,
+                        ("simd_ne", _) => IntCC::Ne,
+                        ("simd_lt", true) => IntCC::Slt,
+                        ("simd_lt", false) => IntCC::Ult,
+                        ("simd_le", true) => IntCC::Sle,
+                        ("simd_le", false) => IntCC::Ule,
+                        ("simd_gt", true) => IntCC::Sgt,
+                        ("simd_gt", false) => IntCC::Ugt,
+                        (_, true) => IntCC::Sge,
+                        (_, false) => IntCC::Uge,
+                    };
+                    fx.bcx.icmp(cc, a, b)
+                };
+                let m = bool_to_mask(fx, c, rl.ty);
+                write_lane(fx, d.ptr, &rl, i, m);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_rem" | "simd_shl" | "simd_shr" | "simd_and"
+        | "simd_or" | "simd_xor" | "simd_fmin" | "simd_fmax" | "simd_saturating_add" | "simd_saturating_sub" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let signed = is_signed(l.layout.ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let v = if n == "simd_saturating_add" || n == "simd_saturating_sub" {
+                    let la = CValue::by_val(a, l.layout);
+                    let lb = CValue::by_val(b, l.layout);
+                    let bop = if n == "simd_saturating_add" { mir::BinOp::Add } else { mir::BinOp::Sub };
+                    crate::num::codegen_saturating_int_binop(fx, bop, la, lb).load_scalar(fx)
+                } else {
+                    let bop = if l.ty.is_float() {
+                        match n {
+                            "simd_add" => BinaryOp::Fadd,
+                            "simd_sub" => BinaryOp::Fsub,
+                            "simd_mul" => BinaryOp::Fmul,
+                            "simd_div" => BinaryOp::Fdiv,
+                            "simd_fmin" => BinaryOp::Fmin,
+                            "simd_fmax" => BinaryOp::Fmax,
+                            _ => fx.tcx.dcx().span_fatal(span, format!("{n} on float lanes is not supported")),
+                        }
+                    } else {
+                        match (n, signed) {
+                            ("simd_add", _) => BinaryOp::Iadd,
+                            ("simd_sub", _) => BinaryOp::Isub,
+                            ("simd_mul", _) => BinaryOp::Imul,
+                            ("simd_div", true) => BinaryOp::Sdiv,
+                            ("simd_div", false) => BinaryOp::Udiv,
+                            ("simd_rem", true) => BinaryOp::Srem,
+                            ("simd_rem", false) => BinaryOp::Urem,
+                            ("simd_shl", _) => BinaryOp::Ishl,
+                            ("simd_shr", true) => BinaryOp::Sshr,
+                            ("simd_shr", false) => BinaryOp::Ushr,
+                            ("simd_and", _) => BinaryOp::Band,
+                            ("simd_or", _) => BinaryOp::Bor,
+                            ("simd_xor", _) => BinaryOp::Bxor,
+                            _ => fx.tcx.dcx().span_fatal(span, format!("{n} on integer lanes is not supported")),
+                        }
+                    };
+                    fx.bcx.binary(bop, a, b)
+                };
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_round" | "simd_trunc"
+        | "simd_round_ties_even" | "simd_bswap" | "simd_bitreverse" | "simd_ctlz" | "simd_cttz" | "simd_ctpop" => {
+            let x = op(fx, 0);
+            let l = lanes(fx, x.layout().ty);
+            let px = mem(fx, x);
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let uop = match n {
+                    "simd_neg" => {
+                        if l.ty.is_float() {
+                            UnaryOp::Fneg
+                        } else {
+                            UnaryOp::Ineg
+                        }
+                    }
+                    "simd_fabs" => UnaryOp::Fabs,
+                    "simd_fsqrt" => UnaryOp::Sqrt,
+                    "simd_ceil" => UnaryOp::Ceil,
+                    "simd_floor" => UnaryOp::Floor,
+                    "simd_round" => UnaryOp::Round,
+                    "simd_trunc" => UnaryOp::FTrunc,
+                    "simd_round_ties_even" => UnaryOp::Nearest,
+                    "simd_bswap" => UnaryOp::Bswap,
+                    "simd_bitreverse" => UnaryOp::Bitrev,
+                    "simd_ctlz" => UnaryOp::Clz,
+                    "simd_cttz" => UnaryOp::Ctz,
+                    _ => UnaryOp::Popcnt,
+                };
+                let v = if uop == UnaryOp::Bswap && l.ty == Type::I8 { a } else { fx.bcx.unary(uop, l.ty, a) };
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_cast" | "simd_as" => {
+            let x = op(fx, 0);
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let (fs, ts) = (is_signed(l.layout.ty), is_signed(rl.layout.ty));
+            let px = mem(fx, x);
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let v = crate::num::int_or_float_cast(fx, a, fs, rl.ty, ts);
+                write_lane(fx, d.ptr, &rl, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_extract" | "simd_extract_dyn" => {
+            let (v, idx) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, v.layout().ty);
+            let pv = mem(fx, v);
+            let idx = idx.load_scalar(fx);
+            let lane = if let Some(c) = fx.bcx.func.iconst_value(idx) {
+                read_lane(fx, pv, &l, c as u64 & 0xffff_ffff)
+            } else {
+                let i = fx.bcx.int_cast(idx, Type::PTR, false);
+                let off = fx.bcx.imul_imm(i, l.layout.size.bytes() as i64);
+                pv.offset_value(fx, off).load(fx, l.ty, MemFlags::default())
+            };
+            ret.write_cvalue(fx, CValue::by_val(lane, l.layout));
+        }
+        "simd_insert" | "simd_insert_dyn" => {
+            let (v, idx, val) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let l = lanes(fx, v.layout().ty);
+            let d = dest(fx, ret);
+            d_copy(fx, &d, v);
+            let idx = idx.load_scalar(fx);
+            let x = val.load_scalar(fx);
+            if let Some(c) = fx.bcx.func.iconst_value(idx) {
+                write_lane(fx, d.ptr, &l, c as u64 & 0xffff_ffff, x);
+            } else {
+                let i = fx.bcx.int_cast(idx, Type::PTR, false);
+                let off = fx.bcx.imul_imm(i, l.layout.size.bytes() as i64);
+                d.ptr.offset_value(fx, off).store(fx, x, MemFlags::default());
+            }
+            finish_dest(fx, d);
+        }
+        "simd_splat" => {
+            let x = op(fx, 0);
+            let rl = lanes(fx, ret.layout().ty);
+            let v = x.load_scalar(fx);
+            let d = dest(fx, ret);
+            for i in 0..rl.count {
+                write_lane(fx, d.ptr, &rl, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_select" => {
+            let (m, a, b) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let ml = lanes(fx, m.layout().ty);
+            let l = lanes(fx, a.layout().ty);
+            let (pm, pa, pb) = (mem(fx, m), mem(fx, a), mem(fx, b));
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let mv = read_lane(fx, pm, &ml, i);
+                let mv = fx.bitcast_to(mv, ml.ty.as_int());
+                let z = fx.bcx.iconst(ml.ty.as_int(), 0);
+                let c = fx.bcx.icmp(IntCC::Ne, mv, z);
+                let av = read_lane(fx, pa, &l, i);
+                let bv = read_lane(fx, pb, &l, i);
+                let v = fx.bcx.select(c, av, bv);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_select_bitmask" => {
+            let (m, a, b) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let l = lanes(fx, a.layout().ty);
+            let mv = match m.layout().backend_repr {
+                BackendRepr::Scalar(_) => m.load_scalar(fx),
+                _ => {
+                    let p = mem(fx, m);
+                    let t = Type::int((m.layout().size.bytes() * 8) as u32).unwrap_or(Type::I64);
+                    p.load(fx, t, MemFlags::default())
+                }
+            };
+            let mt = fx.bcx.ty(mv);
+            let (pa, pb) = (mem(fx, a), mem(fx, b));
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let sh = fx.bcx.iconst(mt, i as i64);
+                let bit = fx.bcx.ushr(mv, sh);
+                let one = fx.bcx.iconst(mt, 1);
+                let bit = fx.bcx.band(bit, one);
+                let av = read_lane(fx, pa, &l, i);
+                let bv = read_lane(fx, pb, &l, i);
+                let v = fx.bcx.select(bit, av, bv);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        "simd_bitmask" => {
+            let x = op(fx, 0);
+            let l = lanes(fx, x.layout().ty);
+            let px = mem(fx, x);
+            let rty = match ret.layout().backend_repr {
+                BackendRepr::Scalar(s) => fx.scalar_ty(s),
+                _ => Type::int((ret.layout().size.bytes() * 8) as u32).unwrap_or(Type::I64),
+            };
+            let mut acc = fx.bcx.iconst(rty, 0);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let a = fx.bitcast_to(a, l.ty.as_int());
+                let sh = fx.bcx.iconst(l.ty.as_int(), (l.ty.bits() - 1) as i64);
+                let msb = fx.bcx.ushr(a, sh);
+                let msb = fx.bcx.int_cast(msb, rty, false);
+                let pos = fx.bcx.iconst(rty, i as i64);
+                let msb = fx.bcx.ishl(msb, pos);
+                acc = fx.bcx.bor(acc, msb);
+            }
+            match ret.layout().backend_repr {
+                BackendRepr::Scalar(_) => ret.write_cvalue(fx, CValue::by_val(acc, ret.layout())),
+                _ => {
+                    let d = dest(fx, ret);
+                    d.ptr.store(fx, acc, MemFlags::default());
+                    finish_dest(fx, d);
+                }
+            }
+        }
+        _ if n.starts_with("simd_reduce_") => {
+            let x = op(fx, 0);
+            let l = lanes(fx, x.layout().ty);
+            let signed = is_signed(l.layout.ty);
+            let px = mem(fx, x);
+            let kind = n.trim_start_matches("simd_reduce_");
+            let mut acc = read_lane(fx, px, &l, 0);
+            let (start, has_init) = match kind {
+                "add_ordered" | "mul_ordered" => (0, true),
+                _ => (1, false),
+            };
+            if has_init {
+                acc = op(fx, 1).load_scalar(fx);
+            }
+            for i in start..l.count {
+                let a = read_lane(fx, px, &l, i);
+                acc = match kind {
+                    "add_ordered" | "add_unordered" => {
+                        fx.bcx.binary(if l.ty.is_float() { BinaryOp::Fadd } else { BinaryOp::Iadd }, acc, a)
+                    }
+                    "mul_ordered" | "mul_unordered" => {
+                        fx.bcx.binary(if l.ty.is_float() { BinaryOp::Fmul } else { BinaryOp::Imul }, acc, a)
+                    }
+                    "and" | "all" => fx.bcx.band(acc, a),
+                    "or" | "any" => fx.bcx.bor(acc, a),
+                    "xor" => fx.bcx.bxor(acc, a),
+                    "max" => fx.bcx.binary(
+                        if l.ty.is_float() {
+                            BinaryOp::Fmax
+                        } else if signed {
+                            BinaryOp::Smax
+                        } else {
+                            BinaryOp::Umax
+                        },
+                        acc,
+                        a,
+                    ),
+                    "min" => fx.bcx.binary(
+                        if l.ty.is_float() {
+                            BinaryOp::Fmin
+                        } else if signed {
+                            BinaryOp::Smin
+                        } else {
+                            BinaryOp::Umin
+                        },
+                        acc,
+                        a,
+                    ),
+                    _ => fx.tcx.dcx().span_fatal(span, format!("{n} is not supported")),
+                };
+            }
+            if kind == "all" || kind == "any" {
+                let z = fx.bcx.iconst(l.ty, 0);
+                let c = fx.bcx.icmp(IntCC::Ne, acc, z);
+                ret.write_cvalue(fx, CValue::by_val(c, ret.layout()));
+            } else {
+                ret.write_cvalue(fx, CValue::by_val(acc, l.layout));
+            }
+        }
+        "simd_shuffle" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let bytes = const_operand_bytes(fx, &args[2].node, rl.count * 4);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            for i in 0..rl.count {
+                let idx = read_target_uint(fx.tcx.data_layout.endian, &bytes[i as usize * 4..i as usize * 4 + 4]).unwrap() as u64;
+                let v = if idx < l.count { read_lane(fx, px, &l, idx) } else { read_lane(fx, py, &l, idx - l.count) };
+                write_lane(fx, d.ptr, &rl, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        _ => fx.tcx.dcx().span_fatal(span, format!("SIMD intrinsic `{n}` is not supported by rustc_codegen_forge yet")),
+    }
+}
+
+fn d_copy<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, d: &Dest<'tcx>, v: CValue<'tcx>) {
+    let place = CPlace::for_ptr(d.ptr, v.layout());
+    place.write_cvalue(fx, v);
+}

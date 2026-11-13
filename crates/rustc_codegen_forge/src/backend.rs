@@ -27,7 +27,8 @@ mod stub {
     }
 
     pub(crate) fn compile_module(_m: ir::Module, _o: &CompileOptions) -> Result<Vec<u8>, String> {
-        Err("rustc_codegen_forge was built without the `backend` feature".into())
+        // Lets every CGU be lowered (and verified); linking will fail.
+        Ok(Vec::new())
     }
 }
 #[cfg(not(feature = "backend"))]

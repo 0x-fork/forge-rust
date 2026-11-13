@@ -40,7 +40,9 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
     let name = intrinsic.as_str();
 
     if name.starts_with("simd_") {
-        fx.tcx.dcx().span_fatal(source_info.span, format!("SIMD intrinsic `{name}` is not supported by rustc_codegen_forge yet"));
+        crate::simd::codegen_simd_intrinsic_call(fx, intrinsic, args, ret, source_info.span);
+        finish(fx, target);
+        return Ok(());
     }
 
     // Float math lowered to IR ops or libm calls.

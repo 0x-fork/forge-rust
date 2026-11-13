@@ -177,6 +177,7 @@ impl<'tcx> CValue<'tcx> {
             CValueInner::ByRef(ptr, None) => {
                 let ty = match layout.backend_repr {
                     BackendRepr::Scalar(s) => fx.scalar_ty(s),
+                    BackendRepr::SimdVector { .. } => crate::simd::simd_abi_type(fx.tcx, layout),
                     _ => bug(format_args!("load_scalar on non-scalar layout {:?}", layout.ty)),
                 };
                 ptr.load(fx, ty, MemFlags::default())
