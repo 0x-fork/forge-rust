@@ -1,0 +1,13 @@
+[package]
+name = "forge"
+description = "Forge: a fast compiler backend for Rust (facade crate)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+forge-ir.workspace = true
+forge-opt.workspace = true
+forge-codegen.workspace = true
+forge-aarch64.workspace = true
+forge-object.workspace = true

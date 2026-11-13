@@ -1,0 +1,273 @@
+//! IR verifier: structural, type and SSA-dominance checks.
+
+use crate::analysis::{Cfg, DomTree};
+use crate::entity::*;
+use crate::function::*;
+use crate::inst::*;
+use crate::module::*;
+use crate::types::*;
+
+#[derive(Debug, Clone)]
+pub struct VerifyError {
+    pub func: String,
+    pub msg: String,
+}
+
+impl std::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "verifier error in {}: {}", self.func, self.msg)
+    }
+}
+impl std::error::Error for VerifyError {}
+
+pub fn verify_module(m: &Module) -> Result<(), VerifyError> {
+    for (_, f) in m.defined_funcs() {
+        verify_function(f, Some(&m.decls))?;
+    }
+    Ok(())
+}
+
+pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), VerifyError> {
+    let err = |msg: String| Err(VerifyError { func: f.name.clone(), msg });
+    let Some(entry) = f.entry_block() else { return err("no entry block".into()) };
+
+    // Entry params match the signature.
+    let ep = f.block_params(entry);
+    if ep.len() != f.sig.params.len() {
+        return err(format!("entry block has {} params, signature has {}", ep.len(), f.sig.params.len()));
+    }
+    for (i, (&v, p)) in ep.iter().zip(&f.sig.params).enumerate() {
+        if f.value_type(v) != p.ty {
+            return err(format!("entry param {i} type {} != signature {}", f.value_type(v), p.ty));
+        }
+    }
+
+    // Structure: each inst in one block, terminators last.
+    let mut inst_block = vec![Block::INVALID; f.insts.len()];
+    let mut inst_pos = vec![0u32; f.insts.len()];
+    let mut in_layout = BitSet::new(f.blocks.len());
+    for &b in &f.layout {
+        if !in_layout.insert(b.index()) {
+            return err(format!("{b} appears twice in layout"));
+        }
+        let insts = f.block_insts(b);
+        if insts.is_empty() {
+            return err(format!("{b} is empty"));
+        }
+        for (pos, &i) in insts.iter().enumerate() {
+            if inst_block[i.index()].is_valid() {
+                return err(format!("{i} placed twice"));
+            }
+            inst_block[i.index()] = b;
+            inst_pos[i.index()] = pos as u32;
+            let is_last = pos + 1 == insts.len();
+            if f.inst(i).is_terminator() != is_last {
+                return err(format!("{b}: terminator placement wrong at {i} ({})", f.inst(i).opcode_name()));
+            }
+        }
+    }
+    for &b in &f.layout {
+        for (pi, &p) in f.block_params(b).iter().enumerate() {
+            if f.values[p.index()].def != ValueDef::Param(b, pi as u16) {
+                return err(format!("{p} is not param {pi} of {b}"));
+            }
+        }
+    }
+
+    let cfg = Cfg::compute(f);
+    if !cfg.preds(entry).is_empty() {
+        return err("entry block has predecessors".into());
+    }
+    let dt = DomTree::compute(f, &cfg);
+
+    // Is `v` available at instruction `user` (in block `ub`)?
+    let available = |v: Value, ub: Block, upos: u32| -> bool {
+        match f.value_def(v) {
+            ValueDef::Param(b, _) => in_layout.contains(b.index()) && dt.dominates(b, ub),
+            ValueDef::Result(di, _) => {
+                let db = inst_block[di.index()];
+                if !db.is_valid() {
+                    return false;
+                }
+                if db == ub { inst_pos[di.index()] < upos } else { dt.dominates(db, ub) }
+            }
+            ValueDef::Alias(_) => false,
+        }
+    };
+
+    let check_bc = |bc: &BlockCall| -> Result<(), String> {
+        if !in_layout.contains(bc.block.index()) {
+            return Err(format!("branch to {} which is not in the layout", bc.block));
+        }
+        if bc.block == entry {
+            return Err("branch to entry block".into());
+        }
+        let params = f.block_params(bc.block);
+        let args = f.list(bc.args);
+        if params.len() != args.len() {
+            return Err(format!("branch to {} passes {} args, expected {}", bc.block, args.len(), params.len()));
+        }
+        for (&a, &p) in args.iter().zip(params) {
+            if f.value_type(f.resolve(a)) != f.value_type(p) {
+                return Err(format!("branch arg {a} type mismatch for {p} of {}", bc.block));
+            }
+        }
+        Ok(())
+    };
+
+    for &b in &f.layout {
+        for (pos, &inst) in f.block_insts(b).iter().enumerate() {
+            let mut bad = None;
+            f.for_each_arg(inst, |v| {
+                let v = f.resolve(v);
+                if bad.is_none() && !available(v, b, pos as u32) {
+                    bad = Some(v);
+                }
+            });
+            if let Some(v) = bad {
+                return err(format!("{inst} in {b} uses {v} which does not dominate it"));
+            }
+            let t = |v: Value| f.value_type(f.resolve(v));
+            let res = |n: usize| f.value_type(f.result(inst, n));
+            let d = f.inst(inst);
+            let msg: Option<String> = match *d {
+                InstData::Iconst { ty, .. } if !ty.is_int() => Some("iconst of float type".into()),
+                InstData::Fconst { ty, .. } if !ty.is_float() => Some("fconst of int type".into()),
+                InstData::Unary { op, ty, arg } => check_unary(op, t(arg), ty),
+                InstData::Binary { op, args } => {
+                    let (a, bt) = (t(args[0]), t(args[1]));
+                    if a != bt {
+                        Some(format!("{} operands {a} and {bt} differ", op.name()))
+                    } else if op.is_float() != a.is_float() {
+                        Some(format!("{} on {a}", op.name()))
+                    } else if res(0) != a {
+                        Some("binary result type mismatch".into())
+                    } else {
+                        None
+                    }
+                }
+                InstData::Overflow { args, .. } => {
+                    (t(args[0]) != t(args[1]) || !t(args[0]).is_int()).then(|| "overflow op operand types".into())
+                }
+                InstData::Icmp { args, .. } => {
+                    (t(args[0]) != t(args[1]) || !t(args[0]).is_int()).then(|| "icmp operand types".into())
+                }
+                InstData::Fcmp { args, .. } => {
+                    (t(args[0]) != t(args[1]) || !t(args[0]).is_float()).then(|| "fcmp operand types".into())
+                }
+                InstData::Select { cond, args } => (t(args[0]) != t(args[1]) || !t(cond).is_int())
+                    .then(|| "select operand types".into()),
+                InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
+                    (t(addr) != Type::PTR).then(|| "address is not a pointer".into())
+                }
+                InstData::Store { addr, .. } | InstData::AtomicStore { addr, .. } => {
+                    (t(addr) != Type::PTR).then(|| "address is not a pointer".into())
+                }
+                InstData::AtomicRmw { ty, addr, value, .. } => {
+                    (t(addr) != Type::PTR || t(value) != ty || !ty.is_int()).then(|| "atomic_rmw types".into())
+                }
+                InstData::AtomicCas { ty, addr, expected, replacement, .. } => {
+                    (t(addr) != Type::PTR || t(expected) != ty || t(replacement) != ty).then(|| "atomic_cas types".into())
+                }
+                InstData::StackAddr { slot, .. } => (slot.index() >= f.slots.len()).then(|| "bad stack slot".into()),
+                InstData::MemOp { kind, args } => {
+                    if t(args[0]) != Type::PTR || t(args[2]) != Type::PTR {
+                        Some("memop dst/len must be pointer-sized".into())
+                    } else if kind == MemOpKind::Set && t(args[1]) != Type::I8 {
+                        Some("memset byte must be i8".into())
+                    } else if kind != MemOpKind::Set && t(args[1]) != Type::PTR {
+                        Some("memcpy src must be a pointer".into())
+                    } else {
+                        None
+                    }
+                }
+                InstData::Call { callee, args } => decls.and_then(|d| {
+                    let sig = &d.funcs.get(callee.index())?.sig;
+                    check_call(f, sig, f.list(args), inst)
+                }),
+                InstData::CallIndirect { sig, callee, args } => {
+                    if sig.index() >= f.sigs.len() {
+                        Some("bad sig ref".into())
+                    } else if t(callee) != Type::PTR {
+                        Some("callee is not a pointer".into())
+                    } else {
+                        check_call(f, &f.sigs[sig.index()], f.list(args), inst)
+                    }
+                }
+                InstData::Jump { ref dest } => check_bc(dest).err(),
+                InstData::Brif { cond, ref then_dest, ref else_dest } => {
+                    if !t(cond).is_int() {
+                        Some("brif condition must be an integer".into())
+                    } else {
+                        check_bc(then_dest).err().or_else(|| check_bc(else_dest).err())
+                    }
+                }
+                InstData::Switch { arg, table } => {
+                    if table.index() >= f.switches.len() {
+                        Some("bad switch table".into())
+                    } else if !t(arg).is_int() {
+                        Some("switch on non-integer".into())
+                    } else {
+                        let tb = &f.switches[table.index()];
+                        tb.cases.iter().find_map(|(_, bc)| check_bc(bc).err()).or_else(|| check_bc(&tb.default).err())
+                    }
+                }
+                InstData::Return { args } => {
+                    let a = f.list(args);
+                    if a.len() != f.sig.returns.len() {
+                        Some(format!("return of {} values, signature has {}", a.len(), f.sig.returns.len()))
+                    } else {
+                        a.iter()
+                            .zip(&f.sig.returns)
+                            .find(|(v, r)| t(**v) != r.ty)
+                            .map(|(v, r)| format!("return value {v} is not {}", r.ty))
+                    }
+                }
+                _ => None,
+            };
+            if let Some(m) = msg {
+                let mut s = String::new();
+                let _ = crate::print::write_inst(&mut s, f, decls, inst);
+                return err(format!("{inst} ({s}): {m}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_unary(op: UnaryOp, from: Type, to: Type) -> Option<String> {
+    use UnaryOp::*;
+    let ok = match op {
+        Ineg | Bnot | Clz | Ctz | Popcnt | Bswap | Bitrev => from.is_int() && from == to,
+        Sext | Uext => from.is_int() && to.is_int() && to.bits() > from.bits(),
+        Trunc => from.is_int() && to.is_int() && to.bits() < from.bits(),
+        Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => from.is_float() && from == to,
+        SToF | UToF => from.is_int() && to.is_float(),
+        FToSSat | FToUSat => from.is_float() && to.is_int(),
+        FPromote => from == Type::F32 && to == Type::F64,
+        FDemote => from == Type::F64 && to == Type::F32,
+        Bitcast => from.bits() == to.bits() && from.is_float() != to.is_float(),
+    };
+    (!ok).then(|| format!("{} from {from} to {to} is invalid", op.name()))
+}
+
+fn check_call(f: &Function, sig: &Signature, args: &[Value], inst: Inst) -> Option<String> {
+    let fixed = sig.variadic_from.map_or(sig.params.len(), |v| v as usize);
+    if args.len() < fixed || (sig.variadic_from.is_none() && args.len() != sig.params.len()) {
+        return Some(format!("call passes {} args, signature has {}", args.len(), sig.params.len()));
+    }
+    for (i, (&a, p)) in args.iter().zip(&sig.params).enumerate().take(fixed) {
+        if f.value_type(f.resolve(a)) != p.ty {
+            return Some(format!("call arg {i} is {}, expected {}", f.value_type(f.resolve(a)), p.ty));
+        }
+    }
+    if f.num_results(inst) != sig.returns.len() {
+        return Some("call result count does not match signature".into());
+    }
+    for (i, r) in sig.returns.iter().enumerate() {
+        if f.value_type(f.result(inst, i)) != r.ty {
+            return Some(format!("call result {i} type mismatch"));
+        }
+    }
+    None
+}

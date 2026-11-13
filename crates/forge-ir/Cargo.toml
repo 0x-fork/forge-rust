@@ -1,0 +1,10 @@
+[package]
+name = "forge-ir"
+description = "Forge IR: compact SSA intermediate representation with block parameters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+smallvec.workspace = true

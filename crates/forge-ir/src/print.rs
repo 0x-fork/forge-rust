@@ -1,0 +1,339 @@
+//! Textual form of Forge IR. The output is accepted by [`crate::parse`].
+//!
+//! ```text
+//! decl @puts(i64) -> i32 import
+//! data @msg rodata align 1 = "hi\00"
+//! func @add(i64, i64) -> i64 export {
+//!   ss0 = slot 16 align 8
+//! block0(v0: i64, v1: i64):
+//!   v2 = iadd v0, v1
+//!   return v2
+//! }
+//! ```
+
+use std::fmt::{self, Write};
+
+use crate::entity::*;
+use crate::function::*;
+use crate::inst::*;
+use crate::module::*;
+use crate::types::*;
+
+pub fn sig_to_string(sig: &Signature) -> String {
+    let mut s = String::from("(");
+    for (i, p) in sig.params.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        if sig.variadic_from == Some(i as u16) {
+            s.push_str("... ");
+        }
+        write_param(&mut s, p);
+    }
+    s.push(')');
+    if !sig.returns.is_empty() {
+        s.push_str(" -> ");
+        for (i, p) in sig.returns.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            write_param(&mut s, p);
+        }
+    }
+    match sig.call_conv {
+        CallConv::Default => {}
+        CallConv::Fast => s.push_str(" fastcc"),
+        CallConv::Cold => s.push_str(" coldcc"),
+    }
+    s
+}
+
+fn write_param(s: &mut String, p: &AbiParam) {
+    s.push_str(p.ty.name());
+    match p.ext {
+        ArgExt::None => {}
+        ArgExt::Zext => s.push_str(" zext"),
+        ArgExt::Sext => s.push_str(" sext"),
+    }
+    if p.purpose == ArgPurpose::StructReturn {
+        s.push_str(" sret");
+    }
+}
+
+pub fn escape_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() + 2);
+    s.push('"');
+    for &b in bytes {
+        match b {
+            b'"' => s.push_str("\\\""),
+            b'\\' => s.push_str("\\\\"),
+            0x20..=0x7e => s.push(b as char),
+            _ => {
+                let _ = write!(s, "\\{:02x}", b);
+            }
+        }
+    }
+    s.push('"');
+    s
+}
+
+/// Prints a whole module.
+pub fn module_to_string(m: &Module) -> String {
+    let mut out = String::new();
+    write_decls(&mut out, &m.decls, |id| m.body(id).is_some()).unwrap();
+    for (id, f) in m.defined_funcs() {
+        out.push('\n');
+        write_function(&mut out, f, Some(&m.decls), Some(id)).unwrap();
+    }
+    out
+}
+
+fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> bool) -> fmt::Result {
+    for (i, f) in d.funcs.iter().enumerate() {
+        if has_body(FuncId::new(i)) {
+            continue;
+        }
+        writeln!(out, "decl @{}{} {}{}", f.name, sig_to_string(&f.sig), f.linkage.name(), func_attrs(f))?;
+    }
+    for dd in &d.datas {
+        write!(out, "data @{} {} {} align {}", dd.name, dd.linkage.name(), dd.kind.name(), dd.align)?;
+        if dd.kind == DataKind::Zeroed {
+            writeln!(out, " zero {}", dd.bytes.len())?;
+        } else {
+            write!(out, " = {}", escape_bytes(&dd.bytes))?;
+            for r in &dd.relocs {
+                write!(out, " reloc {} @{}", r.offset, d.symbol_name(r.target))?;
+                if r.addend != 0 {
+                    write!(out, "{:+}", r.addend)?;
+                }
+            }
+            writeln!(out)?;
+        }
+    }
+    Ok(())
+}
+
+fn func_attrs(f: &FuncDecl) -> String {
+    let mut s = String::new();
+    match f.inline {
+        InlineHint::None => {}
+        InlineHint::Hint => s.push_str(" inlinehint"),
+        InlineHint::Always => s.push_str(" alwaysinline"),
+        InlineHint::Never => s.push_str(" noinline"),
+    }
+    if f.cold {
+        s.push_str(" cold");
+    }
+    if f.noreturn {
+        s.push_str(" noreturn");
+    }
+    s
+}
+
+pub fn function_to_string(f: &Function, decls: Option<&ModuleDecls>) -> String {
+    let mut s = String::new();
+    write_function(&mut s, f, decls, None).unwrap();
+    s
+}
+
+pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, id: Option<FuncId>) -> fmt::Result {
+    let (linkage, attrs) = match (decls, id) {
+        (Some(d), Some(id)) => (d.func(id).linkage.name(), func_attrs(d.func(id))),
+        _ => ("local", String::new()),
+    };
+    writeln!(out, "func @{}{} {}{} {{", f.name, sig_to_string(&f.sig), linkage, attrs)?;
+    for (i, s) in f.slots.iter().enumerate() {
+        writeln!(out, "  ss{} = slot {} align {}", i, s.size, s.align)?;
+    }
+    for (i, s) in f.sigs.iter().enumerate() {
+        writeln!(out, "  sig{} = {}", i, sig_to_string(s))?;
+    }
+    for &b in &f.layout {
+        write!(out, "{b}")?;
+        let params = f.block_params(b);
+        if !params.is_empty() {
+            out.push('(');
+            for (i, &p) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write!(out, "{}: {}", p, f.value_type(p))?;
+            }
+            out.push(')');
+        }
+        out.push(':');
+        if f.blocks[b.index()].cold {
+            out.push_str(" cold");
+        }
+        out.push('\n');
+        for &inst in f.block_insts(b) {
+            out.push_str("  ");
+            write_inst(out, f, decls, inst)?;
+            out.push('\n');
+        }
+    }
+    writeln!(out, "}}")
+}
+
+fn sym_name(decls: Option<&ModuleDecls>, s: Symbol) -> String {
+    match decls {
+        Some(d) => format!("@{}", d.symbol_name(s)),
+        None => match s {
+            Symbol::Func(f) => format!("@{f}"),
+            Symbol::Data(d) => format!("@{d}"),
+        },
+    }
+}
+
+fn write_list(out: &mut String, f: &Function, l: ValueList) -> fmt::Result {
+    for (i, &v) in f.list(l).iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write!(out, "{}", f.resolve(v))?;
+    }
+    Ok(())
+}
+
+fn write_bc(out: &mut String, f: &Function, bc: &BlockCall) -> fmt::Result {
+    write!(out, "{}", bc.block)?;
+    if !bc.args.is_empty() {
+        out.push('(');
+        write_list(out, f, bc.args)?;
+        out.push(')');
+    }
+    Ok(())
+}
+
+fn write_flags(out: &mut String, flags: MemFlags) {
+    for &(n, fl) in MemFlags::NAMES {
+        if flags.contains(fl) {
+            out.push(' ');
+            out.push_str(n);
+        }
+    }
+}
+
+fn off(o: i64) -> String {
+    if o == 0 { String::new() } else { format!("{o:+}") }
+}
+
+pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, inst: Inst) -> fmt::Result {
+    let n = f.num_results(inst);
+    if n > 0 {
+        for (i, r) in f.inst_results(inst).enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write!(out, "{r}")?;
+        }
+        out.push_str(" = ");
+    }
+    let r = |v: Value| f.resolve(v);
+    let d = f.inst(inst);
+    match *d {
+        InstData::Iconst { ty, imm } => write!(out, "iconst.{ty} {imm}"),
+        InstData::Fconst { ty, bits } => {
+            if ty == Type::F32 {
+                write!(out, "fconst.f32 {:#x} ; {}", bits as u32, f32::from_bits(bits as u32))
+            } else {
+                write!(out, "fconst.f64 {:#x} ; {}", bits, f64::from_bits(bits))
+            }
+        }
+        InstData::Unary { op, ty, arg } => write!(out, "{}.{} {}", op.name(), ty, r(arg)),
+        InstData::Binary { op, args } => write!(out, "{} {}, {}", op.name(), r(args[0]), r(args[1])),
+        InstData::Overflow { op, args } => write!(out, "{} {}, {}", op.name(), r(args[0]), r(args[1])),
+        InstData::Icmp { cc, args } => write!(out, "icmp {} {}, {}", cc.name(), r(args[0]), r(args[1])),
+        InstData::Fcmp { cc, args } => write!(out, "fcmp {} {}, {}", cc.name(), r(args[0]), r(args[1])),
+        InstData::Select { cond, args } => write!(out, "select {}, {}, {}", r(cond), r(args[0]), r(args[1])),
+        InstData::Load { ty, flags, addr, offset } => {
+            write!(out, "load.{ty}")?;
+            write_flags(out, flags);
+            write!(out, " {}{}", r(addr), off(offset as i64))
+        }
+        InstData::Store { flags, value, addr, offset } => {
+            out.push_str("store");
+            write_flags(out, flags);
+            write!(out, " {}, {}{}", r(value), r(addr), off(offset as i64))
+        }
+        InstData::StackAddr { slot, offset } => write!(out, "stack_addr {}{}", slot, off(offset as i64)),
+        InstData::SymbolAddr { sym, offset } => write!(out, "symbol_addr {}{}", sym_name(decls, sym), off(offset as i64)),
+        InstData::TlsAddr { data } => write!(out, "tls_addr {}", sym_name(decls, Symbol::Data(data))),
+        InstData::Call { callee, args } => {
+            write!(out, "call {}(", sym_name(decls, Symbol::Func(callee)))?;
+            write_list(out, f, args)?;
+            out.push(')');
+            Ok(())
+        }
+        InstData::CallIndirect { sig, callee, args } => {
+            write!(out, "call_indirect {}, {}(", sig, r(callee))?;
+            write_list(out, f, args)?;
+            out.push(')');
+            Ok(())
+        }
+        InstData::MemOp { kind, args } => write!(out, "{} {}, {}, {}", kind.name(), r(args[0]), r(args[1]), r(args[2])),
+        InstData::AtomicLoad { ty, order, addr } => write!(out, "atomic_load.{} {} {}", ty, order.name(), r(addr)),
+        InstData::AtomicStore { order, value, addr } => {
+            write!(out, "atomic_store {} {}, {}", order.name(), r(value), r(addr))
+        }
+        InstData::AtomicRmw { op, ty, order, addr, value } => {
+            write!(out, "atomic_rmw.{} {} {} {}, {}", ty, op.name(), order.name(), r(addr), r(value))
+        }
+        InstData::AtomicCas { ty, order, addr, expected, replacement } => write!(
+            out,
+            "atomic_cas.{} {} {}, {}, {}",
+            ty,
+            order.name(),
+            r(addr),
+            r(expected),
+            r(replacement)
+        ),
+        InstData::Fence { order } => write!(out, "fence {}", order.name()),
+        InstData::Jump { ref dest } => {
+            out.push_str("jump ");
+            write_bc(out, f, dest)
+        }
+        InstData::Brif { cond, ref then_dest, ref else_dest } => {
+            write!(out, "brif {}, ", r(cond))?;
+            write_bc(out, f, then_dest)?;
+            out.push_str(", ");
+            write_bc(out, f, else_dest)
+        }
+        InstData::Switch { arg, table } => {
+            let t = &f.switches[table.index()];
+            write!(out, "switch {}, ", r(arg))?;
+            write_bc(out, f, &t.default)?;
+            out.push_str(" [");
+            for (i, (v, bc)) in t.cases.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write!(out, "{v}: ")?;
+                write_bc(out, f, bc)?;
+            }
+            out.push(']');
+            Ok(())
+        }
+        InstData::Return { args } => {
+            out.push_str("return");
+            if !args.is_empty() {
+                out.push(' ');
+                write_list(out, f, args)?;
+            }
+            Ok(())
+        }
+        InstData::Trap { code } => write!(out, "trap {}", code.0),
+    }
+}
+
+impl fmt::Display for Function {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str(&function_to_string(self, None))
+    }
+}
+
+impl fmt::Display for Module {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str(&module_to_string(self))
+    }
+}

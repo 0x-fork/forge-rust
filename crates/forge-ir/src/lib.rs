@@ -1,0 +1,34 @@
+//! # Forge IR
+//!
+//! The intermediate representation of the Forge compiler backend: a compact,
+//! index-based SSA form with block parameters, designed for fast
+//! construction (directly from rustc MIR), cheap cloning (for inlining) and
+//! data-parallel compilation (each [`Function`] is independent; a
+//! [`ModuleDecls`] is shared read-only).
+//!
+//! Layering:
+//! * `forge-ir` (this crate): data structures, builder, text format, verifier, CFG analyses.
+//! * `forge-opt`: target-independent optimization passes.
+//! * `forge-codegen`: target-independent machine layer (ISA trait, register allocation).
+//! * `forge-aarch64`, ...: instruction selection and encoding per ISA.
+//! * `forge-object`: object file emission (Mach-O, ...).
+
+pub mod analysis;
+pub mod builder;
+mod entity;
+mod function;
+mod inst;
+mod module;
+pub mod parse;
+pub mod print;
+mod types;
+pub mod verify;
+
+pub use entity::*;
+pub use function::*;
+pub use inst::*;
+pub use module::*;
+pub use types::*;
+
+#[cfg(test)]
+mod tests;

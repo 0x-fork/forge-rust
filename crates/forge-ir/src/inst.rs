@@ -1,0 +1,652 @@
+//! Instruction set of Forge IR.
+//!
+//! Design rules:
+//! * Every instruction is a fixed-size [`InstData`] (32 bytes); variable-length
+//!   operand lists live in the function's value pool ([`ValueList`]).
+//! * Results are allocated contiguously when the instruction is created; their
+//!   types are fixed at creation.
+//! * Control flow uses block parameters instead of phi nodes. Each block ends
+//!   with exactly one terminator.
+//! * Undefined behaviour is "frontend promises it doesn't happen" (e.g. divide
+//!   by zero, out-of-range shifts are masked).
+
+use crate::entity::*;
+use crate::types::Type;
+
+/// A slice of the function's value pool.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ValueList {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl ValueList {
+    pub const EMPTY: ValueList = ValueList { start: 0, len: 0 };
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+    #[inline]
+    pub fn len(self) -> usize {
+        self.len as usize
+    }
+}
+
+/// A branch target with its block arguments.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct BlockCall {
+    pub block: Block,
+    pub args: ValueList,
+}
+
+/// Result type is given explicitly in [`InstData::Unary::ty`].
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum UnaryOp {
+    Ineg,
+    Bnot,
+    Clz,
+    Ctz,
+    Popcnt,
+    Bswap,
+    Bitrev,
+    /// Sign-extend to the (wider) result type.
+    Sext,
+    /// Zero-extend to the (wider) result type.
+    Uext,
+    /// Truncate to the (narrower) result type.
+    Trunc,
+    Fneg,
+    Fabs,
+    Sqrt,
+    Floor,
+    Ceil,
+    /// Round toward zero.
+    FTrunc,
+    /// Round to nearest, ties to even.
+    Nearest,
+    /// Round to nearest, ties away from zero (Rust's `f64::round`).
+    Round,
+    /// Signed int -> float.
+    SToF,
+    /// Unsigned int -> float.
+    UToF,
+    /// Float -> signed int, saturating, NaN -> 0 (Rust `as` semantics).
+    FToSSat,
+    /// Float -> unsigned int, saturating, NaN -> 0 (Rust `as` semantics).
+    FToUSat,
+    FPromote,
+    FDemote,
+    /// Reinterpret bits between same-sized int and float types.
+    Bitcast,
+}
+
+impl UnaryOp {
+    pub const ALL: &'static [UnaryOp] = &[
+        UnaryOp::Ineg, UnaryOp::Bnot, UnaryOp::Clz, UnaryOp::Ctz, UnaryOp::Popcnt, UnaryOp::Bswap,
+        UnaryOp::Bitrev, UnaryOp::Sext, UnaryOp::Uext, UnaryOp::Trunc, UnaryOp::Fneg, UnaryOp::Fabs,
+        UnaryOp::Sqrt, UnaryOp::Floor, UnaryOp::Ceil, UnaryOp::FTrunc, UnaryOp::Nearest, UnaryOp::Round,
+        UnaryOp::SToF, UnaryOp::UToF, UnaryOp::FToSSat, UnaryOp::FToUSat, UnaryOp::FPromote,
+        UnaryOp::FDemote, UnaryOp::Bitcast,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            UnaryOp::Ineg => "ineg",
+            UnaryOp::Bnot => "bnot",
+            UnaryOp::Clz => "clz",
+            UnaryOp::Ctz => "ctz",
+            UnaryOp::Popcnt => "popcnt",
+            UnaryOp::Bswap => "bswap",
+            UnaryOp::Bitrev => "bitrev",
+            UnaryOp::Sext => "sext",
+            UnaryOp::Uext => "uext",
+            UnaryOp::Trunc => "trunc",
+            UnaryOp::Fneg => "fneg",
+            UnaryOp::Fabs => "fabs",
+            UnaryOp::Sqrt => "sqrt",
+            UnaryOp::Floor => "floor",
+            UnaryOp::Ceil => "ceil",
+            UnaryOp::FTrunc => "ftrunc",
+            UnaryOp::Nearest => "nearest",
+            UnaryOp::Round => "round",
+            UnaryOp::SToF => "stof",
+            UnaryOp::UToF => "utof",
+            UnaryOp::FToSSat => "ftos_sat",
+            UnaryOp::FToUSat => "ftou_sat",
+            UnaryOp::FPromote => "fpromote",
+            UnaryOp::FDemote => "fdemote",
+            UnaryOp::Bitcast => "bitcast",
+        }
+    }
+}
+
+/// Binary ops. Both operands have the same type, which is also the result
+/// type. Shift/rotate amounts are taken modulo the bit width.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum BinaryOp {
+    Iadd,
+    Isub,
+    Imul,
+    /// High half of the signed double-width product.
+    Smulhi,
+    /// High half of the unsigned double-width product.
+    Umulhi,
+    Sdiv,
+    Udiv,
+    Srem,
+    Urem,
+    Band,
+    Bor,
+    Bxor,
+    Ishl,
+    Ushr,
+    Sshr,
+    Rotl,
+    Rotr,
+    Smin,
+    Smax,
+    Umin,
+    Umax,
+    Fadd,
+    Fsub,
+    Fmul,
+    Fdiv,
+    /// IEEE minNum (NaN-ignoring), matches Rust `f64::min`.
+    Fmin,
+    /// IEEE maxNum (NaN-ignoring), matches Rust `f64::max`.
+    Fmax,
+    Fcopysign,
+}
+
+impl BinaryOp {
+    pub const ALL: &'static [BinaryOp] = &[
+        BinaryOp::Iadd, BinaryOp::Isub, BinaryOp::Imul, BinaryOp::Smulhi, BinaryOp::Umulhi,
+        BinaryOp::Sdiv, BinaryOp::Udiv, BinaryOp::Srem, BinaryOp::Urem, BinaryOp::Band,
+        BinaryOp::Bor, BinaryOp::Bxor, BinaryOp::Ishl, BinaryOp::Ushr, BinaryOp::Sshr,
+        BinaryOp::Rotl, BinaryOp::Rotr, BinaryOp::Smin, BinaryOp::Smax, BinaryOp::Umin,
+        BinaryOp::Umax, BinaryOp::Fadd, BinaryOp::Fsub, BinaryOp::Fmul, BinaryOp::Fdiv,
+        BinaryOp::Fmin, BinaryOp::Fmax, BinaryOp::Fcopysign,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            BinaryOp::Iadd => "iadd",
+            BinaryOp::Isub => "isub",
+            BinaryOp::Imul => "imul",
+            BinaryOp::Smulhi => "smulhi",
+            BinaryOp::Umulhi => "umulhi",
+            BinaryOp::Sdiv => "sdiv",
+            BinaryOp::Udiv => "udiv",
+            BinaryOp::Srem => "srem",
+            BinaryOp::Urem => "urem",
+            BinaryOp::Band => "band",
+            BinaryOp::Bor => "bor",
+            BinaryOp::Bxor => "bxor",
+            BinaryOp::Ishl => "ishl",
+            BinaryOp::Ushr => "ushr",
+            BinaryOp::Sshr => "sshr",
+            BinaryOp::Rotl => "rotl",
+            BinaryOp::Rotr => "rotr",
+            BinaryOp::Smin => "smin",
+            BinaryOp::Smax => "smax",
+            BinaryOp::Umin => "umin",
+            BinaryOp::Umax => "umax",
+            BinaryOp::Fadd => "fadd",
+            BinaryOp::Fsub => "fsub",
+            BinaryOp::Fmul => "fmul",
+            BinaryOp::Fdiv => "fdiv",
+            BinaryOp::Fmin => "fmin",
+            BinaryOp::Fmax => "fmax",
+            BinaryOp::Fcopysign => "fcopysign",
+        }
+    }
+    pub fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            BinaryOp::Iadd
+                | BinaryOp::Imul
+                | BinaryOp::Smulhi
+                | BinaryOp::Umulhi
+                | BinaryOp::Band
+                | BinaryOp::Bor
+                | BinaryOp::Bxor
+                | BinaryOp::Smin
+                | BinaryOp::Smax
+                | BinaryOp::Umin
+                | BinaryOp::Umax
+                | BinaryOp::Fadd
+                | BinaryOp::Fmul
+        )
+    }
+    pub fn is_float(self) -> bool {
+        matches!(
+            self,
+            BinaryOp::Fadd
+                | BinaryOp::Fsub
+                | BinaryOp::Fmul
+                | BinaryOp::Fdiv
+                | BinaryOp::Fmin
+                | BinaryOp::Fmax
+                | BinaryOp::Fcopysign
+        )
+    }
+    /// Division/remainder: UB on zero divisor, so not freely speculatable.
+    pub fn can_trap(self) -> bool {
+        matches!(self, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem)
+    }
+}
+
+/// Arithmetic with overflow detection. Results: `(value, overflowed: i8)`.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum OverflowOp {
+    Uadd,
+    Sadd,
+    Usub,
+    Ssub,
+    Umul,
+    Smul,
+}
+
+impl OverflowOp {
+    pub const ALL: &'static [OverflowOp] =
+        &[OverflowOp::Uadd, OverflowOp::Sadd, OverflowOp::Usub, OverflowOp::Ssub, OverflowOp::Umul, OverflowOp::Smul];
+    pub fn name(self) -> &'static str {
+        match self {
+            OverflowOp::Uadd => "uadd_overflow",
+            OverflowOp::Sadd => "sadd_overflow",
+            OverflowOp::Usub => "usub_overflow",
+            OverflowOp::Ssub => "ssub_overflow",
+            OverflowOp::Umul => "umul_overflow",
+            OverflowOp::Smul => "smul_overflow",
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum IntCC {
+    Eq,
+    Ne,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+}
+
+impl IntCC {
+    pub const ALL: &'static [IntCC] = &[
+        IntCC::Eq, IntCC::Ne, IntCC::Slt, IntCC::Sle, IntCC::Sgt, IntCC::Sge, IntCC::Ult, IntCC::Ule,
+        IntCC::Ugt, IntCC::Uge,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            IntCC::Eq => "eq",
+            IntCC::Ne => "ne",
+            IntCC::Slt => "slt",
+            IntCC::Sle => "sle",
+            IntCC::Sgt => "sgt",
+            IntCC::Sge => "sge",
+            IntCC::Ult => "ult",
+            IntCC::Ule => "ule",
+            IntCC::Ugt => "ugt",
+            IntCC::Uge => "uge",
+        }
+    }
+    /// `!(a cc b)` == `a cc.inverse() b`
+    pub fn inverse(self) -> IntCC {
+        match self {
+            IntCC::Eq => IntCC::Ne,
+            IntCC::Ne => IntCC::Eq,
+            IntCC::Slt => IntCC::Sge,
+            IntCC::Sle => IntCC::Sgt,
+            IntCC::Sgt => IntCC::Sle,
+            IntCC::Sge => IntCC::Slt,
+            IntCC::Ult => IntCC::Uge,
+            IntCC::Ule => IntCC::Ugt,
+            IntCC::Ugt => IntCC::Ule,
+            IntCC::Uge => IntCC::Ult,
+        }
+    }
+    /// `a cc b` == `b cc.swap() a`
+    pub fn swap(self) -> IntCC {
+        match self {
+            IntCC::Eq => IntCC::Eq,
+            IntCC::Ne => IntCC::Ne,
+            IntCC::Slt => IntCC::Sgt,
+            IntCC::Sle => IntCC::Sge,
+            IntCC::Sgt => IntCC::Slt,
+            IntCC::Sge => IntCC::Sle,
+            IntCC::Ult => IntCC::Ugt,
+            IntCC::Ule => IntCC::Uge,
+            IntCC::Ugt => IntCC::Ult,
+            IntCC::Uge => IntCC::Ule,
+        }
+    }
+    pub fn is_signed(self) -> bool {
+        matches!(self, IntCC::Slt | IntCC::Sle | IntCC::Sgt | IntCC::Sge)
+    }
+}
+
+/// Float comparisons. `Ne` is *unordered or not equal* (Rust `!=`); all
+/// others are ordered (false if either operand is NaN).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum FloatCC {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Ord,
+    Uno,
+}
+
+impl FloatCC {
+    pub const ALL: &'static [FloatCC] =
+        &[FloatCC::Eq, FloatCC::Ne, FloatCC::Lt, FloatCC::Le, FloatCC::Gt, FloatCC::Ge, FloatCC::Ord, FloatCC::Uno];
+    pub fn name(self) -> &'static str {
+        match self {
+            FloatCC::Eq => "eq",
+            FloatCC::Ne => "ne",
+            FloatCC::Lt => "lt",
+            FloatCC::Le => "le",
+            FloatCC::Gt => "gt",
+            FloatCC::Ge => "ge",
+            FloatCC::Ord => "ord",
+            FloatCC::Uno => "uno",
+        }
+    }
+}
+
+/// Memory access flags.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct MemFlags(pub u8);
+
+impl MemFlags {
+    /// The access is known not to fault (dereferenceable pointer).
+    pub const NOTRAP: MemFlags = MemFlags(1);
+    /// The address is aligned to the access size.
+    pub const ALIGNED: MemFlags = MemFlags(2);
+    /// The memory is never written while the function runs.
+    pub const READONLY: MemFlags = MemFlags(4);
+    /// Volatile: never removed, merged or reordered with other volatile accesses.
+    pub const VOLATILE: MemFlags = MemFlags(8);
+    /// Points to a stack slot of the current function.
+    pub const STACK: MemFlags = MemFlags(16);
+
+    pub const NAMES: &'static [(&'static str, MemFlags)] = &[
+        ("notrap", MemFlags::NOTRAP),
+        ("aligned", MemFlags::ALIGNED),
+        ("readonly", MemFlags::READONLY),
+        ("volatile", MemFlags::VOLATILE),
+        ("stack", MemFlags::STACK),
+    ];
+
+    pub fn trusted() -> Self {
+        MemFlags(MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0)
+    }
+    #[inline]
+    pub fn contains(self, other: MemFlags) -> bool {
+        self.0 & other.0 == other.0
+    }
+    #[inline]
+    pub fn with(self, other: MemFlags) -> MemFlags {
+        MemFlags(self.0 | other.0)
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum AtomicOrdering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+impl AtomicOrdering {
+    pub const ALL: &'static [AtomicOrdering] = &[
+        AtomicOrdering::Relaxed,
+        AtomicOrdering::Acquire,
+        AtomicOrdering::Release,
+        AtomicOrdering::AcqRel,
+        AtomicOrdering::SeqCst,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            AtomicOrdering::Relaxed => "relaxed",
+            AtomicOrdering::Acquire => "acquire",
+            AtomicOrdering::Release => "release",
+            AtomicOrdering::AcqRel => "acqrel",
+            AtomicOrdering::SeqCst => "seqcst",
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum AtomicRmwOp {
+    Xchg,
+    Add,
+    Sub,
+    And,
+    Nand,
+    Or,
+    Xor,
+    Smin,
+    Smax,
+    Umin,
+    Umax,
+}
+
+impl AtomicRmwOp {
+    pub const ALL: &'static [AtomicRmwOp] = &[
+        AtomicRmwOp::Xchg, AtomicRmwOp::Add, AtomicRmwOp::Sub, AtomicRmwOp::And, AtomicRmwOp::Nand,
+        AtomicRmwOp::Or, AtomicRmwOp::Xor, AtomicRmwOp::Smin, AtomicRmwOp::Smax, AtomicRmwOp::Umin,
+        AtomicRmwOp::Umax,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            AtomicRmwOp::Xchg => "xchg",
+            AtomicRmwOp::Add => "add",
+            AtomicRmwOp::Sub => "sub",
+            AtomicRmwOp::And => "and",
+            AtomicRmwOp::Nand => "nand",
+            AtomicRmwOp::Or => "or",
+            AtomicRmwOp::Xor => "xor",
+            AtomicRmwOp::Smin => "smin",
+            AtomicRmwOp::Smax => "smax",
+            AtomicRmwOp::Umin => "umin",
+            AtomicRmwOp::Umax => "umax",
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum MemOpKind {
+    /// `memcpy(dst, src, len)`, non-overlapping.
+    Copy,
+    /// `memmove(dst, src, len)`.
+    Move,
+    /// `memset(dst, byte, len)`; `src` is an i8 value.
+    Set,
+}
+
+impl MemOpKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            MemOpKind::Copy => "memcpy",
+            MemOpKind::Move => "memmove",
+            MemOpKind::Set => "memset",
+        }
+    }
+}
+
+/// A trap reason. Code 0 is `unreachable`/abort.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TrapCode(pub u16);
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct SwitchData {
+    /// `(case value, target)`. Case values are compared against the
+    /// selector's bit pattern zero-extended to u64. Must be unique.
+    pub cases: Vec<(u64, BlockCall)>,
+    pub default: BlockCall,
+}
+
+/// One instruction. The opcode-specific operands are inline; results live in
+/// [`crate::Function::results`].
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum InstData {
+    /// Integer constant; the immediate is sign- or zero-agnostic bits,
+    /// truncated to `ty`. I128 constants hold the low 64 bits sign-extended.
+    Iconst { ty: Type, imm: i64 },
+    /// Float constant (raw IEEE bits; f32 uses the low 32 bits).
+    Fconst { ty: Type, bits: u64 },
+    Unary { op: UnaryOp, ty: Type, arg: Value },
+    Binary { op: BinaryOp, args: [Value; 2] },
+    /// Two results: `(value, overflow flag: i8)`.
+    Overflow { op: OverflowOp, args: [Value; 2] },
+    /// Result is i8 0/1.
+    Icmp { cc: IntCC, args: [Value; 2] },
+    /// Result is i8 0/1.
+    Fcmp { cc: FloatCC, args: [Value; 2] },
+    /// `cond != 0 ? a : b`
+    Select { cond: Value, args: [Value; 2] },
+    Load { ty: Type, flags: MemFlags, addr: Value, offset: i32 },
+    Store { flags: MemFlags, value: Value, addr: Value, offset: i32 },
+    StackAddr { slot: StackSlot, offset: i32 },
+    /// Address of a function or data object plus a constant offset.
+    SymbolAddr { sym: Symbol, offset: i32 },
+    /// Address of a thread-local data object for the current thread.
+    TlsAddr { data: DataId },
+    Call { callee: FuncId, args: ValueList },
+    CallIndirect { sig: SigRef, callee: Value, args: ValueList },
+    /// `args = [dst, src_or_byte, len]`
+    MemOp { kind: MemOpKind, args: [Value; 3] },
+    AtomicLoad { ty: Type, order: AtomicOrdering, addr: Value },
+    AtomicStore { order: AtomicOrdering, value: Value, addr: Value },
+    /// Returns the old value.
+    AtomicRmw { op: AtomicRmwOp, ty: Type, order: AtomicOrdering, addr: Value, value: Value },
+    /// Returns the old value (success iff old == expected).
+    AtomicCas { ty: Type, order: AtomicOrdering, addr: Value, expected: Value, replacement: Value },
+    Fence { order: AtomicOrdering },
+
+    // ---- terminators ----
+    Jump { dest: BlockCall },
+    Brif { cond: Value, then_dest: BlockCall, else_dest: BlockCall },
+    Switch { arg: Value, table: SwitchRef },
+    Return { args: ValueList },
+    Trap { code: TrapCode },
+}
+
+impl InstData {
+    #[inline]
+    pub fn is_terminator(&self) -> bool {
+        matches!(
+            self,
+            InstData::Jump { .. }
+                | InstData::Brif { .. }
+                | InstData::Switch { .. }
+                | InstData::Return { .. }
+                | InstData::Trap { .. }
+        )
+    }
+
+    /// True if the instruction has no side effects and cannot trap, so it
+    /// can be removed when unused, deduplicated, and moved freely.
+    #[inline]
+    pub fn is_pure(&self) -> bool {
+        match self {
+            InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::Unary { .. }
+            | InstData::Overflow { .. }
+            | InstData::Icmp { .. }
+            | InstData::Fcmp { .. }
+            | InstData::Select { .. }
+            | InstData::StackAddr { .. }
+            | InstData::SymbolAddr { .. } => true,
+            InstData::Binary { op, .. } => !op.can_trap(),
+            _ => false,
+        }
+    }
+
+    /// True if removing the instruction when its results are unused is valid.
+    #[inline]
+    pub fn is_removable_if_unused(&self) -> bool {
+        match self {
+            InstData::Load { flags, .. } => !flags.contains(MemFlags::VOLATILE),
+            InstData::Binary { .. } | InstData::TlsAddr { .. } => true,
+            _ => self.is_pure(),
+        }
+    }
+
+    #[inline]
+    pub fn reads_memory(&self) -> bool {
+        matches!(
+            self,
+            InstData::Load { .. }
+                | InstData::Call { .. }
+                | InstData::CallIndirect { .. }
+                | InstData::MemOp { .. }
+                | InstData::AtomicLoad { .. }
+                | InstData::AtomicRmw { .. }
+                | InstData::AtomicCas { .. }
+                | InstData::Fence { .. }
+        )
+    }
+
+    #[inline]
+    pub fn writes_memory(&self) -> bool {
+        matches!(
+            self,
+            InstData::Store { .. }
+                | InstData::Call { .. }
+                | InstData::CallIndirect { .. }
+                | InstData::MemOp { .. }
+                | InstData::AtomicStore { .. }
+                | InstData::AtomicRmw { .. }
+                | InstData::AtomicCas { .. }
+                | InstData::Fence { .. }
+        )
+    }
+
+    #[inline]
+    pub fn is_call(&self) -> bool {
+        matches!(self, InstData::Call { .. } | InstData::CallIndirect { .. })
+    }
+
+    pub fn opcode_name(&self) -> &'static str {
+        match self {
+            InstData::Iconst { .. } => "iconst",
+            InstData::Fconst { .. } => "fconst",
+            InstData::Unary { op, .. } => op.name(),
+            InstData::Binary { op, .. } => op.name(),
+            InstData::Overflow { op, .. } => op.name(),
+            InstData::Icmp { .. } => "icmp",
+            InstData::Fcmp { .. } => "fcmp",
+            InstData::Select { .. } => "select",
+            InstData::Load { .. } => "load",
+            InstData::Store { .. } => "store",
+            InstData::StackAddr { .. } => "stack_addr",
+            InstData::SymbolAddr { .. } => "symbol_addr",
+            InstData::TlsAddr { .. } => "tls_addr",
+            InstData::Call { .. } => "call",
+            InstData::CallIndirect { .. } => "call_indirect",
+            InstData::MemOp { kind, .. } => kind.name(),
+            InstData::AtomicLoad { .. } => "atomic_load",
+            InstData::AtomicStore { .. } => "atomic_store",
+            InstData::AtomicRmw { .. } => "atomic_rmw",
+            InstData::AtomicCas { .. } => "atomic_cas",
+            InstData::Fence { .. } => "fence",
+            InstData::Jump { .. } => "jump",
+            InstData::Brif { .. } => "brif",
+            InstData::Switch { .. } => "switch",
+            InstData::Return { .. } => "return",
+            InstData::Trap { .. } => "trap",
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<InstData>() <= 32);

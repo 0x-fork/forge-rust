@@ -1,0 +1,175 @@
+use std::fmt;
+
+/// Scalar value types. Pointers are plain integers of the target pointer width
+/// (`I64` on every currently supported target).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Type {
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    F32,
+    F64,
+}
+
+impl Type {
+    pub const PTR: Type = Type::I64;
+
+    #[inline]
+    pub fn bits(self) -> u32 {
+        match self {
+            Type::I8 => 8,
+            Type::I16 => 16,
+            Type::I32 | Type::F32 => 32,
+            Type::I64 | Type::F64 => 64,
+            Type::I128 => 128,
+        }
+    }
+    #[inline]
+    pub fn bytes(self) -> u32 {
+        self.bits() / 8
+    }
+    #[inline]
+    pub fn is_int(self) -> bool {
+        !self.is_float()
+    }
+    #[inline]
+    pub fn is_float(self) -> bool {
+        matches!(self, Type::F32 | Type::F64)
+    }
+    pub fn int(bits: u32) -> Option<Type> {
+        Some(match bits {
+            8 => Type::I8,
+            16 => Type::I16,
+            32 => Type::I32,
+            64 => Type::I64,
+            128 => Type::I128,
+            _ => return None,
+        })
+    }
+    pub fn float(bits: u32) -> Option<Type> {
+        Some(match bits {
+            32 => Type::F32,
+            64 => Type::F64,
+            _ => return None,
+        })
+    }
+    /// The integer type with the same width (identity for integers).
+    pub fn as_int(self) -> Type {
+        match self {
+            Type::F32 => Type::I32,
+            Type::F64 => Type::I64,
+            t => t,
+        }
+    }
+    /// Mask of the significant bits of an integer of this type (stored in u64).
+    #[inline]
+    pub fn mask(self) -> u64 {
+        if self.bits() >= 64 { u64::MAX } else { (1u64 << self.bits()) - 1 }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Type::I8 => "i8",
+            Type::I16 => "i16",
+            Type::I32 => "i32",
+            Type::I64 => "i64",
+            Type::I128 => "i128",
+            Type::F32 => "f32",
+            Type::F64 => "f64",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Type> {
+        Some(match s {
+            "i8" => Type::I8,
+            "i16" => Type::I16,
+            "i32" => Type::I32,
+            "i64" | "ptr" => Type::I64,
+            "i128" => Type::I128,
+            "f32" => Type::F32,
+            "f64" => Type::F64,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Debug for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// How a narrow integer argument is extended to register width by the caller.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum ArgExt {
+    #[default]
+    None,
+    Zext,
+    Sext,
+}
+
+/// Special roles a parameter can have in the machine calling convention.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum ArgPurpose {
+    #[default]
+    Normal,
+    /// Pointer to caller-allocated return storage (x8 on AArch64, first arg on x86-64 SysV).
+    StructReturn,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct AbiParam {
+    pub ty: Type,
+    pub ext: ArgExt,
+    pub purpose: ArgPurpose,
+}
+
+impl AbiParam {
+    pub fn new(ty: Type) -> Self {
+        AbiParam { ty, ext: ArgExt::None, purpose: ArgPurpose::Normal }
+    }
+    pub fn ext(ty: Type, ext: ArgExt) -> Self {
+        AbiParam { ty, ext, purpose: ArgPurpose::Normal }
+    }
+    pub fn sret() -> Self {
+        AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: ArgPurpose::StructReturn }
+    }
+}
+
+/// Calling convention. `Default` is the platform C convention, which is also
+/// what Rust-ABI functions use once rustc has applied its `FnAbi` adjustments.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum CallConv {
+    #[default]
+    Default,
+    /// Internal-only functions: the backend may pick any convention. Currently
+    /// identical to `Default`.
+    Fast,
+    Cold,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Signature {
+    pub params: Vec<AbiParam>,
+    pub returns: Vec<AbiParam>,
+    pub call_conv: CallConv,
+    /// For C-variadic calls: index of the first variadic parameter.
+    pub variadic_from: Option<u16>,
+}
+
+impl Signature {
+    pub fn new(params: &[Type], returns: &[Type]) -> Self {
+        Signature {
+            params: params.iter().map(|&t| AbiParam::new(t)).collect(),
+            returns: returns.iter().map(|&t| AbiParam::new(t)).collect(),
+            call_conv: CallConv::Default,
+            variadic_from: None,
+        }
+    }
+}

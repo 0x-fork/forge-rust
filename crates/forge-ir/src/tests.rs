@@ -1,0 +1,108 @@
+use crate::builder::*;
+use crate::parse::parse_module;
+use crate::print::module_to_string;
+use crate::verify::verify_module;
+use crate::*;
+
+const SAMPLE: &str = r#"
+decl @ext(i64, i32 sext) -> i64 import
+data @tbl local rodata align 8 = "\00\00\00\00\00\00\00\00abc" reloc 0 @ext+4
+func @sum(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+  sig0 = (i64) -> i64
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = icmp ult v3, v0
+  brif v5, block2, block3
+block2:
+  v6 = iadd v4, v3
+  v7 = iconst.i64 1
+  v8 = iadd v3, v7
+  store aligned v6, v1+8
+  v9 = load.i64 notrap aligned v1-8
+  jump block1(v8, v6)
+block3:
+  v10 = stack_addr ss0+8
+  v11 = symbol_addr @tbl
+  v12 = trunc.i32 v4
+  v13 = call @ext(v4, v12)
+  v14, v15 = uadd_overflow v13, v4
+  switch v15, block4 [0: block5, 1: block4]
+block4:
+  return v14
+block5: cold
+  trap 3
+}
+"#;
+
+#[test]
+fn parse_print_roundtrip() {
+    let m = parse_module(SAMPLE).unwrap();
+    verify_module(&m).unwrap();
+    let s1 = module_to_string(&m);
+    let m2 = parse_module(&s1).unwrap_or_else(|e| panic!("{e}\n{s1}"));
+    verify_module(&m2).unwrap();
+    let s2 = module_to_string(&m2);
+    assert_eq!(s1, s2);
+}
+
+#[test]
+fn ssa_builder_loop() {
+    // sum = 0; i = 0; while i < n { sum += i; i += 1 } return sum
+    let mut f = Function::new("loop", Signature::new(&[Type::I64], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let header = b.create_block();
+    let body = b.create_block();
+    let exit = b.create_block();
+    let n = b.append_block_param(entry, Type::I64);
+    let sum = b.declare_var(Type::I64);
+    let i = b.declare_var(Type::I64);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let z = b.iconst(Type::I64, 0);
+    b.def_var(sum, z);
+    b.def_var(i, z);
+    b.jump(header, &[]);
+    b.switch_to_block(header);
+    let iv = b.use_var(i);
+    let c = b.icmp(IntCC::Ult, iv, n);
+    b.brif(c, body, &[], exit, &[]);
+    b.switch_to_block(body);
+    b.seal_block(body);
+    let s = b.use_var(sum);
+    let iv = b.use_var(i);
+    let s2 = b.iadd(s, iv);
+    let one = b.iconst(Type::I64, 1);
+    let i2 = b.iadd(iv, one);
+    b.def_var(sum, s2);
+    b.def_var(i, i2);
+    b.jump(header, &[]);
+    b.seal_block(header);
+    b.switch_to_block(exit);
+    b.seal_block(exit);
+    let s = b.use_var(sum);
+    b.ret(&[s]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap_or_else(|e| panic!("{e}\n{f}"));
+    // header gets exactly two params (sum, i)
+    assert_eq!(f.block_params(header).len(), 2, "{f}");
+}
+
+#[test]
+fn dominators_and_loops() {
+    let m = parse_module(SAMPLE).unwrap();
+    let f = m.defined_funcs().next().unwrap().1;
+    let cfg = analysis::Cfg::compute(f);
+    let dt = analysis::DomTree::compute(f, &cfg);
+    let li = analysis::LoopInfo::compute(f, &cfg, &dt);
+    assert_eq!(li.loops.len(), 1);
+    assert_eq!(li.loops[0].blocks.len(), 2);
+    let b = |n| f.layout[n];
+    assert!(dt.dominates(b(0), b(3)));
+    assert!(dt.dominates(b(1), b(2)));
+    assert!(!dt.dominates(b(2), b(3)));
+}

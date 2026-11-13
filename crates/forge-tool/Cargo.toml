@@ -1,0 +1,13 @@
+[package]
+name = "forge-tool"
+description = "Command-line driver for Forge IR (like llc/opt)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "forge"
+path = "src/main.rs"
+
+[dependencies]
+forge.workspace = true
