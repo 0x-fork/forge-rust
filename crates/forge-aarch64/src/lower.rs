@@ -143,6 +143,25 @@ fn float_cond(cc: FloatCC) -> Cond {
     }
 }
 
+/// Register class of a value of type `ty`.
+fn class_of(ty: Type) -> RegClass {
+    match ty {
+        Type::F32 | Type::F64 => RegClass::Float,
+        Type::V128 => RegClass::Vector,
+        _ => RegClass::Int,
+    }
+}
+
+/// Register-to-register copy of a value of type `ty` (`rd`/`rn` may be
+/// physical ABI registers).
+pub(crate) fn copy_inst(ty: Type, rd: Reg, rn: Reg) -> MInst {
+    match class_of(ty) {
+        RegClass::Int => MInst::Mov { rd, rm: rn },
+        RegClass::Float => MInst::FMov { rd, rn },
+        RegClass::Vector => MInst::VMov { rd, rn },
+    }
+}
+
 fn sext_bits(v: u64, bits: u32) -> i64 {
     if bits >= 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
 }
@@ -252,9 +271,6 @@ impl<'a> Lower<'a> {
             if v.ty == Type::I128 {
                 return unsupported("i128 values must be legalized before instruction selection");
             }
-            if v.ty == Type::V128 {
-                return unsupported("v128 values are not supported by the AArch64 backend yet");
-            }
         }
 
         self.plan_constant_hoisting();
@@ -343,8 +359,7 @@ impl<'a> Lower<'a> {
         if e != NONE {
             return Reg::vreg(VReg(e));
         }
-        let class = if self.ty(v).is_float() { RegClass::Float } else { RegClass::Int };
-        let r = self.new_vreg(class);
+        let r = self.new_vreg(class_of(self.ty(v)));
         self.c.vreg_of[v.index()] = r.as_vreg().unwrap().0;
         r
     }
@@ -684,13 +699,7 @@ impl<'a> Lower<'a> {
                 let ty = self.ty(p);
                 let rd = self.vreg(p);
                 match l {
-                    ArgLoc::Reg(preg) => {
-                        if ty.is_float() {
-                            self.emit(MInst::FMov { rd, rn: Reg::preg(preg) });
-                        } else {
-                            self.emit(MInst::Mov { rd, rm: Reg::preg(preg) });
-                        }
-                    }
+                    ArgLoc::Reg(preg) => self.emit(copy_inst(ty, rd, Reg::preg(preg))),
                     ArgLoc::Stack(off) => {
                         self.c.uses_incoming_stack = true;
                         self.emit(MInst::Load { op: load_op(ty), rd, mem: AMode::InArg { off: off as i64 } });
@@ -755,7 +764,7 @@ impl<'a> Lower<'a> {
             InstData::Return { args } => {
                 let abi = classify(&f.sig, &[], self.darwin)?;
                 let mut uses = PRegSet::EMPTY;
-                let mut moves: SmallVec<[(Reg, Reg, bool); 4]> = SmallVec::new();
+                let mut moves: SmallVec<[(Reg, Reg, Type); 4]> = SmallVec::new();
                 let vals = f.list(args);
                 let mut vi = 0;
                 for (k, loc) in abi.rets.iter().copied().enumerate() {
@@ -774,16 +783,12 @@ impl<'a> Lower<'a> {
                         } else {
                             self.reg(a)
                         };
-                        moves.push((Reg::preg(p), r, ty.is_float()));
+                        moves.push((Reg::preg(p), r, ty));
                         uses.insert(p);
                     }
                 }
-                for (p, r, fl) in moves {
-                    if fl {
-                        self.emit(MInst::FMov { rd: p, rn: r });
-                    } else {
-                        self.emit(MInst::Mov { rd: p, rm: r });
-                    }
+                for (p, r, ty) in moves {
+                    self.emit(copy_inst(ty, p, r));
                 }
                 let info = self.add_info(CallInfo { uses, ..Default::default() });
                 self.emit(MInst::Ret { info });
@@ -1255,7 +1260,8 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::I64 => LoadOp::X64,
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
-        Type::I128 | Type::V128 => unreachable!(),
+        Type::V128 => LoadOp::Q128,
+        Type::I128 => unreachable!(),
     }
 }
 
@@ -1267,6 +1273,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::I64 => StoreOp::X64,
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
-        Type::I128 | Type::V128 => unreachable!(),
+        Type::V128 => StoreOp::Q128,
+        Type::I128 => unreachable!(),
     }
 }

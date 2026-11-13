@@ -60,6 +60,14 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
 * Atomics (LSE): `ldadd/ldclr/ldeor/ldset/ldsmax/ldsmin/ldumax/ldumin/swp`
   with `a/l/al` suffixes, `cas` via x16, `nand` via a CAS loop, `ldar/stlr`,
   `dmb ish` / `dmb ishld`.
+* `v128` (opaque 128-bit SIMD values, class `RegClass::Vector`): only moved.
+  `load.v128`/`store` → `ldr/str q` with every address mode (`[x, #imm]`
+  scaled by 16, `ldur/stur q` for other offsets in ±256, x17 otherwise;
+  `[x, x, lsl #4]`, `[x, w, sxtw]`, stack slots); copies → `mov vd.16b,
+  vn.16b`. `bitcast` v128↔i128 arrives from the i128 legalizer as a
+  two-result `bitcast.i64` (→ `fmov x_lo, d` + `mov x_hi, v.d[1]`, each only
+  if used) and a `bor` with a v128 result (→ `fmov d, x_lo` + `mov v.d[1],
+  x_hi`, `xzr` for zero halves); see `forge_codegen::legalize`.
 
 ### Narrow-integer invariant
 
@@ -79,8 +87,12 @@ operations use W registers.
 x0–x7 / v0–v7 for arguments and results, `sret` in x8, stack arguments packed
 at natural size/alignment (Darwin), C-variadic arguments in 8-byte stack
 slots, i128 in two consecutive GPRs (Darwin does not align to an even
-register) or a 16-byte stack slot. Multiple return values use x0–x7 / v0–v7 in
-order; more is an error.
+register) or a 16-byte stack slot. v128 (`uint8x16_t`, `Simd<u8, 16>`) takes
+the next vector register (one q register; the v0–v7 counter is shared with
+f32/f64) or, once v0–v7 are used up, a 16-byte aligned 16-byte stack slot
+(both ABIs; matches clang); it is returned in the next vector register.
+Variadic v128 arguments are rejected. Multiple return values use x0–x7 /
+v0–v7 in order; more is an error.
 
 ### Register allocation
 
@@ -96,6 +108,18 @@ v0–v31 (v8–v15 callee-saved, low 64 bits). Never allocated: **x16/x17**
 CAS/memcpy expansions; linker veneers clobber them too), **x18** (Apple
 platform register), x29 (fp), x30 (lr), sp.
 
+Register classes: `Int` (x registers), `Float` (f32/f64) and `Vector`
+(v128). `Float` and `Vector` form one bank (v0–v31) and are allocated
+together; every allocator edit carries the class of the moved value, so
+vector moves copy all 128 bits (`mov v.16b`, `ldr/str q`). Calls preserve
+only the low 64 bits of v8–v15 (`RegEnv::partially_saved`): for `Vector`
+values those registers count as clobbered by every call, so a v128 live
+across a call is spilled (or kept in its slot) and reloaded, while f32/f64
+values keep using v8–v15 across calls. The prologue/epilogue still save only
+d8–d15 (low halves), which is all the ABI requires of the callee. Parallel-move
+cycles of 64-bit values go through x16; 128-bit cycles go through a
+dedicated 16-byte spill slot (allocated only in functions that need it).
+
 ### Frame layout (`emit.rs`)
 
 ```
@@ -103,7 +127,9 @@ platform register), x29 (fp), x30 (lr), sp.
   saved lr / fp         fp + 8 / fp          (frame-pointer chain always kept)
   callee-saved pairs    fp-16: x19/x20, then x21/x22, ..., d8/d9, ...
   IR stack slots
-  spill slots (8 B)
+  spill slots           8-byte units from a 16-byte aligned base; v128
+                        slots are 16 B at 16-byte aligned (even) units,
+                        the alignment hole is reused by the next 8 B slot
   outgoing args         sp
 ```
 
@@ -130,7 +156,10 @@ through the descriptor for thread-locals.
 
 * i128: multiply-with-overflow, `smulhi/umulhi`, atomics and variadic i128
   arguments are rejected with `CodegenError::Unsupported`.
-* Atomic operations on floats.
+* Atomic operations on floats and v128; `select`/arithmetic/compares on
+  v128 (the IR verifier rejects them anyway); variadic v128 arguments.
+* A 128-bit parallel-move cycle costs a `str q`/`ldr q` pair through the
+  stack (no free-register or `eor`-swap cycle breaking).
 * Spill slots beyond ~32 KiB of spill area (error), no spill-slot sharing.
 * No `ldp/stp` merging of ordinary loads/stores, no `adrp+ldr` folding of
   global loads.
@@ -143,4 +172,8 @@ through the descriptor for thread-locals.
 * `tests/encoding.rs`: ~200 instruction forms checked bit-for-bit against the
   system assembler (`cc -c -x assembler`), all logical immediates round-tripped.
 * End-to-end tests live in `crates/forge/tests/` (IR → object → linked with a
-  C/C++ driver → run).
+  C/C++ driver → run); `e2e_v128.rs` covers v128 against clang's
+  `uint8x16_t`/`__int128`.
+* `forge-codegen`'s `regalloc::tests::random_vector_programs` checks the
+  allocator on random programs mixing 64-bit floats and 128-bit vectors
+  (calls clobber the high halves of partially saved registers).

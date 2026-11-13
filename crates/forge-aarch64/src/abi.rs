@@ -8,6 +8,10 @@
 //! * Returns: integers in x0-x7 and floats in v0-v7, in order.
 //! * `i128` takes two consecutive GPRs (no even-register alignment on
 //!   Darwin) or a 16-byte aligned stack slot.
+//! * `v128` (16-byte short vectors such as `uint8x16_t`) takes the next
+//!   vector register (one q register, sharing the v0-v7 counter with
+//!   floats) or a 16-byte aligned 16-byte stack slot; it is returned in the
+//!   next vector register. Variadic `v128` arguments are not supported.
 //! * Narrow (< 32-bit) integer arguments with `ArgExt` are extended to 32
 //!   bits by the caller (Darwin); returns with `ArgExt` are extended by the
 //!   callee.
@@ -49,6 +53,9 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], darwin: bool) -> Result<Abi
     let nfixed = sig.variadic_from.map_or(sig.params.len(), |v| v as usize);
     let tys = sig.params.iter().map(|p| (p.ty, p.purpose)).chain(extra_tys.iter().map(|&t| (t, ArgPurpose::Normal)));
     for (i, (ty, purpose)) in tys.enumerate() {
+        if i >= nfixed && sig.variadic_from.is_some() && ty == Type::V128 {
+            return Err(CodegenError::Unsupported("variadic v128 argument".into()));
+        }
         if i >= nfixed && sig.variadic_from.is_some() && darwin {
             let (size, align) = if ty == Type::I128 { (16, 16) } else { (8, 8) };
             off = align_up(off, align);
@@ -77,9 +84,9 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], darwin: bool) -> Result<Abi
             }
             continue;
         }
-        let in_reg = if ty.is_float() { nsrn < 8 } else { ngrn < 8 };
+        let in_reg = if ty.uses_fp_regs() { nsrn < 8 } else { ngrn < 8 };
         if in_reg {
-            if ty.is_float() {
+            if ty.uses_fp_regs() {
                 info.args.push(ArgLoc::Reg(v(nsrn)));
                 nsrn += 1;
             } else {
@@ -87,7 +94,8 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], darwin: bool) -> Result<Abi
                 ngrn += 1;
             }
         } else {
-            let size = if darwin { ty.bytes() } else { 8 };
+            // 16-byte vectors: 16-byte aligned slot on both ABIs.
+            let size = if darwin || ty == Type::V128 { ty.bytes() } else { 8 };
             off = align_up(off, size);
             info.args.push(ArgLoc::Stack(off));
             off += size;
@@ -102,7 +110,7 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], darwin: bool) -> Result<Abi
             }
             info.rets.push(ArgLoc::RegPair(x(ri), x(ri + 1)));
             ri += 2;
-        } else if r.ty.is_float() {
+        } else if r.ty.uses_fp_regs() {
             if rf >= 8 {
                 return Err(CodegenError::Abi("more than 8 float return values".into()));
             }

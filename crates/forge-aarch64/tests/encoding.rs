@@ -190,6 +190,21 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     c("fmov d1, x2", enc_mov_to_fpu(FSize::D, 1, 2));
     c("fmov w1, s2", enc_mov_from_fpu(FSize::S, 1, 2));
     c("fmov x1, d2", enc_mov_from_fpu(FSize::D, 1, 2));
+    // 128-bit vectors (v128)
+    c("mov v1.16b, v2.16b", enc_vmov16b(1, 2));
+    c("mov v31.16b, v0.16b", enc_vmov16b(31, 0));
+    c("mov x1, v2.d[1]", enc_umov_d1(1, 2));
+    c("mov v1.d[1], x2", enc_ins_d1(1, 2));
+    c("mov v3.d[1], xzr", enc_ins_d1(3, 31));
+    c("fmov d3, xzr", enc_mov_to_fpu(FSize::D, 3, 31));
+    c("ldr q1, [x2, #32]", enc_ldst_uimm(ldst_base_load(LoadOp::Q128), 1, 2, 2));
+    c("ldr q1, [sp, #65520]", enc_ldst_uimm(ldst_base_load(LoadOp::Q128), 1, 31, 4095));
+    c("str q30, [x2, #16]", enc_ldst_uimm(ldst_base_store(StoreOp::Q128), 30, 2, 1));
+    c("ldur q1, [x2, #-3]", enc_ldst_simm9(ldst_base_load(LoadOp::Q128), 1, 2, -3));
+    c("stur q1, [x2, #255]", enc_ldst_simm9(ldst_base_store(StoreOp::Q128), 1, 2, 255));
+    c("ldr q1, [x2, x3, lsl #4]", enc_ldst_reg(ldst_base_load(LoadOp::Q128), 1, 2, 3, 3, true));
+    c("str q1, [x2, x3]", enc_ldst_reg(ldst_base_store(StoreOp::Q128), 1, 2, 3, 3, false));
+    c("ldr q1, [x2, w3, sxtw #4]", enc_ldst_reg(ldst_base_load(LoadOp::Q128), 1, 2, 3, 6, true));
     c("scvtf d1, x2", enc_int_to_fpu(true, Size::X, FSize::D, 1, 2));
     c("scvtf s1, w2", enc_int_to_fpu(true, Size::W, FSize::S, 1, 2));
     c("ucvtf d1, w2", enc_int_to_fpu(false, Size::W, FSize::D, 1, 2));

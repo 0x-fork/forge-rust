@@ -395,7 +395,11 @@ fn env(nregs: usize) -> RegEnv {
     let mut callee = PRegSet::EMPTY;
     callee.insert(PReg(nregs as u8 - 2));
     callee.insert(PReg(nregs as u8 - 1));
-    RegEnv { allocatable: [(0..nregs as u8).map(PReg).collect(), vec![PReg(100), PReg(101)]], callee_saved: callee }
+    RegEnv {
+        allocatable: [(0..nregs as u8).map(PReg).collect(), vec![PReg(100), PReg(101)]],
+        callee_saved: callee,
+        partially_saved: PRegSet::EMPTY,
+    }
 }
 
 #[test]
@@ -445,4 +449,433 @@ fn simple_straight_line() {
     ra.run(&p.f, &e, &mut o).unwrap();
     assert!(o.edits.is_empty(), "{:?}", o.edits);
     assert_eq!(run_alloc(&p, &o, &e, 1), vec![3]);
+}
+
+// ---------------------------------------------------------------------------
+// Vector (128-bit) values sharing the float bank with 64-bit floats.
+//
+// Machine model: every register and every value is a (lo, hi) pair. A
+// `Float` value only defines `lo` (moves and ops of floats leave garbage in
+// `hi`); a `Vector` value needs both halves. Calls clobber caller-saved
+// registers completely and the *high* half of `partially_saved` registers.
+// Spill slots are 8-byte units; a vector slot is two units at an even index.
+
+#[derive(Clone, Debug)]
+enum VI {
+    Const(VReg, u64),
+    Op(VReg, VReg, VReg, u8),
+    Mov(VReg, VReg),
+    Out(VReg),
+    Call,
+    /// Vector ABI-style call: argument in preg a, result in preg r.
+    CallP(PReg, PReg),
+    ToPreg(PReg, VReg),
+    FromPreg(VReg, PReg),
+    CondBr(VReg),
+    Jump,
+    Ret,
+}
+
+struct VProg {
+    f: RaFunc,
+    insts: Vec<VI>,
+}
+
+const FB: u8 = 64; // first float-bank register number
+
+fn venv(nf: usize) -> (RegEnv, PRegSet, PRegSet) {
+    // ints: p0..p3 (p3 callee-saved); floats: p64.. with the upper half
+    // callee-saved, all but the last of those only partially.
+    let ints: Vec<PReg> = (0..4).map(PReg).collect();
+    let floats: Vec<PReg> = (0..nf as u8).map(|i| PReg(FB + i)).collect();
+    let mut callee = PRegSet::EMPTY.with(PReg(3));
+    let mut partial = PRegSet::EMPTY;
+    for (i, &r) in floats.iter().enumerate() {
+        if i >= nf / 2 {
+            callee.insert(r);
+            if i + 1 < nf {
+                partial.insert(r);
+            }
+        }
+    }
+    let mut clob = PRegSet::EMPTY;
+    for r in ints.iter().chain(&floats) {
+        if !callee.contains(*r) {
+            clob.insert(*r);
+        }
+    }
+    (RegEnv { allocatable: [ints, floats], callee_saved: callee, partially_saved: partial }, clob, partial)
+}
+
+fn gen_vec_prog(seed: u64, nf: usize) -> VProg {
+    let mut rng = Rng(seed.wrapping_mul(0x2545F4914F6CDD1D) | 1);
+    let (_, clob_set, _) = venv(nf);
+    let mut f = RaFunc::default();
+    let mut insts = Vec::new();
+    let k = 2 + rng.below(5) as usize;
+    // Block-parameter classes (state values), fixed per program.
+    let pclass: Vec<RegClass> =
+        (0..k).map(|_| if rng.below(3) == 0 { RegClass::Float } else { RegClass::Vector }).collect();
+    let nmain = 2 + rng.below(5) as usize;
+    let exit = 3 * nmain as u32;
+    let mut params: Vec<Vec<VReg>> = Vec::new();
+    for b in 0..nmain + 1 {
+        let mut ps = Vec::new();
+        if b != 0 {
+            ps.push(f.new_vreg(RegClass::Int));
+            for &c in &pclass {
+                ps.push(f.new_vreg(c));
+            }
+        }
+        params.push(ps);
+    }
+    let a_reg = PReg(FB); // caller-saved float-bank ABI register
+    let emit = |f: &mut RaFunc, insts: &mut Vec<VI>, t: VI| {
+        let s = f.operands.len() as u32;
+        let mut flags = 0;
+        let mut clob = NO_CLOBBER;
+        let push = |f: &mut RaFunc, r: Reg, k: OperandKind| f.operands.push(Operand::new(r, k));
+        match &t {
+            VI::Const(d, _) => push(f, Reg::vreg(*d), OperandKind::Def),
+            VI::Op(d, a, b, _) => {
+                push(f, Reg::vreg(*d), OperandKind::Def);
+                push(f, Reg::vreg(*a), OperandKind::Use);
+                push(f, Reg::vreg(*b), OperandKind::Use);
+            }
+            VI::Mov(d, a) => {
+                push(f, Reg::vreg(*d), OperandKind::Def);
+                push(f, Reg::vreg(*a), OperandKind::Use);
+                flags = INST_IS_MOVE;
+            }
+            VI::Out(a) | VI::CondBr(a) => push(f, Reg::vreg(*a), OperandKind::Use),
+            VI::Call => clob = f.add_clobber_set(clob_set),
+            VI::CallP(a, r) => {
+                push(f, Reg::preg(*r), OperandKind::Def);
+                push(f, Reg::preg(*a), OperandKind::Use);
+                clob = f.add_clobber_set(clob_set);
+            }
+            VI::ToPreg(p, v) => {
+                push(f, Reg::preg(*p), OperandKind::Def);
+                push(f, Reg::vreg(*v), OperandKind::Use);
+                flags = INST_IS_MOVE;
+            }
+            VI::FromPreg(v, p) => {
+                push(f, Reg::vreg(*v), OperandKind::Def);
+                push(f, Reg::preg(*p), OperandKind::Use);
+                flags = INST_IS_MOVE;
+            }
+            VI::Jump | VI::Ret => {}
+        }
+        f.add_inst(s, flags, clob);
+        insts.push(t);
+    };
+    let mut globals: Vec<VReg> = Vec::new();
+    for b in 0..nmain {
+        f.begin_block();
+        for &p in &params[b] {
+            f.add_param(p);
+        }
+        let mut avail: Vec<VReg> = globals.clone();
+        avail.extend_from_slice(&params[b][params[b].len().min(1)..]);
+        let new_val = |f: &mut RaFunc, insts: &mut Vec<VI>, rng: &mut Rng, c: RegClass| {
+            let v = f.new_vreg(c);
+            emit(f, insts, VI::Const(v, rng.next()));
+            v
+        };
+        if b == 0 {
+            for _ in 0..rng.below(8) {
+                let c = if rng.below(2) == 0 { RegClass::Float } else { RegClass::Vector };
+                let v = new_val(&mut f, &mut insts, &mut rng, c);
+                globals.push(v);
+                avail.push(v);
+            }
+        }
+        let fuel = if b == 0 {
+            let v = f.new_vreg(RegClass::Int);
+            emit(&mut f, &mut insts, VI::Const(v, 3 + rng.below(25)));
+            v
+        } else {
+            params[b][0]
+        };
+        for c in [RegClass::Float, RegClass::Vector] {
+            if !avail.iter().any(|v| f.vreg_class[v.index()] == c) {
+                let v = new_val(&mut f, &mut insts, &mut rng, c);
+                avail.push(v);
+            }
+        }
+        let pick = |rng: &mut Rng, f: &RaFunc, avail: &Vec<VReg>, c: Option<RegClass>| loop {
+            let v = avail[rng.below(avail.len() as u64) as usize];
+            if c.is_none_or(|c| f.vreg_class[v.index()] == c) {
+                return v;
+            }
+        };
+        for _ in 0..rng.below(16) {
+            match rng.below(10) {
+                0 => {
+                    let c = if rng.below(2) == 0 { RegClass::Float } else { RegClass::Vector };
+                    let v = new_val(&mut f, &mut insts, &mut rng, c);
+                    avail.push(v);
+                }
+                1 => emit(&mut f, &mut insts, VI::Call),
+                2 => {
+                    let a = pick(&mut rng, &f, &avail, None);
+                    emit(&mut f, &mut insts, VI::Out(a));
+                }
+                3 => {
+                    let a = pick(&mut rng, &f, &avail, None);
+                    let d = f.new_vreg(f.vreg_class[a.index()]);
+                    emit(&mut f, &mut insts, VI::Mov(d, a));
+                    avail.push(d);
+                }
+                4 => {
+                    // f(v) for a vector or float v: argument and result in a_reg.
+                    let a = pick(&mut rng, &f, &avail, None);
+                    let c = f.vreg_class[a.index()];
+                    emit(&mut f, &mut insts, VI::ToPreg(a_reg, a));
+                    emit(&mut f, &mut insts, VI::CallP(a_reg, a_reg));
+                    let d = f.new_vreg(c);
+                    emit(&mut f, &mut insts, VI::FromPreg(d, a_reg));
+                    avail.push(d);
+                }
+                _ => {
+                    let a = pick(&mut rng, &f, &avail, None);
+                    let c = f.vreg_class[a.index()];
+                    let b2 = pick(&mut rng, &f, &avail, Some(c));
+                    let d = f.new_vreg(c);
+                    emit(&mut f, &mut insts, VI::Op(d, a, b2, rng.next() as u8));
+                    avail.push(d);
+                }
+            }
+        }
+        let one = f.new_vreg(RegClass::Int);
+        emit(&mut f, &mut insts, VI::Const(one, u64::MAX));
+        let t = f.new_vreg(RegClass::Int);
+        emit(&mut f, &mut insts, VI::Op(t, fuel, one, 0));
+        emit(&mut f, &mut insts, VI::CondBr(t));
+        let target = rng.below(nmain as u64 - 1) as usize + 1;
+        f.add_succ((3 * b + 1) as u32);
+        f.add_succ((3 * b + 2) as u32);
+        for dest in [3 * target as u32, exit] {
+            f.begin_block();
+            let mut args = vec![t];
+            // Often pass a permutation of the block's own parameters
+            // (parallel-move cycles), otherwise random values.
+            let own = &params[b];
+            for (i, &c) in pclass.iter().enumerate() {
+                let a = if b > 0 && rng.below(3) != 0 {
+                    let j = (i + 1 + rng.below(k as u64) as usize) % k;
+                    if pclass[j] == c { own[1 + j] } else { own[1 + i] }
+                } else {
+                    pick(&mut rng, &f, &avail, Some(c))
+                };
+                args.push(a);
+            }
+            emit(&mut f, &mut insts, VI::Jump);
+            f.add_succ(dest);
+            for a in args {
+                f.add_arg(a);
+            }
+        }
+    }
+    f.begin_block();
+    for &p in &params[nmain] {
+        f.add_param(p);
+    }
+    for &p in &params[nmain].clone()[1..] {
+        emit(&mut f, &mut insts, VI::Out(p));
+    }
+    emit(&mut f, &mut insts, VI::Ret);
+    VProg { f, insts }
+}
+
+fn vconst(c: RegClass, x: u64) -> (u64, u64) {
+    (x, if c == RegClass::Vector { x.rotate_left(17) ^ 0x0123_4567_89ab_cdef } else { 0 })
+}
+
+fn vcall(x: (u64, u64)) -> (u64, u64) {
+    (x.0.wrapping_mul(3) ^ 7, x.1.rotate_left(9) ^ 0x55)
+}
+
+fn run_vec_ref(p: &VProg) -> Vec<u64> {
+    let f = &p.f;
+    let cls = |v: VReg| f.vreg_class[v.index()];
+    let mut vals = vec![(0u64, 0u64); f.vreg_class.len()];
+    let mut out = Vec::new();
+    let mut b = 0usize;
+    let mut abi = (0u64, 0u64);
+    for _step in 0..100_000 {
+        let bl = f.blocks[b];
+        let mut next = None;
+        for i in bl.inst_start..bl.inst_end {
+            match p.insts[i as usize] {
+                VI::Const(d, c) => vals[d.index()] = vconst(cls(d), c),
+                VI::Op(d, a, x, k) => {
+                    let (va, vx) = (vals[a.index()], vals[x.index()]);
+                    let hi = if cls(d) == RegClass::Vector { op(va.1, vx.1, k) } else { 0 };
+                    vals[d.index()] = (op(va.0, vx.0, k), hi);
+                }
+                VI::Mov(d, a) => vals[d.index()] = vals[a.index()],
+                VI::Out(a) => {
+                    out.push(vals[a.index()].0);
+                    if cls(a) == RegClass::Vector {
+                        out.push(vals[a.index()].1);
+                    }
+                }
+                VI::Call => {}
+                VI::ToPreg(_, v) => abi = vals[v.index()],
+                VI::CallP(..) => abi = vcall(abi),
+                VI::FromPreg(v, _) => {
+                    vals[v.index()] = if cls(v) == RegClass::Vector { abi } else { (abi.0, 0) };
+                }
+                VI::CondBr(a) => {
+                    let s = f.block_succs(b);
+                    next = Some(if vals[a.index()].0 != 0 { s[0] } else { s[1] } as usize);
+                }
+                VI::Jump => next = Some(f.block_succs(b)[0] as usize),
+                VI::Ret => return out,
+            }
+        }
+        let nb = next.unwrap();
+        let args: Vec<(u64, u64)> = f.block_args(b).iter().map(|a| vals[a.index()]).collect();
+        for (p, v) in f.block_params(nb).iter().zip(args) {
+            vals[p.index()] = v;
+        }
+        b = nb;
+    }
+    panic!("reference run did not terminate");
+}
+
+fn run_vec_alloc(p: &VProg, o: &RaOutput, nf: usize, seed: u64) -> Vec<u64> {
+    let f = &p.f;
+    let (_, clob, partial) = venv(nf);
+    let cls = |v: VReg| f.vreg_class[v.index()];
+    let mut rng = Rng(seed | 1);
+    let mut regs = [(0xdead_beef_u64, 0xfeed_u64); 128];
+    let mut stack = vec![0xbad_u64; o.num_spill_slots as usize];
+    let mut scratch = 0u64;
+    let mut out = Vec::new();
+    let mut b = 0usize;
+    let consts: std::collections::HashMap<u32, u64> =
+        p.insts.iter().filter_map(|t| if let VI::Const(d, c) = t { Some((d.0, *c)) } else { None }).collect();
+    for _step in 0..100_000 {
+        let bl = f.blocks[b];
+        let mut next = None;
+        for i in bl.inst_start..bl.inst_end {
+            let mut ei = o.edits.partition_point(|e| e.gap < i);
+            while ei < o.edits.len() && o.edits[ei].gap == i {
+                let e = o.edits[ei];
+                let wide = e.class == RegClass::Vector;
+                let slot = |s: u32| {
+                    assert!(!wide || s % 2 == 0, "vector spill slot {s} not 16-byte aligned");
+                    assert!((s + wide as u32) < o.num_spill_slots, "slot {s} out of the spill area");
+                    s as usize
+                };
+                let v = match e.from {
+                    Loc::Reg(r) => regs[r.index()],
+                    Loc::Stack(s) => (stack[slot(s)], if wide { stack[slot(s) + 1] } else { 0 }),
+                    Loc::Scratch => {
+                        assert!(!wide, "128-bit value moved through the 64-bit scratch");
+                        (scratch, 0)
+                    }
+                    Loc::Remat(v) => (consts[&v], 0),
+                };
+                match e.to {
+                    Loc::Reg(r) => regs[r.index()] = if wide { v } else { (v.0, rng.next()) },
+                    Loc::Stack(s) => {
+                        stack[slot(s)] = v.0;
+                        if wide {
+                            stack[slot(s) + 1] = v.1;
+                        }
+                    }
+                    Loc::Scratch => {
+                        assert!(!wide, "128-bit value moved through the 64-bit scratch");
+                        scratch = v.0
+                    }
+                    Loc::Remat(_) => panic!("move into a remat location"),
+                }
+                ei += 1;
+            }
+            let ri = f.insts[i as usize];
+            let al = |k: usize| o.allocs[ri.op_start as usize + k].index();
+            let clobber = |regs: &mut [(u64, u64); 128], rng: &mut Rng| {
+                for r in clob.iter() {
+                    regs[r.index()] = (rng.next(), rng.next());
+                }
+                for r in partial.iter() {
+                    regs[r.index()].1 = rng.next();
+                }
+            };
+            match p.insts[i as usize] {
+                VI::Const(d, c) => {
+                    let v = vconst(cls(d), c);
+                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { (v.0, rng.next()) };
+                }
+                VI::Op(d, _, _, k) => {
+                    let (va, vx) = (regs[al(1)], regs[al(2)]);
+                    let hi = if cls(d) == RegClass::Vector { op(va.1, vx.1, k) } else { rng.next() };
+                    regs[al(0)] = (op(va.0, vx.0, k), hi);
+                }
+                VI::Mov(d, _) | VI::FromPreg(d, _) => {
+                    let v = regs[al(1)];
+                    regs[al(0)] = if cls(d) == RegClass::Vector { v } else { (v.0, rng.next()) };
+                }
+                VI::ToPreg(_, a) => {
+                    let v = regs[al(1)];
+                    regs[al(0)] = if cls(a) == RegClass::Vector { v } else { (v.0, rng.next()) };
+                }
+                VI::Out(a) => {
+                    out.push(regs[al(0)].0);
+                    if cls(a) == RegClass::Vector {
+                        out.push(regs[al(0)].1);
+                    }
+                }
+                VI::Call => clobber(&mut regs, &mut rng),
+                VI::CallP(..) => {
+                    let v = vcall(regs[al(1)]);
+                    clobber(&mut regs, &mut rng);
+                    regs[al(0)] = v;
+                }
+                VI::CondBr(_) => {
+                    let s = f.block_succs(b);
+                    next = Some(if regs[al(0)].0 != 0 { s[0] } else { s[1] } as usize);
+                }
+                VI::Jump => next = Some(f.block_succs(b)[0] as usize),
+                VI::Ret => return out,
+            }
+        }
+        b = next.unwrap();
+    }
+    panic!("allocated run did not terminate");
+}
+
+#[test]
+fn random_vector_programs() {
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    let mut vector_cycle_slots = 0;
+    for seed in 1..4000u64 {
+        let nf = 3 + (seed % 6) as usize;
+        let p = gen_vec_prog(seed, nf);
+        let (e, _, _) = venv(nf);
+        if let Err(err) = ra.run(&p.f, &e, &mut o) {
+            let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
+            panic!("seed {seed}: {err}\n{}\n{}", listing.join("\n"), ra.dump());
+        }
+        if ra.vector_scratch_slot != NONE {
+            vector_cycle_slots += 1;
+        }
+        let want = run_vec_ref(&p);
+        let got = run_vec_alloc(&p, &o, nf, seed);
+        assert_eq!(
+            want,
+            got,
+            "seed {seed} nf {nf}\nprog {:?}\nclasses {:?}\nallocs {:?}\nedits {:?}",
+            p.insts,
+            p.f.vreg_class,
+            o.allocs,
+            o.edits
+        );
+    }
+    // The generator must actually exercise 128-bit cycle breaking.
+    assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a 128-bit cycle");
 }

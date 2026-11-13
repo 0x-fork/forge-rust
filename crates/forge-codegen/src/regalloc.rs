@@ -29,6 +29,13 @@
 //!   spill store right after each spilled value's definition (later stores
 //!   to its slot are redundant in SSA and elided). Moves at one gap form a
 //!   parallel move that is sequentialized with one scratch location.
+//! * **Vector values** ([`RegClass::Vector`]): allocated in the float bank
+//!   together with `Float` values, but the [`RegEnv::partially_saved`]
+//!   registers count as clobbered by every call for them (e.g. AArch64
+//!   preserves only the low 64 bits of v8-v15), their spill slots are 16
+//!   bytes, and 128-bit parallel-move cycles are broken through a 16-byte
+//!   spill slot instead of [`Loc::Scratch`]. Every [`Edit`] carries the class
+//!   of the value it moves.
 //!
 //! The ISA must split critical edges: on an edge `P -> S`, either `P` has a
 //! single successor (moves go before `P`'s terminator) or `S` has a single
@@ -46,11 +53,15 @@ use crate::reg::*;
 /// The register file description the allocator works with.
 #[derive(Clone, Debug)]
 pub struct RegEnv {
-    /// Allocatable registers per class, in preference order. Put
-    /// caller-saved registers first.
-    pub allocatable: [Vec<PReg>; 2],
+    /// Allocatable registers per bank ([`RegClass::bank`]), in preference
+    /// order. Put caller-saved registers first.
+    pub allocatable: [Vec<PReg>; RegClass::NUM_BANKS],
     /// Callee-saved registers (using one costs a save/restore).
     pub callee_saved: PRegSet,
+    /// Callee-saved registers that calls preserve only partially (the low
+    /// bits): for [`RegClass::Vector`] values they count as clobbered by
+    /// every instruction with a clobber set.
+    pub partially_saved: PRegSet,
 }
 
 /// Instruction flag: a register-to-register copy `Def(dst), Use(src)`.
@@ -180,6 +191,8 @@ pub struct Edit {
     pub gap: u32,
     pub from: Loc,
     pub to: Loc,
+    /// Class of the moved value (how many bits to copy).
+    pub class: RegClass,
 }
 
 #[derive(Default, Debug)]
@@ -188,6 +201,7 @@ pub struct RaOutput {
     pub allocs: Vec<PReg>,
     /// Moves, sorted by gap; within a gap, execute in order.
     pub edits: Vec<Edit>,
+    /// Size of the spill area in 8-byte units (see [`Loc::Stack`]).
     pub num_spill_slots: u32,
     /// Every physical register assigned to some virtual register.
     pub used: PRegSet,
@@ -287,6 +301,10 @@ pub struct RegAllocator {
     spill_slot: Vec<u32>,
     remat_flags: Vec<bool>,
     num_slots: u32,
+    /// An unused 8-byte unit left by aligning a 16-byte slot (or NONE).
+    slot_hole: u32,
+    /// 16-byte slot breaking 128-bit parallel-move cycles (or NONE).
+    vector_scratch_slot: u32,
 
     livein_start: Vec<u32>,
     livein: Vec<u32>,
@@ -295,6 +313,10 @@ pub struct RegAllocator {
     intervals: Vec<Interval>,
     fixed: Vec<Vec<Range>>,
     fixed_cursor: Vec<u32>,
+    /// Extra fixed ranges of the partially saved registers (calls), which
+    /// only `Vector` intervals must respect.
+    fixed_vec: Vec<Vec<Range>>,
+    fixed_vec_cursor: Vec<u32>,
     allocatable: PRegSet,
     used_callee: PRegSet,
 
@@ -305,10 +327,10 @@ pub struct RegAllocator {
     // resolution
     child_order: Vec<u32>,
     child_start: Vec<u32>,
-    raw_edits: Vec<(u32, u8, Loc, Loc)>,
-    pm_in: Vec<(Loc, Loc)>,
-    pm_work: Vec<(Loc, Loc)>,
-    pm_out: Vec<(Loc, Loc)>,
+    raw_edits: Vec<(u32, u8, Loc, Loc, RegClass)>,
+    pm_in: Vec<(Loc, Loc, RegClass)>,
+    pm_work: Vec<(Loc, Loc, RegClass)>,
+    pm_out: Vec<(Loc, Loc, RegClass)>,
     stat_n: u64,
     stat_active: u64,
     stat_inactive: u64,
@@ -330,10 +352,10 @@ impl RegAllocator {
         let t0 = now();
         self.prepare(f, env)?;
         let t1 = now();
-        self.build_intervals(f)?;
+        self.build_intervals(f, env)?;
         let t2 = now();
-        for class in RegClass::ALL {
-            self.allocate_class(class, env)?;
+        for bank in 0..RegClass::NUM_BANKS {
+            self.allocate_bank(bank, env)?;
         }
         let t3 = now();
         self.resolve(f, out)?;
@@ -445,6 +467,8 @@ impl RegAllocator {
         self.spill_slot.clear();
         self.spill_slot.resize(nv, NONE);
         self.num_slots = 0;
+        self.slot_hole = NONE;
+        self.vector_scratch_slot = NONE;
         self.remat_flags.clear();
         self.remat_flags.extend_from_slice(&f.remat);
 
@@ -565,7 +589,7 @@ impl RegAllocator {
 
     // ----------------------------------------------------------- liveness
 
-    fn build_intervals(&mut self, f: &RaFunc) -> Result<(), String> {
+    fn build_intervals(&mut self, f: &RaFunc, env: &RegEnv) -> Result<(), String> {
         let nb = f.blocks.len();
         let nv = f.vreg_class.len();
         self.intervals.clear();
@@ -688,10 +712,15 @@ impl RegAllocator {
         // Fixed (physical register) ranges.
         if self.fixed.len() < PREG_LIMIT as usize {
             self.fixed.resize_with(PREG_LIMIT as usize, Vec::new);
+            self.fixed_vec.resize_with(PREG_LIMIT as usize, Vec::new);
         }
         for v in &mut self.fixed {
             v.clear();
         }
+        for v in &mut self.fixed_vec {
+            v.clear();
+        }
+        let has_vectors = f.vreg_class.contains(&RegClass::Vector);
         let mut pending: [u32; PREG_LIMIT as usize] = [NONE; PREG_LIMIT as usize];
         let mut touched: SmallVec<[u8; 16]> = SmallVec::new();
         for bl in f.blocks.iter() {
@@ -699,9 +728,17 @@ impl RegAllocator {
                 let ops = f.inst_operands(i as usize);
                 let ri = &f.insts[i as usize];
                 if ri.clobber != NO_CLOBBER {
-                    for p in f.clobbers[ri.clobber as usize].iter() {
+                    let cl = f.clobbers[ri.clobber as usize];
+                    for p in cl.iter() {
                         if self.allocatable.contains(p) {
                             self.fixed[p.index()].push(Range { from: 2 * i + 1, to: 2 * i + 2 });
+                        }
+                    }
+                    if has_vectors {
+                        for p in env.partially_saved.iter() {
+                            if self.allocatable.contains(p) && !cl.contains(p) {
+                                self.fixed_vec[p.index()].push(Range { from: 2 * i + 1, to: 2 * i + 2 });
+                            }
                         }
                     }
                 }
@@ -738,7 +775,7 @@ impl RegAllocator {
             }
             touched.clear();
         }
-        for v in &mut self.fixed {
+        for v in self.fixed.iter_mut().chain(self.fixed_vec.iter_mut()) {
             if v.len() > 1 {
                 v.sort_unstable_by_key(|r| r.from);
                 let mut w = 0;
@@ -793,16 +830,35 @@ impl RegAllocator {
         }
     }
 
-    fn slot_of(&mut self, vreg: u32) -> u32 {
+    fn slot_of(&mut self, vreg: u32, class: RegClass) -> u32 {
         if self.is_remat(vreg) {
             return NONE;
         }
-        let s = &mut self.spill_slot[vreg as usize];
-        if *s == NONE {
-            *s = self.num_slots;
-            self.num_slots += 1;
+        if self.spill_slot[vreg as usize] == NONE {
+            let s = self.new_slot(class);
+            self.spill_slot[vreg as usize] = s;
         }
-        *s
+        self.spill_slot[vreg as usize]
+    }
+
+    /// A fresh spill slot for a value of `class` (8-byte units; 16-byte
+    /// slots are 16-byte aligned, the alignment hole is reused).
+    fn new_slot(&mut self, class: RegClass) -> u32 {
+        if class.slot_units() == 2 {
+            if self.num_slots % 2 == 1 {
+                debug_assert_eq!(self.slot_hole, NONE);
+                self.slot_hole = self.num_slots;
+                self.num_slots += 1;
+            }
+            let s = self.num_slots;
+            self.num_slots += 2;
+            s
+        } else if self.slot_hole != NONE {
+            std::mem::replace(&mut self.slot_hole, NONE)
+        } else {
+            self.num_slots += 1;
+            self.num_slots - 1
+        }
     }
 
     #[inline]
@@ -816,12 +872,12 @@ impl RegAllocator {
         if self.is_remat(vreg) { Loc::Remat(vreg) } else { Loc::Stack(self.spill_slot[vreg as usize]) }
     }
 
-    fn allocate_class(&mut self, class: RegClass, env: &RegEnv) -> Result<(), String> {
-        let regs: &[PReg] = &env.allocatable[class.index()];
+    fn allocate_bank(&mut self, bank: usize, env: &RegEnv) -> Result<(), String> {
+        let regs: &[PReg] = &env.allocatable[bank];
         let stats = stats_enabled();
         self.unhandled.clear();
         for id in 0..self.intervals.len() as u32 {
-            if self.intervals[id as usize].class == class {
+            if self.intervals[id as usize].class.bank() == bank {
                 self.push_unhandled(id);
             }
         }
@@ -829,6 +885,8 @@ impl RegAllocator {
         self.inactive.clear();
         self.fixed_cursor.clear();
         self.fixed_cursor.resize(PREG_LIMIT as usize, 0);
+        self.fixed_vec_cursor.clear();
+        self.fixed_vec_cursor.resize(PREG_LIMIT as usize, 0);
         while let Some(Reverse(k)) = self.unhandled.pop() {
             let id = k as u32;
             let pos = ((k >> 32) as u32) & !1;
@@ -869,6 +927,11 @@ impl RegAllocator {
                 while (*c as usize) < fx.len() && fx[*c as usize].to <= pos {
                     *c += 1;
                 }
+                let fx = &self.fixed_vec[r.index()];
+                let c = &mut self.fixed_vec_cursor[r.index()];
+                while (*c as usize) < fx.len() && fx[*c as usize].to <= pos {
+                    *c += 1;
+                }
             }
             if !self.try_alloc_free(id, regs, env) {
                 self.alloc_blocked(id, regs, env)?;
@@ -878,6 +941,23 @@ impl RegAllocator {
             }
         }
         Ok(())
+    }
+
+    /// First position `>= start` where `cur` intersects a fixed use of `r`
+    /// (for `Vector` intervals including the partial clobbers by calls).
+    #[inline]
+    fn next_fixed(&self, r: PReg, cur: &Interval, start: u32) -> Option<u32> {
+        let fx = &self.fixed[r.index()][self.fixed_cursor[r.index()] as usize..];
+        let a = if fx.is_empty() { None } else { next_intersection(fx, &cur.ranges, start) };
+        if cur.class != RegClass::Vector {
+            return a;
+        }
+        let fv = &self.fixed_vec[r.index()][self.fixed_vec_cursor[r.index()] as usize..];
+        let b = if fv.is_empty() { None } else { next_intersection(fv, &cur.ranges, start) };
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
     }
 
     fn try_alloc_free(&mut self, id: u32, regs: &[PReg], env: &RegEnv) -> bool {
@@ -893,10 +973,7 @@ impl RegAllocator {
             }
         }
         for &r in regs {
-            let fx = &self.fixed[r.index()][self.fixed_cursor[r.index()] as usize..];
-            if !fx.is_empty()
-                && let Some(p) = next_intersection(fx, &cur.ranges, start)
-            {
+            if let Some(p) = self.next_fixed(r, cur, start) {
                 free_until[r.index()] = free_until[r.index()].min(p);
             }
         }
@@ -952,9 +1029,9 @@ impl RegAllocator {
     fn alloc_blocked(&mut self, id: u32, regs: &[PReg], env: &RegEnv) -> Result<(), String> {
         let mut use_pos = [u32::MAX; PREG_LIMIT as usize];
         let mut block_pos = [u32::MAX; PREG_LIMIT as usize];
-        let (start, end, first_use, vreg) = {
+        let (start, end, first_use, vreg, class) = {
             let cur = &self.intervals[id as usize];
-            (cur.start(), cur.end(), cur.next_reg_use(cur.start()), cur.vreg)
+            (cur.start(), cur.end(), cur.next_reg_use(cur.start()), cur.vreg, cur.class)
         };
         {
             let cur = &self.intervals[id as usize];
@@ -967,10 +1044,7 @@ impl RegAllocator {
                 }
             }
             for &r in regs {
-                let fx = &self.fixed[r.index()][self.fixed_cursor[r.index()] as usize..];
-                if !fx.is_empty()
-                    && let Some(p) = next_intersection(fx, &cur.ranges, start)
-                {
+                if let Some(p) = self.next_fixed(r, cur, start) {
                     block_pos[r.index()] = block_pos[r.index()].min(p);
                     use_pos[r.index()] = use_pos[r.index()].min(p);
                 }
@@ -983,8 +1057,7 @@ impl RegAllocator {
         }
         let Some(fu) = first_use else {
             // No use needs a register: spill the whole interval.
-            let s = self.slot_of(vreg);
-            let _ = s;
+            self.slot_of(vreg, class);
             self.intervals[id as usize].spilled = true;
             return Ok(());
         };
@@ -1010,7 +1083,7 @@ impl RegAllocator {
                     "no register available for vreg %{vreg} at position {start} (too many simultaneously live operands)"
                 ));
             }
-            self.slot_of(vreg);
+            self.slot_of(vreg, class);
             let child = self.split(id, sp);
             self.intervals[id as usize].spilled = true;
             if child != NONE {
@@ -1070,18 +1143,18 @@ impl RegAllocator {
             }
             c
         };
-        let (rs, nu, vreg) = {
+        let (rs, nu, vreg, class) = {
             let it = &self.intervals[rem as usize];
-            (it.start(), it.next_reg_use(it.start()), it.vreg)
+            (it.start(), it.next_reg_use(it.start()), it.vreg, it.class)
         };
         match nu {
             None => {
-                self.slot_of(vreg);
+                self.slot_of(vreg, class);
                 self.intervals[rem as usize].spilled = true;
             }
             Some(u) if (u & !1) <= rs => self.push_unhandled(rem),
             Some(u) => {
-                self.slot_of(vreg);
+                self.slot_of(vreg, class);
                 let c2 = self.split(rem, u & !1);
                 self.intervals[rem as usize].spilled = true;
                 if c2 != NONE {
@@ -1237,7 +1310,7 @@ impl RegAllocator {
                     continue;
                 }
                 debug_assert!(ib.start() % 2 == 0);
-                self.raw_edits.push((ib.start() / 2, 2, from, to));
+                self.raw_edits.push((ib.start() / 2, 2, from, to, f.vreg_class[v]));
             }
         }
 
@@ -1265,7 +1338,7 @@ impl RegAllocator {
                     let from = self.loc_of(self.child_at(v as u32, pend));
                     if from != to {
                         let (gap, phase) = edge_gap(p, s);
-                        self.raw_edits.push((gap, phase, from, to));
+                        self.raw_edits.push((gap, phase, from, to, f.vreg_class[v]));
                     }
                 }
             }
@@ -1286,7 +1359,11 @@ impl RegAllocator {
                 let from = self.loc_of(self.child_at(a.0, pend));
                 let to = self.loc_of(self.child_at(par.0, sstart));
                 if from != to {
-                    self.raw_edits.push((gap, phase, from, to));
+                    let class = f.vreg_class[par.index()];
+                    if class != f.vreg_class[a.index()] {
+                        return Err(format!("block argument %{} and parameter %{} differ in class", a.0, par.0));
+                    }
+                    self.raw_edits.push((gap, phase, from, to, class));
                 }
             }
         }
@@ -1307,11 +1384,12 @@ impl RegAllocator {
             let first = self.child_at(v as u32, dp);
             let Loc::Reg(r) = self.loc_of(first) else { continue };
             let db = self.def_block[v];
+            let class = f.vreg_class[v];
             if dp == 2 * f.blocks[db as usize].inst_start && f.block_params(db as usize).iter().any(|p| p.index() == v) {
-                self.raw_edits.push((f.blocks[db as usize].inst_start, 1, Loc::Reg(r), Loc::Stack(slot)));
+                self.raw_edits.push((f.blocks[db as usize].inst_start, 1, Loc::Reg(r), Loc::Stack(slot), class));
             } else {
                 let i = dp / 2;
-                self.raw_edits.push((i + 1, 2, Loc::Reg(r), Loc::Stack(slot)));
+                self.raw_edits.push((i + 1, 2, Loc::Reg(r), Loc::Stack(slot), class));
             }
         }
 
@@ -1323,7 +1401,8 @@ impl RegAllocator {
             let mut e = k;
             self.pm_in.clear();
             while e < self.raw_edits.len() && self.raw_edits[e].0 == gap && self.raw_edits[e].1 == phase {
-                let m = (self.raw_edits[e].2, self.raw_edits[e].3);
+                let r = self.raw_edits[e];
+                let m = (r.2, r.3, r.4);
                 if !self.pm_in.contains(&m) {
                     self.pm_in.push(m);
                 }
@@ -1331,8 +1410,23 @@ impl RegAllocator {
             }
             self.pm_out.clear();
             sequentialize(&self.pm_in, &mut self.pm_work, &mut self.pm_out);
-            for &(from, to) in &self.pm_out {
-                out.edits.push(Edit { gap, from, to });
+            for k in 0..self.pm_out.len() {
+                let (mut from, mut to, class) = self.pm_out[k];
+                if class == RegClass::Vector && (from == Loc::Scratch || to == Loc::Scratch) {
+                    // The scratch register holds 64 bits: break 128-bit
+                    // cycles through a dedicated 16-byte slot.
+                    if self.vector_scratch_slot == NONE {
+                        self.vector_scratch_slot = self.new_slot(RegClass::Vector);
+                    }
+                    let st = Loc::Stack(self.vector_scratch_slot);
+                    if from == Loc::Scratch {
+                        from = st;
+                    }
+                    if to == Loc::Scratch {
+                        to = st;
+                    }
+                }
+                out.edits.push(Edit { gap, from, to, class });
             }
             k = e;
         }

@@ -36,7 +36,7 @@ impl<'a> Lower<'a> {
                 let c = self.emit_fcmp(cc, args[0], args[1]);
                 self.cset(rd, c);
             }
-            InstData::Select { cond, args } => self.lower_select(inst, cond, args[0], args[1]),
+            InstData::Select { cond, args } => self.lower_select(inst, cond, args[0], args[1])?,
             InstData::Load { ty, addr, offset, .. } => {
                 let rd = self.vreg(f.first_result(inst));
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
@@ -91,7 +91,7 @@ impl<'a> Lower<'a> {
             InstData::MemOp { kind, args } => self.lower_memop(kind, args)?,
             InstData::AtomicLoad { ty, order, addr } => {
                 let rd = self.vreg(f.first_result(inst));
-                if ty.is_float() || ty == Type::I128 {
+                if !ty.is_int() || ty == Type::I128 {
                     return unsupported(format!("atomic load of {ty}"));
                 }
                 if order == AtomicOrdering::Relaxed {
@@ -104,7 +104,7 @@ impl<'a> Lower<'a> {
             }
             InstData::AtomicStore { order, value, addr } => {
                 let ty = self.ty(value);
-                if ty.is_float() || ty == Type::I128 {
+                if !ty.is_int() || ty == Type::I128 {
                     return unsupported(format!("atomic store of {ty}"));
                 }
                 let rt = if self.iconst(value) == Some(0) {
@@ -122,7 +122,7 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::AtomicRmw { op, ty, order, addr, value } => {
-                if ty.is_float() || ty == Type::I128 {
+                if !ty.is_int() || ty == Type::I128 {
                     return unsupported(format!("atomic rmw of {ty}"));
                 }
                 let rd = self.vreg(f.first_result(inst));
@@ -160,7 +160,7 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::AtomicRmw { op: aop, size, ord, rs, rt: rd, rn });
             }
             InstData::AtomicCas { ty, order, addr, expected, replacement } => {
-                if ty.is_float() || ty == Type::I128 {
+                if !ty.is_int() || ty == Type::I128 {
                     return unsupported(format!("atomic cas of {ty}"));
                 }
                 let rd = self.vreg(f.first_result(inst));
@@ -321,6 +321,23 @@ impl<'a> Lower<'a> {
         let aty = self.ty(arg);
         if op == UnaryOp::Trunc || op == UnaryOp::NonNull {
             return Ok(()); // register alias, see `alias`
+        }
+        if forge_codegen::legalize::is_v128_split(f, inst) {
+            // v128 -> (lo, hi) i64 halves (legalized `bitcast.i128`).
+            let rn = self.reg(arg);
+            let (lo, hi) = (f.result(inst, 0), f.result(inst, 1));
+            if self.c.uses[lo.index()] > 0 {
+                let rd = self.vreg(lo);
+                self.emit(MInst::MovFromFpu { sz: FSize::D, rd, rn });
+            }
+            if self.c.uses[hi.index()] > 0 {
+                let rd = self.vreg(hi);
+                self.emit(MInst::VecGetHi { rd, rn });
+            }
+            return Ok(());
+        }
+        if aty == Type::V128 || ty == Type::V128 {
+            return unsupported(format!("{} from {aty} to {ty}", op.name()));
         }
         let rd = self.vreg(res);
         let bits = ty.bits();
@@ -508,6 +525,24 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let ty = self.ty(a);
         let rd = self.vreg(f.first_result(inst));
+        if forge_codegen::legalize::is_v128_concat(f, inst) {
+            // (lo, hi) i64 halves -> v128 (legalized `bitcast.v128`).
+            let half = |me: &mut Self, v: Value| {
+                if me.iconst(v) == Some(0) {
+                    me.consume(v);
+                    zr()
+                } else {
+                    me.reg(v)
+                }
+            };
+            let lo = half(self, a);
+            let hi = half(self, b);
+            self.emit(MInst::VecFromHalves { rd, lo, hi });
+            return Ok(());
+        }
+        if ty == Type::V128 {
+            return unsupported(format!("{} on v128", op.name()));
+        }
         let bits = ty.bits();
         let sz = size_of(ty);
         match op {
@@ -955,16 +990,19 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ select
 
-    fn lower_select(&mut self, inst: Inst, cond: Value, a: Value, b: Value) {
+    fn lower_select(&mut self, inst: Inst, cond: Value, a: Value, b: Value) -> R<()> {
         let f = self.f;
         let ty = self.ty(a);
+        if ty == Type::V128 {
+            return unsupported("select on v128");
+        }
         let rd = self.vreg(f.first_result(inst));
         if ty.is_float() {
             let rn = self.reg(a);
             let rm = self.reg(b);
             let c = self.cond_flags(cond, inst);
             self.emit(MInst::FpuCsel { sz: fsize(ty), cond: c, rd, rn, rm });
-            return;
+            return Ok(());
         }
         let (ca, cb) = (self.iconst(a), self.iconst(b));
         let mask = ty.mask();
@@ -999,6 +1037,7 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: c, rd, rn, rm });
             }
         }
+        Ok(())
     }
 
     // ------------------------------------------------------------- calls
@@ -1050,7 +1089,7 @@ impl<'a> Lower<'a> {
             }
         }
         // Register arguments: compute values first, then move into place.
-        let mut moves: SmallVec<[(Reg, Reg, bool); 8]> = SmallVec::new();
+        let mut moves: SmallVec<[(Reg, Reg, Type); 8]> = SmallVec::new();
         let mut uses = PRegSet::EMPTY;
         for &(loc, a, k) in &locs {
             let ArgLoc::Reg(p) = loc else { continue };
@@ -1061,19 +1100,15 @@ impl<'a> Lower<'a> {
             } else {
                 self.reg(a)
             };
-            moves.push((Reg::preg(p), r, ty.is_float()));
+            moves.push((Reg::preg(p), r, ty));
             uses.insert(p);
         }
         let callee = match target {
             Err(v) => Some(self.reg(v)),
             Ok(_) => None,
         };
-        for (p, r, fl) in moves {
-            if fl {
-                self.emit(MInst::FMov { rd: p, rn: r });
-            } else {
-                self.emit(MInst::Mov { rd: p, rm: r });
-            }
+        for (p, r, ty) in moves {
+            self.emit(copy_inst(ty, p, r));
         }
         let mut defs = PRegSet::EMPTY;
         let mut rets: SmallVec<[PReg; 4]> = SmallVec::new();
@@ -1102,11 +1137,7 @@ impl<'a> Lower<'a> {
             }
             let p = rets[k];
             let rd = self.vreg(r);
-            if self.ty(r).is_float() {
-                self.emit(MInst::FMov { rd, rn: Reg::preg(p) });
-            } else {
-                self.emit(MInst::Mov { rd, rm: Reg::preg(p) });
-            }
+            self.emit(copy_inst(self.ty(r), rd, Reg::preg(p)));
         }
         Ok(())
     }

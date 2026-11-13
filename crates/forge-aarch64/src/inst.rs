@@ -208,6 +208,8 @@ pub enum LoadOp {
     X64,
     F32,
     F64,
+    /// ldr q (128-bit vector)
+    Q128,
 }
 
 impl LoadOp {
@@ -218,6 +220,7 @@ impl LoadOp {
             LoadOp::U16 | LoadOp::S16W | LoadOp::S16X => 1,
             LoadOp::U32 | LoadOp::S32 | LoadOp::F32 => 2,
             LoadOp::X64 | LoadOp::F64 => 3,
+            LoadOp::Q128 => 4,
         }
     }
 }
@@ -230,6 +233,8 @@ pub enum StoreOp {
     X64,
     F32,
     F64,
+    /// str q (128-bit vector)
+    Q128,
 }
 
 impl StoreOp {
@@ -239,6 +244,7 @@ impl StoreOp {
             StoreOp::H16 => 1,
             StoreOp::W32 | StoreOp::F32 => 2,
             StoreOp::X64 | StoreOp::F64 => 3,
+            StoreOp::Q128 => 4,
         }
     }
 }
@@ -376,6 +382,13 @@ pub enum MInst {
     FpuCsel { sz: FSize, cond: Cond, rd: Reg, rn: Reg, rm: Reg },
     /// 64-bit FP register copy.
     FMov { rd: Reg, rn: Reg },
+    /// 128-bit vector register copy (`mov vd.16b, vn.16b`).
+    VMov { rd: Reg, rn: Reg },
+    /// rd (vector) = `lo` | `hi` << 64: `fmov d, x_lo; mov v.d[1], x_hi`
+    /// (`lo`/`hi` are GPRs, so `rd` never shares a register with them).
+    VecFromHalves { rd: Reg, lo: Reg, hi: Reg },
+    /// rd (GPR) = high 64 bits of vector rn (`mov x, v.d[1]`).
+    VecGetHi { rd: Reg, rn: Reg },
     FpuLoadConst { sz: FSize, rd: Reg, bits: u64 },
     /// fmov s/d <- w/x
     MovToFpu { sz: FSize, rd: Reg, rn: Reg },
@@ -478,9 +491,14 @@ impl MInst {
                 v(rd, Def);
                 v(rm, Use)
             }
-            MInst::FMov { rd, rn } => {
+            MInst::FMov { rd, rn } | MInst::VMov { rd, rn } | MInst::VecGetHi { rd, rn } => {
                 v(rd, Def);
                 v(rn, Use)
+            }
+            MInst::VecFromHalves { rd, lo, hi } => {
+                v(rd, Def);
+                v(lo, Use);
+                v(hi, Use)
             }
             MInst::AluRRRR { rd, rn, rm, ra, .. } => {
                 v(rd, Def);
@@ -564,7 +582,7 @@ impl MInst {
     }
 
     pub fn is_move(&self) -> bool {
-        matches!(self, MInst::Mov { .. } | MInst::FMov { .. })
+        matches!(self, MInst::Mov { .. } | MInst::FMov { .. } | MInst::VMov { .. })
     }
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {

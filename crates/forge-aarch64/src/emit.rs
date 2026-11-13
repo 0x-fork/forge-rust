@@ -10,7 +10,8 @@
 //!                                 x21/x22, ..., d8/d9, ...; the order compact
 //!                                 unwind's FRAME mode expects)
 //!   IR stack slots
-//!   spill slots (8 bytes each)
+//!   spill slots                (8-byte units from a 16-byte aligned base;
+//!                                 v128 values take 16-byte aligned pairs)
 //!   outgoing stack args        <- sp
 //! ```
 //!
@@ -19,8 +20,8 @@
 
 use forge_codegen::regalloc::{INST_IS_MOVE as INST_IS_MOVE_FLAG, NO_CLOBBER as NO_CLOBBER_ID};
 use forge_codegen::{
-    CodegenError, CompiledFunction, Loc, Operand, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegEnv, Reloc, RelocKind,
-    RelocTarget, UnwindInfo,
+    CodegenError, CompiledFunction, Loc, Operand, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
+    RelocKind, RelocTarget, UnwindInfo,
 };
 use forge_ir::Function;
 
@@ -233,6 +234,9 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::FpuRR { .. }
         | MInst::FpuRRR { .. }
         | MInst::FMov { .. }
+        | MInst::VMov { .. }
+        | MInst::VecFromHalves { .. }
+        | MInst::VecGetHi { .. }
         | MInst::FpuLoadConst { .. }
         | MInst::MovToFpu { .. }
         | MInst::MovFromFpu { .. }
@@ -418,6 +422,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     }
     let cs_size = 16 * pairs.len() as u32;
     let outgoing = align_up(lc.outgoing_size, 16);
+    // 16-byte aligned (sp is): even spill units hold 16-byte vector slots.
     let spill_base = outgoing;
     let mut off = outgoing + 8 * ec.ra_out.num_spill_slots;
     let mut max_align = 16;
@@ -518,23 +523,27 @@ fn emit_body(
             }
             while ek < edits.len() && edits[ek].gap == i {
                 let e = edits[ek];
+                let vec = e.class == RegClass::Vector;
                 match (e.from, e.to) {
                     (Loc::Reg(a), Loc::Reg(b)) if is_fpr(a) == is_fpr(b) => {
                         if !em.cp_mov(b, a) {
-                            em.emit_edit(e.from, e.to)?;
+                            em.emit_edit(e.from, e.to, vec)?;
                         }
                     }
                     (_, Loc::Reg(b)) => {
                         em.cp_def(b);
-                        em.emit_edit(e.from, e.to)?;
+                        em.emit_edit(e.from, e.to, vec)?;
                     }
-                    _ => em.emit_edit(e.from, e.to)?,
+                    _ => em.emit_edit(e.from, e.to, vec)?,
                 }
                 ek += 1;
             }
             let mi = lc.insts[i as usize];
+            // (A copy relation recorded by a 64-bit move never makes a later
+            // 128-bit move look redundant: a register holds one value, of
+            // one class, until it is redefined, which clears its relations.)
             match mi {
-                MInst::Mov { rd, rm: rn } | MInst::FMov { rd, rn } => {
+                MInst::Mov { rd, rm: rn } | MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => {
                     let (d, s) = (rd.to_preg(), rn.to_preg());
                     if !em.cp_mov(d, s) {
                         em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
@@ -704,7 +713,11 @@ impl Emitter<'_> {
         (self.frame.spill_base + 8 * s) as i64
     }
 
-    fn emit_edit(&mut self, from: Loc, to: Loc) -> R<()> {
+    /// Emits an allocator move; `vec` moves a 128-bit vector value.
+    fn emit_edit(&mut self, from: Loc, to: Loc, vec: bool) -> R<()> {
+        if vec {
+            return self.emit_vec_edit(from, to);
+        }
         match (from, to) {
             (Loc::Reg(a), Loc::Reg(b)) => self.mov_preg(b, a),
             (Loc::Reg(a), Loc::Stack(s)) => {
@@ -737,6 +750,40 @@ impl Emitter<'_> {
             (_, Loc::Remat(_)) => return err("internal: move into a rematerialized location"),
         }
         Ok(())
+    }
+
+    /// 128-bit moves: q-register loads/stores (vector spill slots are 16-byte
+    /// aligned) and full `mov v.16b` copies. The allocator breaks 128-bit
+    /// cycles through a spill slot, so the 64-bit scratch never appears.
+    fn emit_vec_edit(&mut self, from: Loc, to: Loc) -> R<()> {
+        match (from, to) {
+            (Loc::Reg(a), Loc::Reg(b)) if is_fpr(a) && is_fpr(b) => self.vmov(b, a),
+            (Loc::Reg(a), Loc::Stack(s)) if is_fpr(a) => {
+                let off = self.spill_off(s);
+                self.store(StoreOp::Q128, hw(a), 31, off)?;
+            }
+            (Loc::Stack(s), Loc::Reg(b)) if is_fpr(b) => {
+                let off = self.spill_off(s);
+                self.load(LoadOp::Q128, hw(b), 31, off)?;
+            }
+            (Loc::Stack(s), Loc::Stack(t)) => {
+                // Two 8-byte halves through x17 (x16 may hold the 64-bit
+                // scratch value of the same parallel move).
+                for k in 0..2 {
+                    let (o1, o2) = (self.spill_off(s) + 8 * k, self.spill_off(t) + 8 * k);
+                    self.load(LoadOp::X64, 17, 31, o1)?;
+                    self.store(StoreOp::X64, 17, 31, o2)?;
+                }
+            }
+            _ => return err(format!("internal: unsupported 128-bit move {from:?} -> {to:?}")),
+        }
+        Ok(())
+    }
+
+    fn vmov(&mut self, rd: PReg, rn: PReg) {
+        if rd != rn {
+            self.put(enc_vmov16b(hw(rd), hw(rn)));
+        }
     }
 
     /// Recomputes the constant defining vreg `v` into `to`.
@@ -878,6 +925,12 @@ impl Emitter<'_> {
             MInst::LoadConst { sz, rd, value } => materialize_const(h(rd), value, sz, |w| self.put(w)),
             MInst::Mov { rd, rm } => self.mov_preg(rd.to_preg(), rm.to_preg()),
             MInst::FMov { rd, rn } => self.mov_preg(rd.to_preg(), rn.to_preg()),
+            MInst::VMov { rd, rn } => self.vmov(rd.to_preg(), rn.to_preg()),
+            MInst::VecFromHalves { rd, lo, hi } => {
+                self.put(enc_mov_to_fpu(FSize::D, h(rd), h(lo)));
+                self.put(enc_ins_d1(h(rd), h(hi)));
+            }
+            MInst::VecGetHi { rd, rn } => self.put(enc_umov_d1(h(rd), h(rn))),
             MInst::CSel { op, sz, cond, rd, rn, rm } => self.put(enc_csel(op, sz, cond, h(rd), h(rn), h(rm))),
             MInst::CCmp { sz, rn, rm, nzcv, cond } => self.put(enc_ccmp(sz, h(rn), h(rm), nzcv, cond)),
             MInst::Load { op, rd, mem } => self.mem(ldst_base_load(op), op.log2(), h(rd), mem)?,

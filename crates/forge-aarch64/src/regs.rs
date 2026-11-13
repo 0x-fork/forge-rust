@@ -52,7 +52,8 @@ pub fn hw(p: PReg) -> u32 {
 }
 
 /// Registers clobbered by a call (AAPCS64): x0-x17, lr, v0-v7, v16-v31
-/// (v8-v15 are callee-saved in their low 64 bits, which is all we use).
+/// (v8-v15 are callee-saved in their low 64 bits only: see
+/// [`partially_saved`] for 128-bit vector values).
 pub fn caller_saved() -> PRegSet {
     let mut s = PRegSet::EMPTY;
     for i in 0..=17 {
@@ -76,6 +77,16 @@ pub fn callee_saved() -> PRegSet {
     s
 }
 
+/// v8-v15: calls preserve only their low 64 bits, so 128-bit vector values
+/// never stay in them across a call.
+pub fn partially_saved() -> PRegSet {
+    let mut s = PRegSet::EMPTY;
+    for i in 8..16 {
+        s.insert(v(i));
+    }
+    s
+}
+
 pub fn reg_env() -> RegEnv {
     let mut ints: Vec<PReg> = (9..=15).map(x).collect();
     ints.push(x(8));
@@ -84,7 +95,7 @@ pub fn reg_env() -> RegEnv {
     let mut floats: Vec<PReg> = (16..32).map(v).collect();
     floats.extend((0..8).rev().map(v));
     floats.extend((8..16).map(v));
-    RegEnv { allocatable: [ints, floats], callee_saved: callee_saved() }
+    RegEnv { allocatable: [ints, floats], callee_saved: callee_saved(), partially_saved: partially_saved() }
 }
 
 /// Allocatable-or-ABI register (appears as an allocator operand).

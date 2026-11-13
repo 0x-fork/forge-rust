@@ -13,13 +13,20 @@
 //! * Runtime-library calls (`__udivti3`, `__floattidf`, ...) are `call`s to
 //!   a reserved [`FuncId`] (see [`libcall_func_id`]); the ISA resolves them
 //!   with [`func_id_libcall`] and [`libcall_signature`].
+//! * `bitcast` between `v128` and `i128`:
+//!   - `v128 -> i128` becomes `Unary { op: Bitcast, ty: i64, arg: v }` with
+//!     **two** `i64` results `(lo, hi)` (see [`is_v128_split`]);
+//!   - `i128 -> v128` becomes `Binary { op: Bor, args: [lo, hi] }` with a
+//!     `v128` result: the vector whose low 64 bits are `lo` and high 64 bits
+//!     `hi` (see [`is_v128_concat`]).
 //!
 //! Supported: constants, add/sub/mul, bitwise ops, shifts and rotates by any
 //! amount, compares, select, load/store, sext/uext/trunc, clz/ctz/popcnt/
 //! bswap/bitrev, neg/not, div/rem (libcalls), int<->float conversions
 //! (libcalls), add/sub overflow ops, mulhi (signed/unsigned), branches/
 //! switches on i128, block params, calls and returns, multiply with
-//! overflow. Unsupported (clear error): atomics, variadic i128 arguments.
+//! overflow, bitcasts to/from v128. Unsupported (clear error): atomics,
+//! variadic i128 arguments.
 
 use smallvec::SmallVec;
 
@@ -76,6 +83,21 @@ pub fn libcall_signature(lc: LibCall) -> Signature {
         LibCall::FloatTiDf | LibCall::FloatUnTiDf => Signature::new(&[I128], &[F64]),
         LibCall::FloatTiSf | LibCall::FloatUnTiSf => Signature::new(&[I128], &[F32]),
     }
+}
+
+/// Is `inst` (of a legalized function) the split of a `v128` into its
+/// `(lo, hi)` `i64` halves?
+pub fn is_v128_split(f: &Function, inst: Inst) -> bool {
+    matches!(*f.inst(inst), InstData::Unary { op: UnaryOp::Bitcast, arg, .. } if f.value_type(f.resolve(arg)) == Type::V128)
+        && f.num_results(inst) == 2
+}
+
+/// Is `inst` (of a legalized function) the concatenation of two `i64`
+/// halves `(lo, hi)` into a `v128`?
+pub fn is_v128_concat(f: &Function, inst: Inst) -> bool {
+    matches!(*f.inst(inst), InstData::Binary { op: BinaryOp::Bor, .. })
+        && f.num_results(inst) == 1
+        && f.value_type(f.first_result(inst)) == Type::V128
 }
 
 /// Returns `Some(new function)` if `f` uses `i128` and had to be rewritten,
@@ -686,12 +708,22 @@ impl Legalizer<'_> {
                     };
                     self.set2(res, lo, hi);
                 }
+                Bitcast if aty == Type::V128 => {
+                    let a = self.v(arg);
+                    let i = self.add(b, InstData::Unary { op: Bitcast, ty: Type::I64, arg: a }, &[Type::I64, Type::I64]);
+                    let (lo, hi) = (self.new.result(i, 0), self.new.result(i, 1));
+                    self.set2(res, lo, hi);
+                }
                 _ => return Err(format!("{} to i128", op.name())),
             }
             return Ok(());
         }
         let (lo, hi) = self.pair(arg);
         match op {
+            Bitcast if ty == Type::V128 => {
+                let v = self.add1(b, InstData::Binary { op: BinaryOp::Bor, args: [lo, hi] }, Type::V128);
+                self.set(res, v);
+            }
             Trunc => {
                 let v = if ty == Type::I64 { lo } else { self.un(b, Trunc, ty, lo) };
                 self.set(res, v);

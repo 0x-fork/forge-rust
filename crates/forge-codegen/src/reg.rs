@@ -11,19 +11,42 @@ use std::fmt;
 /// Physical register numbers are below this limit; virtual registers above.
 pub const PREG_LIMIT: u32 = 128;
 
-/// Register class. Each class is allocated independently.
+/// Register class of a virtual register: which register bank it lives in
+/// and how wide its value is.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum RegClass {
     Int = 0,
+    /// Scalar float (at most 64 significant bits).
     Float = 1,
+    /// 128-bit vector value in the float/SIMD bank. Allocated together with
+    /// `Float` (same physical registers), but every move copies all 128
+    /// bits, spill slots are 16 bytes (16-byte aligned) and the registers in
+    /// [`crate::RegEnv::partially_saved`] count as clobbered by calls.
+    Vector = 2,
 }
 
 impl RegClass {
-    pub const ALL: [RegClass; 2] = [RegClass::Int, RegClass::Float];
+    pub const ALL: [RegClass; 3] = [RegClass::Int, RegClass::Float, RegClass::Vector];
+    /// Number of register banks.
+    pub const NUM_BANKS: usize = 2;
     #[inline]
     pub fn index(self) -> usize {
         self as usize
+    }
+    /// Register bank (index into [`crate::RegEnv::allocatable`]). Classes of
+    /// one bank share physical registers and are allocated together.
+    #[inline]
+    pub fn bank(self) -> usize {
+        match self {
+            RegClass::Int => 0,
+            RegClass::Float | RegClass::Vector => 1,
+        }
+    }
+    /// Spill-slot size in 8-byte units.
+    #[inline]
+    pub fn slot_units(self) -> u32 {
+        if self == RegClass::Vector { 2 } else { 1 }
     }
 }
 

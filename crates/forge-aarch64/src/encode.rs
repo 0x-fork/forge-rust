@@ -279,6 +279,7 @@ pub fn ldst_base_load(op: LoadOp) -> u32 {
         LoadOp::X64 => 0xF940_0000,
         LoadOp::F32 => 0xBD40_0000,
         LoadOp::F64 => 0xFD40_0000,
+        LoadOp::Q128 => 0x3DC0_0000,
     }
 }
 pub fn ldst_base_store(op: StoreOp) -> u32 {
@@ -289,6 +290,7 @@ pub fn ldst_base_store(op: StoreOp) -> u32 {
         StoreOp::X64 => 0xF900_0000,
         StoreOp::F32 => 0xBD00_0000,
         StoreOp::F64 => 0xFD00_0000,
+        StoreOp::Q128 => 0x3D80_0000,
     }
 }
 
@@ -342,6 +344,21 @@ pub fn enc_fpu_rr(op: FpuOp1, sz: FSize, rd: u32, rn: u32) -> u32 {
 
 pub fn enc_fmov_rr(rd: u32, rn: u32) -> u32 {
     0x1E60_4000 | (rn << 5) | rd
+}
+
+/// mov vd.16b, vn.16b (orr vd.16b, vn.16b, vn.16b)
+pub fn enc_vmov16b(rd: u32, rn: u32) -> u32 {
+    0x4EA0_1C00 | (rn << 16) | (rn << 5) | rd
+}
+
+/// mov xd, vn.d[1] (umov)
+pub fn enc_umov_d1(rd: u32, rn: u32) -> u32 {
+    0x4E18_3C00 | (rn << 5) | rd
+}
+
+/// mov vd.d[1], xn (ins, general register)
+pub fn enc_ins_d1(rd: u32, rn: u32) -> u32 {
+    0x4E18_1C00 | (rn << 5) | rd
 }
 
 pub fn enc_fpu_rrr(op: FpuOp2, sz: FSize, rd: u32, rn: u32, rm: u32) -> u32 {
