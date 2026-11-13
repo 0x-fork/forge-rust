@@ -343,18 +343,25 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
             return;
         }
         // Small copies: explicit loads/stores (the optimizer can promote them).
+        // AArch64 (like x86-64) handles unaligned accesses in hardware, so use
+        // the widest chunks regardless of alignment: 8, then 4/2/1 for the tail.
+        let unaligned_ok = self.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+            || self.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
         if size <= 64 {
-            let unit = [8u64, 4, 2, 1].into_iter().find(|&u| align >= u && size % u == 0).unwrap_or(1);
-            if size / unit <= 8 {
+            let mut off = 0;
+            while off < size {
+                let rem = size - off;
+                let unit = [8u64, 4, 2, 1]
+                    .into_iter()
+                    .find(|&u| u <= rem && (unaligned_ok || (align >= u && off % u == 0)))
+                    .unwrap_or(1);
                 let ty = Type::int((unit * 8) as u32).unwrap();
-                let mut off = 0;
-                while off < size {
-                    let v = src.offset_i64(self, off as i64).load(self, ty, MemFlags::default());
-                    dst.offset_i64(self, off as i64).store(self, v, MemFlags::default());
-                    off += unit;
-                }
-                return;
+                let flags = if align >= unit { MemFlags::ALIGNED } else { MemFlags::default() };
+                let v = src.offset_i64(self, off as i64).load(self, ty, flags);
+                dst.offset_i64(self, off as i64).store(self, v, flags);
+                off += unit;
             }
+            return;
         }
         let d = dst.get_addr(self);
         let s = src.get_addr(self);

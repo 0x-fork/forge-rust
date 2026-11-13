@@ -78,16 +78,22 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
         return None;
     }
     let init_args = init_args?;
-    // Condition: icmp cc i, N with i a header param.
-    let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(cond)? else { return None };
-    let (a, b) = (f.resolve(a), f.resolve(b));
+    // Condition: `icmp cc i, N` with i a header param, or `brif i` itself
+    // (= `i != 0`, e.g. a one-chunk `swap_nonoverlapping` loop).
     let params = f.block_params(h);
-    let (iv, k, iv_left) = if let Some(k) = iconst_of(f, b) {
-        (a, k, true)
-    } else if let Some(k) = iconst_of(f, a) {
-        (b, k, false)
+    let cond_r = f.resolve(cond);
+    let (cc, iv, k, iv_left) = if params.contains(&cond_r) {
+        (IntCC::Ne, cond_r, (f.value_type(cond_r), 0), true)
     } else {
-        return None;
+        let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(cond)? else { return None };
+        let (a, b) = (f.resolve(a), f.resolve(b));
+        if let Some(k) = iconst_of(f, b) {
+            (cc, a, k, true)
+        } else if let Some(k) = iconst_of(f, a) {
+            (cc, b, k, false)
+        } else {
+            return None;
+        }
     };
     let (ty, n) = k;
     let pidx = params.iter().position(|&p| p == iv)?;

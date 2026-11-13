@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Forge against LLVM on the benchmark programs.
+"""Compare Forge against LLVM on the benchmark programs (CPU time).
 
 For every program in bench/programs:
   * compile with rustc's LLVM backend and with rustc_codegen_forge (same flags),
@@ -11,6 +11,7 @@ Usage: bench/run.py [--opt 3] [--runs 3] [--filter nbody] [--plugin PATH] [--jso
 
 import argparse
 import json
+import resource
 import os
 import subprocess
 import sys
@@ -24,9 +25,14 @@ RUSTC = [str(Path.home() / ".cargo/bin/rustc"), "+nightly"]
 
 
 def run(cmd, env=None, timeout=600):
-    t0 = time.perf_counter()
+    """Runs `cmd`; returns (process, CPU seconds used by it and its children).
+
+    CPU time (user+sys) instead of wall time keeps results stable on a busy
+    machine."""
+    r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
-    return p, time.perf_counter() - t0
+    r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return p, (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
 
 
 def compile_one(src, out, opt, plugin=None):
