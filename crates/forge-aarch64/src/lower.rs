@@ -781,7 +781,8 @@ impl<'a> Lower<'a> {
                     if let Some(d) = self.fusable(a, inst)
                         && f.num_results(d) == 1
                         && self.c.inst_color[d.index()] == self.c.inst_color[inst.index()]
-                        && !matches!(f.inst(d), InstData::Iconst { .. } | InstData::Fconst { .. })
+                        && !matches!(f.inst(d), InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
+                        && self.c.hoist_to[d.index()] == NONE
                     {
                         self.c.fused[d.index()] = true;
                         self.lower_inst(d)?;

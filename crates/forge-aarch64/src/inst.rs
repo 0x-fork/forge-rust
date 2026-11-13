@@ -534,6 +534,9 @@ pub enum MInst {
     /// operand shares rd's register. `hint` (0 = mask, 1 = a, 2 = b) is the
     /// operand rd prefers (visited second, see `INST_REUSE_HINT`).
     VecBsl { rd: Reg, mask: Reg, a: Reg, b: Reg, hint: u8 },
+    /// rd = acc + rn * rm (`sub`: acc - rn * rm), lanes of 8-32 bits:
+    /// mla/mls when rd shares acc's register, else mov+mla or mul+add/sub.
+    VecMla { sub: bool, size: u8, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// rd (early def) = tbl {a}, ia; tbx {b}, ib (two-source byte shuffle).
     VecTbl2 { rd: Reg, a: Reg, b: Reg, ia: Reg, ib: Reg },
     /// 128-bit constant (movi/mvni/fmov, GPR + dup, or literal pool).
@@ -666,6 +669,12 @@ impl MInst {
                     }
                 }
             }
+            MInst::VecMla { rd, acc, rn, rm, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
             MInst::VecTbl2 { rd, a, b, ia, ib } => {
                 v(rd, EarlyDef);
                 v(a, Use);
@@ -775,7 +784,7 @@ impl MInst {
     /// Destructive two-address instruction whose first operand (a def)
     /// should share the register of its second (a use).
     pub fn wants_reuse(&self) -> bool {
-        matches!(self, MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. })
+        matches!(self, MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. })
     }
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {

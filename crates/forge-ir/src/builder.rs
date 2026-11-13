@@ -163,7 +163,9 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     fn zero_inst(&mut self, ty: Type) -> Inst {
-        if ty.is_float() {
+        if ty == Type::V128 {
+            self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[ty])
+        } else if ty.is_float() {
             self.func.make_inst(InstData::Fconst { ty, bits: 0 }, &[ty])
         } else {
             self.func.make_inst(InstData::Iconst { ty, imm: 0 }, &[ty])

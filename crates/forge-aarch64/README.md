@@ -60,8 +60,49 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
 * Atomics (LSE): `ldadd/ldclr/ldeor/ldset/ldsmax/ldsmin/ldumax/ldumin/swp`
   with `a/l/al` suffixes, `cas` via x16, `nand` via a CAS loop, `ldar/stlr`,
   `dmb ish` / `dmb ishld`.
-* `v128` (opaque 128-bit SIMD values, class `RegClass::Vector`): only moved.
-  `load.v128`/`store` → `ldr/str q` with every address mode (`[x, #imm]`
+* Vector instructions (`lower/vec.rs`, NEON on q registers):
+  * lane-wise ops map 1:1 (`add/sub/mul/and/orr/eor/smin/.../fadd/.../
+    fminnm/fmaxnm/frint*/scvtf/fcvtzs/...`); `bic/orn` folds, `mla/mls`
+    for `acc ± x*y` (8-32-bit lanes); i64x2 `imul` is scalarized (2 `mul`),
+    i64x2 min/max are `cmgt/cmhi` + `bsl`; `select(x cc y, x, y)` becomes
+    `smin/smax/umin/umax`.
+  * shifts: constant splat amounts → `shl/ushr/sshr #imm` (modulo the lane
+    width, 0 = move); other constants → `ushl/sshl` by a (negated) constant;
+    variable → `and` with lanes-1, `neg` for right shifts, `ushl/sshl`.
+  * compares: `cmeq/cmgt/cmge/cmhi/cmhs` (operands swapped for lt/le,
+    `ne` = `mvn(cmeq)`), `#0` forms and `cmtst` against zero vectors,
+    `fcmeq/fcmgt/fcmge` (+ `#0`), ord/uno = `fcmeq x, x` (and'ed).
+  * `vselect`: one `MInst::VecBsl`, emitted as `bsl`, `bit` or `bif`
+    depending on which operand the allocator put in rd (a reuse hint asks
+    for that, `INST_REUSE_HINT`); `mov` + `bsl` otherwise. Inverted masks
+    (`vbnot`, `ne`/`uno` compares) swap the arms; constant zero/ones arms
+    give `and/bic/orr/orn`.
+  * splat: `dup` from a GPR or lane 0, `ld1r` for a single-use load,
+    constants via the constant path. extractlane: `umov` / `fmov w|x`
+    (lane 0), float lane 0 is a register alias (`VecLane0`, free when
+    coalesced), other float lanes `mov s|d, v.T[i]`; a single-use vector
+    load becomes a scalar load. insertlane: `ins` from a GPR or straight
+    from another vector's lane (`mov v.T[i], w.T[j]`).
+  * shuffles: identity (move), dup lane, zip1/2, uzp1/2, trn1/2 (either
+    operand order), ext, rev16/32/64, one-lane `ins`, else `tbl` (single
+    source, or a zero-vector operand via out-of-range indices) or
+    `tbl` + `tbx` (two sources, no consecutive-register constraint).
+  * reductions: `addv` / `addp d`, `s|u min|max v` (i64x2: scalar `cmp` +
+    `csel`), f64x2 `faddp/fminnmp/fmaxnmp d`, f32x4 `fadd` strictly ordered
+    (`faddp s` + 2 × `mov s, v.s[i]; fadd`), f32x4 min/max `fminnmv/
+    fmaxnmv`.
+  * `fmin/fmax` (scalar and vector, and min/max reductions) first quiet
+    operands that may be signaling NaNs (`fminnm x, x, x`, skipped for
+    results of float arithmetic and non-sNaN constants): Rust's min/max
+    ignore sNaN like qNaN, `fminnm` does not. Once quieted, the pairwise
+    `fminnmv` order gives exactly the IR's sequential fold.
+  * 128-bit constants (`VecLoadConst`, rematerializable): `movi/mvni/fmov`
+    immediates, `fneg` of one (sign masks), `mov w16 + dup`, else an
+    `ldr q` from a literal pool appended (16-byte aligned) after the
+    function; beyond ±1 MiB the function is re-emitted building constants
+    from x16. Constants created by the lowering (masks, `tbl` indices) are
+    hoisted to the loop preheader (`late_consts`), like IR constants.
+* `v128` values: `load.v128`/`store` → `ldr/str q` with every address mode (`[x, #imm]`
   scaled by 16, `ldur/stur q` for other offsets in ±256, x17 otherwise;
   `[x, x, lsl #4]`, `[x, w, sxtw]`, stack slots); copies → `mov vd.16b,
   vn.16b`. `bitcast` v128↔i128 arrives from the i128 legalizer as a
@@ -156,8 +197,10 @@ through the descriptor for thread-locals.
 
 * i128: multiply-with-overflow, `smulhi/umulhi`, atomics and variadic i128
   arguments are rejected with `CodegenError::Unsupported`.
-* Atomic operations on floats and v128; `select`/arithmetic/compares on
-  v128 (the IR verifier rejects them anyway); variadic v128 arguments.
+* Atomic operations on floats and v128; scalar `select` on v128 (the IR
+  verifier rejects it); variadic v128 arguments.
+* No `fmla` (the IR has no fused multiply-add), no by-element (`v.s[i]`)
+  operand forms, no `ld1`/`st1` lane loads/stores, no `tbl2`.
 * A 128-bit parallel-move cycle costs a `str q`/`ldr q` pair through the
   stack (no free-register or `eor`-swap cycle breaking).
 * Spill slots beyond ~32 KiB of spill area (error), no spill-slot sharing.
@@ -173,7 +216,10 @@ through the descriptor for thread-locals.
   system assembler (`cc -c -x assembler`), all logical immediates round-tripped.
 * End-to-end tests live in `crates/forge/tests/` (IR → object → linked with a
   C/C++ driver → run); `e2e_v128.rs` covers v128 against clang's
-  `uint8x16_t`/`__int128`.
+  `uint8x16_t`/`__int128`; `e2e_vec_ops.rs` runs every vector (op, shape)
+  on edge inputs (NaN/sNaN, ±0, ±inf, INT_MIN, oversized shift amounts,
+  every shuffle class) against the interpreter at O0 and O2; `progen`
+  programs (`e2e_progen.rs`) mix random vector code into everything.
 * `forge-codegen`'s `regalloc::tests::random_vector_programs` checks the
   allocator on random programs mixing 64-bit floats and 128-bit vectors
   (calls clobber the high halves of partially saved registers).

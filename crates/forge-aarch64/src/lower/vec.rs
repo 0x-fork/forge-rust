@@ -216,6 +216,16 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VecLoadConst { rd, bits: halves(splat_bits(shape.lane_bits(), c)) });
             return;
         }
+        // Splat of a lane of another vector: dup from that lane.
+        if let Some(d) = self.fusable(arg, inst)
+            && let InstData::ExtractLane { shape: s2, lane, arg: w } = *self.f.inst(d)
+            && s2.lane_bits() == shape.lane_bits()
+        {
+            self.fuse(d);
+            let rn = self.reg(w);
+            self.emit(MInst::VecDupElem { size, rd, rn, lane, scalar: false });
+            return;
+        }
         // Splat of a single-use load: ld1r.
         if let Some(d) = self.fusable(arg, inst)
             && let InstData::Load { ty, addr, offset, .. } = *self.f.inst(d)
@@ -333,6 +343,28 @@ impl<'a> Lower<'a> {
         use BinaryOp::*;
         let size = esize(shape);
         let rd = self.vreg(res);
+        // acc +/- x * y: mla / mls.
+        if matches!(op, Iadd | Isub) && size < 3 {
+            let cands: &[(Value, Value)] = if op == Iadd { &[(a, b), (b, a)] } else { &[(a, b)] };
+            for &(acc, p) in cands {
+                if let Some(d) = self.fusable(p, inst)
+                    && let InstData::VBinary { op: Imul, shape: ms, args: [x, y] } = *self.f.inst(d)
+                    && ms.lane_bits() == shape.lane_bits()
+                {
+                    self.fuse(d);
+                    let racc = self.reg(acc);
+                    let rn = self.reg(x);
+                    let rm = if self.f.resolve(x) == self.f.resolve(y) {
+                        self.consume(y);
+                        rn
+                    } else {
+                        self.reg(y)
+                    };
+                    self.emit(MInst::VecMla { sub: op == Isub, size, rd, acc: racc, rn, rm });
+                    return Ok(());
+                }
+            }
+        }
         let op3 = match op {
             Iadd => VecOp3::Add,
             Isub => VecOp3::Sub,
@@ -635,6 +667,46 @@ impl<'a> Lower<'a> {
     fn lower_vselect(&mut self, inst: Inst, args: [Value; 3], res: Value) {
         let rd = self.vreg(res);
         let [m, mut a, mut b] = args;
+        // select(x cc y, x, y) is a lane-wise integer min/max.
+        if let Some(d) = self.fusable(m, inst)
+            && let InstData::VIcmp { cc, shape, args: [x, y] } = *self.f.inst(d)
+            && shape != VecShape::I64x2
+        {
+            let r = |v: Value| self.f.resolve(v);
+            let same = (r(a), r(b)) == (r(x), r(y));
+            let swapped = (r(a), r(b)) == (r(y), r(x));
+            let op = match cc {
+                IntCC::Sgt | IntCC::Sge => Some(VecOp3::Smax),
+                IntCC::Slt | IntCC::Sle => Some(VecOp3::Smin),
+                IntCC::Ugt | IntCC::Uge => Some(VecOp3::Umax),
+                IntCC::Ult | IntCC::Ule => Some(VecOp3::Umin),
+                _ => None,
+            };
+            if let Some(op) = op
+                && (same || swapped)
+            {
+                let op = if same {
+                    op
+                } else {
+                    match op {
+                        VecOp3::Smax => VecOp3::Smin,
+                        VecOp3::Smin => VecOp3::Smax,
+                        VecOp3::Umax => VecOp3::Umin,
+                        _ => VecOp3::Umax,
+                    }
+                };
+                self.fuse(d);
+                let rn = self.reg(a);
+                let rm = if r(a) == r(b) {
+                    self.consume(b);
+                    rn
+                } else {
+                    self.reg(b)
+                };
+                self.emit(MInst::VecRRR { op, size: esize(shape), rd, rn, rm });
+                return;
+            }
+        }
         // An inverted mask (vbnot, or a compare lowered as not(...)) is
         // folded by swapping the arms.
         let mut mreg: Option<Reg> = None;

@@ -253,6 +253,13 @@ fn binary_cases() -> Vec<Case> {
         }
         // same operand twice
         v.push(vcase(format!("r = vimul.{s} a, a"), None));
+        // multiply-accumulate (mla / mls), with operands that live on
+        v.push(vcase(format!("m = vimul.{s} b, c\n  r = viadd.{s} a, m"), None));
+        v.push(vcase(format!("m = vimul.{s} b, c\n  r = viadd.{s} m, a"), None));
+        v.push(vcase(format!("m = vimul.{s} b, c\n  r = visub.{s} a, m"), None));
+        v.push(vcase(format!("m = vimul.{s} b, b\n  r = viadd.{s} a, m"), None));
+        v.push(vcase(format!("m = vimul.{s} a, b\n  x = viadd.{s} a, m\n  r = vbxor.{s} x, a"), None));
+        v.push(vcase(format!("m = vimul.{s} b, a\n  x = visub.{s} a, m\n  y = vbxor.{s} x, b\n  r = vbxor.{s} y, a"), None));
         v.push(vcase(format!("r = vsmax.{s} a, a"), None));
         // bic / orn folds
         v.push(vcase(format!("n = vbnot.{s} b\n  r = vband.{s} a, n"), None));
@@ -321,6 +328,15 @@ fn select_cases() -> Vec<Case> {
     for s in INT_SHAPES {
         for cc in ["eq", "ne", "slt", "ugt"] {
             v.push(vcase(format!("m = vicmp.{s} {cc} a, b\n  r = vselect m, a, b"), None));
+        }
+    }
+    for s in INT_SHAPES {
+        // compare + select of the same operands: min/max
+        for cc in IntCC::ALL {
+            let cc = cc.name();
+            v.push(vcase(format!("m = vicmp.{s} {cc} a, b\n  r = vselect m, a, b"), None));
+            v.push(vcase(format!("m = vicmp.{s} {cc} a, b\n  r = vselect m, b, a"), None));
+            v.push(vcase(format!("m = vicmp.{s} {cc} a, a\n  r = vselect m, a, a"), None));
         }
     }
     for s in FLOAT_SHAPES {
@@ -460,7 +476,7 @@ fn composite_cases() -> Vec<Case> {
 
 fn case_ir(k: usize, c: &Case) -> String {
     let ret = if c.scalar.is_some() { "i64" } else { "v128" };
-    let mut s = format!("func @k{k}(v128, v128, v128) -> {ret} export {{\n  ss0 = slot 16 align 16\nblock0(a: v128, b: v128, c: v128):\n  {}\n", c.body);
+    let mut s = format!("func @k{k}(v128, v128, v128) -> {ret} export {{\n  ss0 = slot 16 align 16\n  ss1 = slot 600 align 8\nblock0(a: v128, b: v128, c: v128):\n  {}\n", c.body);
     match c.scalar {
         None => s += "  return r\n",
         Some(Type::I64) => s += "  return r\n",
@@ -494,7 +510,12 @@ fn run_cases(name: &str, cases: &[Case]) {
 }
 
 fn run_cases_with(name: &str, cases: &[Case], ins: &[[u128; 3]]) {
-    let mut ir = String::new();
+    run_cases_with_prelude(name, cases, ins, "");
+}
+
+/// `prelude`: extra IR (helper functions) prepended to the module.
+fn run_cases_with_prelude(name: &str, cases: &[Case], ins: &[[u128; 3]], prelude: &str) {
+    let mut ir = String::from(prelude);
     for (k, c) in cases.iter().enumerate() {
         ir += &case_ir(k, c);
     }
@@ -645,4 +666,62 @@ fn vec_reduce_minmax_snan() {
         }
     }
     run_cases_with("vec_reduce_snan", &cases, &ins);
+}
+
+/// Loops with vector accumulators (v128 block parameters, constants hoisted
+/// to the preheader), vector values live across calls (v8-v15 keep only
+/// their low halves), and enough simultaneously live vectors and vector
+/// constants to force 16-byte spills and constant rematerialization.
+#[test]
+fn vec_loops_calls_pressure() {
+    require_cc!();
+    let mut cases = Vec::new();
+    // dot-product style loop: acc += a * splat(i) ; shuffles and masks inside
+    cases.push(vcase(
+        "z = vconst 0, 0\n  zi = iconst.i64 0\n  jump block1(zi, z, a)\nblock1(i: i64, acc: v128, x: v128):\n  n = iconst.i64 7\n  cc = icmp ult i, n\n  brif cc, block2, block3\nblock2:\n  t = trunc.i32 i\n  s = splat.i32x4 t\n  m = vimul.i32x4 x, s\n  acc2 = viadd.i32x4 acc, m\n  k = vconst 0x0000000300000001, 0x0000000700000005\n  x1 = vbxor.i32x4 x, k\n  x2 = shuffle x1, b, [4, 5, 6, 7, 16, 17, 18, 19, 12, 13, 14, 15, 24, 25, 26, 27]\n  sh = iconst.i32 3\n  shs = splat.i32x4 sh\n  x3 = vushr.i32x4 x2, shs\n  x4 = viadd.i32x4 x3, c\n  one = iconst.i64 1\n  i2 = iadd i, one\n  jump block1(i2, acc2, x4)\nblock3:\n  r = vbxor.i32x4 acc, x",
+        None,
+    ));
+    // float loop with a strictly ordered reduction per iteration
+    cases.push(scase(
+        "z = fconst.f32 0\n  zi = iconst.i64 0\n  jump block1(zi, z, a)\nblock1(i: i64, s: f32, x: v128):\n  n = iconst.i64 5\n  cc = icmp ult i, n\n  brif cc, block2, block3\nblock2:\n  h = fconst.f32 0x3f000000\n  hv = splat.f32x4 h\n  y = vfmul.f32x4 x, hv\n  y2 = vfadd.f32x4 y, b\n  y3 = vfmin.f32x4 y2, c\n  q = vreduce_fadd.f32x4 y3\n  s2 = fadd s, q\n  one = iconst.i64 1\n  i2 = iadd i, one\n  jump block1(i2, s2, y3)\nblock3:\n  r = fadd s, s",
+        Type::F32,
+    ));
+    // vectors live across calls to a non-inlined vector function
+    cases.push(vcase(
+        "x = call @vhelp(a, b)\n  y = call @vhelp(x, c)\n  k = vconst 0x123456789abcdef0, 0x0fedcba987654321\n  z = call @vhelp(k, a)\n  p = viadd.i64x2 x, y\n  q = vbxor.i64x2 p, z\n  r = vbxor.i64x2 q, c",
+        None,
+    ));
+    // many live vectors and many distinct vector constants
+    let mut body = String::new();
+    for k in 0..24 {
+        body += &format!("  k{k} = vconst {:#x}, {:#x}\n", 0x0101_0101_0101_0101u64.wrapping_mul(k + 3) ^ (k << 40), 0x1234_5678u64.wrapping_mul(k + 1) << 8);
+        body += &format!("  x{k} = viadd.i16x8 a, k{k}\n");
+    }
+    body += "  y0 = call @vhelp(a, b)\n";
+    for k in 0..24 {
+        body += &format!("  y{} = vbxor.i16x8 y{k}, x{k}\n  w{k} = vimul.i16x8 y{}, k{k}\n", k + 1, k + 1);
+    }
+    body += "  r0 = vbxor.i16x8 w0, w1\n";
+    for k in 2..24 {
+        body += &format!("  r{} = viadd.i16x8 r{}, w{k}\n", k - 1, k - 2);
+    }
+    body += "  r = vbxor.i16x8 r22, c";
+    cases.push(vcase(body.trim_start().to_string(), None));
+    // loop over a stack buffer: ld1r of a varying address, insert/extract
+    cases.push(vcase(
+        "p = stack_addr ss0\n  store b, p\n  zi = iconst.i64 0\n  jump block1(zi, a)\nblock1(i: i64, acc: v128):\n  n = iconst.i64 4\n  cc = icmp ult i, n\n  brif cc, block2, block3\nblock2:\n  two = iconst.i64 2\n  o = ishl i, two\n  q = iadd p, o\n  e = load.i32 q\n  s = splat.i32x4 e\n  acc2 = viadd.i32x4 acc, s\n  l = extractlane.i32x4 acc2, 3\n  acc3 = insertlane.i32x4 acc2, l, 0\n  one = iconst.i64 1\n  i2 = iadd i, one\n  jump block1(i2, acc3)\nblock3:\n  r = vbxor.i32x4 acc, c",
+        None,
+    ));
+    // v128 accesses at unaligned stack offsets beyond the ldur range (the
+    // address goes through x17 while the data register may be v17)
+    cases.push(vcase(
+        "p = stack_addr ss1\n  store a, p+264\n  store b, p+296\n  store c, p+520\n  x = load.v128 p+264\n  y = load.v128 p+296\n  z = load.v128 p+520\n  u = viadd.i64x2 x, y\n  r = vbxor.i64x2 u, z",
+        None,
+    ));
+    run_cases_with_prelude(
+        "vec_loops",
+        &cases,
+        &inputs(),
+        "func @vhelp(v128, v128) -> v128 local noinline {\nblock0(a: v128, b: v128):\n  x = viadd.i8x16 a, b\n  y = shuffle x, a, [15, 14, 13, 12, 11, 10, 9, 8, 23, 22, 21, 20, 19, 18, 17, 16]\n  r = vbxor.i8x16 y, b\n  return r\n}\n",
+    );
 }

@@ -155,6 +155,12 @@ fn run_seed(seed: u64, opt: forge::OptLevel) -> usize {
     }
     c += "  return 0;\n}\n";
     let c = c.replace("#include <sys/wait.h>", "#include <sys/wait.h>\n#include <signal.h>");
+    if std::env::var_os("FORGE_PROGEN_TRACE").is_some() {
+        eprintln!("progen seed {seed} {opt:?}");
+    }
+    if let Some(dir) = std::env::var_os("FORGE_PROGEN_DUMP") {
+        std::fs::write(std::path::Path::new(&dir).join(format!("progen{seed}.fir")), &ir).unwrap();
+    }
     let out = common::run_opt(&format!("progen{seed}"), &ir, &c, opt);
     // Split native output per case.
     let mut got: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
@@ -208,12 +214,17 @@ fn same_output(exp: &str, got: &str) -> bool {
     })
 }
 
+/// First seed (`FORGE_PROGEN_START`, default 0; O2 adds 1000).
+fn start() -> u64 {
+    std::env::var("FORGE_PROGEN_START").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
 #[test]
 fn progen_differential_o0() {
     require_cc!();
     let n: u64 = std::env::var("FORGE_PROGEN_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
     let mut total = 0;
-    for seed in 0..n {
+    for seed in start()..start() + n {
         total += run_seed(seed, forge::OptLevel::O0);
     }
     eprintln!("{total} cases matched");
@@ -224,7 +235,7 @@ fn progen_differential_o2() {
     require_cc!();
     let n: u64 = std::env::var("FORGE_PROGEN_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
     let mut total = 0;
-    for seed in 1000..1000 + n {
+    for seed in 1000 + start()..1000 + start() + n {
         total += run_seed(seed, forge::OptLevel::O2);
     }
     eprintln!("{total} cases matched");

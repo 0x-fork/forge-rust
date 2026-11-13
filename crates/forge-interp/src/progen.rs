@@ -3,7 +3,8 @@
 //! Programs are built with the SSA builder from structured statements
 //! (assignments, if/else, bounded loops, switches, early returns, bounds-check
 //! style panics, stack slot and global memory traffic, memcpy/memset, calls,
-//! indirect calls, bounded recursion), so they always terminate and avoid
+//! indirect calls, bounded recursion, 128-bit vector values and every
+//! lane-wise vector instruction), so they always terminate and avoid
 //! undefined behaviour in most runs (divisors are made non-zero, indices are
 //! masked into bounds). Every generated module passes the verifier.
 
@@ -53,11 +54,23 @@ pub struct GenConfig {
     pub loops: bool,
     /// Use i128 values.
     pub wide: bool,
+    /// Use v128 values and the vector instructions.
+    pub vectors: bool,
 }
 
 impl Default for GenConfig {
     fn default() -> Self {
-        GenConfig { funcs: 3, stmts: 24, max_nest: 3, floats: true, memory: true, calls: true, loops: true, wide: true }
+        GenConfig {
+            funcs: 3,
+            stmts: 24,
+            max_nest: 3,
+            floats: true,
+            memory: true,
+            calls: true,
+            loops: true,
+            wide: true,
+            vectors: true,
+        }
     }
 }
 
@@ -134,6 +147,7 @@ pub fn generate(seed: u64, cfg: &GenConfig) -> TestProgram {
                 self_id: id,
                 rets: rets.clone(),
                 entry_params: Vec::new(),
+                vvars: Vec::new(),
             };
             fg.gen_body(&params);
             fg.b.finalize();
@@ -227,6 +241,8 @@ struct FnGen<'a, 'b> {
     self_id: FuncId,
     rets: Vec<Type>,
     entry_params: Vec<Value>,
+    /// v128 variables (kept apart from `vars`: scalar statements never see them).
+    vvars: Vec<Variable>,
 }
 
 impl FnGen<'_, '_> {
@@ -251,6 +267,14 @@ impl FnGen<'_, '_> {
             let c = self.konst(t);
             self.b.def_var(v, c);
             self.vars.push((v, t));
+        }
+        if self.cfg.vectors {
+            for _ in 0..1 + self.rng.below(3) {
+                let v = self.b.declare_var(Type::V128);
+                let c = self.vconst_any();
+                self.b.def_var(v, c);
+                self.vvars.push(v);
+            }
         }
         if self.cfg.memory {
             let n = 1 + self.rng.below(3);
@@ -389,7 +413,8 @@ impl FnGen<'_, '_> {
             return self.fexpr(t, depth);
         }
         let d = depth + 1;
-        match self.rng.below(20) {
+        match self.rng.below(if self.cfg.vectors && t != Type::I128 { 22 } else { 20 }) {
+            20..=21 => self.vec_to_scalar(t, d),
             0..=5 => {
                 let op = *self.rng.pick(&[
                     BinaryOp::Iadd,
@@ -505,7 +530,8 @@ impl FnGen<'_, '_> {
 
     fn fexpr(&mut self, t: Type, depth: usize) -> Value {
         let d = depth + 1;
-        match self.rng.below(10) {
+        match self.rng.below(if self.cfg.vectors { 11 } else { 10 }) {
+            10 => self.vec_to_scalar(t, d),
             0..=4 => {
                 let op = *self.rng.pick(&[
                     BinaryOp::Fadd,
@@ -588,8 +614,15 @@ impl FnGen<'_, '_> {
 
     fn stmt(&mut self, nest: usize) {
         let can_nest = nest < self.cfg.max_nest;
-        let k = self.rng.below(33);
+        let k = self.rng.below(if self.cfg.vectors { 37 } else { 33 });
         match k {
+            33..=34 => {
+                let v = *self.rng.pick(&self.vvars);
+                let x = self.vexpr(0);
+                self.b.def_var(v, x);
+            }
+            35 if self.cfg.memory => self.vec_mem_stmt(),
+            36 if self.cfg.loops && can_nest => self.vec_loop(nest),
             24 if can_nest => self.rel_chain(nest),
             25 if self.cfg.memory => self.punning(),
             26 if self.cfg.memory && self.cfg.calls => self.store_call_store(),
@@ -1015,6 +1048,309 @@ impl FnGen<'_, '_> {
 
     /// An address into a stack slot valid for an access of `bytes` bytes,
     /// returned as (base value, immediate offset).
+    // ---------------------------------------------------------- vectors
+
+    /// A random 128-bit constant built from interesting lane values.
+    fn vconst_any(&mut self) -> Value {
+        let shape = *self.rng.pick(VecShape::ALL);
+        let bits = self.vbits(shape);
+        self.b.vconst(bits)
+    }
+
+    fn vbits(&mut self, shape: VecShape) -> u128 {
+        let t = shape.lane_ty();
+        let lb = shape.lane_bits();
+        let uniform = self.rng.chance(1, 3);
+        let first = rand_val(self.rng, t).bits;
+        (0..shape.lanes()).fold(0u128, |acc, i| {
+            let x = if uniform { first } else { rand_val(self.rng, t).bits };
+            acc | ((x & (u128::MAX >> (128 - lb))) << (i * lb))
+        })
+    }
+
+    fn vleaf(&mut self) -> Value {
+        if !self.vvars.is_empty() && self.rng.chance(3, 5) {
+            let v = *self.rng.pick(&self.vvars);
+            return self.b.use_var(v);
+        }
+        match self.rng.below(4) {
+            0 => self.vconst_any(),
+            1 => {
+                let shape = *self.rng.pick(VecShape::ALL);
+                let x = self.leaf(shape.lane_ty());
+                self.b.splat(shape, x)
+            }
+            2 if self.cfg.memory => {
+                let (base, off, ..) = self.slot_addr(16);
+                self.b.load(Type::V128, MemFlags::trusted(), base, off)
+            }
+            _ => {
+                let a = self.b.symbol_addr(Symbol::Data(self.imp.ro), 0);
+                let off = (self.rng.below((G_SIZE / 16) as u64) * 16) as i32;
+                let fl = MemFlags::trusted().with(MemFlags::READONLY);
+                self.b.load(Type::V128, fl, a, off)
+            }
+        }
+    }
+
+    /// A random shuffle index pattern (zip/uzp/trn/ext/rev/dup/ins-like or random).
+    fn shuffle_idx(&mut self) -> [u8; 16] {
+        let es = 1usize << self.rng.below(4);
+        let n = 16 / es;
+        let h = n / 2;
+        let two = self.rng.chance(2, 3);
+        let (p, q) = if !two {
+            (0, 0)
+        } else if self.rng.chance(1, 2) {
+            (0, n)
+        } else {
+            (n, 0)
+        };
+        let lanes: Vec<usize> = match self.rng.below(10) {
+            0 => (0..n).map(|i| if i % 2 == 0 { p + i / 2 } else { q + i / 2 }).collect(),
+            1 => (0..n).map(|i| if i % 2 == 0 { p + h + i / 2 } else { q + h + i / 2 }).collect(),
+            2 => (0..n).map(|i| if i < h { p + 2 * i } else { q + 2 * (i - h) }).collect(),
+            3 => (0..n).map(|i| if i < h { p + 2 * i + 1 } else { q + 2 * (i - h) + 1 }).collect(),
+            4 => (0..n).map(|i| if i % 2 == 0 { p + i + (self.rng.below(2) as usize) } else { q + i - 1 }).collect(),
+            5 => {
+                let k = self.rng.below(2 * n as u64) as usize;
+                vec![k; n]
+            }
+            6 => {
+                let c = [2usize, 4, 8][self.rng.below(3) as usize].max(es * 2);
+                (0..n).map(|i| p + (i ^ (c / es - 1)) % n).collect()
+            }
+            7 => {
+                let mut l: Vec<usize> = (p..p + n).collect();
+                let j = self.rng.below(n as u64) as usize;
+                l[j] = self.rng.below(2 * n as u64) as usize;
+                l
+            }
+            8 => {
+                let sft = 1 + self.rng.below(n as u64 - 1) as usize;
+                (0..n).map(|i| if two { (p + i + sft) % (2 * n) } else { (i + sft) % n }).collect()
+            }
+            _ => (0..n).map(|_| self.rng.below(if two { 2 * n as u64 } else { n as u64 }) as usize).collect(),
+        };
+        let mut idx = [0u8; 16];
+        for (j, &k) in lanes.iter().enumerate() {
+            for t in 0..es {
+                idx[j * es + t] = ((k % (2 * n)) * es + t) as u8;
+            }
+        }
+        idx
+    }
+
+    fn vexpr(&mut self, depth: usize) -> Value {
+        if depth >= 3 || self.rng.chance(1, 4) {
+            return self.vleaf();
+        }
+        let d = depth + 1;
+        let shape = *self.rng.pick(VecShape::ALL);
+        let fl = shape.is_float();
+        match self.rng.below(14) {
+            0..=4 => {
+                let ops: &[BinaryOp] = if fl {
+                    &[BinaryOp::Fadd, BinaryOp::Fsub, BinaryOp::Fmul, BinaryOp::Fdiv, BinaryOp::Fmin, BinaryOp::Fmax, BinaryOp::Fcopysign]
+                } else {
+                    &[
+                        BinaryOp::Iadd,
+                        BinaryOp::Isub,
+                        BinaryOp::Imul,
+                        BinaryOp::Band,
+                        BinaryOp::Bor,
+                        BinaryOp::Bxor,
+                        BinaryOp::Ishl,
+                        BinaryOp::Ushr,
+                        BinaryOp::Sshr,
+                        BinaryOp::Smin,
+                        BinaryOp::Smax,
+                        BinaryOp::Umin,
+                        BinaryOp::Umax,
+                    ]
+                };
+                let op = *self.rng.pick(ops);
+                let a = self.vexpr(d);
+                let b = if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) && self.rng.chance(1, 2) {
+                    // Constant amounts (uniform: immediate shifts), sometimes >= the lane width.
+                    let k = self.rng.below(2 * shape.lane_bits() as u64 + 2) as i64;
+                    let c = self.b.iconst(shape.lane_ty(), k);
+                    self.b.splat(shape, c)
+                } else if self.rng.chance(1, 5) {
+                    a
+                } else {
+                    self.vexpr(d)
+                };
+                self.b.vbinary(op, shape, a, b)
+            }
+            5..=6 => {
+                let ops: &[UnaryOp] = match shape {
+                    VecShape::F32x4 | VecShape::F64x2 => &[
+                        UnaryOp::Fneg,
+                        UnaryOp::Fabs,
+                        UnaryOp::Sqrt,
+                        UnaryOp::Floor,
+                        UnaryOp::Ceil,
+                        UnaryOp::FTrunc,
+                        UnaryOp::Nearest,
+                        UnaryOp::Round,
+                        UnaryOp::SToF,
+                        UnaryOp::UToF,
+                    ],
+                    VecShape::I8x16 => &[UnaryOp::Ineg, UnaryOp::Bnot, UnaryOp::Popcnt],
+                    VecShape::I32x4 | VecShape::I64x2 => {
+                        &[UnaryOp::Ineg, UnaryOp::Bnot, UnaryOp::FToSSat, UnaryOp::FToUSat]
+                    }
+                    VecShape::I16x8 => &[UnaryOp::Ineg, UnaryOp::Bnot],
+                };
+                let op = *self.rng.pick(ops);
+                let a = self.vexpr(d);
+                self.b.vunary(op, shape, a)
+            }
+            7..=8 => {
+                let a = self.vexpr(d);
+                let b = if self.rng.chance(1, 6) {
+                    self.b.vconst(0)
+                } else if self.rng.chance(1, 6) {
+                    a
+                } else {
+                    self.vexpr(d)
+                };
+                if fl {
+                    let cc = *self.rng.pick(FloatCC::ALL);
+                    self.b.vfcmp(cc, shape, a, b)
+                } else {
+                    let cc = *self.rng.pick(IntCC::ALL);
+                    self.b.vicmp(cc, shape, a, b)
+                }
+            }
+            9 => {
+                let m = if self.rng.chance(2, 3) {
+                    let x = self.vexpr(d);
+                    let y = self.vexpr(d);
+                    if fl {
+                        let cc = *self.rng.pick(FloatCC::ALL);
+                        self.b.vfcmp(cc, shape, x, y)
+                    } else {
+                        let cc = *self.rng.pick(IntCC::ALL);
+                        self.b.vicmp(cc, shape, x, y)
+                    }
+                } else {
+                    self.vexpr(d)
+                };
+                let a = self.vexpr(d);
+                let b = if self.rng.chance(1, 6) { self.b.vconst(0) } else { self.vexpr(d) };
+                self.b.vselect(m, a, b)
+            }
+            10..=11 => {
+                let a = self.vexpr(d);
+                let b = if self.rng.chance(1, 6) { self.b.vconst(0) } else { self.vexpr(d) };
+                let idx = self.shuffle_idx();
+                self.b.shuffle(a, b, idx)
+            }
+            12 => {
+                let a = self.vexpr(d);
+                let lane = self.rng.below(shape.lanes() as u64) as u8;
+                let x = self.expr(shape.lane_ty(), d);
+                self.b.insert_lane(shape, a, lane, x)
+            }
+            _ => {
+                let x = self.expr(shape.lane_ty(), d);
+                self.b.splat(shape, x)
+            }
+        }
+    }
+
+    /// A scalar of lane type `t` taken from a vector expression.
+    fn vec_to_scalar(&mut self, t: Type, d: usize) -> Value {
+        let shape = VecShape::from_lane(t).expect("lane type");
+        let v = self.vexpr(d);
+        if self.rng.chance(1, 2) {
+            let lane = self.rng.below(shape.lanes() as u64) as u8;
+            self.b.extract_lane(shape, v, lane)
+        } else {
+            let ops: &[BinaryOp] = if shape.is_float() {
+                &[BinaryOp::Fadd, BinaryOp::Fmin, BinaryOp::Fmax]
+            } else {
+                &[BinaryOp::Iadd, BinaryOp::Smin, BinaryOp::Smax, BinaryOp::Umin, BinaryOp::Umax]
+            };
+            let op = *self.rng.pick(ops);
+            self.b.vreduce(op, shape, v)
+        }
+    }
+
+    fn vec_mem_stmt(&mut self) {
+        let v = *self.rng.pick(&self.vvars);
+        match self.rng.below(4) {
+            0 => {
+                let (base, off, ..) = self.slot_addr(16);
+                let x = self.b.use_var(v);
+                self.b.store(MemFlags::trusted(), x, base, off);
+            }
+            1 => {
+                let x = self.vexpr(1);
+                let (base, off, ..) = self.slot_addr(16);
+                self.b.store(MemFlags::trusted(), x, base, off);
+            }
+            2 => {
+                let a = self.b.symbol_addr(Symbol::Data(self.imp.g), 0);
+                let off = (self.rng.below((G_SIZE / 16) as u64) * 16) as i32;
+                let x = self.b.use_var(v);
+                self.b.store(MemFlags::trusted(), x, a, off);
+            }
+            _ => {
+                let (base, off, ..) = self.slot_addr(16);
+                let x = self.b.load(Type::V128, MemFlags::trusted(), base, off);
+                self.b.def_var(v, x);
+            }
+        }
+    }
+
+    /// A counted loop over a vector accumulator (the shape of vectorized
+    /// code): acc = op(acc, f(i)) with loop-invariant vector constants.
+    fn vec_loop(&mut self, nest: usize) {
+        let acc = *self.rng.pick(&self.vvars);
+        let i = self.b.declare_var(Type::I64);
+        let z = self.b.iconst(Type::I64, 0);
+        self.b.def_var(i, z);
+        let n = self.b.iconst(Type::I64, 1 + self.rng.below(6) as i64);
+        let header = self.b.create_block();
+        let body = self.b.create_block();
+        let exit = self.b.create_block();
+        self.b.jump(header, &[]);
+        self.b.switch_to_block(header);
+        let iv = self.b.use_var(i);
+        let c = self.b.icmp(IntCC::Ult, iv, n);
+        self.b.brif(c, body, &[], exit, &[]);
+        self.b.switch_to_block(body);
+        self.b.seal_block(body);
+        self.ro_vars.push((i, Type::I64));
+        let shape = *self.rng.pick(VecShape::ALL);
+        let x = self.vexpr(1);
+        let a = self.b.use_var(acc);
+        let op = if shape.is_float() {
+            *self.rng.pick(&[BinaryOp::Fadd, BinaryOp::Fmul, BinaryOp::Fmin, BinaryOp::Fmax])
+        } else {
+            *self.rng.pick(&[BinaryOp::Iadd, BinaryOp::Bxor, BinaryOp::Imul, BinaryOp::Umax, BinaryOp::Smin])
+        };
+        let y = self.b.vbinary(op, shape, a, x);
+        self.b.def_var(acc, y);
+        if self.rng.chance(1, 3) {
+            self.stmts(nest + 1);
+        }
+        self.ro_vars.pop();
+        if !self.b.is_filled() {
+            let iv = self.b.use_var(i);
+            let one = self.b.iconst(Type::I64, 1);
+            let next = self.b.iadd(iv, one);
+            self.b.def_var(i, next);
+            self.b.jump(header, &[]);
+        }
+        self.b.seal_block(header);
+        self.b.switch_to_block(exit);
+        self.b.seal_block(exit);
+    }
+
     fn slot_addr(&mut self, bytes: u32) -> (Value, i32, StackSlot, u32) {
         let (s, size) = *self.rng.pick(&self.slots.clone());
         let nslots = (size / bytes).max(1);

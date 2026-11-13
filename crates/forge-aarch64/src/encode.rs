@@ -587,6 +587,11 @@ pub fn enc_vec_rrr(op: VecOp3, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
     }
 }
 
+/// mla (`sub` = false) / mls vd.T, vn.T, vm.T (vd += / -= vn * vm)
+pub fn enc_mla(sub: bool, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E20_9400 | ((sub as u32) << 29) | ((size as u32) << 22) | (rm << 16) | (rn << 5) | rd
+}
+
 /// tbx vd.16b, {vn.16b}, vm.16b
 pub fn enc_tbx(rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E00_1000 | (rm << 16) | (rn << 5) | rd

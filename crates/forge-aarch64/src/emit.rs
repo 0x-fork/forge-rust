@@ -303,6 +303,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VecInsElem { .. }
         | MInst::VecBsl { .. }
         | MInst::VecTbl2 { .. }
+        | MInst::VecMla { .. }
         | MInst::VecLoadConst { .. }
         | MInst::VecLane0 { .. }
         | MInst::StackAddr { .. }
@@ -984,8 +985,9 @@ impl Emitter<'_> {
         } else if (-256..256).contains(&off) {
             self.put(enc_ldst_simm9(base_word, rt, base, off as i32));
         } else {
-            if rt == 17 || base == 17 {
-                return err("internal: x17 used as data register in a large-offset access");
+            // (bit 26 set: rt is a SIMD&FP register, v17 does not clash.)
+            if (rt == 17 && base_word & (1 << 26) == 0) || base == 17 {
+                return err(format!("internal: x17 used as data register in a large-offset access (off {off})"));
             }
             materialize_const(17, off as u64, Size::X, |w| self.put(w));
             self.put(enc_ldst_reg(base_word, rt, base, 17, 3, false));
@@ -1134,6 +1136,23 @@ impl Emitter<'_> {
                 } else {
                     self.put(enc_vmov16b(d, m));
                     self.put(enc_bsl_family(1, d, a, b));
+                }
+            }
+            MInst::VecMla { sub, size, rd, acc, rn, rm } => {
+                let (d, a, n, m) = (h(rd), h(acc), h(rn), h(rm));
+                if d == a {
+                    self.put(enc_mla(sub, size, d, n, m));
+                } else if d == n || d == m {
+                    // rd holds a multiplicand: multiply first, then add.
+                    self.put(enc_vec_rrr(VecOp3::Mul, size, d, n, m));
+                    if sub {
+                        self.put(enc_vec_rrr(VecOp3::Sub, size, d, a, d));
+                    } else {
+                        self.put(enc_vec_rrr(VecOp3::Add, size, d, d, a));
+                    }
+                } else {
+                    self.put(enc_vmov16b(d, a));
+                    self.put(enc_mla(sub, size, d, n, m));
                 }
             }
             MInst::VecTbl2 { rd, a, b, ia, ib } => {

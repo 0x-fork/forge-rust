@@ -278,6 +278,9 @@ fn cases() -> Vec<(String, Vec<u32>)> {
             }
         }
         c("rev16 v1.16b, v2.16b", enc_vec_rr(VecOp2::Rev16, 0, 1, 2));
+        c("mla v1.16b, v2.16b, v3.16b", enc_mla(false, 0, 1, 2, 3));
+        c("mla v1.4s, v2.4s, v3.4s", enc_mla(false, 2, 1, 2, 3));
+        c("mls v1.8h, v2.8h, v31.8h", enc_mla(true, 1, 1, 2, 31));
         c("and v1.16b, v2.16b, v3.16b", enc_vec_rrr(O3::And, 0, 1, 2, 3));
         c("orr v1.16b, v2.16b, v3.16b", enc_vec_rrr(O3::Orr, 0, 1, 2, 3));
         c("eor v1.16b, v2.16b, v3.16b", enc_vec_rrr(O3::Eor, 0, 1, 2, 3));
