@@ -136,7 +136,9 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 InstData::Unary { op, ty, arg } => check_unary(op, t(arg), ty),
                 InstData::Binary { op, args } => {
                     let (a, bt) = (t(args[0]), t(args[1]));
-                    if a != bt {
+                    if a.is_vector() {
+                        Some(format!("{} on a vector", op.name()))
+                    } else if a != bt {
                         Some(format!("{} operands {a} and {bt} differ", op.name()))
                     } else if op.is_float() != a.is_float() {
                         Some(format!("{} on {a}", op.name()))
@@ -155,8 +157,10 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 InstData::Fcmp { args, .. } => {
                     (t(args[0]) != t(args[1]) || !t(args[0]).is_float()).then(|| "fcmp operand types".into())
                 }
-                InstData::Select { cond, args } => (t(args[0]) != t(args[1]) || !t(cond).is_int())
-                    .then(|| "select operand types".into()),
+                InstData::Select { cond, args } => {
+                    (t(args[0]) != t(args[1]) || !t(cond).is_int() || t(args[0]).is_vector())
+                        .then(|| "select operand types".into())
+                }
                 InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
                     (t(addr) != Type::PTR).then(|| "address is not a pointer".into())
                 }
@@ -246,7 +250,10 @@ fn check_unary(op: UnaryOp, from: Type, to: Type) -> Option<String> {
         FToSSat | FToUSat => from.is_float() && to.is_int(),
         FPromote => from == Type::F32 && to == Type::F64,
         FDemote => from == Type::F64 && to == Type::F32,
-        Bitcast => from.bits() == to.bits() && from.is_float() != to.is_float(),
+        Bitcast => {
+            from.bits() == to.bits()
+                && (from.is_float() != to.is_float() || (from.is_vector() && to == Type::I128) || (to.is_vector() && from == Type::I128))
+        }
         NonNull => from.is_int() && from == to,
     };
     (!ok).then(|| format!("{} from {from} to {to} is invalid", op.name()))

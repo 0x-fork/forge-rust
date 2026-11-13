@@ -252,6 +252,9 @@ impl<'a> Lower<'a> {
             if v.ty == Type::I128 {
                 return unsupported("i128 values must be legalized before instruction selection");
             }
+            if v.ty == Type::V128 {
+                return unsupported("v128 values are not supported by the AArch64 backend yet");
+            }
         }
 
         self.plan_constant_hoisting();
@@ -1252,7 +1255,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::I64 => LoadOp::X64,
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
-        Type::I128 => unreachable!(),
+        Type::I128 | Type::V128 => unreachable!(),
     }
 }
 
@@ -1264,6 +1267,6 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::I64 => StoreOp::X64,
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
-        Type::I128 => unreachable!(),
+        Type::I128 | Type::V128 => unreachable!(),
     }
 }

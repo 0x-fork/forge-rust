@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Scalar value types. Pointers are plain integers of the target pointer width
+/// Value types. Pointers are plain integers of the target pointer width
 /// (`I64` on every currently supported target).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -12,6 +12,11 @@ pub enum Type {
     I128,
     F32,
     F64,
+    /// 128 opaque bits held in a SIMD register (q register on AArch64). Only
+    /// moved around: load/store, block params, call args/returns and
+    /// `bitcast` to/from `i128`. Used for 16-byte SIMD vectors at ABI
+    /// boundaries; lane operations happen in memory.
+    V128,
 }
 
 impl Type {
@@ -24,7 +29,7 @@ impl Type {
             Type::I16 => 16,
             Type::I32 | Type::F32 => 32,
             Type::I64 | Type::F64 => 64,
-            Type::I128 => 128,
+            Type::I128 | Type::V128 => 128,
         }
     }
     #[inline]
@@ -33,7 +38,16 @@ impl Type {
     }
     #[inline]
     pub fn is_int(self) -> bool {
-        !self.is_float()
+        matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128)
+    }
+    #[inline]
+    pub fn is_vector(self) -> bool {
+        self == Type::V128
+    }
+    /// Lives in the floating-point/SIMD register file.
+    #[inline]
+    pub fn uses_fp_regs(self) -> bool {
+        self.is_float() || self.is_vector()
     }
     #[inline]
     pub fn is_float(self) -> bool {
@@ -61,6 +75,7 @@ impl Type {
         match self {
             Type::F32 => Type::I32,
             Type::F64 => Type::I64,
+            Type::V128 => Type::I128,
             t => t,
         }
     }
@@ -78,6 +93,7 @@ impl Type {
             Type::I128 => "i128",
             Type::F32 => "f32",
             Type::F64 => "f64",
+            Type::V128 => "v128",
         }
     }
     pub fn from_name(s: &str) -> Option<Type> {
@@ -89,6 +105,7 @@ impl Type {
             "i128" => Type::I128,
             "f32" => Type::F32,
             "f64" => Type::F64,
+            "v128" => Type::V128,
             _ => return None,
         })
     }
