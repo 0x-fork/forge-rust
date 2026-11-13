@@ -720,8 +720,8 @@ fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, _bb: BasicBlock, 
             fx.bcx.seal_block(tmp_block);
             crate::abi::codegen_return(fx);
         }
-        TerminatorKind::InlineAsm { .. } => {
-            fx.tcx.dcx().span_fatal(source_info.span, "inline assembly is not supported by rustc_codegen_forge yet");
+        TerminatorKind::InlineAsm { template, operands, targets, .. } => {
+            codegen_inline_asm(fx, source_info.span, template, operands, targets);
         }
         TerminatorKind::UnwindTerminate(reason) => {
             codegen_panic_inner(fx, reason.lang_item(), &[], source_info.span);
@@ -1379,4 +1379,79 @@ pub(crate) fn spanned_args<'a, 'tcx>(args: &'a [Spanned<Operand<'tcx>>]) -> impl
 #[allow(dead_code)]
 pub(crate) fn is_virtual(instance: Instance<'_>) -> bool {
     matches!(instance.def, InstanceKind::Virtual(..))
+}
+
+
+/// Inline assembly. Supported: templates with no instructions (only
+/// comments/whitespace, e.g. `asm!("/*{0}*/", inout(reg) x)` used as an
+/// optimization barrier) and a few no-operand hints/barriers. The asm does
+/// nothing, so `inout` operands keep their input value.
+fn codegen_inline_asm<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    span: Span,
+    template: &[rustc_ast::InlineAsmTemplatePiece],
+    operands: &[InlineAsmOperand<'tcx>],
+    targets: &[BasicBlock],
+) {
+    use rustc_ast::InlineAsmTemplatePiece;
+    let mut text = String::new();
+    for piece in template {
+        match piece {
+            InlineAsmTemplatePiece::String(s) => text.push_str(s),
+            InlineAsmTemplatePiece::Placeholder { .. } => text.push_str("{}"),
+        }
+    }
+    // Strip comments and whitespace.
+    let mut code = String::new();
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.find("*/").map_or("", |e| &r[e + 2..]);
+        } else if rest.starts_with("//") {
+            rest = rest.find('\n').map_or("", |e| &rest[e..]);
+        } else {
+            let c = rest.chars().next().unwrap();
+            if !c.is_whitespace() && c != ';' {
+                code.push(c);
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    let code = code.to_ascii_lowercase();
+    match code.as_str() {
+        "" | "nop" | "yield" => {}
+        "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" => fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst),
+        _ => fx.tcx.dcx().span_fatal(
+            span,
+            format!("inline assembly is not supported by rustc_codegen_forge yet (template: `{}`)", text.trim()),
+        ),
+    }
+    for op in operands {
+        match op {
+            InlineAsmOperand::InOut { in_value, out_place: Some(place), .. } => {
+                let v = codegen_operand(fx, in_value);
+                let p = codegen_place(fx, *place);
+                p.write_cvalue(fx, v);
+            }
+            InlineAsmOperand::In { value, .. } => {
+                codegen_operand(fx, value);
+            }
+            InlineAsmOperand::Out { place: None, .. }
+            | InlineAsmOperand::InOut { out_place: None, .. }
+            | InlineAsmOperand::Const { .. }
+            | InlineAsmOperand::SymFn { .. }
+            | InlineAsmOperand::SymStatic { .. } => {}
+            InlineAsmOperand::Out { place: Some(_), .. } | InlineAsmOperand::Label { .. } => fx.tcx.dcx().span_fatal(
+                span,
+                "inline assembly with outputs or labels is not supported by rustc_codegen_forge yet",
+            ),
+        }
+    }
+    match targets.first() {
+        Some(&t) => {
+            let b = fx.get_block(t);
+            fx.bcx.jump(b, &[]);
+        }
+        None => fx.bcx.trap(1),
+    }
 }
