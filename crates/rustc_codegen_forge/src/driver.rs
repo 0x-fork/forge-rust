@@ -5,15 +5,20 @@
 //! on a worker thread: Forge optimizes and compiles the IR module to an object
 //! file. CGUs are pipelined, so lowering of CGU N+1 overlaps with machine code
 //! generation of CGU N.
+//!
+//! Optimized builds with several CGUs go through rustc's "local ThinLTO"
+//! hooks instead (see `crate_wide_opt`): each lowered CGU is handed back
+//! unoptimized, `run_thin_lto` links them into one Forge module, and that
+//! module is optimized and compiled with Forge's own per-function
+//! parallelism. Inlining then crosses CGU boundaries like LLVM's ThinLTO.
 
-use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use rustc_ast::expand::allocator::AllocatorMethod;
 use rustc_attr_ir::Linkage as RLinkage;
-use rustc_codegen_ssa::back::lto::ThinModule;
+use rustc_codegen_ssa::back::lto::{SerializedModule, ThinModule, ThinShared};
 use rustc_codegen_ssa::back::write::{
     CodegenContext, FatLtoInput, ModuleConfig, SharedEmitter, TargetMachineFactoryFn, ThinLtoInput,
 };
@@ -30,6 +35,24 @@ use rustc_session::{BorrowedIncrCompSession, Session};
 use rustc_span::Symbol;
 
 use crate::base::ModuleCx;
+
+/// Whether optimized multi-CGU builds link their CGUs into one module before
+/// optimizing (`FORGE_NO_CRATE_OPT=1` keeps CGUs separate). Incremental
+/// builds keep CGUs separate: rustc would need serialized modules.
+pub(crate) fn crate_wide_opt(incremental: bool) -> bool {
+    !incremental && !crate::env_flag("FORGE_NO_CRATE_OPT")
+}
+
+/// A lowered CGU handed to `run_thin_lto` (never serialized: rustc only
+/// writes these buffers to disk for incremental builds, where the crate-wide
+/// mode is off).
+pub(crate) struct ForgeBuffer(std::sync::Mutex<Option<ForgeModule>>);
+
+impl rustc_codegen_ssa::traits::ModuleBufferMethods for ForgeBuffer {
+    fn data(&self) -> &[u8] {
+        &[]
+    }
+}
 
 /// A lowered CGU waiting for machine code generation.
 pub(crate) struct ForgeModule {
@@ -190,9 +213,9 @@ impl ExtraBackendMethods for ForgeDriver {
 
 impl WriteBackendMethods for ForgeDriver {
     type Module = ForgeModule;
-    type ModuleBuffer = Infallible;
+    type ModuleBuffer = ForgeBuffer;
     type TargetMachine = ();
-    type ThinData = Infallible;
+    type ThinData = ();
 
     fn target_machine_factory(&self, _sess: &Session) -> TargetMachineFactoryFn<Self> {
         Arc::new(|_, _| ())
@@ -212,14 +235,40 @@ impl WriteBackendMethods for ForgeDriver {
 
     fn run_thin_lto(
         _cgcx: &CodegenContext,
-        _prof: &SelfProfilerRef,
+        prof: &SelfProfilerRef,
         _incr_comp_session: Option<&BorrowedIncrCompSession>,
-        _dcx: rustc_errors::DiagCtxtHandle<'_>,
+        dcx: rustc_errors::DiagCtxtHandle<'_>,
         _exported_symbols_for_lto: &[String],
         _each_linked_rlib_for_lto: &[PathBuf],
-        _modules: Vec<ThinLtoInput<Self>>,
+        modules: Vec<ThinLtoInput<Self>>,
     ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
-        unreachable!()
+        let _timer = prof.generic_activity("forge_link_cgus");
+        let t0 = Instant::now();
+        let mut names = Vec::new();
+        let mut parts = Vec::new();
+        let mut opts = None;
+        let mut dump_ir = false;
+        for input in modules {
+            let ThinLtoInput::Red { name, buffer: SerializedModule::Local(buf) } = input else {
+                dcx.fatal("rustc_codegen_forge: cached LTO modules are not supported");
+            };
+            let m = buf.0.into_inner().unwrap().expect("module taken twice");
+            opts.get_or_insert(m.opts);
+            dump_ir |= m.dump_ir;
+            names.push(name);
+            parts.push(m.module);
+        }
+        names.sort();
+        let module = crate::backend::ir::merge_modules(parts);
+        let mut opts = opts.expect("no modules");
+        opts.threads = 0;
+        if crate::env_flag("FORGE_TIME") {
+            eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());
+        }
+        let merged = ForgeBuffer(std::sync::Mutex::new(Some(ForgeModule { module, opts, dump_ir })));
+        let name = std::ffi::CString::new(names.swap_remove(0)).unwrap();
+        let shared = Arc::new(ThinShared { data: (), modules: vec![SerializedModule::Local(merged)], module_names: vec![name] });
+        (vec![ThinModule { shared, idx: 0 }], vec![])
     }
 
     fn optimize(
@@ -232,13 +281,17 @@ impl WriteBackendMethods for ForgeDriver {
     }
 
     fn optimize_and_codegen_thin(
-        _cgcx: &CodegenContext,
-        _prof: &SelfProfilerRef,
-        _shared_emitter: &SharedEmitter,
+        cgcx: &CodegenContext,
+        prof: &SelfProfilerRef,
+        shared_emitter: &SharedEmitter,
         _tm_factory: TargetMachineFactoryFn<Self>,
-        _thin: ThinModule<Self>,
+        thin: ThinModule<Self>,
     ) -> CompiledModule {
-        unreachable!()
+        let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
+        let SerializedModule::Local(buf) = &thin.shared.modules[thin.idx] else { unreachable!() };
+        let module = buf.0.lock().unwrap().take().expect("module taken twice");
+        emit_module(&cgcx.output_filenames, prof, module, ModuleKind::Regular, thin.name().to_owned())
+            .unwrap_or_else(|err| dcx.handle().fatal(err))
     }
 
     fn codegen(
@@ -253,7 +306,7 @@ impl WriteBackendMethods for ForgeDriver {
             .unwrap_or_else(|err| dcx.handle().fatal(err))
     }
 
-    fn serialize_module(_module: Self::Module, _is_thin: bool) -> Self::ModuleBuffer {
-        unreachable!()
+    fn serialize_module(module: Self::Module, _is_thin: bool) -> Self::ModuleBuffer {
+        ForgeBuffer(std::sync::Mutex::new(Some(module)))
     }
 }

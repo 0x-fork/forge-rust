@@ -1854,3 +1854,95 @@ block3:
     assert_not(body, "vconst");
     assert_has(&t, "splat.f64x2 v2");
 }
+
+/// `s == "abstract"` (str equality): a length check, then `memcmp` of
+/// `s.len()` bytes. Equality propagation makes the length constant and the
+/// memcmp becomes loads.
+const STR_EQ: &str = r#"
+data @kw local rodata align 1 = "abstract"
+data @s1 local rodata align 1 = "abstract"
+data @s2 local rodata align 1 = "abstracx"
+decl @memcmp(i64, i64, i64) -> i32 import
+func @eq(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v10 = symbol_addr @s1
+  v11 = symbol_addr @s2
+  v12 = iconst.i64 0
+  v13 = icmp eq v0, v12
+  v14 = select v13, v10, v11
+  v2 = iconst.i64 8
+  v3 = icmp ne v1, v2
+  brif v3, block2, block1
+block1:
+  v4 = symbol_addr @kw
+  v5 = call @memcmp(v14, v4, v1)
+  brif v5, block2, block4
+block4:
+  v7 = iconst.i8 1
+  jump block3(v7)
+block2:
+  v8 = iconst.i8 0
+  jump block3(v8)
+block3(v9: i8):
+  return v9
+}
+"#;
+
+#[test]
+fn str_eq_memcmp_is_expanded() {
+    use forge_interp::Val;
+    let runs = [
+        ("eq", vec![Val::u64(0), Val::u64(8)]),
+        ("eq", vec![Val::u64(1), Val::u64(8)]),
+        ("eq", vec![Val::u64(0), Val::u64(7)]),
+    ];
+    let m = opt(STR_EQ, OptLevel::O2, &runs);
+    let t = text(&m, "eq");
+    assert_not(&t, "memcmp");
+    assert_has(&t, "load.i64");
+}
+
+#[test]
+fn memcmp_with_ordering_use_is_kept() {
+    // `a.cmp(b)` needs memcmp's sign: no expansion.
+    let src = r#"
+data @s1 local rodata align 1 = "abc"
+data @s2 local rodata align 1 = "abd"
+decl @memcmp(i64, i64, i64) -> i32 import
+func @lt() -> i8 export {
+block0:
+  v0 = symbol_addr @s1
+  v1 = symbol_addr @s2
+  v2 = iconst.i64 3
+  v3 = call @memcmp(v0, v1, v2)
+  v4 = iconst.i32 0
+  v5 = icmp slt v3, v4
+  return v5
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("lt", vec![])]);
+    assert_has(&text(&m, "lt"), "memcmp");
+}
+
+#[test]
+fn eqprop_uses_switch_cases() {
+    // match tag { 3 => tag * 10, _ => 0 }  ->  case 3 returns 30.
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  switch v0, block2 [3: block1]
+block1:
+  v1 = iconst.i64 10
+  v2 = imul v0, v1
+  return v2
+block2:
+  v3 = iconst.i64 0
+  return v3
+}
+"#;
+    let m = passes(src, &["eqprop", "instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "imul");
+    assert_has(&t, "iconst.i64 30");
+    check_runs(src, &m, &[("f", vec![forge_interp::Val::u64(3)]), ("f", vec![forge_interp::Val::u64(4)])]);
+}

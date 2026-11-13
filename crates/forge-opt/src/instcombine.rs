@@ -31,6 +31,8 @@ struct Cx<'a> {
     f: &'a mut Function,
     out: &'a mut Vec<Inst>,
     decls: &'a ModuleDecls,
+    /// `memcmp` calls whose result is only compared with zero.
+    memcmp_eq: &'a [Inst],
 }
 
 impl Cx<'_> {
@@ -94,6 +96,7 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
     // leave no aliased operands behind).
     let mut replaced = false;
     let mut out: Vec<Inst> = Vec::new();
+    let memcmp_eq = memcmp_eq_only(f, decls);
     for b in order {
         let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
         out.clear();
@@ -105,7 +108,7 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
             let mut iters = 0;
             loop {
                 let act = {
-                    let mut c = Cx { f, out: &mut out, decls };
+                    let mut c = Cx { f, out: &mut out, decls, memcmp_eq: &memcmp_eq };
                     simplify(&mut c, inst)
                 };
                 match act {
@@ -260,6 +263,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             }
             Act::Keep
         }
+        InstData::Call { callee, args } => simplify_call(c, inst, callee, args),
         InstData::MemOp { kind, args: [dst, src, len] } => match c.ic(len) {
             Some(0) => Act::Delete,
             Some(n) if n <= MAX_MEMOP_INLINE => {
@@ -302,6 +306,95 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
         }
         _ => Act::Keep,
     }
+}
+
+/// `memcmp`/`bcmp` of a constant length up to this many bytes, whose result
+/// is only compared with zero, becomes loads + xor/or.
+const MAX_MEMCMP_INLINE: u128 = 32;
+
+fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act {
+    let Some(d) = c.decls.funcs.get(callee.index()) else { return Act::Keep };
+    let is_bcmp = d.name == "bcmp";
+    if !(is_bcmp || d.name == "memcmp") || d.linkage != Linkage::Import || c.f.num_results(inst) != 1 {
+        return Act::Keep;
+    }
+    let &[a, b, len] = c.f.list(args) else { return Act::Keep };
+    let Some(n) = c.ic(len) else { return Act::Keep };
+    if n > MAX_MEMCMP_INLINE {
+        return Act::Keep;
+    }
+    let r = c.f.first_result(inst);
+    let rty = c.ty(r);
+    if n == 0 {
+        return c.konst(rty, 0).map_or(Act::Keep, Act::Replace);
+    }
+    // memcmp's sign carries the ordering: only expand when every use asks
+    // for (in)equality.
+    if !is_bcmp && !c.memcmp_eq.contains(&inst) {
+        return Act::Keep;
+    }
+    let n = n as u32;
+    let size = [8u32, 4, 2, 1].into_iter().find(|&s| s <= n).unwrap();
+    let ty = Type::int(size * 8).unwrap();
+    // Chunks of `size` bytes; the last one may overlap the previous.
+    let mut offs: smallvec::SmallVec<[i32; 4]> = (0..n / size).map(|k| (k * size) as i32).collect();
+    if n % size != 0 {
+        offs.push((n - size) as i32);
+    }
+    let fl = MemFlags::default();
+    let mut acc = None;
+    for off in offs {
+        let la = c.ins(InstData::Load { ty, flags: fl, addr: a, offset: off }, ty);
+        let lb = c.ins(InstData::Load { ty, flags: fl, addr: b, offset: off }, ty);
+        let x = c.bin(BinaryOp::Bxor, la, lb);
+        acc = Some(match acc {
+            None => x,
+            Some(p) => c.bin(BinaryOp::Bor, p, x),
+        });
+    }
+    let zero = c.konst(ty, 0).unwrap();
+    let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [acc.unwrap(), zero] }, Type::I8);
+    let v = if rty == Type::I8 { ne } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty: rty, arg: ne }, rty) };
+    Act::Replace(v)
+}
+
+/// `memcmp` calls (by any length) whose result is only used by `icmp eq/ne`
+/// against zero or as a branch condition. Computed before combining: blocks are detached while
+/// they are rewritten, so uses can't be scanned from inside `simplify`.
+fn memcmp_eq_only(f: &Function, decls: &ModuleDecls) -> Vec<Inst> {
+    let is_memcmp = |i: Inst| match f.inst(i) {
+        InstData::Call { callee, .. } => decls.funcs.get(callee.index()).is_some_and(|d| d.name == "memcmp"),
+        _ => false,
+    };
+    let mut calls: Vec<(Value, Inst, bool)> =
+        f.layout_insts().filter(|&(_, i)| is_memcmp(i) && f.num_results(i) == 1).map(|(_, i)| (f.first_result(i), i, true)).collect();
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let is_zero = |v: Value| iconst_of(f, v).is_some_and(|(_, k)| k == 0);
+    for (_, i) in f.layout_insts() {
+        let ok_use = match *f.inst(i) {
+            InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] } => {
+                if is_zero(y) { Some(f.resolve(x)) } else if is_zero(x) { Some(f.resolve(y)) } else { None }
+            }
+            // Branch on truthiness (`brif (icmp ne r, 0)` is folded to this).
+            InstData::Brif { cond, then_dest, else_dest } => {
+                let c = f.resolve(cond);
+                let in_args = [then_dest, else_dest].iter().any(|d| f.list(d.args).iter().any(|&a| f.resolve(a) == c));
+                (!in_args).then_some(c)
+            }
+            _ => None,
+        };
+        f.for_each_arg(i, |v| {
+            let v = f.resolve(v);
+            if Some(v) != ok_use {
+                for c in calls.iter_mut().filter(|c| c.0 == v) {
+                    c.2 = false;
+                }
+            }
+        });
+    }
+    calls.into_iter().filter(|c| c.2).map(|c| c.1).collect()
 }
 
 /// Constant-length memory operations up to this size become loads/stores.

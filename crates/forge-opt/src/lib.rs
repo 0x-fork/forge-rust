@@ -11,7 +11,8 @@
 //! * `FORGE_VERIFY_EACH_PASS=1`: run the verifier after every pass and panic
 //!   naming the offending pass.
 //! * `FORGE_OPT_DISABLE=pass1,pass2`: skip passes (bisecting miscompiles).
-//! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass.
+//! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass
+//!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
 //! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
 //! * `FORGE_VECTORIZE=0`: keep `loop_vectorize` and `slp` out of the pipelines.
 
@@ -21,6 +22,7 @@ pub mod compact;
 pub mod cse;
 pub mod dce;
 pub mod dse;
+pub mod eqprop;
 pub mod fold;
 pub mod ifconv;
 pub mod inline;
@@ -80,6 +82,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "licm", run: licm::run },
     Pass { name: "ifconv", run: ifconv::run },
     Pass { name: "jump_thread", run: thread::run },
+    Pass { name: "eqprop", run: eqprop::run },
     Pass { name: "unroll", run: unroll::run },
     Pass { name: "loop_vectorize", run: vectorize::run },
     Pass { name: "slp", run: slp::run },
@@ -116,7 +119,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O0 => &[],
         OptLevel::O1 => &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"],
         OptLevel::O2 | OptLevel::O3 => {
-            &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "jump_thread", "cfg_simplify", "compact"]
+            &["cfg_simplify", "sroa", "instcombine", "cse", "eqprop", "dce", "jump_thread", "cfg_simplify", "compact"]
         }
     }
 }
@@ -176,9 +179,17 @@ pub(crate) struct Options {
     pub verify_each: bool,
     pub disabled: Vec<String>,
     pub print_after: Option<String>,
+    /// Only print functions whose name contains this (`FORGE_PRINT_FUNC`).
+    pub print_func: Option<String>,
     pub time: bool,
     /// Run the vectorizers in the pipelines (default; `FORGE_VECTORIZE=0` disables).
     pub vectorize: bool,
+}
+
+impl Options {
+    pub(crate) fn prints(&self, func: &str) -> bool {
+        self.print_func.as_deref().is_none_or(|p| func.contains(p))
+    }
 }
 
 pub(crate) fn options() -> &'static Options {
@@ -191,6 +202,7 @@ pub(crate) fn options() -> &'static Options {
                 .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
                 .unwrap_or_default(),
             print_after: env("FORGE_PRINT_AFTER"),
+            print_func: env("FORGE_PRINT_FUNC"),
             time: env("FORGE_OPT_TIME").is_some_and(|s| s != "0"),
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
         }
@@ -215,7 +227,7 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
         PASS_NANOS[idx].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         PASS_RUNS[idx].fetch_add(1, Ordering::Relaxed);
     }
-    if opts.print_after.as_deref().is_some_and(|p| p == name || p == "all") {
+    if opts.print_after.as_deref().is_some_and(|p| p == name || p == "all") && opts.prints(&func.name) {
         eprintln!("; after {name}\n{}", forge_ir::print::function_to_string(func, Some(cx.decls)));
     }
     if opts.verify_each {

@@ -77,7 +77,7 @@ impl CodegenBackend for ForgeCodegenBackend {
             global_backend_features: vec![],
             replaced_intrinsics: vec![],
             fallback_intrinsics: vec![sym::type_id_eq],
-            thin_lto_supported: false,
+            thin_lto_supported: driver::crate_wide_opt(sess.opts.incremental.is_some()),
         }
     }
 

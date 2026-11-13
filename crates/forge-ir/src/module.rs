@@ -202,7 +202,11 @@ impl ModuleDecls {
     }
     /// Anonymous private data object with a unique name.
     pub fn anon_data(&mut self, kind: DataKind, align: u32, bytes: Vec<u8>, relocs: Vec<DataReloc>) -> DataId {
-        let name = format!("__forge_anon.{}", self.datas.len());
+        // Merged modules may already hold any `__forge_anon.N`.
+        let name = (self.datas.len()..)
+            .map(|n| format!("__forge_anon.{n}"))
+            .find(|n| !self.data_names.contains_key(n))
+            .unwrap();
         let id = self.declare_data(&name, Linkage::Local, kind);
         self.define_data(id, align, bytes, relocs);
         id
@@ -249,4 +253,165 @@ impl Module {
     pub fn defined_funcs(&self) -> impl Iterator<Item = (FuncId, &Function)> {
         self.bodies.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (FuncId::new(i), b)))
     }
+}
+
+impl ModuleDecls {
+    /// Renames a declaration (references are by id, so they stay valid).
+    fn rename_func(&mut self, id: FuncId, name: String) {
+        let old = std::mem::replace(&mut self.funcs[id.index()].name, name.clone());
+        self.func_names.remove(&old);
+        self.func_names.insert(name, id);
+    }
+    fn rename_data(&mut self, id: DataId, name: String) {
+        let old = std::mem::replace(&mut self.datas[id.index()].name, name.clone());
+        self.data_names.remove(&old);
+        self.data_names.insert(name, id);
+    }
+    fn fresh_name(&self, base: &str, is_func: bool) -> String {
+        (1..)
+            .map(|k| format!("{base}.m{k}"))
+            .find(|n| if is_func { !self.func_names.contains_key(n) } else { !self.data_names.contains_key(n) })
+            .unwrap()
+    }
+    fn push_func(&mut self, d: FuncDecl) -> FuncId {
+        let id = FuncId::new(self.funcs.len());
+        self.func_names.insert(d.name.clone(), id);
+        self.funcs.push(d);
+        id
+    }
+    fn push_data(&mut self, d: DataDecl) -> DataId {
+        let id = DataId::new(self.datas.len());
+        self.data_names.insert(d.name.clone(), id);
+        self.datas.push(d);
+        id
+    }
+}
+
+/// True for symbol names produced by rustc's mangler: two `local` copies with
+/// the same such name are copies of the same instance (e.g. an `#[inline]`
+/// function instantiated in several codegen units).
+fn is_mangled(name: &str) -> bool {
+    name.starts_with("_R") || name.starts_with("_ZN")
+}
+
+/// Links several modules into one, as the static linker would, so the
+/// optimizer sees every body of a crate at once.
+///
+/// * Symbols with the same name are unified: an import resolves to the
+///   definition from another module; duplicate `weak` definitions keep one.
+/// * `local` symbols never clash: copies of the same mangled function are
+///   deduplicated, anything else is renamed.
+pub fn merge_modules(mods: Vec<Module>) -> Module {
+    let mut out = Module::new();
+    for m in mods {
+        let Module { decls, mut bodies } = m;
+        bodies.resize_with(decls.funcs.len(), || None);
+        // Function declarations.
+        let mut fmap = Vec::with_capacity(decls.funcs.len());
+        let mut keep = vec![false; decls.funcs.len()];
+        for (i, d) in decls.funcs.iter().enumerate() {
+            let defined = bodies[i].is_some();
+            let id = match out.decls.func_by_name(&d.name) {
+                None => {
+                    keep[i] = defined;
+                    out.decls.push_func(d.clone())
+                }
+                Some(e) => {
+                    let ed = &out.decls.funcs[e.index()];
+                    let (el, edef) = (ed.linkage, out.bodies.get(e.index()).is_some_and(|b| b.is_some()));
+                    if d.linkage == Linkage::Local && el == Linkage::Local && is_mangled(&d.name) && defined && edef {
+                        e
+                    } else if d.linkage == Linkage::Local {
+                        let mut nd = d.clone();
+                        nd.name = out.decls.fresh_name(&d.name, true);
+                        keep[i] = defined;
+                        out.decls.push_func(nd)
+                    } else if el == Linkage::Local {
+                        // Move the earlier private symbol out of the way.
+                        let n = out.decls.fresh_name(&d.name, true);
+                        out.decls.rename_func(e, n);
+                        keep[i] = defined;
+                        out.decls.push_func(d.clone())
+                    } else if d.linkage == Linkage::Import {
+                        let ed = &mut out.decls.funcs[e.index()];
+                        ed.noreturn |= d.noreturn;
+                        ed.cold |= d.cold;
+                        e
+                    } else if el == Linkage::Import {
+                        let ed = &mut out.decls.funcs[e.index()];
+                        let (nr, cold) = (ed.noreturn, ed.cold);
+                        *ed = d.clone();
+                        ed.noreturn |= nr;
+                        ed.cold |= cold;
+                        keep[i] = defined;
+                        e
+                    } else {
+                        // Already defined (weak duplicate): keep the first.
+                        e
+                    }
+                }
+            };
+            fmap.push(id);
+        }
+        // Data declarations (contents are copied once all ids are known).
+        let mut dmap = Vec::with_capacity(decls.datas.len());
+        let mut keep_data = vec![false; decls.datas.len()];
+        for (i, d) in decls.datas.iter().enumerate() {
+            let defined = d.linkage != Linkage::Import;
+            let id = match out.decls.data_by_name(&d.name) {
+                None => {
+                    keep_data[i] = defined;
+                    out.decls.push_data(DataDecl { bytes: Vec::new(), relocs: Vec::new(), ..d.clone() })
+                }
+                Some(e) => {
+                    let el = out.decls.datas[e.index()].linkage;
+                    if d.linkage == Linkage::Local {
+                        keep_data[i] = true;
+                        let name = out.decls.fresh_name(&d.name, false);
+                        out.decls.push_data(DataDecl { name, bytes: Vec::new(), relocs: Vec::new(), ..d.clone() })
+                    } else if el == Linkage::Local {
+                        let n = out.decls.fresh_name(&d.name, false);
+                        out.decls.rename_data(e, n);
+                        keep_data[i] = defined;
+                        out.decls.push_data(DataDecl { bytes: Vec::new(), relocs: Vec::new(), ..d.clone() })
+                    } else if defined && el == Linkage::Import {
+                        let ed = &mut out.decls.datas[e.index()];
+                        ed.linkage = d.linkage;
+                        ed.kind = d.kind;
+                        keep_data[i] = true;
+                        e
+                    } else {
+                        e
+                    }
+                }
+            };
+            dmap.push(id);
+        }
+        let map_sym = |s: Symbol| match s {
+            Symbol::Func(f) => Symbol::Func(fmap[f.index()]),
+            Symbol::Data(d) => Symbol::Data(dmap[d.index()]),
+        };
+        for (i, d) in decls.datas.into_iter().enumerate() {
+            if keep_data[i] {
+                let relocs = d.relocs.iter().map(|r| DataReloc { target: map_sym(r.target), ..*r }).collect();
+                out.decls.define_data(dmap[i], d.align, d.bytes, relocs);
+            }
+        }
+        for (i, b) in bodies.into_iter().enumerate() {
+            let (true, Some(mut body)) = (keep[i], b) else { continue };
+            for inst in body.insts.iter_mut() {
+                match inst {
+                    crate::InstData::Call { callee, .. } => *callee = fmap[callee.index()],
+                    crate::InstData::SymbolAddr { sym, .. } => *sym = map_sym(*sym),
+                    crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
+                    _ => {}
+                }
+            }
+            body.name = out.decls.funcs[fmap[i].index()].name.clone();
+            out.define_func(fmap[i], body);
+        }
+    }
+    let n = out.decls.funcs.len();
+    out.bodies.resize_with(n, || None);
+    out
 }

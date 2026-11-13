@@ -223,7 +223,7 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         let t0 = Instant::now();
         let inlined = inline_into(&mut body, fid, decls, &info, &done, level);
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") {
+        if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") && crate::options().prints(&body.name) {
             eprintln!("; after inline\n{}", forge_ir::print::function_to_string(&body, Some(decls)));
         }
         let _ = inlined;

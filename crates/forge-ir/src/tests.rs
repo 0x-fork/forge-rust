@@ -129,3 +129,68 @@ block2:
     let f = m.defined_funcs().next().unwrap().1;
     assert!(f.insts.iter().any(|i| matches!(i, InstData::Iconst { ty: Type::I32, imm: 0xffff_ffff })));
 }
+
+#[test]
+fn merge_modules_links_like_a_linker() {
+    use crate::parse::parse_module;
+    let a = parse_module(
+        r#"
+decl @g(i64) -> i64 import
+data @k local rodata align 1 = "a"
+func @h(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @_Rdup(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @g(v0)
+  v2 = call @h(v1)
+  v3 = call @_Rdup(v2)
+  v4 = symbol_addr @k
+  return v3
+}
+"#,
+    )
+    .unwrap();
+    let b = parse_module(
+        r#"
+data @k local rodata align 1 = "b"
+func @h(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iadd v0, v1
+  return v2
+}
+func @_Rdup(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @g(i64) -> i64 hidden {
+block0(v0: i64):
+  v1 = call @h(v0)
+  v2 = call @_Rdup(v1)
+  v3 = symbol_addr @k
+  return v2
+}
+"#,
+    )
+    .unwrap();
+    let m = crate::merge_modules(vec![a, b]);
+    crate::verify::verify_module(&m).unwrap();
+    let defined: Vec<&str> = m.defined_funcs().map(|(id, _)| m.decls.func(id).name.as_str()).collect();
+    // One `g` (import resolved), two distinct `h`, one `_Rdup`.
+    assert_eq!(defined.iter().filter(|n| **n == "g").count(), 1, "{defined:?}");
+    assert_eq!(defined.iter().filter(|n| n.starts_with("h")).count(), 2, "{defined:?}");
+    assert_eq!(defined.iter().filter(|n| n.starts_with("_Rdup")).count(), 1, "{defined:?}");
+    assert_eq!(m.decls.func(m.decls.func_by_name("g").unwrap()).linkage, Linkage::Hidden);
+    assert_eq!(m.decls.datas.len(), 2);
+    let text = m.to_string();
+    // `g` calls its own module's `h` (the renamed one), `f` the first one.
+    let g = &text[text.find("func @g").unwrap()..];
+    assert!(g.contains("call @h.m1"), "{text}");
+    assert!(g.contains("symbol_addr @k.m1"), "{text}");
+}
