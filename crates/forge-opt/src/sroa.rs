@@ -545,15 +545,25 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
 
     // Zero values for reads of never-written bytes.
     let entry = dt.rpo[0];
-    let mut zero_of: [Option<Value>; 7] = [None; 7];
+    let mut zero_of: [Option<Value>; 8] = [None; 8];
     let mut entry_prefix: Vec<Inst> = Vec::new();
     let mut cur: Vec<Value> = Vec::with_capacity(nvars);
     for v in 0..nvars {
         let ty = var_ty[v];
         let slot = &mut zero_of[ty as usize];
         if slot.is_none() {
-            let (i, z) = make_const(f, ty, 0).unwrap();
-            entry_prefix.push(i);
+            let z = if ty.is_vector() {
+                // No vector constants in the IR: bitcast an i128 zero.
+                let (i, z) = make_const(f, Type::I128, 0).unwrap();
+                entry_prefix.push(i);
+                let (bi, bz) = make1(f, InstData::Unary { op: UnaryOp::Bitcast, ty, arg: z }, ty);
+                entry_prefix.push(bi);
+                bz
+            } else {
+                let (i, z) = make_const(f, ty, 0).unwrap();
+                entry_prefix.push(i);
+                z
+            };
             *slot = Some(z);
         }
         cur.push(slot.unwrap());
