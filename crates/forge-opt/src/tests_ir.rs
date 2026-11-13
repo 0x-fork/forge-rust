@@ -2006,3 +2006,39 @@ block0(v0: i32):
     assert_eq!(count(&t, "icmp"), 1, "{t}");
     assert_has(&t, "iconst.i32 5");
 }
+
+#[test]
+fn tuple_compare_with_covering_copy_is_if_converted() {
+    // (a.0, a.1) < (p.0, p.1) where `a` is then copied as a whole: the
+    // `a.1` / `p.1` loads may run early (p is a stack copy).
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 4
+block0(v0: i64, v1: i64):
+  v20 = stack_addr ss0
+  v21 = load.i64 notrap v1
+  store v21, v20
+  v2 = load.i32 notrap v0
+  v3 = load.i32 notrap v20
+  v4 = icmp eq v2, v3
+  brif v4, block1, block2
+block1:
+  v5 = load.i32 notrap v0+4
+  v6 = load.i32 notrap v20+4
+  v7 = icmp ult v5, v6
+  jump block3(v7)
+block2:
+  v8 = icmp ult v2, v3
+  jump block3(v8)
+block3(v9: i8):
+  v10 = load.i64 v0
+  v11 = uext.i64 v9
+  v12 = iadd v10, v11
+  return v12
+}
+"#;
+    let m = passes(src, &["ifconv", "dce", "cfg_simplify"]);
+    let t = text(&m, "f");
+    assert_not(&t, "brif");
+    assert_has(&t, "select");
+}

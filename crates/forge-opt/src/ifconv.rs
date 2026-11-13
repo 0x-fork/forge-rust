@@ -33,13 +33,59 @@ fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<BlockC
         return None;
     }
     let (&last, body) = insts.split_last()?;
-    if !body.iter().all(|&i| f.inst(i).is_pure()) {
+    let InstData::Jump { dest } = *f.inst(last) else { return None };
+    if dest.block == b || dest.block == h {
         return None;
     }
-    match *f.inst(last) {
-        InstData::Jump { dest } if dest.block != b && dest.block != h => Some(dest),
-        _ => None,
+    if !body.iter().all(|&i| f.inst(i).is_pure() || covered_load(f, i, dest.block)) {
+        return None;
     }
+    Some(dest)
+}
+
+/// A load that may run early: the join block loads a range covering it
+/// before any side effect, so if it could fault the program faults anyway
+/// (e.g. `(a.0, a.1) < (b.0, b.1)` on slice elements that are then copied
+/// as a whole).
+fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
+    use crate::alias::{Base, decompose};
+    let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
+    if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
+        return false;
+    }
+    let (b1, o1) = decompose(f, addr, offset as i64);
+    if matches!(b1, Base::Unknown) {
+        return false;
+    }
+    let s1 = ty.bytes() as i64;
+    // In-bounds loads from this function's stack slots cannot fault.
+    if let Base::Slot(s) = b1 {
+        return o1 >= 0 && o1 + s1 <= f.slots[s.index()].size as i64;
+    }
+    // Follow unconditional jumps from the join (inlined comparators end in
+    // a block that jumps on to the code using the result).
+    let mut blk = join;
+    for _ in 0..4 {
+        let insts = f.block_insts(blk);
+        let Some((&last, body)) = insts.split_last() else { return false };
+        for &j in body {
+            match *f.inst(j) {
+                InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
+                    let (b2, o2) = decompose(f, a2, off2 as i64);
+                    if b2 == b1 && o2 <= o1 && o1 + s1 <= o2 + t2.bytes() as i64 {
+                        return true;
+                    }
+                }
+                ref d if d.is_pure() => {}
+                _ => return false,
+            }
+        }
+        match *f.inst(last) {
+            InstData::Jump { dest } if dest.block != blk => blk = dest.block,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// `select` is not defined on `v128` values: such diamonds stay branches.
