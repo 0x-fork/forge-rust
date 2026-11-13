@@ -63,7 +63,7 @@ linker is the largest remaining fixed cost.
 | fannkuch | 1.09–1.13× |
 | sieve | 1.10–1.16× |
 | strings | 1.19–1.20× |
-| sort | 1.26–1.29× |
+| sort | 1.19–1.26× (pivot hoisted via readonly `&T` args) |
 | **geometric mean** | **≈1.07×** |
 
 Ranges are two runs, each best of 3–5.
@@ -98,10 +98,15 @@ from 1.63× to ~1.22× (cycles) with four changes, measured one by one:
 | crate-wide optimization (CGUs linked into one module, so inlining crosses them like LLVM's local ThinLTO) | 1.42× |
 | `memcmp` of a constant length → loads; equality propagation (`len == 8` makes `memcmp(.., len)` constant) | 1.29× |
 | tail calls (`b` instead of `bl` + `ret`: 236 → 1242 in syn) | 1.24× |
+| niche-discriminant compare folds, `branch_dup`, if-conversion of covered loads, readonly `&T` arguments | ~1.22× (−2% instructions) |
 
-What remains is spread out: Forge still executes ~23% more instructions
-(enum discriminant decoding, the proc-macro2 lexer, `Vec<TokenTree>`
-clone). More inlining does not help (thresholds 200 and 400 are slower).
+What remains is spread out: Forge still executes ~21% more instructions.
+The largest structural item is register allocation: Forge emits 8× more
+stack stores than LLVM (spills are stored right after the definition,
+even when only a rare path reloads them). More inlining does not help
+(thresholds 200 and 400 are slower). The sort benchmarks would also
+benefit from `noalias` on `&mut` arguments (stores into a scratch buffer
+currently block hoisting loads from the slice).
 
 ## Reproduce
 
