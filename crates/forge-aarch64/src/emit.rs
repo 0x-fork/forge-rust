@@ -18,7 +18,9 @@
 //! Leaf functions that need no stack and no callee-saved registers get no
 //! frame at all.
 
-use forge_codegen::regalloc::{INST_IS_MOVE as INST_IS_MOVE_FLAG, NO_CLOBBER as NO_CLOBBER_ID};
+use forge_codegen::regalloc::{
+    INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
+};
 use forge_codegen::{
     CodegenError, CompiledFunction, Loc, Operand, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
     RelocKind, RelocTarget, UnwindInfo,
@@ -74,6 +76,10 @@ pub struct EmitCtx {
     scratch_u32: Vec<u32>,
     scratch_bool: Vec<bool>,
     live_blocks: Vec<usize>,
+    /// Literal pool of 128-bit constants (appended after the code).
+    pool: Vec<u128>,
+    /// (offset of the `ldr q` literal, pool index)
+    pool_fix: Vec<(u32, u32)>,
 }
 
 struct Frame {
@@ -102,6 +108,11 @@ struct Emitter<'a> {
     slot_off: &'a [u32],
     long_branches: bool,
     num_insts: u32,
+    pool: &'a mut Vec<u128>,
+    pool_fix: &'a mut Vec<(u32, u32)>,
+    /// Build 128-bit constants from GPRs instead of the literal pool (the
+    /// pool would be out of `ldr` literal range).
+    no_pool: bool,
 }
 
 type R<T> = Result<T, CodegenError>;
@@ -152,10 +163,13 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
     let frame = layout_frame(lc, ec, f);
     compute_forwarding(lc, ec);
     let mut long = false;
+    let mut no_pool = false;
     loop {
         ec.code.clear();
         ec.fixups.clear();
         ec.relocs.clear();
+        ec.pool.clear();
+        ec.pool_fix.clear();
         ec.label_off.clear();
         ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
         let slot_off = std::mem::take(&mut ec.slot_off);
@@ -172,6 +186,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             slot_off: &slot_off,
             long_branches: long,
             num_insts: 0,
+            pool: &mut ec.pool,
+            pool_fix: &mut ec.pool_fix,
+            no_pool,
         };
         let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
         let num_insts = em.num_insts;
@@ -198,12 +215,41 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                 }
             }
         }
+        if ok && !ec.pool.is_empty() {
+            // Literal pool: 16-byte aligned after the code (never executed:
+            // the code ends with a return or a branch).
+            while ec.code.len() % 16 != 0 {
+                ec.code.extend_from_slice(&0u32.to_le_bytes());
+            }
+            let base = ec.code.len() as i64;
+            for c in ec.pool.iter() {
+                ec.code.extend_from_slice(&c.to_le_bytes());
+            }
+            for &(at, idx) in ec.pool_fix.iter() {
+                let at = at as usize;
+                let word = u32::from_le_bytes(ec.code[at..at + 4].try_into().unwrap());
+                match patch_literal(word, base + 16 * idx as i64 - at as i64) {
+                    Some(w) => ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes()),
+                    None => {
+                        if no_pool {
+                            return err("literal pool out of range");
+                        }
+                        no_pool = true;
+                        break;
+                    }
+                }
+            }
+            if no_pool && !ec.pool.is_empty() {
+                continue;
+            }
+        }
         if ok {
             let unwind = compact_unwind(&frame);
+            let align = if ec.pool.is_empty() { 4 } else { 16 };
             return Ok(CompiledFunction {
                 code: std::mem::take(&mut ec.code),
                 relocs: ec.relocs.clone(),
-                align: 4,
+                align,
                 unwind,
                 num_insts,
             });
@@ -245,6 +291,20 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::FCopysign { .. }
         | MInst::VecCnt { .. }
         | MInst::VecAddv { .. }
+        | MInst::VecRRR { .. }
+        | MInst::VecRR { .. }
+        | MInst::VecReduce { .. }
+        | MInst::VecShiftImm { .. }
+        | MInst::VecExt { .. }
+        | MInst::VecDupGpr { .. }
+        | MInst::VecDupElem { .. }
+        | MInst::VecUmov { .. }
+        | MInst::VecInsGpr { .. }
+        | MInst::VecInsElem { .. }
+        | MInst::VecBsl { .. }
+        | MInst::VecTbl2 { .. }
+        | MInst::VecLoadConst { .. }
+        | MInst::VecLane0 { .. }
         | MInst::StackAddr { .. }
         | MInst::SymbolAddr { .. } => true,
         _ => false,
@@ -356,7 +416,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     ec.remat_def.clear();
     ec.remat_def.resize(nv, NONE);
     for (i, mi) in lc.insts.iter().enumerate() {
-        if let MInst::LoadConst { rd, .. } | MInst::FpuLoadConst { rd, .. } = *mi
+        if let MInst::LoadConst { rd, .. } | MInst::FpuLoadConst { rd, .. } | MInst::VecLoadConst { rd, .. } = *mi
             && let Some(v) = rd.as_vreg()
         {
             ra.remat[v.index()] = true;
@@ -379,7 +439,13 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
             let op_start = ra.operands.len() as u32;
             let mi = &mut lc.insts[i as usize];
             mi.visit_operands(&infos, &mut |r, k| ra.operands.push(Operand::new(*r, k)));
-            let flags = if mi.is_move() { INST_IS_MOVE_FLAG } else { 0 };
+            let flags = if mi.is_move() {
+                INST_IS_MOVE_FLAG
+            } else if mi.wants_reuse() {
+                INST_REUSE_HINT_FLAG
+            } else {
+                0
+            };
             let clobber = match mi.clobbers(&infos) {
                 Some(s) => ra.add_clobber_set(s),
                 None => NO_CLOBBER_ID,
@@ -766,6 +832,7 @@ impl Emitter<'_> {
                 let off = self.spill_off(s);
                 self.load(LoadOp::Q128, hw(b), 31, off)?;
             }
+            (Loc::Remat(v), to) => self.remat(v, to)?,
             (Loc::Stack(s), Loc::Stack(t)) => {
                 // Two 8-byte halves through x17 (x16 may hold the 64-bit
                 // scratch value of the same parallel move).
@@ -793,6 +860,21 @@ impl Emitter<'_> {
             return err("internal: rematerialization of a non-constant");
         }
         let (bits, is_float, sz) = match self.insts[di as usize] {
+            MInst::VecLoadConst { bits, .. } => {
+                let b = bits[0] as u128 | (bits[1] as u128) << 64;
+                match to {
+                    Loc::Reg(p) if is_fpr(p) => self.vec_const(hw(p), b),
+                    Loc::Stack(s) => {
+                        for k in 0..2 {
+                            materialize_const(17, bits[k], Size::X, |w| self.put(w));
+                            let off = self.spill_off(s) + 8 * k as i64;
+                            self.store(StoreOp::X64, 17, 31, off)?;
+                        }
+                    }
+                    _ => return err(format!("internal: vector constant rematerialized into {to:?}")),
+                }
+                return Ok(());
+            }
             MInst::LoadConst { sz, value, .. } => (value, false, sz),
             MInst::FpuLoadConst { sz, bits, .. } => {
                 (if sz == FSize::S { bits & 0xffff_ffff } else { bits }, true, if sz == FSize::S { Size::W } else { Size::X })
@@ -822,6 +904,60 @@ impl Emitter<'_> {
         }
         let _ = is_float;
         Ok(())
+    }
+
+    /// Materializes a 128-bit constant into vector register `rd` (may use x16).
+    fn vec_const(&mut self, rd: u32, bits: u128) {
+        if let Some((op, cmode, imm)) = vec_modimm(bits) {
+            self.put(enc_vec_modimm(rd, op, cmode, imm));
+            return;
+        }
+        // Sign-bit patterns: fneg of an immediate (e.g. 0x8000... = -0.0).
+        let s64 = 1u128 << 63 | 1u128 << 127;
+        let s32 = 0x8000_0000_8000_0000_8000_0000_8000_0000u128;
+        for (size, sign) in [(3u8, s64), (2, s32)] {
+            if let Some((op, cmode, imm)) = vec_modimm(bits ^ sign) {
+                self.put(enc_vec_modimm(rd, op, cmode, imm));
+                self.put(enc_vec_rr(VecOp2::Fneg, size, rd, rd));
+                return;
+            }
+        }
+        // Splat of a lane value that one mov(z/n) or orr materializes.
+        for size in [1u8, 2, 3] {
+            let lb = 8u32 << size;
+            let m = u128::MAX >> (128 - lb);
+            let e = bits & m;
+            let splat = (0..128 / lb).fold(0u128, |a, i| a | e << (i * lb));
+            if splat == bits {
+                let sz = if size == 3 { Size::X } else { Size::W };
+                if const_cost(e as u64, sz) <= 1 {
+                    materialize_const(16, e as u64, sz, |w| self.put(w));
+                    self.put(enc_dup_gpr(size, rd, 16));
+                    return;
+                }
+            }
+        }
+        if !self.no_pool {
+            let idx = match self.pool.iter().position(|&c| c == bits) {
+                Some(i) => i,
+                None => {
+                    self.pool.push(bits);
+                    self.pool.len() - 1
+                }
+            };
+            self.pool_fix.push((self.pos(), idx as u32));
+            self.put(enc_ldr_q_literal(rd, 0));
+            return;
+        }
+        let (lo, hi) = (bits as u64, (bits >> 64) as u64);
+        materialize_const(16, lo, Size::X, |w| self.put(w));
+        if lo == hi {
+            self.put(enc_dup_gpr(3, rd, 16));
+        } else {
+            self.put(enc_mov_to_fpu(FSize::D, rd, 16));
+            materialize_const(16, hi, Size::X, |w| self.put(w));
+            self.put(enc_ins_d1(rd, 16));
+        }
     }
 
     /// Copies between physical registers of any class (64 bits).
@@ -962,6 +1098,55 @@ impl Emitter<'_> {
                 self.put(enc_bsl8b(d, h(rm), h(rn)));
             }
             MInst::VecCnt { rd, rn } => self.put(enc_cnt8b(h(rd), h(rn))),
+            MInst::VecRRR { op, size, rd, rn, rm } => self.put(enc_vec_rrr(op, size, h(rd), h(rn), h(rm))),
+            MInst::VecRR { op, size, rd, rn } => self.put(enc_vec_rr(op, size, h(rd), h(rn))),
+            MInst::VecReduce { op, size, rd, rn } => self.put(enc_vec_reduce(op, size, h(rd), h(rn))),
+            MInst::VecShiftImm { op, size, rd, rn, amt } => self.put(enc_vec_shift_imm(op, size, h(rd), h(rn), amt)),
+            MInst::VecExt { rd, rn, rm, imm } => self.put(enc_vec_ext(h(rd), h(rn), h(rm), imm)),
+            MInst::VecDupGpr { size, rd, rn } => self.put(enc_dup_gpr(size, h(rd), h(rn))),
+            MInst::VecDupElem { size, rd, rn, lane, scalar } => self.put(enc_dup_elem(size, h(rd), h(rn), lane, scalar)),
+            MInst::VecUmov { size, rd, rn, lane } => self.put(enc_umov(size, h(rd), h(rn), lane)),
+            MInst::VecInsGpr { size, rd, rn, rm, lane } => {
+                self.vmov(rd.to_preg(), rn.to_preg());
+                self.put(enc_ins_gpr(size, h(rd), h(rm), lane));
+            }
+            MInst::VecInsElem { size, rd, rn, rm, dst, src } => {
+                if rd == rn {
+                    self.put(enc_ins_elem(size, h(rd), h(rm), dst, src));
+                } else if rd != rm {
+                    self.vmov(rd.to_preg(), rn.to_preg());
+                    self.put(enc_ins_elem(size, h(rd), h(rm), dst, src));
+                } else {
+                    // rd holds the lane source: go through x16.
+                    self.put(enc_umov(size, 16, h(rm), src));
+                    self.vmov(rd.to_preg(), rn.to_preg());
+                    self.put(enc_ins_gpr(size, h(rd), 16, dst));
+                }
+            }
+            MInst::VecBsl { rd, mask, a, b, .. } => {
+                let (d, m, a, b) = (h(rd), h(mask), h(a), h(b));
+                if d == m {
+                    self.put(enc_bsl_family(1, d, a, b));
+                } else if d == b {
+                    self.put(enc_bsl_family(2, d, a, m)); // bit: insert a where mask
+                } else if d == a {
+                    self.put(enc_bsl_family(3, d, b, m)); // bif: insert b where !mask
+                } else {
+                    self.put(enc_vmov16b(d, m));
+                    self.put(enc_bsl_family(1, d, a, b));
+                }
+            }
+            MInst::VecTbl2 { rd, a, b, ia, ib } => {
+                self.put(enc_vec_rrr(VecOp3::Tbl, 0, h(rd), h(a), h(ia)));
+                self.put(enc_tbx(h(rd), h(b), h(ib)));
+            }
+            MInst::VecLoadConst { rd, bits } => self.vec_const(h(rd), bits[0] as u128 | (bits[1] as u128) << 64),
+            MInst::VecLd1r { size, rd, rn } => self.put(enc_ld1r(size, h(rd), h(rn))),
+            MInst::VecLane0 { rd, rn } => {
+                if rd != rn {
+                    self.put(enc_fmov_rr(h(rd), h(rn)));
+                }
+            }
             MInst::VecAddv { rd, rn } => self.put(enc_addv8b(h(rd), h(rn))),
             MInst::AtomicRmw { op, size, ord, rs, rt, rn } => self.put(enc_lse(op, size, ord, h(rs), h(rt), h(rn))),
             MInst::AtomicCas { size, ord, rd, rexp, rnew, rn } => {

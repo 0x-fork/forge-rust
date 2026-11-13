@@ -23,6 +23,7 @@ use crate::inst::*;
 use crate::regs::*;
 
 mod ops;
+mod vec;
 
 /// A machine block produced by lowering.
 #[derive(Clone, Debug, Default)]
@@ -53,6 +54,11 @@ pub struct LowerCtx {
     /// (NONE = not hoisted); per block, the hoisted constants.
     hoist_to: Vec<u32>,
     hoisted: Vec<Vec<Inst>>,
+    /// Per block: the preheader its constants are hoisted to (or NONE).
+    block_hoist: Vec<u32>,
+    /// Constants created by the lowering itself inside loops: (preheader
+    /// block, bits, vreg), materialized before the preheader's terminator.
+    late_consts: Vec<(u32, u128, Reg)>,
     reachable: Vec<bool>,
     order: Vec<Block>,
     // output
@@ -195,6 +201,9 @@ impl<'a> Lower<'a> {
         c.reachable.resize(nb, false);
         c.hoist_to.clear();
         c.hoist_to.resize(ni, NONE);
+        c.block_hoist.clear();
+        c.block_hoist.resize(nb, NONE);
+        c.late_consts.clear();
         for h in &mut c.hoisted {
             h.clear();
         }
@@ -280,7 +289,39 @@ impl<'a> Lower<'a> {
             let b = self.c.order[k];
             self.lower_block(b, b == entry)?;
         }
+        self.insert_late_consts();
         Ok(())
+    }
+
+    /// Materializes the lowering's own loop-invariant vector constants just
+    /// before the terminator of their preheader's main machine block.
+    fn insert_late_consts(&mut self) {
+        let c = &mut *self.c;
+        if c.late_consts.is_empty() {
+            return;
+        }
+        let consts = std::mem::take(&mut c.late_consts);
+        let old = std::mem::take(&mut c.insts);
+        let mut out = Vec::with_capacity(old.len() + consts.len());
+        for mb in c.mblocks.iter_mut() {
+            let start = out.len() as u32;
+            let (s, e) = (mb.start as usize, mb.end as usize);
+            let here = consts.iter().filter(|(p, _, _)| c.mblock_of[*p as usize] == mb.id);
+            if e > s && here.clone().next().is_some() {
+                out.extend_from_slice(&old[s..e - 1]);
+                for &(_, bits, rd) in here {
+                    out.push(MInst::VecLoadConst { rd, bits: [bits as u64, (bits >> 64) as u64] });
+                }
+                out.push(old[e - 1]);
+            } else {
+                out.extend_from_slice(&old[s..e]);
+            }
+            mb.start = start;
+            mb.end = out.len() as u32;
+        }
+        c.insts = out;
+        c.late_consts = consts;
+        c.late_consts.clear();
     }
 
     /// Loop-invariant constant hoisting (forge-opt leaves constants in
@@ -313,8 +354,12 @@ impl<'a> Lower<'a> {
             if !self.c.reachable[pre.index()] {
                 continue;
             }
+            self.c.block_hoist[b.index()] = pre.0;
             for &inst in f.block_insts(b) {
-                if matches!(f.inst(inst), InstData::Iconst { .. } | InstData::Fconst { .. }) {
+                let d = f.inst(inst);
+                if matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
+                    || Self::is_const_splat(f, d)
+                {
                     self.c.hoist_to[inst.index()] = pre.0;
                     self.c.hoisted[pre.index()].push(inst);
                 }
@@ -465,6 +510,8 @@ impl<'a> Lower<'a> {
                 InstData::Iconst { .. } => true,
                 InstData::Overflow { .. } => n == 1,
                 InstData::AtomicLoad { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
+                // umov / fmov w, s / reductions zero the upper bits.
+                InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => !shape.is_float(),
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     ty.bits() <= 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some())
                 }

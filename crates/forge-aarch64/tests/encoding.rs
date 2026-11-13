@@ -216,6 +216,135 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     c("cnt v1.8b, v2.8b", enc_cnt8b(1, 2));
     c("addv b1, v2.8b", enc_addv8b(1, 2));
     c("bsl v1.8b, v2.8b, v3.8b", enc_bsl8b(1, 2, 3));
+    // NEON
+    {
+        use VecOp3 as O3;
+        let arr = ["16b", "8h", "4s", "2d"];
+        let farr = |sz: u8| if sz == 3 { "2d" } else { "4s" };
+        for sz in 0..4u8 {
+            let t = arr[sz as usize];
+            c(&format!("add v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Add, sz, 1, 2, 3));
+            c(&format!("sub v1.{t}, v2.{t}, v30.{t}"), enc_vec_rrr(O3::Sub, sz, 1, 2, 30));
+            c(&format!("cmeq v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmeq, sz, 1, 2, 3));
+            c(&format!("cmgt v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmgt, sz, 1, 2, 3));
+            c(&format!("cmge v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmge, sz, 1, 2, 3));
+            c(&format!("cmhi v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmhi, sz, 1, 2, 3));
+            c(&format!("cmhs v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmhs, sz, 1, 2, 3));
+            c(&format!("cmtst v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmtst, sz, 1, 2, 3));
+            c(&format!("sshl v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Sshl, sz, 1, 2, 3));
+            c(&format!("ushl v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Ushl, sz, 1, 2, 3));
+            for (o, n) in [(O3::Zip1, "zip1"), (O3::Zip2, "zip2"), (O3::Uzp1, "uzp1"), (O3::Uzp2, "uzp2"), (O3::Trn1, "trn1"), (O3::Trn2, "trn2")] {
+                c(&format!("{n} v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(o, sz, 1, 2, 3));
+            }
+            c(&format!("neg v1.{t}, v2.{t}"), enc_vec_rr(VecOp2::Neg, sz, 1, 2));
+            c(&format!("cmeq v1.{t}, v2.{t}, #0"), enc_vec_rr(VecOp2::Cmeq0, sz, 1, 2));
+            c(&format!("cmgt v1.{t}, v2.{t}, #0"), enc_vec_rr(VecOp2::Cmgt0, sz, 1, 2));
+            c(&format!("cmge v1.{t}, v2.{t}, #0"), enc_vec_rr(VecOp2::Cmge0, sz, 1, 2));
+            c(&format!("cmlt v1.{t}, v2.{t}, #0"), enc_vec_rr(VecOp2::Cmlt0, sz, 1, 2));
+            c(&format!("cmle v1.{t}, v2.{t}, #0"), enc_vec_rr(VecOp2::Cmle0, sz, 1, 2));
+            let lb = 8u8 << sz;
+            c(&format!("shl v1.{t}, v2.{t}, #{}", lb - 1), enc_vec_shift_imm(VecShiftOp::Shl, sz, 1, 2, lb - 1));
+            c(&format!("shl v1.{t}, v2.{t}, #1"), enc_vec_shift_imm(VecShiftOp::Shl, sz, 1, 2, 1));
+            c(&format!("ushr v1.{t}, v2.{t}, #{lb}"), enc_vec_shift_imm(VecShiftOp::Ushr, sz, 1, 2, lb));
+            c(&format!("sshr v1.{t}, v2.{t}, #1"), enc_vec_shift_imm(VecShiftOp::Sshr, sz, 1, 2, 1));
+            c(&format!("sshr v1.{t}, v2.{t}, #{}", lb - 1), enc_vec_shift_imm(VecShiftOp::Sshr, sz, 1, 2, lb - 1));
+            let tl = ["b", "h", "s", "d"][sz as usize];
+            let lanes = 16 >> sz;
+            c(&format!("dup v1.{t}, v2.{tl}[{}]", lanes - 1), enc_dup_elem(sz, 1, 2, (lanes - 1) as u8, false));
+            let sc = ["b", "h", "s", "d"][sz as usize];
+            c(&format!("mov {sc}1, v2.{tl}[{}]", lanes - 1), enc_dup_elem(sz, 1, 2, (lanes - 1) as u8, true));
+            let gr = if sz == 3 { "x" } else { "w" };
+            c(&format!("dup v1.{t}, {gr}2"), enc_dup_gpr(sz, 1, 2));
+            c(&format!("umov {gr}1, v2.{tl}[{}]", lanes - 1), enc_umov(sz, 1, 2, (lanes - 1) as u8));
+            c(&format!("mov v1.{tl}[{}], {gr}2", lanes - 1), enc_ins_gpr(sz, 1, 2, (lanes - 1) as u8));
+            c(&format!("mov v1.{tl}[1], v2.{tl}[0]"), enc_ins_elem(sz, 1, 2, 1, 0));
+            c(&format!("mov v1.{tl}[0], v2.{tl}[{}]", lanes - 1), enc_ins_elem(sz, 1, 2, 0, (lanes - 1) as u8));
+            c(&format!("ld1r {{v1.{t}}}, [x2]"), enc_ld1r(sz, 1, 2));
+            if sz < 3 {
+                c(&format!("mul v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Mul, sz, 1, 2, 3));
+                c(&format!("smin v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Smin, sz, 1, 2, 3));
+                c(&format!("smax v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Smax, sz, 1, 2, 3));
+                c(&format!("umin v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Umin, sz, 1, 2, 3));
+                c(&format!("umax v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Umax, sz, 1, 2, 3));
+                c(&format!("addv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Addv, sz, 1, 2));
+                c(&format!("sminv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Sminv, sz, 1, 2));
+                c(&format!("smaxv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Smaxv, sz, 1, 2));
+                c(&format!("uminv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Uminv, sz, 1, 2));
+                c(&format!("umaxv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Umaxv, sz, 1, 2));
+                c(&format!("rev64 v1.{t}, v2.{t}"), enc_vec_rr(VecOp2::Rev64, sz, 1, 2));
+            }
+            if sz < 2 {
+                c(&format!("rev32 v1.{t}, v2.{t}"), enc_vec_rr(VecOp2::Rev32, sz, 1, 2));
+            }
+        }
+        c("rev16 v1.16b, v2.16b", enc_vec_rr(VecOp2::Rev16, 0, 1, 2));
+        c("and v1.16b, v2.16b, v3.16b", enc_vec_rrr(O3::And, 0, 1, 2, 3));
+        c("orr v1.16b, v2.16b, v3.16b", enc_vec_rrr(O3::Orr, 0, 1, 2, 3));
+        c("eor v1.16b, v2.16b, v3.16b", enc_vec_rrr(O3::Eor, 0, 1, 2, 3));
+        c("bic v1.16b, v2.16b, v3.16b", enc_vec_rrr(O3::Bic, 0, 1, 2, 3));
+        c("orn v1.16b, v2.16b, v3.16b", enc_vec_rrr(O3::Orn, 0, 1, 2, 3));
+        c("tbl v1.16b, {v2.16b}, v3.16b", enc_vec_rrr(O3::Tbl, 0, 1, 2, 3));
+        c("tbx v1.16b, {v2.16b}, v3.16b", enc_tbx(1, 2, 3));
+        c("bsl v1.16b, v2.16b, v3.16b", enc_bsl_family(1, 1, 2, 3));
+        c("bit v1.16b, v2.16b, v3.16b", enc_bsl_family(2, 1, 2, 3));
+        c("bif v1.16b, v2.16b, v3.16b", enc_bsl_family(3, 1, 2, 3));
+        c("mvn v1.16b, v2.16b", enc_vec_rr(VecOp2::Not, 0, 1, 2));
+        c("cnt v1.16b, v2.16b", enc_vec_rr(VecOp2::Cnt, 0, 1, 2));
+        c("ext v1.16b, v2.16b, v3.16b, #3", enc_vec_ext(1, 2, 3, 3));
+        c("ext v1.16b, v2.16b, v3.16b, #15", enc_vec_ext(1, 2, 3, 15));
+        c("addp d1, v2.2d", enc_vec_reduce(VecRedOp::Addp, 3, 1, 2));
+        c("faddp s1, v2.2s", enc_vec_reduce(VecRedOp::Faddp, 2, 1, 2));
+        c("faddp d1, v2.2d", enc_vec_reduce(VecRedOp::Faddp, 3, 1, 2));
+        c("fminnmp d1, v2.2d", enc_vec_reduce(VecRedOp::Fminnmp, 3, 1, 2));
+        c("fmaxnmp d1, v2.2d", enc_vec_reduce(VecRedOp::Fmaxnmp, 3, 1, 2));
+        c("fminnmv s1, v2.4s", enc_vec_reduce(VecRedOp::Fminnmv, 2, 1, 2));
+        c("fmaxnmv s1, v2.4s", enc_vec_reduce(VecRedOp::Fmaxnmv, 2, 1, 2));
+        for sz in [2u8, 3] {
+            let t = farr(sz);
+            for (o, n) in [(O3::Fadd, "fadd"), (O3::Fsub, "fsub"), (O3::Fmul, "fmul"), (O3::Fdiv, "fdiv"), (O3::Fminnm, "fminnm"), (O3::Fmaxnm, "fmaxnm"), (O3::Fcmeq, "fcmeq"), (O3::Fcmgt, "fcmgt"), (O3::Fcmge, "fcmge")] {
+                c(&format!("{n} v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(o, sz, 1, 2, 3));
+            }
+            for (o, n) in [
+                (VecOp2::Fneg, "fneg"), (VecOp2::Fabs, "fabs"), (VecOp2::Fsqrt, "fsqrt"), (VecOp2::Frintn, "frintn"), (VecOp2::Frintm, "frintm"),
+                (VecOp2::Frintp, "frintp"), (VecOp2::Frintz, "frintz"), (VecOp2::Frinta, "frinta"), (VecOp2::Scvtf, "scvtf"), (VecOp2::Ucvtf, "ucvtf"),
+                (VecOp2::Fcvtzs, "fcvtzs"), (VecOp2::Fcvtzu, "fcvtzu"),
+            ] {
+                c(&format!("{n} v1.{t}, v2.{t}"), enc_vec_rr(o, sz, 1, 2));
+            }
+            for (o, n) in [(VecOp2::Fcmeq0, "fcmeq"), (VecOp2::Fcmgt0, "fcmgt"), (VecOp2::Fcmge0, "fcmge"), (VecOp2::Fcmlt0, "fcmlt"), (VecOp2::Fcmle0, "fcmle")] {
+                c(&format!("{n} v1.{t}, v2.{t}, #0.0"), enc_vec_rr(o, sz, 1, 2));
+            }
+        }
+        c("ldr q5, #-8", enc_ldr_q_literal(5, -8));
+        c("ldr q5, #4096", enc_ldr_q_literal(5, 4096));
+        // modified immediates
+        let mi = |bits: u128| {
+            let (op, cmode, imm) = vec_modimm(bits).unwrap_or_else(|| panic!("{bits:#x} not encodable"));
+            enc_vec_modimm(7, op, cmode, imm)
+        };
+        let sp = |lb: u32, x: u128| (0..128 / lb).fold(0u128, |a, i| a | (x << (i * lb)));
+        c("movi v7.2d, #0", mi(0));
+        c("movi v7.2d, #0xffffffffffffffff", mi(u128::MAX));
+        c("movi v7.2d, #0xff00ff0000ff00ff", mi(sp(64, 0xff00ff0000ff00ff)));
+        c("movi v7.16b, #0xa5", mi(sp(8, 0xa5)));
+        c("movi v7.4s, #0x12", mi(sp(32, 0x12)));
+        c("movi v7.4s, #0x12, lsl #8", mi(sp(32, 0x1200)));
+        c("movi v7.4s, #0x12, lsl #16", mi(sp(32, 0x12_0000)));
+        c("movi v7.4s, #0x80, lsl #24", mi(sp(32, 0x8000_0000)));
+        c("mvni v7.4s, #0x80, lsl #24", mi(sp(32, 0x7fff_ffff)));
+        c("mvni v7.4s, #0x3", mi(sp(32, 0xffff_fffc)));
+        c("movi v7.4s, #0x12, msl #8", mi(sp(32, 0x12ff)));
+        c("movi v7.4s, #0x12, msl #16", mi(sp(32, 0x12_ffff)));
+        c("mvni v7.4s, #0x12, msl #8", mi(sp(32, !0x12ffu32 as u128)));
+        c("movi v7.8h, #0x34", mi(sp(16, 0x34)));
+        c("movi v7.8h, #0x34, lsl #8", mi(sp(16, 0x3400)));
+        c("mvni v7.8h, #0x34", mi(sp(16, 0xffcb)));
+        c("fmov v7.4s, #1.0", mi(sp(32, 1.0f32.to_bits() as u128)));
+        c("fmov v7.4s, #-3.0", mi(sp(32, (-3.0f32).to_bits() as u128)));
+        c("fmov v7.2d, #2.5", mi(sp(64, 2.5f64.to_bits() as u128)));
+        assert!(vec_modimm(sp(32, 0x1234_5678)).is_none());
+        assert!(vec_modimm(1).is_none());
+    }
     // atomics
     let al = Ordering { acquire: true, release: true };
     let a = Ordering { acquire: true, release: false };

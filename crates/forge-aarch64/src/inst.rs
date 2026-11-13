@@ -346,6 +346,112 @@ pub struct CallInfo {
     pub clobbers: PRegSet,
 }
 
+/// NEON three-register ops on full 128-bit vectors (`size` = log2 of the
+/// lane bytes; float ops use 2 = `.4s`, 3 = `.2d`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum VecOp3 {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Orr,
+    Eor,
+    Bic,
+    Orn,
+    Smin,
+    Smax,
+    Umin,
+    Umax,
+    Cmeq,
+    Cmgt,
+    Cmge,
+    Cmhi,
+    Cmhs,
+    /// (a & b) != 0
+    Cmtst,
+    Sshl,
+    Ushl,
+    Fadd,
+    Fsub,
+    Fmul,
+    Fdiv,
+    Fminnm,
+    Fmaxnm,
+    Fcmeq,
+    Fcmgt,
+    Fcmge,
+    Zip1,
+    Zip2,
+    Uzp1,
+    Uzp2,
+    Trn1,
+    Trn2,
+    /// `tbl vd.16b, {vn.16b}, vm.16b`
+    Tbl,
+}
+
+/// NEON two-register (misc) ops on full 128-bit vectors.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum VecOp2 {
+    Neg,
+    /// mvn / not (`.16b`)
+    Not,
+    /// cnt (`.16b`)
+    Cnt,
+    Rev16,
+    Rev32,
+    Rev64,
+    Cmeq0,
+    Cmgt0,
+    Cmge0,
+    Cmlt0,
+    Cmle0,
+    Fneg,
+    Fabs,
+    Fsqrt,
+    Frintn,
+    Frintm,
+    Frintp,
+    Frintz,
+    Frinta,
+    Scvtf,
+    Ucvtf,
+    Fcvtzs,
+    Fcvtzu,
+    Fcmeq0,
+    Fcmgt0,
+    Fcmge0,
+    Fcmlt0,
+    Fcmle0,
+}
+
+/// Horizontal ops: the scalar result lands in the low lane of `rd` (upper
+/// bits cleared).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum VecRedOp {
+    Addv,
+    Sminv,
+    Smaxv,
+    Uminv,
+    Umaxv,
+    /// `.4s` only
+    Fminnmv,
+    Fmaxnmv,
+    /// `addp d, v.2d`
+    Addp,
+    /// `faddp s, v.2s` (size 2) / `faddp d, v.2d` (size 3)
+    Faddp,
+    Fminnmp,
+    Fmaxnmp,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum VecShiftOp {
+    Shl,
+    Ushr,
+    Sshr,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MemKind {
     Copy,
@@ -404,6 +510,40 @@ pub enum MInst {
     VecCnt { rd: Reg, rn: Reg },
     /// addv b, v.8b
     VecAddv { rd: Reg, rn: Reg },
+
+    // ---- NEON (128-bit `v128` values; `size` = log2 lane bytes) ----
+    VecRRR { op: VecOp3, size: u8, rd: Reg, rn: Reg, rm: Reg },
+    VecRR { op: VecOp2, size: u8, rd: Reg, rn: Reg },
+    /// Horizontal reduction; `rd` holds a scalar (Float class).
+    VecReduce { op: VecRedOp, size: u8, rd: Reg, rn: Reg },
+    VecShiftImm { op: VecShiftOp, size: u8, rd: Reg, rn: Reg, amt: u8 },
+    /// ext vd.16b, vn.16b, vm.16b, #imm
+    VecExt { rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// dup vd.T, wn/xn
+    VecDupGpr { size: u8, rd: Reg, rn: Reg },
+    /// dup vd.T, vn.T[lane] (`scalar`: dup s/d/h/b, vn.T[lane], i.e. a
+    /// scalar `mov`)
+    VecDupElem { size: u8, rd: Reg, rn: Reg, lane: u8, scalar: bool },
+    /// umov wd/xd, vn.T[lane] (zero-extends)
+    VecUmov { size: u8, rd: Reg, rn: Reg, lane: u8 },
+    /// rd = rn with lane `lane` = GPR rm (`mov rd, rn` first if they differ).
+    VecInsGpr { size: u8, rd: Reg, rn: Reg, rm: Reg, lane: u8 },
+    /// rd = rn with lane `dst` = lane `src` of vector rm.
+    VecInsElem { size: u8, rd: Reg, rn: Reg, rm: Reg, dst: u8, src: u8 },
+    /// rd = (mask & a) | (!mask & b): bsl / bit / bif depending on which
+    /// operand shares rd's register. `hint` (0 = mask, 1 = a, 2 = b) is the
+    /// operand rd prefers (visited second, see `INST_REUSE_HINT`).
+    VecBsl { rd: Reg, mask: Reg, a: Reg, b: Reg, hint: u8 },
+    /// rd (early def) = tbl {a}, ia; tbx {b}, ib (two-source byte shuffle).
+    VecTbl2 { rd: Reg, a: Reg, b: Reg, ia: Reg, ib: Reg },
+    /// 128-bit constant (movi/mvni/fmov, GPR + dup, or literal pool).
+    VecLoadConst { rd: Reg, bits: [u64; 2] },
+    /// ld1r {vd.T}, [rn]
+    VecLd1r { size: u8, rd: Reg, rn: Reg },
+    /// Float scalar rd = lane 0 of vector rn (`fmov`, free when allocated
+    /// to the same register). A move for the allocator's hints, but not a
+    /// full copy for emission-time copy tracking.
+    VecLane0 { rd: Reg, rn: Reg },
 
     /// LSE atomic: rt = old value of [rn]; [rn] = op([rn], rs).
     AtomicRmw { op: AtomicOp, size: u8, ord: Ordering, rs: Reg, rt: Reg, rn: Reg },
@@ -483,10 +623,57 @@ impl MInst {
             | MInst::IntToFpu { rd, rn, .. }
             | MInst::FpuToInt { rd, rn, .. }
             | MInst::VecCnt { rd, rn }
-            | MInst::VecAddv { rd, rn } => {
+            | MInst::VecAddv { rd, rn }
+            | MInst::VecRR { rd, rn, .. }
+            | MInst::VecReduce { rd, rn, .. }
+            | MInst::VecShiftImm { rd, rn, .. }
+            | MInst::VecDupGpr { rd, rn, .. }
+            | MInst::VecDupElem { rd, rn, .. }
+            | MInst::VecUmov { rd, rn, .. }
+            | MInst::VecLd1r { rd, rn, .. }
+            | MInst::VecLane0 { rd, rn } => {
                 v(rd, Def);
                 v(rn, Use)
             }
+            MInst::VecRRR { rd, rn, rm, .. } | MInst::VecExt { rd, rn, rm, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            // Destructive on rd: the operand rd should reuse comes second.
+            MInst::VecInsGpr { rd, rn, rm, .. } | MInst::VecInsElem { rd, rn, rm, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecBsl { rd, mask, a, b, hint } => {
+                v(rd, Def);
+                match *hint {
+                    1 => {
+                        v(a, Use);
+                        v(mask, Use);
+                        v(b, Use)
+                    }
+                    2 => {
+                        v(b, Use);
+                        v(mask, Use);
+                        v(a, Use)
+                    }
+                    _ => {
+                        v(mask, Use);
+                        v(a, Use);
+                        v(b, Use)
+                    }
+                }
+            }
+            MInst::VecTbl2 { rd, a, b, ia, ib } => {
+                v(rd, EarlyDef);
+                v(a, Use);
+                v(b, Use);
+                v(ia, Use);
+                v(ib, Use)
+            }
+            MInst::VecLoadConst { rd, .. } => v(rd, Def),
             MInst::Mov { rd, rm } => {
                 v(rd, Def);
                 v(rm, Use)
@@ -582,7 +769,13 @@ impl MInst {
     }
 
     pub fn is_move(&self) -> bool {
-        matches!(self, MInst::Mov { .. } | MInst::FMov { .. } | MInst::VMov { .. })
+        matches!(self, MInst::Mov { .. } | MInst::FMov { .. } | MInst::VMov { .. } | MInst::VecLane0 { .. })
+    }
+
+    /// Destructive two-address instruction whose first operand (a def)
+    /// should share the register of its second (a use).
+    pub fn wants_reuse(&self) -> bool {
+        matches!(self, MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. })
     }
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {

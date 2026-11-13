@@ -642,6 +642,19 @@ impl Legalizer<'_> {
                 m(replacement)
             }
             InstData::MemOp { args, .. } => args.iter_mut().for_each(m),
+            // Vector instructions never take i128 operands (`bitcast`
+            // v128 <-> i128 is a `Unary` handled above).
+            InstData::Vconst { .. } => {}
+            InstData::Splat { arg, .. }
+            | InstData::ExtractLane { arg, .. }
+            | InstData::VUnary { arg, .. }
+            | InstData::VReduce { arg, .. } => m(arg),
+            InstData::InsertLane { args, .. }
+            | InstData::VBinary { args, .. }
+            | InstData::VIcmp { args, .. }
+            | InstData::VFcmp { args, .. }
+            | InstData::Shuffle { args, .. } => args.iter_mut().for_each(m),
+            InstData::VSelect { args } => args.iter_mut().for_each(m),
             _ => return Err(format!("internal: unexpected {}", d.opcode_name())),
         }
         Ok(())

@@ -533,3 +533,253 @@ pub fn patch_branch(word: u32, off: i64) -> Option<u32> {
     }
     None
 }
+
+// ------------------------------------------------------------------ NEON
+//
+// All vector forms below operate on full 128-bit registers (Q = 1); `size`
+// is log2 of the lane size in bytes (0 = .16b, 1 = .8h, 2 = .4s, 3 = .2d).
+
+/// Three registers, same arrangement.
+pub fn enc_vec_rrr(op: VecOp3, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
+    use VecOp3::*;
+    let sz = size as u32;
+    let fsz = (sz == 3) as u32; // float: bit 22 = double
+    // (U, bits 23:22, opcode) for the "three same" group.
+    let same = |u: u32, s: u32, opc: u32| 0x4E20_0400 | (u << 29) | (s << 22) | (rm << 16) | (opc << 11) | (rn << 5) | rd;
+    let perm = |opc: u32| 0x4E00_0800 | (sz << 22) | (rm << 16) | (opc << 12) | (rn << 5) | rd;
+    match op {
+        Add => same(0, sz, 0b10000),
+        Sub => same(1, sz, 0b10000),
+        Mul => same(0, sz, 0b10011),
+        And => same(0, 0b00, 0b00011),
+        Bic => same(0, 0b01, 0b00011),
+        Orr => same(0, 0b10, 0b00011),
+        Orn => same(0, 0b11, 0b00011),
+        Eor => same(1, 0b00, 0b00011),
+        Smax => same(0, sz, 0b01100),
+        Smin => same(0, sz, 0b01101),
+        Umax => same(1, sz, 0b01100),
+        Umin => same(1, sz, 0b01101),
+        Cmgt => same(0, sz, 0b00110),
+        Cmge => same(0, sz, 0b00111),
+        Cmhi => same(1, sz, 0b00110),
+        Cmhs => same(1, sz, 0b00111),
+        Cmeq => same(1, sz, 0b10001),
+        Cmtst => same(0, sz, 0b10001),
+        Sshl => same(0, sz, 0b01000),
+        Ushl => same(1, sz, 0b01000),
+        Fadd => same(0, fsz, 0b11010),
+        Fsub => same(0, 0b10 | fsz, 0b11010),
+        Fmul => same(1, fsz, 0b11011),
+        Fdiv => same(1, fsz, 0b11111),
+        Fmaxnm => same(0, fsz, 0b11000),
+        Fminnm => same(0, 0b10 | fsz, 0b11000),
+        Fcmeq => same(0, fsz, 0b11100),
+        Fcmge => same(1, fsz, 0b11100),
+        Fcmgt => same(1, 0b10 | fsz, 0b11100),
+        Uzp1 => perm(0b001),
+        Trn1 => perm(0b010),
+        Zip1 => perm(0b011),
+        Uzp2 => perm(0b101),
+        Trn2 => perm(0b110),
+        Zip2 => perm(0b111),
+        Tbl => 0x4E00_0000 | (rm << 16) | (rn << 5) | rd,
+    }
+}
+
+/// tbx vd.16b, {vn.16b}, vm.16b
+pub fn enc_tbx(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E00_1000 | (rm << 16) | (rn << 5) | rd
+}
+
+/// bsl (op 1) / bit (2) / bif (3): vd.16b, vn.16b, vm.16b
+pub fn enc_bsl_family(kind: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E20_1C00 | (kind << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// Two-register miscellaneous ops.
+pub fn enc_vec_rr(op: VecOp2, size: u8, rd: u32, rn: u32) -> u32 {
+    use VecOp2::*;
+    let sz = size as u32;
+    let fsz = (sz == 3) as u32;
+    let misc = |u: u32, s: u32, opc: u32| 0x4E20_0800 | (u << 29) | (s << 22) | (opc << 12) | (rn << 5) | rd;
+    match op {
+        Rev64 => misc(0, sz, 0b00000),
+        Rev16 => misc(0, sz, 0b00001),
+        Rev32 => misc(1, sz, 0b00000),
+        Cnt => misc(0, 0, 0b00101),
+        Not => misc(1, 0, 0b00101),
+        Neg => misc(1, sz, 0b01011),
+        Cmgt0 => misc(0, sz, 0b01000),
+        Cmeq0 => misc(0, sz, 0b01001),
+        Cmlt0 => misc(0, sz, 0b01010),
+        Cmge0 => misc(1, sz, 0b01000),
+        Cmle0 => misc(1, sz, 0b01001),
+        Fabs => misc(0, 0b10 | fsz, 0b01111),
+        Fneg => misc(1, 0b10 | fsz, 0b01111),
+        Fsqrt => misc(1, 0b10 | fsz, 0b11111),
+        Frintn => misc(0, fsz, 0b11000),
+        Frintm => misc(0, fsz, 0b11001),
+        Frintp => misc(0, 0b10 | fsz, 0b11000),
+        Frintz => misc(0, 0b10 | fsz, 0b11001),
+        Frinta => misc(1, fsz, 0b11000),
+        Scvtf => misc(0, fsz, 0b11101),
+        Ucvtf => misc(1, fsz, 0b11101),
+        Fcvtzs => misc(0, 0b10 | fsz, 0b11011),
+        Fcvtzu => misc(1, 0b10 | fsz, 0b11011),
+        Fcmgt0 => misc(0, 0b10 | fsz, 0b01100),
+        Fcmeq0 => misc(0, 0b10 | fsz, 0b01101),
+        Fcmlt0 => misc(0, 0b10 | fsz, 0b01110),
+        Fcmge0 => misc(1, 0b10 | fsz, 0b01100),
+        Fcmle0 => misc(1, 0b10 | fsz, 0b01101),
+    }
+}
+
+/// Across-lanes reductions and scalar pairwise ops.
+pub fn enc_vec_reduce(op: VecRedOp, size: u8, rd: u32, rn: u32) -> u32 {
+    use VecRedOp::*;
+    let sz = size as u32;
+    let fsz = (sz == 3) as u32;
+    let across = |u: u32, s: u32, opc: u32| 0x4E30_0800 | (u << 29) | (s << 22) | (opc << 12) | (rn << 5) | rd;
+    let pair = |u: u32, s: u32, opc: u32| 0x5E30_0800 | (u << 29) | (s << 22) | (opc << 12) | (rn << 5) | rd;
+    match op {
+        Addv => across(0, sz, 0b11011),
+        Smaxv => across(0, sz, 0b01010),
+        Sminv => across(0, sz, 0b11010),
+        Umaxv => across(1, sz, 0b01010),
+        Uminv => across(1, sz, 0b11010),
+        Fmaxnmv => across(1, 0b00, 0b01100),
+        Fminnmv => across(1, 0b10, 0b01100),
+        Addp => pair(0, 0b11, 0b11011),
+        Faddp => pair(1, fsz, 0b01101),
+        Fmaxnmp => pair(1, fsz, 0b01100),
+        Fminnmp => pair(1, 0b10 | fsz, 0b01100),
+    }
+}
+
+/// shl / ushr / sshr by an immediate (`amt` < lane bits for shl, 1..=lane
+/// bits for the right shifts).
+pub fn enc_vec_shift_imm(op: VecShiftOp, size: u8, rd: u32, rn: u32, amt: u8) -> u32 {
+    let esize = 8u32 << size;
+    let (u, opc, immhb) = match op {
+        VecShiftOp::Shl => (0, 0b01010, esize + amt as u32),
+        VecShiftOp::Ushr => (1, 0b00000, 2 * esize - amt as u32),
+        VecShiftOp::Sshr => (0, 0b00000, 2 * esize - amt as u32),
+    };
+    0x4F00_0400 | (u << 29) | (immhb << 16) | (opc << 11) | (rn << 5) | rd
+}
+
+/// ext vd.16b, vn.16b, vm.16b, #imm
+pub fn enc_vec_ext(rd: u32, rn: u32, rm: u32, imm: u8) -> u32 {
+    0x6E00_0000 | (rm << 16) | ((imm as u32 & 15) << 11) | (rn << 5) | rd
+}
+
+#[inline]
+fn imm5(size: u8, lane: u8) -> u32 {
+    ((lane as u32) << (size + 1)) | (1 << size)
+}
+
+/// dup vd.T, wn/xn
+pub fn enc_dup_gpr(size: u8, rd: u32, rn: u32) -> u32 {
+    0x4E00_0C00 | (imm5(size, 0) << 16) | (rn << 5) | rd
+}
+
+/// dup vd.T, vn.T[lane] (`scalar`: dup b/h/s/d, vn.T[lane])
+pub fn enc_dup_elem(size: u8, rd: u32, rn: u32, lane: u8, scalar: bool) -> u32 {
+    let base = if scalar { 0x5E00_0400 } else { 0x4E00_0400 };
+    base | (imm5(size, lane) << 16) | (rn << 5) | rd
+}
+
+/// umov wd, vn.T[lane] (xd for 64-bit lanes)
+pub fn enc_umov(size: u8, rd: u32, rn: u32, lane: u8) -> u32 {
+    let q = if size == 3 { 1 << 30 } else { 0 };
+    0x0E00_3C00 | q | (imm5(size, lane) << 16) | (rn << 5) | rd
+}
+
+/// ins vd.T[lane], wn/xn
+pub fn enc_ins_gpr(size: u8, rd: u32, rn: u32, lane: u8) -> u32 {
+    0x4E00_1C00 | (imm5(size, lane) << 16) | (rn << 5) | rd
+}
+
+/// ins vd.T[dst], vn.T[src]
+pub fn enc_ins_elem(size: u8, rd: u32, rn: u32, dst: u8, src: u8) -> u32 {
+    0x6E00_0400 | (imm5(size, dst) << 16) | (((src as u32) << size) << 11) | (rn << 5) | rd
+}
+
+/// ld1r {vt.T}, [xn]
+pub fn enc_ld1r(size: u8, rt: u32, rn: u32) -> u32 {
+    0x4D40_C000 | ((size as u32) << 10) | (rn << 5) | rt
+}
+
+/// ldr qt, <pc + off> (literal; `off` is a multiple of 4 within +-1 MiB)
+pub fn enc_ldr_q_literal(rt: u32, off: i64) -> u32 {
+    0x9C00_0000 | ((((off >> 2) as u32) & 0x7ffff) << 5) | rt
+}
+
+/// Patches the 19-bit offset of an `ldr` literal; None if out of range.
+pub fn patch_literal(word: u32, off: i64) -> Option<u32> {
+    if off % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&off) {
+        return None;
+    }
+    Some((word & !(0x7ffff << 5)) | ((((off >> 2) as u32) & 0x7ffff) << 5))
+}
+
+/// A NEON modified immediate (`movi`/`mvni`/`fmov` vector) producing the
+/// 128-bit constant `bits`: `(op, cmode, imm8)`.
+pub fn vec_modimm(bits: u128) -> Option<(u8, u8, u8)> {
+    let x = bits as u64;
+    if (bits >> 64) as u64 != x {
+        return None;
+    }
+    let bytes = x.to_le_bytes();
+    // 64-bit: every byte 0x00 or 0xff (covers zero and all ones).
+    if bytes.iter().all(|&b| b == 0 || b == 0xff) {
+        let imm = bytes.iter().enumerate().fold(0u8, |a, (i, &b)| a | (((b == 0xff) as u8) << i));
+        return Some((1, 0b1110, imm));
+    }
+    // 8-bit splat.
+    if bytes.iter().all(|&b| b == bytes[0]) {
+        return Some((0, 0b1110, bytes[0]));
+    }
+    let w = x as u32;
+    if (x >> 32) as u32 == w {
+        // 32-bit lanes: one nonzero byte, shifted (movi) or inverted (mvni).
+        for (op, v) in [(0u8, w), (1, !w)] {
+            for k in 0..4 {
+                if v & !(0xff << (8 * k)) == 0 {
+                    return Some((op, (2 * k) as u8, (v >> (8 * k)) as u8));
+                }
+            }
+            // Shifting ones (MSL #8 / #16).
+            if v & 0xffff_00ff == 0xff {
+                return Some((op, 0b1100, (v >> 8) as u8));
+            }
+            if v & 0xff00_ffff == 0xffff {
+                return Some((op, 0b1101, (v >> 16) as u8));
+            }
+        }
+        if let Some(i8) = fp_imm8(w as u64, FSize::S) {
+            return Some((0, 0b1111, i8));
+        }
+    }
+    let h = x as u16;
+    if (0..4).all(|k| (x >> (16 * k)) as u16 == h) {
+        for (op, v) in [(0u8, h), (1, !h)] {
+            for k in 0..2 {
+                if v & !(0xff << (8 * k)) == 0 {
+                    return Some((op, 0b1000 | (2 * k) as u8, (v >> (8 * k)) as u8));
+                }
+            }
+        }
+    }
+    if let Some(i8) = fp_imm8(x, FSize::D) {
+        return Some((1, 0b1111, i8));
+    }
+    None
+}
+
+/// movi / mvni / fmov (vector, immediate) with Q = 1.
+pub fn enc_vec_modimm(rd: u32, op: u8, cmode: u8, imm8: u8) -> u32 {
+    let (abc, defgh) = ((imm8 >> 5) as u32, (imm8 & 31) as u32);
+    0x4F00_0400 | ((op as u32) << 29) | (abc << 16) | ((cmode as u32) << 12) | (defgh << 5) | rd
+}

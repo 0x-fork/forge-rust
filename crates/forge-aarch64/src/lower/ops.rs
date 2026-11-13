@@ -184,9 +184,7 @@ impl<'a> Lower<'a> {
             | InstData::VFcmp { .. }
             | InstData::VSelect { .. }
             | InstData::Shuffle { .. }
-            | InstData::VReduce { .. } => {
-                return Err(CodegenError::Unsupported(format!("vector op {} (NEON lowering not written yet)", f.inst(inst).opcode_name())));
-            }
+            | InstData::VReduce { .. } => self.lower_vector(inst)?,
             InstData::Jump { .. }
             | InstData::Brif { .. }
             | InstData::Switch { .. }
@@ -243,7 +241,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Address mode for an access of `size` bytes at `addr + offset`.
-    fn amode(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> AMode {
+    pub(super) fn amode(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> AMode {
         let addr = self.f.resolve(addr);
         if let Some(d) = self.f.value_inst(addr) {
             match *self.f.inst(d) {
@@ -660,8 +658,22 @@ impl<'a> Lower<'a> {
                     BinaryOp::Fmin => FpuOp2::MinNm,
                     _ => FpuOp2::MaxNm,
                 };
-                let rn = self.reg(a);
-                let rm = self.reg(b);
+                let (rn, rm) = if matches!(op, BinaryOp::Fmin | BinaryOp::Fmax) && f.resolve(a) != f.resolve(b) {
+                    // Rust's min/max ignore signaling NaNs too; fminnm
+                    // returns NaN for them: quiet such operands first.
+                    let q = |me: &mut Self, v: Value| {
+                        let r = me.reg(v);
+                        if me.never_snan(v, None) {
+                            return r;
+                        }
+                        let t = me.new_vreg(RegClass::Float);
+                        me.emit(MInst::FpuRRR { op: FpuOp2::MinNm, sz: fsize(ty), rd: t, rn: r, rm: r });
+                        t
+                    };
+                    (q(self, a), q(self, b))
+                } else {
+                    (self.reg(a), self.reg(b))
+                };
                 self.emit(MInst::FpuRRR { op: fop, sz: fsize(ty), rd, rn, rm });
             }
             BinaryOp::Fcopysign => {

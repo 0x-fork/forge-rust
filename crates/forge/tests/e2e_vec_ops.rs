@@ -1,0 +1,648 @@
+//! Every vector instruction (op x shape) on edge-value inputs, compiled to
+//! NEON and compared against the reference interpreter (`forge_interp`), at
+//! O0 and O2. Float lanes compare NaN-insensitively (payloads may differ).
+//!
+//! Each case is a function `(v128 a, v128 b, v128 c) -> v128 | i64` whose
+//! body computes `r` from the three inputs; scalar results are widened to
+//! an i64 bit pattern. One C driver calls every case on every input triple.
+
+mod common;
+
+use forge::ir::*;
+use forge_interp::{Val, run_outcome};
+
+#[derive(Clone)]
+struct Case {
+    body: String,
+    /// `None`: v128 result; `Some(ty)`: scalar of type `ty`.
+    scalar: Option<Type>,
+    /// Result lanes compared NaN-insensitively.
+    fshape: Option<VecShape>,
+}
+
+fn vcase(body: impl Into<String>, fshape: Option<VecShape>) -> Case {
+    Case { body: body.into(), scalar: None, fshape }
+}
+
+fn scase(body: impl Into<String>, ty: Type) -> Case {
+    Case { body: body.into(), scalar: Some(ty), fshape: None }
+}
+
+fn float_shape(s: VecShape) -> Option<VecShape> {
+    s.is_float().then_some(s)
+}
+
+// ------------------------------------------------------------ inputs
+
+fn lane_edges(ty: Type) -> Vec<u64> {
+    match ty {
+        Type::I8 => vec![0, 1, 0xff, 0x80, 0x7f, 7, 8, 9, 15, 0x55, 0xaa, 0xfe, 3, 0x40, 0x81, 16, 0xf9],
+        Type::I16 => vec![0, 1, 0xffff, 0x8000, 0x7fff, 15, 16, 17, 31, 0x5555, 0xaaaa, 0xfffe, 0x100, 0xff, 0x8001, 32, 0xfff0],
+        Type::I32 => vec![
+            0, 1, 0xffff_ffff, 0x8000_0000, 0x7fff_ffff, 31, 32, 33, 63, 0x5555_5555, 0x1234_5678, 0xffff_fffe, 0x100, 0x8000_0001,
+            0xffff_ffe0, 0xdead_beef,
+        ],
+        Type::I64 => vec![
+            0,
+            1,
+            u64::MAX,
+            1 << 63,
+            i64::MAX as u64,
+            63,
+            64,
+            65,
+            127,
+            0x5555_5555_5555_5555,
+            0x1234_5678_9abc_def0,
+            u64::MAX - 1,
+            0x8000_0000,
+            (1 << 63) + 1,
+            (-64i64) as u64,
+            0xffff_ffff,
+        ],
+        Type::F32 => [
+            f32::NAN,
+            -0.0,
+            0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.5,
+            -2.5,
+            0.5,
+            2.5,
+            -0.5,
+            3.5,
+            1e-40,
+            -1e-40,
+            3e9,
+            -3e9,
+            2147483648.0,
+            -2147483904.0,
+            4294967296.0,
+            16777217.0,
+            1e20,
+            -1e20,
+            0.49999997,
+            1.0,
+            -1.0,
+            65535.5,
+            -7.25,
+        ]
+        .iter()
+        .map(|x| x.to_bits() as u64)
+        .chain([0x7f80_0001, 0xffc0_0000, 0x7fc0_1234])
+        .collect(),
+        Type::F64 => [
+            f64::NAN,
+            -0.0,
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.5,
+            -2.5,
+            0.5,
+            2.5,
+            -0.5,
+            3.5,
+            1e-310,
+            -1e-310,
+            3e9,
+            -3e9,
+            9.3e18,
+            -9.3e18,
+            1.8e19,
+            9007199254740993.0,
+            1e300,
+            -1e300,
+            0.49999999999999994,
+            1.0,
+            -1.0,
+            4503599627370495.5,
+            -7.25,
+        ]
+        .iter()
+        .map(|x| x.to_bits())
+        .chain([0x7ff0_0000_0000_0001, 0xfff8_0000_0000_0000, 0x7ff8_0000_0000_1234])
+        .collect(),
+        _ => unreachable!(),
+    }
+}
+
+/// Input triples: per lane type, four vectors cycling through the edge
+/// values (in their own lane view), rotated into (a, b, c); plus equal
+/// operands and cross-type mixes.
+fn inputs() -> Vec<[u128; 3]> {
+    let mut groups: Vec<Vec<u128>> = Vec::new();
+    for ty in [Type::I8, Type::I16, Type::I32, Type::I64, Type::F32, Type::F64] {
+        let e = lane_edges(ty);
+        let lb = ty.bits();
+        let n = 128 / lb;
+        let mut g = Vec::new();
+        for j in 0..4usize {
+            let mut v = 0u128;
+            for l in 0..n as usize {
+                let k = if j < 2 { j * n as usize + l } else { j * 3 + l * 5 + 1 };
+                let x = e[k % e.len()] as u128 & (u128::MAX >> (128 - lb));
+                v |= x << (l as u32 * lb);
+            }
+            g.push(v);
+        }
+        groups.push(g);
+    }
+    let mut out = Vec::new();
+    for g in &groups {
+        for r in 0..4 {
+            out.push([g[r], g[(r + 1) % 4], g[(r + 2) % 4]]);
+        }
+        out.push([g[0], g[0], g[3]]);
+    }
+    let all: Vec<u128> = groups.iter().flatten().copied().collect();
+    for i in 0..6 {
+        out.push([all[i * 4 % all.len()], all[(i * 7 + 5) % all.len()], all[(i * 11 + 3) % all.len()]]);
+    }
+    out
+}
+
+// ------------------------------------------------------------ cases
+
+const INT_SHAPES: [VecShape; 4] = [VecShape::I8x16, VecShape::I16x8, VecShape::I32x4, VecShape::I64x2];
+const FLOAT_SHAPES: [VecShape; 2] = [VecShape::F32x4, VecShape::F64x2];
+
+fn lane_cases() -> Vec<Case> {
+    let mut v = Vec::new();
+    for &s in VecShape::ALL {
+        let t = s.lane_ty();
+        let n = s.lanes() as u8;
+        let fs = float_shape(s);
+        for lane in [0, 1, n - 1] {
+            v.push(scase(format!("r = extractlane.{s} a, {lane}"), t));
+        }
+        for (i, j) in [(0u8, 0u8), (1, 0), (n - 1, 1), (0, n - 1)] {
+            // ins element from element
+            v.push(vcase(format!("x = extractlane.{s} b, {j}\n  r = insertlane.{s} a, x, {i}"), fs));
+            // computed scalar (GPR / FP register)
+            let op = if s.is_float() { "fadd" } else { "iadd" };
+            v.push(vcase(format!("x0 = extractlane.{s} b, {j}\n  x = {op} x0, x0\n  r = insertlane.{s} a, x, {i}"), fs));
+            // lane source is the destination vector itself
+            v.push(vcase(format!("x = extractlane.{s} a, {j}\n  r = insertlane.{s} a, x, {i}"), fs));
+            // the inserted value also lives on (forces a copy)
+            v.push(vcase(
+                format!("x = extractlane.{s} b, {j}\n  y = insertlane.{s} a, x, {i}\n  z = insertlane.{s} b, x, {j}\n  r = vbxor.i8x16 y, z"),
+                None,
+            ));
+        }
+        if !s.is_float() {
+            v.push(vcase(format!("z = iconst.{t} 0\n  r = insertlane.{s} a, z, {}", n - 1), None));
+        }
+        // splats: from a register, a constant, a load
+        v.push(vcase(format!("x = extractlane.{s} a, 1\n  r = splat.{s} x"), fs));
+        let consts: Vec<String> = if s.is_float() {
+            let bits: Vec<u64> = if t == Type::F32 {
+                [1.0f32, -0.0, 0.1, f32::INFINITY].iter().map(|x| x.to_bits() as u64).collect()
+            } else {
+                [1.0f64, -0.0, 0.1, f64::NEG_INFINITY].iter().map(|x| x.to_bits()).collect()
+            };
+            bits.iter().map(|b| format!("fconst.{t} {b:#x}")).collect()
+        } else {
+            ["0", "1", "-1", "0x12", "0x1200", "0x12345678", "-0x7f", "0x5a5a5a5a5a5a5a5a"]
+                .iter()
+                .map(|c| format!("iconst.{t} {c}"))
+                .collect()
+        };
+        for k in consts {
+            v.push(vcase(format!("k = {k}\n  r = splat.{s} k"), fs));
+        }
+        let bytes = t.bytes();
+        for off in [0u32, bytes, 16 - bytes] {
+            v.push(vcase(
+                format!("p = stack_addr ss0\n  store a, p\n  x = load.{t} p+{off}\n  r = splat.{s} x"),
+                fs,
+            ));
+        }
+    }
+    v
+}
+
+fn unary_cases() -> Vec<Case> {
+    let mut v = Vec::new();
+    for s in INT_SHAPES {
+        for op in ["ineg", "bnot"] {
+            v.push(vcase(format!("r = v{op}.{s} a"), None));
+        }
+    }
+    v.push(vcase("r = vpopcnt.i8x16 a", None));
+    for s in FLOAT_SHAPES {
+        for op in ["fneg", "fabs", "sqrt", "floor", "ceil", "ftrunc", "nearest", "round"] {
+            v.push(vcase(format!("r = v{op}.{s} a"), Some(s)));
+        }
+        v.push(vcase(format!("r = vstof.{s} a"), Some(s)));
+        v.push(vcase(format!("r = vutof.{s} a"), Some(s)));
+    }
+    for s in [VecShape::I32x4, VecShape::I64x2] {
+        v.push(vcase(format!("r = vftos_sat.{s} a"), None));
+        v.push(vcase(format!("r = vftou_sat.{s} a"), None));
+    }
+    v
+}
+
+fn binary_cases() -> Vec<Case> {
+    let mut v = Vec::new();
+    for s in INT_SHAPES {
+        for op in ["iadd", "isub", "imul", "band", "bor", "bxor", "ishl", "ushr", "sshr", "smin", "smax", "umin", "umax"] {
+            v.push(vcase(format!("r = v{op}.{s} a, b"), None));
+        }
+        // same operand twice
+        v.push(vcase(format!("r = vimul.{s} a, a"), None));
+        v.push(vcase(format!("r = vsmax.{s} a, a"), None));
+        // bic / orn folds
+        v.push(vcase(format!("n = vbnot.{s} b\n  r = vband.{s} a, n"), None));
+        v.push(vcase(format!("n = vbnot.{s} a\n  r = vband.{s} n, b"), None));
+        v.push(vcase(format!("n = vbnot.{s} b\n  r = vbor.{s} a, n"), None));
+        // shifts by constants: uniform and per lane
+        let t = s.lane_ty();
+        let lb = s.lane_bits() as u64;
+        for op in ["ishl", "ushr", "sshr"] {
+            for amt in [0, 1, lb - 1, lb, lb + 3, 2 * lb + 1] {
+                v.push(vcase(format!("k = iconst.{t} {amt}\n  m = splat.{s} k\n  r = v{op}.{s} a, m"), None));
+            }
+            v.push(vcase(format!("m = vconst 0x0f0e0d0c0b0a0908, 0x0706050403020100\n  r = v{op}.{s} a, m"), None));
+            v.push(vcase(format!("m = vconst 0x4100000000000003, 0xffffffffffffffff\n  r = v{op}.{s} a, m"), None));
+        }
+    }
+    for s in FLOAT_SHAPES {
+        for op in ["fadd", "fsub", "fmul", "fdiv", "fmin", "fmax", "fcopysign"] {
+            v.push(vcase(format!("r = v{op}.{s} a, b"), Some(s)));
+        }
+        v.push(vcase(format!("r = vfmin.{s} a, a"), Some(s)));
+        v.push(vcase(format!("r = vfcopysign.{s} a, a"), Some(s)));
+    }
+    v
+}
+
+fn compare_cases() -> Vec<Case> {
+    let mut v = Vec::new();
+    for s in INT_SHAPES {
+        for cc in IntCC::ALL {
+            let cc = cc.name();
+            v.push(vcase(format!("r = vicmp.{s} {cc} a, b"), None));
+            v.push(vcase(format!("r = vicmp.{s} {cc} a, a"), None));
+            v.push(vcase(format!("z = vconst 0, 0\n  r = vicmp.{s} {cc} a, z"), None));
+            v.push(vcase(format!("z = vconst 0, 0\n  r = vicmp.{s} {cc} z, a"), None));
+        }
+    }
+    for s in FLOAT_SHAPES {
+        for cc in FloatCC::ALL {
+            let cc = cc.name();
+            v.push(vcase(format!("r = vfcmp.{s} {cc} a, b"), None));
+            v.push(vcase(format!("r = vfcmp.{s} {cc} a, a"), None));
+            v.push(vcase(format!("z = vconst 0, 0\n  r = vfcmp.{s} {cc} a, z"), None));
+            v.push(vcase(format!("z = vconst 0, 0\n  r = vfcmp.{s} {cc} z, a"), None));
+        }
+    }
+    v
+}
+
+fn select_cases() -> Vec<Case> {
+    let mut v = vec![
+        vcase("r = vselect c, a, b", None),
+        vcase("r = vselect a, a, b", None),
+        vcase("r = vselect c, a, a", None),
+        vcase("n = vbnot.i8x16 c\n  r = vselect n, a, b", None),
+        vcase("z = vconst 0, 0\n  r = vselect c, a, z", None),
+        vcase("z = vconst 0, 0\n  r = vselect c, z, b", None),
+        vcase("o = vconst -1, -1\n  r = vselect c, o, b", None),
+        vcase("o = vconst -1, -1\n  r = vselect c, a, o", None),
+        // the mask lives on (no reuse of its register)
+        vcase("x = vselect c, a, b\n  r = vbxor.i8x16 x, c", None),
+        // an arm lives on
+        vcase("x = vselect c, a, b\n  r = vbxor.i8x16 x, a", None),
+        vcase("x = vselect c, a, b\n  y = vbxor.i8x16 x, a\n  r = vbxor.i8x16 y, b", None),
+    ];
+    for s in INT_SHAPES {
+        for cc in ["eq", "ne", "slt", "ugt"] {
+            v.push(vcase(format!("m = vicmp.{s} {cc} a, b\n  r = vselect m, a, b"), None));
+        }
+    }
+    for s in FLOAT_SHAPES {
+        for cc in ["ne", "uno", "lt", "ord"] {
+            v.push(vcase(format!("m = vfcmp.{s} {cc} a, b\n  r = vselect m, a, b"), Some(s)));
+        }
+    }
+    v
+}
+
+fn reduce_cases() -> Vec<Case> {
+    let mut v = Vec::new();
+    for s in INT_SHAPES {
+        for op in ["iadd", "smin", "smax", "umin", "umax"] {
+            v.push(scase(format!("r = vreduce_{op}.{s} a"), s.lane_ty()));
+        }
+    }
+    for s in FLOAT_SHAPES {
+        for op in ["fadd", "fmin", "fmax"] {
+            v.push(scase(format!("r = vreduce_{op}.{s} a"), s.lane_ty()));
+        }
+    }
+    v
+}
+
+fn idx_text(idx: &[u8; 16]) -> String {
+    idx.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// Shuffle index patterns of every class the lowering recognizes, plus
+/// random ones.
+fn shuffle_patterns() -> Vec<[u8; 16]> {
+    let mut pats: Vec<[u8; 16]> = Vec::new();
+    let from_lanes = |l: &[u8], es: usize| -> [u8; 16] {
+        let mut idx = [0u8; 16];
+        for (j, &k) in l.iter().enumerate() {
+            for t in 0..es {
+                idx[j * es + t] = k * es as u8 + t as u8;
+            }
+        }
+        idx
+    };
+    for es in [1usize, 2, 4, 8] {
+        let n = (16 / es) as u8;
+        let h = n / 2;
+        for (p, q) in [(0u8, n), (n, 0), (0, 0)] {
+            let zip1: Vec<u8> = (0..n).map(|i| if i % 2 == 0 { p + i / 2 } else { q + i / 2 }).collect();
+            let zip2: Vec<u8> = (0..n).map(|i| if i % 2 == 0 { p + h + i / 2 } else { q + h + i / 2 }).collect();
+            let uzp1: Vec<u8> = (0..n).map(|i| if i < h { p + 2 * i } else { q + 2 * (i - h) }).collect();
+            let uzp2: Vec<u8> = (0..n).map(|i| if i < h { p + 2 * i + 1 } else { q + 2 * (i - h) + 1 }).collect();
+            let trn1: Vec<u8> = (0..n).map(|i| if i % 2 == 0 { p + i } else { q + i - 1 }).collect();
+            let trn2: Vec<u8> = (0..n).map(|i| if i % 2 == 0 { p + i + 1 } else { q + i }).collect();
+            for l in [zip1, zip2, uzp1, uzp2, trn1, trn2] {
+                pats.push(from_lanes(&l, es));
+            }
+        }
+        // dup lanes (from a and b)
+        for k in [0, n - 1, n, 2 * n - 1] {
+            pats.push(from_lanes(&vec![k; n as usize], es));
+        }
+        // rev within 16/32/64-bit containers
+        for c in [2usize, 4, 8] {
+            if c > es {
+                let l: Vec<u8> = (0..n as usize).map(|i| (i ^ (c / es - 1)) as u8).collect();
+                pats.push(from_lanes(&l, es));
+            }
+        }
+        // one lane replaced (ins), from b and from a itself
+        for (j, k) in [(0u8, n), (n - 1, n + 1), (1, 0), (h, 2 * n - 1)] {
+            let mut l: Vec<u8> = (0..n).collect();
+            l[j as usize] = k;
+            pats.push(from_lanes(&l, es));
+            let mut l2: Vec<u8> = (n..2 * n).collect();
+            l2[j as usize] = k % n;
+            pats.push(from_lanes(&l2, es));
+        }
+    }
+    // identity / move
+    pats.push(std::array::from_fn(|i| i as u8));
+    pats.push(std::array::from_fn(|i| 16 + i as u8));
+    // ext
+    for s in [1u8, 3, 8, 15] {
+        pats.push(std::array::from_fn(|i| s + i as u8));
+        pats.push(std::array::from_fn(|i| (16 + s + i as u8) % 32));
+        pats.push(std::array::from_fn(|i| (s + i as u8) % 16));
+    }
+    // random single- and two-source (tbl / tbl+tbx)
+    let mut x = 0x1234_5678_9abc_def1u64;
+    for k in 0..12 {
+        let m = if k % 2 == 0 { 32 } else { 16 };
+        pats.push(std::array::from_fn(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % m) as u8
+        }));
+    }
+    pats
+}
+
+fn shuffle_cases() -> Vec<Case> {
+    let mut v = Vec::new();
+    for idx in shuffle_patterns() {
+        let t = idx_text(&idx);
+        v.push(vcase(format!("r = shuffle a, b, [{t}]"), None));
+        v.push(vcase(format!("r = shuffle a, a, [{t}]"), None));
+        v.push(vcase(format!("z = vconst 0, 0\n  r = shuffle a, z, [{t}]"), None));
+        v.push(vcase(format!("z = vconst 0, 0\n  r = shuffle z, b, [{t}]"), None));
+    }
+    v
+}
+
+fn composite_cases() -> Vec<Case> {
+    vec![
+        // a small dot product / horner chain mixing shapes
+        scase("m = vimul.i32x4 a, b\n  s = viadd.i32x4 m, c\n  r = vreduce_iadd.i32x4 s", Type::I32),
+        scase("m = vfmul.f64x2 a, b\n  s = vfadd.f64x2 m, c\n  r = vreduce_fadd.f64x2 s", Type::F64),
+        scase("m = vfmul.f32x4 a, a\n  r = vreduce_fadd.f32x4 m", Type::F32),
+        // compare -> select -> reduce
+        scase("m = vicmp.i16x8 sgt a, b\n  x = vselect m, a, b\n  r = vreduce_smax.i16x8 x", Type::I16),
+        // conversions round trip
+        vcase("f = vstof.f32x4 a\n  g = vfadd.f32x4 f, f\n  r = vftos_sat.i32x4 g", None),
+        vcase("f = vutof.f64x2 a\n  g = vfloor.f64x2 f\n  r = vftou_sat.i64x2 g", None),
+        // shuffles of computed values
+        vcase("x = viadd.i8x16 a, b\n  y = vbxor.i8x16 a, c\n  r = shuffle x, y, [0, 17, 2, 19, 4, 21, 6, 23, 8, 25, 10, 27, 12, 29, 14, 31]", None),
+        // variable shifts feeding compares
+        vcase("x = vushr.i32x4 a, b\n  y = vishl.i32x4 b, a\n  r = vicmp.i32x4 ult x, y", None),
+        // many live values (register pressure inside one block)
+        vcase(
+            "x1 = viadd.i32x4 a, b\n  x2 = visub.i32x4 a, c\n  x3 = vimul.i32x4 b, c\n  x4 = vbxor.i32x4 a, c\n  x5 = vsmax.i32x4 b, a\n  x6 = vumin.i32x4 c, b\n  x7 = vishl.i32x4 a, b\n  x8 = vsshr.i32x4 c, a\n  y1 = viadd.i32x4 x1, x5\n  y2 = viadd.i32x4 x2, x6\n  y3 = viadd.i32x4 x3, x7\n  y4 = viadd.i32x4 x4, x8\n  z1 = vimul.i32x4 y1, y2\n  z2 = vimul.i32x4 y3, y4\n  w = vbor.i32x4 z1, z2\n  r = vbxor.i32x4 w, x1",
+            None,
+        ),
+    ]
+}
+
+// ------------------------------------------------------------ harness
+
+fn case_ir(k: usize, c: &Case) -> String {
+    let ret = if c.scalar.is_some() { "i64" } else { "v128" };
+    let mut s = format!("func @k{k}(v128, v128, v128) -> {ret} export {{\n  ss0 = slot 16 align 16\nblock0(a: v128, b: v128, c: v128):\n  {}\n", c.body);
+    match c.scalar {
+        None => s += "  return r\n",
+        Some(Type::I64) => s += "  return r\n",
+        Some(Type::F64) => s += "  rr = bitcast.i64 r\n  return rr\n",
+        Some(Type::F32) => s += "  rb = bitcast.i32 r\n  rr = uext.i64 rb\n  return rr\n",
+        Some(_) => s += "  rr = uext.i64 r\n  return rr\n",
+    }
+    s += "}\n";
+    s
+}
+
+fn same_lanes(exp: u128, got: u128, fshape: Option<VecShape>) -> bool {
+    if exp == got {
+        return true;
+    }
+    let Some(s) = fshape else { return false };
+    let lb = s.lane_bits();
+    (0..s.lanes()).all(|i| {
+        let (e, g) = ((exp >> (i * lb)) as u64, (got >> (i * lb)) as u64);
+        if lb == 32 {
+            let (e, g) = (e as u32, g as u32);
+            e == g || (f32::from_bits(e).is_nan() && f32::from_bits(g).is_nan())
+        } else {
+            e == g || (f64::from_bits(e).is_nan() && f64::from_bits(g).is_nan())
+        }
+    })
+}
+
+fn run_cases(name: &str, cases: &[Case]) {
+    run_cases_with(name, cases, &inputs());
+}
+
+fn run_cases_with(name: &str, cases: &[Case], ins: &[[u128; 3]]) {
+    let mut ir = String::new();
+    for (k, c) in cases.iter().enumerate() {
+        ir += &case_ir(k, c);
+    }
+    let module = forge::ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("parse: {e}\n{ir}"));
+    forge::ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("verify: {e}\n{ir}"));
+    // Expected results from the interpreter.
+    let mut expected = Vec::new();
+    for (k, c) in cases.iter().enumerate() {
+        let fid = module.decls.func_by_name(&format!("k{k}")).unwrap();
+        for (i, t) in ins.iter().enumerate() {
+            let args: Vec<Val> = t.iter().map(|&x| Val::new(Type::V128, x)).collect();
+            let o = run_outcome(&module, fid, &args, 100_000);
+            let r = o.result.unwrap_or_else(|e| panic!("interpreter trap {e:?} in case {k}: {}", c.body));
+            expected.push((k, i, r[0].bits));
+        }
+    }
+    // C driver.
+    let mut cs = String::from(
+        "#include <arm_neon.h>\n#include <stdio.h>\n#include <stdint.h>\ntypedef uint8x16_t V;\n",
+    );
+    for (k, c) in cases.iter().enumerate() {
+        let ret = if c.scalar.is_some() { "uint64_t" } else { "V" };
+        cs += &format!("{ret} k{k}(V, V, V);\n");
+    }
+    cs += &format!("static const uint8_t IN[{}][48] = {{\n", ins.len());
+    for t in ins {
+        let bytes: Vec<String> = t.iter().flat_map(|x| x.to_le_bytes()).map(|b| format!("{b}")).collect();
+        cs += &format!("  {{{}}},\n", bytes.join(","));
+    }
+    cs += "};\nstatic void pv(int k, int i, V r) { uint8_t b[16]; vst1q_u8(b, r); printf(\"%d %d \", k, i); for (int j = 15; j >= 0; j--) printf(\"%02x\", b[j]); printf(\"\\n\"); }\n";
+    cs += "static void ps(int k, int i, uint64_t r) { printf(\"%d %d %016llx\\n\", k, i, (unsigned long long)r); }\n";
+    cs += "int main(void) {\n";
+    cs += &format!("  for (int i = 0; i < {}; i++) {{\n    V a = vld1q_u8(IN[i]), b = vld1q_u8(IN[i] + 16), c = vld1q_u8(IN[i] + 32);\n", ins.len());
+    for (k, c) in cases.iter().enumerate() {
+        if c.scalar.is_some() {
+            cs += &format!("    ps({k}, i, k{k}(a, b, c));\n");
+        } else {
+            cs += &format!("    pv({k}, i, k{k}(a, b, c));\n");
+        }
+    }
+    cs += "  }\n  return 0;\n}\n";
+    for (opt, tag) in [(forge::OptLevel::O0, "o0"), (forge::OptLevel::O2, "o2")] {
+        let out = common::run_opt(&format!("{name}_{tag}"), &ir, &cs, opt);
+        let mut got = std::collections::HashMap::new();
+        for line in out.lines() {
+            let p: Vec<&str> = line.split(' ').collect();
+            let (k, i) = (p[0].parse::<usize>().unwrap(), p[1].parse::<usize>().unwrap());
+            got.insert((k, i), u128::from_str_radix(p[2], 16).unwrap());
+        }
+        let mut bad = Vec::new();
+        for &(k, i, e) in &expected {
+            let c = &cases[k];
+            let g = got.get(&(k, i)).copied();
+            let fs = match c.scalar {
+                Some(Type::F32) => Some(VecShape::F32x4),
+                Some(Type::F64) => Some(VecShape::F64x2),
+                _ => c.fshape,
+            };
+            if g.is_none_or(|g| !same_lanes(e, g, fs)) {
+                if bad.len() < 30 {
+                    let [a, b, cc] = ins[i];
+                    bad.push(format!(
+                        "case {k} [{}] input {i}: a={a:032x} b={b:032x} c={cc:032x}\n   expected {e:032x}\n   got      {}",
+                        c.body.replace('\n', ";"),
+                        g.map_or("-".into(), |g| format!("{g:032x}"))
+                    ));
+                } else {
+                    bad.push(String::new());
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{name} ({tag}): {} mismatches\n{}", bad.len(), bad.join("\n"));
+        eprintln!("{name} ({tag}): {} results matched", expected.len());
+    }
+}
+
+#[test]
+fn vec_lanes_splat_insert_extract() {
+    require_cc!();
+    run_cases("vec_lanes", &lane_cases());
+}
+
+#[test]
+fn vec_unary_and_conversions() {
+    require_cc!();
+    run_cases("vec_unary", &unary_cases());
+}
+
+#[test]
+fn vec_binary_and_shifts() {
+    require_cc!();
+    run_cases("vec_binary", &binary_cases());
+}
+
+#[test]
+fn vec_compares() {
+    require_cc!();
+    run_cases("vec_compares", &compare_cases());
+}
+
+#[test]
+fn vec_select() {
+    require_cc!();
+    run_cases("vec_select", &select_cases());
+}
+
+#[test]
+fn vec_reductions() {
+    require_cc!();
+    run_cases("vec_reduce", &reduce_cases());
+}
+
+#[test]
+fn vec_shuffles() {
+    require_cc!();
+    run_cases("vec_shuffles", &shuffle_cases());
+}
+
+#[test]
+fn vec_composite() {
+    require_cc!();
+    run_cases("vec_composite", &composite_cases());
+}
+
+/// Signaling NaNs in every lane position of min/max reductions (the
+/// pairwise reduction order is observable only through them).
+#[test]
+fn vec_reduce_minmax_snan() {
+    require_cc!();
+    let snan32 = 0x7f80_0001u128;
+    let one = 1.0f32.to_bits() as u128;
+    let mut ins = Vec::new();
+    for l in 0..4 {
+        let mut v = 0u128;
+        for k in 0..4 {
+            let x = if k == l { snan32 } else { one + ((k as u128) << 20) };
+            v |= x << (32 * k);
+        }
+        ins.push([v, v, v]);
+    }
+    let snan64 = 0x7ff0_0000_0000_0001u128;
+    ins.push([snan64 | (2.0f64.to_bits() as u128) << 64; 3]);
+    ins.push([(snan64 << 64) | 2.0f64.to_bits() as u128; 3]);
+    let mut cases = Vec::new();
+    for s in FLOAT_SHAPES {
+        for op in ["fmin", "fmax"] {
+            cases.push(scase(format!("r = vreduce_{op}.{s} a"), s.lane_ty()));
+        }
+    }
+    run_cases_with("vec_reduce_snan", &cases, &ins);
+}

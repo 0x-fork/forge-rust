@@ -66,6 +66,10 @@ pub struct RegEnv {
 
 /// Instruction flag: a register-to-register copy `Def(dst), Use(src)`.
 pub const INST_IS_MOVE: u8 = 1;
+/// Instruction flag: operand 0 (a `Def`) prefers the register of operand 1
+/// (a `Use`), e.g. a destructive two-address instruction that otherwise
+/// needs a copy first (AArch64 `ins`, `bsl`). Only a hint.
+pub const INST_REUSE_HINT: u8 = 2;
 pub const NO_CLOBBER: u16 = u16::MAX;
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -509,6 +513,15 @@ impl RegAllocator {
                             }
                         }
                     }
+                }
+                if f.insts[i as usize].flags & INST_REUSE_HINT != 0
+                    && ops.len() >= 2
+                    && ops[0].kind == OperandKind::Def
+                    && ops[1].kind == OperandKind::Use
+                    && let (Some(dv), Some(sv)) = (ops[0].reg.as_vreg(), ops[1].reg.as_vreg())
+                    && self.hint_vreg[dv.index()] == NONE
+                {
+                    self.hint_vreg[dv.index()] = sv.0;
                 }
                 if f.insts[i as usize].flags & INST_IS_MOVE != 0 && ops.len() == 2 {
                     let (d, s) = (ops[0].reg, ops[1].reg);
