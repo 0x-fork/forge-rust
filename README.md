@@ -24,7 +24,9 @@ RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib -C
 Passing `--target` keeps build scripts and proc-macros on LLVM (they run
 inside the compiler). Debug knobs: `FORGE_DUMP_IR=1` (+ `FORGE_DUMP_FILTER`),
 `FORGE_VERIFY=1`, `FORGE_OPT=0..3`, `FORGE_TIME=1`, `FORGE_PRINT_AFTER=<pass>`,
-`FORGE_VECTORIZE=0`, `FORGE_NO_VECTOR_SIMD=1`.
+`FORGE_VECTORIZE=0`, `FORGE_NO_VECTOR_SIMD=1`, `FORGE_PRINT_FUNC=<substr>`
+(limits `FORGE_PRINT_AFTER`), `FORGE_NO_CRATE_OPT=1` (optimize each CGU
+alone), `FORGE_NO_TAIL_CALLS=1`, `FORGE_INLINE_THRESHOLD=<n>`.
 
 ## Results (Apple M4 Pro, CPU time, vs LLVM from the same nightly)
 
@@ -82,12 +84,24 @@ that is what makes `hashmap` (hashbrown's NEON groups) faster than LLVM.
 
 | workload | LLVM | Forge | Forge / LLVM |
 |---|---:|---:|---:|
-| `syn`: parse + print 11 MB of Rust | 1.19 s | 1.63–1.94 s | **1.4–1.6×** |
-| `regex` + `serde_json` (bench/realworld) | 0.011 s | 0.016 s | ~1.45× (too short to be precise) |
+| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 5) | 4.1–4.3 G | 5.0–5.4 G | **1.20–1.24×** |
+| `syn` (CPU time) | 1.20 s | 1.57 s | ~1.3× |
+| `regex` + `serde_json` (bench/realworld) | 0.011 s | 0.014 s | ~1.3× (too short to be precise) |
 
-Outputs are identical. Real-world code is further behind than the
-microbenchmarks: this is the main remaining runtime gap, and it is not
-about vectorization (syn without the vectorizers: 1.98 s).
+Outputs are identical. Cycles and instructions come from `/usr/bin/time -l`;
+they move far less than CPU time on the loaded machine. The `syn` gap went
+from 1.63× to ~1.22× (cycles) with four changes, measured one by one:
+
+| change | syn cycles vs LLVM |
+|---|---:|
+| before | 1.63× |
+| crate-wide optimization (CGUs linked into one module, so inlining crosses them like LLVM's local ThinLTO) | 1.42× |
+| `memcmp` of a constant length → loads; equality propagation (`len == 8` makes `memcmp(.., len)` constant) | 1.29× |
+| tail calls (`b` instead of `bl` + `ret`: 236 → 1242 in syn) | 1.24× |
+
+What remains is spread out: Forge still executes ~23% more instructions
+(enum discriminant decoding, the proc-macro2 lexer, `Vec<TokenTree>`
+clone). More inlining does not help (thresholds 200 and 400 are slower).
 
 ## Reproduce
 

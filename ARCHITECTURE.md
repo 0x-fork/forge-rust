@@ -47,6 +47,14 @@ every layer small and fast.
   monomorphization, mem2reg after inlining, LICM, bounds-check elimination.
 * **SSA from the start.** The frontend keeps non-address-taken scalar and
   scalar-pair locals in SSA variables, so most code never touches memory.
+* **Crate-wide optimization.** Optimized builds take rustc's local-ThinLTO
+  hooks: CGUs come back unoptimized, `run_thin_lto` links them
+  (`forge_ir::merge_modules`: imports resolve to definitions, copies of the
+  same `#[inline]` instance are deduplicated, other private symbols are
+  renamed) and one module is optimized and compiled. Inlining then crosses
+  CGU boundaries, and duplicated `#[inline]` bodies are optimized once (syn
+  build: Forge backend time 0.52 s → 0.22 s). Incremental builds keep CGUs
+  separate.
 * **Parallelism.** Each CGU is lowered on rustc's thread and compiled on a
   worker; functions inside a module are independent (`ModuleDecls` is shared
   read-only) so the backend can also fan out per function.
