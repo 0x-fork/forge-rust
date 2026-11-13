@@ -44,7 +44,11 @@ pub fn inline_cost(f: &Function) -> usize {
 }
 
 struct ModInfo {
+    /// SCC id per function after breaking recursive cycles at their heads
+    /// (see `break_cycles`): calls between different ids may be inlined.
     scc: Vec<u32>,
+    /// Calls to these are never inlined (entry points of recursive cycles).
+    head: BitSet,
     call_sites: Vec<u32>,
     addr_taken: BitSet,
 }
@@ -59,6 +63,51 @@ fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
         InstData::Call { callee, .. } => Some(*callee),
         _ => None,
     })
+}
+
+/// Breaks recursive cycles so that small helpers inside them can still be
+/// inlined (e.g. `check -> Option::map_or -> closure -> check`).
+///
+/// In every SCC with more than one function, the *heads* are the members
+/// that can be entered from outside the cycle: called from another SCC,
+/// non-`Local`, or address-taken. Calls to heads from inside their SCC are
+/// recursion and are never inlined; dropping those edges and recomputing
+/// SCCs lets the other members be inlined into each other and into the heads
+/// (bottom-up, as for acyclic code). Returns `(scc ids, heads, call graph
+/// without the dropped edges)`.
+fn break_cycles(
+    nf: usize,
+    succ: Vec<Vec<FuncId>>,
+    decls: &ModuleDecls,
+    addr_taken: &BitSet,
+) -> (Vec<u32>, BitSet, Vec<Vec<FuncId>>) {
+    let scc = sccs(nf, &succ);
+    let mut size = vec![0u32; nf];
+    for &c in &scc {
+        size[c as usize] += 1;
+    }
+    let mut head = BitSet::new(nf);
+    if !size.iter().any(|&n| n > 1) {
+        return (scc, head, succ);
+    }
+    for f in 0..nf {
+        let in_cycle = size[scc[f] as usize] > 1;
+        if in_cycle && (decls.funcs[f].linkage != Linkage::Local || addr_taken.contains(f)) {
+            head.insert(f);
+        }
+        for &g in &succ[f] {
+            if scc[g.index()] != scc[f] && size[scc[g.index()] as usize] > 1 {
+                head.insert(g.index());
+            }
+        }
+    }
+    let succ2: Vec<Vec<FuncId>> = succ
+        .iter()
+        .enumerate()
+        .map(|(f, gs)| gs.iter().copied().filter(|g| !(scc[g.index()] == scc[f] && head.contains(g.index()))).collect())
+        .collect();
+    let scc2 = sccs(nf, &succ2);
+    (scc2, head, succ2)
 }
 
 /// Tarjan's SCC algorithm (iterative). Returns the SCC id of each node.
@@ -147,8 +196,8 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
             }
         }
     }
-    let scc = sccs(nf, &succ);
-    let info = ModInfo { scc, call_sites, addr_taken };
+    let (scc, head, succ) = break_cycles(nf, succ, decls, &addr_taken);
+    let info = ModInfo { scc, head, call_sites, addr_taken };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -324,7 +373,7 @@ fn should_inline(
     loop_depth: u32,
     nconst_args: usize,
 ) -> Option<usize> {
-    if callee == caller || info.scc[callee.index()] == info.scc[caller.index()] {
+    if callee == caller || info.head.contains(callee.index()) || info.scc[callee.index()] == info.scc[caller.index()] {
         return None;
     }
     let d = decls.func(callee);
@@ -378,7 +427,9 @@ fn inline_into(
 ) -> bool {
     // Quick exit: no call has an inlinable callee.
     let any = direct_callees(f).any(|g| {
-        info.scc[g.index()] != info.scc[fid.index()] && done.get(g.index()).is_some_and(|d| d.get().is_some())
+        info.scc[g.index()] != info.scc[fid.index()]
+            && !info.head.contains(g.index())
+            && done.get(g.index()).is_some_and(|d| d.get().is_some())
     });
     if !any {
         return false;

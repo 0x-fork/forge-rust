@@ -20,6 +20,7 @@ use crate::place::{CPlace, CValue, Pointer};
 pub(crate) fn simd_abi_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> Type {
     match layout.size.bytes() {
         8 => Type::F64,
+        16 => Type::V128,
         n => tcx.dcx().fatal(format!(
             "rustc_codegen_forge: {n}-byte SIMD vectors ({}) are not supported yet",
             layout.ty
@@ -455,4 +456,108 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
 fn d_copy<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, d: &Dest<'tcx>, v: CValue<'tcx>) {
     let place = CPlace::for_ptr(d.ptr, v.layout());
     place.write_cvalue(fx, v);
+}
+
+/// `llvm.aarch64.*` intrinsics called by `core::arch` (declared with
+/// `#[link_name = "llvm..."]`). Common families are emulated lane by lane;
+/// anything else is a fatal "unsupported" error.
+pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    name: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) {
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let Some(rest) = name.strip_prefix("llvm.aarch64.") else {
+        fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
+    };
+    let base = rest.trim_start_matches("neon.").split('.').next().unwrap_or("");
+    match base {
+        "dmb" | "dsb" | "isb" => {
+            fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst);
+        }
+        "hint" | "yield" => {}
+        // Pairwise: result = [op(x0,x1), op(x2,x3), .., op(y0,y1), ..]
+        "umaxp" | "smaxp" | "uminp" | "sminp" | "addp" | "fmaxp" | "fminp" | "faddp" | "fmaxnmp" | "fminnmp" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let half = l.count / 2;
+            for i in 0..l.count {
+                let (src, j) = if i < half { (px, 2 * i) } else { (py, 2 * (i - half)) };
+                let a = read_lane(fx, src, &l, j);
+                let b = read_lane(fx, src, &l, j + 1);
+                let v = lane_binop(fx, base.trim_end_matches('p'), l.ty, a, b, span);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        // Across-lane reductions to a scalar (result may be wider, e.g. i32 for u8 lanes).
+        "umaxv" | "smaxv" | "uminv" | "sminv" | "uaddv" | "saddv" | "fmaxv" | "fminv" | "fmaxnmv" | "fminnmv"
+        | "faddv" | "uaddlv" | "saddlv" => {
+            let x = op(fx, 0);
+            let l = lanes(fx, x.layout().ty);
+            let px = mem(fx, x);
+            let rty = match ret.layout().backend_repr {
+                BackendRepr::Scalar(s) => fx.scalar_ty(s),
+                _ => fx.tcx.dcx().span_fatal(span, format!("unexpected result of `{name}`")),
+            };
+            let widen = base.ends_with("lv") || (l.ty.is_int() && rty.bits() > l.ty.bits());
+            let signed = base.starts_with('s');
+            let acc_ty = if widen { rty } else { l.ty };
+            let mut acc = read_lane(fx, px, &l, 0);
+            if widen {
+                acc = fx.bcx.int_cast(acc, acc_ty, signed);
+            }
+            let kind = base.trim_end_matches('v').trim_end_matches('l');
+            for i in 1..l.count {
+                let mut a = read_lane(fx, px, &l, i);
+                if widen {
+                    a = fx.bcx.int_cast(a, acc_ty, signed);
+                }
+                acc = lane_binop(fx, kind, acc_ty, acc, a, span);
+            }
+            let acc = if acc_ty == rty { acc } else { fx.bcx.int_cast(acc, rty, signed) };
+            ret.write_cvalue(fx, CValue::by_val(acc, ret.layout()));
+        }
+        // Table lookup: result[i] = idx[i] < 16 ? table[idx[i]] : 0.
+        "tbl1" => {
+            let (t, idx) = (op(fx, 0), op(fx, 1));
+            let tl = lanes(fx, t.layout().ty);
+            let il = lanes(fx, idx.layout().ty);
+            let (pt, pi) = (mem(fx, t), mem(fx, idx));
+            let d = dest(fx, ret);
+            let tbase = pt.get_addr(fx);
+            for i in 0..il.count {
+                let k = read_lane(fx, pi, &il, i);
+                let k64 = fx.bcx.int_cast(k, Type::PTR, false);
+                let inb = fx.bcx.icmp_imm(IntCC::Ult, k64, tl.count as i64);
+                let clamped = fx.bcx.band_imm(k64, (tl.count - 1) as i64);
+                let a = fx.bcx.iadd(tbase, clamped);
+                let v = fx.bcx.load(Type::I8, MemFlags::NOTRAP, a, 0);
+                let z = fx.bcx.iconst(Type::I8, 0);
+                let v = fx.bcx.select(inb, v, z);
+                write_lane(fx, d.ptr, &il, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        _ => fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge yet")),
+    }
+}
+
+fn lane_binop(fx: &mut FunctionCx<'_, '_, '_>, kind: &str, ty: Type, a: Value, b: Value, span: Span) -> Value {
+    let op = match (kind, ty.is_float()) {
+        ("umax", false) => BinaryOp::Umax,
+        ("smax", false) => BinaryOp::Smax,
+        ("umin", false) => BinaryOp::Umin,
+        ("smin", false) => BinaryOp::Smin,
+        ("add" | "uadd" | "sadd", false) => BinaryOp::Iadd,
+        ("add" | "fadd", true) => BinaryOp::Fadd,
+        ("fmax" | "fmaxnm", true) => BinaryOp::Fmax,
+        ("fmin" | "fminnm", true) => BinaryOp::Fmin,
+        _ => fx.tcx.dcx().span_fatal(span, format!("unsupported lane operation `{kind}` on {ty}")),
+    };
+    fx.bcx.binary(op, a, b)
 }

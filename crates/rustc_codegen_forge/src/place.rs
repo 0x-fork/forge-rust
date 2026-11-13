@@ -580,7 +580,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
             return v;
         }
         assert_eq!(from.bits(), ty.bits(), "bitcast between differently sized types {from} -> {ty}");
-        if from.is_float() != ty.is_float() {
+        if from.is_float() != ty.is_float() || from.is_vector() != ty.is_vector() {
             self.bcx.unary(UnaryOp::Bitcast, ty, v)
         } else {
             v

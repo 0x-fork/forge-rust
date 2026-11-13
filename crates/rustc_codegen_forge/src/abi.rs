@@ -445,10 +445,12 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
             }
             InstanceKind::LlvmIntrinsic(_) => {
                 let name = fx.tcx.symbol_name(instance).name;
-                fx.tcx.dcx().span_fatal(
-                    source_info.span,
-                    format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"),
-                );
+                crate::simd::codegen_llvm_intrinsic_call(fx, name, args, ret_place, source_info.span);
+                match target {
+                    Some(t) => fx.bcx.jump(t, &[]),
+                    None => fx.bcx.trap(1),
+                }
+                return;
             }
             InstanceKind::Shim(ShimKind::DropGlue(_, None)) => {
                 match target {
