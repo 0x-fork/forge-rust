@@ -1,0 +1,1068 @@
+//! `forge` as cargo's `RUSTC_WRAPPER`: every rustc invocation of a
+//! `forge build` goes through [`run`].
+//!
+//! For each compilation it
+//!
+//! 1. picks the backend: Forge for target code (`-C panic=abort`, not a
+//!    proc-macro), LLVM for what runs inside the compiler or needs unwinding;
+//! 2. computes a key from everything that determines the output;
+//! 3. on a hit, clones the outputs from the store into `--out-dir` and
+//!    replays rustc's messages; on a miss, runs rustc and stores the result.
+//!
+//! ## The key
+//!
+//! Level 1 (`K1`), known before compiling: rustc version, backend (plugin
+//! content hash) and whether this unit uses it, the working directory, every
+//! argument (features and cfgs, opt flags, `-C metadata`, RUSTFLAGS, ...),
+//! the environment cargo sets (`CARGO_PKG_*`, ...), the contents of the
+//! build script's `OUT_DIR`, and the identity of every `--extern`.
+//!
+//! Level 2: the source files and `env!` variables rustc actually read. They
+//! are only known after a compilation (from its dep-info), so each stored
+//! unit keeps that list in its manifest, and a lookup re-hashes the files of
+//! every manifest under `K1` until one matches. A crate is never identified
+//! by its name or version: only by the bytes rustc read.
+//!
+//! ## Dependency identity
+//!
+//! Next to each output file `F` the wrapper leaves a small id file holding
+//! `H(K1, sha256(F))`. A dependent hashes that id for its `--extern`. Since
+//! `K1` contains the ids of the unit's own dependencies, an id covers the
+//! whole dependency graph below it, object code included; that is what
+//! makes caching a link step (a binary, a proc-macro) sound. An extern
+//! without a valid id file (built by plain cargo, or modified since) is
+//! hashed by content instead, and nothing linking against it is cached.
+//!
+//! Paths inside the project's target directory are replaced by placeholders
+//! in keys, dep-info and messages, so a unit built in one project is found
+//! from another. An output that embeds the target directory's path is not
+//! stored.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::sha256::{self, Sha256};
+use crate::store::{self, Manifest, Method, Output, Store};
+
+pub const HOST_TARGET: &str = "aarch64-apple-darwin";
+
+/// What the `forge` front-end decided, passed through the environment.
+pub struct Ctx {
+    pub store_root: PathBuf,
+    pub no_store: bool,
+    pub rustc_id: String,
+    /// The Forge plugin, when this build uses it.
+    pub backend: Option<String>,
+    pub backend_id: String,
+    /// Value for `-Zthreads`, if the front-end wants the parallel frontend.
+    pub threads: Option<String>,
+    pub session: Option<PathBuf>,
+}
+
+impl Ctx {
+    pub fn from_env() -> Option<Ctx> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Some(Ctx {
+            store_root: PathBuf::from(var("__FORGE_STORE")?),
+            no_store: var("__FORGE_NO_STORE").is_some(),
+            rustc_id: var("__FORGE_RUSTC_ID")?,
+            backend: var("__FORGE_BACKEND"),
+            backend_id: var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()),
+            threads: var("__FORGE_THREADS"),
+            session: var("__FORGE_SESSION").map(PathBuf::from),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extern {
+    /// `name` or `opts:name`.
+    pub spec: String,
+    pub path: Option<String>,
+}
+
+/// One rustc compilation, as cargo asked for it.
+#[derive(Debug, Clone)]
+pub struct Invocation {
+    pub crate_name: String,
+    pub crate_types: Vec<String>,
+    pub emit: Vec<String>,
+    pub out_dir: PathBuf,
+    pub extra_filename: String,
+    pub externs: Vec<Extern>,
+    /// `-L` directories other than `dependency=` ones: (kind, path).
+    pub search_dirs: Vec<(String, String)>,
+    pub target: Option<String>,
+    pub panic_abort: bool,
+    pub is_test: bool,
+    /// Every argument that goes into the key verbatim, as (flag, value).
+    pub hashed: Vec<(String, String)>,
+    /// Why this unit must not be stored, if so.
+    pub uncacheable: Option<&'static str>,
+}
+
+const LONG_WITH_VALUE: &[&str] = &[
+    "--cfg", "--check-cfg", "--crate-name", "--crate-type", "--edition", "--emit", "--print", "--extern", "--sysroot",
+    "--error-format", "--json", "--color", "--diagnostic-width", "--remap-path-prefix", "--cap-lints", "--codegen",
+    "--out-dir", "--explain", "--target", "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--env-set",
+];
+
+impl Invocation {
+    /// `None` when `args` is not a compilation the wrapper understands
+    /// (`rustc -vV`, `--print`, stdin input, ...): those run untouched.
+    pub fn parse(args: &[String]) -> Option<Invocation> {
+        let mut inv = Invocation {
+            crate_name: String::new(),
+            crate_types: Vec::new(),
+            emit: Vec::new(),
+            out_dir: PathBuf::new(),
+            extra_filename: String::new(),
+            externs: Vec::new(),
+            search_dirs: Vec::new(),
+            target: None,
+            panic_abort: false,
+            is_test: false,
+            hashed: Vec::new(),
+            uncacheable: None,
+        };
+        let mut input = None;
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            i += 1;
+            if a.starts_with('@') || a == "-" {
+                return None;
+            }
+            if !a.starts_with('-') {
+                if input.replace(a).is_some() {
+                    return None;
+                }
+                inv.hashed.push(("input".into(), a.into()));
+                continue;
+            }
+            let take = |i: &mut usize| -> Option<String> {
+                let v = args.get(*i)?.clone();
+                *i += 1;
+                Some(v)
+            };
+            let (flag, value): (String, String) = if a.starts_with("--") {
+                match a.split_once('=') {
+                    Some((f, v)) => (f.into(), v.into()),
+                    None if LONG_WITH_VALUE.contains(&a) => (a.into(), take(&mut i)?),
+                    None => (a.into(), String::new()),
+                }
+            } else {
+                let (f, rest) = a.split_at(2);
+                if !rest.is_empty() {
+                    (f.into(), rest.into())
+                } else if matches!(f, "-C" | "-Z" | "-L" | "-l" | "-A" | "-W" | "-D" | "-F" | "-o") {
+                    (f.into(), take(&mut i)?)
+                } else {
+                    (f.into(), String::new())
+                }
+            };
+            match flag.as_str() {
+                "--print" | "--explain" | "--version" | "-V" | "-h" | "--help" | "-o" => return None,
+                "--crate-name" => inv.crate_name = value.clone(),
+                "--crate-type" => inv.crate_types.extend(value.split(',').map(str::to_string)),
+                "--emit" => {
+                    if value.contains('=') {
+                        return None;
+                    }
+                    inv.emit.extend(value.split(',').map(str::to_string));
+                }
+                "--target" => inv.target = Some(value.clone()),
+                "--test" => inv.is_test = true,
+                "--out-dir" => {
+                    inv.out_dir = PathBuf::from(&value);
+                    continue;
+                }
+                "--extern" => {
+                    let (spec, path) = match value.split_once('=') {
+                        Some((s, p)) => (s.to_string(), Some(p.to_string())),
+                        None => (value.clone(), None),
+                    };
+                    inv.externs.push(Extern { spec, path });
+                    continue;
+                }
+                "-L" => {
+                    let (kind, path) = match value.split_once('=') {
+                        Some((k, p)) => (k, p),
+                        None => ("all", value.as_str()),
+                    };
+                    // The crates found through `dependency=` directories are
+                    // covered by the ids of the `--extern`s (see module doc).
+                    if kind != "dependency" {
+                        inv.search_dirs.push((kind.to_string(), path.to_string()));
+                    }
+                    continue;
+                }
+                // Rendering only.
+                "--diagnostic-width" | "--color" => continue,
+                "-C" | "--codegen" => {
+                    let (k, v) = value.split_once('=').unwrap_or((value.as_str(), ""));
+                    match k {
+                        "extra-filename" => inv.extra_filename = v.to_string(),
+                        "panic" => inv.panic_abort = v == "abort",
+                        "incremental" => {
+                            // The incremental directory is per project and its
+                            // output is not a pure function of the inputs.
+                            inv.uncacheable = Some("incremental");
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            inv.hashed.push((flag, value));
+        }
+        input?;
+        if inv.crate_name.is_empty() || inv.out_dir.as_os_str().is_empty() || !inv.out_dir.is_absolute() {
+            return None;
+        }
+        if !inv.emit.iter().any(|e| e == "dep-info") {
+            inv.uncacheable = Some("no dep-info");
+        }
+        Some(inv)
+    }
+
+    /// Does this unit run the linker (so its output depends on the object
+    /// code of every crate below it, not just their metadata)?
+    pub fn is_link(&self) -> bool {
+        let links = self.is_test || self.crate_types.is_empty() || self.crate_types.iter().any(|t| !matches!(t.as_str(), "lib" | "rlib"));
+        links && self.emit.iter().any(|e| e == "link")
+    }
+
+    /// Target code goes through Forge; proc-macros (dylibs loaded by rustc)
+    /// and everything cargo builds for the host with unwinding stay on LLVM.
+    pub fn uses_forge(&self, ctx: &Ctx) -> bool {
+        ctx.backend.is_some()
+            && self.panic_abort
+            && !self.crate_types.iter().any(|t| t == "proc-macro")
+            && self.target.as_deref().is_none_or(|t| t == HOST_TARGET)
+            && self.emit.iter().any(|e| e == "link")
+    }
+
+    fn output_stem(&self) -> String {
+        format!("{}{}", self.crate_name, self.extra_filename)
+    }
+}
+
+/// The paths that differ from one project to the next, and their
+/// placeholders.
+pub struct Paths {
+    pub target_dir: String,
+    pub out_dir: String,
+    /// The build script's `OUT_DIR`, and what it is remapped to in outputs.
+    pub build_out: Option<(String, String)>,
+}
+
+impl Paths {
+    pub fn norm(&self, s: &str) -> String {
+        s.replace(&self.target_dir, "$TARGET")
+    }
+
+    fn norm_input(&self, path: &str) -> String {
+        if let Some((real, remapped)) = &self.build_out {
+            for prefix in [real, remapped] {
+                if let Some(rest) = path.strip_prefix(prefix.as_str()) {
+                    return format!("$OUT_DIR{rest}");
+                }
+            }
+        }
+        self.norm(path)
+    }
+
+    fn resolve_input(&self, stored: &str) -> Option<PathBuf> {
+        if let Some(rest) = stored.strip_prefix("$OUT_DIR") {
+            return Some(PathBuf::from(format!("{}{rest}", self.build_out.as_ref()?.0)));
+        }
+        Some(PathBuf::from(stored.replace("$TARGET", &self.target_dir)))
+    }
+
+    /// Text with this project's paths replaced by placeholders, or `None`
+    /// if the text cannot be made relocatable.
+    fn to_template(&self, text: &str) -> Option<String> {
+        if text.contains("$FORGE{") {
+            return None;
+        }
+        let mut t = text.replace(&self.out_dir, "$FORGE{OUT}");
+        if let Some((real, _)) = &self.build_out {
+            t = t.replace(real.as_str(), "$FORGE{BUILD_OUT}");
+        }
+        Some(t.replace(&self.target_dir, "$FORGE{TARGET}"))
+    }
+
+    fn from_template(&self, text: &str) -> String {
+        let mut t = text.replace("$FORGE{OUT}", &self.out_dir);
+        if let Some((real, _)) = &self.build_out {
+            t = t.replace("$FORGE{BUILD_OUT}", real);
+        }
+        t.replace("$FORGE{TARGET}", &self.target_dir)
+    }
+}
+
+/// Cargo marks the root of a target directory with `CACHEDIR.TAG`.
+fn find_target_dir(out_dir: &Path) -> Option<PathBuf> {
+    out_dir.ancestors().skip(1).take(8).find(|d| d.join("CACHEDIR.TAG").is_file()).map(Path::to_path_buf)
+}
+
+/// Is `s` safe to substitute textually in dep-info (which escapes spaces)
+/// and JSON (which escapes quotes and backslashes)?
+fn plain_path(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '$' | '#'))
+}
+
+/// The environment variables that go into the key: what cargo sets for the
+/// crate, what the linker reads, and the Forge plugin's knobs.
+pub fn tracked_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
+    const EXACT: &[&str] = &[
+        "CARGO_CRATE_NAME", "CARGO_BIN_NAME", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_MANIFEST_LINKS",
+        "CARGO_PRIMARY_PACKAGE", "OUT_DIR", "RUSTC_BOOTSTRAP", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+        "SDKROOT", "DEVELOPER_DIR", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE",
+    ];
+    const PREFIX: &[&str] = &["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATURE_", "CARGO_BIN_EXE_", "FORGE_"];
+    // The front-end's own settings (FORGE_THREADS reaches the key as the
+    // flag it becomes).
+    const NOT: &[&str] =
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE"];
+    vars.filter(|(k, _)| (EXACT.contains(&k.as_str()) || PREFIX.iter().any(|p| k.starts_with(p))) && !NOT.contains(&k.as_str())).collect()
+}
+
+fn file_sha(path: &Path) -> Option<String> {
+    fs::read(path).ok().map(|d| sha256::hex_of(&d))
+}
+
+/// Hash of the names and contents of every file below `dir`.
+fn tree_hash(dir: &Path) -> String {
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, String)>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let name = format!("{rel}/{}", e.file_name().to_string_lossy());
+            match e.file_type() {
+                Ok(t) if t.is_dir() => walk(&e.path(), &name, out),
+                Ok(t) if t.is_symlink() => out.push((name, format!("link:{:?}", fs::read_link(e.path()).ok()))),
+                _ => out.push((name, file_sha(&e.path()).unwrap_or_default())),
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, "", &mut files);
+    files.sort();
+    let mut h = Sha256::new();
+    for (name, sha) in files {
+        h.field(name);
+        h.field(sha);
+    }
+    h.hex()
+}
+
+fn id_file(artifact: &Path) -> PathBuf {
+    let name = artifact.file_name().unwrap_or_default();
+    artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
+}
+
+fn stamp(md: &fs::Metadata) -> String {
+    let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}\t{mtime}", md.len())
+}
+
+/// Records the identity of an output file next to it (see module doc).
+fn write_id(artifact: &Path, id: &str, complete: bool) {
+    let Ok(md) = fs::metadata(artifact) else { return };
+    let path = id_file(artifact);
+    let _ = fs::create_dir_all(path.parent().unwrap());
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    if fs::write(&tmp, format!("1\t{}\t{id}\t{}\n", stamp(&md), complete as u8)).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+/// The identity of a file passed as `--extern`, and whether it covers the
+/// object code of everything below it.
+fn extern_id(artifact: &Path) -> (String, bool) {
+    let Ok(md) = fs::metadata(artifact) else { return ("missing".into(), false) };
+    if let Ok(text) = fs::read_to_string(id_file(artifact)) {
+        if let Some(rest) = text.trim_end().strip_prefix(&format!("1\t{}\t", stamp(&md))) {
+            if let Some((id, complete)) = rest.split_once('\t') {
+                return (id.to_string(), complete == "1");
+            }
+        }
+    }
+    (format!("raw:{}", file_sha(artifact).unwrap_or_default()), false)
+}
+
+fn unit_id(k1: &str, content_sha: &str) -> String {
+    let mut h = Sha256::new();
+    h.field("forge-id");
+    h.field(k1);
+    h.field(content_sha);
+    h.hex()
+}
+
+/// The first-level key, and whether every dependency has a complete id.
+pub fn level1_key(
+    ctx: &Ctx,
+    inv: &Invocation,
+    cwd: &str,
+    paths: &Paths,
+    env: &BTreeMap<String, String>,
+    extra: &[String],
+    uses_forge: bool,
+) -> (String, bool) {
+    let mut h = Sha256::new();
+    let mut complete = true;
+    // FORGE_KEY_TRACE=<dir> writes what went into each key, to find out why
+    // two builds did not share a unit.
+    let trace_dir = std::env::var_os("FORGE_KEY_TRACE");
+    h.trace = trace_dir.as_ref().map(|_| String::new());
+    h.field("forge-unit-v1");
+    h.field(&ctx.rustc_id);
+    // The plugin only matters to the units it compiles; the others (host
+    // code, checks, tests) are shared with LLVM-only builds.
+    h.field(if uses_forge { ctx.backend_id.as_str() } else { "llvm" });
+    h.field(paths.norm(cwd));
+    h.field("args");
+    for (flag, value) in &inv.hashed {
+        h.field(flag);
+        h.field(paths.norm(value));
+    }
+    h.field("extra");
+    for e in extra {
+        h.field(paths.norm(e));
+    }
+    h.field("externs");
+    for e in &inv.externs {
+        h.field(&e.spec);
+        match &e.path {
+            Some(p) => {
+                let p = Path::new(p);
+                let (id, ok) = extern_id(p);
+                complete &= ok;
+                h.field(p.file_name().unwrap_or_default().as_encoded_bytes());
+                h.field(id);
+            }
+            None => h.field("-"),
+        }
+    }
+    h.field("search");
+    for (kind, path) in &inv.search_dirs {
+        h.field(kind);
+        h.field(paths.norm(path));
+        // Libraries a build script produced are inputs; system directories
+        // are identified by their path, as cargo does.
+        if path.starts_with(&paths.target_dir) {
+            h.field(tree_hash(Path::new(path)));
+        }
+    }
+    h.field("env");
+    for (k, v) in env {
+        h.field(k);
+        if k == "OUT_DIR" {
+            h.field(tree_hash(Path::new(v)));
+        } else {
+            h.field(paths.norm(v));
+        }
+    }
+    let trace = h.trace.take();
+    let key = h.hex();
+    if let (Some(dir), Some(trace)) = (trace_dir, trace) {
+        let _ = fs::write(Path::new(&dir).join(format!("{}{}-{}", inv.crate_name, inv.extra_filename, &key[..12])), trace);
+    }
+    (key, complete)
+}
+
+/// Source files and tracked environment variables from a rustc dep-info
+/// file.
+pub fn parse_depinfo(text: &str) -> (Vec<String>, Vec<(String, Option<String>)>) {
+    let unescape = |s: &str| s.replace("\\ ", " ").replace("\\\\", "\\");
+    let (mut files, mut env) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        if let Some(dep) = line.strip_prefix("# env-dep:") {
+            let unesc = |s: &str| s.replace("\\n", "\n").replace("\\r", "\r").replace("\\\\", "\\");
+            match dep.split_once('=') {
+                Some((k, v)) => env.push((k.to_string(), Some(unesc(v)))),
+                None => env.push((dep.to_string(), None)),
+            }
+        } else if let Some(file) = line.strip_suffix(':') {
+            // rustc adds an empty rule for every source file.
+            if !line.starts_with('#') && !file.is_empty() {
+                files.push(unescape(file));
+            }
+        }
+    }
+    (files, env)
+}
+
+fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<String>)]) -> String {
+    let mut h = Sha256::new();
+    h.field(k1);
+    for (path, sha) in inputs {
+        h.field(path);
+        h.field(sha);
+    }
+    h.field("env");
+    for (k, v) in env {
+        h.field(k);
+        h.field(v.as_deref().unwrap_or("\0unset"));
+    }
+    h.hex()
+}
+
+fn inputs_match(m: &Manifest, paths: &Paths) -> bool {
+    m.inputs.iter().all(|(stored, sha)| paths.resolve_input(stored).and_then(|p| file_sha(&p)).as_deref() == Some(sha))
+        && m.env.iter().all(|(k, v)| std::env::var(k).ok().map(|x| paths.norm(&x)) == *v)
+}
+
+fn json_string_field(line: &str, key: &str) -> Option<String> {
+    let start = line.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let end = line[start..].find('"')?;
+    Some(line[start..start + end].to_string())
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    let Some(&first) = needle.first() else { return false };
+    let mut from = 0;
+    while let Some(p) = hay[from..].iter().position(|&b| b == first) {
+        if hay[from + p..].starts_with(needle) {
+            return true;
+        }
+        from += p + 1;
+    }
+    false
+}
+
+/// The files rustc wrote for this unit: (path relative to `--out-dir`,
+/// absolute path). Other units may share the directory, so files are
+/// matched by name, and files not written since `since` are stale leftovers.
+fn collect_outputs(inv: &Invocation, since: SystemTime) -> io::Result<Vec<(String, PathBuf)>> {
+    fn add(path: &Path, rel: String, since: SystemTime, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+        let md = fs::symlink_metadata(path)?;
+        if md.is_dir() {
+            for e in fs::read_dir(path)? {
+                let e = e?;
+                add(&e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), since, out)?;
+            }
+        } else if md.is_file() {
+            if md.modified()? >= since {
+                out.push((rel, path.to_path_buf()));
+            }
+        } else {
+            return Err(io::Error::other("unsupported file type in rustc output"));
+        }
+        Ok(())
+    }
+    let stem = inv.output_stem();
+    let mut out = Vec::new();
+    for e in fs::read_dir(&inv.out_dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let rest = name.strip_prefix("lib").and_then(|n| n.strip_prefix(&stem)).or_else(|| name.strip_prefix(&stem));
+        let ours = rest.is_some_and(|r| r.is_empty() || r.starts_with('.')) && !name.contains(".forge-tmp-");
+        if ours && name != format!("{stem}.d") {
+            add(&e.path(), name, since, &mut out)?;
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, detail: &str) {
+    let Some(path) = &ctx.session else { return };
+    if let Ok(mut f) = fs::File::options().create(true).append(true).open(path) {
+        let _ = f.write_all(format!("{kind}\t{}\t{bytes}\t{ms}\t{detail}\n", inv.crate_name).as_bytes());
+    }
+}
+
+fn exec_plain(rustc: &str, args: &[String], extra: &[String]) -> i32 {
+    match Command::new(rustc).args(args).args(extra).status() {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("forge: cannot run {rustc}: {e}");
+            1
+        }
+    }
+}
+
+struct Unit<'a> {
+    ctx: &'a Ctx,
+    inv: &'a Invocation,
+    paths: &'a Paths,
+    store: &'a Store,
+    k1: String,
+    complete: bool,
+}
+
+impl Unit<'_> {
+    /// Restores the unit from `m`. On error nothing has been printed, and
+    /// the caller compiles instead.
+    fn restore(&self, manifest: &Path, m: &Manifest) -> io::Result<()> {
+        let stderr = String::from_utf8(self.store.read_blob(&m.stderr)?).map_err(io::Error::other)?;
+        let stdout = if m.stdout.is_empty() { Vec::new() } else { self.store.read_blob(&m.stdout)? };
+        let dep = match &m.depinfo {
+            Some((name, sha)) => Some((name, String::from_utf8(self.store.read_blob(sha)?).map_err(io::Error::other)?)),
+            None => None,
+        };
+        let bad = |rel: &str| rel.is_empty() || Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_)));
+        if m.outputs.iter().any(|o| bad(&o.rel)) || dep.as_ref().is_some_and(|d| bad(d.0)) {
+            return Err(io::Error::other("bad path in manifest"));
+        }
+        let (mut bytes, mut method) = (0, Method::Clone);
+        for o in &m.outputs {
+            let dest = self.inv.out_dir.join(&o.rel);
+            if self.store.materialize(&o.sha, &dest, o.exec)? == Method::Copy {
+                method = Method::Copy;
+            }
+            write_id(&dest, &unit_id(&self.k1, &o.sha), self.complete);
+            bytes += o.size;
+        }
+        if let Some((name, text)) = dep {
+            fs::write(self.inv.out_dir.join(name), self.paths.from_template(&text))?;
+        }
+        self.store.touch(manifest);
+        self.store.log_stat("hit", bytes, m.compile_ms, method);
+        session_log(self.ctx, "hit", self.inv, bytes, m.compile_ms, method.name());
+        let _ = io::stdout().write_all(&stdout);
+        let _ = io::stderr().write_all(self.paths.from_template(&stderr).as_bytes());
+        Ok(())
+    }
+
+    /// Runs rustc, then records ids for the outputs and, unless `why_not`,
+    /// stores them.
+    fn compile(&self, rustc: &str, args: &[String], extra: &[String], mut why_not: Option<&'static str>) -> i32 {
+        let started = SystemTime::now();
+        let clock = Instant::now();
+        let mut child = match Command::new(rustc).args(args).args(extra).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("forge: cannot run {rustc}: {e}");
+                return 1;
+            }
+        };
+        let mut child_out = child.stdout.take().unwrap();
+        let out_thread = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = child_out.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = io::stdout().write_all(&buf[..n]);
+                all.extend_from_slice(&buf[..n]);
+            }
+            all
+        });
+        let mut stderr_all = Vec::new();
+        let mut reader = BufReader::new(child.stderr.take().unwrap());
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            // With pipelining, cargo starts the dependents as soon as it
+            // sees the metadata: its id must be on disk before that.
+            if contains(&line, b"\"$message_type\":\"artifact\"") && contains(&line, b"\"emit\":\"metadata\"") {
+                if let Some(path) = std::str::from_utf8(&line).ok().and_then(|l| json_string_field(l, "artifact")) {
+                    if let Some(sha) = file_sha(Path::new(&path)) {
+                        write_id(Path::new(&path), &unit_id(&self.k1, &sha), self.complete);
+                    }
+                }
+            }
+            let _ = io::stderr().write_all(&line);
+            stderr_all.extend_from_slice(&line);
+        }
+        let status = child.wait();
+        let stdout_all = out_thread.join().unwrap_or_default();
+        let code = status.map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+        if code != 0 {
+            return code;
+        }
+        let ms = clock.elapsed().as_millis() as u64;
+        let outputs = match collect_outputs(self.inv, started) {
+            Ok(o) => o,
+            Err(_) => {
+                session_log(self.ctx, "miss", self.inv, 0, ms, "unreadable outputs");
+                return 0;
+            }
+        };
+        // Hash the outputs: for their ids, and for the store.
+        let needle = self.paths.target_dir.as_bytes();
+        let mut recorded = Vec::new();
+        let mut bytes = 0;
+        for (rel, path) in &outputs {
+            let Ok(data) = fs::read(path) else { continue };
+            let sha = sha256::hex_of(&data);
+            write_id(path, &unit_id(&self.k1, &sha), self.complete);
+            if contains(&data, needle) {
+                why_not = why_not.or(Some("output embeds the target directory"));
+            }
+            let exec = fs::metadata(path).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
+            bytes += data.len() as u64;
+            recorded.push((path, Output { rel: rel.clone(), sha, size: data.len() as u64, exec }));
+        }
+        if recorded.len() != outputs.len() {
+            why_not = why_not.or(Some("unreadable outputs"));
+        }
+        let stored = why_not.is_none().then(|| self.put(started, ms, &recorded, &stderr_all, &stdout_all)).unwrap_or(Err(why_not.unwrap_or("")));
+        match stored {
+            Ok(method) => {
+                self.store.log_stat("put", bytes, ms, method);
+                session_log(self.ctx, "miss", self.inv, bytes, ms, "stored");
+            }
+            Err(why) => session_log(self.ctx, "miss", self.inv, bytes, ms, why),
+        }
+        0
+    }
+
+    fn put(&self, started: SystemTime, ms: u64, outputs: &[(&PathBuf, Output)], stderr: &[u8], stdout: &[u8]) -> Result<Method, &'static str> {
+        let dep_name = format!("{}.d", self.inv.output_stem());
+        let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
+        let (files, env_deps) = parse_depinfo(&dep_text);
+        let mut inputs = Vec::new();
+        for file in files {
+            let stored = self.paths.norm_input(&file);
+            let real = self.paths.resolve_input(&stored).ok_or("unresolvable source path")?;
+            let md = fs::metadata(&real).map_err(|_| "missing source file")?;
+            // A file written while rustc ran may not be what rustc read.
+            if md.modified().map_or(true, |t| t >= started) {
+                return Err("source changed during the build");
+            }
+            inputs.push((stored, file_sha(&real).ok_or("unreadable source file")?));
+        }
+        // OUT_DIR is in the key by content, not by path.
+        let env: Vec<_> = env_deps.into_iter().filter(|(k, _)| k != "OUT_DIR").map(|(k, v)| (k, v.map(|v| self.paths.norm(&v)))).collect();
+        let k2 = level2_key(&self.k1, &inputs, &env);
+        let io = |_| "store write failed";
+        let stderr = self.paths.to_template(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?).ok_or("unrelocatable diagnostics")?;
+        let dep = self.paths.to_template(&dep_text).ok_or("unrelocatable dep-info")?;
+        let mut method = Method::Clone;
+        for (path, o) in outputs {
+            if self.store.ingest_file(path, &o.sha).map_err(io)? == Method::Copy {
+                method = Method::Copy;
+            }
+        }
+        let m = Manifest {
+            crate_name: self.inv.crate_name.clone(),
+            created: store::now_secs(),
+            compile_ms: ms,
+            inputs,
+            env,
+            outputs: outputs.iter().map(|(_, o)| o.clone()).collect(),
+            depinfo: Some((dep_name, self.store.ingest_bytes(dep.as_bytes()).map_err(io)?)),
+            stderr: self.store.ingest_bytes(stderr.as_bytes()).map_err(io)?,
+            stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_bytes(stdout).map_err(io)? },
+        };
+        self.store.write_manifest(&self.k1, &k2, &m).map_err(io)?;
+        Ok(method)
+    }
+}
+
+/// Entry point: `args` is `<rustc> <rustc args...>`, as cargo runs a
+/// `RUSTC_WRAPPER`. Returns the exit code.
+pub fn run(args: &[String]) -> i32 {
+    let Some((rustc, rargs)) = args.split_first() else { return 2 };
+    let Some(ctx) = Ctx::from_env() else { return exec_plain(rustc, rargs, &[]) };
+    let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[]) };
+
+    let uses_forge = inv.uses_forge(&ctx);
+    let env = tracked_env(std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))));
+    let mut extra = Vec::new();
+    if let Some(n) = &ctx.threads {
+        extra.push(format!("-Zthreads={n}"));
+    }
+    // Generated sources are included by absolute path. Remapping the build
+    // script's OUT_DIR keeps that path out of the outputs of dependencies,
+    // so they can be shared; a workspace member keeps real paths in its
+    // diagnostics instead, and is simply not shared if the path leaks.
+    let build_out = env.get("OUT_DIR").map(|real| (real.clone(), format!("/forge-out-dir/{}", inv.crate_name)));
+    let remap = !ctx.no_store && !env.contains_key("CARGO_PRIMARY_PACKAGE");
+    if let (Some((real, remapped)), true) = (&build_out, remap) {
+        if plain_path(real) {
+            extra.push(format!("--remap-path-prefix={real}={remapped}"));
+        }
+    }
+    // A dylib records its own path as its install name. rustc loads a
+    // proc-macro by path and nothing links against it, so give it a fixed
+    // name: the same proc-macro is then byte-identical in every project.
+    if inv.crate_types.iter().any(|t| t == "proc-macro") && cfg!(target_os = "macos") && !ctx.no_store {
+        extra.push(format!("-Clink-arg=-Wl,-install_name,@rpath/lib{}.dylib", inv.output_stem()));
+    }
+    let hashed_extra = extra.clone();
+    if uses_forge {
+        extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
+    }
+    if ctx.no_store {
+        return exec_plain(rustc, rargs, &extra);
+    }
+
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let out_dir = inv.out_dir.to_string_lossy().into_owned();
+    let target_dir = find_target_dir(&inv.out_dir).map(|p| p.to_string_lossy().into_owned());
+    let mut why_not = inv.uncacheable;
+    if target_dir.is_none() {
+        why_not = why_not.or(Some("no target directory"));
+    }
+    let paths = Paths { target_dir: target_dir.unwrap_or_else(|| out_dir.clone()), out_dir, build_out };
+    if !plain_path(&paths.target_dir) || paths.build_out.as_ref().is_some_and(|b| !plain_path(&b.0)) {
+        why_not = why_not.or(Some("special characters in the target path"));
+    }
+    let (k1, complete) = level1_key(&ctx, &inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
+    if inv.is_link() && !complete {
+        why_not = why_not.or(Some("a dependency was not built by forge"));
+    }
+    let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra) };
+    let unit = Unit { ctx: &ctx, inv: &inv, paths: &paths, store: &store, k1, complete };
+    if why_not.is_none() {
+        for (path, m) in store.manifests(&unit.k1) {
+            if inputs_match(&m, &paths) {
+                match unit.restore(&path, &m) {
+                    Ok(()) => return 0,
+                    // A blob is gone (gc): the manifest is useless.
+                    Err(_) => drop(fs::remove_file(&path)),
+                }
+            }
+        }
+    }
+    unit.compile(rustc, rargs, &extra, why_not)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        ctx: Ctx,
+        paths: Paths,
+        env: BTreeMap<String, String>,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Fixture {
+            let dir = store::test_dir(name);
+            let target = dir.join("proj/target");
+            fs::create_dir_all(target.join("release/deps")).unwrap();
+            fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
+            fs::write(target.join("release/deps/libdep-1.rmeta"), b"dep metadata").unwrap();
+            let t = target.to_string_lossy().into_owned();
+            Fixture {
+                ctx: Ctx {
+                    store_root: dir.join("store"),
+                    no_store: false,
+                    rustc_id: "rustc 1.0".into(),
+                    backend: Some("/plugin.dylib".into()),
+                    backend_id: "plugin-hash-1".into(),
+                    threads: None,
+                    session: None,
+                },
+                paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None },
+                env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
+                dir,
+            }
+        }
+
+        fn cmdline(&self) -> String {
+            let t = &self.paths.target_dir;
+            format!(
+                "--crate-name foo --edition=2021 /reg/foo-1.2.3/src/lib.rs --crate-type lib --emit=dep-info,metadata,link \
+                 -C opt-level=3 -C panic=abort --cfg feature=\"std\" -C metadata=abc -C extra-filename=-abc \
+                 --out-dir {t}/release/deps -L dependency={t}/release/deps --extern dep={t}/release/deps/libdep-1.rmeta"
+            )
+        }
+
+        fn key_of(&self, cmdline: &str) -> String {
+            let inv = Invocation::parse(&args(cmdline)).expect("a compilation");
+            let forge = inv.uses_forge(&self.ctx);
+            level1_key(&self.ctx, &inv, "/reg/foo-1.2.3", &self.paths, &self.env, &[], forge).0
+        }
+    }
+
+    #[test]
+    fn parses_a_cargo_invocation() {
+        let f = Fixture::new("parse");
+        let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
+        assert_eq!(inv.crate_name, "foo");
+        assert_eq!(inv.crate_types, ["lib"]);
+        assert_eq!(inv.emit, ["dep-info", "metadata", "link"]);
+        assert_eq!(inv.extra_filename, "-abc");
+        assert_eq!(inv.externs.len(), 1);
+        assert!(inv.panic_abort && !inv.is_link() && inv.uncacheable.is_none());
+        assert!(inv.uses_forge(&f.ctx));
+        // Probes and version queries are not compilations.
+        assert!(Invocation::parse(&args("-vV")).is_none());
+        assert!(Invocation::parse(&args("- --crate-name ___ --print=file-names --crate-type bin")).is_none());
+        // Incremental units are compiled but never stored.
+        let inc = Invocation::parse(&args(&format!("{} -C incremental=/x/incremental", f.cmdline()))).unwrap();
+        assert_eq!(inc.uncacheable, Some("incremental"));
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn backend_choice_keeps_host_code_on_llvm() {
+        let f = Fixture::new("backend");
+        let base = f.cmdline();
+        let forge = |cmd: &str| Invocation::parse(&args(cmd)).unwrap().uses_forge(&f.ctx);
+        assert!(forge(&base));
+        assert!(!forge(&base.replace("-C panic=abort", "")), "unwinding code (host deps, tests) stays on LLVM");
+        assert!(!forge(&base.replace("--crate-type lib", "--crate-type proc-macro")));
+        assert!(!forge(&format!("{base} --target x86_64-unknown-linux-gnu")));
+        assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
+        assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn key_changes_with_everything_that_changes_the_output() {
+        let mut f = Fixture::new("key");
+        let base = f.cmdline();
+        let k = f.key_of(&base);
+        assert_eq!(k, f.key_of(&base), "the key is deterministic");
+        let mut seen = std::collections::HashSet::from([k.clone()]);
+        let mut differs = |what: &str, key: String| assert!(seen.insert(key), "{what} must change the key");
+
+        differs("an opt flag", f.key_of(&base.replace("opt-level=3", "opt-level=2")));
+        differs("a feature", f.key_of(&format!("{base} --cfg feature=\"alloc\"")));
+        differs("a removed feature", f.key_of(&base.replace("--cfg feature=\"std\"", "")));
+        differs("a cfg", f.key_of(&format!("{base} --cfg tokio_unstable")));
+        differs("a RUSTFLAGS flag", f.key_of(&format!("{base} -C target-cpu=native")));
+        differs("the crate version (source path)", f.key_of(&base.replace("foo-1.2.3", "foo-1.2.4")));
+        differs("cargo's metadata hash", f.key_of(&base.replace("metadata=abc", "metadata=abd")));
+        differs("the target triple", f.key_of(&format!("{base} --target aarch64-apple-darwin")));
+        differs("the crate type", f.key_of(&base.replace("--crate-type lib", "--crate-type dylib")));
+        differs("the panic strategy (and so the backend)", f.key_of(&base.replace("-C panic=abort", "")));
+        differs("debug info", f.key_of(&format!("{base} -C debuginfo=2")));
+
+        f.ctx.rustc_id = "rustc 1.1".into();
+        differs("the rustc version", f.key_of(&base));
+        f.ctx.backend_id = "plugin-hash-2".into();
+        differs("the plugin", f.key_of(&base));
+        f.ctx.backend = None;
+        f.ctx.backend_id = "llvm".into();
+        differs("the backend", f.key_of(&base));
+
+        f.env.insert("CARGO_PKG_VERSION".into(), "1.2.4".into());
+        differs("a cargo env var", f.key_of(&base));
+        f.env.insert("FORGE_OPT".into(), "0".into());
+        differs("a plugin knob", f.key_of(&base));
+
+        // A dependency whose bytes change changes the key ...
+        fs::write(Path::new(&f.paths.out_dir).join("libdep-1.rmeta"), b"other metadata").unwrap();
+        differs("a dependency's content", f.key_of(&base));
+        // ... and so does one whose recorded identity changes.
+        let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
+        write_id(&dep, "id-a", true);
+        differs("a dependency's id", f.key_of(&base));
+        write_id(&dep, "id-b", true);
+        differs("a dependency's id (2)", f.key_of(&base));
+        // An id that no longer describes the file on disk is ignored.
+        let with_id = f.key_of(&base);
+        fs::write(&dep, b"rebuilt behind forge's back!").unwrap();
+        assert_ne!(with_id, f.key_of(&base));
+        assert!(!extern_id(&dep).1);
+
+        // Build-script output is keyed by content.
+        let out = f.dir.join("proj/target/release/build/foo-1/out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("gen.rs"), "pub fn a() {}").unwrap();
+        f.env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
+        differs("OUT_DIR", f.key_of(&base));
+        fs::write(out.join("gen.rs"), "pub fn b() {}").unwrap();
+        differs("generated code", f.key_of(&base));
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn key_ignores_where_the_project_lives() {
+        let a = Fixture::new("reloc-a");
+        let b = Fixture::new("reloc-b");
+        assert_ne!(a.paths.target_dir, b.paths.target_dir);
+        assert_eq!(a.key_of(&a.cmdline()), b.key_of(&b.cmdline()));
+        // Rendering-only flags do not matter either.
+        assert_eq!(a.key_of(&a.cmdline()), a.key_of(&format!("{} --diagnostic-width=80", a.cmdline())));
+        // But a path crate is tied to its directory: never shared by name.
+        let inv = Invocation::parse(&args(&a.cmdline())).unwrap();
+        let k = |cwd: &str| level1_key(&a.ctx, &inv, cwd, &a.paths, &a.env, &[], true).0;
+        assert_ne!(k("/home/me/project-one"), k("/home/me/project-two"));
+        for f in [a, b] {
+            let _ = fs::remove_dir_all(&f.dir);
+        }
+    }
+
+    #[test]
+    fn link_steps_need_complete_dependency_ids() {
+        let f = Fixture::new("link");
+        let bin = f.cmdline().replace("--crate-type lib", "--crate-type bin");
+        let inv = Invocation::parse(&args(&bin)).unwrap();
+        assert!(inv.is_link());
+        let complete = |f: &Fixture| level1_key(&f.ctx, &inv, "/p", &f.paths, &f.env, &[], true).1;
+        assert!(!complete(&f), "a dependency built outside forge has no id");
+        let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
+        write_id(&dep, "id", false);
+        assert!(!complete(&f), "incompleteness propagates");
+        write_id(&dep, "id", true);
+        assert!(complete(&f));
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn depinfo_lists_sources_and_env() {
+        let text = "/t/out/libfoo.rmeta: src/lib.rs src/a\\ b.rs /t/build/out/gen.rs\n\n/t/out/foo.d: src/lib.rs src/a\\ b.rs\n\n\
+                    src/lib.rs:\nsrc/a\\ b.rs:\n/t/build/out/gen.rs:\n\n# env-dep:CARGO_PKG_NAME=foo\n# env-dep:OUT_DIR=/t/build/out\n# env-dep:MISSING\n";
+        let (files, env) = parse_depinfo(text);
+        assert_eq!(files, ["src/lib.rs", "src/a b.rs", "/t/build/out/gen.rs"]);
+        assert_eq!(
+            env,
+            [("CARGO_PKG_NAME".to_string(), Some("foo".to_string())), ("OUT_DIR".to_string(), Some("/t/build/out".to_string())), ("MISSING".to_string(), None)]
+        );
+    }
+
+    #[test]
+    fn templates_relocate_paths() {
+        let p = Paths {
+            target_dir: "/a/target".into(),
+            out_dir: "/a/target/release/deps".into(),
+            build_out: Some(("/a/target/release/build/x/out".into(), "/forge-out-dir/x".into())),
+        };
+        let q = Paths {
+            target_dir: "/b/t".into(),
+            out_dir: "/b/t/release/deps".into(),
+            build_out: Some(("/b/t/release/build/x/out".into(), "/forge-out-dir/x".into())),
+        };
+        let text = "/a/target/release/deps/libx.rmeta: /reg/x/lib.rs /a/target/release/build/x/out/gen.rs\n";
+        let t = p.to_template(text).unwrap();
+        assert!(!t.contains("/a/"));
+        assert_eq!(p.from_template(&t), text);
+        assert_eq!(q.from_template(&t), "/b/t/release/deps/libx.rmeta: /reg/x/lib.rs /b/t/release/build/x/out/gen.rs\n");
+        assert_eq!(p.norm_input("/a/target/release/build/x/out/gen.rs"), "$OUT_DIR/gen.rs");
+        assert_eq!(p.norm_input("/forge-out-dir/x/gen.rs"), "$OUT_DIR/gen.rs");
+        assert_eq!(q.resolve_input("$OUT_DIR/gen.rs").unwrap(), Path::new("/b/t/release/build/x/out/gen.rs"));
+        assert!(p.to_template("already has $FORGE{OUT} in it").is_none());
+    }
+
+    #[test]
+    fn finds_outputs_by_name() {
+        let f = Fixture::new("outputs");
+        let out = Path::new(&f.paths.out_dir);
+        let before = SystemTime::now();
+        for name in ["libfoo-abc.rlib", "libfoo-abc.rmeta", "foo-abc.d", "foo-abc.1.rcgu.o", "libfoo-abcd.rlib", "libfoobar-abc.rlib"] {
+            fs::write(out.join(name), name).unwrap();
+        }
+        let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
+        let names: Vec<String> = collect_outputs(&inv, before).unwrap().into_iter().map(|o| o.0).collect();
+        assert_eq!(names, ["foo-abc.1.rcgu.o", "libfoo-abc.rlib", "libfoo-abc.rmeta"]);
+        // Files older than the compilation are leftovers, not outputs.
+        assert!(collect_outputs(&inv, SystemTime::now() + std::time::Duration::from_secs(5)).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+}

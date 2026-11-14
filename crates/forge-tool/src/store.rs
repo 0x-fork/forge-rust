@@ -1,0 +1,677 @@
+//! The shared build store (`~/.forge/store` unless `FORGE_STORE` is set).
+//!
+//! ```text
+//! <store>/v1/blobs/ab/<sha256>          one file per distinct output content
+//! <store>/v1/units/ab/<K1>/<K2>         manifest of one compiled unit
+//! <store>/v1/stats.log                  one line per hit / stored unit
+//! ```
+//!
+//! Blobs are content-addressed, so identical outputs are stored once.
+//! Manifests are addressed by the unit's inputs (see `wrapper.rs`). Files
+//! enter and leave the store with APFS `clonefile`: the project's `target/`
+//! and the store share the same disk blocks, copy-on-write, so neither can
+//! corrupt the other. Off APFS (or across volumes) it degrades to a copy.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::sha256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Clone,
+    Copy,
+}
+
+impl Method {
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Clone => "clone",
+            Method::Copy => "copy",
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_clone(src: &Path, dst: &Path) -> bool {
+    use std::ffi::{c_char, c_int};
+    unsafe extern "C" {
+        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+    }
+    if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
+        return false;
+    }
+    let (Ok(s), Ok(d)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) else {
+        return false;
+    };
+    // SAFETY: both are valid NUL-terminated paths.
+    unsafe { clonefile(s.as_ptr(), d.as_ptr(), 0) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_clone(_src: &Path, _dst: &Path) -> bool {
+    false
+}
+
+/// Copy-on-write clone of `src` at `dst` (which must not exist), or a plain
+/// copy where the filesystem cannot clone.
+pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<Method> {
+    if try_clone(src, dst) {
+        return Ok(Method::Clone);
+    }
+    fs::copy(src, dst)?;
+    Ok(Method::Copy)
+}
+
+/// Bytes that deleting `path` would free: 0 for a file whose blocks are all
+/// shared with a clone. `None` where the OS cannot tell.
+#[cfg(target_os = "macos")]
+pub fn private_size(path: &Path) -> Option<u64> {
+    use std::ffi::{c_char, c_int, c_void};
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+    #[repr(C, packed(4))]
+    struct Buf {
+        len: u32,
+        size: i64,
+    }
+    unsafe extern "C" {
+        fn getattrlist(path: *const c_char, list: *mut c_void, buf: *mut c_void, size: usize, options: u32) -> c_int;
+    }
+    const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x8;
+    const FSOPT_NOFOLLOW: u32 = 0x1;
+    const FSOPT_ATTR_CMN_EXTENDED: u32 = 0x20;
+    let p = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut list = AttrList { bitmapcount: 5, reserved: 0, commonattr: 0, volattr: 0, dirattr: 0, fileattr: 0, forkattr: ATTR_CMNEXT_PRIVATESIZE };
+    let mut buf = Buf { len: 0, size: 0 };
+    // SAFETY: the buffers are valid for the sizes passed.
+    let r = unsafe {
+        getattrlist(
+            p.as_ptr(),
+            (&raw mut list).cast(),
+            (&raw mut buf).cast(),
+            size_of::<Buf>(),
+            FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    let (len, size) = (buf.len, buf.size);
+    (r == 0 && len as usize >= size_of::<Buf>() && size >= 0).then_some(size as u64)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn private_size(_path: &Path) -> Option<u64> {
+    None
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r")
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some(o) => out.push(o),
+            None => {}
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output {
+    /// Path relative to rustc's `--out-dir`.
+    pub rel: String,
+    pub sha: String,
+    pub size: u64,
+    pub exec: bool,
+}
+
+/// What one compiled unit read and what it produced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Manifest {
+    pub crate_name: String,
+    pub created: u64,
+    pub compile_ms: u64,
+    /// Source files rustc read (from its dep-info) and their hashes.
+    pub inputs: Vec<(String, String)>,
+    /// Environment variables rustc read (`env!`), `None` when unset.
+    pub env: Vec<(String, Option<String>)>,
+    pub outputs: Vec<Output>,
+    /// Dep-info file name and the blob holding its path-independent text.
+    pub depinfo: Option<(String, String)>,
+    /// Blobs holding rustc's stderr (path-independent) and stdout.
+    pub stderr: String,
+    pub stdout: String,
+}
+
+impl Manifest {
+    pub fn to_text(&self) -> String {
+        let mut s = String::from("forge-manifest\t1\n");
+        s += &format!("crate\t{}\n", esc(&self.crate_name));
+        s += &format!("created\t{}\nms\t{}\n", self.created, self.compile_ms);
+        for (path, sha) in &self.inputs {
+            s += &format!("in\t{sha}\t{}\n", esc(path));
+        }
+        for (name, value) in &self.env {
+            match value {
+                Some(v) => s += &format!("env\t{}\t{}\n", esc(name), esc(v)),
+                None => s += &format!("unset\t{}\n", esc(name)),
+            }
+        }
+        for o in &self.outputs {
+            s += &format!("out\t{}\t{}\t{}\t{}\n", o.sha, o.size, o.exec as u8, esc(&o.rel));
+        }
+        if let Some((name, sha)) = &self.depinfo {
+            s += &format!("dep\t{sha}\t{}\n", esc(name));
+        }
+        s += &format!("stderr\t{}\nstdout\t{}\nend\n", self.stderr, self.stdout);
+        s
+    }
+
+    /// `None` for anything that is not a complete, well-formed manifest.
+    pub fn parse(text: &str) -> Option<Manifest> {
+        let mut m = Manifest::default();
+        let mut lines = text.lines();
+        if lines.next()? != "forge-manifest\t1" {
+            return None;
+        }
+        let mut ended = false;
+        for line in lines {
+            let f: Vec<&str> = line.split('\t').collect();
+            match (f[0], f.len()) {
+                ("crate", 2) => m.crate_name = unesc(f[1]),
+                ("created", 2) => m.created = f[1].parse().ok()?,
+                ("ms", 2) => m.compile_ms = f[1].parse().ok()?,
+                ("in", 3) => m.inputs.push((unesc(f[2]), f[1].to_string())),
+                ("env", 3) => m.env.push((unesc(f[1]), Some(unesc(f[2])))),
+                ("unset", 2) => m.env.push((unesc(f[1]), None)),
+                ("out", 5) => m.outputs.push(Output { sha: f[1].to_string(), size: f[2].parse().ok()?, exec: f[3] == "1", rel: unesc(f[4]) }),
+                ("dep", 3) => m.depinfo = Some((unesc(f[2]), f[1].to_string())),
+                ("stderr", 2) => m.stderr = f[1].to_string(),
+                ("stdout", 2) => m.stdout = f[1].to_string(),
+                ("end", 1) => ended = true,
+                _ => return None,
+            }
+        }
+        ended.then_some(m)
+    }
+
+    pub fn blobs(&self) -> impl Iterator<Item = (&str, u64)> {
+        let small = [self.stderr.as_str(), self.stdout.as_str()].into_iter().chain(self.depinfo.iter().map(|d| d.1.as_str()));
+        self.outputs.iter().map(|o| (o.sha.as_str(), o.size)).chain(small.filter(|s| !s.is_empty()).map(|s| (s, 0)))
+    }
+}
+
+pub struct Store {
+    root: PathBuf,
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl Store {
+    pub fn default_root() -> PathBuf {
+        if let Some(s) = std::env::var_os("FORGE_STORE") {
+            return PathBuf::from(s);
+        }
+        forge_home().join("store")
+    }
+
+    pub fn open(root: &Path) -> io::Result<Store> {
+        let root = root.join("v1");
+        for d in ["blobs", "units", "tmp"] {
+            fs::create_dir_all(root.join(d))?;
+        }
+        Ok(Store { root })
+    }
+
+    fn tmp_path(&self) -> PathBuf {
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        self.root.join("tmp").join(format!("{}-{n}", std::process::id()))
+    }
+
+    pub fn blob_path(&self, sha: &str) -> PathBuf {
+        self.root.join("blobs").join(&sha[..2]).join(sha)
+    }
+
+    /// Adds `file`, whose content hash is `sha`, to the store.
+    pub fn ingest_file(&self, file: &Path, sha: &str) -> io::Result<Method> {
+        let blob = self.blob_path(sha);
+        if blob.exists() {
+            // Keep it out of reach of a concurrent `gc` sweep.
+            let _ = fs::File::open(&blob).and_then(|f| f.set_modified(SystemTime::now()));
+            return Ok(Method::Clone);
+        }
+        fs::create_dir_all(blob.parent().unwrap())?;
+        let tmp = self.tmp_path();
+        let method = clone_or_copy(file, &tmp)?;
+        fs::rename(&tmp, &blob)?;
+        Ok(method)
+    }
+
+    pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
+        let sha = sha256::hex_of(data);
+        let blob = self.blob_path(&sha);
+        if !blob.exists() {
+            fs::create_dir_all(blob.parent().unwrap())?;
+            let tmp = self.tmp_path();
+            fs::write(&tmp, data)?;
+            fs::rename(&tmp, &blob)?;
+        }
+        Ok(sha)
+    }
+
+    pub fn read_blob(&self, sha: &str) -> io::Result<Vec<u8>> {
+        if sha.len() != 64 {
+            return Err(io::Error::other("bad blob name"));
+        }
+        fs::read(self.blob_path(sha))
+    }
+
+    /// Puts blob `sha` at `dest`, replacing what is there. The file appears
+    /// atomically and with a fresh mtime, as if rustc had just written it.
+    pub fn materialize(&self, sha: &str, dest: &Path, exec: bool) -> io::Result<Method> {
+        if sha.len() != 64 {
+            return Err(io::Error::other("bad blob name"));
+        }
+        let blob = self.blob_path(sha);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut tmp = dest.as_os_str().to_owned();
+        tmp.push(format!(".forge-tmp-{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        let _ = fs::remove_file(&tmp);
+        let method = clone_or_copy(&blob, &tmp)?;
+        let done = (|| {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
+            fs::File::options().write(true).open(&tmp)?.set_modified(SystemTime::now())?;
+            fs::rename(&tmp, dest)
+        })();
+        if done.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        done.map(|()| method)
+    }
+
+    fn unit_dir(&self, k1: &str) -> PathBuf {
+        self.root.join("units").join(&k1[..2]).join(k1)
+    }
+
+    /// Every manifest recorded for the first-level key `k1`.
+    pub fn manifests(&self, k1: &str) -> Vec<(PathBuf, Manifest)> {
+        let Ok(rd) = fs::read_dir(self.unit_dir(k1)) else { return Vec::new() };
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            let path = e.path();
+            if let Some(m) = fs::read_to_string(&path).ok().and_then(|t| Manifest::parse(&t)) {
+                out.push((path, m));
+            }
+        }
+        out
+    }
+
+    pub fn write_manifest(&self, k1: &str, k2: &str, m: &Manifest) -> io::Result<()> {
+        let dir = self.unit_dir(k1);
+        fs::create_dir_all(&dir)?;
+        let tmp = self.tmp_path();
+        fs::write(&tmp, m.to_text())?;
+        fs::rename(&tmp, dir.join(k2))
+    }
+
+    /// Marks a manifest as just used (`gc` prunes by this time).
+    pub fn touch(&self, manifest: &Path) {
+        let _ = fs::File::options().write(true).open(manifest).and_then(|f| f.set_modified(SystemTime::now()));
+    }
+
+    pub fn log_stat(&self, kind: &str, bytes: u64, ms: u64, method: Method) {
+        let line = format!("{kind}\t{bytes}\t{ms}\t{}\n", method.name());
+        if let Ok(mut f) = fs::File::options().create(true).append(true).open(self.root.join("stats.log")) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    fn all_manifests(&self) -> Vec<(PathBuf, SystemTime, Option<Manifest>)> {
+        let mut out = Vec::new();
+        for shard in read_dir_paths(&self.root.join("units")) {
+            for k1 in read_dir_paths(&shard) {
+                for path in read_dir_paths(&k1) {
+                    let mtime = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+                    let m = fs::read_to_string(&path).ok().and_then(|t| Manifest::parse(&t));
+                    out.push((path, mtime, m));
+                }
+            }
+        }
+        out
+    }
+
+    fn all_blobs(&self) -> Vec<(PathBuf, u64, SystemTime)> {
+        let mut out = Vec::new();
+        for shard in read_dir_paths(&self.root.join("blobs")) {
+            for path in read_dir_paths(&shard) {
+                if let Ok(md) = fs::metadata(&path) {
+                    out.push((path, md.len(), md.modified().unwrap_or(UNIX_EPOCH)));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn status(&self) -> Status {
+        let mut st = Status { units: self.all_manifests().len() as u64, ..Status::default() };
+        for (_, len, _) in self.all_blobs() {
+            st.blobs += 1;
+            st.blob_bytes += len;
+        }
+        if let Ok(text) = fs::read_to_string(self.root.join("stats.log")) {
+            for line in text.lines() {
+                let f: Vec<&str> = line.split('\t').collect();
+                if f.len() != 4 {
+                    continue;
+                }
+                let (bytes, ms) = (f[1].parse::<u64>().unwrap_or(0), f[2].parse::<u64>().unwrap_or(0));
+                match f[0] {
+                    "hit" => {
+                        st.hits += 1;
+                        st.hit_ms += ms;
+                        if f[3] == "clone" {
+                            st.hit_bytes_cloned += bytes;
+                        } else {
+                            st.hit_bytes_copied += bytes;
+                        }
+                    }
+                    "put" => {
+                        st.puts += 1;
+                        if f[3] == "clone" {
+                            st.put_bytes_cloned += bytes;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        st
+    }
+
+    /// Prunes unit manifests by age / total size, then deletes the blobs no
+    /// remaining manifest refers to.
+    pub fn gc(&self, opts: &GcOpts) -> GcReport {
+        let now = SystemTime::now();
+        let mut report = GcReport::default();
+        let mut units = self.all_manifests();
+        units.sort_by_key(|u| u.1);
+        let mut kept: Vec<(PathBuf, Manifest)> = Vec::new();
+        for (path, mtime, manifest) in units {
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            let expired = opts.all || opts.older_than.is_some_and(|limit| age >= limit);
+            match manifest {
+                Some(m) if !expired => kept.push((path, m)),
+                _ => {
+                    let _ = fs::remove_file(&path);
+                    report.units_removed += 1;
+                }
+            }
+        }
+        if let Some(max) = opts.max_bytes {
+            // `kept` is oldest first: drop from the front until it fits.
+            let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
+            let sizes: HashMap<String, u64> =
+                self.all_blobs().into_iter().filter_map(|(p, len, _)| Some((p.file_name()?.to_str()?.to_string(), len))).collect();
+            for (_, m) in &kept {
+                for (sha, _) in m.blobs() {
+                    refs.entry(sha.to_string()).or_insert((0, sizes.get(sha).copied().unwrap_or(0))).0 += 1;
+                }
+            }
+            let mut total: u64 = refs.values().map(|r| r.1).sum();
+            let mut drop = 0;
+            while total > max && drop < kept.len() {
+                for (sha, _) in kept[drop].1.blobs() {
+                    let r = refs.get_mut(sha).unwrap();
+                    r.0 -= 1;
+                    if r.0 == 0 {
+                        total -= r.1;
+                    }
+                }
+                let _ = fs::remove_file(&kept[drop].0);
+                report.units_removed += 1;
+                drop += 1;
+            }
+            kept.drain(..drop);
+        }
+        report.units_kept = kept.len() as u64;
+        let live: std::collections::HashSet<&str> = kept.iter().flat_map(|(_, m)| m.blobs().map(|b| b.0)).collect();
+        for (path, len, mtime) in self.all_blobs() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let young = now.duration_since(mtime).unwrap_or(Duration::ZERO) < opts.blob_grace;
+            if live.contains(name) || (young && !opts.all) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                report.blobs_removed += 1;
+                report.bytes_freed += len;
+            }
+        }
+        // Empty directories and leftovers of interrupted builds.
+        for shard in read_dir_paths(&self.root.join("units")) {
+            for k1 in read_dir_paths(&shard) {
+                let _ = fs::remove_dir(&k1);
+            }
+        }
+        for tmp in read_dir_paths(&self.root.join("tmp")) {
+            let old = fs::metadata(&tmp).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= opts.blob_grace);
+            if old || opts.all {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        if opts.all {
+            let _ = fs::remove_file(self.root.join("stats.log"));
+        }
+        report
+    }
+}
+
+fn read_dir_paths(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+pub fn forge_home() -> PathBuf {
+    if let Some(h) = std::env::var_os("FORGE_HOME") {
+        return PathBuf::from(h);
+    }
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".forge")
+}
+
+#[derive(Default, Debug)]
+pub struct Status {
+    pub units: u64,
+    pub blobs: u64,
+    pub blob_bytes: u64,
+    pub hits: u64,
+    pub hit_bytes_cloned: u64,
+    pub hit_bytes_copied: u64,
+    pub hit_ms: u64,
+    pub puts: u64,
+    pub put_bytes_cloned: u64,
+}
+
+pub struct GcOpts {
+    pub older_than: Option<Duration>,
+    pub max_bytes: Option<u64>,
+    pub all: bool,
+    /// Unreferenced blobs younger than this are kept: a running build may
+    /// be about to write the manifest that refers to them.
+    pub blob_grace: Duration,
+}
+
+#[derive(Default, Debug)]
+pub struct GcReport {
+    pub units_removed: u64,
+    pub units_kept: u64,
+    pub blobs_removed: u64,
+    pub bytes_freed: u64,
+}
+
+pub fn human(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1e9 {
+        format!("{:.2} GB", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.1} MB", b / 1e6)
+    } else if b >= 1e3 {
+        format!("{:.1} kB", b / 1e3)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("forge-tool-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(store: &Store, dir: &Path, k1: &str, k2: &str, name: &str, content: &[u8]) -> Manifest {
+        let file = dir.join(name);
+        fs::write(&file, content).unwrap();
+        let sha = sha256::hex_of(content);
+        store.ingest_file(&file, &sha).unwrap();
+        let m = Manifest {
+            crate_name: name.to_string(),
+            created: now_secs(),
+            compile_ms: 12,
+            inputs: vec![("src/a b.rs".into(), sha256::hex_of(b"x"))],
+            env: vec![("A".into(), Some("tab\there\\n".into())), ("B".into(), None)],
+            outputs: vec![Output { rel: name.to_string(), sha, size: content.len() as u64, exec: false }],
+            depinfo: None,
+            stderr: store.ingest_bytes(b"warning\n").unwrap(),
+            stdout: String::new(),
+        };
+        store.write_manifest(k1, k2, &m).unwrap();
+        m
+    }
+
+    #[test]
+    fn manifest_round_trips() {
+        let dir = test_dir("manifest");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "libx.rlib", b"hello");
+        assert_eq!(Manifest::parse(&m.to_text()), Some(m.clone()));
+        assert_eq!(store.manifests(&"a".repeat(64)), vec![(store.unit_dir(&"a".repeat(64)).join("b".repeat(64)), m.clone())]);
+        // A truncated manifest (interrupted write) is not a manifest.
+        let text = m.to_text();
+        assert_eq!(Manifest::parse(&text[..text.len() - 5]), None);
+        assert_eq!(Manifest::parse(""), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_restores_content_and_never_aliases_the_store() {
+        let dir = test_dir("materialize");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "libx.rlib", b"compiled bytes");
+        let dest = dir.join("project/target/deps/libx.rlib");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"stale").unwrap();
+        let before = SystemTime::now() - Duration::from_secs(2);
+        store.materialize(&m.outputs[0].sha, &dest, true).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"compiled bytes");
+        let md = fs::metadata(&dest).unwrap();
+        assert!(md.modified().unwrap() >= before, "materialized files must look freshly built");
+        assert_eq!(md.permissions().mode() & 0o111, 0o111);
+        // Writing to the project's file must not change the stored blob.
+        fs::write(&dest, b"overwritten by the project").unwrap();
+        assert_eq!(store.read_blob(&m.outputs[0].sha).unwrap(), b"compiled bytes");
+        // And the other way round: the ingested source file is independent too.
+        fs::write(dir.join("libx.rlib"), b"changed").unwrap();
+        assert_eq!(store.read_blob(&m.outputs[0].sha).unwrap(), b"compiled bytes");
+        // A missing blob is an error, not an empty file.
+        assert!(store.materialize(&"0".repeat(64), &dir.join("nope"), false).is_err());
+        assert!(!dir.join("nope").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_outputs_are_stored_once() {
+        let dir = test_dir("dedup");
+        let store = Store::open(&dir.join("store")).unwrap();
+        put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "one", b"same");
+        put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "two", b"same");
+        let st = store.status();
+        assert_eq!((st.units, st.blobs), (2, 2), "one output blob + one stderr blob");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_prunes_old_units_and_only_unreferenced_blobs() {
+        let dir = test_dir("gc");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let old = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "old", b"old output");
+        let new = put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "new", b"new output");
+        let shared = put(&store, &dir, &"c".repeat(64), &"3".repeat(64), "old2", b"new output");
+        let ancient = SystemTime::now() - Duration::from_secs(90 * 86400);
+        for k in ["a", "c"] {
+            let path = store.unit_dir(&k.repeat(64)).join((if k == "a" { "1" } else { "3" }).repeat(64));
+            fs::File::options().write(true).open(path).unwrap().set_modified(ancient).unwrap();
+        }
+        let opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false, blob_grace: Duration::ZERO };
+        let r = store.gc(&opts);
+        assert_eq!((r.units_removed, r.units_kept), (2, 1));
+        assert_eq!(r.blobs_removed, 1, "only the blob no live unit refers to");
+        assert!(store.read_blob(&old.outputs[0].sha).is_err());
+        assert_eq!(store.read_blob(&new.outputs[0].sha).unwrap(), b"new output");
+        assert_eq!(shared.outputs[0].sha, new.outputs[0].sha);
+        assert!(store.manifests(&"a".repeat(64)).is_empty());
+        assert_eq!(store.manifests(&"b".repeat(64)).len(), 1);
+        // Nothing to do the second time.
+        let r = store.gc(&opts);
+        assert_eq!((r.units_removed, r.blobs_removed), (0, 0));
+        // A size limit evicts least recently used units first.
+        put(&store, &dir, &"d".repeat(64), &"4".repeat(64), "big", &[7u8; 4096]);
+        store.touch(&store.unit_dir(&"d".repeat(64)).join("4".repeat(64)));
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(4110), all: false, blob_grace: Duration::ZERO });
+        assert_eq!((r.units_removed, r.units_kept), (1, 1));
+        assert!(store.read_blob(&new.outputs[0].sha).is_err());
+        // The grace period protects blobs a running build has not linked yet.
+        let orphan = store.ingest_bytes(b"orphan").unwrap();
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false, blob_grace: Duration::from_secs(3600) });
+        assert_eq!(r.blobs_removed, 0);
+        assert!(store.read_blob(&orphan).is_ok());
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true, blob_grace: Duration::ZERO });
+        assert_eq!(r.units_kept, 0);
+        assert_eq!(store.status().blobs, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

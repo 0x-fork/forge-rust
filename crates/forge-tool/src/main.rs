@@ -1,5 +1,17 @@
 //! `forge` command-line driver.
 //!
+//! Cargo front-end (see `front.rs`, `wrapper.rs`, `store.rs`):
+//!
+//! ```text
+//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store]
+//! forge <any other cargo command>    # passed to cargo unchanged
+//! forge store status | gc | path     # the shared build store
+//! forge du [DIR]                     # real disk use of a target dir
+//! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
+//! ```
+//!
+//! Forge IR tools (like llc/opt):
+//!
 //! ```text
 //! forge compile in.fir -o out.o [-O0|-O1|-O2|-O3] [--verify] [--target TRIPLE] [-j N]
 //! forge disasm  in.fir [-O..]        # compile and print llvm-objdump output
@@ -7,6 +19,11 @@
 //! forge bench   in.fir [-O..] [-n ITERS] [-j N]
 //! forge gen     out.fir [N]          # synthetic benchmark module (N functions)
 //! ```
+
+mod front;
+mod sha256;
+mod store;
+mod wrapper;
 
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -27,7 +44,17 @@ struct Args {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [NUM_FUNCS] [--big]"
+        "forge: cargo, with the Forge backend and a shared build store\n\n\
+         usage:\n  forge build | run | test | check | install | doc | clippy ... [cargo args]\n\
+         \x20     --llvm       compile with LLVM instead of the Forge backend\n\
+         \x20     --unwind     keep panic=unwind (implies LLVM: Forge cannot unwind yet)\n\
+         \x20     --no-store   do not read or write the shared store\n\
+         \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
+         \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | path\n\
+         \x20 forge du [DIR]                     real disk use of a target dir\n\
+         \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\n\
+         environment: FORGE_STORE (default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS\n\n\
+         IR tools:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [NUM_FUNCS] [--big]"
     );
     ExitCode::from(2)
 }
@@ -292,6 +319,26 @@ fn gen_big(n: usize) -> String {
 }
 
 fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().collect();
+    let code = |c: i32| ExitCode::from(c.clamp(0, 255) as u8);
+    // Cargo runs us as `forge <rustc> <args>` during a `forge build`.
+    let rustc_like = |a: &String| std::path::Path::new(a).file_name().is_some_and(|n| n == "rustc" || n == "clippy-driver");
+    if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.get(1).is_some_and(rustc_like) {
+        return code(wrapper::run(&argv[1..]));
+    }
+    let fir = |i: usize| argv.get(i).is_some_and(|a| a.ends_with(".fir"));
+    match argv.get(1).map(String::as_str) {
+        None | Some("-h" | "--help") => return usage(),
+        Some("help") if argv.len() == 2 => return usage(),
+        Some("compile" | "disasm" | "opt" | "gen") => {}
+        // `forge bench x.fir` benchmarks the code generator; `forge bench`
+        // is `cargo bench`.
+        Some("bench") if fir(2) => {}
+        Some("store") => return code(front::store_cmd(&argv[2..])),
+        Some("du") => return code(front::du_cmd(&argv[2..])),
+        Some("setup") => return code(front::setup_cmd(&argv[2..])),
+        Some(_) => return code(front::cargo(&argv[1..])),
+    }
     let Some(a) = parse_args() else { return usage() };
     match run(a) {
         Ok(()) => ExitCode::SUCCESS,

@@ -1,0 +1,668 @@
+//! `forge <cargo command>`: cargo, with the Forge backend and the shared
+//! build store.
+//!
+//! Every command line cargo accepts is accepted: `forge` runs the real
+//! cargo with the same arguments. For the commands that compile it also
+//! installs itself as `RUSTC_WRAPPER` (see `wrapper.rs`), which is where the
+//! backend is chosen and the store is consulted. Everything else (`fmt`,
+//! `metadata`, `add`, third-party subcommands, ...) is handed to cargo
+//! untouched.
+
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::sha256::{self, Sha256};
+use crate::store::{self, GcOpts, Store, human};
+use crate::wrapper::HOST_TARGET;
+
+const PLUGIN: &str = "librustc_codegen_forge.dylib";
+
+/// How `forge` treats a cargo subcommand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Produces code that ships: Forge backend + store.
+    Codegen,
+    /// Test harnesses need unwinding: LLVM + store.
+    Tests,
+    /// Compiles without (target) code generation: store only.
+    Check,
+    /// Does not compile, or is not cargo's own: passed through.
+    Plain,
+}
+
+pub fn kind_of(subcommand: &str) -> Kind {
+    match subcommand {
+        "build" | "b" | "run" | "r" | "rustc" | "install" => Kind::Codegen,
+        "test" | "t" | "bench" => Kind::Tests,
+        "check" | "c" | "clippy" | "doc" | "d" | "rustdoc" | "fix" | "package" | "publish" => Kind::Check,
+        _ => Kind::Plain,
+    }
+}
+
+/// A cargo command line, split into what `forge` consumes and what cargo
+/// gets.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CargoArgs {
+    pub toolchain: Option<String>,
+    pub subcommand: Option<String>,
+    /// Everything for cargo, in order, without forge's own flags.
+    pub cargo: Vec<String>,
+    pub llvm: bool,
+    pub unwind: bool,
+    pub no_store: bool,
+    pub quiet: bool,
+    pub profile: String,
+    pub targets: Vec<String>,
+}
+
+pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
+    let mut out = CargoArgs { profile: "dev".into(), ..CargoArgs::default() };
+    let mut args = args;
+    if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')) {
+        out.toolchain = Some(t.to_string());
+        args = &args[1..];
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if a == "--" {
+            // The rest belongs to the program / test harness.
+            out.cargo.push(a.to_string());
+            out.cargo.extend(args[i..].iter().cloned());
+            break;
+        }
+        let value_of = |flag: &str, i: &mut usize| -> Option<String> {
+            if let Some(v) = a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+                return Some(v.to_string());
+            }
+            if a == flag {
+                let v = args.get(*i).cloned();
+                // The value stays in place for cargo; the loop must skip it.
+                *i += v.is_some() as usize;
+                return v;
+            }
+            None
+        };
+        match a {
+            "--llvm" => out.llvm = true,
+            "--unwind" => out.unwind = true,
+            "--no-store" => out.no_store = true,
+            _ => {
+                let before = i;
+                if out.subcommand.is_none() {
+                    // Global options that take a value.
+                    if matches!(a, "-Z" | "--config" | "-C" | "--color" | "--explain") {
+                        i += 1;
+                    } else if !a.starts_with('-') {
+                        out.subcommand = Some(a.to_string());
+                    }
+                } else if a == "--release" || a == "-r" {
+                    out.profile = "release".into();
+                } else if let Some(p) = value_of("--profile", &mut i) {
+                    out.profile = p;
+                } else if let Some(t) = value_of("--target", &mut i) {
+                    out.targets.push(t);
+                }
+                if a == "-q" || a == "--quiet" {
+                    out.quiet = true;
+                }
+                out.cargo.push(a.to_string());
+                out.cargo.extend(args[before..i.min(args.len())].iter().cloned());
+            }
+        }
+    }
+    if matches!(out.subcommand.as_deref(), Some("install")) {
+        out.profile = "release".into();
+    }
+    if matches!(out.subcommand.as_deref(), Some("bench")) && out.profile == "dev" {
+        out.profile = "bench".into();
+    }
+    out
+}
+
+/// The `panic` strategy a profile gets from the workspace manifest
+/// (`unwind` unless the manifest says otherwise).
+pub fn profile_panic(manifest: &str, profile: &str) -> String {
+    let mut section = String::new();
+    let mut settings: Vec<(String, String, String)> = Vec::new();
+    for line in manifest.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = header.trim().replace(['"', '\'', ' '], "");
+        } else if let Some((k, v)) = line.split_once('=') {
+            settings.push((section.clone(), k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string()));
+        }
+    }
+    let mut name = profile.to_string();
+    for _ in 0..8 {
+        let section = format!("profile.{name}");
+        let get = |key: &str| settings.iter().find(|s| s.0 == section && s.1 == key).map(|s| s.2.clone());
+        if let Some(p) = get("panic") {
+            return p;
+        }
+        match get("inherits") {
+            Some(parent) => name = parent,
+            None => break,
+        }
+    }
+    "unwind".into()
+}
+
+/// The manifest that holds the profiles: the outermost `Cargo.toml` with a
+/// `[workspace]` above the starting directory, or the nearest one.
+fn workspace_manifest(start: &Path) -> Option<String> {
+    let mut nearest = None;
+    for dir in start.ancestors() {
+        if let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) {
+            if text.lines().any(|l| l.trim().starts_with("[workspace")) {
+                return Some(text);
+            }
+            nearest.get_or_insert(text);
+        }
+    }
+    nearest
+}
+
+struct Toolchain {
+    cargo: PathBuf,
+    rustc: PathBuf,
+    /// `rustc -vV`.
+    version: String,
+}
+
+impl Toolchain {
+    fn nightly(&self) -> bool {
+        self.version.lines().any(|l| l.starts_with("release:") && (l.contains("nightly") || l.contains("dev")))
+    }
+
+    fn host(&self) -> &str {
+        self.version.lines().find_map(|l| l.strip_prefix("host: ")).unwrap_or("")
+    }
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
+/// The rustup proxy, which resolves the toolchain the way `cargo` does for
+/// the user. Not the first `cargo` on PATH: that may be another shim.
+fn proxy(tool: &str) -> PathBuf {
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cargo"));
+    let p = cargo_home.join("bin").join(tool);
+    if p.exists() { p } else { PathBuf::from(tool) }
+}
+
+fn rustc_version(rustc: &Path) -> Option<String> {
+    // `rustc -vV` costs ~20 ms: remember it per rustc binary.
+    let md = fs::metadata(rustc).ok()?;
+    let mut h = Sha256::new();
+    h.field(rustc.as_os_str().as_encoded_bytes());
+    h.field(format!("{} {:?}", md.len(), md.modified().ok()));
+    let cache = store::forge_home().join("cache").join(format!("rustc-{}", &h.hex()[..24]));
+    if let Ok(v) = fs::read_to_string(&cache) {
+        return Some(v);
+    }
+    let out = Command::new(rustc).arg("-vV").output().ok()?;
+    let v = String::from_utf8(out.stdout).ok().filter(|v| out.status.success() && v.contains("host: "))?;
+    let _ = fs::create_dir_all(cache.parent().unwrap());
+    let _ = fs::write(&cache, &v);
+    Some(v)
+}
+
+/// The toolchain to build with: `+name` if given, else nightly (the Forge
+/// plugin needs it), else whatever rustup would pick here.
+fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String> {
+    let make = |cargo: PathBuf, rustc: PathBuf| rustc_version(&rustc).map(|version| Toolchain { cargo, rustc, version });
+    if let Some(cargo) = std::env::var_os("FORGE_CARGO").map(PathBuf::from) {
+        let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from).unwrap_or_else(|| cargo.with_file_name("rustc"));
+        return make(cargo, rustc).ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
+    }
+    let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".rustup"));
+    let direct = |name: &str| {
+        let host = format!("{}-apple-darwin", std::env::consts::ARCH);
+        [format!("{name}-{host}"), name.to_string()].into_iter().find_map(|dir| {
+            let bin = rustup_home.join("toolchains").join(dir).join("bin");
+            (bin.join("cargo").exists() && bin.join("rustc").exists()).then(|| make(bin.join("cargo"), bin.join("rustc"))).flatten()
+        })
+    };
+    let via_rustup = |name: Option<&str>| {
+        let which = |tool: &str| {
+            let mut c = Command::new(proxy("rustup"));
+            c.args(["which", tool]);
+            if let Some(n) = name {
+                c.args(["--toolchain", n]);
+            }
+            let out = c.output().ok().filter(|o| o.status.success())?;
+            Some(PathBuf::from(String::from_utf8(out.stdout).ok()?.trim()))
+        };
+        make(which("cargo")?, which("rustc")?)
+    };
+    match explicit {
+        Some(name) => direct(name).or_else(|| via_rustup(Some(name))).ok_or_else(|| format!("toolchain `{name}` not found")),
+        None => direct("nightly").or_else(|| via_rustup(None)).ok_or_else(|| "no Rust toolchain found (is rustup installed?)".to_string()),
+    }
+}
+
+/// The Forge plugin: `FORGE_BACKEND`, next to the `forge` binary, or where
+/// `forge setup` put it.
+fn find_plugin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("FORGE_BACKEND").map(PathBuf::from) {
+        return p.is_file().then_some(p);
+    }
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| e.parent().map(Path::to_path_buf));
+    let candidates = [exe_dir.map(|d| d.join(PLUGIN)), Some(store::forge_home().join("backend").join(PLUGIN))];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+fn version_marker(plugin: &Path) -> PathBuf {
+    plugin.with_extension("rustc-version")
+}
+
+/// The backend for this build: the plugin path, or why LLVM is used.
+fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBuf, String> {
+    if args.llvm {
+        return Err("--llvm".into());
+    }
+    match kind {
+        Kind::Codegen => {}
+        Kind::Tests => return Err("test harnesses need unwinding, which the Forge backend does not support yet".into()),
+        _ => return Err(String::new()),
+    }
+    if !tc.nightly() {
+        return Err("the Forge backend needs a nightly toolchain".into());
+    }
+    if tc.host() != HOST_TARGET {
+        return Err(format!("the Forge backend only targets {HOST_TARGET} (host is {})", tc.host()));
+    }
+    if let Some(t) = args.targets.iter().find(|t| *t != HOST_TARGET) {
+        return Err(format!("the Forge backend only targets {HOST_TARGET} (not {t})"));
+    }
+    let plugin = find_plugin().ok_or_else(|| format!("Forge backend plugin not found (set FORGE_BACKEND=<path to {PLUGIN}> or run `forge setup`)"))?;
+    // The plugin links against rustc's internals: it only loads into the
+    // exact rustc it was built for.
+    if let Ok(built_for) = fs::read_to_string(version_marker(&plugin)) {
+        if built_for != tc.version {
+            let line = |v: &str| v.lines().next().unwrap_or("?").to_string();
+            return Err(format!("the Forge plugin was built for `{}`, not `{}` (rebuild it and run `forge setup`)", line(&built_for), line(&tc.version)));
+        }
+    }
+    if args.unwind {
+        return Err("--unwind: the Forge backend cannot unwind yet".into());
+    }
+    Ok(plugin)
+}
+
+fn summarize(session: &Path) -> Option<String> {
+    let text = fs::read_to_string(session).ok()?;
+    let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored, mut copied) = (0u64, 0u64, 0u64, 0u64, 0u64, false);
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 5 {
+            continue;
+        }
+        match f[0] {
+            "hit" => {
+                hits += 1;
+                hit_bytes += f[2].parse::<u64>().unwrap_or(0);
+                hit_ms += f[3].parse::<u64>().unwrap_or(0);
+                copied |= f[4] == "copy";
+            }
+            "miss" => {
+                misses += 1;
+                stored += (f[4] == "stored") as u64;
+            }
+            _ => {}
+        }
+    }
+    if hits + misses == 0 {
+        return None;
+    }
+    let how = if copied { "copied" } else { "cloned, no extra disk" };
+    let mut s = format!("forge: {hits} unit{} from the store", if hits == 1 { "" } else { "s" });
+    if hits > 0 {
+        s += &format!(" ({} {how}; {:.1} s of rustc skipped)", human(hit_bytes), hit_ms as f64 / 1000.0);
+    }
+    s += &format!(", {misses} compiled ({stored} added to the store)");
+    Some(s)
+}
+
+/// Runs cargo for `args` (everything after `forge`). Returns the exit code.
+pub fn cargo(args: &[String]) -> i32 {
+    let parsed = parse_cargo_args(args);
+    let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
+    if kind == Kind::Plain {
+        // Nothing to accelerate: this is exactly `cargo <args>`.
+        let mut cmd = Command::new(proxy("cargo"));
+        if let Some(t) = &parsed.toolchain {
+            cmd.arg(format!("+{t}"));
+        }
+        return finish(cmd.args(&parsed.cargo).status());
+    }
+    let note = |msg: &str| {
+        if !parsed.quiet {
+            eprintln!("forge: {msg}");
+        }
+    };
+    let tc = match find_toolchain(parsed.toolchain.as_deref()) {
+        Ok(tc) => tc,
+        Err(e) => {
+            eprintln!("forge: {e}");
+            return 101;
+        }
+    };
+    let mut cmd = Command::new(&tc.cargo);
+    cmd.args(&parsed.cargo);
+    // Run the toolchain's binaries directly: no rustup proxy in front of
+    // each of the hundreds of rustc processes.
+    let bin = tc.rustc.parent().unwrap_or(Path::new(""));
+    cmd.env("RUSTC", &tc.rustc);
+    if bin.join("rustdoc").exists() {
+        cmd.env("RUSTDOC", bin.join("rustdoc"));
+    }
+    if let Some(name) = bin.parent().and_then(|t| t.file_name()) {
+        cmd.env("RUSTUP_TOOLCHAIN", name);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    cmd.env("PATH", std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path));
+    if let Some(lib) = bin.parent().map(|t| t.join("lib")) {
+        let old = std::env::var("DYLD_FALLBACK_LIBRARY_PATH").ok().filter(|v| !v.is_empty());
+        let old = old.unwrap_or_else(|| format!("{}/lib:/usr/local/lib:/usr/lib", home().display()));
+        cmd.env("DYLD_FALLBACK_LIBRARY_PATH", format!("{}:{old}", lib.display()));
+    }
+
+    let mut rustc_id = Sha256::new();
+    rustc_id.field(&tc.version);
+    rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
+    cmd.env("__FORGE_RUSTC_ID", rustc_id.hex());
+    match choose_backend(&parsed, kind, &tc) {
+        Ok(plugin) => {
+            // Forge has no unwinder yet. Cargo's default is to unwind, so a
+            // profile that does not ask for `panic = "abort"` is switched,
+            // and said so: the binary's behaviour on panic changes.
+            let var = format!("CARGO_PROFILE_{}_PANIC", parsed.profile.to_uppercase().replace('-', "_"));
+            let dir = std::env::current_dir().unwrap_or_default();
+            let configured = match std::env::var(&var) {
+                Ok(v) => v,
+                Err(_) => workspace_manifest(&dir).map_or("unwind".into(), |m| profile_panic(&m, &parsed.profile)),
+            };
+            if configured != "abort" {
+                note(&format!(
+                    "profile `{}` unwinds on panic and the Forge backend cannot unwind yet: building with panic=abort \
+                     (a panic ends the process, `catch_unwind` cannot recover). Pass --unwind to keep cargo's behaviour and compile with LLVM.",
+                    parsed.profile
+                ));
+                cmd.env(&var, "abort");
+            }
+            let hash = fs::read(&plugin).map(|d| sha256::hex_of(&d)).unwrap_or_default();
+            cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", format!("forge:{hash}"));
+        }
+        Err(why) => {
+            if !why.is_empty() {
+                note(&format!("compiling with LLVM: {why}"));
+            }
+            cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID");
+        }
+    }
+    if let Ok(n) = std::env::var("FORGE_THREADS") {
+        if tc.nightly() && n != "0" && n != "1" {
+            cmd.env("__FORGE_THREADS", n);
+        }
+    }
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let session = std::env::temp_dir().join(format!("forge-session-{}-{nanos}", std::process::id()));
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Some(other) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
+                note(&format!("replacing RUSTC_WRAPPER={} for this build", other.to_string_lossy()));
+            }
+            cmd.env("RUSTC_WRAPPER", exe).env("__FORGE_WRAPPER", "1");
+            cmd.env("__FORGE_STORE", Store::default_root()).env("__FORGE_SESSION", &session);
+            if parsed.no_store {
+                cmd.env("__FORGE_NO_STORE", "1");
+            }
+        }
+        Err(e) => note(&format!("cannot find my own path ({e}): building without the store or the Forge backend")),
+    }
+    let status = cmd.status();
+    let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
+    if std::env::var_os("FORGE_VERBOSE").is_some() {
+        // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.
+        for line in fs::read_to_string(&session).unwrap_or_default().lines() {
+            eprintln!("forge:   {}", line.replace('\t', " "));
+        }
+    }
+    if !parsed.quiet && !run {
+        if let Some(s) = summarize(&session) {
+            eprintln!("{s}");
+        }
+    }
+    let _ = fs::remove_file(&session);
+    finish(status)
+}
+
+fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
+    match status {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("forge: cannot run cargo: {e}");
+            127
+        }
+    }
+}
+
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last()?.to_ascii_uppercase() {
+        'K' => (&s[..s.len() - 1], 1e3),
+        'M' => (&s[..s.len() - 1], 1e6),
+        'G' => (&s[..s.len() - 1], 1e9),
+        _ => (s, 1.0),
+    };
+    Some((num.parse::<f64>().ok()? * mult) as u64)
+}
+
+/// `forge store status | gc | path`.
+pub fn store_cmd(args: &[String]) -> i32 {
+    let root = Store::default_root();
+    let open = || Store::open(&root).map_err(|e| eprintln!("forge: cannot open the store at {}: {e}", root.display()));
+    match args.first().map(String::as_str) {
+        Some("path") => println!("{}", root.display()),
+        Some("status") | None => {
+            let Ok(store) = open() else { return 1 };
+            let st = store.status();
+            println!("store            {}", root.display());
+            println!("compiled units   {}", st.units);
+            println!("files            {} ({})", st.blobs, human(st.blob_bytes));
+            println!("reused           {} times, {:.1} s of rustc skipped", st.hits, st.hit_ms as f64 / 1000.0);
+            println!("space saved      {} cloned into target dirs instead of rebuilt and stored again", human(st.hit_bytes_cloned));
+            if st.hit_bytes_copied > 0 {
+                println!("                 {} copied (the filesystem cannot clone, or the store is on another volume)", human(st.hit_bytes_copied));
+            }
+            println!("                 {} of the store shares its blocks with the target dir that built it", human(st.put_bytes_cloned));
+        }
+        Some("gc") => {
+            let mut opts = GcOpts { older_than: Some(Duration::from_secs(30 * 86400)), max_bytes: None, all: false, blob_grace: Duration::from_secs(3600) };
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                let ok = match a.as_str() {
+                    "--all" => {
+                        opts.all = true;
+                        true
+                    }
+                    "--older-than" => it.next().and_then(|d| d.trim_end_matches('d').parse::<f64>().ok()).map(|d| opts.older_than = Some(Duration::from_secs_f64(d * 86400.0))).is_some(),
+                    "--max-size" => it.next().and_then(|s| parse_size(s)).map(|b| opts.max_bytes = Some(b)).is_some(),
+                    _ => false,
+                };
+                if !ok {
+                    eprintln!("usage: forge store gc [--older-than DAYS] [--max-size N[K|M|G]] [--all]");
+                    return 2;
+                }
+            }
+            let Ok(store) = open() else { return 1 };
+            let r = store.gc(&opts);
+            println!(
+                "removed {} units and {} files ({}); {} units left ({})",
+                r.units_removed,
+                r.blobs_removed,
+                human(r.bytes_freed),
+                r.units_kept,
+                human(store.status().blob_bytes)
+            );
+        }
+        Some(other) => {
+            eprintln!("forge store: unknown command `{other}` (status, gc, path)");
+            return 2;
+        }
+    }
+    0
+}
+
+/// `forge du [DIR]`: what a directory really costs on disk, given that
+/// cloned files share their blocks with the store.
+pub fn du_cmd(args: &[String]) -> i32 {
+    fn walk(dir: &Path, seen: &mut HashSet<(u64, u64)>, total: &mut (u64, u64, bool)) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
+            if md.is_dir() {
+                walk(&e.path(), seen, total);
+            } else if md.is_file() && seen.insert((md.dev(), md.ino())) {
+                let allocated = md.blocks() * 512;
+                total.0 += allocated;
+                match store::private_size(&e.path()) {
+                    Some(p) => total.1 += p.min(allocated),
+                    None => {
+                        total.1 += allocated;
+                        total.2 = true;
+                    }
+                }
+            }
+        }
+    }
+    let dirs: Vec<PathBuf> = if args.is_empty() { vec![PathBuf::from("target")] } else { args.iter().map(PathBuf::from).collect() };
+    for dir in dirs {
+        let mut total = (0, 0, false);
+        walk(&dir, &mut HashSet::new(), &mut total);
+        println!("{}: {} on disk, {} of it shared with clones (the store), {} its own", dir.display(), human(total.0), human(total.0 - total.1), human(total.1));
+        if total.2 {
+            println!("  (this filesystem does not report shared blocks)");
+        }
+    }
+    0
+}
+
+/// `forge setup [--backend PATH]`: installs the plugin (and this binary)
+/// under `~/.forge`, and records the rustc it was built for.
+pub fn setup_cmd(args: &[String]) -> i32 {
+    let explicit = match args {
+        [] => None,
+        [flag, path] if flag == "--backend" => Some(PathBuf::from(path)),
+        _ => {
+            eprintln!("usage: forge setup [--backend PATH/{PLUGIN}]");
+            return 2;
+        }
+    };
+    let Some(plugin) = explicit.or_else(find_plugin) else {
+        eprintln!("forge: {PLUGIN} not found. Build it with\n  cargo +nightly build --release -p rustc_codegen_forge\nand pass --backend <path>.");
+        return 1;
+    };
+    let tc = match find_toolchain(None) {
+        Ok(tc) if tc.nightly() => tc,
+        _ => {
+            eprintln!("forge: the Forge backend needs the nightly toolchain (rustup toolchain install nightly)");
+            return 1;
+        }
+    };
+    let home = store::forge_home();
+    let dest = home.join("backend").join(PLUGIN);
+    let step = || -> std::io::Result<()> {
+        fs::create_dir_all(home.join("backend"))?;
+        fs::create_dir_all(home.join("bin"))?;
+        if plugin.canonicalize()? != dest.canonicalize().unwrap_or_default() {
+            let _ = fs::remove_file(&dest);
+            fs::copy(&plugin, &dest)?;
+        }
+        fs::write(version_marker(&dest), &tc.version)?;
+        let exe = std::env::current_exe()?;
+        let bin = home.join("bin/forge");
+        if exe.canonicalize()? != bin.canonicalize().unwrap_or_default() {
+            let _ = fs::remove_file(&bin);
+            fs::copy(&exe, &bin)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = step() {
+        eprintln!("forge: setup failed: {e}");
+        return 1;
+    }
+    println!("backend  {}\n         for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
+    println!("forge    {}  (add {} to PATH)", home.join("bin/forge").display(), home.join("bin").display());
+    println!("store    {}", Store::default_root().display());
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> CargoArgs {
+        parse_cargo_args(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn forge_flags_are_removed_and_the_rest_is_cargo_s() {
+        let a = parse("build --release --llvm -p foo --features a,b");
+        assert_eq!(a.cargo, ["build", "--release", "-p", "foo", "--features", "a,b"]);
+        assert!(a.llvm && !a.unwind && a.profile == "release");
+        assert_eq!(a.subcommand.as_deref(), Some("build"));
+
+        let a = parse("+stable -Z unstable-options --config x=1 test --profile=ci --target wasm32-wasip1 -q -- --llvm --nocapture");
+        assert_eq!(a.toolchain.as_deref(), Some("stable"));
+        assert_eq!(a.subcommand.as_deref(), Some("test"));
+        assert_eq!(a.cargo.join(" "), "-Z unstable-options --config x=1 test --profile=ci --target wasm32-wasip1 -q -- --llvm --nocapture");
+        assert!(!a.llvm, "arguments after -- belong to the test binary");
+        assert_eq!((a.profile.as_str(), a.targets.as_slice(), a.quiet), ("ci", &["wasm32-wasip1".to_string()][..], true));
+
+        let a = parse("run --profile bench-fast --target=aarch64-apple-darwin");
+        assert_eq!((a.profile.as_str(), a.targets[0].as_str()), ("bench-fast", "aarch64-apple-darwin"));
+        assert_eq!(a.cargo.join(" "), "run --profile bench-fast --target=aarch64-apple-darwin");
+        assert_eq!(parse("--version").subcommand, None);
+        assert_eq!(parse("install ripgrep").profile, "release");
+    }
+
+    #[test]
+    fn every_command_has_a_kind_and_unknown_ones_pass_through() {
+        assert_eq!(kind_of("build"), Kind::Codegen);
+        assert_eq!(kind_of("r"), Kind::Codegen);
+        assert_eq!(kind_of("test"), Kind::Tests);
+        assert_eq!(kind_of("clippy"), Kind::Check);
+        for plain in ["fmt", "metadata", "add", "tree", "update", "nextest", "clean", "new", "publish-something"] {
+            assert_eq!(kind_of(plain), Kind::Plain, "{plain}");
+        }
+    }
+
+    #[test]
+    fn panic_strategy_comes_from_the_profile() {
+        let manifest = "[package]\nname = \"x\"\n\n[profile.release]\nopt-level = 3\npanic = \"abort\" # no unwinding\n\n\
+                        [profile.ci]\ninherits = \"release\"\n\n[profile.dev]\npanic = 'unwind'\n\n[profile.fast]\ninherits = \"dev\"\npanic = \"abort\"\n";
+        assert_eq!(profile_panic(manifest, "release"), "abort");
+        assert_eq!(profile_panic(manifest, "ci"), "abort");
+        assert_eq!(profile_panic(manifest, "dev"), "unwind");
+        assert_eq!(profile_panic(manifest, "fast"), "abort");
+        assert_eq!(profile_panic("[package]\nname = \"x\"\n", "release"), "unwind");
+        assert_eq!(profile_panic("[profile.release]\ndebug = true\n", "release"), "unwind");
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("500M"), Some(500_000_000));
+        assert_eq!(parse_size("2g"), Some(2_000_000_000));
+        assert_eq!(parse_size("1024"), Some(1024));
+        assert_eq!(parse_size("x"), None);
+    }
+}
