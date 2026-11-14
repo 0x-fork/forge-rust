@@ -406,18 +406,19 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     true
 }
 
+/// The destination only is `trap 1`: the front end says it is never
+/// reached (`ModuleDecls::unreachable_traps`).
+fn never_reached(f: &Function, bc: &BlockCall) -> bool {
+    let insts = f.block_insts(bc.block);
+    f.list(bc.args).is_empty() && insts.len() == 1 && matches!(*f.inst(insts[0]), InstData::Trap { code } if code.0 == 1)
+}
+
 /// The default of switch `t` is a block that only is `trap 1`, which the
 /// front end says is never reached (an exhaustive `match`): the destination
 /// with the most cases becomes the default, and is not tested for.
 fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
     let data = &f.switches[table.index()];
-    let d = data.default;
-    let insts = f.block_insts(d.block);
-    if !f.list(d.args).is_empty()
-        || insts.len() != 1
-        || !matches!(*f.inst(insts[0]), InstData::Trap { code } if code.0 == 1)
-        || data.cases.is_empty()
-    {
+    if !never_reached(f, &data.default) || data.cases.is_empty() {
         return false;
     }
     let same = |f: &Function, a: &BlockCall, b: &BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
@@ -452,6 +453,17 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
     let mut dropped = false;
     for b in f.layout.clone() {
         let Some(t) = f.terminator(b) else { continue };
+        if cx.decls.unreachable_traps
+            && let InstData::Brif { then_dest, else_dest, .. } = *f.inst(t)
+        {
+            // One side is never reached: the condition is known.
+            let (no_then, no_else) = (never_reached(f, &then_dest), never_reached(f, &else_dest));
+            if no_then != no_else {
+                f.insts[t.index()] = InstData::Jump { dest: if no_then { else_dest } else { then_dest } };
+                dropped = true;
+            }
+            continue;
+        }
         let InstData::Switch { arg, table } = *f.inst(t) else { continue };
         if cx.decls.unreachable_traps && unreachable_default(f, t, table) {
             dropped = true;
