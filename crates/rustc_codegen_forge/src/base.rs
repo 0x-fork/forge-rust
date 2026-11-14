@@ -56,7 +56,12 @@ impl<'tcx> ModuleCx<'tcx> {
         } else {
             None
         };
-        let unwind = tcx.sess.panic_strategy().unwinds() && !crate::env_flag("FORGE_NO_UNWIND");
+        // Landing pads need the LSDA and personality in the object's unwind
+        // tables: written for Mach-O only so far. Elsewhere panics keep the
+        // old behaviour (no cleanup code: build with `-Cpanic=abort`).
+        let unwind = tcx.sess.panic_strategy().unwinds()
+            && tcx.sess.target.llvm_target.contains("apple")
+            && !crate::env_flag("FORGE_NO_UNWIND");
         let mut module = forge_ir::Module::new();
         module.decls.unwind = unwind;
         ModuleCx {
