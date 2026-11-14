@@ -99,3 +99,49 @@ int main() {
         assert!(last.contains("\tb\t"), "exit edge should be emitted last:\n{dis}");
     }
 }
+
+/// Adjacent 32-bit loads and stores off one base become `ldp w`/`stp w`.
+#[test]
+fn adjacent_32_bit_accesses_are_paired() {
+    require_cc!();
+    let ir = r#"
+func @swap32(i64, i64) export {
+block0(v0: i64, v1: i64):
+  v2 = load.i32 v0
+  v3 = load.i32 v0+4
+  store v3, v1
+  store v2, v1+4
+  return
+}
+func @far32(i64, i64) export {
+block0(v0: i64, v1: i64):
+  v2 = load.i32 v0+1024
+  v3 = load.i32 v0+1028
+  store v2, v1+2000
+  store v3, v1+2004
+  return
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+void swap32(uint32_t *, uint32_t *);
+void far32(uint32_t *, uint32_t *);
+int main() {
+  uint32_t a[2] = {0x80000001u, 7}, b[2] = {0, 0};
+  static uint32_t big[600], out[600];
+  swap32(a, b);
+  big[256] = 11; big[257] = 0xfffffff0u;
+  far32(big, out);
+  printf("%u %u %u %u\n", b[0], b[1], out[500], out[501]);
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("pair32", ir, c, opt), "7 2147483649 11 4294967280\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(dis.contains("ldp\tw") && dis.contains("stp\tw"), "32-bit accesses should pair:\n{dis}");
+    }
+}

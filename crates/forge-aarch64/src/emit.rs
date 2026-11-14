@@ -1303,6 +1303,8 @@ impl Emitter<'_> {
         if off % size == 0 && (-64 * size..64 * size).contains(&off) {
             self.put(if log2 == 4 {
                 enc_ldp_stp_q(load, r1, r2, base, off as i32)
+            } else if log2 == 2 {
+                enc_ldp_stp_w(load, r1, r2, base, off as i32)
             } else {
                 enc_ldp_stp(load, fp, 2, r1, r2, base, off as i32)
             });
@@ -1369,10 +1371,10 @@ impl Emitter<'_> {
             MInst::Load { op, rd, mem } => self.mem(ldst_base_load(op), op.log2(), h(rd), mem)?,
             MInst::Store { op, rt, mem } => self.mem(ldst_base_store(op), op.log2(), h(rt), mem)?,
             MInst::LoadPair { op, rd1, rd2, mem } => {
-                self.mem_pair(true, ldst_base_load(op), op.log2(), op != LoadOp::X64, h(rd1), h(rd2), mem)?
+                self.mem_pair(true, ldst_base_load(op), op.log2(), !matches!(op, LoadOp::X64 | LoadOp::U32), h(rd1), h(rd2), mem)?
             }
             MInst::StorePair { op, rt1, rt2, mem } => {
-                self.mem_pair(false, ldst_base_store(op), op.log2(), op != StoreOp::X64, h(rt1), h(rt2), mem)?
+                self.mem_pair(false, ldst_base_store(op), op.log2(), !matches!(op, StoreOp::X64 | StoreOp::W32), h(rt1), h(rt2), mem)?
             }
             MInst::FpuRR { op, sz, rd, rn } => self.put(enc_fpu_rr(op, sz, h(rd), h(rn))),
             MInst::FpuRRR { op, sz, rd, rn, rm } => self.put(enc_fpu_rrr(op, sz, h(rd), h(rn), h(rm))),

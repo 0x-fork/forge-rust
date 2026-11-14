@@ -1477,7 +1477,7 @@ fn next_to(a: AMode, b: AMode, size: i64) -> bool {
     }
 }
 
-/// Merges loads (stores) of 8- or 16-byte registers from adjacent addresses
+/// Merges loads (stores) of 4-, 8- or 16-byte registers from adjacent addresses
 /// off one base into `ldp` (`stp`), like LLVM's load/store optimizer. A load
 /// moves up to its partner past instructions that do not write memory, a
 /// store moves down to its partner past instructions that do not touch it.
@@ -1493,7 +1493,7 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
                 continue;
             }
             match insts[i] {
-                MInst::Load { op: op @ (LoadOp::X64 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
+                MInst::Load { op: op @ (LoadOp::X64 | LoadOp::U32 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
                     let size = 1i64 << op.log2();
                     for j in i + 1..(i + WINDOW).min(e) {
                         if gone[j] {
@@ -1523,7 +1523,7 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
                         }
                     }
                 }
-                MInst::Store { op: op @ (StoreOp::X64 | StoreOp::F64 | StoreOp::Q128), rt, mem }
+                MInst::Store { op: op @ (StoreOp::X64 | StoreOp::W32 | StoreOp::F64 | StoreOp::Q128), rt, mem }
                     if rt.is_virtual() || rt == zr() =>
                 {
                     let size = 1i64 << op.log2();
