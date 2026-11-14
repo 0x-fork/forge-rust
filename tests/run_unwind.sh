@@ -25,20 +25,19 @@ export RUSTC_ICE=0
 mkdir -p "$OUT"
 names=${*:-$(cd "$ROOT/tests/rust_unwind" && ls *.rs | sed 's/\.rs$//')}
 fail=0
-# In the container stdout and stderr are merged there: docker forwards two
-# streams in no particular order.
-exe() {
-    if [ -n "$RUNNER" ]; then
-        $RUNNER sh -c '"$@" 2>&1' sh "$@"
-    else
-        "$@"
-    fi
-}
 # Runs a binary; stdout, stderr and the exit status, with the binary's own
-# name, the harness timing and thread ids normalized.
+# name, the harness timing and thread ids normalized. In the container
+# stdout and stderr are merged there: docker forwards two streams in no
+# particular order.
+norm() {
+    sed -e "s/$1/BIN/g" -e 's/finished in [0-9.]*s/finished in Ts/' -e "s/' ([0-9]*) panicked/' (TID) panicked/"
+}
 run() {
-    (cd "$OUT" && exe "./$1" $2 2>&1; echo "exit $?") 2>/dev/null |
-        sed -e "s/$1/BIN/g" -e 's/finished in [0-9.]*s/finished in Ts/' -e "s/' ([0-9]*) panicked/' (TID) panicked/"
+    if [ -n "$RUNNER" ]; then
+        (cd "$OUT" && $RUNNER sh -c '"$@" 2>&1' sh "./$1" $2; echo "exit $?") 2>/dev/null | norm "$1"
+    else
+        (cd "$OUT" && "./$1" $2 2>&1; echo "exit $?") 2>/dev/null | norm "$1"
+    fi
 }
 for name in $names; do
     src="$ROOT/tests/rust_unwind/$name.rs"
