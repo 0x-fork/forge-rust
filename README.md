@@ -84,7 +84,7 @@ that is what makes `hashmap` (hashbrown's NEON groups) faster than LLVM.
 
 | workload | LLVM | Forge | Forge / LLVM |
 |---|---:|---:|---:|
-| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 5) | 3.86 G | 4.66 G | **1.21×** (instructions 18.2 G / 21.4 G: 1.17×) |
+| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 5) | 3.86 G | ~4.55 G | **~1.18×** (instructions 18.2 G / 20.7 G: 1.14×) |
 | `syn` (CPU time) | 1.20 s | 1.57 s | ~1.3× |
 | `regex` + `serde_json` (bench/realworld) | 0.011 s | 0.014 s | ~1.3× (too short to be precise) |
 
@@ -102,6 +102,8 @@ from 1.63× to ~1.21× (cycles) with these changes, measured one by one:
 | SROA no longer stores never-written fields back when a slot escapes (zero stores to the stack: 13 187 → 908) | −1.4% cycles |
 | full unrolling of pointer loops over constant tables with early exits (proc-macro2's `["r\"", "r#\"", ..].iter().any(starts_with)`, run per identifier; that pattern alone: 11× faster) | −2.9% cycles |
 | `assume(ub_checks)` blocks become unreachable when checks are off (release kept 145 precondition panics) | −1.5% instructions, cycles flat |
+| `memcpyopt`: values moved through temporaries are copied once, results are built in place in the return slot (memcpy calls 1314 → 732) | −1.7% instructions, ~−2% cycles |
+| constant `memcpy`/`memset` inlined up to 256 bytes (was 128) | −1.2% instructions |
 
 What remains is spread out: Forge still executes ~17% more instructions.
 Register allocation is not the bottleneck it looked like: most of the
