@@ -2314,3 +2314,79 @@ fn loops_with_effects_or_no_progress_are_kept() {
     let t = text(&passes(&no_progress, &["deadloop"]), "f");
     assert_has(&t, "load");
 }
+
+const CLONE_CMP_DROP: &str = r#"
+decl @__rust_no_alloc_shim_is_unstable_v2() import
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+decl @handle_alloc_error(i64, i64) import cold noreturn
+decl @memcmp(i64, i64, i64) -> i32 import
+data @kw local rodata align 1 = "abc"
+data @s1 local rodata align 1 = "abc"
+data @s2 local rodata align 1 = "abd"
+func @f(i64, i64) -> i8 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = symbol_addr @s1
+  v4 = symbol_addr @s2
+  v5 = iconst.i64 0
+  v6 = icmp eq v0, v5
+  v7 = select v6, v3, v4
+  store v7, v2
+  store v1, v2+8
+  v31 = load.i64 notrap v2
+  v32 = load.i64 notrap v2+8
+  v33 = nonnull.i64 v31
+  v12 = iconst.i64 1
+  brif v32, block12, block13(v12)
+block12:
+  call @__rust_no_alloc_shim_is_unstable_v2()
+  v34 = call @__rust_alloc(v32, v12)
+  brif v34, block13(v34), block43
+block13(v35: i64):
+  memcpy v35, v33, v32
+  brif v35, block14, block43
+block14:
+  v36 = nonnull.i64 v35
+  v40 = iconst.i64 3
+  v41 = icmp eq v32, v40
+  brif v41, block25, block26
+block25:
+  v42 = symbol_addr @kw
+  v58 = call @memcmp(v36, v42, v32)
+  v57 = iconst.i32 0
+  v59 = icmp eq v58, v57
+  jump block27(v59)
+block26:
+  v61 = iconst.i8 0
+  jump block27(v61)
+block27(v62: i8):
+  brif v32, block28, block29
+block28:
+  call @__rust_dealloc(v36, v32, v12)
+  return v62
+block29:
+  return v62
+block43: cold
+  call @handle_alloc_error(v12, v32)
+  trap 1
+}
+"#;
+
+#[test]
+fn heap_clone_compared_then_dropped_is_not_copied() {
+    use forge_interp::Val;
+    let runs = [
+        ("f", vec![Val::u64(0), Val::u64(3)]),
+        ("f", vec![Val::u64(1), Val::u64(3)]),
+        ("f", vec![Val::u64(0), Val::u64(0)]),
+        ("f", vec![Val::u64(0), Val::u64(2)]),
+    ];
+    let m = passes(CLONE_CMP_DROP, &["heapfwd"]);
+    let t = text(&m, "f");
+    assert_not(&t, "__rust_alloc");
+    assert_not(&t, "__rust_dealloc");
+    assert_not(&t, "memcpy");
+    check_runs(CLONE_CMP_DROP, &m, &runs);
+}

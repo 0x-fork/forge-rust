@@ -441,14 +441,14 @@ fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {
     f.layout = layout;
 }
 
-fn map_v(f: &Function, m: &FxHashMap<Value, Value>, v: Value) -> Value {
+pub(crate) fn map_v(f: &Function, m: &FxHashMap<Value, Value>, v: Value) -> Value {
     let v = f.resolve(v);
     m.get(&v).copied().unwrap_or(v)
 }
 
 /// Remaps operands (incl. branch args, which get fresh lists) of a cloned
 /// instruction.
-fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>) {
+pub(crate) fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>) {
     // Fresh value lists so the original instruction is untouched.
     match *f.inst(i) {
         InstData::Call { callee, args } => {
