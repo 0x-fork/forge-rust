@@ -41,12 +41,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let cfg = Cfg::compute(f);
     let dt = DomTree::compute(f, &cfg);
     // Derived addresses: value -> (slot, offset if constant).
-    let mut der: rustc_hash::FxHashMap<Value, (u32, Option<i64>)> = rustc_hash::FxHashMap::default();
+    let mut der = Derived { index: vec![u32::MAX; f.values.len()], data: Vec::new() };
     let mut slots = vec![Slot::default(); f.slots.len()];
-    let mut pos: rustc_hash::FxHashMap<Inst, (Block, usize)> = rustc_hash::FxHashMap::default();
+    // Block and position of every instruction (dense: looked up by index).
+    let mut pos: Vec<(Block, usize)> = vec![(Block::INVALID, 0); f.insts.len()];
     for &b in &dt.rpo {
         for (k, &i) in f.block_insts(b).iter().enumerate() {
-            pos.insert(i, (b, k));
+            pos[i.index()] = (b, k);
             let d = *f.inst(i);
             match d {
                 InstData::StackAddr { slot, offset } => {
@@ -55,9 +56,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
                     let (x, y) = (f.resolve(x), f.resolve(y));
-                    match (der.get(&x).copied(), der.get(&y).copied()) {
+                    match (der.get(x), der.get(y)) {
                         (Some((s, o)), None) | (None, Some((s, o))) => {
-                            let other = if der.contains_key(&x) { y } else { x };
+                            let other = if der.get(x).is_some() { y } else { x };
                             let off = match (o, iconst_of(f, other)) {
                                 (Some(o), Some((_, c))) => Some(o + c as i64),
                                 _ => None,
@@ -73,7 +74,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     continue;
                 }
                 InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
-                    if let Some(&dv) = der.get(&f.resolve(arg)) {
+                    if let Some(dv) = der.get(f.resolve(arg)) {
                         der.insert(f.first_result(i), dv);
                     }
                     continue;
@@ -83,7 +84,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             let mut uses: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
             f.for_each_arg(i, |v| uses.push(f.resolve(v)));
             for v in uses {
-                let Some(&(s, o)) = der.get(&v) else { continue };
+                let Some((s, o)) = der.get(v) else { continue };
                 let sl = &mut slots[s as usize];
                 match d {
                     InstData::Load { ty, flags, offset, .. } if !flags.contains(MemFlags::VOLATILE) => {
@@ -115,7 +116,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             // will do (the padding of a value copied word by word).
             if !sl.stores.iter().any(|&(_, so, ss)| so < lo + ls && lo < so + ss) {
                 let ty = f.value_type(f.first_result(l));
-                let Some(&(lb, lk)) = pos.get(&l) else { continue };
+                let (lb, lk) = pos[l.index()];
+                if !lb.is_valid() {
+                    continue;
+                }
                 let (ci, cv) = if ty == Type::V128 { make_vconst(f, 0) } else if let Some(c) = make_const(f, ty, 0) { c } else { continue };
                 let old = f.first_result(l);
                 f.blocks[lb.index()].insts[lk] = ci;
@@ -137,7 +141,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             }
             let InstData::Store { value, .. } = *f.inst(s) else { continue };
             let Some((_, bits)) = const_of(f, value) else { continue };
-            let (Some(&(sb, sk)), Some(&(lb, lk))) = (pos.get(&s), pos.get(&l)) else { continue };
+            let ((sb, sk), (lb, lk)) = (pos[s.index()], pos[l.index()]);
+            if !sb.is_valid() || !lb.is_valid() {
+                continue;
+            }
             if !(if sb == lb { sk < lk } else { dt.dominates(sb, lb) }) {
                 continue;
             }
@@ -156,4 +163,29 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         f.resolve_all_aliases();
     }
     changed
+}
+
+/// Derived addresses, `value -> (slot, offset if constant)`, as a dense
+/// index into the few entries there are (every operand is looked up).
+struct Derived {
+    index: Vec<u32>,
+    data: Vec<(u32, Option<i64>)>,
+}
+
+impl Derived {
+    #[inline]
+    fn get(&self, v: Value) -> Option<(u32, Option<i64>)> {
+        let k = self.index[v.index()];
+        (k != u32::MAX).then(|| self.data[k as usize])
+    }
+
+    fn insert(&mut self, v: Value, d: (u32, Option<i64>)) {
+        let k = self.index[v.index()];
+        if k == u32::MAX {
+            self.index[v.index()] = self.data.len() as u32;
+            self.data.push(d);
+        } else {
+            self.data[k as usize] = d;
+        }
+    }
 }
