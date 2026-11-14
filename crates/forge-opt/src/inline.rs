@@ -849,9 +849,13 @@ fn inline_into(
     let max_size = (orig_size * 4).max(orig_size + 3000).min(60_000);
     let mut size = orig_size;
 
-    let ana = crate::util::analyses_loops(f);
-    let (_cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
-    let mut depth: Vec<u32> = (0..f.blocks.len()).map(|b| li.loop_depth(Block::new(b))).collect();
+    // Without a backward edge in the layout there is no loop.
+    let mut depth: Vec<u32> = if crate::util::may_have_loops(f) {
+        let ana = crate::util::analyses_loops(f);
+        (0..f.blocks.len()).map(|b| ana.li().loop_depth(Block::new(b))).collect()
+    } else {
+        vec![0; f.blocks.len()]
+    };
 
     // Cleanup code (see `CLEANUP_THRESHOLD`); the blocks inlined there
     // are cleanup code as well.

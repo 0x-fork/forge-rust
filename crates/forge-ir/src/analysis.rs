@@ -324,6 +324,8 @@ impl LoopInfo {
     pub fn compute(f: &Function, cfg: &Cfg, dt: &DomTree) -> LoopInfo {
         let n = f.blocks.len();
         let mut loops: Vec<Loop> = Vec::new();
+        // The blocks of each loop, as a set.
+        let mut sets: Vec<BitSet> = Vec::new();
         // Headers in RPO order -> outer loops discovered before inner ones.
         for &h in &dt.rpo {
             let latches: SmallVec<[Block; 2]> =
@@ -346,17 +348,8 @@ impl LoopInfo {
                 }
             }
             loops.push(Loop { header: h, blocks, parent: None, depth: 1 });
+            sets.push(in_loop);
         }
-        let sets: Vec<BitSet> = loops
-            .iter()
-            .map(|l| {
-                let mut s = BitSet::new(n);
-                l.blocks.iter().for_each(|b| {
-                    s.insert(b.index());
-                });
-                s
-            })
-            .collect();
         // Parent = smallest other loop containing the header.
         for li in 0..loops.len() {
             let h = loops[li].header;
