@@ -5743,3 +5743,53 @@ block0(v0: i64, v1: i64, v2: i64):
     assert_has(&g, "load.i8");
     assert_eq!(count(&f, "memcpy"), 1, "{f}");
 }
+
+#[test]
+fn block_params_a_constant_apart_are_one_param() {
+    // The gap of a cyclic partition trails the scan pointer by one element:
+    // it is the scan pointer minus 8, and the load is not repeated after the
+    // store through it.
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 8
+  v3 = iadd v0, v2
+  v4 = iconst.i64 16
+  v5 = iadd v0, v4
+  v20 = nonnull.i64 v3
+  jump block1(v20, v5)
+block1(v6: i64, v7: i64):
+  v8 = load.i64 v7
+  v9 = load.i64 v0
+  store v9, v6
+  v10 = load.i64 v7
+  store v10, v0
+  v11 = iadd v7, v2
+  v12 = icmp ult v11, v1
+  brif v12, block1(v7, v11), block2
+block2:
+  v13 = iadd v8, v6
+  return v13
+}
+func @g(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 8
+  v3 = iadd v0, v2
+  jump block1(v0, v3)
+block1(v6: i64, v7: i64):
+  v8 = load.i64 v7
+  v11 = iadd v7, v2
+  v12 = icmp ult v11, v1
+  brif v12, block1(v8, v11), block2
+block2:
+  v13 = iadd v8, v6
+  return v13
+}
+"#;
+    let m = passes(src, &["coiv", "instcombine", "cse", "dce"]);
+    let (f, g) = (text(&m, "f"), text(&m, "g"));
+    assert_has(&f, "block1(v8: i64)");
+    assert_eq!(count(&f, "load.i64"), 2, "{f}");
+    // Unrelated params stay.
+    assert_has(&g, "block1(v4: i64, v5: i64)");
+}

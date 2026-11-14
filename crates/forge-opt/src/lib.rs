@@ -20,6 +20,7 @@
 
 pub mod alias;
 pub mod cfg_simplify;
+pub mod coiv;
 pub mod compact;
 pub mod cse;
 pub mod dce;
@@ -128,6 +129,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "rewalk", run: rewalk::run },
     Pass { name: "memcpyopt", run: memcpyopt::run },
     Pass { name: "licm", run: licm::run },
+    Pass { name: "coiv", run: coiv::run },
     Pass { name: "ifconv", run: ifconv::run },
     Pass { name: "jump_thread", run: thread::run },
     Pass { name: "eqprop", run: eqprop::run },
@@ -190,6 +192,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O2 => &[
             "ro_args",
             "licm",
+            "coiv",
             "instcombine",
             "cse",
             "memcpyopt",
@@ -224,6 +227,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O3 => &[
             "ro_args",
             "licm",
+            "coiv",
             "unroll",
             "cfg_simplify",
             "sroa",
@@ -308,12 +312,12 @@ pub(crate) fn options() -> &'static Options {
     })
 }
 
-static PASS_NANOS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-static PASS_RUNS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static PASS_NANOS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+static PASS_RUNS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
 /// Time and count of the runs that changed nothing (what a cheaper
 /// "nothing to do" check could save).
-static PASS_IDLE_NANOS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-static PASS_IDLE_RUNS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static PASS_IDLE_NANOS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+static PASS_IDLE_RUNS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
 pub(crate) static INLINE_NANOS: AtomicU64 = AtomicU64::new(0);
 /// Time in `fnattr`: per-function summaries, and the module-wide solve.
 pub(crate) static FNATTR_NANOS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -368,13 +372,13 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
     let mut epoch = 0u32;
-    let mut clean_at = [u32::MAX; 32];
+    let mut clean_at = [u32::MAX; 40];
     let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(options().vectorize);
     for n in names {
         if !vectorize && VECTORIZERS.contains(n) {
             continue;
         }
-        let idx = PASSES.iter().position(|p| p.name == *n).unwrap_or(31);
+        let idx = PASSES.iter().position(|p| p.name == *n).unwrap_or(39);
         if clean_at[idx] == epoch {
             continue;
         }
