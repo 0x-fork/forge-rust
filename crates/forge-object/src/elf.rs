@@ -412,3 +412,204 @@ fn eh_frame(obj: &mut Object<'_>, funcs: &[(FuncId, CompiledFunction)], func_sec
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_codegen::{Reloc, RelocKind as K};
+    use object::read::elf::ElfFile64;
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
+
+    const IR: &str = r#"
+decl @ext(i64) -> i64 import
+decl @unused(i64) -> i64 import
+data @msg local rodata align 1 = "hi\00"
+data @tl export tls align 8 = "\07\00\00\00\00\00\00\00"
+data @tz hidden tls align 8 zero 16
+data @tab hidden rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @g
+data @imp import data align 8 zero 8
+data @unused_imp import data align 8 zero 8
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  return v0
+}
+func @g(i64) -> i64 hidden {
+block0(v0: i64):
+  return v0
+}
+func @w(i64) -> i64 weak {
+block0(v0: i64):
+  return v0
+}
+func @l(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+"#;
+
+    fn code(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn build() -> Vec<u8> {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
+        let r = |offset: u32, kind, target, addend| Reloc { offset, kind, target, addend };
+        let ext = RelocTarget::Func(func("ext"));
+        let f = CompiledFunction {
+            code: code(&[
+                0x9400_0000, // bl ext
+                0x9000_0000, // adrp x0, msg
+                0x9100_0000, // add x0, x0, :lo12:msg
+                0x9000_0000, // adrp x0, :got:imp
+                0xF940_0000, // ldr x0, [x0, :got_lo12:imp]
+                0xB940_0001, // ldr w1, [x0, :lo12:msg+4]
+                0x3DC0_0000, // ldr q0, [x0, :lo12:msg]
+                0x9000_0000, // adrp x0, :tlsdesc:tl
+                0xF940_0001, // ldr x1, [x0, :tlsdesc_lo12:tl]
+                0x9100_0000, // add x0, x0, :tlsdesc_lo12:tl
+                0xD63F_0020, // blr x1
+                0x1400_0000, // b ext
+            ]),
+            relocs: vec![
+                r(0, K::Arm64Call26, ext, 0),
+                r(4, K::Arm64Page21, data("msg"), 0),
+                r(8, K::Arm64PageOff12, data("msg"), 0),
+                r(12, K::Arm64GotPage21, data("imp"), 0),
+                r(16, K::Arm64GotPageOff12, data("imp"), 0),
+                r(20, K::Arm64PageOff12, data("msg"), 4),
+                r(24, K::Arm64PageOff12, data("msg"), 0),
+                r(28, K::Arm64TlsDescPage21, data("tl"), 0),
+                r(32, K::Arm64TlsDescLd64Lo12, data("tl"), 0),
+                r(36, K::Arm64TlsDescAddLo12, data("tl"), 0),
+                r(40, K::Arm64TlsDescCall, data("tl"), 0),
+                r(44, K::Arm64Call26, ext, 0),
+            ],
+            align: 4,
+            // Frame with the x19/x20 and d8/d9 pairs.
+            unwind: UnwindInfo::CompactUnwind(0x0400_0101),
+            num_insts: 12,
+        };
+        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1 };
+        let funcs = vec![
+            (func("f"), f),
+            (func("g"), leaf(UnwindInfo::CompactUnwind(0x0200_0000))),
+            (func("w"), leaf(UnwindInfo::CompactUnwind(0x0400_0000))),
+            (func("l"), leaf(UnwindInfo::None)),
+        ];
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        write(&triple, d, &funcs, &ObjectOptions { unwind_info: true }).unwrap()
+    }
+
+    #[test]
+    fn sections_symbols_relocations() {
+        let bytes = build();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let names: Vec<_> = obj.sections().map(|s| s.name().unwrap().to_string()).collect();
+        for want in [".text.f", ".text.g", ".text.w", ".text.l", ".rodata.msg", ".tdata.tl", ".tbss.tz", ".data.rel.ro.tab", ".eh_frame", ".note.GNU-stack"] {
+            assert!(names.iter().any(|n| n == want), "{want} not in {names:?}");
+        }
+        let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n));
+        // Unreferenced imports leave no undefined symbol behind.
+        assert!(sym("unused").is_none() && sym("unused_imp").is_none());
+        assert!(sym("ext").unwrap().is_undefined() && sym("imp").unwrap().is_undefined());
+        let info = |n: &str| match sym(n).unwrap().flags() {
+            object::SymbolFlags::Elf { st_info, st_other } => (st_info >> 4, st_info & 15, st_other),
+            f => panic!("{f:?}"),
+        };
+        assert_eq!(info("f"), (elf::STB_GLOBAL, elf::STT_FUNC, elf::STV_DEFAULT));
+        assert_eq!(info("g"), (elf::STB_GLOBAL, elf::STT_FUNC, elf::STV_HIDDEN));
+        assert_eq!(info("w"), (elf::STB_WEAK, elf::STT_FUNC, elf::STV_DEFAULT));
+        assert_eq!(info("l"), (elf::STB_LOCAL, elf::STT_FUNC, elf::STV_DEFAULT));
+        assert_eq!(info("tl"), (elf::STB_GLOBAL, elf::STT_TLS, elf::STV_DEFAULT));
+        assert_eq!(info("tz"), (elf::STB_GLOBAL, elf::STT_TLS, elf::STV_HIDDEN));
+        assert_eq!(sym("f").unwrap().size(), 48);
+
+        let relocs = |sec: &str| -> Vec<(u64, u32, String, i64)> {
+            let s = obj.section_by_name(sec).unwrap();
+            s.relocations()
+                .map(|(off, r)| {
+                    let RF::Elf { r_type } = r.flags() else { panic!() };
+                    let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                    (off, r_type, obj.symbol_by_index(i).unwrap().name().unwrap().to_string(), r.addend())
+                })
+                .collect()
+        };
+        let got: Vec<(u64, u32, &str, i64)> = vec![
+            (0, elf::R_AARCH64_CALL26, "ext", 0),
+            (4, elf::R_AARCH64_ADR_PREL_PG_HI21, "msg", 0),
+            (8, elf::R_AARCH64_ADD_ABS_LO12_NC, "msg", 0),
+            (12, elf::R_AARCH64_ADR_GOT_PAGE, "imp", 0),
+            (16, elf::R_AARCH64_LD64_GOT_LO12_NC, "imp", 0),
+            (20, elf::R_AARCH64_LDST32_ABS_LO12_NC, "msg", 4),
+            (24, elf::R_AARCH64_LDST128_ABS_LO12_NC, "msg", 0),
+            (28, elf::R_AARCH64_TLSDESC_ADR_PAGE21, "tl", 0),
+            (32, elf::R_AARCH64_TLSDESC_LD64_LO12, "tl", 0),
+            (36, elf::R_AARCH64_TLSDESC_ADD_LO12, "tl", 0),
+            (40, elf::R_AARCH64_TLSDESC_CALL, "tl", 0),
+            (44, elf::R_AARCH64_JUMP26, "ext", 0),
+        ];
+        let have = relocs(".text.f");
+        assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), got);
+        assert_eq!(relocs(".data.rel.ro.tab"), vec![(0, elf::R_AARCH64_ABS64, "g".to_string(), 0)]);
+    }
+
+    #[test]
+    fn eh_frame_records() {
+        let bytes = build();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let sec = obj.section_by_name(".eh_frame").unwrap();
+        let data = sec.data().unwrap();
+        let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        // Walk the records: one CIE, then an FDE per function with unwind info.
+        let mut at = 0;
+        let mut fdes = Vec::new();
+        while at < data.len() {
+            let len = u32_at(at) as usize;
+            assert!(len > 0 && (len + 4) % 8 == 0, "record at {at} has length {len}");
+            let id = u32_at(at + 4);
+            if at == 0 {
+                assert_eq!(id, 0);
+                assert_eq!(&data[8..12], b"\x01zR\0");
+                // code align 4, data align -8, return address x30, pcrel sdata4, CFA = sp + 0.
+                assert_eq!(&data[12..20], [4, 0x78, 30, 1, 0x1b, 0x0c, 31, 0]);
+            } else {
+                assert_eq!(id as usize, at + 4, "CIE pointer");
+                fdes.push((at + 8, u32_at(at + 12), data[at + 17..at + 4 + len].to_vec()));
+            }
+            at += 4 + len;
+        }
+        assert_eq!(fdes.len(), 3);
+        // pc begin is relocated against each function's section.
+        let targets: Vec<(u64, String)> = sec
+            .relocations()
+            .map(|(off, r)| {
+                assert_eq!(r.flags(), RF::Elf { r_type: elf::R_AARCH64_PREL32 });
+                let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                let s = obj.symbol_by_index(i).unwrap();
+                (off, obj.section_by_index(s.section_index().unwrap()).unwrap().name().unwrap().to_string())
+            })
+            .collect();
+        let want: Vec<(u64, String)> =
+            fdes.iter().zip([".text.f", ".text.g", ".text.w"]).map(|(f, n)| (f.0 as u64, n.to_string())).collect();
+        assert_eq!(targets, want);
+        assert_eq!(fdes.iter().map(|f| f.1).collect::<Vec<_>>(), [48, 4, 4]);
+        let strip = |v: &[u8]| v[..v.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1)].to_vec();
+        // f: stp d9, d8, [sp, #-48]! / stp x20, x19, [sp, #16] / stp x29, x30, [sp, #32] / add x29, sp, #32
+        assert_eq!(
+            strip(&fdes[0].2),
+            [
+                0x41, 0x0e, 48, 0x05, 72, 5, 0x05, 73, 6, // d8 at CFA-40, d9 at CFA-48
+                0x41, 0x93, 3, 0x94, 4, // x19 at CFA-24, x20 at CFA-32
+                0x41, 0x9d, 2, 0x9e, 1, // x29 at CFA-16, x30 at CFA-8
+                0x41, 0x0c, 29, 16, // CFA = x29 + 16
+            ]
+        );
+        // g: frameless leaf.
+        assert!(strip(&fdes[1].2).is_empty());
+        // w: stp x29, x30, [sp, #-16]! / mov x29, sp
+        assert_eq!(strip(&fdes[2].2), [0x41, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x41, 0x0c, 29, 16]);
+    }
+}
