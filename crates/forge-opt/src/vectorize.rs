@@ -139,6 +139,8 @@ struct Plan {
     checks: Vec<(Inst, Inst)>,
     w: u32,
     uf: u32,
+    /// Reversed loads (see `Analyzer::rev`).
+    rev: Vec<Inst>,
 }
 
 impl Plan {
@@ -158,6 +160,9 @@ struct Analyzer<'a> {
     kinds: FxHashMap<Value, Kind>,
     w: Option<u32>,
     nvec: usize,
+    /// Loads walking down (stride `-W/8`): vector-loaded below lane 0's
+    /// address and lane-reversed.
+    rev: Vec<Inst>,
 }
 
 impl Analyzer<'_> {
@@ -336,6 +341,7 @@ impl Analyzer<'_> {
                 Self::shape(lt)?;
                 match self.cls(addr, depth + 1)? {
                     Kind::Uni { stride, .. } if stride == lt.bytes() as i64 => {}
+                    Kind::Uni { stride, .. } if stride == -(lt.bytes() as i64) && lt.bits() >= 32 => self.rev.push(i),
                     _ => return None,
                 }
                 self.set_width(lt)?;
@@ -513,7 +519,7 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
         return None;
     }
 
-    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0 };
+    let mut an = Analyzer { f, h, in_loop, params: &params, kinds: FxHashMap::default(), w: None, nvec: 0, rev: Vec::new() };
     // The bound must be loop invariant.
     match an.cls(bound, 0)? {
         Kind::Uni { stride: 0, hoist: true } => {}
@@ -565,6 +571,7 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
     // loads among the accesses.
     let kinds = an.kinds;
     let in_loop = an.in_loop;
+    let rev = an.rev;
     accesses.retain(|&(i, st)| st || kinds.contains_key(&f.first_result(i)));
     // Runtime checks: each store against every other access.
     let mut checks: Vec<(Inst, Inst)> = Vec::new();
@@ -603,7 +610,7 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
         return None;
     }
     let uf = if an.nvec <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
-    Some(Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, uf })
+    Some(Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, uf, rev })
 }
 
 // ---------------------------------------------------------------- transform
@@ -772,9 +779,22 @@ impl Emitter<'_> {
                 InstData::Load { ty: lt, flags, addr, offset } => {
                     let a = self.uni(f, addr, Ctx::Body);
                     let flags = MemFlags(flags.0 & !MemFlags::ALIGNED.0);
-                    let _ = lt;
-                    let offset = offset + 16 * u as i32;
-                    push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr: a, offset }, Type::V128)
+                    if self.plan.rev.contains(&i) {
+                        // Lanes u*VF .. u*VF+VF-1 sit below lane 0, highest first.
+                        let wb = lt.bytes() as i32;
+                        let offset = offset - 16 * u as i32 - (16 - wb);
+                        let v = push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr: a, offset }, Type::V128);
+                        let mut idx = [0u8; 16];
+                        let n = 16 / wb as usize;
+                        for (k, b) in idx.iter_mut().enumerate() {
+                            let (lane, byte) = (k / wb as usize, k % wb as usize);
+                            *b = ((n - 1 - lane) * wb as usize + byte) as u8;
+                        }
+                        push(f, &mut self.vb_insts, InstData::Shuffle { args: [v, v], idx }, Type::V128)
+                    } else {
+                        let offset = offset + 16 * u as i32;
+                        push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr: a, offset }, Type::V128)
+                    }
                 }
                 InstData::Binary { op, args: [a, b] } => {
                     let shape = VecShape::from_lane(ty).unwrap();
@@ -949,7 +969,15 @@ fn transform(f: &mut Function, plan: &Plan) {
             } else {
                 a
             };
-            let hi = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, len] }, Type::I64);
+            let (lo, hi) = if plan.rev.contains(&i) {
+                // Lane 0 is the top element: [lo + W - len, lo + W).
+                let wb = konst(f, &mut em.g_insts, Type::I64, (plan.w / 8) as u128);
+                let top = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, wb] }, Type::I64);
+                let bot = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [top, len] }, Type::I64);
+                (bot, top)
+            } else {
+                (lo, push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [lo, len] }, Type::I64))
+            };
             starts.insert(i, (lo, hi));
             (lo, hi)
         };

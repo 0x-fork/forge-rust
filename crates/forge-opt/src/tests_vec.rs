@@ -148,7 +148,18 @@ pub(crate) fn gen_loop_kernel(seed: u64) -> String {
     let nloads = 1 + g.rng.below(3);
     for _ in 0..nloads {
         let p = ptrs[g.rng.below(3) as usize];
-        let a = if p == "v0" && ptr_iv { iv.clone() } else { addr_of(&mut g, p) };
+        let a = if p == "v0" && ptr_iv {
+            iv.clone()
+        } else if !ptr_iv && g.rng.chance(1, 4) {
+            // Walking down: p[n - 1 - i].
+            let m = g.ins(format!("isub v3, {iv}"));
+            let one = g.ins("iconst.i64 -1".into());
+            let r = g.ins(format!("iadd {m}, {one}"));
+            let o = g.ins(format!("ishl {r}, {lgv}"));
+            g.ins(format!("iadd {p}, {o}"))
+        } else {
+            addr_of(&mut g, p)
+        };
         let off = esz * g.rng.below(3) as i64;
         let fl = if g.rng.chance(1, 2) { "notrap " } else { "" };
         let x = g.ins(format!("load.{ty} {fl}{a}+{off}"));
