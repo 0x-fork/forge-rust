@@ -604,8 +604,8 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     mcx.module.define_func(func_id, func);
 }
 
-/// Records the `&T` arguments rustc marks `noalias readonly` (T has no
-/// interior mutability) with their dereferenceable size: nothing changes
+/// Records the `&T` arguments rustc marks `noalias readonly nonnull` (T has
+/// no interior mutability) with their dereferenceable size: nothing changes
 /// that memory during the call and loads from it cannot fault. The
 /// `ro_args` pass flags such loads `readonly notrap scoped` (also after
 /// inlining), so LICM can hoist them, e.g. a sort pivot.
@@ -632,7 +632,11 @@ fn mark_readonly_arg_loads<'tcx>(
         }
         if let PassMode::Direct(attrs) = arg.mode {
             let size = attrs.pointee_size.bytes() as i64;
-            if attrs.regular.contains(ArgAttribute::NoAlias | ArgAttribute::ReadOnly) && size > 0 && n == 1 {
+            // `Option<&T>` carries the same attributes and pointee size but
+            // may be null (LLVM's `dereferenceable_or_null`): a load from it
+            // can fault, so it must stay behind its null check.
+            let ro_attrs = ArgAttribute::NoAlias | ArgAttribute::ReadOnly | ArgAttribute::NonNull;
+            if attrs.regular.contains(ro_attrs) && size > 0 && n == 1 {
                 if let Some(&p) = params.get(idx) {
                     ro.push((p, size));
                 }
