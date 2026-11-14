@@ -302,7 +302,18 @@ pub fn cse(f: &mut Function) -> bool {
                                 st.set_fact(cond, truth, b);
                                 if let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) {
                                     let (x, y) = (f.resolve(x), f.resolve(y));
-                                    st.add_rel(if truth { cc } else { cc.inverse() }, x, y, b);
+                                    let cc = if truth { cc } else { cc.inverse() };
+                                    st.add_rel(cc, x, y, b);
+                                    // An unsigned lower bound above zero makes the value
+                                    // itself a true condition (`len >= 2`, then `len != 0`).
+                                    let (kx, ky) = (iconst_of(f, x).map(|c| c.1), iconst_of(f, y).map(|c| c.1));
+                                    match (cc, kx, ky) {
+                                        (IntCC::Ugt, None, Some(_)) => st.set_fact(x, true, b),
+                                        (IntCC::Uge, None, Some(k)) if k >= 1 => st.set_fact(x, true, b),
+                                        (IntCC::Ult, Some(_), None) => st.set_fact(y, true, b),
+                                        (IntCC::Ule, Some(k), None) if k >= 1 => st.set_fact(y, true, b),
+                                        _ => {}
+                                    }
                                 }
                             }
                         }

@@ -4226,3 +4226,62 @@ block2(v8: i64, v9: i64):
         [(3u64, 0u64), (3, 1), (1 << 60, 7), (0, 0)].iter().map(|&(a, c)| ("f", vec![Val::u64(a), Val::u64(c)])).collect();
     check_runs(src, &m, &runs);
 }
+
+#[test]
+fn ifconv_converts_the_diamond_around_a_converted_one() {
+    use forge_interp::Val;
+    // median of three: if x == y { if z ^ x { c } else { b } } else { a }
+    let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = icmp ult v0, v1
+  v4 = icmp ult v0, v2
+  v5 = icmp eq v3, v4
+  brif v5, block1, block2(v0)
+block1:
+  v6 = icmp ult v1, v2
+  v7 = bxor v3, v6
+  brif v7, block2(v2), block2(v1)
+block2(v8: i64):
+  return v8
+}
+"#;
+    let m = passes(src, &["ifconv"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "brif"), 0, "{t}");
+    assert_eq!(count(&t, "select"), 2, "{t}");
+    let runs: Vec<(&str, Vec<Val>)> = [(1u64, 2u64, 3u64), (1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2, 1), (5, 5, 5)]
+        .iter()
+        .map(|&(a, b, c)| ("f", vec![Val::u64(a), Val::u64(b), Val::u64(c)]))
+        .collect();
+    check_runs(src, &m, &runs);
+}
+
+#[test]
+fn unsigned_lower_bound_decides_a_later_zero_test() {
+    use forge_interp::Val;
+    // if len < 2 { 0 } else if len != 0 { len } else { 99 }
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = icmp ugt v1, v0
+  brif v2, block1, block2
+block1:
+  v3 = iconst.i64 0
+  return v3
+block2:
+  brif v0, block3, block4
+block3:
+  return v0
+block4:
+  v4 = iconst.i64 99
+  return v4
+}
+"#;
+    let m = passes(src, &["cse"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "brif"), 1, "{t}");
+    let runs: Vec<(&str, Vec<Val>)> = [0u64, 1, 2, 3, u64::MAX].iter().map(|&a| ("f", vec![Val::u64(a)])).collect();
+    check_runs(src, &m, &runs);
+}

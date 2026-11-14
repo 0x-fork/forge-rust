@@ -17,7 +17,15 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let a = ifconv(f);
+    // Converting an inner diamond can make the one around it convertible
+    // (`if x == y { if z ^ x { c } else { b } } else { a }`).
+    let mut a = false;
+    for _ in 0..3 {
+        if !ifconv(f) {
+            break;
+        }
+        a = true;
+    }
     if a {
         // Merge the blocks left behind so both loads of a swap meet.
         crate::run_pass("cfg_simplify", f, cx);
