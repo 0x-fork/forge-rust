@@ -573,6 +573,20 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         return Act::Keep;
     }
     if op.is_float() {
+        // x * 2.0 is exactly x + x, and an add has a shorter latency.
+        if op == Fmul {
+            let two = match ty {
+                Type::F64 => Some(2.0f64.to_bits() as u128),
+                Type::F32 => Some(2.0f32.to_bits() as u128),
+                _ => None,
+            };
+            if two.is_some() && cb == two {
+                return Act::Rewrite(InstData::Binary { op: Fadd, args: [a, a] });
+            }
+            if two.is_some() && ca == two {
+                return Act::Rewrite(InstData::Binary { op: Fadd, args: [b, b] });
+            }
+        }
         return Act::Keep;
     }
     let w = ty.bits();
