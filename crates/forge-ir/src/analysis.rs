@@ -152,36 +152,54 @@ impl DomTree {
             };
         }
         let entry = rpo[0];
-        idom[entry.index()] = entry;
-        let intersect = |idom: &[Block], mut a: Block, mut b: Block| {
+        // The fixpoint runs on RPO numbers (`doms[i]` is the RPO number of
+        // the immediate dominator of `rpo[i]`): the walks up the tree then
+        // compare the numbers they follow, without a table lookup per step.
+        const UNDEF: u32 = u32::MAX;
+        let mut doms = vec![UNDEF; rpo.len()];
+        doms[0] = 0;
+        let intersect = |doms: &[u32], mut a: u32, mut b: u32| {
             while a != b {
-                while rpo_index[a.index()] > rpo_index[b.index()] {
-                    a = idom[a.index()];
+                while a > b {
+                    a = doms[a as usize];
                 }
-                while rpo_index[b.index()] > rpo_index[a.index()] {
-                    b = idom[b.index()];
+                while b > a {
+                    b = doms[b as usize];
                 }
             }
             a
         };
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in &rpo[1..] {
-                let mut new_idom = Block::INVALID;
+        loop {
+            let mut changed = false;
+            // Whether some predecessor was not final when its successor was
+            // visited. Without one (no back edge), every block saw the final
+            // dominators of all its predecessors: one pass is the fixpoint.
+            let mut retreating = false;
+            for (i, &b) in rpo.iter().enumerate().skip(1) {
+                let mut new_idom = UNDEF;
                 for &p in cfg.preds(b) {
-                    if rpo_index[p.index()] == u32::MAX || !idom[p.index()].is_valid() {
+                    let pn = rpo_index[p.index()];
+                    if pn == UNDEF {
                         continue;
                     }
-                    new_idom = if new_idom.is_valid() { intersect(&idom, p, new_idom) } else { p };
+                    retreating |= pn as usize >= i;
+                    if doms[pn as usize] == UNDEF {
+                        continue;
+                    }
+                    new_idom = if new_idom != UNDEF { intersect(&doms, pn, new_idom) } else { pn };
                 }
-                if new_idom != idom[b.index()] {
-                    idom[b.index()] = new_idom;
+                if new_idom != doms[i] {
+                    doms[i] = new_idom;
                     changed = true;
                 }
             }
+            if !changed || !retreating {
+                break;
+            }
         }
-        idom[entry.index()] = Block::INVALID;
+        for (i, &b) in rpo.iter().enumerate().skip(1) {
+            idom[b.index()] = rpo[doms[i] as usize];
+        }
         // Counting sort by parent, keeping RPO within each list (see `Cfg`).
         let mut start = vec![0u32; n + 2];
         for &b in &rpo[1..] {
