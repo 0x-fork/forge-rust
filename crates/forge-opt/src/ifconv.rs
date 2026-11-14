@@ -17,7 +17,81 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    ifconv(f)
+    let a = ifconv(f);
+    swap_loads(f) | a
+}
+
+/// A conditional swap through pointers, `x = *(c ? q : p); y = *(c ? p : q)`
+/// (sorting networks: `swap_if_less`), loads both `p` and `q` either way:
+/// load them first and select the values, so the loads do not wait for the
+/// compare.
+fn swap_loads(f: &mut Function) -> bool {
+    let mut changed = false;
+    for b in f.layout.clone() {
+        let mut k = 0;
+        while k < f.blocks[b.index()].insts.len() {
+            let i1 = f.blocks[b.index()].insts[k];
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(i1) else {
+                k += 1;
+                continue;
+            };
+            let Some(&InstData::Select { cond, args: [p, q] }) = f.value_inst_data(addr) else {
+                k += 1;
+                continue;
+            };
+            if flags.contains(MemFlags::VOLATILE) {
+                k += 1;
+                continue;
+            }
+            let (cond, p, q) = (f.resolve(cond), f.resolve(p), f.resolve(q));
+            // The partner load, with nothing writing memory in between.
+            let mut partner = None;
+            for (j, &i2) in f.blocks[b.index()].insts.iter().enumerate().skip(k + 1) {
+                let d = *f.inst(i2);
+                if let InstData::Load { ty: t2, flags: fl2, addr: a2, offset: o2 } = d
+                    && t2 == ty
+                    && o2 == offset
+                    && !fl2.contains(MemFlags::VOLATILE)
+                    && let Some(&InstData::Select { cond: c2, args: [p2, q2] }) = f.value_inst_data(a2)
+                    && f.resolve(c2) == cond
+                    && f.resolve(p2) == q
+                    && f.resolve(q2) == p
+                {
+                    partner = Some((j, i2, fl2));
+                    break;
+                }
+                if d.writes_memory() || d.is_call() || d.is_terminator() {
+                    break;
+                }
+            }
+            let Some((_, i2, fl2)) = partner else {
+                k += 1;
+                continue;
+            };
+            // Each pointer is read by one of the two loads whatever `c` is:
+            // keep only the guarantees both loads had.
+            let flags = MemFlags(flags.0 & fl2.0);
+            let (li_p, vp) = make1(f, InstData::Load { ty, flags, addr: p, offset }, ty);
+            let (li_q, vq) = make1(f, InstData::Load { ty, flags, addr: q, offset }, ty);
+            let (s1, v1) = make1(f, InstData::Select { cond, args: [vq, vp] }, ty);
+            let (s2, v2) = make1(f, InstData::Select { cond, args: [vp, vq] }, ty);
+            // x = *(c ? p : q) = c ? *p : *q ; y = *(c ? q : p)
+            f.insts[s1.index()] = InstData::Select { cond, args: [vp, vq] };
+            f.insts[s2.index()] = InstData::Select { cond, args: [vq, vp] };
+            let r1 = f.first_result(i1);
+            let r2 = f.first_result(i2);
+            let insts = &mut f.blocks[b.index()].insts;
+            insts.retain(|&x| x != i1 && x != i2);
+            for (n, ins) in [li_p, li_q, s1, s2].into_iter().enumerate() {
+                insts.insert(k + n, ins);
+            }
+            f.replace_uses(r1, v1);
+            f.replace_uses(r2, v2);
+            changed = true;
+            k += 4;
+        }
+    }
+    changed
 }
 
 const MAX_SIDE_INSTS: usize = 3;
