@@ -752,6 +752,22 @@ fn emit_body(
                 continue;
             }
         }
+        // A block that only returns, when nothing falls through to it, is
+        // the epilogue emitted before: branches to it go there, instead
+        // of to a branch to it (or to another copy of a short epilogue).
+        if mb.end - mb.start == 1
+            && matches!(lc.insts[mb.start as usize], MInst::Ret { .. })
+            && !(ek < edits.len() && edits[ek].gap <= mb.start)
+            && em.epilogue_at != NONE
+            && !em.long_branches
+            && em.no_fallthrough()
+        {
+            label_off[mb.id as usize] = em.epilogue_at;
+            em.bound[mb.id as usize] = em.epilogue_at;
+            em.last_cmp = None;
+            prev_targets.clear();
+            continue;
+        }
         label_off[mb.id as usize] = em.code.len() as u32;
         em.bound[mb.id as usize] = em.code.len() as u32;
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
