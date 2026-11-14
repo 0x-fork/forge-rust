@@ -34,12 +34,15 @@ use crate::util::*;
 /// rustc's `__rustc` crate (`_R...7___rustc12___rust_alloc`). A user
 /// function that happens to be named `memcmp` is mangled in its own crate
 /// and does not match.
-fn callee_is(decls: &ModuleDecls, callee: FuncId, name: &str) -> bool {
+pub(crate) fn callee_is(decls: &ModuleDecls, callee: FuncId, name: &str) -> bool {
     let n = &decls.func(callee).name;
-    if n == name {
+    if !n.ends_with(name) {
+        return false;
+    }
+    if n.len() == name.len() {
         return true;
     }
-    name.starts_with("__rust") && n.starts_with("_R") && n.contains("7___rustc") && n.ends_with(&format!("{}_{}", name.len(), name))
+    name.starts_with("__rust") && n.starts_with("_R") && n.contains("7___rustc") && n[..n.len() - name.len()].ends_with(&format!("{}_", name.len()))
 }
 
 /// Per-function index, rebuilt after each rewrite.

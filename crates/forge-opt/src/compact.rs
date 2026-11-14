@@ -16,6 +16,7 @@ pub fn compact(f: &mut Function) {
     let mut g = Function::new(std::mem::take(&mut f.name), f.sig.clone());
     g.ro_args = std::mem::take(&mut f.ro_args);
     g.noalias_args = std::mem::take(&mut f.noalias_args);
+    g.heap_promoted = f.heap_promoted;
     let nb = f.blocks.len();
     let mut bmap = vec![Block::INVALID; nb];
     for &b in &f.layout {

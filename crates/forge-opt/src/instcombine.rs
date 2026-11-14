@@ -337,6 +337,13 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
 const MAX_MEMCMP_INLINE: u128 = 32;
 
 fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act {
+    // `alloc::alloc::alloc` calls this empty function of the allocator shim
+    // before every `__rust_alloc`, only so that linking fails without the
+    // shim. It does nothing at run time (LLVM drops it under LTO); the
+    // allocation that follows still needs the allocator symbols at link time.
+    if c.f.list(args).is_empty() && c.f.num_results(inst) == 0 && crate::heapfwd::callee_is(c.decls, callee, "__rust_no_alloc_shim_is_unstable_v2") {
+        return Act::Delete;
+    }
     // is_val_statically_known(x): true once x is a constant.
     if c.decls.funcs.get(callee.index()).is_some_and(|d| d.name.starts_with("__forge_is_constant") && d.linkage == Linkage::Import) {
         let known = c.f.list(args).first().is_some_and(|&a| {

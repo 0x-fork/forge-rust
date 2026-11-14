@@ -4736,3 +4736,266 @@ block0(v0: i64):
     assert_not(&t, "call");
     assert_has(&t, "ishl");
 }
+
+const HEAP_TEMPS: &str = r#"
+decl @__rust_no_alloc_shim_is_unstable_v2() import
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+decl @__rust_realloc(i64, i64, i64, i64) -> i64 import
+decl @handle_alloc_error(i64, i64) import cold noreturn
+decl @sink(i64) import
+data @msg local rodata align 1 = "expected literal"
+data @cell local data align 8 = "\00\00\00\00\00\00\00\00"
+func @boxed(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 40
+  v2 = iconst.i64 8
+  call @__rust_no_alloc_shim_is_unstable_v2()
+  v3 = call @__rust_alloc(v1, v2)
+  brif v3, block1, block2
+block1:
+  v4 = nonnull.i64 v3
+  store v0, v4+8
+  v5 = load.i64 v4+8
+  v6 = iconst.i64 1
+  v7 = iadd v5, v6
+  call @__rust_dealloc(v4, v1, v2)
+  return v7
+block2: cold
+  call @handle_alloc_error(v2, v1)
+  trap 1
+}
+func @message(i64) -> i64 export {
+block0(v0: i64):
+  v2 = iconst.i64 1
+  v9 = symbol_addr @msg
+  brif v0, block1, block3
+block1:
+  call @__rust_no_alloc_shim_is_unstable_v2()
+  v3 = call @__rust_alloc(v0, v2)
+  brif v3, block2, block4
+block2:
+  memcpy v3, v9, v0
+  call @__rust_dealloc(v3, v0, v2)
+  jump block3
+block3:
+  return v0
+block4: cold
+  call @handle_alloc_error(v2, v0)
+  trap 1
+}
+func @in_loop(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 16
+  v2 = iconst.i64 8
+  v3 = iconst.i64 0
+  jump block1(v3, v3)
+block1(v4: i64, v5: i64):
+  v6 = icmp eq v4, v0
+  brif v6, block3, block2
+block2:
+  v7 = call @__rust_alloc(v1, v2)
+  store v4, v7
+  store v5, v7+8
+  v8 = load.i64 v7
+  v9 = load.i64 v7+8
+  v10 = iadd v8, v9
+  call @__rust_dealloc(v7, v1, v2)
+  v11 = iconst.i64 1
+  v12 = iadd v4, v11
+  jump block1(v12, v10)
+block3:
+  return v5
+}
+func @returned(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 16
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store v0, v3
+  return v3
+}
+func @stored(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 16
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store v0, v3
+  v4 = symbol_addr @cell
+  store v3, v4
+  v5 = load.i64 v3
+  return v5
+}
+func @passed(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 16
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store v0, v3
+  call @sink(v3)
+  v5 = load.i64 v3
+  call @__rust_dealloc(v3, v1, v2)
+  return v5
+}
+func @grown(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 16
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store v0, v3
+  v4 = iconst.i64 64
+  v5 = call @__rust_realloc(v3, v1, v2, v4)
+  v6 = load.i64 v5
+  call @__rust_dealloc(v5, v4, v2)
+  return v6
+}
+func @large(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8192
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  store v0, v3+4096
+  v5 = load.i64 v3+4096
+  call @__rust_dealloc(v3, v1, v2)
+  return v5
+}
+func @merged(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 16
+  v3 = iconst.i64 8
+  v4 = call @__rust_alloc(v2, v3)
+  store v0, v4
+  brif v0, block1(v4), block1(v1)
+block1(v5: i64):
+  v6 = load.i64 v5
+  return v6
+}
+"#;
+
+#[test]
+fn private_heap_allocations_leave_the_heap() {
+    use forge_interp::Val;
+    let m = passes(HEAP_TEMPS, &["heap2stack"]);
+    // A box that is written, read and freed: a stack slot, then a scalar.
+    let t = text(&m, "boxed");
+    assert_not(&t, "__rust_alloc");
+    assert_not(&t, "__rust_dealloc");
+    assert_not(&t, "handle_alloc_error");
+    assert_not(&t, "store");
+    // A message copied to the heap and dropped unread, of unknown length.
+    let t = text(&m, "message");
+    assert_not(&t, "__rust_alloc");
+    assert_not(&t, "__rust_dealloc");
+    assert_not(&t, "memcpy");
+    // One slot serves every iteration.
+    let t = text(&m, "in_loop");
+    assert_not(&t, "__rust_alloc");
+    assert_not(&t, "__rust_dealloc");
+    // Returned, stored, handed to an unknown callee, reallocated, too
+    // large for the stack, or merged with another pointer: unchanged.
+    for name in ["returned", "stored", "passed", "grown", "large", "merged"] {
+        assert_has(&text(&m, name), "call @__rust_alloc");
+    }
+    assert_has(&text(&m, "passed"), "call @__rust_dealloc");
+    let runs = [
+        ("boxed", vec![Val::u64(41)]),
+        ("message", vec![Val::u64(0)]),
+        ("message", vec![Val::u64(16)]),
+        ("in_loop", vec![Val::u64(0)]),
+        ("in_loop", vec![Val::u64(7)]),
+        ("large", vec![Val::u64(3)]),
+        ("grown", vec![Val::u64(9)]),
+    ];
+    check_runs(HEAP_TEMPS, &m, &runs);
+    // The pipeline: also through the module driver.
+    let m = opt(HEAP_TEMPS, OptLevel::O3, &runs);
+    assert_not(&text(&m, "boxed"), "__rust_alloc");
+    assert_not(&text(&m, "in_loop"), "__rust_alloc");
+}
+
+#[test]
+fn allocator_shim_marker_call_is_dropped() {
+    let src = r#"
+decl @__rust_no_alloc_shim_is_unstable_v2() import
+decl @_RNvCsc4aNUjb6LIV_7___rustc35___rust_no_alloc_shim_is_unstable_v2() import
+decl @__rust_alloc(i64, i64) -> i64 import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  call @__rust_no_alloc_shim_is_unstable_v2()
+  call @_RNvCsc4aNUjb6LIV_7___rustc35___rust_no_alloc_shim_is_unstable_v2()
+  v2 = call @__rust_alloc(v0, v1)
+  return v2
+}
+"#;
+    let t = text(&passes(src, &["instcombine"]), "f");
+    assert_not(&t, "no_alloc_shim");
+    assert_has(&t, "call @__rust_alloc");
+}
+
+#[test]
+fn short_copies_of_unknown_length_are_inline() {
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = stack_addr ss1
+  v5 = iconst.i64 -7046029254386353131
+  v6 = imul v1, v5
+  v7 = imul v6, v5
+  v8 = imul v7, v5
+  store v1, v3
+  store v6, v3+8
+  store v7, v3+16
+  store v8, v3+24
+  v9 = iconst.i64 0
+  store v9, v4
+  store v9, v4+8
+  store v9, v4+16
+  store v9, v4+24
+  v10 = iadd v3, v2
+  v11 = iadd v4, v2
+  MEMOP v11, v10, v0
+  v12 = load.i64 v4
+  v13 = load.i64 v4+8
+  v14 = load.i64 v4+16
+  v15 = load.i64 v4+24
+  v16 = imul v12, v5
+  v17 = bxor v16, v13
+  v18 = imul v17, v5
+  v19 = bxor v18, v14
+  v20 = imul v19, v5
+  v21 = bxor v20, v15
+  return v21
+}
+func @rows(i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 5
+  v4 = ishl v2, v3
+  memcpy v0, v1, v4
+  return
+}
+"#;
+    for op in ["memcpy", "memmove"] {
+        let src = src.replace("MEMOP", op);
+        let m = passes(&src, &["small_copy"]);
+        let t = text(&m, "f");
+        assert_eq!(count(&t, op), 1, "{t}");
+        assert_eq!(count(&t, "icmp ugt"), 1, "{t}");
+        assert_has(&t, "load.i8");
+        assert_has(&t, "load.i32");
+        // len * 32: never short unless empty.
+        assert_not(&text(&m, "rows"), "icmp");
+        let mut runs = Vec::new();
+        for n in 0..=20u64 {
+            for off in [0u64, 3] {
+                runs.push(("f", vec![Val::u64(n), Val::u64(0x0123_4567_89ab_cdef + n), Val::u64(off)]));
+            }
+        }
+        check_runs(&src, &m, &runs);
+        opt(&src, OptLevel::O3, &runs);
+    }
+}

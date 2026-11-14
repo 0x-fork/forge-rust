@@ -25,6 +25,7 @@ pub mod cse;
 pub mod dce;
 pub mod deadloop;
 pub mod dse;
+pub mod heap2stack;
 pub mod heapfwd;
 pub mod hoist;
 pub mod eqprop;
@@ -43,6 +44,7 @@ pub mod rotate;
 pub mod slp;
 pub mod runroll;
 pub mod slotfwd;
+pub mod smallcopy;
 pub mod fsched;
 pub mod idiom;
 pub mod sroa;
@@ -100,6 +102,8 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "deadloop", run: deadloop::run },
     Pass { name: "tagsplit", run: tagsplit::run },
     Pass { name: "heapfwd", run: heapfwd::run },
+    Pass { name: "heap2stack", run: heap2stack::run },
+    Pass { name: "small_copy", run: smallcopy::run },
     Pass { name: "peel", run: peel::run },
     Pass { name: "rewalk", run: rewalk::run },
     Pass { name: "memcpyopt", run: memcpyopt::run },
@@ -151,7 +155,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O0 => &[],
         OptLevel::O1 => &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"],
         OptLevel::O2 | OptLevel::O3 => {
-            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "eqprop", "dce", "deadloop", "peel", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "compact"]
+            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "compact"]
         }
     }
 }
@@ -169,6 +173,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "cse",
             "memcpyopt",
             "dse",
+            "heap2stack",
             "heapfwd",
             "ifconv",
             "dce",
@@ -186,6 +191,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
             "cfg_simplify",
+            "small_copy",
             "fsched",
             "switch_branches",
             "layout",
@@ -201,6 +207,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "cse",
             "memcpyopt",
             "dse",
+            "heap2stack",
             "heapfwd",
             "ifconv",
             "dce",
@@ -226,6 +233,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
             "cfg_simplify",
+            "small_copy",
             "fsched",
             "switch_branches",
             "layout",

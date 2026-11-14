@@ -72,6 +72,9 @@ pub struct Function {
     /// Preferred order to emit blocks in (set by block layout; empty means
     /// `layout`). `layout` stays the order code generation works in.
     pub emit_order: Vec<Block>,
+    /// Bytes of heap allocations this function's optimizer moved to stack
+    /// slots (`heap2stack` caps them per function).
+    pub heap_promoted: u32,
 }
 
 impl Function {
