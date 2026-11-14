@@ -30,6 +30,10 @@ pub struct ObjectOptions {
     /// Emit unwind tables (compact unwind on Mach-O, `.eh_frame` on ELF,
     /// `.pdata` / `.xdata` on COFF).
     pub unwind_info: bool,
+    /// Identical code folding: functions with the same machine code share
+    /// one body, and identical anonymous constants one copy (Mach-O; off
+    /// for unoptimized builds, where every function keeps its own code).
+    pub fold_identical: bool,
 }
 
 /// Writes an object file for `triple` containing the compiled `funcs` and

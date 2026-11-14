@@ -114,7 +114,8 @@ pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) 
         }
     }
     let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
-    let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &forge_object::ObjectOptions { unwind_info: true })
+    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: opts.opt_level != OptLevel::O0 };
+    let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
     stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
     Ok((obj, stats))
@@ -127,7 +128,7 @@ pub fn optimize_module(module: &mut ir::Module, level: OptLevel) {
 
 /// Writes the object file for already compiled functions.
 pub fn codegen_object(isa: &dyn TargetIsa, module: &ir::Module, funcs: &[(ir::FuncId, CompiledFunction)]) -> Vec<u8> {
-    forge_object::write_object(isa.triple(), &module.decls, funcs, &forge_object::ObjectOptions { unwind_info: true })
+    forge_object::write_object(isa.triple(), &module.decls, funcs, &forge_object::ObjectOptions { unwind_info: true, fold_identical: false })
         .expect("object writing failed")
 }
 

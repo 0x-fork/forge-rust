@@ -472,7 +472,7 @@ block0(v0: i64):
         };
         let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new() };
         let triple = Triple::parse("aarch64-pc-windows-msvc").unwrap();
-        let bytes = write(&triple, d, &[(func("f"), f), (func("g"), g)], &ObjectOptions { unwind_info: true }).unwrap();
+        let bytes = write(&triple, d, &[(func("f"), f), (func("g"), g)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         assert_eq!((obj.format(), obj.architecture()), (BinaryFormat::Coff, Architecture::Aarch64));
         let names: Vec<_> = obj.sections().map(|s| s.name().unwrap().to_string()).collect();

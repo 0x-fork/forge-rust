@@ -640,7 +640,7 @@ block0(v0: i64):
             (func("l"), leaf(UnwindInfo::None)),
         ];
         let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
-        write(&triple, d, &funcs, &ObjectOptions { unwind_info: true }).unwrap()
+        write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap()
     }
 
     #[test]
@@ -728,7 +728,7 @@ block0(v0: i64):
             lsda: Vec::new(),
         };
         let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
-        let bytes = write(&triple, d, &[(func("f"), f)], &ObjectOptions { unwind_info: true }).unwrap();
+        let bytes = write(&triple, d, &[(func("f"), f)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
         assert_eq!(obj.architecture(), Architecture::X86_64);
         let relocs = |sec: &str| -> Vec<(u64, u32, String, i64)> {
@@ -844,7 +844,7 @@ block0(v0: i64):
         let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00];
         let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table)), (func("l"), cf(&table))];
         let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
-        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true }).unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
         assert_eq!(obj.section_by_name(".gcc_except_table.g").unwrap().data().unwrap(), table);
         assert_eq!(obj.section_by_name(".gcc_except_table.l").unwrap().data().unwrap(), table);
@@ -921,7 +921,7 @@ block0(v0: i64):
         let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00];
         let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table))];
         let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
-        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true }).unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
         assert_eq!(obj.section_by_name(".gcc_except_table.g").unwrap().data().unwrap(), table);
         assert!(obj.section_by_name(".gcc_except_table.f").is_none());
