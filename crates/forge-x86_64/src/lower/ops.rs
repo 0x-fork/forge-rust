@@ -16,6 +16,9 @@ impl<'a> Lower<'a> {
     pub(super) fn lower_inst(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
         match *f.inst(inst) {
+            InstData::Invoke { .. } | InstData::LandingPad => {
+                return Err(CodegenError::Invalid("unwinding (invoke/landingpad) is not supported on x86_64 yet: build with -Cpanic=abort".into()));
+            }
             InstData::Iconst { ty, imm } => {
                 let rd = self.vreg(f.first_result(inst));
                 self.emit(MInst::MovImm { sz: op_sz(ty), rd, value: imm as u64 & ty.mask() });

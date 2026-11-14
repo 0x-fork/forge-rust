@@ -61,6 +61,8 @@ impl<'tcx> ModuleCx<'tcx> {
         // old behaviour (no cleanup code: build with `-Cpanic=abort`).
         let unwind = tcx.sess.panic_strategy().unwinds()
             && tcx.sess.target.llvm_target.contains("apple")
+            // The x86-64 backend has no landing pads yet.
+            && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
             && !crate::env_flag("FORGE_NO_UNWIND");
         let mut module = forge_ir::Module::new();
         module.decls.unwind = unwind;

@@ -215,6 +215,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         align,
         unwind: if darwin { compact_unwind(&frame) } else { UnwindInfo::None },
         num_insts,
+        lsda: Vec::new(),
     })
 }
 
