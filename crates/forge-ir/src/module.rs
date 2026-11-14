@@ -128,6 +128,10 @@ pub struct ModuleDecls {
     /// without one, straight out of the function, unless the callee is
     /// `nounwind`. When false (the default) no call unwinds.
     pub unwind: bool,
+    /// A `trap` right after the call of a `noreturn` function takes no
+    /// code (what LLVM does for Rust: `NoTrapAfterNoreturn`). When false
+    /// (the default) a callee that returns anyway runs into the trap.
+    pub no_trap_after_noreturn: bool,
     /// The personality routine of functions with landing pads
     /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
@@ -322,6 +326,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
     for m in mods {
         let Module { decls, mut bodies } = m;
         out.decls.unwind |= decls.unwind;
+        out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
         bodies.resize_with(decls.funcs.len(), || None);
         // Function declarations.
         let mut fmap = Vec::with_capacity(decls.funcs.len());

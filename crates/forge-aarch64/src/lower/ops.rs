@@ -1447,6 +1447,33 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             let d = self.reg(dst);
+            if kind == MemOpKind::Copy && n >= 32 {
+                // 32 bytes per load/store pair of vector registers (16 with
+                // x16/x17); the tail is one or two overlapping 16-byte copies.
+                let s = self.reg(src);
+                let n = n as i64;
+                let mut off = 0i64;
+                while n - off >= 32 {
+                    let (a, b) = (self.new_vreg(RegClass::Vector), self.new_vreg(RegClass::Vector));
+                    self.emit(MInst::LoadPair { op: LoadOp::Q128, rd1: a, rd2: b, mem: AMode::RegOff { rn: s, off } });
+                    self.emit(MInst::StorePair { op: StoreOp::Q128, rt1: a, rt2: b, mem: AMode::RegOff { rn: d, off } });
+                    off += 32;
+                }
+                let rem = n - off;
+                let mut tail: SmallVec<[i64; 2]> = SmallVec::new();
+                if rem > 16 {
+                    tail.push(off);
+                }
+                if rem > 0 {
+                    tail.push(n - 16);
+                }
+                for o in tail {
+                    let a = self.new_vreg(RegClass::Vector);
+                    self.emit(MInst::Load { op: LoadOp::Q128, rd: a, mem: AMode::RegOff { rn: s, off: o } });
+                    self.emit(MInst::Store { op: StoreOp::Q128, rt: a, mem: AMode::RegOff { rn: d, off: o } });
+                }
+                return Ok(());
+            }
             let (mk, s) = match kind {
                 MemOpKind::Copy => (MemKind::Copy, self.reg(src)),
                 MemOpKind::Move => (MemKind::Move, self.reg(src)),

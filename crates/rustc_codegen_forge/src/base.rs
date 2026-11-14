@@ -71,6 +71,7 @@ impl<'tcx> ModuleCx<'tcx> {
             && !crate::env_flag("FORGE_NO_UNWIND");
         let mut module = forge_ir::Module::new();
         module.decls.unwind = unwind;
+        module.decls.no_trap_after_noreturn = true;
         ModuleCx {
             tcx,
             unwind,

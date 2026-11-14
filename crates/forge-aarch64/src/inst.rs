@@ -697,7 +697,9 @@ pub enum MInst {
     /// Indirect jump through an inline table; `idx` must be in range and
     /// zero-extended to 64 bits. Targets are `jt_targets[start..start+len]`.
     JumpTable { idx: Reg, start: u32, len: u32 },
-    Trap { code: u16 },
+    /// `after_noreturn`: the instruction before it is a call that never
+    /// returns; no code is emitted when that call is what precedes it.
+    Trap { code: u16, after_noreturn: bool },
 
     /// Inline memcpy/memmove/memset of `len` constant bytes. For `Set`, `src`
     /// holds the byte value.

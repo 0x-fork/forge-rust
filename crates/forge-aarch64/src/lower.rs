@@ -988,7 +988,14 @@ impl<'a> Lower<'a> {
                 Ok(none)
             }
             InstData::Trap { code } => {
-                self.emit(MInst::Trap { code: code.0 });
+                // `call @panic; trap`: the trap only marks the end of the
+                // block. (Codes that are a `brk` immediate are asked for.)
+                let insts = f.block_insts(Block::new(self.cur_block as usize));
+                let after_noreturn = self.decls.no_trap_after_noreturn
+                    && code.0 < forge_ir::TRAP_BRK_IMM
+                    && insts.len() >= 2
+                    && matches!(*f.inst(insts[insts.len() - 2]), InstData::Call { callee, .. } if self.decls.func(callee).noreturn);
+                self.emit(MInst::Trap { code: code.0, after_noreturn });
                 Ok(none)
             }
             InstData::Invoke { normal, unwind, catch } => {

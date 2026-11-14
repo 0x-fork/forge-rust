@@ -123,8 +123,15 @@ struct Emitter<'a> {
     last_cmp: Option<MInst>,
     /// Offset of the call instruction emitted last.
     last_call: u32,
+    /// Offset of the first epilogue emitted, or NONE.
+    epilogue_at: u32,
     call_sites: &'a mut Vec<(u32, u32, bool)>,
 }
+
+/// Shortest epilogue (instructions, `ret` included) kept in one copy:
+/// the returns after the first branch to it. Shorter ones are repeated at
+/// every return (a branch saves little, and costs a taken branch).
+const SHARED_EPILOGUE_MIN: u32 = 4;
 
 type R<T> = Result<T, CodegenError>;
 
@@ -204,6 +211,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             bound: vec![NONE; lc.num_mblock_ids as usize],
             last_cmp: None,
             last_call: NONE,
+            epilogue_at: NONE,
             call_sites: &mut ec.call_sites,
         };
         let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
@@ -1700,7 +1708,21 @@ impl Emitter<'_> {
                     self.branch(enc_b(0), t, FixKind::B26);
                 }
             }
-            MInst::Ret { .. } => self.epilogue(),
+            MInst::Ret { .. } => {
+                // One copy of a long epilogue: the returns after the first
+                // branch to it.
+                let fr = self.frame;
+                let len = if fr.needs_frame { 2 + fr.pairs.len() as u32 + (fr.locals > 0 || fr.realign > 0) as u32 } else { 1 };
+                if self.epilogue_at != NONE && len >= SHARED_EPILOGUE_MIN {
+                    let off = self.epilogue_at as i64 - self.pos() as i64;
+                    self.put(enc_b(off));
+                } else {
+                    if self.epilogue_at == NONE {
+                        self.epilogue_at = self.pos();
+                    }
+                    self.epilogue();
+                }
+            }
             MInst::TailCall { target, .. } => {
                 self.restore_frame();
                 self.reloc(RelocKind::Arm64Call26, target, 0);
@@ -1750,7 +1772,13 @@ impl Emitter<'_> {
                     self.code.extend_from_slice(&0u32.to_le_bytes());
                 }
             }
-            MInst::Trap { code } => self.put(enc_brk(if code >= forge_ir::TRAP_BRK_IMM { code } else { 1 })),
+            MInst::Trap { code, after_noreturn } => {
+                // Nothing after a call that does not return (as LLVM does
+                // for Rust): one instruction per panic site.
+                if !(after_noreturn && self.last_call != NONE && self.last_call + 4 == self.pos()) {
+                    self.put(enc_brk(if code >= forge_ir::TRAP_BRK_IMM { code } else { 1 }))
+                }
+            }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len)?,
         }
         Ok(())
