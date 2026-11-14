@@ -276,6 +276,8 @@ pub(crate) fn options() -> &'static Options {
 static PASS_NANOS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 static PASS_RUNS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 pub(crate) static INLINE_NANOS: AtomicU64 = AtomicU64::new(0);
+/// Time in `fnattr`: per-function summaries, and the module-wide solve.
+pub(crate) static FNATTR_NANOS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) static PIPELINE_INSTS: AtomicU64 = AtomicU64::new(0);
 
 /// Runs one named pass with the debugging hooks (verify / print / timing).
@@ -343,6 +345,8 @@ pub fn print_timings() {
         })
         .collect();
     rows.push(("inline(clone)".into(), INLINE_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0));
+    rows.push(("fnattr(func)".into(), FNATTR_NANOS[0].load(Ordering::Relaxed) as f64 / 1e6, 0));
+    rows.push(("fnattr(solve)".into(), FNATTR_NANOS[1].load(Ordering::Relaxed) as f64 / 1e6, 0));
     rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     eprintln!(
         "forge-opt pass timings (cpu ms, summed over threads); pipeline input volume {} insts:",

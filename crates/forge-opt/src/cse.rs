@@ -264,11 +264,10 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         None => Vec::new(),
     };
     // Per block, the slots it may write (see [`slot_region_clean`]); only
-    // needed when some slot escapes to `nocapture` parameters only.
-    let slot_writes: Vec<SlotWrites> = match &alias {
-        Some(alias) if alias.has_exposed() => (0..nblocks).map(|b| slot_writes_of(f, cx, alias, Block::new(b))).collect(),
-        _ => Vec::new(),
-    };
+    // needed when some slot escapes to `nocapture` parameters only, and
+    // computed when a merge first asks.
+    let has_exposed = alias.as_ref().is_some_and(|a| a.has_exposed());
+    let mut slot_writes: Vec<SlotWrites> = Vec::new();
 
     let mut st = State {
         dt: &dt,
@@ -332,9 +331,12 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                         if inherit {
                             mem.extend_from_slice(pmem);
                         } else if let Some(alias) = &alias
-                            && !slot_writes.is_empty()
+                            && has_exposed
                             && pmem.iter().any(|m| alias.is_exposed(m.loc.base))
                         {
+                            if slot_writes.is_empty() {
+                                slot_writes = (0..nblocks).map(|b| slot_writes_of(f, cx, alias, Block::new(b))).collect();
+                            }
                             // Slots that only `nocapture` parameters were
                             // given: each keeps its contents if nothing in
                             // between writes it or passes it on to be

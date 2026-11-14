@@ -4710,3 +4710,29 @@ block0(v0: i64):
     let t = text(&m, "g");
     assert_has(&t, "v6 = load");
 }
+
+#[test]
+fn devirtualized_call_is_a_call_graph_edge() {
+    // The caller comes first in the module. The indirect call becomes a
+    // direct one before the call graph is built, so the callee is finished
+    // (and inlined) first whatever the order or the thread timing.
+    let src = r#"
+func @main(i64) -> i64 export {
+  sig0 = (i64) -> i64
+block0(v0: i64):
+  v1 = symbol_addr @callee
+  v2 = call_indirect sig0, v1(v0)
+  return v2
+}
+func @callee(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = imul v0, v1
+  return v2
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("main", vec![Val::i64(21)])]);
+    let t = text(&m, "main");
+    assert_not(&t, "call");
+    assert_has(&t, "ishl");
+}

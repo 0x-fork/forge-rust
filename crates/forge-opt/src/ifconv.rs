@@ -219,8 +219,18 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
 /// (e.g. the pivot of a partition, read once before the loop and compared
 /// field by field in it).
 pub(crate) fn loaded_before(f: &Function, i: Inst, h: Block) -> bool {
-    use crate::alias::{Base, decompose};
     use forge_ir::analysis::{Cfg, DomTree};
+    if !matches!(*f.inst(i), InstData::Load { flags, ty, .. } if !flags.contains(MemFlags::VOLATILE) && !ty.is_vector()) {
+        return false;
+    }
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    loaded_before_in(f, &cfg, &dt, i, h)
+}
+
+/// [`loaded_before`] with the CFG and dominator tree of `f` at hand.
+pub(crate) fn loaded_before_in(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: &forge_ir::analysis::DomTree, i: Inst, h: Block) -> bool {
+    use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
     if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
         return false;
@@ -230,8 +240,6 @@ pub(crate) fn loaded_before(f: &Function, i: Inst, h: Block) -> bool {
         return false;
     }
     let s1 = ty.bytes() as i64;
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
     let is_call = |j: &Inst| f.inst(*j).is_call();
     let mut d = Some(h);
     for _ in 0..64 {

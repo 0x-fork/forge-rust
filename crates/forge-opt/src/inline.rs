@@ -258,6 +258,13 @@ fn sccs(n: usize, succ: &[Vec<FuncId>]) -> Vec<u32> {
 pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
+    // Indirect calls of known functions become direct calls before the
+    // call graph is built, so that they are edges of it: the scheduler then
+    // finishes the callee first. (Done per function at its turn, such a
+    // call was inlined or not depending on which thread was faster.)
+    for b in m.bodies.iter_mut().flatten() {
+        devirtualize(b, &m.decls);
+    }
     let decls = &m.decls;
 
     // Call graph.
@@ -359,9 +366,12 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         }
         let _ = inlined;
         run_passes(crate::pipeline_early(level), &mut body, &cx);
-        if let Some(a) = attrs
-            && let Some(s) = crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g))
-        {
+        let t0 = crate::options().time.then(Instant::now);
+        let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
+        if let Some(t0) = t0 {
+            crate::FNATTR_NANOS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if let Some(s) = sum {
             summaries.set(fid, s);
             if print_attrs {
                 eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, unordered.contains(fid.index()));
@@ -463,7 +473,9 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
     // which settles the recursive families.
     let late = crate::pipeline_late(level);
     let decls = &m.decls;
+    let t0 = Instant::now();
     let summaries = if no_attrs { summaries } else { crate::fnattr::solve_module(&m.bodies, decls).unwrap_or(summaries) };
+    crate::FNATTR_NANOS[1].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if print_attrs {
         for (i, b) in m.bodies.iter().enumerate() {
             if let (Some(b), Some(s)) = (b, summaries.get(FuncId::new(i))) {

@@ -231,47 +231,18 @@ impl AliasInfo {
         let mut escaped = BitSet::new(f.slots.len());
         let mut captured = BitSet::new(f.slots.len());
         let mut fresh: Vec<(Value, u32, Block)> = Vec::new();
-        if let Some(cx) = cx {
-            let mut n = 0u32;
-            for &b in rpo {
-                n += 1;
-                for &i in f.block_insts(b) {
-                    n += 1;
-                    if let InstData::Call { callee, .. } = *f.inst(i)
-                        && crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.ret_fresh)
-                        && f.num_results(i) == 1
-                    {
-                        fresh.push((f.first_result(i), n, b));
-                    }
-                }
-            }
-        }
-        // Definition numbers, only if they will be asked for.
-        let mut seq: Vec<(u32, Block)> = Vec::new();
-        if !fresh.is_empty() {
-            fresh.sort_unstable_by_key(|x| x.0);
-            seq = vec![(0, Block::INVALID); f.values.len()];
-            let mut n = 0u32;
-            for &b in rpo {
-                n += 1;
-                for &p in f.block_params(b) {
-                    seq[p.index()] = (n, b);
-                }
-                for &i in f.block_insts(b) {
-                    n += 1;
-                    for r in f.inst_results(i) {
-                        seq[r.index()] = (n, b);
-                    }
-                }
-            }
-        }
+        // Definition number of the instruction at hand: one per block, then
+        // one per instruction (the same count as for `seq` below).
+        let mut n = 0u32;
         let mut slot_of = vec![StackSlot::INVALID; f.values.len()];
         let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
             let s = slot_of[f.resolve(v).index()];
             s.is_valid().then_some(s)
         };
         for &b in rpo {
+            n += 1;
             for &i in f.block_insts(b) {
+                n += 1;
                 let mut esc = |slot_of: &[StackSlot], v: Value| {
                     if let Some(s) = derived(slot_of, v) {
                         escaped.insert(s.index());
@@ -285,6 +256,9 @@ impl AliasInfo {
                         // does not return: it keeps no pointer that matters.
                         let noreturn = cx.decls.func(callee).noreturn;
                         let s = crate::fnattr::summary_of(cx, callee);
+                        if s.is_some_and(|s| s.ret_fresh) && f.num_results(i) == 1 {
+                            fresh.push((f.first_result(i), n, b));
+                        }
                         for (j, &a) in f.list(args).iter().enumerate() {
                             if let Some(sl) = derived(&slot_of, a) {
                                 escaped.insert(sl.index());
@@ -332,6 +306,25 @@ impl AliasInfo {
                     }
                     InstData::MemOp { args, .. } => esc(&slot_of, args[2]),
                     _ => f.for_each_arg(i, |v| esc(&slot_of, v)),
+                }
+            }
+        }
+        // Definition numbers, only if they will be asked for.
+        let mut seq: Vec<(u32, Block)> = Vec::new();
+        if !fresh.is_empty() {
+            fresh.sort_unstable_by_key(|x| x.0);
+            seq = vec![(0, Block::INVALID); f.values.len()];
+            let mut n = 0u32;
+            for &b in rpo {
+                n += 1;
+                for &p in f.block_params(b) {
+                    seq[p.index()] = (n, b);
+                }
+                for &i in f.block_insts(b) {
+                    n += 1;
+                    for r in f.inst_results(i) {
+                        seq[r.index()] = (n, b);
+                    }
                 }
             }
         }

@@ -160,7 +160,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 return false;
             }
             let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
-            !writes.iter().any(|w| alias.may_alias(w, &l)) && crate::ifconv::loaded_before(f, i, ph)
+            !writes.iter().any(|w| alias.may_alias(w, &l)) && crate::ifconv::loaded_before_in(f, &cfg, &dt, i, ph)
         };
         let mut hoisted: Vec<Inst> = Vec::new();
         let mut const_copies: FxHashMap<Value, Value> = FxHashMap::default();
