@@ -81,7 +81,8 @@ a toolchain that is not nightly, a target other than
 `aarch64-apple-darwin`, no plugin (or one built for another rustc). Per
 crate: proc-macros, build scripts and their dependencies (they run inside
 the compiler and unwind), and any crate the backend cannot compile yet
-(today: e.g. `crc32fast`, which uses CRC32 instructions). In that case
+(today: e.g. `portable-atomic`, whose 128-bit atomics are inline assembly
+with loops). In that case
 the first attempt fails, `forge` records it in the store and runs cargo
 again with LLVM for that crate; later builds go straight to LLVM.
 

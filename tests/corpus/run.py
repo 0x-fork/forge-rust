@@ -20,7 +20,8 @@ scripts and proc macros with Forge (they then run inside cargo and rustc).
 
 usage: tests/corpus/run.py [--sweep] [--cases] [--host-llvm] [--keep] [-j N] [name ...]
   default: cases and sweep; names select entries of either kind.
-environment: PLUGIN (Forge backend dylib), OUT (work dir, default target-corpus)
+environment: PLUGIN (Forge backend dylib), OUT (work dir, default target-corpus),
+  SWEEP (another crate list in place of sweep.txt)
 
 Result per entry: ok | COMPILE (Forge cannot build it) | MISMATCH (output
 differs) | skip (LLVM cannot build it either: not in the registry cache, or a
@@ -69,7 +70,7 @@ def entries(want_cases, want_sweep, names):
             deps = re.findall(r"^//! deps: (.+)$", src, re.M)
             out.append(("case", f[:-3], "\n".join(deps), src))
     if want_sweep:
-        for line in open(os.path.join(HERE, "sweep.txt")):
+        for line in open(os.environ.get("SWEEP", os.path.join(HERE, "sweep.txt"))):
             line = line.split("#")[0].strip()
             if not line:
                 continue

@@ -122,6 +122,13 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
             _ => None,
         };
         let (kind, c) = match op {
+            // An explicit register: no placeholder can name it and none of
+            // the supported instructions uses a register implicitly, so an
+            // input or a clobber is just dropped (objc2's marker pins a
+            // value to x0). An output would need the register's value.
+            InlineAsmOperand::In { reg: InlineAsmRegOrRegClass::Reg(_), .. }
+            | InlineAsmOperand::Out { reg: InlineAsmRegOrRegClass::Reg(_), place: None, .. }
+            | InlineAsmOperand::InOut { reg: InlineAsmRegOrRegClass::Reg(_), out_place: None, .. } => (None, None),
             InlineAsmOperand::In { reg, .. } | InlineAsmOperand::Out { reg, .. } | InlineAsmOperand::InOut { reg, .. } => {
                 let Some(c) = class(reg) else { return false };
                 (Some((c, false)), None)
@@ -158,6 +165,7 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
     let mut slots: Vec<Slot<'tcx>> = Vec::new();
     for (i, op) in operands.iter().enumerate() {
         let slot = match op {
+            _ if kinds[i].is_none() => Slot::Const(0),
             InlineAsmOperand::Const { .. } => Slot::Const(consts[i].unwrap()),
             InlineAsmOperand::In { value, .. } => {
                 let v = codegen_operand(fx, value);
@@ -732,6 +740,27 @@ fn assemble(mn: &str, args: &[Arg], class_of: &dyn Fn(usize) -> Option<Class>) -
             };
             int(base, &[('d', &gpr(d)?)], &[('n', &gpr(n)?), ('m', &gpr(m)?)], true)
         }
+        ("crc32b" | "crc32h" | "crc32w" | "crc32x" | "crc32cb" | "crc32ch" | "crc32cw" | "crc32cx", [d, n, m]) => {
+            let (d, n, m) = (gpr(d)?, gpr(n)?, gpr(m)?);
+            let castagnoli = mn.starts_with("crc32c");
+            let (sz, wide) = match mn.as_bytes()[mn.len() - 1] {
+                b'b' => (0, false),
+                b'h' => (1, false),
+                b'w' => (2, false),
+                _ => (3, true),
+            };
+            // crc32x wd, wn, xm: only the data register is 64-bit.
+            if is64(&d) || is64(&n) || is64(&m) != wide || d.is_err() {
+                return None;
+            }
+            let word = 0x1AC0_4000 | (u32::from(wide) << 31) | (u32::from(castagnoli) << 12) | (sz << 10);
+            let mut e = int(word, &[('d', &d)], &[('n', &n)], false)?;
+            match m {
+                Ok((op, _)) => e.uses.push(('m', op)),
+                Err(_) => e.word |= 31 << 16,
+            }
+            Some(e)
+        }
         ("umulh" | "smulh", [d, n, m]) => {
             let base = if mn == "umulh" { 0x9BC0_7C00 } else { 0x9B40_7C00 };
             let (d, n, m) = (gpr(d)?, gpr(n)?, gpr(m)?);
@@ -744,6 +773,16 @@ fn assemble(mn: &str, args: &[Arg], class_of: &dyn Fn(usize) -> Option<Class>) -
                 _ => 0x6A00_001F,
             };
             int(base, &[], &[('n', &gpr(n)?), ('m', &gpr(m)?)], true)
+        }
+        // `mov fp, fp` and the like: a marker with no effect (objc2 puts
+        // one after calls whose result the Objective-C runtime may claim).
+        ("mov", [Arg::Name(a), Arg::Name(b)]) if a == b => {
+            let n: u32 = match a.as_str() {
+                "fp" => 29,
+                "lr" => 30,
+                r => r.strip_prefix('x')?.parse().ok().filter(|n| *n < 31)?,
+            };
+            plain(0xAA00_03E0 | (n << 16) | n)
         }
         ("mov", [d, Arg::Imm(v)]) => {
             let d = gpr(d)?;

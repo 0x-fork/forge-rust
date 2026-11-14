@@ -146,6 +146,25 @@ mod a64 {
         (nzcv, fpcr)
     }
 
+    // zlib-rs's CRC32 step: a 32-bit accumulator and 64-bit data.
+    #[inline(never)]
+    fn crc_step(mut crc: u32, data: u64, byte: u8) -> u32 {
+        unsafe {
+            asm!(
+                "crc32x {c:w}, {c:w}, {d}",
+                "crc32cb {c:w}, {c:w}, {b:w}",
+                c = inout(reg) crc, d = in(reg) data, b = in(reg) byte,
+                options(pure, nomem, nostack, preserves_flags)
+            )
+        };
+        crc
+    }
+    // objc2's marker after a call: an explicit register input, a no-op move.
+    #[inline(never)]
+    fn marker(v: usize) -> usize {
+        unsafe { asm!("mov fp, fp", in("x0") v, lateout("x9") _, options(nomem, preserves_flags, nostack)) };
+        v + 1
+    }
     // cmov's 16-bit select: a bitmask immediate, narrow values in registers.
     #[inline(never)]
     fn cmov_u16(dst: u16, src: u16, cond: u8) -> u16 {
@@ -233,6 +252,7 @@ mod a64 {
         for (a, b) in [(0x0123_4567_89ab_cdefu64, 0x8000_0000u32), (u64::MAX, 1), (0x40, 0xffff_ffff), (0, 0)] {
             println!("masks {:x?}", masks(black_box(a), black_box(b)));
         }
+        println!("marker {} crc {:08x}", marker(black_box(41)), crc_step(black_box(!0), black_box(0x0123_4567_89ab_cdef), black_box(0x5a)));
         let a: [u8; 16] = std::array::from_fn(|i| (i * 7) as u8);
         let mut b = a;
         println!("eq {:x}", bytes_eq_mask(black_box(a), black_box(b)));

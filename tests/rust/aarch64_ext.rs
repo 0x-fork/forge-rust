@@ -171,6 +171,75 @@ mod ext {
         }
     }
 
+    // Integer NEON operations that are one instruction each.
+    unsafe fn neon_int(buf: &[u8]) -> Vec<u64> {
+        unsafe {
+            let mut out: Vec<u64> = Vec::new();
+            let mut put16 = |v: uint8x16_t| {
+                let mut b = [0u64; 2];
+                vst1q_u8(b.as_mut_ptr() as *mut u8, v);
+                out.extend(b);
+            };
+            let (a, b) = (vld1q_u8(buf.as_ptr()), vld1q_u8(buf.as_ptr().add(16)));
+            let (sa, sb) = (vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b));
+            let (a16, b16) = (vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b));
+            let (s16a, s16b) = (vreinterpretq_s16_u8(a), vreinterpretq_s16_u8(b));
+            let (a32, b32) = (vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b));
+            let (s32a, s32b) = (vreinterpretq_s32_u8(a), vreinterpretq_s32_u8(b));
+            let (a64, s64a) = (vreinterpretq_u64_u8(a), vreinterpretq_s64_u8(a));
+            // Shift counts in range for each lane size.
+            let sh8 = vreinterpretq_s8_u8(vsubq_u8(vandq_u8(b, vdupq_n_u8(15)), vdupq_n_u8(8)));
+            let sh16 = vreinterpretq_s16_u16(vsubq_u16(vandq_u16(b16, vdupq_n_u16(31)), vdupq_n_u16(16)));
+            let sh32 = vreinterpretq_s32_u32(vsubq_u32(vandq_u32(b32, vdupq_n_u32(63)), vdupq_n_u32(32)));
+            let sh64 = vreinterpretq_s64_u64(vsubq_u64(vandq_u64(vreinterpretq_u64_u8(b), vdupq_n_u64(127)), vdupq_n_u64(64)));
+            put16(vhaddq_u8(a, b));
+            put16(vreinterpretq_u8_s8(vhaddq_s8(sa, sb)));
+            put16(vreinterpretq_u8_u16(vrhaddq_u16(a16, b16)));
+            put16(vreinterpretq_u8_s32(vrhaddq_s32(s32a, s32b)));
+            put16(vreinterpretq_u8_s16(vhsubq_s16(s16a, s16b)));
+            put16(vreinterpretq_u8_u32(vhsubq_u32(a32, b32)));
+            put16(vqaddq_u8(a, b));
+            put16(vreinterpretq_u8_s16(vqaddq_s16(s16a, s16b)));
+            put16(vreinterpretq_u8_u64(vqsubq_u64(a64, vreinterpretq_u64_u8(b))));
+            put16(vreinterpretq_u8_s32(vqsubq_s32(s32a, s32b)));
+            put16(vshlq_u8(a, sh8));
+            put16(vreinterpretq_u8_s16(vshlq_s16(s16a, sh16)));
+            put16(vreinterpretq_u8_s32(vshlq_s32(s32a, sh32)));
+            put16(vreinterpretq_u8_u64(vshlq_u64(a64, sh64)));
+            put16(vreinterpretq_u8_s64(vshlq_s64(s64a, sh64)));
+            put16(vreinterpretq_u8_s8(vqshlq_s8(sa, sh8)));
+            put16(vreinterpretq_u8_u32(vqshlq_u32(a32, sh32)));
+            put16(vreinterpretq_u8_u16(vrshlq_u16(a16, sh16)));
+            put16(vreinterpretq_u8_s64(vrshlq_s64(s64a, sh64)));
+            put16(vreinterpretq_u8_s16(vqrshlq_s16(s16a, sh16)));
+            put16(vqrshlq_u8(a, sh8));
+            put16(vreinterpretq_u8_p8(vmulq_p8(vreinterpretq_p8_u8(a), vreinterpretq_p8_u8(b))));
+            put16(vreinterpretq_u8_s8(vabsq_s8(sa)));
+            put16(vreinterpretq_u8_s32(vabsq_s32(s32a)));
+            put16(vreinterpretq_u8_s16(vqabsq_s16(s16a)));
+            put16(vreinterpretq_u8_s8(vqnegq_s8(sa)));
+            put16(vreinterpretq_u8_s32(vqnegq_s32(s32a)));
+            put16(vreinterpretq_u8_s16(vclsq_s16(s16a)));
+            // Narrowing results and 8-byte vectors.
+            let lo = vget_low_u8(a);
+            let mut out8: Vec<u64> = vec![
+                vget_lane_u64::<0>(vreinterpret_u64_s8(vqmovn_s16(s16a))),
+                vget_lane_u64::<0>(vreinterpret_u64_s16(vqmovn_s32(s32a))),
+                vget_lane_u64::<0>(vreinterpret_u64_u16(vqmovn_u32(a32))),
+                vget_lane_u64::<0>(vreinterpret_u64_u32(vqmovn_u64(a64))),
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovun_s16(s16b))),
+                vget_lane_u64::<0>(vreinterpret_u64_u16(vqmovun_s32(s32b))),
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vhadd_u8(lo, vget_high_u8(b)))),
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vrhadd_u8(lo, vget_high_u8(a)))),
+                vget_lane_u64::<0>(vreinterpret_u64_s16(vshl_s16(vget_low_s16(s16a), vget_low_s16(sh16)))),
+                vget_lane_u64::<0>(vreinterpret_u64_s8(vqabs_s8(vget_high_s8(sa)))),
+                vget_lane_u64::<0>(vreinterpret_u64_u32(vqsub_u32(vget_low_u32(a32), vget_high_u32(b32)))),
+            ];
+            out.append(&mut out8);
+            out
+        }
+    }
+
     pub fn run() {
         if !(std::arch::is_aarch64_feature_detected!("crc")
             && std::arch::is_aarch64_feature_detected!("sha2")
@@ -203,6 +272,15 @@ mod ext {
         for i in 0..3 {
             println!("widening: {:?}", unsafe { widening(&buf[200 + 32 * i..]) });
         }
+        for i in 0..4 {
+            println!("neon: {:016x?}", unsafe { neon_int(&buf[600 + 32 * i..]) });
+        }
+        // Saturation and sign edge cases.
+        let mut edge = [0u8; 32];
+        for (k, v) in [0x80u8, 0x7f, 0xff, 0x00, 0x01, 0x81, 0xfe, 0x40].into_iter().cycle().take(32).enumerate() {
+            edge[k] = if k % 3 == 0 { v } else { !v };
+        }
+        println!("neon edge: {:016x?}", unsafe { neon_int(&edge) });
         for i in 0..4 {
             let (a, b, p) = unsafe { aes(&buf[64 * i..], &buf[1024 + 48 * i..]) };
             println!("aes {i}: {a:02x?} {b:02x?} {p:032x}");

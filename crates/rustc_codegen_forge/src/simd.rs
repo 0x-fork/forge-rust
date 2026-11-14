@@ -882,7 +882,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
     };
     let base = rest.trim_start_matches("neon.").trim_start_matches("crypto.").split('.').next().unwrap_or("");
-    if try_native_a64(fx, base, args, ret) || try_vector_llvm(fx, base, args, ret) {
+    if try_native_a64(fx, base, args, ret) || try_native_neon(fx, base, args, ret) || try_vector_llvm(fx, base, args, ret) {
         return;
     }
     log_emulated(fx, name, args);
@@ -1098,6 +1098,81 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
     let name = format!("__forge_a64_{base}");
     let r = fx.lib_call(&name, params, &[result], &vals)[0];
     ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+    true
+}
+
+/// NEON intrinsics that are one instruction on integer vectors of one
+/// shape (halving and saturating arithmetic, shifts by a vector, absolute
+/// values) or a saturating narrowing: emitted as that instruction through
+/// a `__forge_a64_raw_*` call (see `asm.rs`), with the arrangement taken
+/// from the vector type. Returns false (having emitted nothing) otherwise.
+fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+    // "Three same": 0 Q U 01110 size 1 Rm opcode 1 Rn Rd.
+    let three = |u: u32, opcode: u32| 0x0E20_0400 | (u << 29) | (opcode << 11);
+    // "Two-register miscellaneous": 0 Q U 01110 size 10000 opcode 10 Rn Rd.
+    let two = |u: u32, opcode: u32| 0x0E20_0800 | (u << 29) | (opcode << 12);
+    // (word, operands, narrowing, widest lane)
+    let (word, nargs, narrow, max_lane) = match base {
+        "shadd" => (three(0, 0b00000), 2, false, 32),
+        "uhadd" => (three(1, 0b00000), 2, false, 32),
+        "srhadd" => (three(0, 0b00010), 2, false, 32),
+        "urhadd" => (three(1, 0b00010), 2, false, 32),
+        "shsub" => (three(0, 0b00100), 2, false, 32),
+        "uhsub" => (three(1, 0b00100), 2, false, 32),
+        "sqadd" => (three(0, 0b00001), 2, false, 64),
+        "uqadd" => (three(1, 0b00001), 2, false, 64),
+        "sqsub" => (three(0, 0b00101), 2, false, 64),
+        "uqsub" => (three(1, 0b00101), 2, false, 64),
+        "sshl" => (three(0, 0b01000), 2, false, 64),
+        "ushl" => (three(1, 0b01000), 2, false, 64),
+        "sqshl" => (three(0, 0b01001), 2, false, 64),
+        "uqshl" => (three(1, 0b01001), 2, false, 64),
+        "srshl" => (three(0, 0b01010), 2, false, 64),
+        "urshl" => (three(1, 0b01010), 2, false, 64),
+        "sqrshl" => (three(0, 0b01011), 2, false, 64),
+        "uqrshl" => (three(1, 0b01011), 2, false, 64),
+        "pmul" => (three(1, 0b10011), 2, false, 8),
+        "abs" => (two(0, 0b01011), 1, false, 64),
+        "sqabs" => (two(0, 0b00111), 1, false, 64),
+        "sqneg" => (two(1, 0b00111), 1, false, 64),
+        "cls" => (two(0, 0b00100), 1, false, 32),
+        "sqxtn" => (two(0, 0b10100), 1, true, 32),
+        "uqxtn" => (two(1, 0b10100), 1, true, 32),
+        "sqxtun" => (two(1, 0b10010), 1, true, 32),
+        _ => return false,
+    };
+    if args.len() != nargs {
+        return false;
+    }
+    let Some(rt) = vec_ty(fx, ret.layout().ty) else { return false };
+    let mut ats = Vec::new();
+    for a in args {
+        let Some(vt) = vec_ty(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx))) else { return false };
+        ats.push(vt);
+    }
+    let lane = rt.shape.lane_bits();
+    let ok = !rt.shape.is_float()
+        && rt.count > 1
+        && lane <= max_lane
+        && if narrow {
+            rt.bytes == 8 && ats[0].bytes == 16 && !ats[0].shape.is_float() && ats[0].shape.lane_bits() == 2 * lane
+        } else {
+            ats.iter().all(|a| a.bytes == rt.bytes && a.shape.lane_bits() == lane && !a.shape.is_float())
+        };
+    if !ok {
+        return false;
+    }
+    let q = u32::from(!narrow && rt.bytes == 16);
+    let word = word | (q << 30) | (lane.trailing_zeros().saturating_sub(3) << 22);
+    let vals: Vec<Value> = args.iter().zip(&ats).map(|(a, &vt)| {
+        let v = codegen_operand(fx, &a.node);
+        load_v(fx, v, vt)
+    }).collect();
+    let (fields, types) = if nargs == 2 { ("Dnm", "v128v128v128") } else { ("Dn", "v128v128") };
+    let name = format!("__forge_a64_raw_{word:08x}_{fields}_{types}");
+    let params = vec![Type::V128; nargs];
+    let r = fx.lib_call(&name, &params, &[Type::V128], &vals)[0];
+    store_v(fx, ret, r, rt);
     true
 }
 
