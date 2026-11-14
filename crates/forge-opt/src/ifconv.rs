@@ -22,7 +22,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         // Merge the blocks left behind so both loads of a swap meet.
         crate::run_pass("cfg_simplify", f, cx);
     }
-    swap_loads(f) | a
+    let b = swap_loads(f);
+    if b {
+        resolve_aliases(f);
+    }
+    a | b
 }
 
 /// A conditional swap through pointers, `x = *(c ? q : p); y = *(c ? p : q)`
@@ -131,10 +135,11 @@ fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<BlockC
         return None;
     }
     let insts = f.block_insts(b);
-    if insts.len() > MAX_SIDE_INSTS + 1 {
+    let (&last, body) = insts.split_last()?;
+    // Constants cost nothing to compute on the path that does not need them.
+    if body.iter().filter(|&&i| !matches!(f.inst(i), InstData::Iconst { .. } | InstData::Fconst { .. })).count() > MAX_SIDE_INSTS {
         return None;
     }
-    let (&last, body) = insts.split_last()?;
     let InstData::Jump { dest } = *f.inst(last) else { return None };
     if dest.block == b || dest.block == h {
         return None;

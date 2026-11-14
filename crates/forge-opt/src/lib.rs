@@ -24,6 +24,7 @@ pub mod dce;
 pub mod deadloop;
 pub mod dse;
 pub mod heapfwd;
+pub mod hoist;
 pub mod eqprop;
 pub mod fold;
 pub mod ifconv;
@@ -35,6 +36,7 @@ pub mod magic;
 pub mod memcpyopt;
 pub mod peel;
 pub mod rewalk;
+pub mod rotate;
 pub mod slp;
 pub mod runroll;
 pub mod slotfwd;
@@ -107,6 +109,8 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "slp", run: slp::run },
     Pass { name: "loop_idiom", run: idiom::run },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
+    Pass { name: "rotate", run: rotate::run },
+    Pass { name: "hoist", run: hoist::run },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
@@ -170,6 +174,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dce",
             "jump_thread",
             "branch_dup",
+            "rotate",
+            "hoist",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
@@ -208,6 +214,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dce",
             "jump_thread",
             "branch_dup",
+            "rotate",
+            "hoist",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",

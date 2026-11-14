@@ -1419,7 +1419,7 @@ fn clone_body_value(f: &mut Function, body: &[Inst], x: Block, v: Value, clones:
     nv
 }
 
-fn clone_lists(f: &mut Function, i: Inst) {
+pub(crate) fn clone_lists(f: &mut Function, i: Inst) {
     match *f.inst(i) {
         InstData::Call { callee, args } => {
             let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(args));

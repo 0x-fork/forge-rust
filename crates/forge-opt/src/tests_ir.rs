@@ -4100,3 +4100,129 @@ block3:
     let runs: Vec<(&str, Vec<Val>)> = [(0, 4), (3, 4), (4, 4), (9, 4), (0, 0)].iter().map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)])).collect();
     check_runs(src, &m, &runs);
 }
+
+#[test]
+fn loop_test_decided_on_entry_moves_to_the_latch() {
+    use forge_interp::Val;
+    // while i < 50 && s < 1000 { s += i * a; i += 1 }; return s + i
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1, v1)
+block1(v2: i64, v3: i64):
+  v4 = iconst.i64 50
+  v5 = icmp ult v2, v4
+  brif v5, block2, block4
+block2:
+  v6 = iconst.i64 1000
+  v7 = icmp ult v3, v6
+  brif v7, block3, block4
+block3:
+  v8 = imul v2, v0
+  v9 = iadd v3, v8
+  v10 = iconst.i64 1
+  v11 = iadd v2, v10
+  jump block1(v11, v9)
+block4:
+  v12 = iadd v2, v3
+  return v12
+}
+func @g(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+  v4 = iconst.i64 50
+  v5 = icmp ult v2, v4
+  brif v5, block2, block3
+block2:
+  v6 = iadd v3, v2
+  v7 = iconst.i64 1
+  v8 = iadd v2, v7
+  jump block1(v8, v6)
+block3:
+  return v3
+}
+"#;
+    let m = passes(src, &["rotate"]);
+    let t = text(&m, "f");
+    // The header only enters the body; both tests sit below the body, on
+    // the next iteration's values, which the exit uses too.
+    assert!(t.contains("block1(v2: i64, v3: i64):\n  jump block"), "{t}");
+    assert_eq!(count(&t, "icmp ult v11"), 1, "{t}");
+    assert_eq!(count(&t, "icmp ult v9"), 1, "{t}");
+    assert!(t.contains("iadd v11, v9"), "{t}");
+    // Entered with an unknown value: the test stays where it is.
+    let g = text(&m, "g");
+    assert!(g.contains("icmp ult v2"), "{g}");
+    let runs: Vec<(&str, Vec<Val>)> =
+        [0u64, 1, 3, 7, 100, 5000].iter().flat_map(|&a| [("f", vec![Val::u64(a)]), ("g", vec![Val::u64(a)])]).collect();
+    check_runs(src, &m, &runs);
+    opt(src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn value_both_sides_of_a_branch_compute_is_hoisted() {
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 10
+  v4 = icmp ult v0, v3
+  brif v4, block1, block2
+block1:
+  v5 = imul v1, v2
+  v6 = icmp ugt v5, v0
+  brif v6, block3, block2
+block2:
+  v7 = imul v1, v2
+  v8 = iadd v7, v0
+  return v8
+block3:
+  return v5
+}
+"#;
+    let m = passes(src, &["hoist"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "imul"), 1, "{t}");
+    let b0 = &t[..t.find("block1").unwrap()];
+    assert!(b0.contains("imul v1, v2"), "{t}");
+    let runs: Vec<(&str, Vec<Val>)> = [(3u64, 2u64, 5u64), (3, 1, 2), (30, 4, 5), (9, 0, 0)]
+        .iter()
+        .map(|&(a, b, c)| ("f", vec![Val::u64(a), Val::u64(b), Val::u64(c)]))
+        .collect();
+    check_runs(src, &m, &runs);
+}
+
+#[test]
+fn ifconv_does_not_count_the_constants_of_a_side_block() {
+    use forge_interp::Val;
+    // if c != 0 { sum = sum * 31 + c; c = 0 }
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v20 = iconst.i64 0
+  v21 = icmp ne v1, v20
+  brif v21, block1, block2(v0, v1)
+block1:
+  v2 = iconst.i64 31
+  v3 = imul v0, v2
+  v4 = iconst.i64 5
+  v5 = bxor v1, v4
+  v6 = iadd v3, v5
+  v7 = iconst.i64 0
+  jump block2(v6, v7)
+block2(v8: i64, v9: i64):
+  v10 = iadd v8, v9
+  return v10
+}
+"#;
+    let m = passes(src, &["ifconv"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "brif"), 0, "{t}");
+    assert_eq!(count(&t, "select"), 2, "{t}");
+    let runs: Vec<(&str, Vec<Val>)> =
+        [(3u64, 0u64), (3, 1), (1 << 60, 7), (0, 0)].iter().map(|&(a, c)| ("f", vec![Val::u64(a), Val::u64(c)])).collect();
+    check_runs(src, &m, &runs);
+}
