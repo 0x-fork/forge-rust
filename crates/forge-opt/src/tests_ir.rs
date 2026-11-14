@@ -3227,3 +3227,21 @@ block5(v12: i64):
     let t = text(&m, "f");
     assert!(t.find("block3").unwrap() < t.find("iconst.i64 12345").unwrap(), "{t}");
 }
+
+#[test]
+fn is_val_statically_known_folds_on_constants() {
+    let src = r#"
+decl @__forge_is_constant_i8(i8) -> i8 import
+func @f(i8) -> i8 export {
+block0(v0: i8):
+  v1 = iconst.i8 1
+  v2 = call @__forge_is_constant_i8(v1)
+  v3 = call @__forge_is_constant_i8(v0)
+  v4 = band v2, v3
+  return v2
+}
+"#;
+    let m = passes(src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert!(t.matches("__forge_is_constant").count() == 1, "{t}");
+}

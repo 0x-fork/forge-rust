@@ -75,7 +75,16 @@ impl<'a> Lower<'a> {
             }
             InstData::Call { callee, args } => {
                 let args: SmallVec<[Value; 8]> = f.list(args).iter().copied().collect();
-                if let Some(lc) = forge_codegen::legalize::func_id_libcall(callee) {
+                if forge_codegen::legalize::func_id_libcall(callee).is_none()
+                    && self.decls.func(callee).name.starts_with("__forge_is_constant")
+                {
+                    // `is_val_statically_known` not decided by the optimizer: false.
+                    for a in &args {
+                        self.consume(*a);
+                    }
+                    let rd = self.vreg(f.first_result(inst));
+                    self.emit(MInst::LoadConst { sz: Size::W, rd, value: 0 });
+                } else if let Some(lc) = forge_codegen::legalize::func_id_libcall(callee) {
                     let sig = forge_codegen::legalize::libcall_signature(lc);
                     self.lower_call(inst, &sig, Ok(RelocTarget::LibCall(lc)), &args)?;
                 } else {

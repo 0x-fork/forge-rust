@@ -371,6 +371,20 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let c = fx.lib_call("memcmp", &[Type::PTR, Type::PTR, Type::PTR], &[Type::I32], &[l, r, n])[0];
             ret.write_cvalue(fx, CValue::by_val(c, ret.layout()));
         }
+        sym::is_val_statically_known => {
+            // Folded to true by instcombine when the operand becomes a
+            // constant; the backend lowers what is left to false.
+            args!(fx, args => (a));
+            let v = if a.layout().backend_repr.is_scalar() && a.layout().size.bits() <= 64 && a.layout().size.bits() > 0 {
+                let x = a.load_scalar(fx);
+                let t = fx.bcx.func.value_type(x);
+                let name = format!("__forge_is_constant_{t}");
+                fx.lib_call(&name, &[t], &[Type::I8], &[x])[0]
+            } else {
+                fx.bcx.iconst(Type::I8, 0)
+            };
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        }
         sym::black_box => {
             args!(fx, args => (a));
             // Optimization barrier: round-trip through a volatile stack slot.

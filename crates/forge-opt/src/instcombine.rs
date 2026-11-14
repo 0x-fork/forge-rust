@@ -337,6 +337,17 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
 const MAX_MEMCMP_INLINE: u128 = 32;
 
 fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act {
+    // is_val_statically_known(x): true once x is a constant.
+    if c.decls.funcs.get(callee.index()).is_some_and(|d| d.name.starts_with("__forge_is_constant") && d.linkage == Linkage::Import) {
+        let known = c.f.list(args).first().is_some_and(|&a| {
+            let a = c.f.resolve(a);
+            const_of(c.f, a).is_some() || matches!(c.f.value_inst_data(a), Some(InstData::SymbolAddr { .. }))
+        });
+        if known && c.f.num_results(inst) == 1 {
+            return c.konst(Type::I8, 1).map_or(Act::Keep, Act::Replace);
+        }
+        return Act::Keep;
+    }
     let Some(d) = c.decls.funcs.get(callee.index()) else { return Act::Keep };
     let is_bcmp = d.name == "bcmp";
     if !(is_bcmp || d.name == "memcmp") || d.linkage != Linkage::Import || c.f.num_results(inst) != 1 {
