@@ -203,7 +203,8 @@ Environment variables (read once):
 * `FORGE_OPT_DISABLE=licm,dse`: skip passes (bisecting miscompiles).
 * `FORGE_PRINT_AFTER=pass` (or `all`, or `inline`): print the function after a pass.
 * With `FORGE_VERIFY_EACH_PASS=1` the pass manager also checks the invariant
-  that no placed instruction keeps an aliased operand.
+  that no placed instruction keeps an aliased operand, and every analysis
+  handed out by the cache is compared with a fresh computation.
 * `FORGE_OPT_TIME=1`: per-pass timings at the end of `optimize_module`.
 * `FORGE_VECTORIZE=0`: no `loop_vectorize`/`slp` in the pipelines (they
   still run when named explicitly, e.g. by tests or `optfile`).

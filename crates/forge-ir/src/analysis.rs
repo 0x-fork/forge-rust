@@ -117,7 +117,7 @@ impl Cfg {
 }
 
 /// Per-block lists stored flat; indexing by block index gives the list.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BlockLists {
     start: Vec<u32>,
     data: Vec<Block>,
@@ -157,7 +157,7 @@ pub fn reverse_postorder(f: &Function, cfg: &Cfg) -> Vec<Block> {
 }
 
 /// Dominator tree (Cooper, Harvey & Kennedy, "A Simple, Fast Dominance Algorithm").
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DomTree {
     /// Immediate dominator; `INVALID` for the entry and unreachable blocks.
     pub idom: Vec<Block>,
@@ -303,7 +303,7 @@ impl DomTree {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Loop {
     pub header: Block,
     /// Blocks in the loop body (including the header and nested loops).
@@ -313,7 +313,7 @@ pub struct Loop {
 }
 
 /// Natural loops discovered from back edges.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoopInfo {
     pub loops: Vec<Loop>,
     /// Innermost loop containing each block.

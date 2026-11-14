@@ -338,6 +338,28 @@ impl Analyses {
             None => self.rpo.get().expect("analyses fetched without the block order"),
         }
     }
+    /// `FORGE_VERIFY_EACH_PASS`: what the cache hands out for `f` is what
+    /// a fresh computation returns.
+    fn verify(&self, f: &Function) {
+        let cfg = Cfg::compute(f);
+        for b in (0..f.blocks.len()).map(Block::new) {
+            assert!(
+                self.cfg.succs(b) == cfg.succs(b) && self.cfg.preds(b) == cfg.preds(b),
+                "forge-opt: stale cached CFG at {b} of {}",
+                f.name
+            );
+        }
+        if let Some(rpo) = self.rpo.get() {
+            assert!(*rpo == reverse_postorder(f, &cfg), "forge-opt: stale cached block order of {}", f.name);
+        }
+        if let Some(dt) = self.dt.get() {
+            let fresh = DomTree::compute(f, &cfg);
+            assert!(*dt == fresh, "forge-opt: stale cached dominator tree of {}", f.name);
+            if let Some(li) = self.li.get() {
+                assert!(*li == LoopInfo::compute(f, &cfg, &fresh), "forge-opt: stale cached loops of {}", f.name);
+            }
+        }
+    }
     /// The loops (of [`analyses_loops`]).
     #[inline]
     pub fn li(&self) -> &LoopInfo {
@@ -362,6 +384,9 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
         let mut c = c.borrow_mut();
         if let Some(a) = &*c {
             if a.nblocks == f.blocks.len() && a.entry == f.entry_block() && a.cfg.is_current(f) {
+                if crate::options().verify_each {
+                    a.verify(f);
+                }
                 return a.clone();
             }
         }
