@@ -47,6 +47,9 @@ pub(crate) struct ModuleCx<'tcx> {
     /// cleanup blocks. With `panic=abort` no call unwinds and cleanup
     /// blocks are dead.
     pub unwind: bool,
+    /// Assembly for the system assembler: `global_asm!` (no name) and the
+    /// wrappers of out-of-line `asm!` blocks (by symbol name).
+    pub asm: Vec<(String, String)>,
 }
 
 impl<'tcx> ModuleCx<'tcx> {
@@ -69,6 +72,7 @@ impl<'tcx> ModuleCx<'tcx> {
         ModuleCx {
             tcx,
             unwind,
+            asm: Vec::new(),
             module,
             instances: FxHashMap::default(),
             anon_allocs: FxHashMap::default(),
@@ -1703,6 +1707,17 @@ fn codegen_inline_asm<'tcx>(
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst)
         }
         _ if no_features => {}
+        // Anything else on aarch64: a wrapper for the system assembler.
+        _ if crate::asm::codegen_out_of_line(fx, template, operands) => {
+            match targets.first() {
+                Some(&t) => {
+                    let b = fx.get_block(t);
+                    fx.bcx.jump(b, &[]);
+                }
+                None => fx.bcx.trap(1),
+            }
+            return;
+        }
         _ => fx.tcx.dcx().span_fatal(
             span,
             format!("inline assembly is not supported by rustc_codegen_forge yet (template: `{}`)", text.trim()),

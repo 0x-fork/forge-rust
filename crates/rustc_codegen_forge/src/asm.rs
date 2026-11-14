@@ -22,9 +22,10 @@
 //! registers and bitmask immediates, compares and conditional selects,
 //! `mrs`/`msr`, barriers and hints, loads/stores through a base register,
 //! and a few vector instructions (bitwise, compares, `shrn`, `fcvtl`,
-//! `fcvtn`). Not supported (the caller reports the template): labels and
-//! branches, explicit registers, exclusive load/store loops, directives,
-//! symbols.
+//! `fcvtn`). Everything else (labels and branches, explicit registers,
+//! exclusive load/store loops, directives) goes out of line, to the system
+//! assembler: see [`codegen_out_of_line`], and [`codegen_global_asm`] for
+//! `global_asm!`.
 
 use forge_ir::{InstData, Type, Value};
 use rustc_abi::BackendRepr;
@@ -968,4 +969,280 @@ fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
     } else {
         fx.bcx.iconst(ty, 0)
     }
+}
+
+// ===================================================== out-of-line assembly
+//
+// Templates the instruction-by-instruction path cannot take (labels and
+// branches, explicit registers, exclusive load/store loops, any instruction
+// the small assembler does not know) are emitted as text: a wrapper function
+// per `asm!` block, assembled by the system assembler together with the
+// crate's `global_asm!` (see `driver::assemble_text`) and called with the
+// address of a buffer holding the operands, 16 bytes each.
+//
+//     stp x29, x30, [sp, #-F]!      frame: fp, lr, buffer, x0 scratch,
+//     mov x29, sp                   callee-saved registers the block uses
+//     str x0, [x29, #16]
+//     <save callee-saved operands>
+//     <load the inputs from the buffer, x0 last>
+//     <template>
+//     <store the outputs to the buffer, through x0, with x30 as scratch>
+//     <restore>; mov sp, x29; ldp x29, x30, [sp], #F; ret
+//
+// Explicit registers are honored as written; `reg`/`vreg` operands get
+// registers no explicit operand names (each its own). Wrappers are named by
+// a hash of their text and are weak and hidden: copies of one block in
+// several objects merge.
+
+enum OolOp {
+    Reg { class: Class, n: u32 },
+    Text(String),
+    Ignored,
+}
+
+/// Emits the block as a call to an assembled wrapper. Returns false (having
+/// emitted nothing that matters) for what it does not support: targets
+/// other than aarch64, `sym` and `label` operands, predicate registers.
+pub(crate) fn codegen_out_of_line<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    template: &[InlineAsmTemplatePiece],
+    operands: &[InlineAsmOperand<'tcx>],
+) -> bool {
+    use std::fmt::Write;
+    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
+        return false;
+    }
+    let darwin = fx.tcx.sess.target.is_like_darwin;
+    // Registers: explicit ones first, then one per class operand.
+    let mut used = [0u32; 2];
+    let mut ops: Vec<OolOp> = Vec::new();
+    let mut pending: Vec<(usize, Class, bool)> = Vec::new();
+    for (i, op) in operands.iter().enumerate() {
+        let o = match op {
+            InlineAsmOperand::In { reg, .. } | InlineAsmOperand::Out { reg, .. } | InlineAsmOperand::InOut { reg, .. } => {
+                let clobber = matches!(op, InlineAsmOperand::Out { place: None, .. });
+                match reg {
+                    InlineAsmRegOrRegClass::RegClass(InlineAsmRegClass::AArch64(c)) => {
+                        let (class, low16) = match c {
+                            AArch64InlineAsmRegClass::reg => (Class::Gpr, false),
+                            AArch64InlineAsmRegClass::vreg => (Class::Vreg, false),
+                            AArch64InlineAsmRegClass::vreg_low16 => (Class::Vreg, true),
+                            _ => return false,
+                        };
+                        pending.push((i, class, low16));
+                        OolOp::Reg { class, n: 0 }
+                    }
+                    InlineAsmRegOrRegClass::Reg(r) => {
+                        let name = r.name().to_string();
+                        let num = |p: char| name.strip_prefix(p).and_then(|d| d.parse::<u32>().ok()).filter(|&n| n < 32);
+                        match (num('x'), num('v')) {
+                            (Some(n), _) if n != 29 && n != 31 => {
+                                used[0] |= 1 << n;
+                                OolOp::Reg { class: Class::Gpr, n }
+                            }
+                            (_, Some(n)) => {
+                                used[1] |= 1 << n;
+                                OolOp::Reg { class: Class::Vreg, n }
+                            }
+                            // Predicate registers and the like: nothing to
+                            // preserve around a call.
+                            _ if clobber => OolOp::Ignored,
+                            _ => return false,
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            InlineAsmOperand::Const { value } => {
+                let v = crate::constant::codegen_constant_operand(fx, value);
+                if !v.layout().backend_repr.is_scalar() {
+                    return false;
+                }
+                let v = v.load_scalar(fx);
+                let Some(&InstData::Iconst { imm, .. }) = fx.bcx.func.value_inst_data(v) else { return false };
+                OolOp::Text(imm.to_string())
+            }
+            InlineAsmOperand::SymFn { .. } | InlineAsmOperand::SymStatic { .. } | InlineAsmOperand::Label { .. } => return false,
+        };
+        ops.push(o);
+    }
+    // Caller-saved registers first; x18, x19 and x29 are never handed out.
+    const GPRS: [u32; 27] = [8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 3, 4, 5, 6, 7, 0, 16, 17, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+    const VREGS: [u32; 32] =
+        [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    for (i, class, low16) in pending {
+        let (pool, mask): (&[u32], &mut u32) = match class {
+            Class::Gpr => (&GPRS, &mut used[0]),
+            Class::Vreg => (&VREGS, &mut used[1]),
+        };
+        let Some(&n) = pool.iter().find(|&&n| *mask & (1 << n) == 0 && !(low16 && n >= 16)) else { return false };
+        *mask |= 1 << n;
+        ops[i] = OolOp::Reg { class, n };
+    }
+    // The template with its placeholders filled in.
+    let mut body = String::new();
+    for piece in template {
+        match piece {
+            InlineAsmTemplatePiece::String(s) => body.push_str(s),
+            InlineAsmTemplatePiece::Placeholder { operand_idx, modifier, .. } => match &ops[*operand_idx] {
+                OolOp::Reg { class: Class::Gpr, n } => {
+                    let _ = write!(body, "{}{n}", if *modifier == Some('w') { 'w' } else { 'x' });
+                }
+                OolOp::Reg { class: Class::Vreg, n } => {
+                    let _ = write!(body, "{}{n}", modifier.filter(|m| "bhsdq".contains(*m)).unwrap_or('v'));
+                }
+                OolOp::Text(t) => body.push_str(t),
+                OolOp::Ignored => return false,
+            },
+        }
+    }
+    // Operands by direction.
+    let is_in = |i: usize| matches!(operands[i], InlineAsmOperand::In { .. } | InlineAsmOperand::InOut { .. });
+    let is_out = |i: usize| {
+        matches!(operands[i], InlineAsmOperand::Out { place: Some(_), .. } | InlineAsmOperand::InOut { out_place: Some(_), .. })
+    };
+    let reg_name = |class: Class, n: u32| match class {
+        Class::Gpr => format!("x{n}"),
+        Class::Vreg => format!("q{n}"),
+    };
+    let saved_g: Vec<u32> = (19..=28).filter(|n| used[0] & (1 << n) != 0).collect();
+    let saved_v: Vec<u32> = (8..=15).filter(|n| used[1] & (1 << n) != 0).collect();
+    let frame = (32 + 8 * (saved_g.len() + saved_v.len()) + 15) & !15;
+    let mut w = String::new();
+    let _ = writeln!(w, "\tstp x29, x30, [sp, #-{frame}]!\n\tmov x29, sp\n\tstr x0, [x29, #16]");
+    let saves: Vec<String> = saved_g.iter().map(|n| format!("x{n}")).chain(saved_v.iter().map(|n| format!("d{n}"))).collect();
+    for (k, r) in saves.iter().enumerate() {
+        let _ = writeln!(w, "\tstr {r}, [x29, #{}]", 32 + 8 * k);
+    }
+    let mut x0_in = None;
+    for (i, op) in ops.iter().enumerate() {
+        let OolOp::Reg { class, n } = *op else { continue };
+        if !is_in(i) {
+            continue;
+        }
+        if class == Class::Gpr && n == 0 {
+            x0_in = Some(i);
+        } else {
+            let _ = writeln!(w, "\tldr {}, [x0, #{}]", reg_name(class, n), 16 * i);
+        }
+    }
+    if let Some(i) = x0_in {
+        let _ = writeln!(w, "\tldr x0, [x0, #{}]", 16 * i);
+    }
+    w.push_str(&body);
+    w.push('\n');
+    let any_out = (0..ops.len()).any(|i| is_out(i) && matches!(ops[i], OolOp::Reg { .. }));
+    if any_out {
+        let _ = writeln!(w, "\tstr x0, [x29, #24]\n\tldr x0, [x29, #16]");
+        let mut x0_out = None;
+        for (i, op) in ops.iter().enumerate() {
+            let OolOp::Reg { class, n } = *op else { continue };
+            if !is_out(i) {
+                continue;
+            }
+            if class == Class::Gpr && n == 0 {
+                x0_out = Some(i);
+            } else {
+                let _ = writeln!(w, "\tstr {}, [x0, #{}]", reg_name(class, n), 16 * i);
+            }
+        }
+        if let Some(i) = x0_out {
+            let _ = writeln!(w, "\tldr x30, [x29, #24]\n\tstr x30, [x0, #{}]", 16 * i);
+        }
+    }
+    for (k, r) in saves.iter().enumerate() {
+        let _ = writeln!(w, "\tldr {r}, [x29, #{}]", 32 + 8 * k);
+    }
+    let _ = writeln!(w, "\tmov sp, x29\n\tldp x29, x30, [sp], #{frame}\n\tret");
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        w.hash(&mut h);
+        h.finish()
+    };
+    let name = format!("__forge_asm_{hash:016x}");
+    let sym = if darwin { format!("_{name}") } else { name.clone() };
+    let text = if darwin {
+        format!(
+            "\t.section __TEXT,__text,regular,pure_instructions\n\t.globl {sym}\n\t.private_extern {sym}\n\t.weak_definition {sym}\n\t.p2align 2\n{sym}:\n{w}"
+        )
+    } else {
+        format!(
+            "\t.section .text.{sym},\"axG\",%progbits,{sym},comdat\n\t.weak {sym}\n\t.hidden {sym}\n\t.type {sym},%function\n\t.p2align 2\n{sym}:\n{w}\t.size {sym}, .-{sym}\n"
+        )
+    };
+    // The call: inputs into the buffer, outputs out of it.
+    let buf = fx.create_stack_slot(16 * ops.len().max(1) as u32, 16);
+    let mut outs = Vec::new();
+    for (i, op) in operands.iter().enumerate() {
+        let OolOp::Reg { class, .. } = ops[i] else { continue };
+        let (input, output) = match op {
+            InlineAsmOperand::In { value, .. } => (Some(value), None),
+            InlineAsmOperand::InOut { in_value, out_place, .. } => (Some(in_value), *out_place),
+            InlineAsmOperand::Out { place, .. } => (None, *place),
+            _ => (None, None),
+        };
+        if let Some(value) = input {
+            let v = codegen_operand(fx, value);
+            let Some((_, v)) = to_carrier(fx, v, class) else { return false };
+            buf.offset_i64(fx, 16 * i as i64).store(fx, v, forge_ir::MemFlags::default());
+        }
+        if let Some(place) = output {
+            let place = codegen_place(fx, place);
+            let Some(carrier) = carrier_of(fx, place.layout(), class) else { return false };
+            outs.push((i, carrier, place));
+        }
+    }
+    if !fx.mcx.asm.iter().any(|(n, _)| *n == name) {
+        fx.mcx.asm.push((name.clone(), text));
+    }
+    let addr = buf.get_addr(fx);
+    fx.lib_call(&name, &[Type::I64], &[], &[addr]);
+    for (i, carrier, place) in outs {
+        let v = buf.offset_i64(fx, 16 * i as i64).load(fx, carrier, forge_ir::MemFlags::default());
+        let v = from_carrier(fx, v, place.layout());
+        place.write_cvalue(fx, CValue::by_val(v, place.layout()));
+    }
+    true
+}
+
+/// `global_asm!`: the text, for the system assembler.
+pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, item_id: rustc_hir::ItemId) {
+    use rustc_middle::ty::{self, Instance};
+    let tcx = mcx.tcx;
+    let item = tcx.hir_item(item_id);
+    let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!() };
+    let prefix = if tcx.sess.target.is_like_darwin { "_" } else { "" };
+    let mut text = String::new();
+    for piece in asm.template {
+        match piece {
+            InlineAsmTemplatePiece::String(s) => text.push_str(s),
+            InlineAsmTemplatePiece::Placeholder { operand_idx, span, .. } => match &asm.operands[*operand_idx].0 {
+                rustc_hir::InlineAsmOperand::Const { anon_const } => match tcx.const_eval_poly(anon_const.def_id.to_def_id()) {
+                    Ok(rustc_middle::mir::ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(int))) => {
+                        let ty = tcx.typeck_body(anon_const.body).node_type(anon_const.hir_id);
+                        let layout = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty)).unwrap();
+                        text.push_str(&rustc_codegen_ssa::common::asm_const_to_str(tcx, *span, int, layout));
+                    }
+                    Ok(_) => tcx.dcx().span_fatal(*span, "unsupported global_asm! const operand"),
+                    Err(_) => {}
+                },
+                rustc_hir::InlineAsmOperand::SymFn { expr } => {
+                    let ty = tcx.typeck(item_id.owner_id).expr_ty(expr);
+                    let &ty::FnDef(def_id, args) = ty.kind() else { tcx.dcx().span_fatal(*span, "asm sym is not a function") };
+                    let instance = Instance::expect_resolve(tcx, ty::TypingEnv::fully_monomorphized(), def_id, args.no_bound_vars().unwrap(), expr.span);
+                    text.push_str(prefix);
+                    text.push_str(tcx.symbol_name(instance).name);
+                }
+                rustc_hir::InlineAsmOperand::SymStatic { def_id, .. } => {
+                    let instance = Instance::mono(tcx, *def_id);
+                    text.push_str(prefix);
+                    text.push_str(tcx.symbol_name(instance).name);
+                }
+                _ => tcx.dcx().span_fatal(*span, "unsupported global_asm! operand"),
+            },
+        }
+    }
+    text.push('\n');
+    mcx.asm.push((String::new(), text));
 }

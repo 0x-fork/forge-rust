@@ -63,6 +63,8 @@ pub(crate) struct ForgeModule {
     /// (see [`crate_private`]): once the CGUs are linked into one module
     /// they are local to it.
     crate_private: Vec<String>,
+    /// Assembly text (`ModuleCx::asm`).
+    asm: Vec<(String, String)>,
 }
 
 /// Whether a function rustc gave `Hidden` visibility can only be referenced
@@ -171,20 +173,64 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         match item {
             MonoItem::Fn(instance) => crate::base::codegen_fn(&mut mcx, instance),
             MonoItem::Static(def_id) => crate::constant::codegen_static(&mut mcx, def_id),
-            MonoItem::GlobalAsm(_) => {
-                tcx.dcx().fatal("global_asm! is not supported by rustc_codegen_forge yet")
-            }
+            MonoItem::GlobalAsm(item_id) => crate::asm::codegen_global_asm(&mut mcx, item_id),
         }
     }
     crate::shims::maybe_create_entry_wrapper(&mut mcx, cgu.is_primary());
     mcx.finalize_constants();
 
     ForgeModule {
+        asm: std::mem::take(&mut mcx.asm),
         module: mcx.module,
         opts: compile_options(tcx),
         dump_ir: crate::env_flag("FORGE_DUMP_MODULE"),
         crate_private: private,
     }
+}
+
+/// Assembles the module's assembly text (`global_asm!` and the wrappers of
+/// out-of-line `asm!` blocks, each wrapper once) with the system assembler
+/// into an object next to the module's own.
+fn assemble_text(
+    output_filenames: &rustc_session::config::OutputFilenames,
+    name: &str,
+    asm: &[(String, String)],
+    triple: &str,
+) -> Result<Option<PathBuf>, String> {
+    if asm.is_empty() {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for (sym, t) in asm {
+        if sym.is_empty() || seen.insert(sym) {
+            text.push_str(t);
+            text.push('\n');
+        }
+    }
+    let object = output_filenames.temp_path_for_cgu(OutputType::Object, name).with_extension("asm.o");
+    let source = object.with_extension("s");
+    std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
+    let mut cmd = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".to_string()));
+    if triple.contains("apple") {
+        cmd.arg("-target").arg(triple);
+    }
+    let out = cmd
+        .arg("-c")
+        .arg("-o")
+        .arg(&object)
+        .arg(&source)
+        .output()
+        .map_err(|e| format!("cannot run the system assembler (cc) for {name}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "the system assembler failed on the assembly of {name} ({}):\n{}",
+            source.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let _ = std::fs::remove_file(&source);
+    Ok(Some(object))
 }
 
 fn emit_module(
@@ -199,6 +245,7 @@ fn emit_module(
         eprintln!("; ===== module {name} =====\n{}", module.module);
     }
     let n_funcs = module.module.defined_funcs().count();
+    let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
     let bytes = prof
         .generic_activity_with_arg("forge compile module", &*name)
         .run(|| crate::backend::compile_module(module.module, &module.opts))
@@ -212,7 +259,7 @@ fn emit_module(
         name,
         kind,
         object: Some(tmp_file),
-        global_asm_object: None,
+        global_asm_object: asm_object,
         dwarf_object: None,
         bytecode: None,
         assembly: None,
@@ -229,7 +276,7 @@ impl ExtraBackendMethods for ForgeDriver {
     fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, _module_name: &str, methods: &[AllocatorMethod]) -> ForgeModule {
         let mut mcx = ModuleCx::new(tcx);
         crate::shims::codegen_allocator(&mut mcx, methods);
-        ForgeModule { module: mcx.module, opts: compile_options(tcx), dump_ir: crate::env_flag("FORGE_DUMP_MODULE"), crate_private: Vec::new() }
+        ForgeModule { module: mcx.module, opts: compile_options(tcx), dump_ir: crate::env_flag("FORGE_DUMP_MODULE"), crate_private: Vec::new(), asm: Vec::new() }
     }
 
     fn compile_codegen_unit(
@@ -302,14 +349,15 @@ impl WriteBackendMethods for ForgeDriver {
             opts.get_or_insert(m.opts);
             dump_ir |= m.dump_ir;
             private.extend(m.crate_private);
-            parts.push((name, m.module));
+            parts.push((name, m.module, m.asm));
         }
         // The CGUs arrive in the order their codegen finished: merge them
         // in name order, so that the module (function numbering, hence
         // every tie the optimizer breaks by index) does not depend on
         // thread timing.
         parts.sort_by(|a, b| a.0.cmp(&b.0));
-        let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+        let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
+        let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
         let mut module = crate::backend::ir::merge_modules(parts);
         // Every CGU of the crate is in the module: what only they could
         // reference is local now (dead once inlined everywhere, and free to
@@ -329,7 +377,7 @@ impl WriteBackendMethods for ForgeDriver {
         if crate::env_flag("FORGE_TIME") {
             eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());
         }
-        let merged = ForgeBuffer(std::sync::Mutex::new(Some(ForgeModule { module, opts, dump_ir, crate_private: Vec::new() })));
+        let merged = ForgeBuffer(std::sync::Mutex::new(Some(ForgeModule { module, opts, dump_ir, crate_private: Vec::new(), asm })));
         let name = std::ffi::CString::new(names.swap_remove(0)).unwrap();
         let shared = Arc::new(ThinShared { data: (), modules: vec![SerializedModule::Local(merged)], module_names: vec![name] });
         (vec![ThinModule { shared, idx: 0 }], vec![])

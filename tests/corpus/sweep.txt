@@ -166,6 +166,7 @@ rayon
 thread_local
 spin
 portable-atomic
+generator
 once_cell
 lazy_static
 tokio = { version = "*", features = ["full"] }
