@@ -325,11 +325,17 @@ pub(crate) static PIPELINE_INSTS: AtomicU64 = AtomicU64::new(0);
 
 /// Runs one named pass with the debugging hooks (verify / print / timing).
 pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
-    let opts = options();
-    if opts.disabled.iter().any(|d| d == name) {
+    if options().disabled.iter().any(|d| d == name) {
         return false;
     }
     let idx = PASSES.iter().position(|p| p.name == name).unwrap_or_else(|| panic!("unknown pass {name}"));
+    run_pass_at(idx, func, cx)
+}
+
+/// [`run_pass`] of `PASSES[idx]`, known to be enabled.
+fn run_pass_at(idx: usize, func: &mut Function, cx: &PassCtx) -> bool {
+    let opts = options();
+    let name = PASSES[idx].name;
     let t0 = opts.time.then(Instant::now);
     let mut changed = (PASSES[idx].run)(func, cx);
     // Instructions a pass left after an invoking call run on the normal
@@ -373,16 +379,21 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
     }
     let mut epoch = 0u32;
     let mut clean_at = [u32::MAX; 40];
+    let disabled = &options().disabled;
     let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(options().vectorize);
     for n in names {
         if !vectorize && VECTORIZERS.contains(n) {
             continue;
         }
-        let idx = PASSES.iter().position(|p| p.name == *n).unwrap_or(39);
+        let Some(idx) = PASSES.iter().position(|p| p.name == *n) else { panic!("unknown pass {n}") };
         if clean_at[idx] == epoch {
             continue;
         }
-        if run_pass(n, func, cx) {
+        if !disabled.is_empty() && disabled.iter().any(|d| d == n) {
+            clean_at[idx] = epoch;
+            continue;
+        }
+        if run_pass_at(idx, func, cx) {
             epoch += 1;
         } else {
             clean_at[idx] = epoch;

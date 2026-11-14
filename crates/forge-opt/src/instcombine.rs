@@ -7,7 +7,6 @@
 //! simplified. Float identities are limited to bit-exact ones (none beyond
 //! constant folding): NaN payloads are preserved exactly.
 
-use forge_ir::analysis::reverse_postorder;
 use forge_ir::*;
 
 use crate::fold;
@@ -79,15 +78,14 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
-    let ana = crate::util::analyses(f);
-    let cfg = &ana.cfg;
-    let order = reverse_postorder(f, &cfg);
+    let ana = crate::util::analyses_rpo(f);
+    let order = ana.rpo();
     let mut changed = false;
     if order.len() != f.layout.len() {
         // Unreachable blocks are dropped so every remaining use is visited
         // after its definition (RPO) and gets resolved below.
         let mut keep = BitSet::new(f.blocks.len());
-        for b in &order {
+        for b in order {
             keep.insert(b.index());
         }
         f.layout.retain(|b| keep.contains(b.index()));
@@ -98,7 +96,7 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
     let mut replaced = false;
     let mut out: Vec<Inst> = Vec::new();
     let memcmp_eq = memcmp_eq_only(f, decls);
-    for b in order {
+    for &b in order {
         let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
         out.clear();
         for k in 0..old.len() {

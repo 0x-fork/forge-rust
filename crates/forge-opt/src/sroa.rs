@@ -214,10 +214,10 @@ pub fn sroa(f: &mut Function) -> bool {
         return false;
     }
     let removed = remove_unreachable_blocks(f);
-    let ana = crate::util::analyses(f);
+    let ana = crate::util::analyses_rpo(f);
     let cfg = &ana.cfg;
-    let rpo = forge_ir::analysis::reverse_postorder(f, &cfg);
-    let mut an = analyze(f, &rpo);
+    let rpo = ana.rpo();
+    let mut an = analyze(f, rpo);
     let mut regions = restrict(f, &mut an);
     if an.slots.iter().all(|s| s.bad || (s.accesses.is_empty() && s.memops.is_empty())) {
         return removed;
@@ -226,7 +226,7 @@ pub fn sroa(f: &mut Function) -> bool {
     if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) {
         if expand_memops(f, &an) {
             changed = true;
-            an = analyze(f, &rpo);
+            an = analyze(f, rpo);
             regions = restrict(f, &mut an);
         }
     }

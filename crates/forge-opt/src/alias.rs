@@ -11,7 +11,6 @@
 //! * the same base with non-overlapping constant ranges does not alias;
 //! * everything else may alias.
 
-use forge_ir::analysis::reverse_postorder;
 use forge_ir::*;
 
 use crate::util::iconst_of;
@@ -328,18 +327,14 @@ pub struct AliasInfo {
 
 impl AliasInfo {
     pub fn compute(f: &Function) -> AliasInfo {
-        let ana = crate::util::analyses(f);
-        let cfg = &ana.cfg;
-        let rpo = reverse_postorder(f, &cfg);
-        Self::compute_with_order(f, &rpo)
+        let ana = crate::util::analyses_rpo(f);
+        Self::compute_with_order(f, ana.rpo())
     }
 
     /// [`Self::compute`] with the function attributes of `cx`.
     pub fn compute_cx(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
-        let ana = crate::util::analyses(f);
-        let cfg = &ana.cfg;
-        let rpo = reverse_postorder(f, &cfg);
-        Self::compute_with_order_cx(f, &rpo, Some(cx))
+        let ana = crate::util::analyses_rpo(f);
+        Self::compute_with_order_cx(f, ana.rpo(), Some(cx))
     }
 
     /// `order` must list every reachable block with dominators first (RPO).

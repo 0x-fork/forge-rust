@@ -226,7 +226,9 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
 pub fn sink_ord_compares(f: &mut Function) -> bool {
     let entry = f.entry_block();
     let mut changed = false;
-    let uses = use_counts(f);
+    // Of the function as it was on entry: the first compare of a param
+    // with a constant asks, and nothing is rewritten before one passed.
+    let mut uses = None;
     for b in f.layout.clone() {
         if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
             continue;
@@ -241,7 +243,7 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
                 _ => continue,
             };
             let ValueDef::Param(pb, pi) = f.values[p.index()].def else { continue };
-            if pb != b || uses[p.index()] != 1 {
+            if pb != b || uses.get_or_insert_with(|| use_counts(f))[p.index()] != 1 {
                 continue;
             }
             let inc = incoming_edges(f);
@@ -585,18 +587,9 @@ fn small_set(f: &Function, cond: Value) -> Option<(Value, u128, u128)> {
 pub fn bit_tests(f: &mut Function) -> bool {
     let ana = crate::util::analyses(f);
     let cfg = &ana.cfg;
-    let home = inst_blocks(f);
-    let mut used_outside = BitSet::new(f.values.len());
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                if f.value_inst(v).is_some_and(|d| home[d.index()] != b.0) {
-                    used_outside.insert(v.index());
-                }
-            });
-        }
-    }
+    // Of the function as it was on entry: the first chain link asks, and
+    // nothing is rewritten before a chain has a link.
+    let mut uo: Option<UsedOutside> = None;
     let mut dead = BitSet::new(f.blocks.len());
     let mut changed = false;
     for a in f.layout.clone() {
@@ -621,6 +614,7 @@ pub fn bit_tests(f: &mut Function) -> bool {
             if xb != x || bh.block != hit.block || f.list(bh.args) != f.list(hit.args) {
                 break;
             }
+            let used_outside = &uo.get_or_insert_with(|| used_outside(f)).set;
             let pure = ins.iter().all(|&i| {
                 i == tb
                     || (f.inst(i).is_pure()
@@ -640,6 +634,7 @@ pub fn bit_tests(f: &mut Function) -> bool {
         }
         // The final miss edge must not use values of the dropped blocks.
         let missv: SmallVec<[Value; 4]> = f.list(miss.args).iter().map(|&v| f.resolve(v)).collect();
+        let home = &uo.as_ref().expect("a chain link asked").home;
         if missv.iter().any(|&v| f.value_inst(v).is_some_and(|d| chain.iter().any(|c| home[d.index()] == c.0))) {
             continue;
         }
@@ -711,6 +706,29 @@ fn inst_blocks(f: &Function) -> Vec<u32> {
         }
     }
     home
+}
+
+/// [`inst_blocks`], and the values used outside the block that defines
+/// them. Walks every operand: computed when a candidate first asks.
+struct UsedOutside {
+    home: Vec<u32>,
+    set: BitSet,
+}
+
+fn used_outside(f: &Function) -> UsedOutside {
+    let mut set = BitSet::new(f.values.len());
+    let home = inst_blocks(f);
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if f.value_inst(v).is_some_and(|d| home[d.index()] != b.0) {
+                    set.insert(v.index());
+                }
+            });
+        }
+    }
+    UsedOutside { home, set }
 }
 
 /// Moves constants (`iconst`, `symbol_addr`) used in exactly one other
@@ -808,19 +826,12 @@ pub fn eq_thread(f: &mut Function) -> bool {
     };
     // Qualifying blocks: no params; only `c = icmp eq/ne x, K` (and
     // constants) feeding `brif c`, nothing defined here used elsewhere.
-    let mut q: Vec<Option<(Value, IntCC, u128, BlockCall, BlockCall)>> = vec![None; nb];
-    let mut used_outside = BitSet::new(f.values.len());
-    let home = inst_blocks(f);
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                if f.value_inst(v).is_some_and(|d| home[d.index()] != b.0) {
-                    used_outside.insert(v.index());
-                }
-            });
-        }
+    // Without a known equality no edge is decided.
+    if fact.iter().all(|x| x.is_none()) {
+        return false;
     }
+    let mut q: Vec<Option<(Value, IntCC, u128, BlockCall, BlockCall)>> = vec![None; nb];
+    let mut uo: Option<UsedOutside> = None;
     for &b in &f.layout {
         if !f.block_params(b).is_empty() {
             continue;
@@ -834,7 +845,11 @@ pub fn eq_thread(f: &mut Function) -> bool {
         let local: SmallVec<[Value; 4]> = ins.iter().flat_map(|&i| f.inst_results(i)).collect();
         let pure = ins.iter().all(|&i| i == t || i == ci || matches!(f.inst(i), InstData::Iconst { .. }));
         let leaks = f.list(then_dest.args).iter().chain(f.list(else_dest.args)).any(|v| local.contains(&f.resolve(*v)));
-        if !pure || local.contains(&x) || leaks || local.iter().any(|v| used_outside.contains(v.index())) {
+        if !pure || local.contains(&x) || leaks {
+            continue;
+        }
+        let used_outside = &uo.get_or_insert_with(|| used_outside(f)).set;
+        if local.iter().any(|v| used_outside.contains(v.index())) {
             continue;
         }
         q[b.index()] = Some((x, cc, k, then_dest, else_dest));

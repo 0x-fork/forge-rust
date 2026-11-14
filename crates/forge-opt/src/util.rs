@@ -3,7 +3,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -316,6 +316,9 @@ pub struct Analyses {
     nblocks: usize,
     entry: Option<Block>,
     pub cfg: Cfg,
+    /// Reverse post-order, when asked for without the dominator tree
+    /// (which holds the same order).
+    rpo: OnceCell<Vec<Block>>,
     dt: OnceCell<DomTree>,
     li: OnceCell<LoopInfo>,
 }
@@ -325,6 +328,15 @@ impl Analyses {
     #[inline]
     pub fn dt(&self) -> &DomTree {
         self.dt.get().expect("analyses fetched without the dominator tree")
+    }
+    /// The reachable blocks in reverse post-order (of [`analyses_rpo`], or
+    /// with the dominator tree).
+    #[inline]
+    pub fn rpo(&self) -> &[Block] {
+        match self.dt.get() {
+            Some(dt) => &dt.rpo,
+            None => self.rpo.get().expect("analyses fetched without the block order"),
+        }
     }
     /// The loops (of [`analyses_loops`]).
     #[inline]
@@ -357,12 +369,23 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
             nblocks: f.blocks.len(),
             entry: f.entry_block(),
             cfg: Cfg::compute(f),
+            rpo: OnceCell::new(),
             dt: OnceCell::new(),
             li: OnceCell::new(),
         });
         *c = Some(a.clone());
         a
     })
+}
+
+/// [`analyses`] with the reverse post-order of the reachable blocks
+/// (`forge_ir::analysis::reverse_postorder`).
+pub fn analyses_rpo(f: &Function) -> Rc<Analyses> {
+    let a = analyses(f);
+    if a.dt.get().is_none() {
+        a.rpo.get_or_init(|| reverse_postorder(f, &a.cfg));
+    }
+    a
 }
 
 /// [`analyses`] with the dominator tree.
