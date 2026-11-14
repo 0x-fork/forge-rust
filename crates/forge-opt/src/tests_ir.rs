@@ -4067,3 +4067,36 @@ fn load_is_reused_below_a_long_write_free_region() {
     assert_eq!(count(&text(&m, "f"), "load"), 1, "{}", text(&m, "f"));
     check_runs(&dirty, &m, &[("f", vec![Val::u64(0)]), ("f", vec![Val::u64(5)])]);
 }
+
+#[test]
+fn reversed_index_bounds_check_fold_leaves_no_aliased_operand() {
+    use forge_interp::Val;
+    // `slice::reverse`'s `revswap`: inside `i < n`, `n - 1 - i < n` is true.
+    // The folded compare is used by the `brif` below it: that operand must
+    // be rewritten (`FORGE_VERIFY_EACH_PASS` rejects aliased operands).
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block1:
+  v3 = iconst.i64 1
+  v4 = isub v1, v3
+  v5 = isub v4, v0
+  v6 = icmp ult v5, v1
+  brif v6, block3, block2
+block2:
+  v7 = iconst.i64 0
+  return v7
+block3:
+  return v5
+}
+"#;
+    let m = passes(src, &["eqprop"]);
+    let id = m.decls.func_by_name("f").unwrap();
+    let body = m.body(id).unwrap();
+    assert!(crate::util::find_aliased_operand(body).is_none(), "{}", text(&m, "f"));
+    assert_not(&text(&m, "f"), "icmp ult v5");
+    let runs: Vec<(&str, Vec<Val>)> = [(0, 4), (3, 4), (4, 4), (9, 4), (0, 0)].iter().map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)])).collect();
+    check_runs(src, &m, &runs);
+}

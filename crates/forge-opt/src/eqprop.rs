@@ -128,6 +128,10 @@ fn ult_run(f: &mut Function) -> bool {
             changed = true;
         }
     }
+    if changed {
+        // The uses of the folded compares (the `brif`s below them).
+        f.resolve_all_aliases();
+    }
     changed
 }
 
