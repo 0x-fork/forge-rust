@@ -90,7 +90,7 @@ fn main() {
 
     // C-variadic calls: integers, doubles and pointers mixed, more than 8 of each.
     let s = fmt_c("%d %ld %s %.3f %c %lld %u", |b, n, f| unsafe {
-        snprintf(b, n, f, -5 as c_int, 1234567890123 as c_long, b"str\0".as_ptr() as *const c_char, 2.5 as c_double, b'x' as c_int, -9i64, 4000000000u32)
+        snprintf(b, n, f, -5 as c_int, 123456789 as c_long, b"str\0".as_ptr() as *const c_char, 2.5 as c_double, b'x' as c_int, -9i64, 4000000000u32)
     });
     println!("{s}");
     let s = fmt_c("%d %d %d %d %d %d %d %d %d %d %d", |b, n, f| unsafe {

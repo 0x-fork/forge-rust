@@ -82,6 +82,8 @@ pub fn libcall_signature(lc: LibCall) -> Signature {
         LibCall::FixSfTi | LibCall::FixUnsSfTi => Signature::new(&[F32], &[I128]),
         LibCall::FloatTiDf | LibCall::FloatUnTiDf => Signature::new(&[I128], &[F64]),
         LibCall::FloatTiSf | LibCall::FloatUnTiSf => Signature::new(&[I128], &[F32]),
+        // A variable, never called.
+        LibCall::WinTlsIndex => Signature::default(),
     }
 }
 

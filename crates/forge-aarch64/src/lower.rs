@@ -17,7 +17,7 @@ use forge_codegen::{CodegenError, PReg, PRegSet, Reg, RegClass, RelocTarget, VRe
 use forge_ir::*;
 use smallvec::SmallVec;
 
-use crate::abi::{ArgLoc, classify};
+use crate::abi::{ArgLoc, Platform, classify};
 use crate::encode::{const_cost, fp_imm8, imm12, logical_imm};
 use crate::inst::*;
 use crate::regs::*;
@@ -82,6 +82,10 @@ pub struct LowerCtx {
     /// Call to lower as a tail call (its block's `return` was skipped).
     pub tail_call: Option<Inst>,
     pub uses_incoming_stack: bool,
+    /// Callee-saved pairs are stored lower register first (the order
+    /// Windows unwind codes describe); the other platforms use the order
+    /// of Mach-O compact unwind.
+    pub ms_frame: bool,
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
@@ -104,7 +108,7 @@ pub struct Lower<'a> {
     pub f: &'a Function,
     pub decls: &'a ModuleDecls,
     pub c: &'a mut LowerCtx,
-    pub darwin: bool,
+    pub platform: Platform,
     /// The target has the LSE atomic instructions (ARMv8.1).
     pub lse: bool,
     /// x18 is an ordinary caller-saved register (not reserved by the platform).
@@ -857,7 +861,10 @@ impl<'a> Lower<'a> {
     /// signature parameter covers two consecutive (lo, hi) block params.
     fn lower_params(&mut self) -> R<()> {
         let f = self.f;
-        let abi = classify(&f.sig, &[], self.darwin)?;
+        let abi = classify(&f.sig, &[], self.platform)?;
+        if self.platform == Platform::Windows && f.sig.variadic_from.is_some() {
+            return Err(CodegenError::Unsupported("defining a variadic function".into()));
+        }
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
         let mut pi = 0;
@@ -943,7 +950,7 @@ impl<'a> Lower<'a> {
                     self.c.tail_call = Some(call);
                     return Ok(none);
                 }
-                let abi = classify(&f.sig, &[], self.darwin)?;
+                let abi = classify(&f.sig, &[], self.platform)?;
                 let mut uses = PRegSet::EMPTY;
                 let mut moves: SmallVec<[(Reg, Reg, Type); 4]> = SmallVec::new();
                 let vals = f.list(args);
@@ -1018,7 +1025,7 @@ impl<'a> Lower<'a> {
         if nflat != f.list(args).len() {
             return None;
         }
-        let abi = classify(sig, &[], self.darwin).ok()?;
+        let abi = classify(sig, &[], self.platform).ok()?;
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
         (abi.stack_size == 0 && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)
     }

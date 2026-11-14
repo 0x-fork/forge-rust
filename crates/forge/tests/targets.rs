@@ -51,3 +51,13 @@ fn unsupported_targets_are_refused() {
         assert!(compile(t).is_err(), "{t}");
     }
 }
+
+#[test]
+fn windows_is_opt_in() {
+    // Its output has never been run: refused unless explicitly enabled.
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").is_ok() {
+        return;
+    }
+    let err = compile("aarch64-pc-windows-msvc").unwrap_err().to_string();
+    assert!(err.contains("experimental") && err.contains("FORGE_EXPERIMENTAL_WINDOWS"), "{err}");
+}

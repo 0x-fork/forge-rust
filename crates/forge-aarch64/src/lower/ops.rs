@@ -60,7 +60,16 @@ impl<'a> Lower<'a> {
             InstData::SymbolAddr { sym, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 let (target, got) = self.symbol_target(sym)?;
-                self.emit(MInst::SymbolAddr { rd, target, offset: offset as i64, got });
+                let offset = offset as i64;
+                // COFF relocations keep the addend in the `adrp` immediate: 21 bits.
+                if self.platform == Platform::Windows && !(-(1 << 20)..(1 << 20)).contains(&offset) {
+                    let base = self.new_int();
+                    self.emit(MInst::SymbolAddr { rd: base, target, offset: 0, got });
+                    let k = self.load_const(Size::X, offset as u64);
+                    self.emit(MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd, rn: base, rm: k });
+                } else {
+                    self.emit(MInst::SymbolAddr { rd, target, offset, got });
+                }
             }
             InstData::TlsAddr { data } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -70,7 +79,12 @@ impl<'a> Lower<'a> {
                     defs: PRegSet::EMPTY.with(x(0)),
                     clobbers: caller_saved(self.x18),
                 });
-                self.emit(MInst::TlsAddr { target: RelocTarget::Data(data), info, elf: !self.darwin });
+                let model = match self.platform {
+                    Platform::Darwin => TlsModel::Tlv,
+                    Platform::Linux => TlsModel::Desc,
+                    Platform::Windows => TlsModel::WinTeb,
+                };
+                self.emit(MInst::TlsAddr { target: RelocTarget::Data(data), info, model });
                 self.emit(MInst::Mov { rd, rm: xr(0) });
             }
             InstData::Call { callee, args } => {
@@ -214,8 +228,14 @@ impl<'a> Lower<'a> {
     /// with default visibility: in a shared object it can be preempted, and
     /// the linker rejects direct page relocations against it (it relaxes
     /// the GOT load back to `adrp` + `add` when the symbol turns out local).
+    /// COFF has no GOT: every symbol the linker resolves is addressed
+    /// directly (an imported function through its import thunk).
     fn through_got(&self, l: Linkage) -> bool {
-        matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && l == Linkage::Export)
+        match self.platform {
+            Platform::Darwin => matches!(l, Linkage::Import | Linkage::Weak),
+            Platform::Linux => matches!(l, Linkage::Import | Linkage::Weak | Linkage::Export),
+            Platform::Windows => false,
+        }
     }
 
     fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
@@ -1135,7 +1155,7 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
-        let abi = classify(sig, &extra, self.darwin)?;
+        let abi = classify(sig, &extra, self.platform)?;
         let tail = self.c.tail_call == Some(inst);
         // A tail call leaves through the epilogue with LR intact.
         self.c.has_calls |= !tail;
@@ -1188,6 +1208,14 @@ impl<'a> Lower<'a> {
                 self.ext32(a, ext == ArgExt::Sext)
             } else {
                 self.reg(a)
+            };
+            // A float passed in an integer register (Windows variadic calls).
+            let (r, ty) = if !is_fpr(p) && matches!(ty, Type::F32 | Type::F64) {
+                let t = self.new_int();
+                self.emit(MInst::MovFromFpu { sz: fsize(ty), rd: t, rn: r });
+                (t, Type::I64)
+            } else {
+                (r, ty)
             };
             moves.push((Reg::preg(p), r, ty));
             uses.insert(p);

@@ -7,21 +7,20 @@
 //!   rejects): the linker binds every reference to one copy and garbage
 //!   collection drops the sections of the others.
 //! * Symbols carry no prefix. `Import` declarations only become undefined
-//!   symbols when a relocation refers to them: an unused declaration must
-//!   not make the link fail.
+//!   symbols when a relocation refers to them (`symbols.rs`).
 //! * Unwind information is `.eh_frame` (see [`eh_frame`]); there is no LSDA
 //!   (Forge compiles for `panic=abort`), the tables serve backtraces,
 //!   debuggers and profilers.
 //! * `.note.GNU-stack` marks the stack non-executable.
 
-use forge_codegen::{Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
+use forge_codegen::{Arch, CompiledFunction, RelocKind, Triple, UnwindInfo};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
-use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
+use object::write::{Object, Relocation, SectionId, StandardSection, Symbol, SymbolSection};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf,
 };
-use rustc_hash::FxHashMap;
 
+use crate::symbols::Symbols;
 use crate::{ObjectError, ObjectOptions};
 
 fn scope_of(l: Linkage) -> (SymbolScope, bool) {
@@ -30,53 +29,6 @@ fn scope_of(l: Linkage) -> (SymbolScope, bool) {
         Linkage::Hidden => (SymbolScope::Linkage, false),
         Linkage::Local => (SymbolScope::Compilation, false),
         Linkage::Weak => (SymbolScope::Dynamic, true),
-    }
-}
-
-fn undefined(name: &str, kind: SymbolKind) -> Symbol {
-    Symbol {
-        name: name.as_bytes().to_vec(),
-        value: 0,
-        size: 0,
-        kind,
-        scope: SymbolScope::Unknown,
-        weak: false,
-        section: SymbolSection::Undefined,
-        flags: SymbolFlags::None,
-    }
-}
-
-/// Lazily created symbols of the module's declarations.
-struct Symbols<'a> {
-    decls: &'a ModuleDecls,
-    funcs: Vec<Option<SymbolId>>,
-    datas: Vec<Option<SymbolId>>,
-    /// Library-call symbols (memcpy, __udivti3, ...) that no declaration names.
-    extra: FxHashMap<&'static str, SymbolId>,
-}
-
-impl Symbols<'_> {
-    fn func(&mut self, obj: &mut Object<'_>, f: FuncId) -> SymbolId {
-        let decls = self.decls;
-        *self.funcs[f.index()].get_or_insert_with(|| obj.add_symbol(undefined(&decls.func(f).name, SymbolKind::Text)))
-    }
-    fn data(&mut self, obj: &mut Object<'_>, d: forge_ir::DataId) -> SymbolId {
-        let decl = self.decls.data(d);
-        let kind = if decl.kind == DataKind::ThreadLocal { SymbolKind::Tls } else { SymbolKind::Data };
-        *self.datas[d.index()].get_or_insert_with(|| obj.add_symbol(undefined(&decl.name, kind)))
-    }
-    fn target(&mut self, obj: &mut Object<'_>, t: RelocTarget) -> SymbolId {
-        match t {
-            RelocTarget::Func(f) => self.func(obj, f),
-            RelocTarget::Data(d) => self.data(obj, d),
-            RelocTarget::LibCall(lc) => {
-                let n = lc.symbol_name();
-                if let Some(f) = self.decls.func_by_name(n) {
-                    return self.func(obj, f);
-                }
-                *self.extra.entry(n).or_insert_with(|| obj.add_symbol(undefined(n, SymbolKind::Text)))
-            }
-        }
     }
 }
 
@@ -90,8 +42,7 @@ pub(crate) fn write(
         return Err(ObjectError(format!("ELF for {:?} is not supported yet", triple.arch)));
     }
     let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
-    let mut syms =
-        Symbols { decls, funcs: vec![None; decls.funcs.len()], datas: vec![None; decls.datas.len()], extra: FxHashMap::default() };
+    let mut syms = Symbols::new(decls, SymbolScope::Unknown);
 
     // Functions: one section each.
     let mut func_sec: Vec<SectionId> = Vec::with_capacity(funcs.len());
@@ -416,7 +367,7 @@ fn eh_frame(obj: &mut Object<'_>, funcs: &[(FuncId, CompiledFunction)], func_sec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_codegen::{Reloc, RelocKind as K};
+    use forge_codegen::{Reloc, RelocKind as K, RelocTarget};
     use object::read::elf::ElfFile64;
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
 

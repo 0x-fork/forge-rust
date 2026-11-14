@@ -22,6 +22,18 @@ use smallvec::SmallVec;
 
 use crate::regs::{X8, v, x};
 
+/// The platform's flavour of the AArch64 procedure call standard.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Platform {
+    /// Apple arm64 (DarwinPCS).
+    Darwin,
+    /// Standard AAPCS64 (ELF).
+    Linux,
+    /// Windows on ARM: AAPCS64, except that a variadic function takes all
+    /// its arguments as if they were integers (floats in x registers).
+    Windows,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ArgLoc {
     Reg(PReg),
@@ -47,7 +59,11 @@ fn align_up(v: u32, a: u32) -> u32 {
 
 /// Classifies `sig` for a call passing `nargs` arguments (more than the
 /// signature's params only for variadic calls; extra args use `extra_tys`).
-pub fn classify(sig: &Signature, extra_tys: &[Type], darwin: bool) -> Result<AbiInfo, CodegenError> {
+pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Result<AbiInfo, CodegenError> {
+    let darwin = platform == Platform::Darwin;
+    // Windows: no argument of a variadic function, named or not, uses the
+    // floating-point registers.
+    let no_fp_regs = platform == Platform::Windows && sig.variadic_from.is_some();
     let mut info = AbiInfo::default();
     let (mut ngrn, mut nsrn, mut off) = (0u8, 0u8, 0u32);
     let nfixed = sig.variadic_from.map_or(sig.params.len(), |v| v as usize);
@@ -67,6 +83,10 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], darwin: bool) -> Result<Abi
             info.args.push(ArgLoc::Reg(X8));
             continue;
         }
+        if no_fp_regs && ty == Type::V128 {
+            return Err(CodegenError::Unsupported("v128 argument of a variadic function".into()));
+        }
+        let fp = ty.uses_fp_regs() && !no_fp_regs;
         if ty == Type::I128 {
             // AAPCS64 starts a 16-byte-aligned argument at an even register;
             // Apple's ABI does not (clang passes `__int128` in x1:x2).
@@ -84,9 +104,9 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], darwin: bool) -> Result<Abi
             }
             continue;
         }
-        let in_reg = if ty.uses_fp_regs() { nsrn < 8 } else { ngrn < 8 };
+        let in_reg = if fp { nsrn < 8 } else { ngrn < 8 };
         if in_reg {
-            if ty.uses_fp_regs() {
+            if fp {
                 info.args.push(ArgLoc::Reg(v(nsrn)));
                 nsrn += 1;
             } else {

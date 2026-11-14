@@ -2,7 +2,7 @@
 //!
 //! Writes relocatable object files from compiled functions and data
 //! declarations. The entry point ([`write_object`]) is format-agnostic;
-//! each binary format has its own module (Mach-O and ELF so far).
+//! each binary format has its own module (Mach-O, ELF, COFF).
 //!
 //! Symbol names in Forge IR are C-level names (what rustc's `symbol_name`
 //! returns); the writer adds the platform prefix (`_` on Mach-O).
@@ -10,8 +10,10 @@
 use forge_codegen::{BinaryFormat, CompiledFunction, Triple};
 use forge_ir::{FuncId, ModuleDecls};
 
+mod coff;
 mod elf;
 mod macho;
+mod symbols;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectError(pub String);
@@ -25,7 +27,8 @@ impl std::error::Error for ObjectError {}
 
 #[derive(Clone, Debug, Default)]
 pub struct ObjectOptions {
-    /// Emit unwind tables (compact unwind on Mach-O, `.eh_frame` on ELF).
+    /// Emit unwind tables (compact unwind on Mach-O, `.eh_frame` on ELF,
+    /// `.pdata` / `.xdata` on COFF).
     pub unwind_info: bool,
 }
 
@@ -41,6 +44,6 @@ pub fn write_object(
     match triple.format {
         BinaryFormat::MachO => macho::write(triple, decls, funcs, opts),
         BinaryFormat::Elf => elf::write(triple, decls, funcs, opts),
-        f => Err(ObjectError(format!("binary format {f:?} is not supported yet"))),
+        BinaryFormat::Coff => coff::write(triple, decls, funcs, opts),
     }
 }

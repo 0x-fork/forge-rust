@@ -33,6 +33,9 @@ pub enum LibCall {
     FloatUnTiDf,
     FloatTiSf,
     FloatUnTiSf,
+    /// Not a function: the `_tls_index` variable of a Windows image (the
+    /// module's slot in the thread's TLS array).
+    WinTlsIndex,
 }
 
 impl LibCall {
@@ -53,6 +56,7 @@ impl LibCall {
             LibCall::FloatUnTiDf => "__floatuntidf",
             LibCall::FloatTiSf => "__floattisf",
             LibCall::FloatUnTiSf => "__floatuntisf",
+            LibCall::WinTlsIndex => "_tls_index",
         }
     }
 }
@@ -93,6 +97,11 @@ pub enum RelocKind {
     Arm64TlsDescAddLo12,
     /// ... marker on the `blr` (lets the linker relax the sequence).
     Arm64TlsDescCall,
+    /// COFF: high 12 bits of the symbol's offset in its section (`add ..,
+    /// lsl #12`); thread-local variables are addressed from the TLS block.
+    Arm64SecRelHigh12A,
+    /// COFF: low 12 bits of the symbol's offset in its section (`add`).
+    Arm64SecRelLow12A,
     /// Absolute 64-bit address.
     Abs64,
 }

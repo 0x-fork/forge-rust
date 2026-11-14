@@ -604,6 +604,11 @@ impl MemOpKind {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TrapCode(pub u16);
 
+/// Trap codes from this value up are the immediate of the trap instruction
+/// itself (AArch64 `brk #imm`), for platform conventions such as Windows'
+/// `__fastfail` (`brk 0xF003`). Smaller codes only tell traps apart.
+pub const TRAP_BRK_IMM: u16 = 0x100;
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct SwitchData {
     /// `(case value, target)`. Case values are compared against the

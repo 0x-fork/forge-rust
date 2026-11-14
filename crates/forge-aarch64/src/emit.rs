@@ -83,6 +83,8 @@ pub struct EmitCtx {
 }
 
 struct Frame {
+    /// Pairs are stored lower register first (see `LowerCtx::ms_frame`).
+    ms: bool,
     needs_frame: bool,
     /// Callee-saved pairs in canonical order (first at fp-16).
     pairs: Vec<(PReg, PReg)>,
@@ -511,7 +513,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let locals = align_up(off, 16);
     let realign = if max_align > 16 && !f.slots.is_empty() { max_align } else { 0 };
     let needs_frame = lc.has_calls || locals > 0 || cs_size > 0 || lc.uses_incoming_stack;
-    Frame { needs_frame, pairs, cs_size, locals, realign, spill_base }
+    Frame { ms: lc.ms_frame, needs_frame, pairs, cs_size, locals, realign, spill_base }
 }
 
 fn compact_unwind(fr: &Frame) -> UnwindInfo {
@@ -933,11 +935,14 @@ impl Emitter<'_> {
         if n == 0 {
             self.put(enc_ldp_stp(false, false, 3, 29, 30, 31, -16));
         } else {
-            let (a, b) = fr.pairs[n - 1];
-            self.put(enc_ldp_stp(false, is_fpr(a), 3, hw(b), hw(a), 31, -((16 + cs) as i32)));
+            let order = |(a, b): (PReg, PReg)| if fr.ms { (a, b) } else { (b, a) };
+            let (a, _) = fr.pairs[n - 1];
+            let (lo, hi) = order(fr.pairs[n - 1]);
+            self.put(enc_ldp_stp(false, is_fpr(a), 3, hw(lo), hw(hi), 31, -((16 + cs) as i32)));
             for k in 0..n - 1 {
-                let (a, b) = fr.pairs[k];
-                self.put(enc_ldp_stp(false, is_fpr(a), 2, hw(b), hw(a), 31, (cs - 16 * (k as u32 + 1)) as i32));
+                let (a, _) = fr.pairs[k];
+                let (lo, hi) = order(fr.pairs[k]);
+                self.put(enc_ldp_stp(false, is_fpr(a), 2, hw(lo), hw(hi), 31, (cs - 16 * (k as u32 + 1)) as i32));
             }
             self.put(enc_ldp_stp(false, false, 2, 29, 30, 31, cs as i32));
         }
@@ -1002,12 +1007,15 @@ impl Emitter<'_> {
             self.put(enc_ldp_stp(true, false, 1, 29, 30, 31, 16));
         } else {
             self.put(enc_ldp_stp(true, false, 2, 29, 30, 31, cs as i32));
+            let order = |(a, b): (PReg, PReg)| if fr.ms { (a, b) } else { (b, a) };
             for k in 0..n - 1 {
-                let (a, b) = fr.pairs[k];
-                self.put(enc_ldp_stp(true, is_fpr(a), 2, hw(b), hw(a), 31, (cs - 16 * (k as u32 + 1)) as i32));
+                let (a, _) = fr.pairs[k];
+                let (lo, hi) = order(fr.pairs[k]);
+                self.put(enc_ldp_stp(true, is_fpr(a), 2, hw(lo), hw(hi), 31, (cs - 16 * (k as u32 + 1)) as i32));
             }
-            let (a, b) = fr.pairs[n - 1];
-            self.put(enc_ldp_stp(true, is_fpr(a), 1, hw(b), hw(a), 31, (16 + cs) as i32));
+            let (a, _) = fr.pairs[n - 1];
+            let (lo, hi) = order(fr.pairs[n - 1]);
+            self.put(enc_ldp_stp(true, is_fpr(a), 1, hw(lo), hw(hi), 31, (16 + cs) as i32));
         }
     }
 
@@ -1582,7 +1590,23 @@ impl Emitter<'_> {
                     }
                 }
             }
-            MInst::TlsAddr { target, elf: true, .. } => {
+            MInst::TlsAddr { target, model: TlsModel::WinTeb, .. } => {
+                // x16 = the thread's TLS array (TEB + 0x58), indexed by the
+                // module's `_tls_index`; the variable sits at its section
+                // offset in that block.
+                let index = RelocTarget::LibCall(forge_codegen::LibCall::WinTlsIndex);
+                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 16, 18, 0x58 / 8));
+                self.reloc(RelocKind::Arm64Page21, index, 0);
+                self.put(enc_adrp(17));
+                self.reloc(RelocKind::Arm64PageOff12, index, 0);
+                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::U32), 17, 17, 0));
+                self.put(enc_ldst_reg(ldst_base_load(LoadOp::X64), 16, 16, 17, 3, true));
+                self.reloc(RelocKind::Arm64SecRelHigh12A, target, 0);
+                self.put(enc_alu_imm12(AluOp::Add, Size::X, 0, 16, 0, true));
+                self.reloc(RelocKind::Arm64SecRelLow12A, target, 0);
+                self.put(enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 0, false));
+            }
+            MInst::TlsAddr { target, model: TlsModel::Desc, .. } => {
                 // ELF TLS descriptor call. The linker relaxes these four
                 // instructions to initial-exec or local-exec when it links
                 // an executable, so their shape (x0, then `blr`) is fixed.
@@ -1666,7 +1690,7 @@ impl Emitter<'_> {
                     self.code.extend_from_slice(&0u32.to_le_bytes());
                 }
             }
-            MInst::Trap { .. } => self.put(enc_brk(1)),
+            MInst::Trap { code } => self.put(enc_brk(if code >= forge_ir::TRAP_BRK_IMM { code } else { 1 })),
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len)?,
         }
         Ok(())

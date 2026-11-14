@@ -1491,6 +1491,25 @@ fn codegen_inline_asm<'tcx>(
         }
     }
     let code = code.to_ascii_lowercase();
+    // `brk #imm` that does not return (std's `__fastfail` on Windows on ARM
+    // is `brk 0xF003`): a trap carrying that immediate. Register inputs
+    // (the fast-fail code in x0) are not set up: the process dies with the
+    // same exception but an unspecified subcode.
+    if targets.is_empty()
+        && operands.iter().all(|op| matches!(op, InlineAsmOperand::In { .. }))
+        && fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        && let Some(imm) = code.strip_prefix("brk")
+    {
+        let imm = imm.trim_start_matches('#');
+        let value = match imm.strip_prefix("0x") {
+            Some(h) => u16::from_str_radix(h, 16).ok(),
+            None => imm.parse::<u16>().ok(),
+        };
+        if let Some(v) = value.filter(|&v| v >= forge_ir::TRAP_BRK_IMM) {
+            fx.bcx.trap(v);
+            return;
+        }
+    }
     match code.as_str() {
         "" | "nop" | "yield" => {}
         "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" => fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst),

@@ -310,6 +310,18 @@ pub enum AtomicOp {
     Swp,
 }
 
+/// How the address of a thread-local variable is computed.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum TlsModel {
+    /// Mach-O: call the variable's TLV descriptor.
+    Tlv,
+    /// ELF: TLS descriptor call (relaxed by the linker in executables).
+    Desc,
+    /// Windows: the module's TLS block from the TEB, plus the variable's
+    /// offset in the `.tls` section.
+    WinTeb,
+}
+
 /// Memory ordering suffix of LSE / CAS instructions.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Ordering {
@@ -574,7 +586,7 @@ pub enum MInst {
 
     SymbolAddr { rd: Reg, target: RelocTarget, offset: i64, got: bool },
     /// x0 = address of the thread-local `target` (Mach-O TLV call).
-    TlsAddr { target: RelocTarget, info: u32, elf: bool },
+    TlsAddr { target: RelocTarget, info: u32, model: TlsModel },
     /// rd = sp + offset of IR stack slot + off
     StackAddr { rd: Reg, slot: u32, off: i64 },
 
