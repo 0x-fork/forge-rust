@@ -150,7 +150,7 @@ fn run_seed(seed: u64, opt: forge::OptLevel) -> usize {
     c += "int main(void) {\n  setvbuf(stdout, NULL, _IONBF, 0);\n";
     for (ci, _) in &cases {
         c += &format!(
-            "  printf(\"C {ci}\\n\");\n  {{ pid_t p = fork(); if (p == 0) {{ counter = 0; case{ci}(); fflush(stdout); _exit(0); }} int st; waitpid(p, &st, 0); if (WIFSIGNALED(st)) printf(WTERMSIG(st) == SIGTRAP ? \"T\\n\" : \"CRASH %d\\n\", WTERMSIG(st)); }}\n"
+            "  printf(\"C {ci}\\n\");\n  {{ pid_t p = fork(); if (p == 0) {{ counter = 0; case{ci}(); fflush(stdout); _exit(0); }} int st; waitpid(p, &st, 0); if (WIFSIGNALED(st)) printf(WTERMSIG(st) == SIGTRAP || WTERMSIG(st) == SIGILL ? \"T\\n\" : \"CRASH %d\\n\", WTERMSIG(st)); }}\n"
         );
     }
     c += "  return 0;\n}\n";

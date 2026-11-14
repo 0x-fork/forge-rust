@@ -40,10 +40,76 @@ pub fn tmpdir() -> PathBuf {
     d
 }
 
+/// `FORGE_TEST_TRIPLE=x86_64-apple-darwin` runs the end-to-end tests for
+/// another target of this machine (x86-64 binaries run under Rosetta 2).
+pub fn test_triple_override() -> Option<String> {
+    std::env::var("FORGE_TEST_TRIPLE").ok().filter(|s| !s.is_empty())
+}
+
+/// Compile options for the test target.
+pub fn options() -> forge::CompileOptions {
+    let mut o = forge::CompileOptions::default();
+    if let Some(t) = test_triple_override() {
+        o.triple = t;
+    }
+    o
+}
+
+/// True when the tests run for the host target (codegen-quality tests that
+/// look for AArch64 mnemonics only make sense there).
+pub fn native() -> bool {
+    test_triple_override().is_none_or(|t| forge::Triple::parse(&t).is_ok_and(|t| t.arch == forge::Triple::host().arch))
+}
+
+/// Extra C compiler arguments selecting the test target.
+pub fn cc_target_args() -> Vec<String> {
+    match test_triple_override() {
+        Some(t) if t.starts_with("x86_64") && t.contains("apple") => vec!["-arch".into(), "x86_64".into()],
+        _ => vec![],
+    }
+}
+
+/// The NEON subset the C drivers use, on SSE (so the same drivers test the
+/// x86-64 backend).
+const X86_NEON_SHIM: &str = "#include <immintrin.h>
+typedef __m128i uint8x16_t;
+#define vld1q_u8(p) _mm_loadu_si128((const __m128i *)(p))
+#define vst1q_u8(p, v) _mm_storeu_si128((__m128i *)(p), (v))
+#define vaddq_u8(a, b) _mm_add_epi8((a), (b))
+#define vsubq_u8(a, b) _mm_sub_epi8((a), (b))
+#define veorq_u8(a, b) _mm_xor_si128((a), (b))
+#define vdupq_n_u8(x) _mm_set1_epi8((char)(x))
+";
+
+/// Adapts a C driver written for the host (AArch64) to the test target.
+fn port_c(src: &str) -> String {
+    if cc_target_args().is_empty() || !src.contains("#include <arm_neon.h>") {
+        return src.to_string();
+    }
+    let mut s = src.replace("#include <arm_neon.h>", X86_NEON_SHIM);
+    // The "clobber every vector register" macro.
+    if let Some(a) = s.find("#define CLOBBER_ALL_V() asm volatile(")
+        && let Some(len) = s[a..].find("\"memory\")")
+    {
+        let mut m = String::from("#define CLOBBER_ALL_V() asm volatile(");
+        let regs: Vec<String> = (0..16).map(|i| format!("xmm{i}")).collect();
+        for r in &regs {
+            m += &format!("\"pcmpeqd %%{r}, %%{r}\\n\" ");
+        }
+        m += ":::";
+        for r in &regs {
+            m += &format!(" \"{r}\",");
+        }
+        m += " \"memory\")";
+        s.replace_range(a..a + len + "\"memory\")".len(), &m);
+    }
+    s
+}
+
 pub fn compile_ir(ir: &str, opt: forge::OptLevel) -> Vec<u8> {
     let m = forge::ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("parse error: {e}\n{ir}"));
     forge::ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("verify error: {e}\n{ir}"));
-    let opts = forge::CompileOptions { triple: test_triple(), opt_level: opt, verify: true, threads: 1, ..Default::default() };
+    let opts = forge::CompileOptions { opt_level: opt, verify: true, threads: 1, ..options() };
     forge::compile_module(m, &opts).unwrap_or_else(|e| panic!("compile error: {e}"))
 }
 
@@ -70,9 +136,10 @@ fn run_lang(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &str) 
     let csrc = dir.join(format!("{tag}.{ext}"));
     let exe = dir.join(format!("{tag}.exe"));
     std::fs::write(&obj, compile_ir(ir, opt)).unwrap();
-    std::fs::write(&csrc, c_src).unwrap();
+    std::fs::write(&csrc, port_c(c_src)).unwrap();
     let mut cc = if ext == "c" { env_command("FORGE_TEST_CC", "cc") } else { env_command("FORGE_TEST_CXX", "c++") };
     let out = cc
+        .args(cc_target_args())
         .args(["-O1", "-w", "-o"])
         .arg(&exe)
         .arg(&csrc)
@@ -80,7 +147,7 @@ fn run_lang(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &str) 
         .output()
         .expect("running cc");
     if !out.status.success() {
-        panic!("link failed for {name}:\n{}\n{}", String::from_utf8_lossy(&out.stderr), disasm(&obj));
+        panic!("link failed for {name}:\n{}\n{}", String::from_utf8_lossy(&out.stderr), disasm_any(&obj));
     }
     let res = match std::env::var("FORGE_TEST_RUNNER") {
         Ok(_) => env_command("FORGE_TEST_RUNNER", "env").arg(&exe).output(),
@@ -93,7 +160,7 @@ fn run_lang(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &str) 
             res.status,
             String::from_utf8_lossy(&res.stdout),
             String::from_utf8_lossy(&res.stderr),
-            disasm(&obj)
+            disasm_any(&obj)
         );
     }
     let _ = std::fs::remove_file(&exe);
@@ -106,7 +173,14 @@ pub fn objdump() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+/// Disassembly for codegen-quality assertions: empty (nothing to check)
+/// when there is no disassembler or the tests run for another target.
 pub fn disasm(obj: &std::path::Path) -> String {
+    if native() { disasm_any(obj) } else { String::new() }
+}
+
+/// Disassembly for failure messages.
+pub fn disasm_any(obj: &std::path::Path) -> String {
     match objdump() {
         Some(od) => Command::new(od)
             .args(["-d", "-r", "--no-show-raw-insn"])

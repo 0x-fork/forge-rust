@@ -104,6 +104,18 @@ pub enum RelocKind {
     Arm64SecRelLow12A,
     /// Absolute 64-bit address.
     Abs64,
+    /// x86-64 `call`/`jmp` rel32 (through the PLT / a stub when needed).
+    /// For the x86-64 kinds, `offset` is the position of the 32-bit field,
+    /// which ends the instruction; `addend` is the symbol addend only (the
+    /// object writer accounts for the 4-byte PC bias).
+    X86CallPc32,
+    /// x86-64 RIP-relative reference to the symbol (`lea`/`mov`).
+    X86PcRel32,
+    /// x86-64 RIP-relative load of the symbol's GOT entry (`mov r, [rip+got]`).
+    X86GotPcRel32,
+    /// x86-64 RIP-relative load of a thread-local variable descriptor
+    /// (Mach-O TLV).
+    X86TlvPcRel32,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]

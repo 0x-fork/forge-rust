@@ -12,6 +12,7 @@ forge-ir = { path = "crates/forge-ir" }
 forge-opt = { path = "crates/forge-opt" }
 forge-codegen = { path = "crates/forge-codegen" }
 forge-aarch64 = { path = "crates/forge-aarch64" }
+forge-x86_64 = { path = "crates/forge-x86_64" }
 forge-object = { path = "crates/forge-object" }
 forge = { path = "crates/forge" }
 object = { version = "0.37", default-features = false, features = ["std", "write", "macho", "elf", "coff"] }

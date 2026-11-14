@@ -20,20 +20,30 @@ fn scope_of(l: Linkage) -> (SymbolScope, bool) {
     }
 }
 
+/// Mach-O relocation type of an x86-64 relocation kind.
+fn x86_reloc_type(kind: RelocKind) -> Option<u8> {
+    Some(match kind {
+        RelocKind::X86CallPc32 => macho::X86_64_RELOC_BRANCH,
+        RelocKind::X86PcRel32 => macho::X86_64_RELOC_SIGNED,
+        RelocKind::X86GotPcRel32 => macho::X86_64_RELOC_GOT_LOAD,
+        RelocKind::X86TlvPcRel32 => macho::X86_64_RELOC_TLV,
+        _ => return None,
+    })
+}
+
 pub(crate) fn write(
     triple: &Triple,
     decls: &ModuleDecls,
     funcs: &[(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
-    if triple.arch != Arch::Aarch64 {
-        return Err(ObjectError(format!("Mach-O for {:?} is not supported yet", triple.arch)));
-    }
-    let mut obj = Object::new(BinaryFormat::MachO, Architecture::Aarch64, Endianness::Little);
+    let x86 = triple.arch == Arch::X86_64;
+    let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let mut obj = Object::new(BinaryFormat::MachO, arch, Endianness::Little);
     obj.set_subsections_via_symbols();
     let mut bv = MachOBuildVersion::default();
     bv.platform = macho::PLATFORM_MACOS;
-    let (maj, min, patch) = triple.os_version.unwrap_or((11, 0, 0));
+    let (maj, min, patch) = triple.os_version.unwrap_or(if x86 { (10, 12, 0) } else { (11, 0, 0) });
     bv.minos = ((maj as u32) << 16) | ((min as u32) << 8) | patch as u32;
     bv.sdk = bv.minos;
     obj.set_macho_build_version(bv);
@@ -149,6 +159,21 @@ pub(crate) fn write(
         let base = func_off[k].0;
         for r in &cf.relocs {
             let symbol = sym_for(&mut obj, r.target);
+            if let Some(r_type) = x86_reloc_type(r.kind) {
+                // RIP-relative 32-bit field ending the instruction: the
+                // addend is relative to the end of the field.
+                obj.add_relocation(
+                    text,
+                    Relocation {
+                        offset: base + r.offset as u64,
+                        symbol,
+                        addend: r.addend - 4,
+                        flags: RelocationFlags::MachO { r_type, r_pcrel: true, r_length: 2 },
+                    },
+                )
+                .map_err(|e| ObjectError(e.to_string()))?;
+                continue;
+            }
             let (r_type, r_pcrel) = match r.kind {
                 RelocKind::Arm64Call26 => (macho::ARM64_RELOC_BRANCH26, true),
                 RelocKind::Arm64Page21 => (macho::ARM64_RELOC_PAGE21, true),
@@ -158,7 +183,7 @@ pub(crate) fn write(
                 RelocKind::Arm64TlvPage21 => (macho::ARM64_RELOC_TLVP_LOAD_PAGE21, true),
                 RelocKind::Arm64TlvPageOff12 => (macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false),
                 RelocKind::Abs64 => (macho::ARM64_RELOC_UNSIGNED, false),
-                k => return Err(ObjectError(format!("relocation {k:?} has no Mach-O form"))),
+                k => return Err(ObjectError(format!("relocation {k:?} in an arm64 object"))),
             };
             let r_length = if r.kind == RelocKind::Abs64 { 3 } else { 2 };
             if r.addend != 0

@@ -583,7 +583,7 @@ block2:
 #include <unistd.h>
 int64_t maybe_trap(int64_t);
 static void on_trap(int s) { (void)s; printf("trapped\n"); fflush(stdout); _exit(0); }
-int main(void) { signal(SIGTRAP, on_trap); printf("%lld\n", maybe_trap(5)); fflush(stdout); maybe_trap(0); printf("not reached\n"); return 1; }
+int main(void) { signal(SIGTRAP, on_trap); signal(SIGILL, on_trap); printf("%lld\n", maybe_trap(5)); fflush(stdout); maybe_trap(0); printf("not reached\n"); return 1; }
 "#;
     assert_eq!(common::run("trap", ir, c), "5\ntrapped\n");
 }

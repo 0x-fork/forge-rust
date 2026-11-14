@@ -732,6 +732,9 @@ fn vec_loops_calls_pressure() {
 /// min/max also ignore signaling NaNs: the C side quiets operands first.)
 #[test]
 fn vec_vs_clang_neon() {
+    if !common::native() {
+        return; // compares with NEON intrinsics
+    }
     require_cc!();
     // (IR body computing r from a, b; C expression over a, b; float lanes)
     let cases: &[(&str, &str, u8)] = &[

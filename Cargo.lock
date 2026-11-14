@@ -39,6 +39,7 @@ dependencies = [
  "forge-ir",
  "forge-object",
  "forge-opt",
+ "forge-x86_64",
  "object",
 ]
 
@@ -103,6 +104,16 @@ name = "forge-tool"
 version = "0.1.0"
 dependencies = [
  "forge",
+]
+
+[[package]]
+name = "forge-x86_64"
+version = "0.1.0"
+dependencies = [
+ "forge-codegen",
+ "forge-ir",
+ "rustc-hash",
+ "smallvec",
 ]
 
 [[package]]

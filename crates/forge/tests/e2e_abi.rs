@@ -427,6 +427,9 @@ int main(void) {
         assert_eq!(out, "50000005000000 25533221 30 42 255\n", "{opt:?}");
     }
     let dis = common::disasm_ir(ir);
+    if dis.is_empty() {
+        return; // no disassembler, or not the host target
+    }
     let body = |name: &str| {
         // Mach-O symbols carry a `_` prefix, ELF symbols do not.
         let at = dis.find(&format!("<_{name}>:")).or_else(|| dis.find(&format!("<{name}>:")));
