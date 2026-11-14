@@ -751,6 +751,31 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     // Patterns on the defining instructions.
     let da = c.def(a);
     let db = c.def(b);
+    // Fields of one word put back together: `x & k1 | x & k2` is
+    // `x & (k1 | k2)`, also with another field in between (`x & k1 |
+    // (y | x & k2)`: a word of bitfields rebuilt with one field replaced).
+    if op == Bor {
+        for (p, q) in [(a, b), (b, a)] {
+            let Some(InstData::Binary { op: Band, args: [x, k1] }) = c.def(p) else { continue };
+            let Some(k1) = c.ic(k1) else { continue };
+            let x = c.f.resolve(x);
+            let same_word = |c: &Cx, v: Value| match c.def(v) {
+                Some(InstData::Binary { op: Band, args: [x2, k2] }) if c.f.resolve(x2) == x => c.ic(k2),
+                _ => None,
+            };
+            if let Some(k2) = same_word(c, q) {
+                return c.konst(ty, k1 | k2).map_or(Act::Keep, |kv| Act::Rewrite(InstData::Binary { op: Band, args: [x, kv] }));
+            }
+            let Some(InstData::Binary { op: Bor, args: [r, s] }) = c.def(q) else { continue };
+            for (m, y) in [(r, s), (s, r)] {
+                if let Some(k2) = same_word(c, m) {
+                    let Some(kv) = c.konst(ty, k1 | k2) else { return Act::Keep };
+                    let masked = c.bin(Band, x, kv);
+                    return Act::Rewrite(InstData::Binary { op: Bor, args: [y, masked] });
+                }
+            }
+        }
+    }
     // The low bits of a slot address follow from the slot's alignment
     // (`fmt::Arguments` tags the low bit of the pointer to its pieces).
     if op == Band
@@ -1632,6 +1657,36 @@ fn band_of_compares(c: &mut Cx, a: Value, b: Value) -> Option<Act> {
     None
 }
 
+/// `v` is nonzero exactly when bit `k` of `x` is set: `x & (1 << k)`,
+/// `(x >> s) & (1 << j)` (k = s + j), or such a 0/1 value compared with 1
+/// (or anything of the kind compared with 0).
+fn tested_bit(c: &Cx, v: Value) -> Option<(Value, u32)> {
+    let mut t = v;
+    if let Some(InstData::Icmp { cc, args: [p, q] }) = c.def(t) {
+        let (p, q) = if c.ic(p).is_some() { (q, p) } else { (p, q) };
+        let k = c.ic(q)?;
+        match cc {
+            IntCC::Eq if k == 1 && umax_of(c.f, p, 0) <= 1 => t = p,
+            IntCC::Ne if k == 0 => t = p,
+            _ => return None,
+        }
+    }
+    let InstData::Binary { op: BinaryOp::Band, args: [u, m] } = c.def(t)? else { return None };
+    let (u, m) = if c.ic(u).is_some() { (m, u) } else { (u, m) };
+    let m = c.ic(m)?;
+    if !m.is_power_of_two() {
+        return None;
+    }
+    let bit = m.trailing_zeros();
+    if let Some(InstData::Binary { op: BinaryOp::Ushr, args: [x, s] }) = c.def(u)
+        && let Some(s) = c.ic(s)
+        && s + (bit as u128) < c.ty(x).bits() as u128
+    {
+        return Some((c.f.resolve(x), bit + s as u32));
+    }
+    Some((c.f.resolve(u), bit))
+}
+
 fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     let ty = c.ty(a);
     if let Some(k) = c.ic(cond) {
@@ -1649,6 +1704,18 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
             return Act::Rewrite(InstData::Select { cond: arg, args: [a, b] });
         }
         _ => {}
+    }
+    // One bit kept in place: `(x >> k & 1) == 1 ? 1 << k : 0` is
+    // `x & (1 << k)` (a flag copied from one word of bitfields to another).
+    if ty.is_int()
+        && c.ic(b) == Some(0)
+        && let Some(m) = c.ic(a)
+        && m.is_power_of_two()
+        && let Some((x, k)) = tested_bit(c, cond)
+        && c.ty(x) == ty
+        && m == 1u128 << k
+    {
+        return Act::Rewrite(InstData::Binary { op: BinaryOp::Band, args: [x, a] });
     }
     if ty.is_int() && is_bool(c.f, cond) {
         match (c.ic(a), c.ic(b)) {

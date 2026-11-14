@@ -3433,6 +3433,52 @@ block3:
 }
 
 #[test]
+fn bitfield_words_are_rebuilt_with_one_mask() {
+    // Transition::set_state_id: new(self.match_wins(), sid, self.epsilons())
+    // keeps bit 42 (through a bool) and the low 42 bits, and replaces the
+    // 21 bits above: x & (2^43 - 1) | sid << 43.
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 42
+  v3 = ushr v0, v2
+  v4 = iconst.i64 1
+  v5 = band v3, v4
+  v6 = icmp eq v5, v4
+  v7 = iconst.i64 4398046511104
+  v8 = iconst.i64 0
+  v9 = select v6, v7, v8
+  v10 = iconst.i64 4398046511103
+  v11 = band v0, v10
+  v12 = iconst.i64 43
+  v13 = ishl v1, v12
+  v14 = bor v13, v9
+  v15 = bor v11, v14
+  return v15
+}
+"#;
+    let mut runs = Vec::new();
+    for x in [0i64, -1, 1 << 42, (1 << 42) - 1, 0x1234_5678_9abc_def0, !(1 << 42), 1 << 43] {
+        for y in [0i64, 5, 0x1f_ffff] {
+            runs.push(("f", vec![Val::i64(x), Val::i64(y)]));
+        }
+    }
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "select");
+    assert_not(&t, "ushr");
+    assert_eq!(count(&t, "band"), 1, "{t}");
+    assert_has(&t, "iconst.i64 8796093022207");
+    // Another bit than the one tested, or another word: not a mask.
+    for (from, to) in [("v2 = iconst.i64 42", "v2 = iconst.i64 41"), ("v3 = ushr v0, v2", "v3 = ushr v1, v2")] {
+        let other = src.replace(from, to);
+        assert_ne!(other, src);
+        let m = opt(&other, OptLevel::O2, &runs);
+        assert_not(&text(&m, "f"), "iconst.i64 8796093022207");
+    }
+}
+
+#[test]
 fn constants_sink_to_their_rare_uses() {
     use forge_interp::Val;
     let src = r#"
