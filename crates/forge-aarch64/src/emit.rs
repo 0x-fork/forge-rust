@@ -590,7 +590,7 @@ fn emit_body(
 ) -> R<()> {
     em.prologue();
     let edits = &ra.edits;
-    let mut ek = 0usize;
+    let mut ek;
     let nb = lc.mblocks.len();
     // Emitted (non-forwarded) blocks in order.
     live.clear();
@@ -599,7 +599,7 @@ fn emit_body(
     // Branch predecessors of each block (after forwarding): a block entered
     // only from the block emitted before it starts with that block's flags.
     let mut npreds = vec![0u32; lc.num_mblock_ids as usize];
-    let mut targets_of = |mb: &crate::lower::MBlock, out: &mut Vec<u32>| {
+    let targets_of = |mb: &crate::lower::MBlock, out: &mut Vec<u32>| {
         out.clear();
         for i in mb.start..mb.end {
             match lc.insts[i as usize] {

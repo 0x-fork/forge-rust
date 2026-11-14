@@ -44,6 +44,14 @@ pub fn inline_cost(f: &Function) -> usize {
 }
 
 struct ModInfo {
+    /// SCC id per function in the full call graph (before cutting cycles):
+    /// members of one recursive family are inlined into each other only
+    /// inside loops.
+    family: Vec<u32>,
+    family_size: Vec<u32>,
+    /// Members of a recursive family entered from outside it (called from
+    /// another SCC, non-local, or address-taken).
+    entry_member: BitSet,
     /// SCC id per function after breaking recursive cycles at their heads
     /// (see `break_cycles`): calls between different ids may be inlined.
     scc: Vec<u32>,
@@ -133,36 +141,64 @@ fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
 fn break_cycles(
     nf: usize,
     succ: Vec<Vec<FuncId>>,
-    decls: &ModuleDecls,
-    addr_taken: &BitSet,
+    sizes: &[usize],
 ) -> (Vec<u32>, BitSet, Vec<Vec<FuncId>>) {
-    let scc = sccs(nf, &succ);
-    let mut size = vec![0u32; nf];
-    for &c in &scc {
-        size[c as usize] += 1;
-    }
     let mut head = BitSet::new(nf);
-    if !size.iter().any(|&n| n > 1) {
-        return (scc, head, succ);
-    }
-    for f in 0..nf {
-        let in_cycle = size[scc[f] as usize] > 1;
-        if in_cycle && (decls.funcs[f].linkage != Linkage::Local || addr_taken.contains(f)) {
-            head.insert(f);
+    let mut cur = succ;
+    // Members of a cycle larger than SMALL are cut (calls to them from
+    // inside the cycle are never inlined); cycles left among small members
+    // are cut at their largest one, until the graph is acyclic. The small
+    // members of a recursive family (`drop_glue<TokenTree>` inside
+    // `TokenStream::drop`) stay inlinable; inlining the big ones into each
+    // other costs compile time for little.
+    const SMALL: usize = 40;
+    {
+        let scc = sccs(nf, &cur);
+        let mut count = vec![0u32; nf];
+        for &c in &scc {
+            count[c as usize] += 1;
         }
-        for &g in &succ[f] {
-            if scc[g.index()] != scc[f] && size[scc[g.index()] as usize] > 1 {
-                head.insert(g.index());
+        let big: Vec<bool> = (0..nf).map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL).collect();
+        for f in 0..nf {
+            if big[f] {
+                head.insert(f);
+            }
+        }
+        for f in 0..nf {
+            cur[f].retain(|g| !(big[g.index()] && scc[g.index()] == scc[f]));
+        }
+    }
+    for _ in 0..64 {
+        let scc = sccs(nf, &cur);
+        let mut count = vec![0u32; nf];
+        for &c in &scc {
+            count[c as usize] += 1;
+        }
+        if !count.iter().any(|&n| n > 1) {
+            return (scc, head, cur);
+        }
+        let mut pick: Vec<Option<usize>> = vec![None; nf];
+        for f in 0..nf {
+            let c = scc[f] as usize;
+            if count[c] < 2 {
+                continue;
+            }
+            if pick[c].is_none_or(|g| sizes[f] > sizes[g] || (sizes[f] == sizes[g] && f < g)) {
+                pick[c] = Some(f);
+            }
+        }
+        for g in pick.into_iter().flatten() {
+            head.insert(g);
+            let c = scc[g];
+            for f in 0..nf {
+                if scc[f] == c {
+                    cur[f].retain(|x| x.index() != g);
+                }
             }
         }
     }
-    let succ2: Vec<Vec<FuncId>> = succ
-        .iter()
-        .enumerate()
-        .map(|(f, gs)| gs.iter().copied().filter(|g| !(scc[g.index()] == scc[f] && head.contains(g.index()))).collect())
-        .collect();
-    let scc2 = sccs(nf, &succ2);
-    (scc2, head, succ2)
+    let scc = sccs(nf, &cur);
+    (scc, head, cur)
 }
 
 /// Tarjan's SCC algorithm (iterative). Returns the SCC id of each node.
@@ -251,8 +287,26 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
             }
         }
     }
-    let (scc, head, succ) = break_cycles(nf, succ, decls, &addr_taken);
-    let info = ModInfo { scc, head, call_sites, addr_taken };
+    let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_ref().map_or(0, |b| b.layout.iter().map(|&x| b.block_insts(x).len()).sum())).collect();
+    let family = sccs(nf, &succ);
+    let mut family_size = vec![0u32; nf];
+    for &c in &family {
+        family_size[c as usize] += 1;
+    }
+    let mut entry_member = BitSet::new(nf);
+    for f in 0..nf {
+        let in_cycle = family_size[family[f] as usize] > 1;
+        if in_cycle && (decls.funcs[f].linkage != Linkage::Local || addr_taken.contains(f)) {
+            entry_member.insert(f);
+        }
+        for &g in &succ[f] {
+            if family[g.index()] != family[f] && family_size[family[g.index()] as usize] > 1 {
+                entry_member.insert(g.index());
+            }
+        }
+    }
+    let (scc, head, succ) = break_cycles(nf, succ, &sizes);
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -430,6 +484,10 @@ fn should_inline(
     nconst_args: usize,
 ) -> Option<(usize, bool)> {
     if callee == caller || info.head.contains(callee.index()) || info.scc[callee.index()] == info.scc[caller.index()] {
+        return None;
+    }
+    let fam = info.family[callee.index()];
+    if fam == info.family[caller.index()] && info.family_size[fam as usize] > 1 && loop_depth == 0 && info.entry_member.contains(callee.index()) {
         return None;
     }
     let d = decls.func(callee);
