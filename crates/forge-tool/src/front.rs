@@ -337,11 +337,9 @@ pub fn cargo(args: &[String]) -> i32 {
     let kind = parsed.subcommand.as_deref().map_or(Kind::Plain, kind_of);
     if kind == Kind::Plain {
         // Nothing to accelerate: this is exactly `cargo <args>`.
-        let mut cmd = Command::new(proxy("cargo"));
-        if let Some(t) = &parsed.toolchain {
-            cmd.arg(format!("+{t}"));
-        }
-        return finish(cmd.args(&parsed.cargo).status());
+        // (With every argument as given: `--llvm` may mean something to a
+        // third-party subcommand.)
+        return finish(Command::new(proxy("cargo")).args(args).status());
     }
     let note = |msg: &str| {
         if !parsed.quiet {
@@ -409,8 +407,8 @@ pub fn cargo(args: &[String]) -> i32 {
         }
     }
     // rustc's parallel frontend (nightly). Measured on cold release builds:
-    // 21-31% less wall time for 9-24% more CPU with 4 threads; 8 threads buy
-    // nothing more on the bigger project. rustc takes the extra threads
+    // 19-26% less wall time for 13-24% more CPU with 4 threads; 8 threads
+    // buy nothing more on the bigger project. rustc takes the extra threads
     // from cargo's jobserver, so the machine is not oversubscribed.
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = std::env::var("FORGE_THREADS").unwrap_or_else(|_| if cores >= 4 { "4".into() } else { "1".into() });

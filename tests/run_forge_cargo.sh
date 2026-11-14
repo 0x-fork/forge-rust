@@ -9,7 +9,7 @@
 
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-FORGE=${1:-$ROOT/target/release/forge}
+FORGE=${1:-$ROOT/target-plugin/release/forge}
 export FORGE_BACKEND=${2:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 CARGO="$HOME/.cargo/bin/cargo +nightly"
 T=$(mktemp -d "${TMPDIR:-/tmp}/forge-cargo-test.XXXXXX")

@@ -28,6 +28,198 @@ inside the compiler). Debug knobs: `FORGE_DUMP_IR=1` (+ `FORGE_DUMP_FILTER`),
 (limits `FORGE_PRINT_AFTER`), `FORGE_NO_CRATE_OPT=1` (optimize each CGU
 alone), `FORGE_NO_TAIL_CALLS=1`, `FORGE_INLINE_THRESHOLD=<n>`.
 
+## `forge`: cargo, faster, with a shared build store
+
+`forge` takes cargo's command line and runs the real cargo, so workspaces,
+`-p`, features, profiles, build scripts, proc-macros and lockfiles behave
+exactly as they do with cargo. What it adds:
+
+* **the Forge backend** for the code that ships;
+* **a shared store** (`~/.forge/store`), like pnpm's: a crate compiled once
+  is cloned into every project that needs the same build of it, instead of
+  being compiled and stored again in each `target/`;
+* **rustc's parallel frontend** (`-Zthreads=4`).
+
+```sh
+~/.cargo/bin/cargo +nightly build --release -p rustc_codegen_forge -p forge-tool
+target/release/forge setup        # plugin + forge -> ~/.forge; then add ~/.forge/bin to PATH
+
+forge build --release             # in any Rust project, instead of cargo
+forge run / test / check / clippy / doc / install / bench ...
+forge store status                # size, units, space saved
+forge store gc [--older-than DAYS] [--max-size 5G] [--all]
+forge du                          # what ./target really costs on disk
+```
+
+`forge`'s own flags: `--llvm` (compile with LLVM), `--unwind` (keep
+`panic=unwind`, which implies LLVM), `--no-store`. Environment: `FORGE_STORE`
+(store location), `FORGE_HOME` (default `~/.forge`), `FORGE_BACKEND` (path
+of the plugin), `FORGE_THREADS` (`1` turns the parallel frontend off),
+`FORGE_VERBOSE=1` (one line per rustc invocation: hit or miss, and why a unit
+was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key).
+
+| cargo command | what `forge` does |
+|---|---|
+| `build`, `run`, `rustc`, `install` | Forge backend + store + parallel frontend |
+| `test`, `bench` | LLVM (test harnesses unwind) + store + parallel frontend |
+| `check`, `clippy`, `doc`, `rustdoc`, `fix`, `package`, `publish` | store + parallel frontend (no target code is generated; what rustdoc and clippy do themselves is not cached) |
+| everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, aliases, third-party `cargo-*` ... | `cargo <args>`, unchanged |
+
+Every flag goes to cargo as given; `forge +toolchain ...` works like cargo's.
+The commands that compile use the nightly toolchain (the plugin needs it)
+unless `+toolchain` says otherwise.
+
+**Panics.** The Forge backend cannot unwind yet, and cargo's default is
+`panic = "unwind"`. If the profile being built does not set
+`panic = "abort"`, `forge build`/`run`/`install` build it with `panic=abort`
+and say so on every run: a panic then ends the process and `catch_unwind`
+cannot recover. `--unwind` keeps cargo's behaviour and compiles with LLVM.
+Tests always unwind, so `forge test` compiles with LLVM (and says so).
+
+**When LLVM is used instead**, with a one-line reason: `--llvm`, `--unwind`,
+tests, a toolchain that is not nightly, a target other than
+`aarch64-apple-darwin`, no plugin (or one built for another rustc). Per
+crate: proc-macros, build scripts and their dependencies (they run inside
+the compiler and unwind), and any crate the backend cannot compile yet
+(today: e.g. `crc32fast`, which uses CRC32 instructions). In that case
+the first attempt fails, `forge` records it in the store and runs cargo
+again with LLVM for that crate; later builds go straight to LLVM.
+
+### Design
+
+`forge` is cargo's `RUSTC_WRAPPER` (like sccache): cargo keeps doing
+dependency resolution, scheduling, fingerprints and build scripts, and each
+rustc invocation goes through `forge`, which chooses the backend, looks the
+unit up in the store, and otherwise runs rustc and stores what it wrote.
+The alternatives were a `CARGO_TARGET_DIR` shared by all projects (cargo
+locks it, so two projects cannot build at once, and binaries of the same
+name overwrite each other) and a scheduler of our own on cargo's unit graph
+(most control, but it would have to reimplement cargo to stay compatible).
+The wrapper is the only one that keeps every cargo feature working by
+construction, and it sees each unit, which is what allows choosing the
+backend per crate.
+
+**The key** of a unit is a SHA-256 over everything that determines rustc's
+output:
+
+* rustc (`rustc -vV` and its path), the plugin's content hash, and whether
+  this unit uses it;
+* every argument: crate name, source path (registry crates: name and
+  version), edition, crate type, `--cfg` (features), opt level, debug info,
+  panic strategy, target, cargo's `-C metadata`, RUSTFLAGS;
+* the environment cargo sets for the crate (`CARGO_PKG_*`,
+  `CARGO_MANIFEST_DIR`, ...), the SDK variables the linker reads, and the
+  plugin's `FORGE_*` knobs;
+* the working directory, so a path crate is tied to where it lives: two
+  checkouts never share a workspace crate because it has the same name;
+* the build script's `OUT_DIR` by content, and what the script printed;
+* files named by codegen flags (linker scripts, PGO profiles);
+* the identity of each `--extern`;
+* the hash of every source file rustc read and every `env!` variable it
+  looked up. These are only known after a compilation (from its dep-info),
+  so each stored unit keeps the list, and a lookup re-hashes those files.
+
+Next to each output file, the wrapper leaves an id: the hash of the unit's
+key and of the file's content. Dependents hash that id, so a key covers
+the whole dependency graph below it, object code included; that is what
+makes it sound to store linked artifacts (binaries, proc-macro dylibs). A
+dependency that was not built through `forge`, or was modified since, has
+no valid id: it is hashed by content, and nothing linking against it is
+stored.
+
+Not stored at all: incremental compilations (dev builds of workspace
+crates), and any output that embeds the project's target directory (a
+binary with debug info, a workspace crate including generated code). They
+are simply compiled, as with cargo. Paths inside the target directory are
+replaced by placeholders in keys, dep-info and diagnostics, and the
+`OUT_DIR` of dependencies is remapped (`--remap-path-prefix`), which is what
+lets a registry crate with a build script be shared between projects.
+
+**The store** holds one file per distinct content (`blobs/<sha256>`) and
+one manifest per unit. Files enter and leave it with APFS `clonefile`:
+`target/` and the store share disk blocks, copy-on-write, so neither can
+corrupt the other and a hit costs no disk space. On other filesystems, or
+across volumes, it degrades to a copy. `forge store gc` drops units not
+used for 30 days (or the least recently used ones above `--max-size`) and
+then the files no unit refers to. A missing or truncated file is a miss,
+never an error.
+
+### Numbers
+
+`bench/forge_cargo.py`, Apple M4 Pro (14 cores), `/usr/bin/time -p`, minimum
+of 5 interleaved runs on a busy machine (load average ~30; expect ±10%).
+`cargo` is `cargo +nightly build --release`; CPU is user+sys of cargo and
+every rustc.
+
+| `--release` build | cargo: wall / CPU | forge: wall / CPU | forge vs cargo |
+|---|---:|---:|---:|
+| `syn` (bench/compile/synbench), cold, empty store | 3.94 s / 13.49 s | 1.83 s / 4.59 s | **2.15× / 2.94×** |
+| `regex` + `serde_json` (bench/realworld), cold, empty store | 3.03 s / 19.85 s | 1.95 s / 12.46 s | **1.55× / 1.59×** |
+| bench/realworld copied to another directory, built after the first | 3.03 s / 20.20 s | 0.39 s / 0.71 s | **7.8× / 28×** |
+| no-op rebuild (either project) | 0.03 s / 0.02 s | 0.02 s / 0.02 s | same |
+
+In the second project 22 of 23 units come from the store; only the
+project's own crate is compiled. Where the cold-build gain comes from:
+
+| cold build, wall / CPU | synbench | realworld |
+|---|---:|---:|
+| cargo | 3.94 s / 13.49 s | 3.03 s / 19.85 s |
+| `forge --llvm` (store + parallel frontend, LLVM backend) | 3.59 s / 13.82 s | 2.91 s / 23.03 s |
+| `FORGE_THREADS=1 forge` (store + Forge backend) | 2.48 s / 4.06 s | 2.42 s / 10.01 s |
+| `forge --no-store` (Forge backend + parallel frontend) | 1.93 s / 4.70 s | 1.94 s / 12.51 s |
+| `forge` | 1.83 s / 4.59 s | 1.95 s / 12.46 s |
+
+The backend is most of it. The parallel frontend trades CPU for wall time
+(−19–26% wall, +13–24% CPU on top of the Forge backend). Filling the store
+(hashing and cloning every output) is within the noise. Also measured and
+not adopted: `lld` instead of Apple's linker (recompiling and relinking
+the final crate: 0.23 s with either for realworld, 0.28 s vs 0.27 s for
+synbench: no gain). `split-debuginfo=unpacked` is
+already cargo's default for dev builds on macOS.
+
+The programs print the same output as cargo's builds. Their run time
+(cycles, minimum of 7): `syn` parsing and printing this repository's
+sources 601 M vs 753 M for LLVM (**1.25× faster**); the `regex` +
+`serde_json` program 46 M vs 37 M (0.82×: a 10 ms run).
+
+Disk, for bench/realworld built in 6 directories:
+
+| | cargo | forge |
+|---|---:|---:|
+| 6 `target/` directories | 226.8 MB | 5.6 MB of their own (0.93 MB each) |
+| store | – | 39.9 MB |
+| **total** | **226.8 MB** | **45.5 MB (5.0× less)** |
+
+Each further project costs 37.8 MB with cargo and 0.93 MB with forge. `du`
+cannot see this (it reports 42 MB per `target/`: clones look like copies);
+`forge du` asks APFS how many bytes each file owns exclusively.
+
+`tests/run_forge_cargo.sh` checks, end to end (57 checks): same program
+output as cargo's build; no stale hit after changing a source file, an
+`include_str!` file, an `env!` variable, a build script's output, a
+feature or a proc-macro, and a store hit after changing each back;
+hits across projects for registry crates but not for a copied workspace;
+`test`, `bench`, `--example`, custom profiles, `install`, `doc`, `clippy`,
+`fmt`, `metadata`; the panic notice, `--unwind`, `--llvm`; the LLVM
+fallback for a crate the backend cannot compile; a store with files
+missing; `gc`.
+
+### Limits
+
+* Like cargo's own fingerprints, the key cannot see what a proc-macro or a
+  build script reads without declaring it (files, the network, the clock).
+  Unlike cargo, the store outlives `cargo clean`.
+* The system linker, the SDK and system libraries are identified by path
+  and by the SDK variables, not by content.
+* Build scripts are compiled once and shared, but run again in each
+  project (a `-sys` crate still compiles its C code per project).
+* Workspace crates are not shared between checkouts, and their dev builds
+  (incremental) are not stored.
+* `forge` builds with nightly even if the project pins another toolchain
+  (`forge +stable build` uses it, with LLVM).
+* The parallel frontend is a nightly feature; `FORGE_THREADS=1` turns it
+  off.
+
 ## Results (Apple M4 Pro, CPU time, vs LLVM from the same nightly)
 
 Measured on a busy machine (load average 40–70), so numbers are CPU time
@@ -135,6 +327,8 @@ bench/run.py --dir tests/rust     # correctness programs
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
 bench/compile.py                  # syn, dev + release, both backends
 bench/compile.py --crate bench/realworld --run-args
+tests/run_forge_cargo.sh target/release/forge target/release/librustc_codegen_forge.dylib   # forge as cargo, end to end
+bench/forge_cargo.py --forge target/release/forge --plugin target/release/librustc_codegen_forge.dylib
 CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo +nightly test --release \
   -p forge-ir -p forge-opt -p forge-interp -p forge-codegen -p forge-aarch64 -p forge-object -p forge
 ```
