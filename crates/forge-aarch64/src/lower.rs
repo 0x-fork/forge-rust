@@ -337,8 +337,10 @@ impl<'a> Lower<'a> {
 
     /// Loop-invariant constant hoisting (forge-opt leaves constants in
     /// place): every constant defined inside a loop is materialized at the
-    /// end of the outermost enclosing loop's preheader (the immediate
-    /// dominator of its header). Under register pressure the allocator
+    /// end of the preheader (the immediate dominator of the header) of the
+    /// outermost enclosing loop without calls; constants of loops with
+    /// calls stay in place (`FORGE_HOIST_OUTERMOST=1`: always the outermost
+    /// loop, the old rule). Under register pressure the allocator
     /// rematerializes spilled constants at their uses.
     fn plan_constant_hoisting(&mut self) {
         let f = self.f;
@@ -356,9 +358,31 @@ impl<'a> Lower<'a> {
         if li.loops.is_empty() {
             return;
         }
+        // Loops containing a call: a constant hoisted above one lives across
+        // the call (callee-saved register or rematerialized in the loop).
+        let has_call: Vec<bool> = li
+            .loops
+            .iter()
+            .map(|lp| {
+                lp.blocks.iter().any(|&b| {
+                    f.block_insts(b).iter().any(|&i| match f.inst(i) {
+                        InstData::Call { .. } | InstData::CallIndirect { .. } => true,
+                        InstData::MemOp { args, .. } => f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. })),
+                        _ => false,
+                    })
+                })
+            })
+            .collect();
+        let call_aware = std::env::var_os("FORGE_HOIST_OUTERMOST").is_none();
         for &b in &self.c.order {
             let Some(mut l) = li.block_loop[b.index()] else { continue };
+            if call_aware && has_call[l as usize] {
+                continue;
+            }
             while let Some(p) = li.loops[l as usize].parent {
+                if call_aware && has_call[p as usize] {
+                    break;
+                }
                 l = p;
             }
             let Some(pre) = dt.idom(li.loops[l as usize].header) else { continue };
