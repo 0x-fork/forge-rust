@@ -596,6 +596,35 @@ fn emit_body(
     live.clear();
     let _ = nb;
     live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
+    // Branch predecessors of each block (after forwarding): a block entered
+    // only from the block emitted before it starts with that block's flags.
+    let mut npreds = vec![0u32; lc.num_mblock_ids as usize];
+    let mut targets_of = |mb: &crate::lower::MBlock, out: &mut Vec<u32>| {
+        out.clear();
+        for i in mb.start..mb.end {
+            match lc.insts[i as usize] {
+                MInst::Jump { target } => out.push(forward[target as usize]),
+                MInst::CondBr { taken, not_taken, .. } => {
+                    out.push(forward[taken as usize]);
+                    out.push(forward[not_taken as usize]);
+                }
+                MInst::JumpTable { start, len, .. } => {
+                    for k in start..start + len {
+                        out.push(forward[lc.jt_targets[k as usize] as usize]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    let mut tg: Vec<u32> = Vec::new();
+    for &li in live.iter() {
+        targets_of(&lc.mblocks[li], &mut tg);
+        for &t in &tg {
+            npreds[t as usize] += 1;
+        }
+    }
+    let mut prev_targets: Vec<u32> = Vec::new();
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         ek = edits.partition_point(|e| e.gap < mb.start);
@@ -603,7 +632,10 @@ fn emit_body(
         em.bound[mb.id as usize] = em.code.len() as u32;
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         em.copies = [NO_COPY; 64];
-        em.last_cmp = None;
+        if !(pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id)) {
+            em.last_cmp = None;
+        }
+        targets_of(mb, &mut prev_targets);
         for i in mb.start..mb.end {
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
@@ -703,7 +735,9 @@ fn keeps_flags(mi: &MInst) -> bool {
         | MInst::MovToFpu { .. }
         | MInst::MovFromFpu { .. }
         | MInst::IntToFpu { .. }
-        | MInst::FpuToInt { .. } => true,
+        | MInst::FpuToInt { .. }
+        | MInst::Jump { .. }
+        | MInst::CondBr { .. } => true,
         _ => false,
     }
 }
