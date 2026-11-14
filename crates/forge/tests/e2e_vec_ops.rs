@@ -476,6 +476,14 @@ fn composite_cases() -> Vec<Case> {
         // conversions round trip
         vcase("f = vstof.f32x4 a\n  g = vfadd.f32x4 f, f\n  r = vftos_sat.i32x4 g", None),
         vcase("f = vutof.f64x2 a\n  g = vfloor.f64x2 f\n  r = vftou_sat.i64x2 g", None),
+        // f64x2 multiply by a splat: by element for a splat of an f64, but
+        // not for a splat of another shape whose bits are reinterpreted
+        // (progen seed 8659: `fmul.2d` read the vector register numbered
+        // like the general register holding the i32).
+        vcase("e = extractlane.f64x2 a, 1\n  s = splat.f64x2 e\n  r = vfmul.f64x2 b, s", Some(VecShape::F64x2)),
+        vcase("e = extractlane.i32x4 a, 1\n  s = splat.i32x4 e\n  r = vfmul.f64x2 s, b", Some(VecShape::F64x2)),
+        vcase("e = extractlane.i64x2 a, 0\n  s = splat.i64x2 e\n  r = vfmul.f64x2 b, s", Some(VecShape::F64x2)),
+        vcase("e = vreduce_iadd.i32x4 a\n  s = splat.i32x4 e\n  m = vfmul.f64x2 s, b\n  r = vfadd.f64x2 m, c", Some(VecShape::F64x2)),
         // shuffles of computed values
         vcase("x = viadd.i8x16 a, b\n  y = vbxor.i8x16 a, c\n  r = shuffle x, y, [0, 17, 2, 19, 4, 21, 6, 23, 8, 25, 10, 27, 12, 29, 14, 31]", None),
         // variable shifts feeding compares

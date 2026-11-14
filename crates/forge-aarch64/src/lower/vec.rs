@@ -93,7 +93,7 @@ impl<'a> Lower<'a> {
                 ..
             } => true,
             InstData::Fconst { ty, bits } => !is_snan(bits, ty),
-            InstData::Splat { arg, .. } => self.never_snan(arg, None),
+            InstData::Splat { shape: s, arg } => shape == Some(s) && self.never_snan(arg, None),
             InstData::Vconst { bits } => match shape {
                 Some(s) if s.is_float() => {
                     let b = bits[0] as u128 | (bits[1] as u128) << 64;
@@ -365,17 +365,19 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        // x * splat(s): fmul by element (one uop, no dup).
+        // x * splat(s): fmul by element (one uop, no dup). Only a splat of
+        // an f64: the lanes of any other splat (`splat.i32x4`, whose scalar
+        // lives in a general register) are not the multiplier.
         if op == Fmul && shape == VecShape::F64x2 {
             for (x, s) in [(a, b), (b, a)] {
                 let Some(d) = self.fusable(s, inst) else { continue };
-                let InstData::Splat { arg, .. } = *self.f.inst(d) else { continue };
+                let InstData::Splat { shape: VecShape::F64x2, arg } = *self.f.inst(d) else { continue };
                 if self.scalar_const_bits(arg).is_some() {
                     continue;
                 }
                 self.fuse(d);
                 let (rm, lane) = match self.fusable(arg, d).map(|e| *self.f.inst(e)) {
-                    Some(InstData::ExtractLane { shape: s2, lane, arg: w }) if s2.lane_bits() == 64 => {
+                    Some(InstData::ExtractLane { shape: VecShape::F64x2, lane, arg: w }) => {
                         self.fuse(self.f.value_inst(self.f.resolve(arg)).unwrap());
                         (self.reg(w), lane)
                     }
