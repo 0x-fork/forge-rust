@@ -69,7 +69,12 @@ fn forward(f: &mut Function) -> bool {
                     if let Some(fa) = facts.iter().find(|fa| fa.dst.covers(&l)) {
                         let k = l.off - fa.dst.off;
                         if let Ok(k) = i32::try_from(k) {
-                            let flags = flags.without(MemFlags::STACK).without(MemFlags::ALIGNED);
+                            let mut flags = flags.without(MemFlags::STACK).without(MemFlags::ALIGNED);
+                            if !matches!(fa.src_loc.base, Base::Slot(_)) {
+                                // Dereferenceable here, but not necessarily
+                                // wherever a speculating pass may move it.
+                                flags = flags.without(MemFlags::NOTRAP);
+                            }
                             f.insts[i.index()] = InstData::Load { ty, flags, addr: fa.src, offset: k };
                             changed = true;
                         }
