@@ -359,13 +359,16 @@ on macOS. Shared libraries (`cdylib` loaded by a C program, thread-locals
 from several threads), panic backtraces through Forge frames, C++
 exceptions unwinding through them, and a run on an emulated ARMv8.0 CPU
 (`qemu-aarch64 -cpu cortex-a53`) were checked by hand.
+`aarch64-unknown-linux-musl` needs no container to link: `-Clinker=rust-lld
+-Clink-self-contained=yes` produces a static executable on the host (same
+output as LLVM for the programs tried).
 
 `aarch64-pc-windows-msvc` writes COFF objects (COMDAT sections, `.pdata` /
 `.xdata`, TEB thread-locals, Windows variadic calls). No Windows machine
 was available: `scripts/windows/link-check.sh` links the output next to
 std with rust-lld against stubbed system libraries and the result is
-inspected with `llvm-readobj --unwind` / `llvm-objdump`, but nothing has
-been run, so the target is refused unless `FORGE_EXPERIMENTAL_WINDOWS=1`.
+inspected with `llvm-readobj --unwind` / `llvm-objdump` (`syn` links that
+way too), but nothing has been run, so the target is refused unless `FORGE_EXPERIMENTAL_WINDOWS=1`.
 Known gaps there: `dllimport` data, the fast-fail code of `__fastfail`,
 epilogue unwind codes, objects needing more than 2^16 sections lose
 per-function garbage collection.
