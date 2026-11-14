@@ -715,7 +715,9 @@ impl Emitter<'_> {
         self.put(enc_alu_imm12(AluOp::Add, Size::X, 29, 31, cs as u16, false));
         let l = fr.locals;
         if l > 0 {
-            if l > 4096 {
+            // `sub sp, sp, #imm12` only reaches 4095: exactly 4096 takes the
+            // page path (it used to encode as `sub sp, sp, #0`).
+            if l >= 4096 {
                 // Probe every page so the guard page is never skipped.
                 let pages = l / 4096;
                 if pages <= 8 {

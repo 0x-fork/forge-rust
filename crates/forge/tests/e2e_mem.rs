@@ -538,6 +538,29 @@ int main(void) { printf("%lld\n", bigframe(21)); return 0; }
 }
 
 #[test]
+fn frames_around_one_page() {
+    require_cc!();
+    // Locals of exactly 4096 bytes used to encode as `sub sp, sp, #0`: the
+    // frame was not allocated and the callee's stack overwrote it.
+    let mut ir = String::from("decl @c_scribble(i64) -> i64 import\n");
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\nint64_t c_scribble(int64_t *p) { volatile char buf[16384]; memset((char *)buf, 0x5a, sizeof buf); return *p + buf[100]; }\n");
+    let sizes: Vec<u32> = (4032..=4120).step_by(8).collect();
+    for &n in &sizes {
+        ir += &format!(
+            "func @page{n}(i64) -> i64 export {{\n  ss0 = slot {n} align 8\nblock0(v0: i64):\n  v1 = stack_addr ss0\n  store v0, v1\n  store v0, v1+8\n  store v0, v1+16\n  v2 = stack_addr ss0+{}\n  store v0, v2\n  v3 = call @c_scribble(v1)\n  v4 = load.i64 v1\n  v5 = load.i64 v2\n  v6 = iadd v4, v5\n  v7 = iadd v6, v3\n  return v7\n}}\n",
+            n - 8
+        );
+        c += &format!("int64_t page{n}(int64_t);\n");
+    }
+    c += "int main(void) { int ok = 1;\n";
+    for &n in &sizes {
+        c += &format!("  ok &= page{n}(1) == 1 + 1 + 1 + 0x5a;\n");
+    }
+    c += "  printf(\"%d\\n\", ok); return 0; }\n";
+    assert_eq!(common::run("pages", &ir, &c), "1\n");
+}
+
+#[test]
 fn trap_and_unreachable() {
     require_cc!();
     let ir = r#"
