@@ -440,7 +440,12 @@ How it is built:
   `r12`-`r15`) are pushed right below the saved `rbp`, which is exactly
   what `UNWIND_X86_64_MODE_RBP_FRAME` describes, so no function needs a
   DWARF FDE. `FORGE_TEST_TRIPLE=x86_64-apple-darwin` runs the IR
-  end-to-end test (C++ exceptions through cleanup and catch pads).
+  end-to-end test (C++ exceptions through cleanup and catch pads);
+  `regex-syntax`'s 147 tests print the same as with LLVM (dev and
+  release). syn with `panic=unwind` for x86_64-apple-darwin (parsing
+  11 MB under Rosetta 2): compiled with 3.6x less CPU than LLVM (4.3 s
+  against 15.6 s; 2.6 s against 4.0 s wall), runs 1.23x faster (8.18G
+  against 10.05G cycles).
 
 Cost (syn parsing 11 MB): with `panic=abort` nothing changes (the objects
 are byte-identical to before). With `panic=unwind` Forge runs 1.29x faster
