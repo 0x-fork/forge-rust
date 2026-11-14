@@ -113,6 +113,8 @@ struct Emitter<'a> {
     /// Build 128-bit constants from GPRs instead of the literal pool (the
     /// pool would be out of `ldr` literal range).
     no_pool: bool,
+    /// Offset of labels already placed (backward branch targets), or NONE.
+    bound: Vec<u32>,
 }
 
 type R<T> = Result<T, CodegenError>;
@@ -189,6 +191,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             pool: &mut ec.pool,
             pool_fix: &mut ec.pool_fix,
             no_pool,
+            bound: vec![NONE; lc.num_mblock_ids as usize],
         };
         let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
         let num_insts = em.num_insts;
@@ -582,6 +585,7 @@ fn emit_body(
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         label_off[mb.id as usize] = em.code.len() as u32;
+        em.bound[mb.id as usize] = em.code.len() as u32;
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         em.copies = [NO_COPY; 64];
         for i in mb.start..mb.end {
@@ -1301,6 +1305,17 @@ impl Emitter<'_> {
                     self.cond_branch(kind, t);
                 } else if t == next {
                     self.cond_branch(kind.invert(), nt);
+                } else if {
+                    // Prefer the nearest backward target (innermost loop).
+                    let at = |l: u32| self.bound.get(l as usize).copied().unwrap_or(NONE);
+                    let (pt, pn) = (at(t), at(nt));
+                    pn != NONE && (pt == NONE || pn > pt)
+                } {
+                    // The backward target (a loop latch going back to its
+                    // header) gets the conditional branch, so each iteration
+                    // runs one taken branch instead of two.
+                    self.cond_branch(kind.invert(), nt);
+                    self.branch(enc_b(0), t, FixKind::B26);
                 } else {
                     self.cond_branch(kind, t);
                     self.branch(enc_b(0), nt, FixKind::B26);
