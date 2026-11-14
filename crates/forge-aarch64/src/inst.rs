@@ -76,6 +76,65 @@ pub enum AluOp {
     Rorv,
     Smulh,
     Umulh,
+    // CRC32 extension: rd(w) = crc(rn(w), low 8/16/32/64 bits of rm);
+    // the `c` forms use the Castagnoli polynomial.
+    Crc32b,
+    Crc32h,
+    Crc32w,
+    Crc32x,
+    Crc32cb,
+    Crc32ch,
+    Crc32cw,
+    Crc32cx,
+}
+
+/// Crypto extension instructions (AES, SHA-1, SHA-256, 64-bit polynomial
+/// multiply), reached through `core::arch` intrinsics.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CryptoOp {
+    Sha1c,
+    Sha1p,
+    Sha1m,
+    Sha1su0,
+    Sha256h,
+    Sha256h2,
+    Sha256su1,
+    Sha1h,
+    Sha1su1,
+    Sha256su0,
+    Aese,
+    Aesd,
+    Aesmc,
+    Aesimc,
+    /// pmull vd.1q, vn.1d, vm.1d
+    Pmull64,
+}
+
+impl CryptoOp {
+    /// True if the instruction updates `rd` in place (its first source).
+    pub fn destructive(self) -> bool {
+        !matches!(self, CryptoOp::Sha1h | CryptoOp::Aesmc | CryptoOp::Aesimc | CryptoOp::Pmull64)
+    }
+    pub fn from_name(name: &str) -> Option<CryptoOp> {
+        Some(match name {
+            "sha1c" => CryptoOp::Sha1c,
+            "sha1p" => CryptoOp::Sha1p,
+            "sha1m" => CryptoOp::Sha1m,
+            "sha1su0" => CryptoOp::Sha1su0,
+            "sha256h" => CryptoOp::Sha256h,
+            "sha256h2" => CryptoOp::Sha256h2,
+            "sha256su1" => CryptoOp::Sha256su1,
+            "sha1h" => CryptoOp::Sha1h,
+            "sha1su1" => CryptoOp::Sha1su1,
+            "sha256su0" => CryptoOp::Sha256su0,
+            "aese" => CryptoOp::Aese,
+            "aesd" => CryptoOp::Aesd,
+            "aesmc" => CryptoOp::Aesmc,
+            "aesimc" => CryptoOp::Aesimc,
+            "pmull64" => CryptoOp::Pmull64,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -558,6 +617,10 @@ pub enum MInst {
     /// rd = acc + rn * rm (`sub`: acc - rn * rm), lanes of 8-32 bits:
     /// mla/mls when rd shares acc's register, else mov+mla or mul+add/sub.
     VecMla { sub: bool, size: u8, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// Crypto instruction on vector registers. Destructive ops compute
+    /// `rd = op(acc, rn, rm)` with `rd` (an early def) first set to `acc`;
+    /// the others ignore `acc`. Two-operand forms repeat `rn` as `rm`.
+    VecCrypto { op: CryptoOp, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// rd (early def) = tbl {a}, ia; tbx {b}, ib (two-source byte shuffle).
     VecTbl2 { rd: Reg, a: Reg, b: Reg, ia: Reg, ib: Reg },
     /// 128-bit constant (movi/mvni/fmov, GPR + dup, or literal pool).
@@ -703,6 +766,12 @@ impl MInst {
             }
             MInst::VecMla { rd, acc, rn, rm, .. } => {
                 v(rd, Def);
+                v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecCrypto { rd, acc, rn, rm, .. } => {
+                v(rd, EarlyDef);
                 v(acc, Use);
                 v(rn, Use);
                 v(rm, Use)

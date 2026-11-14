@@ -881,8 +881,8 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     let Some(rest) = name.strip_prefix("llvm.aarch64.") else {
         fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
     };
-    let base = rest.trim_start_matches("neon.").split('.').next().unwrap_or("");
-    if try_vector_llvm(fx, base, args, ret) {
+    let base = rest.trim_start_matches("neon.").trim_start_matches("crypto.").split('.').next().unwrap_or("");
+    if try_native_a64(fx, base, args, ret) || try_vector_llvm(fx, base, args, ret) {
         return;
     }
     log_emulated(fx, name, args);
@@ -990,6 +990,44 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         }
         _ => fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge yet")),
     }
+}
+
+/// CRC32 and crypto extension intrinsics (`__crc32d`, `vsha256hq_u32`,
+/// `vaeseq_u8`, `vmull_p64`, ...): single instructions without an IR
+/// operation. Each becomes a call to `__forge_a64_<mnemonic>`, which the
+/// aarch64 backend replaces by the instruction; the optimizer sees an
+/// opaque external call. Returns false (having emitted nothing) for other
+/// intrinsics or unexpected operand types.
+fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
+    const V: Type = Type::V128;
+    let (params, result): (&[Type], Type) = match base {
+        "crc32b" | "crc32h" | "crc32w" | "crc32cb" | "crc32ch" | "crc32cw" => (&[Type::I32, Type::I32], Type::I32),
+        "crc32x" | "crc32cx" => (&[Type::I32, Type::I64], Type::I32),
+        "sha256h" | "sha256h2" | "sha256su1" | "sha1su0" => (&[V, V, V], V),
+        "sha256su0" | "sha1su1" | "aese" | "aesd" => (&[V, V], V),
+        "aesmc" | "aesimc" => (&[V], V),
+        "sha1c" | "sha1p" | "sha1m" => (&[V, Type::I32, V], V),
+        "sha1h" => (&[Type::I32], Type::I32),
+        "pmull64" => (&[Type::I64, Type::I64], V),
+        _ => return false,
+    };
+    let scalar_ty = |fx: &FunctionCx<'_, '_, 'tcx>, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>| match layout.backend_repr {
+        BackendRepr::Scalar(s) => Some(fx.scalar_ty(s)),
+        BackendRepr::SimdVector { .. } if layout.size.bytes() == 16 => Some(V),
+        _ => None,
+    };
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.layout_of(fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx)));
+    if args.len() != params.len()
+        || (0..args.len()).any(|i| scalar_ty(fx, arg_ty(fx, i)) != Some(params[i]))
+        || scalar_ty(fx, ret.layout()) != Some(result)
+    {
+        return false;
+    }
+    let vals: Vec<Value> = args.iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+    let name = format!("__forge_a64_{base}");
+    let r = fx.lib_call(&name, params, &[result], &vals)[0];
+    ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+    true
 }
 
 /// Vector-instruction lowering of the common `llvm.aarch64.neon.*` families

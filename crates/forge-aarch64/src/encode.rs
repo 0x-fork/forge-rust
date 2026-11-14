@@ -189,6 +189,15 @@ pub fn enc_alu_rrr(op: AluOp, sz: Size, rd: u32, rn: u32, rm: u32) -> u32 {
         AluOp::Rorv => dp2(0b001011),
         AluOp::Smulh => 0x9B40_7C00 | (rm << 16) | (rn << 5) | rd,
         AluOp::Umulh => 0x9BC0_7C00 | (rm << 16) | (rn << 5) | rd,
+        // crc32{b,h,w,x} / crc32c{b,h,w,x}: sf is set for the x forms only.
+        AluOp::Crc32b => 0x1AC0_4000 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Crc32h => 0x1AC0_4400 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Crc32w => 0x1AC0_4800 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Crc32x => 0x9AC0_4C00 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Crc32cb => 0x1AC0_5000 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Crc32ch => 0x1AC0_5400 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Crc32cw => 0x1AC0_5800 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Crc32cx => 0x9AC0_5C00 | (rm << 16) | (rn << 5) | rd,
         _ => enc_alu_rrr_shift(op, sz, rd, rn, rm, ShiftOp::Lsl, 0),
     }
 }
@@ -353,6 +362,29 @@ pub fn enc_fmov_rr(rd: u32, rn: u32) -> u32 {
 }
 
 /// mov vd.16b, vn.16b (orr vd.16b, vn.16b, vn.16b)
+/// Crypto extension instructions; two-operand forms ignore `rm`.
+pub fn enc_crypto(op: CryptoOp, rd: u32, rn: u32, rm: u32) -> u32 {
+    let three = |opc: u32| 0x5E00_0000 | (rm << 16) | (opc << 12) | (rn << 5) | rd;
+    let two = |base: u32| base | (rn << 5) | rd;
+    match op {
+        CryptoOp::Sha1c => three(0),
+        CryptoOp::Sha1p => three(1),
+        CryptoOp::Sha1m => three(2),
+        CryptoOp::Sha1su0 => three(3),
+        CryptoOp::Sha256h => three(4),
+        CryptoOp::Sha256h2 => three(5),
+        CryptoOp::Sha256su1 => three(6),
+        CryptoOp::Sha1h => two(0x5E28_0800),
+        CryptoOp::Sha1su1 => two(0x5E28_1800),
+        CryptoOp::Sha256su0 => two(0x5E28_2800),
+        CryptoOp::Aese => two(0x4E28_4800),
+        CryptoOp::Aesd => two(0x4E28_5800),
+        CryptoOp::Aesmc => two(0x4E28_6800),
+        CryptoOp::Aesimc => two(0x4E28_7800),
+        CryptoOp::Pmull64 => 0x0EE0_E000 | (rm << 16) | (rn << 5) | rd,
+    }
+}
+
 pub fn enc_vmov16b(rd: u32, rn: u32) -> u32 {
     0x4EA0_1C00 | (rn << 16) | (rn << 5) | rd
 }

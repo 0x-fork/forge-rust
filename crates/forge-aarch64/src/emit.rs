@@ -334,6 +334,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VecBsl { .. }
         | MInst::VecTbl2 { .. }
         | MInst::VecMla { .. }
+        | MInst::VecCrypto { .. }
         | MInst::VecLoadConst { .. }
         | MInst::VecLane0 { .. }
         | MInst::StackAddr { .. }
@@ -1483,6 +1484,13 @@ impl Emitter<'_> {
                     self.put(enc_vmov16b(d, a));
                     self.put(enc_mla(sub, size, d, n, m));
                 }
+            }
+            MInst::VecCrypto { op, rd, acc, rn, rm } => {
+                let (d, a) = (h(rd), h(acc));
+                if op.destructive() && d != a {
+                    self.put(enc_vmov16b(d, a));
+                }
+                self.put(enc_crypto(op, d, h(rn), h(rm)));
             }
             MInst::VecTbl2 { rd, a, b, ia, ib } => {
                 self.put(enc_vec_rrr(VecOp3::Tbl, 0, h(rd), h(a), h(ia)));

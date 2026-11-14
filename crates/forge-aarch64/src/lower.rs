@@ -1051,6 +1051,10 @@ impl<'a> Lower<'a> {
             return None;
         }
         let InstData::Call { callee, args } = *f.inst(call) else { return None };
+        // Calls the backend expands in place are not calls.
+        if forge_codegen::legalize::func_id_libcall(callee).is_none() && self.decls.func(callee).name.starts_with("__forge_") {
+            return None;
+        }
         let lib_sig;
         let sig = match forge_codegen::legalize::func_id_libcall(callee) {
             Some(lc) => {

@@ -89,7 +89,12 @@ impl<'a> Lower<'a> {
             }
             InstData::Call { callee, args } => {
                 let args: SmallVec<[Value; 8]> = f.list(args).iter().copied().collect();
+                let decls = self.decls;
                 if forge_codegen::legalize::func_id_libcall(callee).is_none()
+                    && let Some(name) = decls.func(callee).name.strip_prefix(crate::A64_INTRINSIC_PREFIX)
+                {
+                    self.lower_a64_intrinsic(inst, name, &args)?;
+                } else if forge_codegen::legalize::func_id_libcall(callee).is_none()
                     && self.decls.func(callee).name.starts_with("__forge_is_constant")
                 {
                     // `is_val_statically_known` not decided by the optimizer: false.
@@ -1161,6 +1166,79 @@ impl<'a> Lower<'a> {
     }
 
     // ------------------------------------------------------------- calls
+
+    /// Calls to `__forge_a64_<mnemonic>`: one instruction of the CRC32 or
+    /// crypto extensions each, emitted by the Rust frontend for the
+    /// `llvm.aarch64.*` intrinsics behind `core::arch`.
+    fn lower_a64_intrinsic(&mut self, inst: Inst, name: &str, args: &[Value]) -> R<()> {
+        let res = self.f.first_result(inst);
+        let crc = match name {
+            "crc32b" => Some(AluOp::Crc32b),
+            "crc32h" => Some(AluOp::Crc32h),
+            "crc32w" => Some(AluOp::Crc32w),
+            "crc32x" => Some(AluOp::Crc32x),
+            "crc32cb" => Some(AluOp::Crc32cb),
+            "crc32ch" => Some(AluOp::Crc32ch),
+            "crc32cw" => Some(AluOp::Crc32cw),
+            "crc32cx" => Some(AluOp::Crc32cx),
+            _ => None,
+        };
+        let tys: SmallVec<[Type; 4]> = args.iter().map(|&a| self.ty(a)).collect();
+        if let Some(op) = crc {
+            let wide = matches!(op, AluOp::Crc32x | AluOp::Crc32cx);
+            if tys[..] != [Type::I32, if wide { Type::I64 } else { Type::I32 }] {
+                return unsupported(format!("aarch64 intrinsic {name} with operands {tys:?}"));
+            }
+            let rd = self.vreg(res);
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            self.emit(MInst::AluRRR { op, sz: if wide { Size::X } else { Size::W }, rd, rn, rm });
+            return Ok(());
+        }
+        let Some(op) = CryptoOp::from_name(name) else { return unsupported(format!("aarch64 intrinsic {name}")) };
+        const V: Type = Type::V128;
+        use CryptoOp::*;
+        let shape: &[Type] = match op {
+            Sha256h | Sha256h2 | Sha256su1 | Sha1su0 => &[V, V, V],
+            Sha256su0 | Sha1su1 | Aese | Aesd => &[V, V],
+            Aesmc | Aesimc => &[V],
+            Sha1c | Sha1p | Sha1m => &[V, Type::I32, V],
+            Sha1h => &[Type::I32],
+            Pmull64 => &[Type::I64, Type::I64],
+        };
+        if tys[..] != *shape {
+            return unsupported(format!("aarch64 intrinsic {name} with operands {tys:?}"));
+        }
+        let rd = self.vreg(res);
+        let rs: SmallVec<[Reg; 4]> = args.iter().map(|&a| self.reg(a)).collect();
+        // Integer operands travel through the low lane of a vector register.
+        let to_fpu = |this: &mut Self, sz: FSize, rn: Reg| {
+            let t = this.new_vreg(RegClass::Float);
+            this.emit(MInst::MovToFpu { sz, rd: t, rn });
+            t
+        };
+        match op {
+            Sha256h | Sha256h2 | Sha256su1 | Sha1su0 => self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: rs[1], rm: rs[2] }),
+            Sha256su0 | Sha1su1 | Aese | Aesd => self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: rs[1], rm: rs[1] }),
+            Aesmc | Aesimc => self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: rs[0], rm: rs[0] }),
+            Sha1c | Sha1p | Sha1m => {
+                let e = to_fpu(self, FSize::S, rs[1]);
+                self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: e, rm: rs[2] });
+            }
+            Sha1h => {
+                let e = to_fpu(self, FSize::S, rs[0]);
+                let t = self.new_vreg(RegClass::Float);
+                self.emit(MInst::VecCrypto { op, rd: t, acc: e, rn: e, rm: e });
+                self.emit(MInst::MovFromFpu { sz: FSize::S, rd, rn: t });
+            }
+            Pmull64 => {
+                let a = to_fpu(self, FSize::D, rs[0]);
+                let b = to_fpu(self, FSize::D, rs[1]);
+                self.emit(MInst::VecCrypto { op, rd, acc: a, rn: a, rm: b });
+            }
+        }
+        Ok(())
+    }
 
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
     /// takes two consecutive (lo, hi) values; same for `i128` results.
