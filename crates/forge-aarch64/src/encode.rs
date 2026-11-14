@@ -127,6 +127,41 @@ pub fn materialize_const(rd: u32, value: u64, sz: Size, mut emit: impl FnMut(u32
         emit(enc_movwide(if use_movn { 0 } else { 2 }, sz, rd, 0, 0));
         return;
     }
+    if needed >= 3 && sz == Size::X {
+        // Two instructions instead of three or four (SWAR masks such as
+        // 0xfefefefefefefeff):
+        // a bitmask immediate that differs in one 16-bit piece, then `movk`;
+        for i in 0..4 {
+            for j in 0..4 {
+                let cand = (value & !(0xffffu64 << (16 * i))) | ((hw(j) as u64) << (16 * i));
+                if j != i
+                    && let Some(bits) = logical_imm(cand, 64)
+                {
+                    emit(enc_logic_imm(AluOp::Orr, sz, rd, 31, bits));
+                    emit(enc_movwide(3, sz, rd, hw(i), i));
+                    return;
+                }
+            }
+        }
+        // or the same byte eight times, as the `orr` of two bitmask
+        // immediates (0x5c.. = 0x1c.. | 0x40..).
+        let b = value & 0xff;
+        let rep = |x: u64| x * 0x0101_0101_0101_0101;
+        if value == rep(b) {
+            let mut sub = b;
+            while sub != 0 {
+                // `sub` runs over the non-empty subsets of the bits of b.
+                if sub != b
+                    && let (Some(l1), Some(l2)) = (logical_imm(rep(sub), 64), logical_imm(rep(b & !sub), 64))
+                {
+                    emit(enc_logic_imm(AluOp::Orr, sz, rd, 31, l1));
+                    emit(enc_logic_imm(AluOp::Orr, sz, rd, rd, l2));
+                    return;
+                }
+                sub = (sub - 1) & b;
+            }
+        }
+    }
     let mut first = true;
     for i in 0..halves {
         let h = hw(i);

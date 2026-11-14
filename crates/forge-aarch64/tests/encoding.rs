@@ -422,6 +422,10 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     seq("movz x7, #0x5678\nmovk x7, #0x1234, lsl #16", 0x1234_5678, Size::X);
     seq("movn x7, #0xa987\nmovk x7, #0xedcc, lsl #16", 0xffff_ffff_edcc_5678, Size::X);
     seq("movz x7, #0xdef0\nmovk x7, #0x9abc, lsl #16\nmovk x7, #0x5678, lsl #32\nmovk x7, #0x1234, lsl #48", 0x1234_5678_9abc_def0, Size::X);
+    seq("mov x7, #0xfefefefefefefefe\nmovk x7, #0xfeff", 0xfefe_fefe_fefe_feff, Size::X);
+    seq("mov x7, #0xdfdfdfdfdfdfdfdf\nmovk x7, #0xdfe0", 0xdfdf_dfdf_dfdf_dfe0, Size::X);
+    seq("mov x7, #0x3333333333333333\nmovk x7, #0x1234, lsl #32", 0x3333_1234_3333_3333, Size::X);
+    seq("mov x7, #0x4444444444444444\norr x7, x7, #0x1818181818181818", 0x5c5c_5c5c_5c5c_5c5c, Size::X);
     v
 }
 
@@ -496,4 +500,63 @@ fn logical_imm_roundtrip() {
             }
         }
     }
+}
+
+#[test]
+fn materialized_constants_have_their_value() {
+    // Runs the emitted movz/movn/movk/orr sequence.
+    fn bitmask(n: u32, immr: u32, imms: u32) -> u64 {
+        let x = (n << 6) | (!imms & 0x3f);
+        let esize = 1u32 << (31 - x.leading_zeros());
+        let (s, r) = (imms & (esize - 1), immr & (esize - 1));
+        let welem: u64 = (1u64 << (s + 1)) - 1;
+        let elem = if esize == 64 { welem.rotate_right(r) } else { ((welem >> r) | (welem << (esize - r))) & ((1u64 << esize) - 1) };
+        (0..64).step_by(esize as usize).fold(0, |v, i| v | elem << i)
+    }
+    fn run(words: &[u32]) -> u64 {
+        let mut x = 0xdead_beef_dead_beefu64;
+        for &w in words {
+            assert_eq!(w >> 31, 1, "64-bit forms only");
+            assert_eq!(w & 31, 7);
+            if (w >> 23) & 0x3f == 0b100101 {
+                let (opc, hw, imm) = ((w >> 29) & 3, (w >> 21) & 3, ((w >> 5) & 0xffff) as u64);
+                x = match opc {
+                    0 => !(imm << (16 * hw)),
+                    2 => imm << (16 * hw),
+                    3 => (x & !(0xffffu64 << (16 * hw))) | imm << (16 * hw),
+                    _ => panic!("{w:#x}"),
+                };
+            } else {
+                assert_eq!((w >> 23) & 0x3f, 0b100100, "{w:#x}");
+                assert_eq!((w >> 29) & 3, 1, "orr");
+                let m = bitmask((w >> 22) & 1, (w >> 16) & 63, (w >> 10) & 63);
+                let rn = (w >> 5) & 31;
+                x = if rn == 31 { m } else { assert_eq!(rn, 7); x | m };
+            }
+        }
+        x
+    }
+    let mut vals: Vec<u64> = vec![0, 1, u64::MAX, 0x5c5c_5c5c_5c5c_5c5c, 0xfefe_fefe_fefe_feff, 0xdfdf_dfdf_dfdf_dfe0, 0x0101_0101_0101_0101, 0x8080_8080_8080_8080];
+    for b in 0..=255u64 {
+        vals.push(b * 0x0101_0101_0101_0101);
+        vals.push(b * 0x0101_0101_0101_0101 ^ 0x1f);
+        vals.push(b * 0x0001_0001_0001_0001 ^ (b << 40));
+    }
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..20000 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        vals.push(s);
+        vals.push(s & 0xffff_0000_ffff_0000);
+        vals.push((s & 0xffff) * 0x0001_0001_0001_0001 ^ (s >> 48) << 32);
+    }
+    for v in vals {
+        let mut w = Vec::new();
+        materialize_const(7, v, Size::X, |x| w.push(x));
+        assert!(!w.is_empty() && w.len() <= 4, "{v:#x}");
+        assert_eq!(run(&w), v, "{v:#x}: {w:08x?}");
+    }
+    let n = |v: u64| const_cost(v, Size::X);
+    assert_eq!((n(0x5c5c_5c5c_5c5c_5c5c), n(0xfefe_fefe_fefe_feff), n(0xdfdf_dfdf_dfdf_dfe0)), (2, 2, 2));
 }
