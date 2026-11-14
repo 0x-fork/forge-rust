@@ -25,7 +25,6 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::fold;
 use crate::util::*;
-use rustc_hash::FxHashMap;
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let a = branch_tail_dup(f);
@@ -715,19 +714,19 @@ fn inst_blocks(f: &Function) -> Vec<u32> {
 /// Moves constants (`iconst`, `symbol_addr`) used in exactly one other
 /// block to the start of that block.
 fn sink_constants(f: &mut Function) {
-    let mut use_block: FxHashMap<Value, Option<Block>> = FxHashMap::default();
+    // Per value: the one block using it, `MANY` for several, `UNUSED`.
+    const UNUSED: u32 = u32::MAX;
+    const MANY: u32 = u32::MAX - 1;
+    let mut use_block = vec![UNUSED; f.values.len()];
     for &b in &f.layout {
         for &i in f.block_insts(b) {
             f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                use_block
-                    .entry(v)
-                    .and_modify(|u| {
-                        if *u != Some(b) {
-                            *u = None;
-                        }
-                    })
-                    .or_insert(Some(b));
+                let u = &mut use_block[f.resolve(v).index()];
+                if *u == UNUSED {
+                    *u = b.0;
+                } else if *u != b.0 {
+                    *u = MANY;
+                }
             });
         }
     }
@@ -738,10 +737,9 @@ fn sink_constants(f: &mut Function) {
                 continue;
             }
             let r = f.first_result(i);
-            if let Some(Some(u)) = use_block.get(&r)
-                && *u != b
-            {
-                moves.push((b, i, *u));
+            let u = use_block[r.index()];
+            if u != UNUSED && u != MANY && u != b.0 {
+                moves.push((b, i, Block(u)));
             }
         }
     }
