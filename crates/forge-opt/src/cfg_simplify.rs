@@ -286,6 +286,10 @@ fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
 /// the param itself). Iterates to a fixpoint (bounded).
 pub fn remove_trivial_params(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
+    // Nothing to look at without a block param outside the entry.
+    if !f.layout.iter().any(|&b| b != entry && !f.blocks[b.index()].params.is_empty()) {
+        return false;
+    }
     let mut changed = false;
     for _ in 0..8 {
         let incoming = incoming_edges(f);

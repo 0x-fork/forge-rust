@@ -175,7 +175,7 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
                 continue;
             }
             let inc = incoming_edges(f);
-            let edges = inc[b.index()].clone();
+            let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&inc[b.index()]);
             let folds = |f: &Function, a: Value| {
                 iconst_of(f, a).is_some()
                     || matches!(
@@ -246,7 +246,7 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
                 continue;
             }
             let inc = incoming_edges(f);
-            let edges = inc[b.index()].clone();
+            let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&inc[b.index()]);
             if edges.is_empty() {
                 continue;
             }
@@ -294,7 +294,7 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
 /// passes a decoded value.
 pub fn fold_param_compares(f: &mut Function) -> bool {
     let entry = f.entry_block();
-    let mut incoming: Option<Vec<SmallVec<[(Inst, u32); 4]>>> = None;
+    let mut incoming: Option<IncomingEdges> = None;
     let mut changed = false;
     for b in f.layout.clone() {
         if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
@@ -1109,7 +1109,7 @@ fn icmp_by_range(f: &Function, b: Block, args: &[Value], x: Value, cc: IntCC, k:
 /// CFG, dominator tree and incoming edges of the function, handed from one
 /// [`thread_one`] round to the next when the round left the function as it
 /// was (it only ruled a candidate out).
-type ThreadAnalyses = (Cfg, DomTree, Vec<SmallVec<[(Inst, u32); 4]>>);
+type ThreadAnalyses = (Cfg, DomTree, IncomingEdges);
 
 fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadAnalyses>) -> Option<bool> {
     let entry = f.entry_block()?;

@@ -18,6 +18,13 @@ pub fn compact(f: &mut Function) {
     g.noalias_args = std::mem::take(&mut f.noalias_args);
     g.heap_promoted = f.heap_promoted;
     let nb = f.blocks.len();
+    // The new function's tables are filled to known sizes: allocate once.
+    let ninsts: usize = f.layout.iter().map(|&b| f.block_insts(b).len()).sum();
+    g.blocks.reserve(f.layout.len());
+    g.layout.reserve(f.layout.len());
+    g.insts.reserve(ninsts);
+    g.results.reserve(ninsts);
+    g.values.reserve(ninsts);
     let mut bmap = vec![Block::INVALID; nb];
     for &b in &f.layout {
         bmap[b.index()] = g.create_block();
@@ -29,9 +36,10 @@ pub fn compact(f: &mut Function) {
     let mut smap = vec![StackSlot::INVALID; f.slots.len()];
     let mut sigmap = vec![SigRef::INVALID; f.sigs.len()];
     // Values: params and results in layout order.
-    let mut new_insts: Vec<(Inst, Inst)> = Vec::new();
+    let mut new_insts: Vec<(Inst, Inst)> = Vec::with_capacity(ninsts);
     for &b in &f.layout {
         let nbk = bmap[b.index()];
+        g.blocks[nbk.index()].insts.reserve_exact(f.block_insts(b).len());
         for &p in f.block_params(b) {
             vmap[p.index()] = g.append_block_param(nbk, f.value_type(p));
         }

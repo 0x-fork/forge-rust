@@ -186,19 +186,50 @@ pub fn num_edges(f: &Function, term: Inst) -> usize {
     }
 }
 
-/// Incoming edges of every block: `(terminator, edge index)`.
-pub fn incoming_edges(f: &Function) -> Vec<SmallVec<[(Inst, u32); 4]>> {
-    let mut inc: Vec<SmallVec<[(Inst, u32); 4]>> = vec![SmallVec::new(); f.blocks.len()];
+/// Incoming edges of every block, `(terminator, edge index)`, stored flat:
+/// `edges[b.index()]` is the list of block `b`.
+pub struct IncomingEdges {
+    start: Vec<u32>,
+    data: Vec<(Inst, u32)>,
+}
+
+impl std::ops::Index<usize> for IncomingEdges {
+    type Output = [(Inst, u32)];
+    #[inline]
+    fn index(&self, i: usize) -> &[(Inst, u32)] {
+        &self.data[self.start[i] as usize..self.start[i + 1] as usize]
+    }
+}
+
+/// Incoming edges of every block: `(terminator, edge index)`, in layout
+/// order of the source blocks.
+pub fn incoming_edges(f: &Function) -> IncomingEdges {
+    let n = f.blocks.len();
+    // Counts at `b + 2`: after the prefix sum `start[b + 1]` is the fill
+    // cursor of `b`, and ends up as the start of `b + 1`.
+    let mut start = vec![0u32; n + 2];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |bc| start[bc.block.index() + 2] += 1);
+        }
+    }
+    for i in 1..n + 2 {
+        start[i] += start[i - 1];
+    }
+    let mut data = vec![(Inst::INVALID, 0u32); start[n + 1] as usize];
     for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
             let mut i = 0u32;
             f.for_each_dest(t, |bc| {
-                inc[bc.block.index()].push((t, i));
+                let at = &mut start[bc.block.index() + 1];
+                data[*at as usize] = (t, i);
+                *at += 1;
                 i += 1;
             });
         }
     }
-    inc
+    start.pop();
+    IncomingEdges { start, data }
 }
 
 /// Removes the block params of `b` where `keep[i]` is false and drops the
