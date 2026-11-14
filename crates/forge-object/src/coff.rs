@@ -468,8 +468,9 @@ block0(v0: i64):
             align: 4,
             unwind: UnwindInfo::CompactUnwind(0x0400_0001),
             num_insts: 6,
+            lsda: Vec::new(),
         };
-        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1 };
+        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new() };
         let triple = Triple::parse("aarch64-pc-windows-msvc").unwrap();
         let bytes = write(&triple, d, &[(func("f"), f), (func("g"), g)], &ObjectOptions { unwind_info: true }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();

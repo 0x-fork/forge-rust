@@ -444,6 +444,16 @@ impl<'a> FunctionBuilder<'a> {
             self.func.create_switch(SwitchData { cases, default: BlockCall { block: default, args: ValueList::EMPTY } });
         self.ins(InstData::Switch { arg, table }, &[]);
     }
+    /// Ends the block after its invoking call (see [`InstData::Invoke`]).
+    pub fn invoke(&mut self, normal: Block, unwind: Block, catch: bool) {
+        let normal = self.func.block_call(normal, &[]);
+        let unwind = self.func.block_call(unwind, &[]);
+        self.ins(InstData::Invoke { normal, unwind, catch }, &[]);
+    }
+    /// The exception pointer at the start of an unwind destination.
+    pub fn landingpad(&mut self) -> Value {
+        self.ins1(InstData::LandingPad, Type::PTR)
+    }
     pub fn ret(&mut self, args: &[Value]) {
         let args = self.func.make_list(args);
         self.ins(InstData::Return { args }, &[]);

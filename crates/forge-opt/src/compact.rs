@@ -77,6 +77,9 @@ pub fn compact(f: &mut Function) {
                 InstData::Switch { arg: mv(arg), table }
             }
             InstData::Return { args } => InstData::Return { args: list(&mut g, args) },
+            InstData::Invoke { normal, unwind, catch } => {
+                InstData::Invoke { normal: bc(&mut g, &normal), unwind: bc(&mut g, &unwind), catch }
+            }
             InstData::StackAddr { slot, offset } => {
                 if !smap[slot.index()].is_valid() {
                     let s = f.slots[slot.index()];
@@ -149,12 +152,14 @@ fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
         | InstData::Vconst { .. }
+        | InstData::LandingPad
         | InstData::Trap { .. } => {}
         InstData::Call { .. }
         | InstData::CallIndirect { .. }
         | InstData::Jump { .. }
         | InstData::Brif { .. }
         | InstData::Switch { .. }
+        | InstData::Invoke { .. }
         | InstData::Return { .. } => unreachable!(),
     }
 }

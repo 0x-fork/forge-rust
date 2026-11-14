@@ -233,12 +233,23 @@ pub(crate) fn write(
     if opts.unwind_info && !funcs.is_empty() {
         let cu = obj.add_section(b"__LD".to_vec(), b"__compact_unwind".to_vec(), SectionKind::Debug);
         let text_sym = obj.section_symbol(text);
+        // Functions with landing pads: their LSDAs go to
+        // `__TEXT,__gcc_except_tab`, and the unwind entry names the
+        // personality routine and the LSDA.
+        const UNWIND_HAS_LSDA: u32 = 0x4000_0000;
+        let mut lsda_relocs: Vec<(u64, usize)> = Vec::new();
+        let mut personality_relocs: Vec<u64> = Vec::new();
         let mut data = Vec::with_capacity(funcs.len() * 32);
         let mut relocs = Vec::new();
         for (k, (_, cf)) in funcs.iter().enumerate() {
-            let UnwindInfo::CompactUnwind(enc) = cf.unwind else { continue };
+            let UnwindInfo::CompactUnwind(mut enc) = cf.unwind else { continue };
             let (off, len) = func_off[k];
             relocs.push((data.len() as u64, off));
+            if !cf.lsda.is_empty() {
+                enc |= UNWIND_HAS_LSDA;
+                personality_relocs.push(data.len() as u64 + 16);
+                lsda_relocs.push((data.len() as u64 + 24, k));
+            }
             data.extend_from_slice(&0u64.to_le_bytes());
             data.extend_from_slice(&(len as u32).to_le_bytes());
             data.extend_from_slice(&enc.to_le_bytes());
@@ -246,6 +257,50 @@ pub(crate) fn write(
             data.extend_from_slice(&0u64.to_le_bytes());
         }
         obj.set_section_data(cu, data, 8);
+        if !lsda_relocs.is_empty() {
+            let et = obj.add_section(b"__TEXT".to_vec(), b"__gcc_except_tab".to_vec(), SectionKind::ReadOnlyData);
+            let personality = match decls.personality {
+                Some(p) => func_sym[p.index()],
+                None => match names.get("rust_eh_personality") {
+                    Some(&s) => s,
+                    None => obj.add_symbol(Symbol {
+                        name: b"rust_eh_personality".to_vec(),
+                        value: 0,
+                        size: 0,
+                        kind: SymbolKind::Text,
+                        scope: SymbolScope::Dynamic,
+                        weak: false,
+                        section: SymbolSection::Undefined,
+                        flags: SymbolFlags::None,
+                    }),
+                },
+            };
+            let abs = RelocationFlags::Generic {
+                kind: RelocationKind::Absolute,
+                encoding: RelocationEncoding::Generic,
+                size: 64,
+            };
+            for (n, (at, k)) in lsda_relocs.into_iter().enumerate() {
+                // One local symbol per table: its own atom for the linker.
+                let sym = obj.add_symbol(Symbol {
+                    name: format!("GCC_except_table{n}").into_bytes(),
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Data,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Undefined,
+                    flags: SymbolFlags::None,
+                });
+                obj.add_symbol_data(sym, et, &funcs[k].1.lsda, 4);
+                obj.add_relocation(cu, Relocation { offset: at, symbol: sym, addend: 0, flags: abs })
+                    .map_err(|e| ObjectError(e.to_string()))?;
+            }
+            for at in personality_relocs {
+                obj.add_relocation(cu, Relocation { offset: at, symbol: personality, addend: 0, flags: abs })
+                    .map_err(|e| ObjectError(e.to_string()))?;
+            }
+        }
         for (at, func_off) in relocs {
             obj.add_relocation(
                 cu,

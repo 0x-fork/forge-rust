@@ -146,6 +146,89 @@ pub struct CompiledFunction {
     pub unwind: UnwindInfo,
     /// Number of machine instructions emitted (statistics).
     pub num_insts: u32,
+    /// Language-specific data area for the personality routine (the
+    /// call-site table of the function's unwind edges, see [`build_lsda`]);
+    /// empty when the function has no landing pads.
+    pub lsda: Vec<u8>,
+}
+
+/// A call instruction with an unwind edge: byte offsets in the function's code.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct CallSite {
+    /// Offset of the call instruction.
+    pub start: u32,
+    /// Length of the call instruction.
+    pub len: u32,
+    /// Offset of the landing pad.
+    pub pad: u32,
+    /// The landing pad catches (stops the search phase); otherwise it is a
+    /// cleanup.
+    pub catch: bool,
+}
+
+fn uleb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// Builds the LSDA (`__gcc_except_tab` / `.gcc_except_table` contents) of a
+/// function of `code_len` bytes in the format the Itanium personality
+/// routines read (Rust's `rust_eh_personality` included): landing pads
+/// relative to the function start, a call-site table in ULEB128 covering
+/// the whole function (ranges without a landing pad say "keep unwinding";
+/// an address missing from the table would mean "terminate"), and, for
+/// catching pads, one action record with a catch-all type.
+pub fn build_lsda(sites: &mut [CallSite], code_len: u32) -> Vec<u8> {
+    const DW_EH_PE_OMIT: u8 = 0xff;
+    const DW_EH_PE_ULEB128: u8 = 0x01;
+    const DW_EH_PE_UDATA4: u8 = 0x03;
+    sites.sort_by_key(|s| s.start);
+    let any_catch = sites.iter().any(|s| s.catch);
+    let mut cs = Vec::new();
+    let mut at = 0u32;
+    let entry = |cs: &mut Vec<u8>, start: u32, len: u32, pad: u32, action: u64| {
+        uleb(cs, start as u64);
+        uleb(cs, len as u64);
+        uleb(cs, pad as u64);
+        uleb(cs, action);
+    };
+    for s in sites.iter() {
+        if s.start > at {
+            entry(&mut cs, at, s.start - at, 0, 0);
+        }
+        entry(&mut cs, s.start, s.len, s.pad, if s.catch { 1 } else { 0 });
+        at = s.start + s.len;
+    }
+    if code_len > at {
+        entry(&mut cs, at, code_len - at, 0, 0);
+    }
+    // Action table: one record (type filter 1 = the catch-all, no next).
+    let actions: &[u8] = if any_catch { &[1, 0] } else { &[] };
+    // Type table: one null entry (catch-all), indexed back from its end.
+    let types: &[u8] = if any_catch { &[0, 0, 0, 0] } else { &[] };
+    let mut cs_len = Vec::new();
+    uleb(&mut cs_len, cs.len() as u64);
+    let mut out = Vec::new();
+    out.push(DW_EH_PE_OMIT); // landing pads are relative to the function start
+    if any_catch {
+        out.push(DW_EH_PE_UDATA4);
+        uleb(&mut out, (1 + cs_len.len() + cs.len() + actions.len() + types.len()) as u64);
+    } else {
+        out.push(DW_EH_PE_OMIT);
+    }
+    out.push(DW_EH_PE_ULEB128);
+    out.extend_from_slice(&cs_len);
+    out.extend_from_slice(&cs);
+    out.extend_from_slice(actions);
+    out.extend_from_slice(types);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -75,6 +75,53 @@ pub struct Summaries {
     v: Vec<AtomicU64>,
     /// What the signature alone promises ([`abi_nocapture`]).
     abi: Vec<u32>,
+    /// Functions inferred never to unwind ([`body_nounwind`]); only filled
+    /// in for modules with `panic=unwind`.
+    nounwind: Vec<std::sync::atomic::AtomicBool>,
+}
+
+/// `f` cannot unwind into its caller: every call that is not an invoking
+/// call (those unwind into a landing pad of `f`, whose own calls count) is
+/// a direct call of a function that does not unwind (`known`, or `f`
+/// itself).
+pub fn body_nounwind(f: &Function, me: FuncId, decls: &ModuleDecls, known: &dyn Fn(FuncId) -> bool) -> bool {
+    for &b in &f.layout {
+        let invoking = f.invoking_call(b);
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Call { callee, .. } => {
+                    if Some(i) != invoking && callee != me && !decls.func(callee).nounwind && !known(callee) {
+                        return false;
+                    }
+                }
+                InstData::CallIndirect { .. } if Some(i) != invoking => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// [`body_nounwind`] for a whole module, cycles included (greatest fixpoint).
+fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls) -> Vec<bool> {
+    let n = decls.funcs.len();
+    let mut nu: Vec<bool> = (0..n).map(|i| bodies.get(i).is_some_and(|b| b.is_some())).collect();
+    if !decls.unwind {
+        return vec![false; n];
+    }
+    loop {
+        let mut changed = false;
+        for (i, b) in bodies.iter().enumerate() {
+            let Some(b) = b else { continue };
+            if nu[i] && !body_nounwind(b, FuncId::new(i), decls, &|g| nu[g.index()]) {
+                nu[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return nu;
+        }
+    }
 }
 
 /// The parameters the ABI says are not captured: the return slot and
@@ -95,7 +142,15 @@ impl Summaries {
     pub fn new(decls: &ModuleDecls) -> Summaries {
         let v: Vec<AtomicU64> = decls.funcs.iter().map(|d| AtomicU64::new(well_known(d).map_or(0, Summary::encode))).collect();
         let abi = decls.funcs.iter().map(|d| abi_nocapture(&d.sig)).collect();
-        Summaries { v, abi }
+        let nounwind = decls.funcs.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        Summaries { v, abi, nounwind }
+    }
+    pub fn set_nounwind(&self, f: FuncId) {
+        self.nounwind[f.index()].store(true, Ordering::Release);
+    }
+    #[inline]
+    pub fn nounwind(&self, f: FuncId) -> bool {
+        self.nounwind.get(f.index()).is_some_and(|b| b.load(Ordering::Acquire))
     }
     pub fn set(&self, f: FuncId, mut s: Summary) {
         s.nocapture |= self.abi[f.index()];
@@ -162,6 +217,16 @@ impl AttrView<'_> {
             return self.table.abi_only(g);
         }
         self.table.get(g)
+    }
+    /// `g` was inferred never to unwind (same visibility rule).
+    #[inline]
+    pub fn nounwind(&self, g: FuncId) -> bool {
+        if let Some((unordered, me)) = self.hidden
+            && (g == me || unordered.contains(g.index()))
+        {
+            return false;
+        }
+        self.table.nounwind(g)
     }
 }
 
@@ -473,7 +538,8 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
             }
         }
     }
-    let out = Summaries { v: (0..n).map(|_| AtomicU64::new(0)).collect(), abi };
+    let nounwind = solve_nounwind(bodies, decls).into_iter().map(std::sync::atomic::AtomicBool::new).collect();
+    let out = Summaries { v: (0..n).map(|_| AtomicU64::new(0)).collect(), abi, nounwind };
     for (i, s) in cur.iter().enumerate() {
         if let Some(s) = s {
             out.set(FuncId::new(i), *s);

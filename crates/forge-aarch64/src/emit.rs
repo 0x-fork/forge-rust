@@ -80,6 +80,8 @@ pub struct EmitCtx {
     pool: Vec<u128>,
     /// (offset of the `ldr q` literal, pool index)
     pool_fix: Vec<(u32, u32)>,
+    /// (offset of the call, landing pad label, catch) per unwind edge.
+    call_sites: Vec<(u32, u32, bool)>,
 }
 
 struct Frame {
@@ -119,6 +121,9 @@ struct Emitter<'a> {
     bound: Vec<u32>,
     /// The last compare emitted in this block, while its flags hold.
     last_cmp: Option<MInst>,
+    /// Offset of the call instruction emitted last.
+    last_call: u32,
+    call_sites: &'a mut Vec<(u32, u32, bool)>,
 }
 
 type R<T> = Result<T, CodegenError>;
@@ -176,6 +181,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         ec.relocs.clear();
         ec.pool.clear();
         ec.pool_fix.clear();
+        ec.call_sites.clear();
         ec.label_off.clear();
         ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
         let slot_off = std::mem::take(&mut ec.slot_off);
@@ -197,6 +203,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             no_pool,
             bound: vec![NONE; lc.num_mblock_ids as usize],
             last_cmp: None,
+            last_call: NONE,
+            call_sites: &mut ec.call_sites,
         };
         let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
         let num_insts = em.num_insts;
@@ -254,12 +262,25 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         if ok {
             let unwind = compact_unwind(&frame);
             let align = if ec.pool.is_empty() { 4 } else { 16 };
+            let mut lsda = Vec::new();
+            if !ec.call_sites.is_empty() {
+                let mut sites = Vec::with_capacity(ec.call_sites.len());
+                for &(start, pad, catch) in ec.call_sites.iter() {
+                    let pad = ec.label_off[ec.forward[pad as usize] as usize];
+                    if pad == NONE || start == NONE {
+                        return err("landing pad without code");
+                    }
+                    sites.push(forge_codegen::CallSite { start, len: 4, pad, catch });
+                }
+                lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
+            }
             return Ok(CompiledFunction {
                 code: std::mem::take(&mut ec.code),
                 relocs: ec.relocs.clone(),
                 align,
                 unwind,
                 num_insts,
+                lsda,
             });
         }
         if long {
@@ -399,6 +420,10 @@ fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
     out.clear();
     match *mi {
         MInst::Jump { target } => out.push(target),
+        MInst::Invoke { normal, pad, .. } => {
+            out.push(normal);
+            out.push(pad);
+        }
         MInst::CondBr { taken, not_taken, .. } => {
             out.push(taken);
             if not_taken != taken {
@@ -606,6 +631,9 @@ fn emit_body(
         for i in mb.start..mb.end {
             match lc.insts[i as usize] {
                 MInst::Jump { target } => out.push(forward[target as usize]),
+                // (Not the landing pad: nothing of this block's state
+                // holds there.)
+                MInst::Invoke { normal, .. } => out.push(forward[normal as usize]),
                 MInst::CondBr { taken, not_taken, .. } => {
                     out.push(forward[taken as usize]);
                     out.push(forward[not_taken as usize]);
@@ -740,7 +768,7 @@ fn const_is_dead(lc: &LowerCtx, edits: &[forge_codegen::Edit], i: u32, end: u32,
         let mut mi = lc.insts[j as usize];
         if matches!(
             mi,
-            MInst::Call { .. } | MInst::CallInd { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. }
+            MInst::Call { .. } | MInst::CallInd { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. }
         ) {
             return false;
         }
@@ -1636,10 +1664,21 @@ impl Emitter<'_> {
                 self.add_imm(h(rd), 31, o);
             }
             MInst::Call { target, .. } => {
+                self.last_call = self.pos();
                 self.reloc(RelocKind::Arm64Call26, target, 0);
                 self.put(enc_bl(0));
             }
-            MInst::CallInd { rn, .. } => self.put(enc_blr(h(rn))),
+            MInst::CallInd { rn, .. } => {
+                self.last_call = self.pos();
+                self.put(enc_blr(h(rn)))
+            }
+            MInst::Invoke { normal, pad, catch } => {
+                self.call_sites.push((self.last_call, pad, catch));
+                let t = forward[normal as usize];
+                if t != next {
+                    self.branch(enc_b(0), t, FixKind::B26);
+                }
+            }
             MInst::Ret { .. } => self.epilogue(),
             MInst::TailCall { target, .. } => {
                 self.restore_frame();

@@ -22,6 +22,7 @@ mod module;
 pub mod parse;
 pub mod print;
 mod types;
+pub mod unwind;
 pub mod verify;
 
 pub use entity::*;

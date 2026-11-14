@@ -83,6 +83,25 @@ pub struct PassCtx<'a> {
     pub attrs: Option<fnattr::AttrView<'a>>,
 }
 
+impl PassCtx<'_> {
+    /// Can a call of `callee` unwind (leave through an unwind edge, or out
+    /// of the calling function)? Never without `panic=unwind`.
+    #[inline]
+    pub fn may_unwind(&self, callee: forge_ir::FuncId) -> bool {
+        self.decls.may_unwind(callee) && !self.attrs.as_ref().is_some_and(|a| a.nounwind(callee))
+    }
+    /// [`PassCtx::may_unwind`] for a call instruction (an indirect call
+    /// may always unwind).
+    #[inline]
+    pub fn call_may_unwind(&self, f: &Function, call: forge_ir::Inst) -> bool {
+        match *f.inst(call) {
+            forge_ir::InstData::Call { callee, .. } => self.may_unwind(callee),
+            forge_ir::InstData::CallIndirect { .. } => self.decls.unwind,
+            _ => false,
+        }
+    }
+}
+
 pub type PassFn = fn(&mut Function, &PassCtx) -> bool;
 
 /// A named per-function pass.

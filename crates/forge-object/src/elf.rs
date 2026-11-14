@@ -442,8 +442,9 @@ block0(v0: i64):
             // Frame with the x19/x20 and d8/d9 pairs.
             unwind: UnwindInfo::CompactUnwind(0x0400_0101),
             num_insts: 12,
+            lsda: Vec::new(),
         };
-        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1 };
+        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new() };
         let funcs = vec![
             (func("f"), f),
             (func("g"), leaf(UnwindInfo::CompactUnwind(0x0200_0000))),

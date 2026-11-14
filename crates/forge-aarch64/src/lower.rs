@@ -81,6 +81,9 @@ pub struct LowerCtx {
     pub has_stack_addr: bool,
     /// Call to lower as a tail call (its block's `return` was skipped).
     pub tail_call: Option<Inst>,
+    /// Invoking call of the block being lowered: its result moves are
+    /// already in the block of the normal edge.
+    pub invoke_call: Option<Inst>,
     pub uses_incoming_stack: bool,
     /// Callee-saved pairs are stored lower register first (the order
     /// Windows unwind codes describe); the other platforms use the order
@@ -240,6 +243,7 @@ impl<'a> Lower<'a> {
         c.has_calls = false;
         c.uses_incoming_stack = false;
         c.tail_call = None;
+        c.invoke_call = None;
         c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }));
         c.aux.clear();
         c.aux_insts.clear();
@@ -986,6 +990,47 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Trap { code: code.0 });
                 Ok(none)
             }
+            InstData::Invoke { normal, unwind, catch } => {
+                let b = Block::new(self.cur_block as usize);
+                let call = f.invoking_call(b).filter(|&c| match *f.inst(c) {
+                    InstData::Call { callee, .. } => {
+                        forge_codegen::legalize::func_id_libcall(callee).is_none()
+                            && !self.decls.func(callee).name.starts_with("__forge_is_constant")
+                    }
+                    _ => true,
+                });
+                if !unwind.args.is_empty() || self.c.in_edges[unwind.block.index()] != 1 || call.is_none() {
+                    return Err(CodegenError::Invalid("unwind edge is not split (forge_ir::unwind::split_unwind_edges)".into()));
+                }
+                let call = call.unwrap();
+                let pad = self.mblock(unwind.block);
+                // The normal edge gets a block of its own: the call ends
+                // this one, so the allocator's view of the unwind edge is
+                // the state right after the call.
+                let target = self.mblock(normal.block);
+                let id = self.new_mblock_id();
+                let saved = std::mem::take(&mut self.c.cur);
+                let sig = match *f.inst(call) {
+                    InstData::Call { callee, .. } => &self.decls.func(callee).sig,
+                    InstData::CallIndirect { sig, .. } => &f.sigs[sig.index()],
+                    _ => unreachable!(),
+                };
+                let rets = self.ret_regs(&classify(sig, &[], self.platform)?)?;
+                self.emit_call_results(call, &rets);
+                let a0 = self.c.args_pool.len() as u32;
+                for k in 0..normal.args.len() {
+                    let a = f.list(normal.args)[k];
+                    let r = self.reg(a);
+                    self.c.args_pool.push(r.as_vreg().unwrap());
+                }
+                let a1 = self.c.args_pool.len() as u32;
+                self.emit(MInst::Jump { target });
+                self.push_aux(id, (a0, a1));
+                self.c.cur = saved;
+                self.c.invoke_call = Some(call);
+                self.emit(MInst::Invoke { normal: id, pad, catch });
+                Ok(none)
+            }
             _ => Err(CodegenError::Invalid("block does not end in a terminator".into())),
         }
     }
@@ -1468,6 +1513,7 @@ fn mem_effect(mi: &MInst) -> u8 {
         | MInst::Ret { .. }
         | MInst::TailCall { .. }
         | MInst::Jump { .. }
+        | MInst::Invoke { .. }
         | MInst::CondBr { .. }
         | MInst::JumpTable { .. }
         | MInst::Trap { .. }

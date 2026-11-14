@@ -127,6 +127,10 @@ pub enum Trap {
     BadArity,
     /// Error raised by a host function.
     Host(String),
+    /// A call is unwinding (`_Unwind_Resume`, or a host function returning
+    /// this); the payload is the exception pointer. Caught by the unwind
+    /// edge of an `invoke`.
+    Unwind(u64),
 }
 
 impl Trap {
@@ -292,6 +296,8 @@ pub struct Interpreter<'m> {
     pub max_depth: u32,
     depth: u32,
     import_counter: u64,
+    /// Exception pointer of the unwind edge taken last.
+    exception: u64,
 }
 
 fn align_up(x: usize, a: usize) -> usize {
@@ -329,6 +335,7 @@ impl<'m> Interpreter<'m> {
             max_depth: 200,
             depth: 0,
             import_counter: 0,
+            exception: 0,
         };
         for (i, d) in module.decls.datas.iter().enumerate() {
             for r in &d.relocs {
@@ -420,6 +427,7 @@ impl<'m> Interpreter<'m> {
                 return Ok(vec![Val::i32(r)]);
             }
             "abort" => return Err(Trap::Abort),
+            "_Unwind_Resume" | "__forge_test_throw" => return Err(Trap::Unwind(arg(0))),
             "sink_mem" => {
                 let bytes = self.mem.slice(arg(0), arg(1))?.to_vec();
                 self.log.push(LogEntry { name: name.into(), args: vec![args[1]], mem: bytes });
@@ -572,8 +580,17 @@ impl<'m> Interpreter<'m> {
                     InstData::TlsAddr { data } => set!(0, self.data_addr[data.index()] as u128),
                     InstData::Call { callee, args } => {
                         let a: Vec<Val> = f.list(args).iter().map(|&v| Val::new(ty!(v), get!(v))).collect();
-                        let r = self.call_id(callee, &a)?;
-                        self.write_results(f, inst, &r, &mut regs)?;
+                        match self.call_id(callee, &a) {
+                            Err(Trap::Unwind(e)) => match self.unwind_edge(f, block, inst) {
+                                Some(d) => {
+                                    self.exception = e;
+                                    next = Some(self.take_edge(f, &d, &mut regs, &mut tmp));
+                                    break;
+                                }
+                                None => return Err(Trap::Unwind(e)),
+                            },
+                            r => self.write_results(f, inst, &r?, &mut regs)?,
+                        }
                     }
                     InstData::CallIndirect { callee, args, .. } => {
                         let addr = get!(callee) as u64;
@@ -585,8 +602,17 @@ impl<'m> Interpreter<'m> {
                         };
                         let id = id.ok_or(Trap::BadIndirectCall(addr))?;
                         let a: Vec<Val> = f.list(args).iter().map(|&v| Val::new(ty!(v), get!(v))).collect();
-                        let r = self.call_id(id, &a)?;
-                        self.write_results(f, inst, &r, &mut regs)?;
+                        match self.call_id(id, &a) {
+                            Err(Trap::Unwind(e)) => match self.unwind_edge(f, block, inst) {
+                                Some(d) => {
+                                    self.exception = e;
+                                    next = Some(self.take_edge(f, &d, &mut regs, &mut tmp));
+                                    break;
+                                }
+                                None => return Err(Trap::Unwind(e)),
+                            },
+                            r => self.write_results(f, inst, &r?, &mut regs)?,
+                        }
                     }
                     InstData::MemOp { kind, args } => {
                         let dst = get!(args[0]) as u64;
@@ -638,9 +664,23 @@ impl<'m> Interpreter<'m> {
                         return Ok(f.list(args).iter().map(|&v| Val::new(ty!(v), get!(v))).collect());
                     }
                     InstData::Trap { code } => return Err(Trap::User(code.0)),
+                    InstData::LandingPad => set!(0, self.exception as u128),
+                    // The invoking call returned.
+                    InstData::Invoke { normal, .. } => {
+                        next = Some(self.take_edge(f, &normal, &mut regs, &mut tmp));
+                    }
                 }
             }
             block = next.ok_or_else(|| Trap::Host(format!("{}: block {block} has no terminator", f.name)))?;
+        }
+    }
+
+    /// The unwind edge of `call`, if it is the invoking call of `block`.
+    fn unwind_edge(&self, f: &Function, block: Block, call: Inst) -> Option<BlockCall> {
+        let insts = f.block_insts(block);
+        match *f.inst(*insts.last()?) {
+            InstData::Invoke { unwind, .. } if insts.len() >= 2 && insts[insts.len() - 2] == call => Some(unwind),
+            _ => None,
         }
     }
 

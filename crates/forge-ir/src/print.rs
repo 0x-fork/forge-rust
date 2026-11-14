@@ -91,6 +91,9 @@ pub fn module_to_string(m: &Module) -> String {
 }
 
 fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> bool) -> fmt::Result {
+    if d.unwind {
+        writeln!(out, "unwind")?;
+    }
     for (i, f) in d.funcs.iter().enumerate() {
         if has_body(FuncId::new(i)) {
             continue;
@@ -128,6 +131,9 @@ fn func_attrs(f: &FuncDecl) -> String {
     }
     if f.noreturn {
         s.push_str(" noreturn");
+    }
+    if f.nounwind {
+        s.push_str(" nounwind");
     }
     s
 }
@@ -344,6 +350,16 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             Ok(())
         }
         InstData::Trap { code } => write!(out, "trap {}", code.0),
+        InstData::LandingPad => {
+            out.push_str("landingpad");
+            Ok(())
+        }
+        InstData::Invoke { ref normal, ref unwind, catch } => {
+            out.push_str("invoke ");
+            write_bc(out, f, normal)?;
+            out.push_str(if catch { ", catch " } else { ", unwind " });
+            write_bc(out, f, unwind)
+        }
     }
 }
 

@@ -116,7 +116,10 @@ pub fn dse(f: &mut Function, cx: &PassCtx) -> bool {
                     // A store the call cannot read stays overwritten by the
                     // later one (if the call does not return, nothing reads
                     // it at all).
-                    killed.retain(|k| !alias.call_may_read(f, cx, i, k));
+                    // A call that unwinds out of the function leaves the
+                    // caller-visible memory to the callers' landing pads.
+                    let unwinds = cx.call_may_unwind(f, i);
+                    killed.retain(|k| !alias.call_may_read(f, cx, i, k) && (!unwinds || alias.is_local(k.base)));
                     f.for_each_arg(i, |a| {
                         let s = alias.slot_of.get(f.resolve(a).index()).copied().unwrap_or(StackSlot::INVALID);
                         if s.is_valid() {

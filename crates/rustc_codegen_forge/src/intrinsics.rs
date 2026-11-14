@@ -399,22 +399,48 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             }
         }
         sym::catch_unwind => {
-            // Unwinding is not supported: just call `f(data)` and report "no panic".
-            args!(fx, args => (f, data, _catch_fn));
+            args!(fx, args => (f, data, catch_fn));
             let f = f.load_scalar(fx);
             let data = data.load_scalar(fx);
+            let catch_fn = catch_fn.load_scalar(fx);
             let sig = forge_ir::Signature::new(&[Type::PTR], &[]);
             let sig = fx.bcx.func.import_signature(sig);
             fx.bcx.call_indirect(sig, f, &[data]);
-            let z = fx.bcx.iconst(Type::I32, 0);
-            let z = match ret.layout().backend_repr {
-                BackendRepr::Scalar(s) => {
-                    let t = fx.scalar_ty(s);
-                    fx.bcx.int_cast(z, t, false)
-                }
-                _ => z,
+            let result = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: i64| {
+                let z = fx.bcx.iconst(Type::I32, v);
+                let z = match ret.layout().backend_repr {
+                    BackendRepr::Scalar(s) => {
+                        let t = fx.scalar_ty(s);
+                        fx.bcx.int_cast(z, t, false)
+                    }
+                    _ => z,
+                };
+                ret.write_cvalue(fx, CValue::by_val(z, ret.layout()));
             };
-            ret.write_cvalue(fx, CValue::by_val(z, ret.layout()));
+            if fx.mcx.unwind {
+                // `f(data)` unwinding lands in a catching pad, which hands
+                // the exception to `catch_fn(data, exception)`: result 1.
+                crate::base::declare_personality(fx);
+                let ok = fx.bcx.create_block();
+                let caught = fx.bcx.create_block();
+                fx.bcx.set_cold(caught);
+                fx.bcx.invoke(ok, caught, true);
+                fx.bcx.seal_block(ok);
+                fx.bcx.seal_block(caught);
+                fx.bcx.switch_to_block(caught);
+                let e = fx.bcx.landingpad();
+                let sig2 = forge_ir::Signature::new(&[Type::PTR, Type::PTR], &[]);
+                let sig2 = fx.bcx.func.import_signature(sig2);
+                fx.bcx.call_indirect(sig2, catch_fn, &[data, e]);
+                result(fx, 1);
+                match target {
+                    Some(t) => fx.bcx.jump(t, &[]),
+                    None => fx.bcx.trap(1),
+                }
+                fx.bcx.switch_to_block(ok);
+            }
+            // Without unwinding: just call `f(data)` and report "no panic".
+            result(fx, 0);
         }
         sym::va_arg | sym::va_copy | sym::va_end => {
             fx.tcx.dcx().span_fatal(source_info.span, "C-variadic functions are not supported by rustc_codegen_forge");

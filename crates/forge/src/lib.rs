@@ -108,6 +108,11 @@ pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) 
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(format!("after optimization: {e}")))?;
     }
+    if module.decls.unwind {
+        for body in module.bodies.iter_mut().flatten() {
+            ir::unwind::split_unwind_edges(body);
+        }
+    }
     let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &forge_object::ObjectOptions { unwind_info: true })
         .map_err(|e| Error(e.to_string()))?;

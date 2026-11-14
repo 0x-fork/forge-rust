@@ -199,6 +199,19 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     }
                 }
                 InstData::Jump { ref dest } => check_bc(dest).err(),
+                InstData::Invoke { ref normal, ref unwind, .. } => {
+                    // The invoking call is the last instruction before the
+                    // terminator; a block without calls is fine (the call
+                    // was removed: the terminator is a jump).
+                    let insts = f.block_insts(b);
+                    let last_call = insts.iter().rposition(|&i| f.inst(i).is_call());
+                    if last_call.is_some_and(|p| p + 2 != insts.len()) {
+                        Some("instructions between the invoking call and its invoke".into())
+                    } else {
+                        check_bc(normal).err().or_else(|| check_bc(unwind).err())
+                    }
+                }
+                InstData::LandingPad => (res(0) != Type::PTR).then(|| "landingpad result must be a pointer".into()),
                 InstData::Brif { cond, ref then_dest, ref else_dest } => {
                     if !t(cond).is_int() {
                         Some("brif condition must be an integer".into())

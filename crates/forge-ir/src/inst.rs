@@ -681,6 +681,10 @@ pub enum InstData {
     Shuffle { args: [Value; 2], idx: [u8; 16] },
     /// Horizontal reduction of all lanes to a scalar of the lane type.
     VReduce { op: BinaryOp, shape: VecShape, arg: Value },
+    /// The exception pointer of the unwind edge the block was entered
+    /// through (see [`InstData::Invoke`]). Only valid in a block reached by
+    /// unwind edges; one result of pointer type.
+    LandingPad,
 
     // ---- terminators ----
     Jump { dest: BlockCall },
@@ -688,6 +692,16 @@ pub enum InstData {
     Switch { arg: Value, table: SwitchRef },
     Return { args: ValueList },
     Trap { code: TrapCode },
+    /// Ends a block whose last call may unwind (`panic=unwind`): the call
+    /// right before this terminator (the *invoking call*) continues at
+    /// `normal` when it returns and at `unwind` when it unwinds. No other
+    /// instruction sits between that call and the terminator, the call's
+    /// results are not available on the unwind path, and every other call
+    /// of the block does not unwind. Without a call in the block, this is
+    /// a jump to `normal`. `catch`: the unwind edge stops the unwinder's
+    /// search phase (`catch_unwind`); otherwise it is a cleanup, which must
+    /// end by resuming the unwind.
+    Invoke { normal: BlockCall, unwind: BlockCall, catch: bool },
 }
 
 impl InstData {
@@ -700,6 +714,7 @@ impl InstData {
                 | InstData::Switch { .. }
                 | InstData::Return { .. }
                 | InstData::Trap { .. }
+                | InstData::Invoke { .. }
         )
     }
 
@@ -812,11 +827,13 @@ impl InstData {
             InstData::VSelect { .. } => "vselect",
             InstData::Shuffle { .. } => "shuffle",
             InstData::VReduce { .. } => "vreduce",
+            InstData::LandingPad => "landingpad",
             InstData::Jump { .. } => "jump",
             InstData::Brif { .. } => "brif",
             InstData::Switch { .. } => "switch",
             InstData::Return { .. } => "return",
             InstData::Trap { .. } => "trap",
+            InstData::Invoke { .. } => "invoke",
         }
     }
 }

@@ -43,6 +43,10 @@ pub(crate) struct ModuleCx<'tcx> {
     pub done: FxHashSet<TodoItem>,
     pub ssa: SsaState,
     pub dump_ir: Option<String>,
+    /// Panics unwind (`-Cpanic=unwind`): calls get unwind edges to the MIR
+    /// cleanup blocks. With `panic=abort` no call unwinds and cleanup
+    /// blocks are dead.
+    pub unwind: bool,
 }
 
 impl<'tcx> ModuleCx<'tcx> {
@@ -52,9 +56,13 @@ impl<'tcx> ModuleCx<'tcx> {
         } else {
             None
         };
+        let unwind = tcx.sess.panic_strategy().unwinds() && !crate::env_flag("FORGE_NO_UNWIND");
+        let mut module = forge_ir::Module::new();
+        module.decls.unwind = unwind;
         ModuleCx {
             tcx,
-            module: forge_ir::Module::new(),
+            unwind,
+            module,
             instances: FxHashMap::default(),
             anon_allocs: FxHashMap::default(),
             todo: Vec::new(),
@@ -85,7 +93,15 @@ impl<'tcx> ModuleCx<'tcx> {
             InlineAttr::Never => InlineHint::Never,
         };
         decl.cold = attrs.flags.contains(CodegenFnAttrFlags::COLD);
-        decl.noreturn = fn_abi.ret.layout.is_uninhabited();
+        if self.unwind {
+            // A diverging function may still unwind into its caller's
+            // landing pads: `noreturn` (nothing of the caller runs after
+            // the call) does not hold.
+            decl.cold |= fn_abi.ret.layout.is_uninhabited();
+            decl.nounwind = !fn_abi.can_unwind;
+        } else {
+            decl.noreturn = fn_abi.ret.layout.is_uninhabited();
+        }
         self.instances.insert(instance, id);
         id
     }
@@ -111,7 +127,10 @@ impl<'tcx> ModuleCx<'tcx> {
                 p.ext = forge_ir::ArgExt::Zext;
             }
         }
-        self.module.declare_func(name, sig, Linkage::Import)
+        let id = self.module.declare_func(name, sig, Linkage::Import);
+        // C functions do not unwind (the unwinder's own entry point aside).
+        self.module.decls.funcs[id.index()].nounwind = name != "_Unwind_Resume";
+        id
     }
 
     pub fn finalize_constants(&mut self) {
@@ -133,6 +152,14 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub caller_location: Option<CValue<'tcx>>,
     /// Emit `nonnull` markers (only when optimizing).
     pub emit_nonnull: bool,
+    /// Where a call of the terminator being translated unwinds to.
+    pub unwind_dest: Option<Block>,
+    /// Landing pad per MIR cleanup block.
+    pub landing_pads: FxHashMap<BasicBlock, Block>,
+    /// Landing pad of `UnwindAction::Terminate`, per reason.
+    pub terminate_pads: Vec<(UnwindTerminateReason, Block)>,
+    /// The exception pointer on its way from a landing pad to `resume`.
+    pub exc_var: Option<forge_ir::builder::Variable>,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {
@@ -537,6 +564,10 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             local_map: IndexVec::with_capacity(mir.local_decls.len()),
             caller_location: None,
             emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
+            unwind_dest: None,
+            landing_pads: FxHashMap::default(),
+            terminate_pads: Vec::new(),
+            exc_var: None,
         };
         codegen_fn_body(&mut fx, start_block);
         fx.bcx.finalize();
@@ -639,10 +670,13 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     for (bb, bb_data) in fx.mir.basic_blocks.iter_enumerated() {
         let block = fx.get_block(bb);
         fx.bcx.switch_to_block(block);
-        if !reachable.contains(bb) || bb_data.is_cleanup {
-            // Unwinding is not supported (panic=abort semantics): cleanup blocks are dead.
+        if !reachable.contains(bb) || (bb_data.is_cleanup && !fx.mcx.unwind) {
+            // panic=abort: cleanup blocks are dead.
             fx.bcx.trap(1);
             continue;
+        }
+        if bb_data.is_cleanup {
+            fx.bcx.set_cold(block);
         }
         if bb_data.statements.iter().any(|s| assumes_false(fx, s)) {
             // `assume(false)`: reaching the block is UB. This is how MIR
@@ -658,7 +692,98 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     }
 }
 
-fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, _bb: BasicBlock, bb_data: &'tcx BasicBlockData<'tcx>) {
+/// The exception pointer variable of the function.
+fn exc_var(fx: &mut FunctionCx<'_, '_, '_>) -> forge_ir::builder::Variable {
+    if let Some(v) = fx.exc_var {
+        return v;
+    }
+    let v = fx.bcx.declare_var(Type::PTR);
+    fx.exc_var = Some(v);
+    v
+}
+
+/// Declares the personality routine of the functions with landing pads.
+pub(crate) fn declare_personality(fx: &mut FunctionCx<'_, '_, '_>) {
+    if fx.mcx.module.decls.personality.is_some() {
+        return;
+    }
+    let id = match fx.tcx.lang_items().eh_personality() {
+        Some(def_id) => fx.mcx.get_func(Instance::mono(fx.tcx, def_id)),
+        None => fx.mcx.module.declare_func("rust_eh_personality", Signature::default(), Linkage::Import),
+    };
+    fx.mcx.module.decls.personality = Some(id);
+}
+
+/// The block a call of the current terminator unwinds to, if it needs one.
+fn unwind_block<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, action: UnwindAction, span: Span) -> Option<Block> {
+    if !fx.mcx.unwind {
+        return None;
+    }
+    let saved = fx.bcx.current_block();
+    let pad = match action {
+        UnwindAction::Continue | UnwindAction::Unreachable => return None,
+        UnwindAction::Cleanup(bb) => {
+            if let Some(&b) = fx.landing_pads.get(&bb) {
+                return Some(b);
+            }
+            let pad = fx.bcx.create_block();
+            fx.bcx.set_cold(pad);
+            fx.bcx.switch_to_block(pad);
+            let e = fx.bcx.landingpad();
+            let var = exc_var(fx);
+            fx.bcx.def_var(var, e);
+            let target = fx.get_block(bb);
+            fx.bcx.jump(target, &[]);
+            fx.landing_pads.insert(bb, pad);
+            pad
+        }
+        UnwindAction::Terminate(reason) => {
+            if let Some(&(_, b)) = fx.terminate_pads.iter().find(|(r, _)| *r == reason) {
+                return Some(b);
+            }
+            let pad = fx.bcx.create_block();
+            fx.bcx.set_cold(pad);
+            fx.bcx.switch_to_block(pad);
+            fx.bcx.landingpad();
+            codegen_panic_inner(fx, reason.lang_item(), &[], span);
+            fx.terminate_pads.push((reason, pad));
+            pad
+        }
+    };
+    declare_personality(fx);
+    if let Some(b) = saved {
+        fx.bcx.switch_to_block(b);
+    }
+    Some(pad)
+}
+
+/// Ends the current block after a call that may unwind to the current
+/// unwind destination; the code that follows runs when the call returns.
+pub(crate) fn invoke_after_call(fx: &mut FunctionCx<'_, '_, '_>, can_unwind: bool) {
+    if let Some(pad) = fx.unwind_dest
+        && can_unwind
+    {
+        let cont = fx.bcx.create_block();
+        fx.bcx.invoke(cont, pad, false);
+        fx.bcx.switch_to_block(cont);
+        fx.bcx.seal_block(cont);
+    }
+}
+
+fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, bb_data: &'tcx BasicBlockData<'tcx>) {
+    let source_info = bb_data.terminator().source_info;
+    let _ = bb;
+    fx.unwind_dest = match &bb_data.terminator().kind {
+        TerminatorKind::Call { unwind, .. } | TerminatorKind::Drop { unwind, .. } | TerminatorKind::Assert { unwind, .. } => {
+            unwind_block(fx, *unwind, source_info.span)
+        }
+        _ => None,
+    };
+    codegen_terminator_inner(fx, bb_data);
+    fx.unwind_dest = None;
+}
+
+fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'tcx BasicBlockData<'tcx>) {
     let source_info = bb_data.terminator().source_info;
     match &bb_data.terminator().kind {
         TerminatorKind::Goto { target, .. } => {
@@ -798,6 +923,16 @@ fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, _bb: BasicBlock, 
         }
         TerminatorKind::UnwindTerminate(reason) => {
             codegen_panic_inner(fx, reason.lang_item(), &[], source_info.span);
+        }
+        TerminatorKind::UnwindResume if fx.mcx.unwind => {
+            let b = fx.bcx.current_block().unwrap();
+            fx.bcx.set_cold(b);
+            let var = exc_var(fx);
+            let e = fx.bcx.use_var(var);
+            let id = fx.mcx.lib_func("_Unwind_Resume", &[Type::PTR], &[]);
+            fx.mcx.module.decls.funcs[id.index()].cold = true;
+            fx.bcx.call(id, &[e], &[]);
+            fx.bcx.trap(1);
         }
         TerminatorKind::UnwindResume | TerminatorKind::Unreachable => {
             let b = fx.bcx.current_block().unwrap();
@@ -1182,9 +1317,16 @@ pub(crate) fn codegen_panic_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lang_
         ..Default::default()
     };
     let id = fx.mcx.module.declare_func(symbol_name, sig, Linkage::Import);
-    fx.mcx.module.decls.funcs[id.index()].noreturn = true;
     fx.mcx.module.decls.funcs[id.index()].cold = true;
-    fx.bcx.call(id, args, &[]);
+    if fx.mcx.unwind {
+        let can_unwind = fx.mcx.fn_abi(instance).can_unwind;
+        fx.mcx.module.decls.funcs[id.index()].nounwind |= !can_unwind;
+        fx.bcx.call(id, args, &[]);
+        invoke_after_call(fx, can_unwind);
+    } else {
+        fx.mcx.module.decls.funcs[id.index()].noreturn = true;
+        fx.bcx.call(id, args, &[]);
+    }
     fx.bcx.trap(1);
 }
 

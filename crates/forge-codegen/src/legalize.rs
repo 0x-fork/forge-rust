@@ -572,6 +572,11 @@ impl Legalizer<'_> {
             InstData::Trap { code } => {
                 self.add(b, InstData::Trap { code }, &[]);
             }
+            InstData::Invoke { normal, unwind, catch } => {
+                let normal = self.block_call(&normal);
+                let unwind = self.block_call(&unwind);
+                self.add(b, InstData::Invoke { normal, unwind, catch }, &[]);
+            }
             _ => return Err(format!("i128 operand of `{}` is not supported", d.opcode_name())),
         }
         Ok(())
@@ -646,7 +651,7 @@ impl Legalizer<'_> {
             InstData::MemOp { args, .. } => args.iter_mut().for_each(m),
             // Vector instructions never take i128 operands (`bitcast`
             // v128 <-> i128 is a `Unary` handled above).
-            InstData::Vconst { .. } => {}
+            InstData::Vconst { .. } | InstData::LandingPad => {}
             InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }

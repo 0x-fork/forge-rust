@@ -62,6 +62,8 @@ pub struct FuncDecl {
     pub cold: bool,
     /// The function never returns (e.g. panics); calls to it end a path.
     pub noreturn: bool,
+    /// Calls of the function never unwind (see [`ModuleDecls::unwind`]).
+    pub nounwind: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -121,6 +123,14 @@ pub struct DataDecl {
 pub struct ModuleDecls {
     pub funcs: Vec<FuncDecl>,
     pub datas: Vec<DataDecl>,
+    /// Panics unwind (`panic=unwind`): a call may leave its caller through
+    /// an unwind edge ([`InstData::Invoke`](crate::InstData::Invoke)) or,
+    /// without one, straight out of the function, unless the callee is
+    /// `nounwind`. When false (the default) no call unwinds.
+    pub unwind: bool,
+    /// The personality routine of functions with landing pads
+    /// (`rust_eh_personality` when not set).
+    pub personality: Option<FuncId>,
     func_names: FxHashMap<String, FuncId>,
     data_names: FxHashMap<String, DataId>,
 }
@@ -145,6 +155,7 @@ impl ModuleDecls {
             inline: InlineHint::None,
             cold: false,
             noreturn: false,
+            nounwind: false,
         });
         self.func_names.insert(name.to_string(), id);
         id
@@ -185,6 +196,11 @@ impl ModuleDecls {
     }
     pub fn data_by_name(&self, name: &str) -> Option<DataId> {
         self.data_names.get(name).copied()
+    }
+    /// Can a call of `id` unwind?
+    #[inline]
+    pub fn may_unwind(&self, id: FuncId) -> bool {
+        self.unwind && !self.funcs[id.index()].nounwind
     }
     #[inline]
     pub fn func(&self, id: FuncId) -> &FuncDecl {
@@ -305,6 +321,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
     let mut out = Module::new();
     for m in mods {
         let Module { decls, mut bodies } = m;
+        out.decls.unwind |= decls.unwind;
         bodies.resize_with(decls.funcs.len(), || None);
         // Function declarations.
         let mut fmap = Vec::with_capacity(decls.funcs.len());
@@ -335,13 +352,15 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                     } else if d.linkage == Linkage::Import {
                         let ed = &mut out.decls.funcs[e.index()];
                         ed.noreturn |= d.noreturn;
+                        ed.nounwind |= d.nounwind;
                         ed.cold |= d.cold;
                         e
                     } else if el == Linkage::Import {
                         let ed = &mut out.decls.funcs[e.index()];
-                        let (nr, cold) = (ed.noreturn, ed.cold);
+                        let (nr, nu, cold) = (ed.noreturn, ed.nounwind, ed.cold);
                         *ed = d.clone();
                         ed.noreturn |= nr;
+                        ed.nounwind |= nu;
                         ed.cold |= cold;
                         keep[i] = defined;
                         e
@@ -352,6 +371,9 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                 }
             };
             fmap.push(id);
+        }
+        if let Some(p) = decls.personality {
+            out.decls.personality = Some(fmap[p.index()]);
         }
         // Data declarations (contents are copied once all ids are known).
         let mut dmap = Vec::with_capacity(decls.datas.len());

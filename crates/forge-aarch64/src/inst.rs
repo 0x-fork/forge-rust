@@ -598,6 +598,10 @@ pub enum MInst {
     TailCall { target: RelocTarget, info: u32 },
 
     Jump { target: u32 },
+    /// Ends a block right after its call: the call returns to `normal`
+    /// (a block holding the result moves) or unwinds to the landing pad
+    /// `pad`. Emitted as a jump to `normal`; records the call site.
+    Invoke { normal: u32, pad: u32, catch: bool },
     CondBr { kind: CondBrKind, taken: u32, not_taken: u32 },
     /// Indirect jump through an inline table; `idx` must be in range and
     /// zero-extended to 64 bits. Targets are `jt_targets[start..start+len]`.
@@ -780,7 +784,7 @@ impl MInst {
                 v(rt, Use);
                 v(rn, Use)
             }
-            MInst::Fence { .. } | MInst::Jump { .. } | MInst::Trap { .. } => {}
+            MInst::Fence { .. } | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } => {}
             MInst::SymbolAddr { rd, .. } | MInst::StackAddr { rd, .. } => v(rd, Def),
             MInst::TlsAddr { info, .. } | MInst::Call { info, .. } | MInst::Ret { info } | MInst::TailCall { info, .. } => {
                 let ci = infos[*info as usize];

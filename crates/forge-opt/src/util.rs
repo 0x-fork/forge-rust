@@ -140,6 +140,13 @@ pub fn edge(f: &Function, term: Inst, idx: usize) -> BlockCall {
             let t = &f.switches[table.index()];
             if idx < t.cases.len() { t.cases[idx].1 } else { t.default }
         }
+        InstData::Invoke { normal, unwind, .. } => {
+            if idx == 0 {
+                normal
+            } else {
+                unwind
+            }
+        }
         _ => unreachable!("not a branch"),
     }
 }
@@ -159,6 +166,13 @@ pub fn edge_mut(f: &mut Function, term: Inst, idx: usize) -> &mut BlockCall {
                 else_dest
             }
         }
+        InstData::Invoke { normal, unwind, .. } => {
+            if idx == 0 {
+                normal
+            } else {
+                unwind
+            }
+        }
         _ => unreachable!("not a branch"),
     }
 }
@@ -166,7 +180,7 @@ pub fn edge_mut(f: &mut Function, term: Inst, idx: usize) -> &mut BlockCall {
 pub fn num_edges(f: &Function, term: Inst) -> usize {
     match f.insts[term.index()] {
         InstData::Jump { .. } => 1,
-        InstData::Brif { .. } => 2,
+        InstData::Brif { .. } | InstData::Invoke { .. } => 2,
         InstData::Switch { table, .. } => f.switches[table.index()].cases.len() + 1,
         _ => 0,
     }
@@ -295,6 +309,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
         | InstData::Vconst { .. }
+        | InstData::LandingPad
         | InstData::Trap { .. } => {}
         InstData::Unary { arg, .. }
         | InstData::Splat { arg, .. }
@@ -364,6 +379,10 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
             res_list(values, pool, t.default.args);
         }
         InstData::Return { args } => res_list(values, pool, *args),
+        InstData::Invoke { normal, unwind, .. } => {
+            res_list(values, pool, normal.args);
+            res_list(values, pool, unwind.args);
+        }
     }
 }
 

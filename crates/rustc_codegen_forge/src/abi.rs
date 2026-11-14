@@ -366,7 +366,9 @@ fn emit_call<'tcx>(
             fx.bcx.call_indirect(sig, callee, args)
         }
     };
-    fx.bcx.func.inst_results(inst).collect()
+    let results = fx.bcx.func.inst_results(inst).collect();
+    crate::base::invoke_after_call(fx, fn_abi.can_unwind);
+    results
 }
 
 /// Calls `f` with the sret pointer (if any), then stores the call results into `ret_place`.

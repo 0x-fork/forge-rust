@@ -310,6 +310,7 @@ impl Function {
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
             | InstData::Vconst { .. }
+            | InstData::LandingPad
             | InstData::Trap { .. } => {}
             InstData::Unary { arg, .. }
             | InstData::Splat { arg, .. }
@@ -369,6 +370,10 @@ impl Function {
                 lst(t.default.args, &mut f)
             }
             InstData::Return { args } => lst(*args, &mut f),
+            InstData::Invoke { normal, unwind, .. } => {
+                lst(normal.args, &mut f);
+                lst(unwind.args, &mut f)
+            }
         }
     }
 
@@ -395,6 +400,7 @@ impl Function {
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
             | InstData::Vconst { .. }
+            | InstData::LandingPad
             | InstData::Trap { .. } => {}
             InstData::Unary { arg, .. }
             | InstData::Splat { arg, .. }
@@ -454,6 +460,10 @@ impl Function {
                 lst(pool, t.default.args, &mut f)
             }
             InstData::Return { args } => lst(pool, *args, &mut f),
+            InstData::Invoke { normal, unwind, .. } => {
+                lst(pool, normal.args, &mut f);
+                lst(pool, unwind.args, &mut f)
+            }
         }
     }
 
@@ -476,6 +486,7 @@ impl Function {
             match self.insts[i] {
                 InstData::Call { .. }
                 | InstData::Jump { .. }
+                | InstData::Invoke { .. }
                 | InstData::Return { .. } => {}
                 InstData::Switch { arg, .. } => {
                     if let InstData::Switch { arg: a, .. } = &mut self.insts[i] {
@@ -497,6 +508,10 @@ impl Function {
                 f(then_dest);
                 f(else_dest)
             }
+            InstData::Invoke { normal, unwind, .. } => {
+                f(normal);
+                f(unwind)
+            }
             InstData::Switch { table, .. } => {
                 let t = &self.switches[table.index()];
                 for (_, bc) in &t.cases {
@@ -515,6 +530,10 @@ impl Function {
             InstData::Brif { then_dest, else_dest, .. } => {
                 f(then_dest);
                 f(else_dest)
+            }
+            InstData::Invoke { normal, unwind, .. } => {
+                f(normal);
+                f(unwind)
             }
             InstData::Switch { table, .. } => {
                 let t = &mut self.switches[table.index()];

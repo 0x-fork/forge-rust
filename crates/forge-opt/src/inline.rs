@@ -373,6 +373,9 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         if let Some(t0) = t0 {
             crate::FNATTR_NANOS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        if decls.unwind && attrs.is_some_and(|a| crate::fnattr::body_nounwind(&body, fid, decls, &|g| a.nounwind(g))) {
+            summaries.set_nounwind(fid);
+        }
         if let Some(s) = sum {
             summaries.set(fid, s);
             if print_attrs {
@@ -909,7 +912,7 @@ fn inline_into(
         let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
         let slow = if partial { dn.partial.as_ref().map(|p| (p, callee)) } else { None };
-        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow);
+        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls));
         size += cost;
         count += 1;
         let d = depth.get(b.index()).copied().unwrap_or(0);
@@ -964,7 +967,7 @@ fn inline_into(
 /// Inlines `callee` at `call` (the `pos`-th instruction of `b`). Returns the
 /// cloned blocks (in callee layout order) and the continuation block.
 pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &Function) -> (SmallVec<[Block; 4]>, Block) {
-    inline_call_ex(f, b, pos, call, callee, None)
+    inline_call_ex(f, b, pos, call, callee, None, None)
 }
 
 fn inline_call_ex(
@@ -974,6 +977,7 @@ fn inline_call_ex(
     call: Inst,
     callee: &Function,
     partial: Option<(&Partial, FuncId)>,
+    decls: Option<&ModuleDecls>,
 ) -> (SmallVec<[Block; 4]>, Block) {
     let InstData::Call { args, .. } = *f.inst(call) else { unreachable!() };
     let skip = |cb: Block| partial.is_some_and(|(p, _)| p.region[cb.index()]);
@@ -1098,6 +1102,11 @@ fn inline_call_ex(
             InstData::Return { args } => {
                 InstData::Jump { dest: BlockCall { block: cont, args: list(f, args, &mut buf) } }
             }
+            InstData::Invoke { normal, unwind, catch } => InstData::Invoke {
+                normal: BlockCall { block: bmap[normal.block.index()], args: list(f, normal.args, &mut buf) },
+                unwind: BlockCall { block: bmap[unwind.block.index()], args: list(f, unwind.args, &mut buf) },
+                catch,
+            },
             InstData::StackAddr { slot, offset } => InstData::StackAddr { slot: smap[slot.index()], offset },
             InstData::Load { ty, flags, addr, offset } if flags.contains(MemFlags::SCOPED) => InstData::Load {
                 ty,
@@ -1116,6 +1125,48 @@ fn inline_call_ex(
     let entry_call = f.block_call(bmap[centry.index()], &[]);
     let j = f.make_inst(InstData::Jump { dest: entry_call }, &[]);
     f.append_inst(b, j);
+    // The call was an invoking call: what unwound out of the callee now
+    // unwinds to the call's landing pad. Every call of the inlined body
+    // that may unwind and has no unwind edge of its own (the callee's
+    // `_Unwind_Resume` calls included) ends its block with an `invoke` to
+    // that pad.
+    if let [t] = f.blocks[cont.index()].insts[..]
+        && let InstData::Invoke { normal, unwind, catch } = f.insts[t.index()]
+    {
+        f.insts[t.index()] = InstData::Jump { dest: normal };
+        let mut k = 0;
+        while k < blocks.len() {
+            let nb = blocks[k];
+            k += 1;
+            let own = f.invoking_call(nb);
+            let insts = &f.blocks[nb.index()].insts;
+            let pos = insts.iter().position(|&i| {
+                Some(i) != own
+                    && match f.insts[i.index()] {
+                        InstData::Call { callee, .. } => !decls.is_some_and(|d| d.func(callee).nounwind),
+                        InstData::CallIndirect { .. } => true,
+                        _ => false,
+                    }
+            });
+            let Some(pos) = pos else { continue };
+            let rest_insts = f.blocks[nb.index()].insts.split_off(pos + 1);
+            let rest = f.create_block();
+            f.blocks[rest.index()].insts = rest_insts;
+            f.blocks[rest.index()].cold = f.blocks[nb.index()].cold;
+            let ua: SmallVec<[Value; 8]> = f.list(unwind.args).iter().copied().collect();
+            let ul = f.make_list(&ua);
+            let inv = f.make_inst(
+                InstData::Invoke {
+                    normal: BlockCall { block: rest, args: ValueList::EMPTY },
+                    unwind: BlockCall { block: unwind.block, args: ul },
+                    catch,
+                },
+                &[],
+            );
+            f.append_inst(nb, inv);
+            blocks.insert(k, rest);
+        }
+    }
     (blocks, cont)
 }
 
@@ -1176,6 +1227,7 @@ fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
+        | InstData::LandingPad
         | InstData::Trap { .. } => {}
         // Operands in value lists / block calls / switch tables are remapped by the caller.
         InstData::Call { .. }
@@ -1183,6 +1235,7 @@ fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
         | InstData::Jump { .. }
         | InstData::Brif { .. }
         | InstData::Switch { .. }
+        | InstData::Invoke { .. }
         | InstData::Return { .. } => {}
     }
 }

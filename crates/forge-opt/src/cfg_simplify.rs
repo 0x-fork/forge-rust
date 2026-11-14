@@ -18,8 +18,24 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    simplify(f)
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let c = simplify_invokes(f, cx);
+    simplify(f) | c
+}
+
+/// An `invoke` whose call cannot unwind is a jump to its normal edge.
+pub fn simplify_invokes(f: &mut Function, cx: &PassCtx) -> bool {
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let Some(t) = f.terminator(b) else { continue };
+        let InstData::Invoke { normal, .. } = f.insts[t.index()] else { continue };
+        if f.invoking_call(b).is_some_and(|c| !cx.call_may_unwind(f, c)) {
+            f.insts[t.index()] = InstData::Jump { dest: normal };
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn simplify(f: &mut Function) -> bool {
@@ -61,6 +77,11 @@ pub fn fold_branches(f: &mut Function) -> bool {
         let b = f.layout[bi];
         let Some(t) = f.terminator(b) else { continue };
         match f.insts[t.index()] {
+            // No call left in the block: nothing unwinds.
+            InstData::Invoke { normal, .. } if !f.block_insts(b).iter().any(|&i| f.inst(i).is_call()) => {
+                f.insts[t.index()] = InstData::Jump { dest: normal };
+                changed = true;
+            }
             InstData::Brif { cond, then_dest, else_dest } => {
                 if let Some((ty, c)) = iconst_of(f, cond) {
                     let dest = if mask(ty, c) != 0 { then_dest } else { else_dest };
@@ -232,6 +253,11 @@ fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
             let InstData::Jump { dest } = f.insts[t.index()] else { break };
             let b = dest.block;
             if b == p || b == entry || npreds[b.index()] != 1 || removed.contains(b.index()) {
+                break;
+            }
+            // An `invoke` applies to the last call of its block: `b` must
+            // bring its own (else a call of `p` would get the unwind edge).
+            if matches!(f.terminator(b).map(|t| &f.insts[t.index()]), Some(InstData::Invoke { .. })) && f.invoking_call(b).is_none() {
                 break;
             }
             // Replace b's params by the jump args.

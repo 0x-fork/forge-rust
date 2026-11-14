@@ -300,6 +300,8 @@ impl<'a> P<'a> {
                 d.cold = true
             } else if self.eat_ident("noreturn") {
                 d.noreturn = true
+            } else if self.eat_ident("nounwind") {
+                d.nounwind = true
             } else {
                 break;
             }
@@ -322,6 +324,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         let Tok::Ident(kw) = tok else { return p.err(format!("expected decl/data/func, found {tok:?}")) };
         p.pos += 1;
         match kw.as_str() {
+            "unwind" => m.decls.unwind = true,
             "decl" | "func" => {
                 let name = p.sym()?;
                 let sig = p.sig()?;
@@ -899,6 +902,19 @@ fn parse_inst(p: &mut P<'_>, f: &mut Function, cx: &mut FnCtx, decls: &ModuleDec
             }
             let args = f.make_list(&vals);
             f.make_inst(InstData::Return { args }, &[])
+        }
+        "landingpad" => f.make_inst(InstData::LandingPad, &[Type::PTR]),
+        "invoke" => {
+            let normal = parse_bc(p, f, cx)?;
+            comma!();
+            let kind = p.ident()?;
+            let catch = match kind.as_str() {
+                "catch" => true,
+                "unwind" => false,
+                _ => return p.err(format!("expected `unwind` or `catch`, found {kind}")),
+            };
+            let unwind = parse_bc(p, f, cx)?;
+            f.make_inst(InstData::Invoke { normal, unwind, catch }, &[])
         }
         "trap" => {
             let code = if p.at_eol() { 0 } else { p.int()? as u16 };
