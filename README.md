@@ -84,13 +84,13 @@ that is what makes `hashmap` (hashbrown's NEON groups) faster than LLVM.
 
 | workload | LLVM | Forge | Forge / LLVM |
 |---|---:|---:|---:|
-| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 5) | 4.1–4.3 G | 5.0–5.4 G | **1.20–1.24×** |
+| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 5) | 3.86 G | 4.66 G | **1.21×** (instructions 18.2 G / 21.4 G: 1.17×) |
 | `syn` (CPU time) | 1.20 s | 1.57 s | ~1.3× |
 | `regex` + `serde_json` (bench/realworld) | 0.011 s | 0.014 s | ~1.3× (too short to be precise) |
 
 Outputs are identical. Cycles and instructions come from `/usr/bin/time -l`;
 they move far less than CPU time on the loaded machine. The `syn` gap went
-from 1.63× to ~1.22× (cycles) with four changes, measured one by one:
+from 1.63× to ~1.21× (cycles) with these changes, measured one by one:
 
 | change | syn cycles vs LLVM |
 |---|---:|
@@ -99,12 +99,19 @@ from 1.63× to ~1.22× (cycles) with four changes, measured one by one:
 | `memcmp` of a constant length → loads; equality propagation (`len == 8` makes `memcmp(.., len)` constant) | 1.29× |
 | tail calls (`b` instead of `bl` + `ret`: 236 → 1242 in syn) | 1.24× |
 | niche-discriminant compare folds, `branch_dup`, if-conversion of covered loads, readonly `&T` arguments | ~1.22× (−2% instructions) |
+| SROA no longer stores never-written fields back when a slot escapes (zero stores to the stack: 13 187 → 908) | −1.4% cycles |
+| full unrolling of pointer loops over constant tables with early exits (proc-macro2's `["r\"", "r#\"", ..].iter().any(starts_with)`, run per identifier; that pattern alone: 11× faster) | −2.9% cycles |
+| `assume(ub_checks)` blocks become unreachable when checks are off (release kept 145 precondition panics) | −1.5% instructions, cycles flat |
 
-What remains is spread out: Forge still executes ~21% more instructions.
-The largest structural item is register allocation: Forge emits 8× more
-stack stores than LLVM (spills are stored right after the definition,
-even when only a rare path reloads them). More inlining does not help
-(thresholds 200 and 400 are slower). The sort benchmarks would also
+What remains is spread out: Forge still executes ~17% more instructions.
+Register allocation is not the bottleneck it looked like: most of the
+"8× more stack stores" were the SROA zero stores above, and moving spill
+stores from definitions to the (less frequent) places where a value
+leaves its register, by a loop-depth frequency estimate, removed stores
+from hot loops without a measurable gain (Apple cores absorb them). More
+inlining does not help (thresholds 200 and 400 are slower), and neither
+does less: halving the threshold for callees with loops shrinks syn's
+code 16% but costs 4% more instructions. The sort benchmarks would also
 benefit from `noalias` on `&mut` arguments (stores into a scratch buffer
 currently block hoisting loads from the slice).
 
