@@ -83,7 +83,8 @@ typedef __m128i uint8x16_t;
 
 /// Adapts a C driver written for the host (AArch64) to the test target.
 fn port_c(src: &str) -> String {
-    if cc_target_args().is_empty() || !src.contains("#include <arm_neon.h>") {
+    let x86 = test_triple_override().is_some_and(|t| t.starts_with("x86_64"));
+    if !x86 || !src.contains("#include <arm_neon.h>") {
         return src.to_string();
     }
     let mut s = src.replace("#include <arm_neon.h>", X86_NEON_SHIM);

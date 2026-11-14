@@ -238,7 +238,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         code: std::mem::take(&mut ec.code),
         relocs: ec.relocs.clone(),
         align,
-        unwind: if darwin { compact_unwind(&frame) } else { UnwindInfo::None },
+        // Also the frame description the ELF writer turns into `.eh_frame`.
+        unwind: compact_unwind(&frame),
         num_insts,
         lsda,
     })
@@ -1668,12 +1669,24 @@ impl Emitter<'_> {
             }
             MInst::TlsAddr { target, .. } => {
                 if !self.darwin {
-                    return Err(CodegenError::Unsupported("thread-locals on this x86-64 target".into()));
+                    // ELF general dynamic, in the fixed 16-byte form linkers
+                    // relax to initial-exec or local-exec in executables:
+                    //   data16 lea rdi, [rip + sym@TLSGD]
+                    //   data16 data16 rex.W call __tls_get_addr@PLT
+                    self.code.extend_from_slice(&[0x66, 0x48, 0x8D, 0x3D]);
+                    let at = self.code.len();
+                    enc::imm32(self.code, 0);
+                    self.reloc(at, RelocKind::X86TlsGd, target, 0);
+                    self.code.extend_from_slice(&[0x66, 0x66, 0x48, 0xE8]);
+                    let at = self.code.len();
+                    enc::imm32(self.code, 0);
+                    self.reloc(at, RelocKind::X86CallPc32, RelocTarget::LibCall(forge_codegen::LibCall::TlsGetAddr), 0);
+                } else {
+                    // mov rdi, [rip + sym@TLVP]; call [rdi]
+                    let at = enc::rm(self.code, 0, true, 0x8B, 7, Mem::rip(), false);
+                    self.reloc(at, RelocKind::X86TlvPcRel32, target, 0);
+                    enc::rm(self.code, 0, false, 0xFF, 2, Mem::base(7, 0), false);
                 }
-                // mov rdi, [rip + sym@TLVP]; call [rdi]
-                let at = enc::rm(self.code, 0, true, 0x8B, 7, Mem::rip(), false);
-                self.reloc(at, RelocKind::X86TlvPcRel32, target, 0);
-                enc::rm(self.code, 0, false, 0xFF, 2, Mem::base(7, 0), false);
             }
             MInst::StackAddr { rd, slot, off } => {
                 let m = self.amode(AMode::Slot { slot, off });

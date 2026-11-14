@@ -1,6 +1,7 @@
 #!/bin/sh
-# The aarch64 Linux container used to link and run Forge's Linux output from
-# a Mac (Docker's VM is linux/arm64 on Apple silicon, so it runs natively).
+# The Linux container used to link and run Forge's Linux output from a Mac.
+# FORGE_LINUX_ARCH selects the architecture: arm64 (the default; Docker's VM
+# is linux/arm64 on Apple silicon, so it runs natively) or amd64 (emulated).
 #
 #   scripts/linux/container.sh up      build the image if needed, start the container
 #   scripts/linux/container.sh down    remove the container
@@ -14,19 +15,22 @@
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-IMAGE=${FORGE_LINUX_IMAGE:-forge-linux-arm64}
-NAME=${FORGE_LINUX_CONTAINER:-forge-linux-$(printf %s "$ROOT" | cksum | cut -d' ' -f1)}
+ARCH=${FORGE_LINUX_ARCH:-arm64}
+IMAGE=${FORGE_LINUX_IMAGE:-forge-linux-$ARCH}
+SUFFIX=$(printf %s "$ROOT" | cksum | cut -d' ' -f1)
+[ "$ARCH" = arm64 ] || SUFFIX=$ARCH-$SUFFIX
+NAME=${FORGE_LINUX_CONTAINER:-forge-linux-$SUFFIX}
 case "${1:-up}" in
 name)
     echo "$NAME"
     ;;
 up)
-    docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build --platform linux/arm64 -t "$IMAGE" "$HERE"
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build --platform "linux/$ARCH" -t "$IMAGE" "$HERE"
     if ! docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
         docker rm -f "$NAME" >/dev/null 2>&1 || true
         set -- -v "$ROOT:$ROOT" -v "$HOME/.rustup:$HOME/.rustup:ro"
         for m in $FORGE_LINUX_MOUNTS; do set -- "$@" -v "$m:$m"; done
-        docker run -d --platform linux/arm64 --name "$NAME" "$@" "$IMAGE" sleep infinity >/dev/null
+        docker run -d --platform "linux/$ARCH" --name "$NAME" "$@" "$IMAGE" sleep infinity >/dev/null
     fi
     echo "$NAME"
     ;;

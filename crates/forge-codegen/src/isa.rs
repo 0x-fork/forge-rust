@@ -36,6 +36,9 @@ pub enum LibCall {
     /// Not a function: the `_tls_index` variable of a Windows image (the
     /// module's slot in the thread's TLS array).
     WinTlsIndex,
+    /// `__tls_get_addr`: the address of a thread-local variable (ELF
+    /// general-dynamic TLS on x86-64); called by its own code sequence.
+    TlsGetAddr,
 }
 
 impl LibCall {
@@ -57,6 +60,7 @@ impl LibCall {
             LibCall::FloatTiSf => "__floattisf",
             LibCall::FloatUnTiSf => "__floatuntisf",
             LibCall::WinTlsIndex => "_tls_index",
+            LibCall::TlsGetAddr => "__tls_get_addr",
         }
     }
 }
@@ -116,6 +120,10 @@ pub enum RelocKind {
     /// x86-64 RIP-relative load of a thread-local variable descriptor
     /// (Mach-O TLV).
     X86TlvPcRel32,
+    /// x86-64 ELF general-dynamic TLS: RIP-relative address of the
+    /// variable's `tls_index` GOT entry, on the `lea rdi` of the
+    /// `lea` / `call __tls_get_addr` sequence (which linkers relax).
+    X86TlsGd,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]

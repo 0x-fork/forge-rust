@@ -84,6 +84,8 @@ pub fn libcall_signature(lc: LibCall) -> Signature {
         LibCall::FloatTiSf | LibCall::FloatUnTiSf => Signature::new(&[I128], &[F32]),
         // A variable, never called.
         LibCall::WinTlsIndex => Signature::default(),
+        // Called by the TLS code sequence only.
+        LibCall::TlsGetAddr => Signature::new(&[I64], &[I64]),
     }
 }
 

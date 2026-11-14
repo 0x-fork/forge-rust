@@ -1,4 +1,5 @@
-//! ELF64 relocatable objects (AArch64 Linux) on top of the `object` crate.
+//! ELF64 relocatable objects (AArch64 and x86-64 Linux) on top of the
+//! `object` crate.
 //!
 //! * Every function and data object gets its own section (`.text.<name>`,
 //!   `.rodata.<name>`, ...), so `--gc-sections` drops what the link does not
@@ -38,10 +39,15 @@ pub(crate) fn write(
     funcs: &[(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
-    if triple.arch != Arch::Aarch64 {
-        return Err(ObjectError(format!("ELF for {:?} is not supported yet", triple.arch)));
-    }
-    let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+    let x86 = match triple.arch {
+        Arch::Aarch64 => false,
+        Arch::X86_64 => true,
+        #[allow(unreachable_patterns)]
+        _ => return Err(ObjectError(format!("ELF for {:?} is not supported yet", triple.arch))),
+    };
+    let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let abs64 = if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 };
+    let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
 
     // Functions: one section each.
@@ -111,12 +117,19 @@ pub(crate) fn write(
         for r in &cf.relocs {
             let at = r.offset as usize;
             let word = cf.code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-            let r_type = aarch64_reloc(r.kind, word)
+            let (r_type, addend) = if x86 {
+                // The 32-bit fields end their instruction: the value is
+                // relative to the address after the field.
+                (x86_64_reloc(r.kind, &cf.code, at), if r.kind == RelocKind::Abs64 { r.addend } else { r.addend - 4 })
+            } else {
+                (aarch64_reloc(r.kind, word), r.addend)
+            };
+            let r_type = r_type
                 .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no ELF form", decls.func(*id).name, r.kind)))?;
             let symbol = syms.target(&mut obj, r.target);
             obj.add_relocation(
                 func_sec[k],
-                Relocation { offset: r.offset as u64, symbol, addend: r.addend, flags: RelocationFlags::Elf { r_type } },
+                Relocation { offset: r.offset as u64, symbol, addend, flags: RelocationFlags::Elf { r_type } },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
         }
@@ -136,7 +149,7 @@ pub(crate) fn write(
                     offset: r.offset as u64,
                     symbol,
                     addend: r.addend,
-                    flags: RelocationFlags::Elf { r_type: elf::R_AARCH64_ABS64 },
+                    flags: RelocationFlags::Elf { r_type: abs64 },
                 },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
@@ -144,7 +157,7 @@ pub(crate) fn write(
     }
 
     if opts.unwind_info && !funcs.is_empty() {
-        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec)?;
+        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, x86)?;
     }
 
     // Non-executable stack.
@@ -200,6 +213,29 @@ fn aarch64_reloc(kind: RelocKind, word: u32) -> Option<u32> {
     })
 }
 
+/// The ELF relocation type for the x86-64 `kind` whose 32-bit field is at
+/// `at` in `code`.
+fn x86_64_reloc(kind: RelocKind, code: &[u8], at: usize) -> Option<u32> {
+    Some(match kind {
+        // Through the PLT when the callee is not in the link unit.
+        RelocKind::X86CallPc32 => elf::R_X86_64_PLT32,
+        RelocKind::X86PcRel32 => elf::R_X86_64_PC32,
+        // `mov r64, [rip + sym@GOTPCREL]` with a REX prefix: the linker may
+        // relax it to a `lea` when the symbol binds locally.
+        RelocKind::X86GotPcRel32 => {
+            if at >= 3 && code[at - 2] == 0x8B && code[at - 3] & 0xF8 == 0x48 && code[at - 1] & 0xC7 == 0x05 {
+                elf::R_X86_64_REX_GOTPCRELX
+            } else {
+                elf::R_X86_64_GOTPCREL
+            }
+        }
+        RelocKind::X86TlsGd => elf::R_X86_64_TLSGD,
+        RelocKind::Abs64 => elf::R_X86_64_64,
+        // Mach-O thread-local variable descriptors, AArch64 kinds.
+        _ => return None,
+    })
+}
+
 // ------------------------------------------------------------- .eh_frame
 
 const DW_CFA_NOP: u8 = 0x00;
@@ -207,6 +243,7 @@ const DW_CFA_ADVANCE_LOC: u8 = 0x40;
 const DW_CFA_OFFSET: u8 = 0x80;
 const DW_CFA_OFFSET_EXTENDED: u8 = 0x05;
 const DW_CFA_DEF_CFA: u8 = 0x0c;
+const DW_CFA_DEF_CFA_REGISTER: u8 = 0x0d;
 const DW_CFA_DEF_CFA_OFFSET: u8 = 0x0e;
 /// DW_EH_PE_pcrel | DW_EH_PE_sdata4
 const PTR_ENC: u8 = 0x1b;
@@ -307,25 +344,81 @@ fn aarch64_cfi(enc: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// x86-64 DWARF register numbers.
+const DW_X86_RBP: u8 = 6;
+const DW_X86_RSP: u8 = 7;
+const DW_X86_RA: u8 = 16;
+
+/// The call frame instructions of an x86-64 function, from its compact
+/// unwind encoding (`forge-x86_64/src/emit.rs`: the frames have one shape,
+/// which Mach-O's RBP_FRAME mode describes):
+///
+/// ```text
+///   push rbp                 // 1 byte
+///   mov  rbp, rsp            // 3 bytes; CFA = rbp + 16 from here on
+///   push r_0 ... push r_n-1  // callee-saved: rbx (1 byte), r12..r15 (2 bytes)
+/// ```
+///
+/// `r_j` is saved at rbp - 8(j + 1). The encoding lists the registers last
+/// pushed first. Each prologue instruction gets its own row; the epilogue
+/// is not described (as in compact unwind).
+fn x86_64_cfi(enc: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    match enc & 0x0f00_0000 {
+        // Frameless, nothing but the return address on the stack: the
+        // CIE's `CFA = rsp + 8` holds throughout.
+        0x0200_0000 if enc & 0x00ff_ffff == 0x0001_0000 => return Some(out),
+        0x0100_0000 => {}
+        _ => return None,
+    }
+    // After `push rbp`.
+    out.push(DW_CFA_ADVANCE_LOC | 1);
+    out.push(DW_CFA_DEF_CFA_OFFSET);
+    uleb(&mut out, 16);
+    cfa_offset(&mut out, DW_X86_RBP, 16);
+    // After `mov rbp, rsp`.
+    out.push(DW_CFA_ADVANCE_LOC | 3);
+    out.push(DW_CFA_DEF_CFA_REGISTER);
+    uleb(&mut out, DW_X86_RBP as u64);
+    let n = (enc >> 16) & 0xff;
+    if n > 5 {
+        return None;
+    }
+    for j in 0..n {
+        let (reg, push_len) = match (enc >> (3 * (n - 1 - j))) & 7 {
+            1 => (3, 1),
+            2 => (12, 2),
+            3 => (13, 2),
+            4 => (14, 2),
+            5 => (15, 2),
+            _ => return None,
+        };
+        out.push(DW_CFA_ADVANCE_LOC | push_len);
+        cfa_offset(&mut out, reg, 16 + 8 * (j + 1));
+    }
+    Some(out)
+}
+
 fn pad8(out: &mut Vec<u8>, start: usize) {
     while (out.len() - start) % 8 != 0 {
         out.push(DW_CFA_NOP);
     }
 }
 
-/// Appends a CIE with the common call frame setup (`CFA = sp`). With
+/// Appends a CIE with the common call frame setup (`CFA = sp`; on x86-64
+/// `CFA = rsp + 8` with the return address at CFA - 8). With
 /// `personality`, the augmentation is "zPLR" and the offset of the
 /// personality pointer (to relocate) is returned; otherwise it is "zR".
-fn cie(data: &mut Vec<u8>, personality: bool) -> Option<u64> {
+fn cie(data: &mut Vec<u8>, personality: bool, x86: bool) -> Option<u64> {
     let start = data.len();
     let mut at = None;
     data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
     data.extend_from_slice(&0u32.to_le_bytes()); // CIE id
     data.push(1); // version
     data.extend_from_slice(if personality { &b"zPLR\0"[..] } else { &b"zR\0"[..] });
-    uleb(data, CODE_ALIGN as u64);
+    uleb(data, if x86 { 1 } else { CODE_ALIGN as u64 });
     data.push((DATA_ALIGN & 0x7f) as u8); // sleb128(-8)
-    uleb(data, DW_LR as u64); // return address register
+    uleb(data, if x86 { DW_X86_RA } else { DW_LR } as u64); // return address register
     if personality {
         uleb(data, 7); // augmentation data length
         data.push(PERSONALITY_ENC);
@@ -337,8 +430,14 @@ fn cie(data: &mut Vec<u8>, personality: bool) -> Option<u64> {
     }
     data.push(PTR_ENC); // FDE pointers
     data.push(DW_CFA_DEF_CFA);
-    uleb(data, DW_SP as u64);
-    uleb(data, 0);
+    if x86 {
+        uleb(data, DW_X86_RSP as u64);
+        uleb(data, 8);
+        cfa_offset(data, DW_X86_RA, 8);
+    } else {
+        uleb(data, DW_SP as u64);
+        uleb(data, 0);
+    }
     pad8(data, start);
     let len = (data.len() - start - 4) as u32;
     data[start..start + 4].copy_from_slice(&len.to_le_bytes());
@@ -346,7 +445,8 @@ fn cie(data: &mut Vec<u8>, personality: bool) -> Option<u64> {
 }
 
 /// Writes `.eh_frame`: a CIE and an FDE per function. FDEs address their
-/// function through its section symbol (pc-relative, `R_AARCH64_PREL32`),
+/// function through its section symbol (pc-relative, `R_AARCH64_PREL32` /
+/// `R_X86_64_PC32`),
 /// so the linker drops the FDE along with a discarded function section.
 ///
 /// Functions with landing pads (`panic=unwind`) use a second CIE with the
@@ -361,18 +461,19 @@ fn eh_frame(
     syms: &mut Symbols<'_>,
     funcs: &[(FuncId, CompiledFunction)],
     func_sec: &[SectionId],
+    x86: bool,
 ) -> Result<(), ObjectError> {
     let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
-    cie(&mut data, false);
+    cie(&mut data, false, x86);
     let has_lsda = |cf: &CompiledFunction| !cf.lsda.is_empty() && matches!(cf.unwind, UnwindInfo::CompactUnwind(_));
     let lsda_cie = data.len();
-    let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) { cie(&mut data, true) } else { None };
+    let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) { cie(&mut data, true, x86) } else { None };
 
     // (offset in .eh_frame, section the 32-bit pc-relative field points to)
     let mut relocs: Vec<(u64, SectionId)> = Vec::with_capacity(funcs.len());
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let UnwindInfo::CompactUnwind(enc) = cf.unwind else { continue };
-        let Some(cfi) = aarch64_cfi(enc) else {
+        let Some(cfi) = (if x86 { x86_64_cfi(enc) } else { aarch64_cfi(enc) }) else {
             return Err(ObjectError(format!("unwind encoding {enc:#x} has no DWARF form")));
         };
         let lsda = has_lsda(cf);
@@ -401,7 +502,8 @@ fn eh_frame(
     }
     let sec = obj.add_section(Vec::new(), b".eh_frame".to_vec(), SectionKind::ReadOnlyData);
     obj.set_section_data(sec, data, 8);
-    let prel32 = RelocationFlags::Elf { r_type: elf::R_AARCH64_PREL32 };
+    let prel32 = RelocationFlags::Elf { r_type: if x86 { elf::R_X86_64_PC32 } else { elf::R_AARCH64_PREL32 } };
+    let abs64 = RelocationFlags::Elf { r_type: if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 } };
     // Relocations in address order: GNU ld reads `.eh_frame` and its
     // relocations in one pass (out of order, it gives up on `.eh_frame_hdr`).
     if let Some(at) = personality_at {
@@ -436,7 +538,7 @@ fn eh_frame(
         obj.add_symbol_data(slot, slot_sec, &[0; 8], 8);
         obj.add_relocation(
             slot_sec,
-            Relocation { offset: 0, symbol: personality, addend: 0, flags: RelocationFlags::Elf { r_type: elf::R_AARCH64_ABS64 } },
+            Relocation { offset: 0, symbol: personality, addend: 0, flags: abs64 },
         )
         .map_err(|e| ObjectError(e.to_string()))?;
         obj.add_relocation(sec, Relocation { offset: at, symbol: slot, addend: 0, flags: prel32 })

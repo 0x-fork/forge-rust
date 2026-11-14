@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Forge vs LLVM on aarch64 Linux, from a Mac.
+"""Forge vs LLVM on aarch64 Linux (x86_64 Linux with FORGE_LINUX_ARCH=amd64,
+emulated: timings are indicative only), from a Mac.
 
 Programs are cross-compiled on the host with rustc's LLVM backend and with
 rustc_codegen_forge (same flags), linked in the Linux container
@@ -28,8 +29,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-OUT = ROOT / "target-linux" / "compare"
-TARGET = "aarch64-unknown-linux-gnu"
+AMD64 = os.environ.get("FORGE_LINUX_ARCH") == "amd64"
+OUT = ROOT / "target-linux" / ("compare-amd64" if AMD64 else "compare")
+TARGET = "x86_64-unknown-linux-gnu" if AMD64 else "aarch64-unknown-linux-gnu"
 RUSTUP_BIN = Path.home() / ".cargo/bin"
 
 # Runs inside the container: argv = runs, number of binaries, binaries...,

@@ -64,7 +64,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     // another platform's conventions.
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
-        (Arch::X86_64, Os::Darwin) => Ok(forge_x86_64::isa(t)),
+        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa(t)),
         // Windows on ARM: the objects validate and link, but no program
         // built this way has been run yet, so it is opt-in.
         (Arch::Aarch64, Os::Windows) if t.text.contains("msvc") => {
@@ -77,7 +77,7 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
             }
         }
         _ => Err(Error(format!(
-            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-apple-darwin)"
+            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-unknown-linux-gnu)"
         ))),
     }
 }

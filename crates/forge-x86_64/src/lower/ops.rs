@@ -212,18 +212,26 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Is the address of a symbol with linkage `l` loaded from the GOT?
+    /// On ELF a default-visibility definition can be preempted when it ends
+    /// up in a shared object, so it goes through the GOT too (the linker
+    /// relaxes the load to a `lea` when the symbol binds locally).
+    fn through_got(&self, l: Linkage) -> bool {
+        matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && l == Linkage::Export)
+    }
+
     fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
         Ok(match sym {
             Symbol::Func(id) => {
                 let l = self.decls.func(id).linkage;
-                (RelocTarget::Func(id), matches!(l, Linkage::Import | Linkage::Weak))
+                (RelocTarget::Func(id), self.through_got(l))
             }
             Symbol::Data(id) => {
                 let d = self.decls.data(id);
                 if d.kind == DataKind::ThreadLocal {
                     return Err(CodegenError::Invalid(format!("symbol_addr of thread-local @{}; use tls_addr", d.name)));
                 }
-                (RelocTarget::Data(id), matches!(d.linkage, Linkage::Import | Linkage::Weak))
+                (RelocTarget::Data(id), self.through_got(d.linkage))
             }
         })
     }
