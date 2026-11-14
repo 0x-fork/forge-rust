@@ -58,6 +58,10 @@ fn passes(src: &str, list: &[&str]) -> Module {
         for p in list {
             run_pass(p, b, &cx);
             forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("{p}: {e}\n{b}"));
+            // What `FORGE_VERIFY_EACH_PASS` checks as well.
+            if let Some((blk, i, v)) = crate::util::find_aliased_operand(b) {
+                panic!("{p}: aliased operand {v} in {i} ({blk})\n{b}");
+            }
         }
     }
     m
@@ -4622,6 +4626,10 @@ fn attr_passes(src: &str, list: &[&str]) -> Module {
         for p in list {
             run_pass(p, b, &cx);
             forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("{p}: {e}\n{b}"));
+            // What `FORGE_VERIFY_EACH_PASS` checks as well.
+            if let Some((blk, i, v)) = crate::util::find_aliased_operand(b) {
+                panic!("{p}: aliased operand {v} in {i} ({blk})\n{b}");
+            }
         }
     }
     m
@@ -5308,6 +5316,26 @@ fn private_heap_allocations_leave_the_heap() {
     assert_not(&text(&m, "in_loop"), "__rust_alloc");
 }
 
+/// The promotion itself, before the cleanup passes `heap2stack` runs: a
+/// block param that carried the allocation is the slot's address now, and
+/// is neither left in the param list as an alias (invalid IR, caught by
+/// `FORGE_VERIFY_EACH_PASS` in the nested `sroa`) nor passed on the edges.
+#[test]
+fn heap2stack_removes_the_params_it_replaces() {
+    let mut m = parse(HEAP_TEMPS);
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    for b in m.bodies.iter_mut().flatten() {
+        crate::heap2stack::run_once(b, &cx);
+        forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("{e}\n{b}"));
+        assert!(crate::util::find_aliased_operand(b).is_none(), "{b}");
+    }
+    let t = text(&m, "two_paths");
+    assert_not(&t, "__rust_alloc");
+    assert_has(&t, "stack_addr");
+    assert_not(&t, "jump block3(");
+}
+
 #[test]
 fn allocator_shim_marker_call_is_dropped() {
     let src = r#"
@@ -5705,6 +5733,10 @@ fn noalias_passes(src: &str, func: &str, noalias: &[u32], list: &[&str]) -> Modu
         for p in list {
             run_pass(p, b, &cx);
             forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("{p}: {e}\n{b}"));
+            // What `FORGE_VERIFY_EACH_PASS` checks as well.
+            if let Some((blk, i, v)) = crate::util::find_aliased_operand(b) {
+                panic!("{p}: aliased operand {v} in {i} ({blk})\n{b}");
+            }
         }
     }
     m

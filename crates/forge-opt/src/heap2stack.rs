@@ -92,7 +92,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     changed
 }
 
-fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
+pub(crate) fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
     let allocs: Vec<(Block, Inst)> = f
         .layout
         .iter()
@@ -406,6 +406,19 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
             let (ni, nv) = make1(f, InstData::StackAddr { slot, offset: set[&pv] as i32 }, ty);
             f.blocks[pb.index()].insts.insert(0, ni);
             f.replace_uses(pv, nv);
+        }
+        // ... and no longer params: an aliased value must not stay in the
+        // param list of its block (invalid IR), and the edges would keep
+        // passing the address on (an escape, for `sroa`).
+        let mut done: SmallVec<[Block; 2]> = SmallVec::new();
+        for &(_, pb) in &params {
+            if done.contains(&pb) {
+                continue;
+            }
+            done.push(pb);
+            let keep: SmallVec<[bool; 8]> = f.block_params(pb).iter().map(|v| !params.iter().any(|p| p.0 == *v)).collect();
+            let inc: SmallVec<[(Inst, u32); 4]> = incoming[pb.index()].iter().map(|&(t, e)| (t, e as u32)).collect();
+            remove_block_params(f, pb, &keep, &inc);
         }
     }
     for (b, i) in deallocs {

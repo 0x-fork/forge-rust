@@ -37,6 +37,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     }
     if changed {
         remove_unreachable_blocks(f);
+        // `try_memset_countdown` aliases the value used after the loop.
+        resolve_aliases(f);
     }
     changed
 }
