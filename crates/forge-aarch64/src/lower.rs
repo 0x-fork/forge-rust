@@ -347,9 +347,11 @@ impl<'a> Lower<'a> {
         for (k, &b) in ord.iter().enumerate() {
             epos[c.mblock_of[b.index()] as usize] = k as u32;
         }
-        // Edge blocks jumping forward past the next block (loop exits with
-        // constant arguments: error and `None` results) go to the end, out
-        // of the hot path; the others stay after their block.
+        // Edge blocks leaving their loop for a block that is not emitted
+        // next (loop exits with constant arguments: error and `None`
+        // results; an inner loop's exit carrying values back to the outer
+        // header) go to the end, out of the hot path: the branch then falls
+        // through into the loop. The others stay after their block.
         let mut deferred: Vec<u32> = Vec::new();
         let cfg = forge_ir::analysis::Cfg::compute(f);
         let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
@@ -369,7 +371,7 @@ impl<'a> Lower<'a> {
             while j < c.mblocks.len() && c.mblocks[j].id >= norder {
                 let mb = &c.mblocks[j];
                 let far_forward = mb.end > mb.start
-                    && matches!(c.insts[mb.end as usize - 1], MInst::Jump { target } if target < norder && epos[target as usize] != u32::MAX && epos[target as usize] > k as u32 + 1 && exits(b, c.order[target as usize]));
+                    && matches!(c.insts[mb.end as usize - 1], MInst::Jump { target } if target < norder && epos[target as usize] != u32::MAX && epos[target as usize] != k as u32 + 1 && exits(b, c.order[target as usize]));
                 if far_forward && !f.blocks[b.index()].cold {
                     deferred.push(j as u32);
                 } else {

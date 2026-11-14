@@ -47,3 +47,55 @@ int main() {
 "#;
     assert_eq!(common::run("add", ir, c), "42 7 9 4950\n");
 }
+
+/// The moves of an inner loop's exit edge that goes back to the outer loop's
+/// header are emitted out of line: the inner loop's test falls through into
+/// its body instead of jumping over them every iteration.
+#[test]
+fn inner_loop_exit_edge_to_the_outer_header_is_out_of_line() {
+    require_cc!();
+    let ir = r#"
+func @nest(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1, v1)
+block1(v2: i64, v3: i64):
+  v4 = icmp ult v2, v0
+  brif v4, block2, block5
+block2:
+  v5 = iconst.i64 1
+  v6 = iadd v2, v5
+  jump block3(v1, v3)
+block3(v7: i64, v8: i64):
+  v9 = icmp ult v7, v0
+  brif v9, block4, block1(v6, v8)
+block4:
+  v10 = imul v7, v2
+  v11 = bxor v8, v10
+  v12 = iadd v7, v5
+  jump block3(v12, v11)
+block5:
+  return v3
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t nest(int64_t);
+int main() {
+  printf("%lld %lld %lld\n", nest(0), nest(5), nest(100));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("nest", ir, c, opt), "0 28 13452\n", "{opt:?}");
+    }
+    let obj = common::tmpdir().join(format!("nest-dis-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    // (No disassembler: nothing to check.)
+    if let Some(last) = dis.lines().rev().find(|l| l.contains('\t')) {
+        // The function ends with the edge's moves and its jump back.
+        assert!(last.contains("\tb\t"), "exit edge should be emitted last:\n{dis}");
+    }
+}
