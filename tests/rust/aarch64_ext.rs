@@ -236,6 +236,20 @@ mod ext {
                 vget_lane_u64::<0>(vreinterpret_u64_u32(vqsub_u32(vget_low_u32(a32), vget_high_u32(b32)))),
             ];
             out.append(&mut out8);
+            // Widening operations on 8-byte halves.
+            let mut put16 = |v: uint8x16_t| {
+                let mut b = [0u64; 2];
+                vst1q_u8(b.as_mut_ptr() as *mut u8, v);
+                out.extend(b);
+            };
+            put16(vreinterpretq_u8_s32(vqdmull_s16(vget_low_s16(s16a), vget_high_s16(s16b))));
+            put16(vreinterpretq_u8_s64(vqdmull_s32(vget_low_s32(s32a), vget_low_s32(s32b))));
+            put16(vreinterpretq_u8_s16(vmull_s8(vget_low_s8(sa), vget_high_s8(sb))));
+            put16(vreinterpretq_u8_u32(vmull_u16(vget_high_u16(a16), vget_low_u16(b16))));
+            put16(vreinterpretq_u8_u64(vmull_u32(vget_low_u32(a32), vget_high_u32(b32))));
+            put16(vreinterpretq_u8_p16(vmull_p8(vreinterpret_p8_u8(lo), vreinterpret_p8_u8(vget_high_u8(b)))));
+            put16(vreinterpretq_u8_u16(vabdl_u8(lo, vget_low_u8(b))));
+            put16(vreinterpretq_u8_s32(vabdl_s16(vget_low_s16(s16a), vget_low_s16(s16b))));
             out
         }
     }

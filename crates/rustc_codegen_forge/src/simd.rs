@@ -1103,7 +1103,8 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
 
 /// NEON intrinsics that are one instruction on integer vectors of one
 /// shape (halving and saturating arithmetic, shifts by a vector, absolute
-/// values) or a saturating narrowing: emitted as that instruction through
+/// values), a saturating narrowing or a widening multiply / absolute
+/// difference of the low halves: emitted as that instruction through
 /// a `__forge_a64_raw_*` call (see `asm.rs`), with the arrangement taken
 /// from the vector type. Returns false (having emitted nothing) otherwise.
 fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
@@ -1111,34 +1112,49 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
     let three = |u: u32, opcode: u32| 0x0E20_0400 | (u << 29) | (opcode << 11);
     // "Two-register miscellaneous": 0 Q U 01110 size 10000 opcode 10 Rn Rd.
     let two = |u: u32, opcode: u32| 0x0E20_0800 | (u << 29) | (opcode << 12);
-    // (word, operands, narrowing, widest lane)
-    let (word, nargs, narrow, max_lane) = match base {
-        "shadd" => (three(0, 0b00000), 2, false, 32),
-        "uhadd" => (three(1, 0b00000), 2, false, 32),
-        "srhadd" => (three(0, 0b00010), 2, false, 32),
-        "urhadd" => (three(1, 0b00010), 2, false, 32),
-        "shsub" => (three(0, 0b00100), 2, false, 32),
-        "uhsub" => (three(1, 0b00100), 2, false, 32),
-        "sqadd" => (three(0, 0b00001), 2, false, 64),
-        "uqadd" => (three(1, 0b00001), 2, false, 64),
-        "sqsub" => (three(0, 0b00101), 2, false, 64),
-        "uqsub" => (three(1, 0b00101), 2, false, 64),
-        "sshl" => (three(0, 0b01000), 2, false, 64),
-        "ushl" => (three(1, 0b01000), 2, false, 64),
-        "sqshl" => (three(0, 0b01001), 2, false, 64),
-        "uqshl" => (three(1, 0b01001), 2, false, 64),
-        "srshl" => (three(0, 0b01010), 2, false, 64),
-        "urshl" => (three(1, 0b01010), 2, false, 64),
-        "sqrshl" => (three(0, 0b01011), 2, false, 64),
-        "uqrshl" => (three(1, 0b01011), 2, false, 64),
-        "pmul" => (three(1, 0b10011), 2, false, 8),
-        "abs" => (two(0, 0b01011), 1, false, 64),
-        "sqabs" => (two(0, 0b00111), 1, false, 64),
-        "sqneg" => (two(1, 0b00111), 1, false, 64),
-        "cls" => (two(0, 0b00100), 1, false, 32),
-        "sqxtn" => (two(0, 0b10100), 1, true, 32),
-        "uqxtn" => (two(1, 0b10100), 1, true, 32),
-        "sqxtun" => (two(1, 0b10010), 1, true, 32),
+    // "Three different", long: 0 0 U 01110 size 1 Rm opcode 00 Rn Rd.
+    let long = |u: u32, opcode: u32| 0x0E20_0000 | (u << 29) | (opcode << 12);
+    // Result lanes as wide as the operands', half as wide, or twice as wide.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Same,
+        Narrow,
+        Long,
+    }
+    // (word, operands, kind, widest operand lane)
+    let (word, nargs, kind, max_lane) = match base {
+        "shadd" => (three(0, 0b00000), 2, Kind::Same, 32),
+        "uhadd" => (three(1, 0b00000), 2, Kind::Same, 32),
+        "srhadd" => (three(0, 0b00010), 2, Kind::Same, 32),
+        "urhadd" => (three(1, 0b00010), 2, Kind::Same, 32),
+        "shsub" => (three(0, 0b00100), 2, Kind::Same, 32),
+        "uhsub" => (three(1, 0b00100), 2, Kind::Same, 32),
+        "sqadd" => (three(0, 0b00001), 2, Kind::Same, 64),
+        "uqadd" => (three(1, 0b00001), 2, Kind::Same, 64),
+        "sqsub" => (three(0, 0b00101), 2, Kind::Same, 64),
+        "uqsub" => (three(1, 0b00101), 2, Kind::Same, 64),
+        "sshl" => (three(0, 0b01000), 2, Kind::Same, 64),
+        "ushl" => (three(1, 0b01000), 2, Kind::Same, 64),
+        "sqshl" => (three(0, 0b01001), 2, Kind::Same, 64),
+        "uqshl" => (three(1, 0b01001), 2, Kind::Same, 64),
+        "srshl" => (three(0, 0b01010), 2, Kind::Same, 64),
+        "urshl" => (three(1, 0b01010), 2, Kind::Same, 64),
+        "sqrshl" => (three(0, 0b01011), 2, Kind::Same, 64),
+        "uqrshl" => (three(1, 0b01011), 2, Kind::Same, 64),
+        "pmul" => (three(1, 0b10011), 2, Kind::Same, 8),
+        "abs" => (two(0, 0b01011), 1, Kind::Same, 64),
+        "sqabs" => (two(0, 0b00111), 1, Kind::Same, 64),
+        "sqneg" => (two(1, 0b00111), 1, Kind::Same, 64),
+        "cls" => (two(0, 0b00100), 1, Kind::Same, 32),
+        "sqxtn" => (two(0, 0b10100), 1, Kind::Narrow, 32),
+        "uqxtn" => (two(1, 0b10100), 1, Kind::Narrow, 32),
+        "sqxtun" => (two(1, 0b10010), 1, Kind::Narrow, 32),
+        "smull" => (long(0, 0b1100), 2, Kind::Long, 32),
+        "umull" => (long(1, 0b1100), 2, Kind::Long, 32),
+        "sqdmull" => (long(0, 0b1101), 2, Kind::Long, 32),
+        "sabdl" => (long(0, 0b0111), 2, Kind::Long, 32),
+        "uabdl" => (long(1, 0b0111), 2, Kind::Long, 32),
+        "pmull" => (long(0, 0b1110), 2, Kind::Long, 8),
         _ => return false,
     };
     if args.len() != nargs {
@@ -1150,20 +1166,25 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
         let Some(vt) = vec_ty(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx))) else { return false };
         ats.push(vt);
     }
-    let lane = rt.shape.lane_bits();
-    let ok = !rt.shape.is_float()
+    // Lane width of the operands.
+    let lane = ats[0].shape.lane_bits();
+    let ints = !rt.shape.is_float() && ats.iter().all(|a| !a.shape.is_float() && a.shape.lane_bits() == lane && a.bytes == ats[0].bytes);
+    let ok = ints
         && rt.count > 1
-        && lane <= max_lane
-        && if narrow {
-            rt.bytes == 8 && ats[0].bytes == 16 && !ats[0].shape.is_float() && ats[0].shape.lane_bits() == 2 * lane
-        } else {
-            ats.iter().all(|a| a.bytes == rt.bytes && a.shape.lane_bits() == lane && !a.shape.is_float())
+        && ats[0].count > 1
+        && match kind {
+            Kind::Same => lane <= max_lane && rt.bytes == ats[0].bytes && rt.shape.lane_bits() == lane,
+            // The source lanes are twice the result's: at most 64 bits.
+            Kind::Narrow => lane <= 2 * max_lane && rt.bytes == 8 && ats[0].bytes == 16 && 2 * rt.shape.lane_bits() == lane,
+            Kind::Long => lane <= max_lane && rt.bytes == 16 && ats[0].bytes == 8 && rt.shape.lane_bits() == 2 * lane,
         };
     if !ok {
         return false;
     }
-    let q = u32::from(!narrow && rt.bytes == 16);
-    let word = word | (q << 30) | (lane.trailing_zeros().saturating_sub(3) << 22);
+    // The size field is the narrower lane's.
+    let size = if kind == Kind::Narrow { lane / 2 } else { lane }.trailing_zeros().saturating_sub(3);
+    let q = u32::from(kind == Kind::Same && rt.bytes == 16);
+    let word = word | (q << 30) | (size << 22);
     let vals: Vec<Value> = args.iter().zip(&ats).map(|(a, &vt)| {
         let v = codegen_operand(fx, &a.node);
         load_v(fx, v, vt)
