@@ -1213,6 +1213,56 @@ impl RegAllocator {
 
     // --------------------------------------------------------- resolution
 
+    /// Do the live ranges of two vregs intersect? (Taken to when there are
+    /// too many pieces to look at.)
+    fn vregs_interfere(&self, x: u32, y: u32) -> bool {
+        let kx = &self.child_order[self.child_start[x as usize] as usize..self.child_start[x as usize + 1] as usize];
+        let ky = &self.child_order[self.child_start[y as usize] as usize..self.child_start[y as usize + 1] as usize];
+        if kx.len() * ky.len() > 256 {
+            return true;
+        }
+        kx.iter().any(|&a| ky.iter().any(|&b| next_intersection(&self.intervals[a as usize].ranges, &self.intervals[b as usize].ranges, 0).is_some()))
+    }
+
+    /// Gives a spilled block parameter and its spilled arguments one spill
+    /// slot when their live ranges allow it (no vreg of one slot is live
+    /// together with one of the other): the move on the edge is then no
+    /// move, instead of a load and a store per turn of a loop for a value
+    /// that only waits in memory.
+    fn share_slots(&mut self, f: &RaFunc) {
+        let mut members: Vec<SmallVec<[u32; 2]>> = Vec::new();
+        for p in 0..f.blocks.len() {
+            let pb = &f.blocks[p];
+            if pb.arg_len == 0 {
+                continue;
+            }
+            let s = f.succs[pb.succ_start as usize];
+            for (&a, &par) in f.block_args(p).iter().zip(f.block_params(s as usize)) {
+                let (sa, sp) = (self.spill_slot[a.index()], self.spill_slot[par.index()]);
+                if sa == NONE || sp == NONE || sa == sp || f.vreg_class[a.index()].slot_units() != f.vreg_class[par.index()].slot_units() {
+                    continue;
+                }
+                if members.is_empty() {
+                    members.resize(self.num_slots as usize, SmallVec::new());
+                    for (v, &sl) in self.spill_slot.iter().enumerate() {
+                        if sl != NONE {
+                            members[sl as usize].push(v as u32);
+                        }
+                    }
+                }
+                let (ma, mp) = (&members[sa as usize], &members[sp as usize]);
+                if ma.len() * mp.len() > 16 || ma.iter().any(|&x| mp.iter().any(|&y| self.vregs_interfere(x, y))) {
+                    continue;
+                }
+                let moved = std::mem::take(&mut members[sa as usize]);
+                for &x in &moved {
+                    self.spill_slot[x as usize] = sp;
+                }
+                members[sp as usize].extend(moved);
+            }
+        }
+    }
+
     fn loc_of(&self, id: u32) -> Loc {
         let it = &self.intervals[id as usize];
         if it.reg != NO_REG {
@@ -1275,6 +1325,7 @@ impl RegAllocator {
                 return Err(format!("internal: piece of %{} left unallocated", it.vreg));
             }
         }
+        self.share_slots(f);
 
         // 1. Operand allocations.
         out.allocs.resize(f.operands.len(), PReg(0));
@@ -1371,6 +1422,11 @@ impl RegAllocator {
                 }
                 let from = self.loc_of(self.child_at(a.0, pend));
                 let to = self.loc_of(self.child_at(par.0, sstart));
+                // The argument's own slot (shared with the parameter, see
+                // `share_slots`) already holds it.
+                if matches!(from, Loc::Reg(_)) && to == Loc::Stack(self.spill_slot[a.index()]) {
+                    continue;
+                }
                 if from != to {
                     let class = f.vreg_class[par.index()];
                     if class != f.vreg_class[a.index()] {
@@ -1398,8 +1454,32 @@ impl RegAllocator {
             let Loc::Reg(r) = self.loc_of(first) else { continue };
             let db = self.def_block[v];
             let class = f.vreg_class[v];
-            if dp == 2 * f.blocks[db as usize].inst_start && f.block_params(db as usize).iter().any(|p| p.index() == v) {
-                self.raw_edits.push((f.blocks[db as usize].inst_start, 1, Loc::Reg(r), Loc::Stack(slot), class));
+            if dp == 2 * f.blocks[db as usize].inst_start
+                && let Some(k) = f.block_params(db as usize).iter().position(|p| p.index() == v)
+            {
+                // A parameter: when the argument of some edge shares the
+                // slot (it is there already, e.g. around a loop), the other
+                // edges store theirs instead of the block storing every time.
+                let (ps, pe) = (self.pred_start[db as usize] as usize, self.pred_start[db as usize + 1] as usize);
+                let arg_of = |p: u32| f.block_args(p as usize).get(k).copied();
+                let all_args = self.preds[ps..pe].iter().all(|&p| f.blocks[p as usize].succ_len == 1 && arg_of(p).is_some());
+                let shared = |a: VReg| self.spill_slot[a.index()] == slot;
+                if all_args && self.preds[ps..pe].iter().any(|&p| shared(arg_of(p).unwrap())) {
+                    for pi in ps..pe {
+                        let p = self.preds[pi];
+                        let a = arg_of(p).unwrap();
+                        if shared(a) {
+                            continue;
+                        }
+                        let pb = &f.blocks[p as usize];
+                        let from = self.loc_of(self.child_at(a.0, 2 * (pb.inst_end - 1)));
+                        if from != Loc::Stack(slot) {
+                            self.raw_edits.push((pb.inst_end - 1, 3, from, Loc::Stack(slot), class));
+                        }
+                    }
+                } else {
+                    self.raw_edits.push((f.blocks[db as usize].inst_start, 1, Loc::Reg(r), Loc::Stack(slot), class));
+                }
             } else {
                 let i = dp / 2;
                 self.raw_edits.push((i + 1, 2, Loc::Reg(r), Loc::Stack(slot), class));
