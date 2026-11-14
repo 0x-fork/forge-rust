@@ -386,6 +386,10 @@ impl WriteBackendMethods for ForgeDriver {
         let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
         let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
         let mut module = crate::backend::ir::merge_modules(parts);
+        // Each CGU brought its own copy of the constants it mentions.
+        if !crate::env_flag("FORGE_NO_CONST_MERGE") {
+            crate::backend::ir::merge_identical_consts(&mut module);
+        }
         // Every CGU of the crate is in the module: what only they could
         // reference is local now (dead once inlined everywhere, and free to
         // change its calling convention).

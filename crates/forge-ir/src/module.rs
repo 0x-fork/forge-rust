@@ -437,3 +437,113 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
     out.bodies.resize_with(n, || None);
     out
 }
+
+/// True for the anonymous constants of the frontend (`__forge_alloc.N`,
+/// possibly renamed `.mK` by [`merge_modules`]): promoted constants, string
+/// literals, vtables. Their address identifies nothing, so two with the same
+/// contents can be one object.
+fn is_anon_const(d: &DataDecl) -> bool {
+    d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && d.name.starts_with("__forge_alloc.")
+}
+
+/// Merges anonymous read-only constants with identical contents (bytes,
+/// alignment and relocations), as LLVM's `ConstantMerge` does for
+/// `unnamed_addr` constants. Every codegen unit of a crate holds its own copy
+/// of each constant it mentions, so a merged module has duplicates: one copy
+/// stays, the others are removed and their references redirected. Constants
+/// that point to merged constants become identical in turn (a table of
+/// slices). Returns the number of objects removed.
+///
+/// Besides the size, each pointer in such a table is a rebase the dynamic
+/// loader applies at startup, on a page it has to copy.
+pub fn merge_identical_consts(m: &mut Module) -> usize {
+    let n = m.decls.datas.len();
+    let cand: Vec<bool> = m.decls.datas.iter().map(is_anon_const).collect();
+    // `rep[i]`: the object `i` is merged into (itself when it stays); always
+    // an earlier object.
+    let mut rep: Vec<u32> = (0..n as u32).collect();
+    let mut removed = 0;
+    let mut first = true;
+    loop {
+        let mut changed = false;
+        {
+            let datas = &m.decls.datas;
+            let mut seen: FxHashMap<(u32, &[u8], Vec<(u32, Symbol, i64)>), u32> = FxHashMap::default();
+            for i in 0..n {
+                let d = &datas[i];
+                // After the first round only objects with pointers can
+                // become equal to another one.
+                if !cand[i] || rep[i] != i as u32 || (!first && d.relocs.is_empty()) {
+                    continue;
+                }
+                let relocs: Vec<(u32, Symbol, i64)> = d
+                    .relocs
+                    .iter()
+                    .map(|r| {
+                        let t = match r.target {
+                            Symbol::Data(t) => Symbol::Data(DataId::new(rep[t.index()] as usize)),
+                            s => s,
+                        };
+                        (r.offset, t, r.addend)
+                    })
+                    .collect();
+                match seen.entry((d.align, &d.bytes[..], relocs)) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        rep[i] = *e.get();
+                        removed += 1;
+                        changed = true;
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(i as u32);
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        first = false;
+        // What an object was merged into this round stays for the rest of
+        // the round, so one step resolves the chains of earlier rounds.
+        for i in 0..n {
+            rep[i] = rep[rep[i] as usize];
+        }
+    }
+    if removed == 0 {
+        return 0;
+    }
+    // Compact the table and renumber the references.
+    let mut dmap: Vec<DataId> = Vec::with_capacity(n);
+    let mut next = 0;
+    for i in 0..n {
+        if rep[i] == i as u32 {
+            dmap.push(DataId::new(next));
+            next += 1;
+        } else {
+            dmap.push(dmap[rep[i] as usize]);
+        }
+    }
+    let old = std::mem::take(&mut m.decls.datas);
+    m.decls.data_names.clear();
+    for (i, mut d) in old.into_iter().enumerate() {
+        if rep[i] != i as u32 {
+            continue;
+        }
+        for r in d.relocs.iter_mut() {
+            if let Symbol::Data(t) = r.target {
+                r.target = Symbol::Data(dmap[t.index()]);
+            }
+        }
+        m.decls.push_data(d);
+    }
+    for body in m.bodies.iter_mut().flatten() {
+        for inst in body.insts.iter_mut() {
+            match inst {
+                crate::InstData::SymbolAddr { sym: Symbol::Data(d), .. } => *d = dmap[d.index()],
+                crate::InstData::TlsAddr { data } => *data = dmap[data.index()],
+                _ => {}
+            }
+        }
+    }
+    removed
+}

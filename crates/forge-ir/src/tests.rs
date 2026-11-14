@@ -194,3 +194,56 @@ block0(v0: i64):
     assert!(g.contains("call @h.m1"), "{text}");
     assert!(g.contains("symbol_addr @k.m1"), "{text}");
 }
+
+#[test]
+fn merge_identical_consts_keeps_one_copy() {
+    use crate::parse::parse_module;
+    // Three codegen units with their own copies of a table of slices, as the
+    // frontend emits them.
+    let unit = |f: &str, other: &str| {
+        parse_module(&format!(
+            r#"
+data @__forge_alloc.0 local rodata align 4 = "abcd"
+data @__forge_alloc.1 local rodata align 4 = "{other}"
+data @__forge_alloc.2 local rodata align 8 = "\00\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.0 reloc 16 @__forge_alloc.1+2
+data @__forge_alloc.3 local data align 4 = "abcd"
+data @named.{f} local rodata align 4 = "abcd"
+func @{f}(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = symbol_addr @__forge_alloc.2
+  v2 = symbol_addr @__forge_alloc.3
+  v3 = symbol_addr @named.{f}
+  v4 = symbol_addr @__forge_alloc.1
+  return v1
+}}
+"#
+        ))
+        .unwrap()
+    };
+    let mut m = crate::merge_modules(vec![unit("f", "wxyz"), unit("g", "wxyz"), unit("h", "wxyZ")]);
+    assert_eq!(m.decls.datas.len(), 15);
+    // `f` and `g`: the slices merge, then the tables. `h`: its second slice
+    // differs, so only its first slice merges. Writable and named data stay.
+    assert_eq!(crate::merge_identical_consts(&mut m), 4);
+    crate::verify::verify_module(&m).unwrap();
+    assert_eq!(m.decls.datas.len(), 11);
+    assert_eq!(crate::merge_identical_consts(&mut m), 0);
+    let text = m.to_string();
+    let body = |n: &str| {
+        let s = &text[text.find(&format!("func @{n}(")).unwrap()..];
+        s[..s.find("\n}").unwrap()].to_string()
+    };
+    assert!(body("f").contains("v1 = symbol_addr @__forge_alloc.2\n"), "{text}");
+    assert!(body("g").contains("v1 = symbol_addr @__forge_alloc.2\n"), "{text}");
+    assert!(body("g").contains("v4 = symbol_addr @__forge_alloc.1\n"), "{text}");
+    assert!(body("g").contains("v2 = symbol_addr @__forge_alloc.3.m1\n"), "{text}");
+    assert!(body("g").contains("v3 = symbol_addr @named.g\n"), "{text}");
+    assert!(body("h").contains("v1 = symbol_addr @__forge_alloc.2.m2\n"), "{text}");
+    assert!(body("h").contains("v4 = symbol_addr @__forge_alloc.1.m2\n"), "{text}");
+    // The table of `h` points to the shared first slice and its own second.
+    let t = m.decls.data_by_name("__forge_alloc.2.m2").unwrap();
+    let d = &m.decls.datas[t.index()];
+    assert_eq!(d.relocs[0].target, Symbol::Data(m.decls.data_by_name("__forge_alloc.0").unwrap()));
+    assert_eq!(d.relocs[1].target, Symbol::Data(m.decls.data_by_name("__forge_alloc.1.m2").unwrap()));
+    assert_eq!(d.relocs[1].addend, 2);
+}
