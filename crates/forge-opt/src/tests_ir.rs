@@ -3479,6 +3479,45 @@ block0(v0: i64, v1: i64):
 }
 
 #[test]
+fn packed_tag_and_byte_are_read_back() {
+    // A two-byte enum packed into a word (tag 0, payload in byte 1) and
+    // taken apart again: the tag is 0 and the payload is the byte.
+    let src = r#"
+func @tag(i8) -> i8 export {
+block0(v0: i8):
+  v1 = uext.i32 v0
+  v2 = iconst.i32 8
+  v3 = ishl v1, v2
+  v4 = iconst.i32 4294967040
+  v5 = band v3, v4
+  v6 = trunc.i8 v5
+  return v6
+}
+func @payload(i8) -> i8 export {
+block0(v0: i8):
+  v1 = uext.i32 v0
+  v2 = iconst.i32 8
+  v3 = ishl v1, v2
+  v4 = iconst.i32 4294967040
+  v5 = band v3, v4
+  v6 = ushr v5, v2
+  v7 = trunc.i8 v6
+  return v7
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = [0i8, 1, -1, 77].iter().flat_map(|&x| [("tag", vec![Val::i8(x)]), ("payload", vec![Val::i8(x)])]).collect();
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "tag");
+    assert_not(&t, "ishl");
+    assert_not(&t, "band");
+    assert_has(&t, "iconst.i8 0");
+    let t = text(&m, "payload");
+    assert_not(&t, "ishl");
+    assert_not(&t, "band");
+    assert_has(&t, "return v0");
+}
+
+#[test]
 fn constants_sink_to_their_rare_uses() {
     use forge_interp::Val;
     let src = r#"

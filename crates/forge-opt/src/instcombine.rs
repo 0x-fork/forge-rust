@@ -615,6 +615,10 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             Act::Keep
         }
         // trunc of a value assembled from pieces: only the low piece counts.
+        // Nothing below a left shift or a mask of the high bits.
+        (Trunc, _) if ty.is_int() && ty.bits() <= 64 && c.ic(arg).is_none() && low_bits_zero(c, arg, ty.bits()) => {
+            c.konst(ty, 0).map_or(Act::Keep, Act::Replace)
+        }
         (Trunc, _) if ty.is_int() && ty.bits() <= 64 => match low_bits_source(c, arg, ty.bits(), 0) {
             Some(y) if c.ty(y) == ty => Act::Replace(y),
             Some(y) => Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y }),
@@ -928,7 +932,15 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 return Act::Replace(a);
             }
             let um = umax_of(c.f, a, 0);
-            let possible_bits = if um == 0 { 0 } else { u128::MAX >> um.leading_zeros() };
+            let mut possible_bits = if um == 0 { 0 } else { u128::MAX >> um.leading_zeros() };
+            // A left shift leaves zeros below (a payload packed above its
+            // tag byte, masked again when the word is taken apart).
+            if let Some(InstData::Binary { op: Ishl, args: [_, s] }) = da
+                && let Some(s) = c.ic(s)
+                && s < w as u128
+            {
+                possible_bits &= all << s;
+            }
             if possible_bits & !k == 0 {
                 // `a` only has bits inside the mask.
                 return Act::Replace(a);
@@ -981,6 +993,14 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             }
             if amt != k {
                 return c.konst(ty, amt).map_or(Act::Keep, |v| Act::Rewrite(InstData::Binary { op, args: [a, v] }));
+            }
+            // `(x << k) >> k` is `x` when the shift pushes nothing out.
+            if op == Ushr
+                && let Some(InstData::Binary { op: Ishl, args: [x, y] }) = da
+                && c.ic(y) == Some(amt)
+                && umax_of(c.f, x, 0) <= all >> amt
+            {
+                return Act::Replace(x);
             }
             if matches!(op, Ishl | Ushr) {
                 if let Some(InstData::Binary { op: op2, args: [x, y] }) = da {
