@@ -612,7 +612,14 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
                                 let m = regions[slot.index()].as_ref().unwrap();
                                 if m.contains(s.index()) && !m.contains(b.index()) {
                                     for (k, fl) in fields.iter().enumerate() {
-                                        back.push((*slot, fl.off, cur[*base as usize + k]));
+                                        let fv = *base as usize + k;
+                                        // Never written on this path: the
+                                        // memory is as uninitialized as the
+                                        // value, nothing to store.
+                                        if zero_of[var_ty[fv] as usize] == Some(cur[fv]) {
+                                            continue;
+                                        }
+                                        back.push((*slot, fl.off, cur[fv]));
                                     }
                                 }
                             }

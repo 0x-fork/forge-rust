@@ -1037,6 +1037,34 @@ block4:
 }
 
 #[test]
+fn sroa_store_back_skips_never_written_fields() {
+    // One path writes the slot and never lets it escape; on the other the
+    // slot is an out-parameter, still uninitialized when it escapes: no
+    // store-back of the (undefined) promoted fields on that edge.
+    let src = r#"
+decl @fill(i64) import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  brif v1, block1, block2
+block1:
+  store v0, v2
+  store v1, v2+8
+  v3 = load.i64 v2+8
+  return v3
+block2:
+  call @fill(v2)
+  v4 = load.i64 v2+8
+  return v4
+}
+"#;
+    let m = passes(src, &["sroa"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "store"), 0, "{t}");
+}
+
+#[test]
 fn overflow_check_on_loop_counter_is_removed() {
     // debug-style `i += 1` with overflow check inside `while i < n`
     let src = r#"
