@@ -155,6 +155,7 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
 
 fn is_bool(f: &Function, v: Value) -> bool {
     matches!(f.value_inst_data(v), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }))
+        || (f.value_type(v) == Type::I8 && umax_of(f, v, 0) <= 1)
 }
 
 /// An upper bound on the unsigned value of `v`.
@@ -1341,6 +1342,25 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
                 return Act::Rewrite(InstData::Unary { op: UnaryOp::Uext, ty, arg: n });
             }
             _ => {}
+        }
+        // Counting: `c ? x + 1 : x` is `x + c` (and `c ? x : x + 1` is
+        // `x + !c`) for a 0/1 condition.
+        let plus_one = |c: &Cx, v: Value, x: Value| match c.def(v) {
+            Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) => {
+                (c.f.resolve(p) == x && c.ic(q) == Some(1)) || (c.f.resolve(q) == x && c.ic(p) == Some(1))
+            }
+            _ => false,
+        };
+        let (ra, rb) = (c.f.resolve(a), c.f.resolve(b));
+        if ty != Type::I8 && plus_one(c, ra, rb) {
+            let e = c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: cond }, ty);
+            return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [rb, e] });
+        }
+        if ty != Type::I8 && plus_one(c, rb, ra) {
+            let Some(one) = c.konst(Type::I8, 1) else { return Act::Keep };
+            let n = c.bin(BinaryOp::Bxor, cond, one);
+            let e = c.ins(InstData::Unary { op: UnaryOp::Uext, ty, arg: n }, ty);
+            return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [ra, e] });
         }
     }
     Act::Keep
