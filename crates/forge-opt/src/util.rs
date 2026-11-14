@@ -1,6 +1,9 @@
 //! Shared helpers for the passes: constants, edges, use counts, CFG utilities.
 
-use forge_ir::analysis::{Cfg, DomTree};
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -306,11 +309,74 @@ pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
     f.layout.len() != before
 }
 
-/// CFG + dominator tree of the current function.
-pub fn cfg_dom(f: &Function) -> (Cfg, DomTree) {
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    (cfg, dt)
+/// The analyses of one control-flow graph, shared by the passes that run on
+/// it ([`analyses`], [`analyses_dom`], [`analyses_loops`]).
+pub struct Analyses {
+    /// What the analyses depend on besides the edges.
+    nblocks: usize,
+    entry: Option<Block>,
+    pub cfg: Cfg,
+    dt: OnceCell<DomTree>,
+    li: OnceCell<LoopInfo>,
+}
+
+impl Analyses {
+    /// The dominator tree (of [`analyses_dom`] and [`analyses_loops`]).
+    #[inline]
+    pub fn dt(&self) -> &DomTree {
+        self.dt.get().expect("analyses fetched without the dominator tree")
+    }
+    /// The loops (of [`analyses_loops`]).
+    #[inline]
+    pub fn li(&self) -> &LoopInfo {
+        self.li.get().expect("analyses fetched without the loops")
+    }
+}
+
+thread_local! {
+    /// The analyses of the last control-flow graph asked about on this
+    /// thread. Most passes rewrite instructions and leave the blocks and
+    /// edges alone, so the next pass asks about the same graph.
+    static ANALYSES: RefCell<Option<Rc<Analyses>>> = const { RefCell::new(None) };
+}
+
+/// The CFG of `f`, from the cache if the blocks, the entry and the edges of
+/// `f` are still those it was computed for. The check is one walk over the
+/// terminators ([`Cfg::is_current`]), so a pass need not say what it
+/// changed, and the result is always what a fresh computation returns: the
+/// `Cfg`, `DomTree` and `LoopInfo` are functions of exactly those inputs.
+pub fn analyses(f: &Function) -> Rc<Analyses> {
+    ANALYSES.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(a) = &*c {
+            if a.nblocks == f.blocks.len() && a.entry == f.entry_block() && a.cfg.is_current(f) {
+                return a.clone();
+            }
+        }
+        let a = Rc::new(Analyses {
+            nblocks: f.blocks.len(),
+            entry: f.entry_block(),
+            cfg: Cfg::compute(f),
+            dt: OnceCell::new(),
+            li: OnceCell::new(),
+        });
+        *c = Some(a.clone());
+        a
+    })
+}
+
+/// [`analyses`] with the dominator tree.
+pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
+    let a = analyses(f);
+    a.dt.get_or_init(|| DomTree::compute(f, &a.cfg));
+    a
+}
+
+/// [`analyses`] with the dominator tree and the loops.
+pub fn analyses_loops(f: &Function) -> Rc<Analyses> {
+    let a = analyses_dom(f);
+    a.li.get_or_init(|| LoopInfo::compute(f, &a.cfg, a.dt()));
+    a
 }
 
 #[inline(always)]

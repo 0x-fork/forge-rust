@@ -22,7 +22,6 @@
 //! past the loop become the latch's values: the exits are now only reached
 //! through the copy of the test.
 
-use forge_ir::analysis::LoopInfo;
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -151,8 +150,8 @@ fn decided_chain(
 
 fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
     let Some(entry) = f.entry_block() else { return false };
-    let (cfg, dt) = cfg_dom(f);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     for l in &li.loops {
         let h = l.header;
         if h == entry || skip.contains(&h) {

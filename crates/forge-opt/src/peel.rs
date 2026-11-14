@@ -21,7 +21,7 @@
 //! and `deadloop` runs: work of the last iteration that only fed the next
 //! one (syn's cursor walk computing `rest`) is dead.
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use forge_ir::analysis::{Cfg, LoopInfo};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -86,9 +86,8 @@ fn strip(f: &Function, v: Value) -> Value {
 /// of a header param that walks read-only data (constant on entry, used as a
 /// load address in the loop).
 fn analyze(f: &Function, cx: &PassCtx, h: Block) -> Option<(Vec<Block>, Inst, usize, usize)> {
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
     analyze_in(f, cx, h, &cfg, &li)
 }
 
@@ -205,9 +204,8 @@ fn outside_uses(f: &Function, blocks: &[Block], in_loop: &BitSet) -> Vec<Value> 
 }
 
 fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Option<bool> {
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let h = li
         .loops
         .iter()
@@ -259,8 +257,8 @@ fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Opt
             ch |= crate::run_pass("instcombine", f, cx);
             crate::run_pass("dce", f, cx);
             ch |= crate::run_pass("cfg_simplify", f, cx);
-            let cfg = Cfg::compute(f);
-            let dt = DomTree::compute(f, &cfg);
+            let ana = crate::util::analyses_dom(f);
+            let (cfg, dt) = (&ana.cfg, ana.dt());
             if !dt.is_reachable(h) {
                 return Some(true);
             }

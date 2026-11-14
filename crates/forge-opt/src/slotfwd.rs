@@ -14,7 +14,6 @@
 //! store of a constant, and that the store dominates, is that constant.
 //! (With the length known, `memcmp` is expanded and the slot is promoted.)
 
-use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 
 use crate::PassCtx;
@@ -38,8 +37,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.slots.is_empty() {
         return false;
     }
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
+    let ana = crate::util::analyses_dom(f);
+    let (_cfg, dt) = (&ana.cfg, ana.dt());
     // Derived addresses: value -> (slot, offset if constant).
     let mut der = Derived { index: vec![u32::MAX; f.values.len()], data: Vec::new() };
     let mut slots = vec![Slot::default(); f.slots.len()];

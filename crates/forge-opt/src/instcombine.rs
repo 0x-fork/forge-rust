@@ -7,7 +7,7 @@
 //! simplified. Float identities are limited to bit-exact ones (none beyond
 //! constant folding): NaN payloads are preserved exactly.
 
-use forge_ir::analysis::{Cfg, reverse_postorder};
+use forge_ir::analysis::reverse_postorder;
 use forge_ir::*;
 
 use crate::fold;
@@ -79,7 +79,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
-    let cfg = Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     let order = reverse_postorder(f, &cfg);
     let mut changed = false;
     if order.len() != f.layout.len() {

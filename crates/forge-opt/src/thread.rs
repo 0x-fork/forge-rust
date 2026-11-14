@@ -18,7 +18,6 @@
 //! preserved. One block is threaded per round (analyses are recomputed);
 //! rounds are bounded.
 
-use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -76,7 +75,8 @@ pub fn fact_thread(f: &mut Function) -> bool {
     if !any {
         return false;
     }
-    let (cfg, dt) = cfg_dom(f);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     // The condition known on entry to a block: it has one incoming edge, a
     // side of a `brif`.
     let mut fact: Vec<Option<(Value, bool)>> = vec![None; nb];
@@ -422,7 +422,8 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
     if !candidate {
         return false;
     }
-    let cfg = Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     let mut dead: Vec<Block> = Vec::new();
     // Replaced conditions, with the block that tested them.
     let mut stale: Vec<(Block, Value)> = Vec::new();
@@ -582,7 +583,8 @@ fn small_set(f: &Function, cond: Value) -> Option<(Value, u128, u128)> {
 /// (`char::is_whitespace`'s ASCII part). Values above the largest member
 /// leave after one compare.
 pub fn bit_tests(f: &mut Function) -> bool {
-    let cfg = Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     let home = inst_blocks(f);
     let mut used_outside = BitSet::new(f.values.len());
     for &b in &f.layout {
@@ -760,8 +762,8 @@ pub fn eq_thread(f: &mut Function) -> bool {
             _ => None,
         }
     };
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     let nb = f.blocks.len();
     // Known equality established on entry to each block.
     let mut fact: Vec<Option<(Value, u128)>> = vec![None; nb];
@@ -1131,15 +1133,12 @@ fn icmp_by_range(f: &Function, b: Block, args: &[Value], x: Value, cc: IntCC, k:
 /// CFG, dominator tree and incoming edges of the function, handed from one
 /// [`thread_one`] round to the next when the round left the function as it
 /// was (it only ruled a candidate out).
-type ThreadAnalyses = (Cfg, DomTree, IncomingEdges);
+type ThreadAnalyses = (std::rc::Rc<crate::util::Analyses>, IncomingEdges);
 
 fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadAnalyses>) -> Option<bool> {
     let entry = f.entry_block()?;
-    let (cfg, dt, incoming) = analyses.take().unwrap_or_else(|| {
-        let (cfg, dt) = cfg_dom(f);
-        let incoming = incoming_edges(f);
-        (cfg, dt, incoming)
-    });
+    let (ana, incoming) = analyses.take().unwrap_or_else(|| (crate::util::analyses_dom(f), incoming_edges(f)));
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     // Find a candidate.
     let mut cand: Option<(Block, SmallVec<[(Inst, u32, usize); 4]>)> = None;
     for &b in &dt.rpo {
@@ -1271,7 +1270,7 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     if bad {
         skip.insert(b.index());
         // Nothing was changed.
-        *analyses = Some((cfg, dt, incoming));
+        *analyses = Some((ana, incoming));
         return Some(false);
     }
     let untouched = outside.is_empty();
@@ -1333,7 +1332,7 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     if bad {
         skip.insert(b.index());
         if untouched {
-            *analyses = Some((cfg, dt, incoming));
+            *analyses = Some((ana, incoming));
         }
         return Some(false);
     }

@@ -20,7 +20,7 @@
 //! outcome is not known yet. The rounds repeat: the threading creates the
 //! dominance the next level of sharing needs.
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use forge_ir::analysis::Cfg;
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -411,9 +411,8 @@ fn replay(f: &mut Function, a: &Cand, b: &Cand) -> bool {
 }
 
 fn replay_loops(f: &mut Function, cx: &PassCtx) -> bool {
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     if li.loops.len() < 2 {
         return false;
     }

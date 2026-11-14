@@ -22,7 +22,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -106,8 +105,8 @@ fn partial_plan(f: &Function, cost: usize) -> Option<Partial> {
     if then_dest.block == else_dest.block {
         return None;
     }
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     let mut best: Option<Partial> = None;
     for s in [then_dest.block, else_dest.block] {
         if s == entry || cfg.preds(s) != [entry] {
@@ -850,9 +849,8 @@ fn inline_into(
     let max_size = (orig_size * 4).max(orig_size + 3000).min(60_000);
     let mut size = orig_size;
 
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (_cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let mut depth: Vec<u32> = (0..f.blocks.len()).map(|b| li.loop_depth(Block::new(b))).collect();
 
     // Cleanup code (see `CLEANUP_THRESHOLD`); the blocks inlined there

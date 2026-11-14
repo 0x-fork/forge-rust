@@ -215,7 +215,7 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
 
 /// The CFG and dominator tree of the function, computed on first use and
 /// dropped by the caller whenever it changes the function.
-type Analyses = (forge_ir::analysis::Cfg, forge_ir::analysis::DomTree);
+type Analyses = std::rc::Rc<crate::util::Analyses>;
 
 /// A load that may run at the end of `h` because the same bytes were
 /// already read on every path to `h`, by a load in a dominator of `h`, and
@@ -224,16 +224,11 @@ type Analyses = (forge_ir::analysis::Cfg, forge_ir::analysis::DomTree);
 /// field by field in it).
 /// The analyses are shared between queries.
 fn loaded_before_cached(f: &Function, i: Inst, h: Block, an: &mut Option<Analyses>) -> bool {
-    use forge_ir::analysis::{Cfg, DomTree};
     if !matches!(*f.inst(i), InstData::Load { flags, ty, .. } if !flags.contains(MemFlags::VOLATILE) && !ty.is_vector()) {
         return false;
     }
-    let (cfg, dt) = an.get_or_insert_with(|| {
-        let cfg = Cfg::compute(f);
-        let dt = DomTree::compute(f, &cfg);
-        (cfg, dt)
-    });
-    loaded_before_in(f, cfg, dt, i, h)
+    let ana = an.get_or_insert_with(|| crate::util::analyses_dom(f));
+    loaded_before_in(f, &ana.cfg, ana.dt(), i, h)
 }
 
 /// [`loaded_before_cached`] with the CFG and dominator tree of `f` at hand.

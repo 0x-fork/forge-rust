@@ -27,7 +27,6 @@
 //! that may alias the 16 moved bytes forbid the packing, as does a scalar
 //! use of a packed value placed before the vector value exists.
 
-use forge_ir::analysis::Cfg;
 use forge_ir::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -1268,7 +1267,8 @@ fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
     if cands.is_empty() {
         return false;
     }
-    let cfg = &Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     if cfg.preds(exit.block) != [h] {
         return false;
     }

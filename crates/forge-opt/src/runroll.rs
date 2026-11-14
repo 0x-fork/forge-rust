@@ -22,7 +22,6 @@
 //! Steps whose fourfold does not fit the type are left alone, since the
 //! guard constant would wrap.
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -78,9 +77,8 @@ struct Plan {
 }
 
 fn find(f: &Function, done: &[Block]) -> Option<Plan> {
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     'l: for l in li.loops.iter().rev() {
         if !(l.blocks.len() == 2 || l.blocks.len() == 1) || done.contains(&l.header) {
             continue;

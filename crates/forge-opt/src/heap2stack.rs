@@ -42,7 +42,6 @@
 //! pointer does not outlive the call, so the leak is not observable.
 //! `__rust_realloc` is an unknown use: growable buffers stay on the heap.
 
-use forge_ir::analysis::Cfg;
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -415,7 +414,8 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
 /// No allocation of the group runs while a pointer of the group may still
 /// be used: one slot can then hold whichever of them was made last.
 fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, i64>, params: &[(Value, Block)], group: &[(Block, Inst, Option<u128>, Option<u128>)]) -> bool {
-    let cfg = Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     let mut pos: FxHashMap<Inst, (Block, usize)> = Default::default();
     for &b in &f.layout {
         for (k, &i) in f.block_insts(b).iter().enumerate() {

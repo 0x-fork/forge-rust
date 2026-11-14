@@ -77,7 +77,8 @@ fn ult_run(f: &mut Function) -> bool {
     if facts.is_empty() {
         return false;
     }
-    let (cfg, dt) = cfg_dom(f);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     // Blocks where each fact holds.
     let mut holds: Vec<SmallVec<[(Value, Value); 2]>> = vec![SmallVec::new(); f.blocks.len()];
     let mut budget: usize = 100_000;
@@ -175,7 +176,8 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
     if facts.is_empty() {
         return false;
     }
-    let (cfg, dt) = cfg_dom(f);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     let mut changed = false;
     let mut budget: usize = 200_000;
     let mut stack: Vec<Block> = Vec::new();

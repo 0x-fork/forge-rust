@@ -214,7 +214,8 @@ pub fn sroa(f: &mut Function) -> bool {
         return false;
     }
     let removed = remove_unreachable_blocks(f);
-    let cfg = Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     let rpo = forge_ir::analysis::reverse_postorder(f, &cfg);
     let mut an = analyze(f, &rpo);
     let mut regions = restrict(f, &mut an);

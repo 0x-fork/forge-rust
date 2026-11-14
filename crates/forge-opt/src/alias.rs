@@ -11,7 +11,7 @@
 //! * the same base with non-overlapping constant ranges does not alias;
 //! * everything else may alias.
 
-use forge_ir::analysis::{Cfg, reverse_postorder};
+use forge_ir::analysis::reverse_postorder;
 use forge_ir::*;
 
 use crate::util::iconst_of;
@@ -328,14 +328,16 @@ pub struct AliasInfo {
 
 impl AliasInfo {
     pub fn compute(f: &Function) -> AliasInfo {
-        let cfg = Cfg::compute(f);
+        let ana = crate::util::analyses(f);
+        let cfg = &ana.cfg;
         let rpo = reverse_postorder(f, &cfg);
         Self::compute_with_order(f, &rpo)
     }
 
     /// [`Self::compute`] with the function attributes of `cx`.
     pub fn compute_cx(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
-        let cfg = Cfg::compute(f);
+        let ana = crate::util::analyses(f);
+        let cfg = &ana.cfg;
         let rpo = reverse_postorder(f, &cfg);
         Self::compute_with_order_cx(f, &rpo, Some(cx))
     }

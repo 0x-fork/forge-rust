@@ -280,9 +280,8 @@ pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
         return false;
     }
     let removed = remove_unreachable_blocks(f);
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     if li.loops.is_empty() {
         return removed;
     }

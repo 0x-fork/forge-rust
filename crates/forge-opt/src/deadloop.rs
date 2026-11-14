@@ -17,7 +17,6 @@
 //! arguments. (This is syn's `Cursor` walk over `None` groups whose result
 //! `peek_keyword` drops; LLVM keeps it: it cannot assume progress for Rust.)
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -48,9 +47,8 @@ fn strip(f: &Function, v: Value) -> Value {
 }
 
 fn remove_one(f: &mut Function) -> bool {
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
     'loops: for l in li.loops.iter().rev() {
         let h = l.header;
         let mut in_loop = BitSet::new(f.blocks.len());

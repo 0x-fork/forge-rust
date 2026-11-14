@@ -49,7 +49,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if todo.is_empty() {
         return false;
     }
-    let (cfg, dt) = cfg_dom(f);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     let mut changed = false;
     for (d, s1, s2) in todo {
         for (y, x) in [(s1, s2), (s2, s1)] {

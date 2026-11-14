@@ -19,7 +19,7 @@
 //! The same split is made when the constant edges carry a fresh allocation
 //! into a region that frees (see `fresh` below).
 
-use forge_ir::analysis::{Cfg, DomTree};
+use forge_ir::analysis::DomTree;
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -114,8 +114,8 @@ fn tests_of(f: &Function, blocks: &[Block], t: Value) -> usize {
 }
 
 fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     let entry = match f.entry_block() {
         Some(e) => e,
         None => return false,

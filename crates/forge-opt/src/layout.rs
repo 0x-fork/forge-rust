@@ -73,18 +73,19 @@ pub fn layout(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
 
 /// The chained order (see the module docs) as a list of blocks.
 fn chain_order(f: &Function, decls: Option<&ModuleDecls>) -> Vec<Block> {
-    use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+    
     let Some(entry) = f.entry_block() else { return Vec::new() };
     let n = f.blocks.len();
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     let rpo: Vec<Block> = dt.rpo.clone();
     let post: Vec<Block> = rpo.iter().rev().copied().collect();
     let cold = compute_cold(f, decls, &post);
     if rpo.len() <= 2 {
         return Vec::new();
     }
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let li = ana.li();
     let stays = |b: Block, s: Block| match li.block_loop[b.index()] {
         None => true,
         Some(l) => {
@@ -320,9 +321,8 @@ pub fn layout_rpo(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     // first, so `then` is visited last and lands right after its branch.
     // Inside a loop, a successor that stays in the loop falls through
     // rather than one that leaves it.
-    let cfg = forge_ir::analysis::Cfg::compute(f);
-    let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
-    let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (_cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let stays = |b: Block, s: Block| match li.block_loop[b.index()] {
         None => true,
         Some(l) => {

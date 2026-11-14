@@ -15,7 +15,7 @@
 //!   store writes are uninitialized, so leaving `D`'s old bytes there is a
 //!   refinement.
 
-use forge_ir::analysis::{Cfg, reverse_postorder};
+use forge_ir::analysis::reverse_postorder;
 use forge_ir::*;
 
 use crate::PassCtx;
@@ -49,7 +49,8 @@ fn const_len(f: &Function, v: Value) -> Option<u64> {
 }
 
 fn forward(f: &mut Function, cx: &PassCtx) -> bool {
-    let cfg = Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     let rpo = reverse_postorder(f, &cfg);
     let alias = AliasInfo::compute_with_order_cx(f, &rpo, Some(cx));
     let mut end_facts: Vec<Option<Vec<Fact>>> = vec![None; f.blocks.len()];
@@ -152,7 +153,8 @@ fn forward(f: &mut Function, cx: &PassCtx) -> bool {
 /// See the module docs ("build in place").
 fn build_in_place(f: &mut Function) -> bool {
     let alias = AliasInfo::compute(f);
-    let cfg = Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     let ns = f.slots.len();
     // Per slot: the single copy out of it, and whether it is otherwise read.
     let mut copy_out: Vec<Option<(Block, Inst)>> = vec![None; ns];

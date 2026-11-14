@@ -293,10 +293,9 @@ fn sink_increments(f: &mut Function) -> bool {
 /// longer occupies a register through the loop or gets rematerialized at
 /// the header on every iteration.
 fn sink_constants(f: &mut Function) -> bool {
-    use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    
+    let ana = crate::util::analyses_loops(f);
+    let (_cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let mut home: FxHashMap<Inst, Block> = FxHashMap::default();
     let mut users: FxHashMap<Value, SmallVec<[Block; 4]>> = FxHashMap::default();
     for &b in &f.layout {

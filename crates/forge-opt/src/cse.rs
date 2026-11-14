@@ -224,7 +224,8 @@ fn normalize(d: &mut InstData) {
 
 pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let removed = remove_unreachable_blocks(f);
-    let (cfg, dt) = cfg_dom(f);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     let has_loads = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. }));
     let alias = if has_loads { Some(AliasInfo::compute_with_order_cx(f, &dt.rpo, Some(cx))) } else { None };
     let nblocks = f.blocks.len();

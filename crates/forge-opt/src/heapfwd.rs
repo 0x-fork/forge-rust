@@ -21,7 +21,6 @@
 //! LLVM keeps the copy: it does not know that `src` stays unchanged across
 //! the uses, and treats `__rust_alloc` as opaque at that point.
 
-use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -242,8 +241,8 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
     }
     let Some((cb, ci, src)) = copy else { return false };
     // `src` must be available at the allocation.
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     if let Some(si) = f.value_inst(src) {
         let Some(sb) = f.layout.iter().copied().find(|&b| f.block_insts(b).contains(&si)) else { return false };
         if sb == ab {

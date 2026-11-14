@@ -66,6 +66,45 @@ impl Cfg {
         }
         Cfg { succ_range, succ_data, pred_start, pred_data }
     }
+    /// Is this exactly what [`Cfg::compute`] returns for `f` now (the same
+    /// successor and predecessor lists for every block)? One walk over the
+    /// terminators, without allocating: what an analysis cache asks before
+    /// it hands out a `Cfg` computed earlier.
+    pub fn is_current(&self, f: &Function) -> bool {
+        if self.succ_range.len() != f.blocks.len() {
+            return false;
+        }
+        // The successor lists were appended in layout order: the ranges of
+        // the layout blocks must tile `succ_data` in that order again.
+        let mut pos = 0usize;
+        for &b in &f.layout {
+            let (start, len) = self.succ_range[b.index()];
+            if start as usize != pos {
+                return false;
+            }
+            let end = pos + len as usize;
+            let mut k = pos;
+            let mut same = true;
+            if let Some(t) = f.terminator(b) {
+                f.for_each_dest(t, |bc| {
+                    let s = bc.block;
+                    if !same || self.succ_data[pos..k].contains(&s) {
+                        return;
+                    }
+                    if k < end && self.succ_data[k] == s {
+                        k += 1;
+                    } else {
+                        same = false;
+                    }
+                });
+            }
+            if !same || k != end {
+                return false;
+            }
+            pos = end;
+        }
+        pos == self.succ_data.len()
+    }
     #[inline]
     pub fn preds(&self, b: Block) -> &[Block] {
         &self.pred_data[self.pred_start[b.index()] as usize..self.pred_start[b.index() + 1] as usize]

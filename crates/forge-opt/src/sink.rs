@@ -16,7 +16,6 @@
 //! The target has a single predecessor, so it is not a loop header: an
 //! instruction never moves into a loop its block is not in.
 
-use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -36,7 +35,8 @@ fn sinkable(d: &InstData) -> bool {
 }
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    let cfg = Cfg::compute(f);
+    let ana = crate::util::analyses(f);
+    let cfg = &ana.cfg;
     let target_of = |b: Block, t: Block| t != b && cfg.preds(t).len() == 1;
     let has_target = |b: Block| {
         let s = cfg.succs(b);
@@ -45,7 +45,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if !f.layout.iter().any(|&b| has_target(b)) {
         return false;
     }
-    let dt = DomTree::compute(f, &cfg);
+    let ana = crate::util::analyses_dom(f);
+    let dt = ana.dt();
     let mut inst_block = vec![Block::INVALID; f.insts.len()];
     let mut users: Vec<SmallVec<[Inst; 2]>> = vec![SmallVec::new(); f.values.len()];
     for &b in &f.layout {
