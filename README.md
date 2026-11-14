@@ -333,6 +333,43 @@ CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo +nightly test --relea
   -p forge-ir -p forge-opt -p forge-interp -p forge-codegen -p forge-aarch64 -p forge-object -p forge
 ```
 
+## aarch64 Linux (and Windows on ARM, experimental)
+
+`aarch64-unknown-linux-gnu` is a second target: ELF objects with
+`.eh_frame`, AAPCS64 variadic calls, TLS descriptors, GOT access for
+preemptible symbols, ARMv8.0 atomics, x18 as a normal register (table in
+`crates/forge-aarch64/README.md`). From a Mac, rustc cross-compiles on the
+host and an arm64 Linux container links and runs (Docker's VM is
+linux/arm64 on Apple silicon, so timings are native):
+
+```sh
+rustup target add aarch64-unknown-linux-gnu --toolchain nightly
+scripts/linux/test-e2e.sh                       # IR end-to-end tests, linked and run in the container
+scripts/linux/compare.py --dir tests/rust       # same output as LLVM
+scripts/linux/compare.py                        # the 10 benchmarks: output, runtime, compile time
+scripts/linux/compare.py --crate bench/compile/synbench --run-args big.rs
+. scripts/linux/env.sh                          # then: cargo build/run --target aarch64-unknown-linux-gnu
+```
+
+Measured in the container (Apple M4 Pro, min of 7 interleaved runs, user+sys
+CPU time): the 10 benchmarks run at 0.97x of LLVM's time (geomean, outputs
+identical); `syn` runs 1.14x faster than LLVM's build and compiles with
+3.5x less CPU (1.9x wall); `regex` + `serde_json` has the same ~1.2x gap as
+on macOS. Shared libraries (`cdylib` loaded by a C program, thread-locals
+from several threads), panic backtraces through Forge frames, C++
+exceptions unwinding through them, and a run on an emulated ARMv8.0 CPU
+(`qemu-aarch64 -cpu cortex-a53`) were checked by hand.
+
+`aarch64-pc-windows-msvc` writes COFF objects (COMDAT sections, `.pdata` /
+`.xdata`, TEB thread-locals, Windows variadic calls). No Windows machine
+was available: `scripts/windows/link-check.sh` links the output next to
+std with rust-lld against stubbed system libraries and the result is
+inspected with `llvm-readobj --unwind` / `llvm-objdump`, but nothing has
+been run, so the target is refused unless `FORGE_EXPERIMENTAL_WINDOWS=1`.
+Known gaps there: `dllimport` data, the fast-fail code of `__fastfail`,
+epilogue unwind codes, objects needing more than 2^16 sections lose
+per-function garbage collection.
+
 ## Not supported yet
 
 * Unwinding (`panic=unwind`): use `-Cpanic=abort`.
@@ -343,4 +380,5 @@ CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo +nightly test --relea
 * Inline assembly beyond comment-only templates and a few hints
   (`nop`/`yield`/`isb`/`dmb`); `global_asm!`, naked functions.
 * f16/f128, debug info, LTO, C-variadic function definitions.
-* Targets other than aarch64-apple-darwin.
+* Targets other than aarch64-apple-darwin and aarch64-unknown-linux-gnu
+  (aarch64-pc-windows-msvc is experimental); other targets are refused.

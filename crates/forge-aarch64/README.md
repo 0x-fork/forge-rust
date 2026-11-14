@@ -129,7 +129,7 @@ alias). Values known to be zero-extended (narrow loads, compare results,
 `uext`, masked `and`, constants, atomics) skip the extension. 32-bit
 operations use W registers.
 
-### ABI (`abi.rs`, Apple arm64)
+### ABI (`abi.rs`; Apple arm64 below, the other platforms in the table further down)
 
 x0–x7 / v0–v7 for arguments and results, `sret` in x8, stack arguments packed
 at natural size/alignment (Darwin), C-variadic arguments in 8-byte stack
@@ -198,6 +198,31 @@ the function is re-emitted with long forms (inverted branch over `b`).
 Relocations: `BRANCH26` for calls, `PAGE21/PAGEOFF12` (+ addend) for local
 symbols, `GOT_LOAD_*` for imported and weak symbols, `TLVP_LOAD_*` + call
 through the descriptor for thread-locals.
+
+## Platforms (`abi::Platform`, from the triple)
+
+|                          | Darwin                     | Linux (ELF)                          | Windows (COFF, experimental)        |
+|--------------------------|----------------------------|--------------------------------------|-------------------------------------|
+| x18                      | reserved                   | allocatable (not on Android)         | reserved (TEB)                      |
+| variadic arguments       | all on the stack           | like named ones (AAPCS64)            | floats in x registers, whole call   |
+| stack arguments          | natural size and alignment | 8-byte slots                         | 8-byte slots                        |
+| i128 in registers        | any two                    | even-numbered first                  | even-numbered first                 |
+| address of a symbol      | GOT for imports and weak   | GOT for default visibility too       | always direct (no GOT)              |
+| thread-locals            | TLV descriptor call        | TLS descriptor call (`TLSDESC`)      | TEB TLS array + `_tls_index`, secrel |
+| atomics                  | LSE                        | `ldxr`/`stxr` loops (ARMv8.0)        | `ldxr`/`stxr` loops                 |
+| callee-saved pair order  | compact unwind's           | compact unwind's                     | lower register first (unwind codes) |
+| unwind tables            | compact unwind             | `.eh_frame` (from the same encoding) | `.pdata` / `.xdata`                 |
+
+The frame has one shape everywhere, so `UnwindInfo::CompactUnwind` is the
+frame description on every platform; the ELF and COFF writers expand it
+into DWARF CFI and Windows unwind codes, one row or code per prologue
+instruction (epilogues are not described, as with compact unwind).
+
+The ELF TLS sequence is the general-dynamic descriptor form (`adrp x0` /
+`ldr x1` / `add x0` / `blr x1`, then `mrs tpidr_el0`): linkers relax it to
+initial-exec or local-exec in executables, and it is what a shared library
+needs. `FORGE_AARCH64_LSE=1` selects the LSE instructions on a target
+whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
 
 ## Unsupported / known gaps
 

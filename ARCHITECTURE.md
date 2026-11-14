@@ -17,7 +17,7 @@ every layer small and fast.
    ├─ forge-codegen         target-independent machine layer: TargetIsa trait,
    │                        i128 legalization, register allocator, parallel moves
    ├─ forge-aarch64         isel, AAPCS64/Darwin ABI, frame layout, encoder
-   └─ forge-object          object writer (Mach-O today)
+   └─ forge-object          object writers (Mach-O, ELF, COFF)
    ▼
  .o files → rustc's normal linker invocation
 ```
