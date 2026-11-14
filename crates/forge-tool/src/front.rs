@@ -471,12 +471,18 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             // would go to LLVM and find no bitcode in its dependencies.
             let prefix = var.strip_suffix("_PANIC").unwrap_or(&var);
             let lto = std::env::var(format!("{prefix}_LTO")).ok().or_else(|| manifest.as_deref().and_then(|m| profile_setting(m, &parsed.profile, "lto")));
-            if lto.is_some_and(|v| !matches!(v.as_str(), "false" | "off")) {
+            if lto.as_deref().is_some_and(|v| !matches!(v, "false" | "off")) {
                 note("the Forge backend has no LTO: building without it (`--llvm` builds with LLVM and LTO)");
             }
-            cmd.env(format!("{prefix}_LTO"), "off");
-            if kind == Kind::Tests {
-                cmd.env("CARGO_PROFILE_TEST_LTO", "off").env("CARGO_PROFILE_BENCH_LTO", "off");
+            // `false` is cargo's default: no `-C lto` flag, the same
+            // command lines (and store keys) as a profile that does not
+            // mention LTO. Not "off": `-C lto=off` changes what rustc
+            // inlines across a crate's codegen units, and costs run time.
+            if lto.as_deref() != Some("off") {
+                cmd.env(format!("{prefix}_LTO"), "false");
+                if kind == Kind::Tests {
+                    cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
+                }
             }
             if configured != "abort" || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
