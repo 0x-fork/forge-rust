@@ -2390,3 +2390,66 @@ fn heap_clone_compared_then_dropped_is_not_copied() {
     assert_not(&t, "memcpy");
     check_runs(CLONE_CMP_DROP, &m, &runs);
 }
+
+#[test]
+fn str_match_chain_skips_known_length_tests() {
+    // match s { "_" | "as" | "fn" | "abstract" => 0, _ => 1 }: after a
+    // failed content compare the length is known; later length tests on
+    // that edge are decided.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v3 = iconst.i64 1
+  v13 = icmp eq v3, v1
+  brif v13, block2, block3
+block2:
+  v14 = load.i8 v0
+  v15 = iconst.i8 95
+  v16 = bxor v14, v15
+  brif v16, block3, block9
+block3:
+  v17 = iconst.i64 2
+  v18 = icmp eq v1, v17
+  brif v18, block4, block5
+block4:
+  v19 = load.i16 v0
+  v20 = iconst.i16 29537
+  v21 = bxor v19, v20
+  brif v21, block5, block9
+block5:
+  v22 = iconst.i64 2
+  v23 = icmp eq v1, v22
+  brif v23, block6, block7
+block6:
+  v24 = load.i16 v0
+  v25 = iconst.i16 28262
+  v26 = bxor v24, v25
+  brif v26, block7, block9
+block7:
+  v27 = iconst.i64 8
+  v28 = icmp eq v1, v27
+  brif v28, block8, block10
+block8:
+  v29 = load.i64 v0
+  v30 = iconst.i64 8386654075301880417
+  v31 = bxor v29, v30
+  brif v31, block10, block9
+block9:
+  v40 = iconst.i64 0
+  return v40
+block10:
+  v41 = iconst.i64 1
+  return v41
+}
+"#;
+    let m = passes(src, &["jump_thread"]);
+    let t = text(&m, "f");
+    // block2's failure (len == 1) skips both len == 2 tests and the len == 8
+    // test: straight to the default (printed by index: block9 = block10).
+    assert_has(&t, "brif v16, block9, block3");
+    let data = [0u8; 0];
+    let _ = data;
+    let runs: Vec<(&str, Vec<Val>)> = vec![("f", vec![Val::u64(0), Val::u64(3)]), ("f", vec![Val::u64(0), Val::u64(5)])];
+    check_runs(src, &m, &runs);
+}

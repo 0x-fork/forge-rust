@@ -18,16 +18,199 @@
 //! preserved. One block is threaded per round (analyses are recomputed);
 //! rounds are bounded.
 
+use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
 use crate::fold;
 use crate::util::*;
+use rustc_hash::FxHashMap;
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let a = branch_tail_dup(f);
-    jump_thread(f) | a
+    let b = eq_thread(f);
+    jump_thread(f) | a | b
+}
+
+/// Threading on known equalities.
+///
+/// ```text
+/// t1: (len == 2 known)  ... jump b      t1: ... jump t        (2 == 2)
+/// t3: (len == 5 known)  ... jump b  =>  t3: ... jump e        (5 != 2)
+/// b:  c = icmp eq len, 2 ; brif c, t, e
+/// ```
+/// `match s.as_str() { "as" | "fn" | "abstract" | .. }` tests the length
+/// before each arm; after an arm's content compare fails, the length is
+/// known, so the next length test is decided on that edge. A block `b`
+/// qualifies when it holds only `icmp eq/ne x, K` (and constants) feeding
+/// its `brif`, has no params, and its targets' arguments are not defined in
+/// `b`; a predecessor knows `x == C` when a dominator of it is the
+/// single-predecessor target of the `== C` edge of a `brif` or `switch`.
+/// Moves constants (`iconst`, `symbol_addr`) used in exactly one other
+/// block to the start of that block.
+fn sink_constants(f: &mut Function) {
+    let mut use_block: FxHashMap<Value, Option<Block>> = FxHashMap::default();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                use_block
+                    .entry(v)
+                    .and_modify(|u| {
+                        if *u != Some(b) {
+                            *u = None;
+                        }
+                    })
+                    .or_insert(Some(b));
+            });
+        }
+    }
+    let mut moves: Vec<(Block, Inst, Block)> = Vec::new();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            if !matches!(f.inst(i), InstData::Iconst { .. } | InstData::SymbolAddr { .. }) {
+                continue;
+            }
+            let r = f.first_result(i);
+            if let Some(Some(u)) = use_block.get(&r)
+                && *u != b
+            {
+                moves.push((b, i, *u));
+            }
+        }
+    }
+    for (b, i, u) in moves {
+        f.blocks[b.index()].insts.retain(|&x| x != i);
+        f.blocks[u.index()].insts.insert(0, i);
+    }
+}
+
+pub fn eq_thread(f: &mut Function) -> bool {
+    sink_constants(f);
+    // `icmp eq/ne` of a value with a constant, either operand order.
+    let eq_test = |f: &Function, c: Value| -> Option<(Value, IntCC, u128)> {
+        let &InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] } = f.value_inst_data(c)? else { return None };
+        match (iconst_of(f, a), iconst_of(f, b)) {
+            (None, Some((_, k))) => Some((f.resolve(a), cc, k)),
+            (Some((_, k)), None) => Some((f.resolve(b), cc, k)),
+            _ => None,
+        }
+    };
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let nb = f.blocks.len();
+    // Known equality established on entry to each block.
+    let mut fact: Vec<Option<(Value, u128)>> = vec![None; nb];
+    for &b in &f.layout {
+        let [p] = cfg.preds(b) else { continue };
+        let Some(t) = f.terminator(*p) else { continue };
+        match *f.inst(t) {
+            InstData::Brif { cond, then_dest, else_dest } if then_dest.block != else_dest.block => {
+                if let Some((x, cc, k)) = eq_test(f, cond) {
+                    let eq_dest = if cc == IntCC::Eq { then_dest.block } else { else_dest.block };
+                    if eq_dest == b {
+                        fact[b.index()] = Some((x, k));
+                    }
+                }
+            }
+            InstData::Switch { arg, table } => {
+                let sw = &f.switches[table.index()];
+                let hits: Vec<u64> = sw.cases.iter().filter(|(_, bc)| bc.block == b).map(|(k, _)| *k).collect();
+                if hits.len() == 1 && sw.default.block != b {
+                    fact[b.index()] = Some((f.resolve(arg), mask(f.value_type(arg), hits[0] as u128)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let known = |p: Block, x: Value| -> Option<u128> {
+        let mut d = Some(p);
+        let mut n = 0;
+        while let Some(b) = d {
+            if let Some((v, k)) = fact[b.index()]
+                && v == x
+            {
+                return Some(k);
+            }
+            n += 1;
+            if n > 256 {
+                return None;
+            }
+            d = dt.idom(b);
+        }
+        None
+    };
+    // Qualifying blocks: no params; only `c = icmp eq/ne x, K` (and
+    // constants) feeding `brif c`, nothing defined here used elsewhere.
+    let mut q: Vec<Option<(Value, IntCC, u128, BlockCall, BlockCall)>> = vec![None; nb];
+    let mut used_outside = BitSet::new(f.values.len());
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if f.value_inst(v).is_some_and(|d| !f.block_insts(b).contains(&d)) {
+                    used_outside.insert(v.index());
+                }
+            });
+        }
+    }
+    for &b in &f.layout {
+        if !f.block_params(b).is_empty() {
+            continue;
+        }
+        let ins = f.block_insts(b);
+        let Some(&t) = ins.last() else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { continue };
+        // The compare may live here or (shared by CSE) in a dominator.
+        let Some(ci) = f.value_inst(f.resolve(cond)) else { continue };
+        let Some((x, cc, k)) = eq_test(f, cond) else { continue };
+        let local: SmallVec<[Value; 4]> = ins.iter().flat_map(|&i| f.inst_results(i)).collect();
+        let pure = ins.iter().all(|&i| i == t || i == ci || matches!(f.inst(i), InstData::Iconst { .. }));
+        let leaks = f.list(then_dest.args).iter().chain(f.list(else_dest.args)).any(|v| local.contains(&f.resolve(*v)));
+        if !pure || local.contains(&x) || leaks || local.iter().any(|v| used_outside.contains(v.index())) {
+            continue;
+        }
+        q[b.index()] = Some((x, cc, k, then_dest, else_dest));
+    }
+    let mut edits: Vec<(Inst, usize, BlockCall)> = Vec::new();
+    for &b in &f.layout {
+        let Some((x, _, _, _, _)) = q[b.index()] else { continue };
+        for &p in cfg.preds(b) {
+            if p == b {
+                continue;
+            }
+            let Some(c) = known(p, x) else { continue };
+            // Follow the chain of tests of `x` decided by `x == c`.
+            let mut d = b;
+            let mut dest;
+            let mut steps = 0;
+            loop {
+                let (_, cc, k, t, e) = q[d.index()].unwrap();
+                dest = if (c == k) == (cc == IntCC::Eq) { t } else { e };
+                steps += 1;
+                match q[dest.block.index()] {
+                    Some((x2, ..)) if x2 == x && dest.args.is_empty() && dest.block != b && steps < 256 => d = dest.block,
+                    _ => break,
+                }
+            }
+            let Some(pt) = f.terminator(p) else { continue };
+            for e in 0..num_edges(f, pt) {
+                if edge(f, pt, e).block == b && edge(f, pt, e).args.is_empty() {
+                    edits.push((pt, e, dest));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return false;
+    }
+    for (pt, e, dest) in edits {
+        let vals: SmallVec<[Value; 4]> = f.list(dest.args).iter().copied().collect();
+        let bc = f.block_call(dest.block, &vals);
+        *edge_mut(f, pt, e) = bc;
+    }
+    true
 }
 
 /// A block that holds nothing but `brif p` on one of its own params is
