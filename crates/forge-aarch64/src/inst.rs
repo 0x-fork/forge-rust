@@ -692,7 +692,8 @@ pub enum MInst {
     /// Ends a block right after its call: the call returns to `normal`
     /// (a block holding the result moves) or unwinds to the landing pad
     /// `pad`. Emitted as a jump to `normal`; records the call site.
-    Invoke { normal: u32, pad: u32, catch: bool },
+    /// `noreturn`: the call never returns (the normal edge is dead).
+    Invoke { normal: u32, pad: u32, catch: bool, noreturn: bool },
     CondBr { kind: CondBrKind, taken: u32, not_taken: u32 },
     /// Indirect jump through an inline table; `idx` must be in range and
     /// zero-extended to 64 bits. Targets are `jt_targets[start..start+len]`.

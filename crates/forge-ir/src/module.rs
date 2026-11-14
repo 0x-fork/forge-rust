@@ -132,6 +132,10 @@ pub struct ModuleDecls {
     /// code (what LLVM does for Rust: `NoTrapAfterNoreturn`). When false
     /// (the default) a callee that returns anyway runs into the trap.
     pub no_trap_after_noreturn: bool,
+    /// `trap 1` marks a point the program never reaches (Rust's
+    /// `unreachable`): a `switch` whose default only is that trap need not
+    /// test for it. When false (the default) the trap is reached.
+    pub unreachable_traps: bool,
     /// The personality routine of functions with landing pads
     /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
@@ -327,6 +331,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
         let Module { decls, mut bodies } = m;
         out.decls.unwind |= decls.unwind;
         out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
+        out.decls.unreachable_traps |= decls.unreachable_traps;
         bodies.resize_with(decls.funcs.len(), || None);
         // Function declarations.
         let mut fmap = Vec::with_capacity(decls.funcs.len());

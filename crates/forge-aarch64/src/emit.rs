@@ -125,6 +125,11 @@ struct Emitter<'a> {
     last_call: u32,
     /// Offset of the first epilogue emitted, or NONE.
     epilogue_at: u32,
+    /// Offset of the first block that only traps, or NONE.
+    trap_at: u32,
+    /// Code offset that only a branch reaches (after a call that does not
+    /// return), or NONE.
+    dead_end: u32,
     call_sites: &'a mut Vec<(u32, u32, bool)>,
 }
 
@@ -212,6 +217,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             last_cmp: None,
             last_call: NONE,
             epilogue_at: NONE,
+            trap_at: NONE,
+            dead_end: NONE,
             call_sites: &mut ec.call_sites,
         };
         let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
@@ -667,6 +674,22 @@ fn emit_body(
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         ek = edits.partition_point(|e| e.gap < mb.start);
+        // A block that only traps: one per function. Later ones are the
+        // first one, when nothing falls through to them.
+        if mb.end - mb.start == 1
+            && matches!(lc.insts[mb.start as usize], MInst::Trap { code, .. } if code < forge_ir::TRAP_BRK_IMM)
+            && !(ek < edits.len() && edits[ek].gap <= mb.start)
+        {
+            if em.trap_at == NONE {
+                em.trap_at = em.code.len() as u32;
+            } else if !em.long_branches && em.no_fallthrough() {
+                label_off[mb.id as usize] = em.trap_at;
+                em.bound[mb.id as usize] = em.trap_at;
+                em.last_cmp = None;
+                prev_targets.clear();
+                continue;
+            }
+        }
         label_off[mb.id as usize] = em.code.len() as u32;
         em.bound[mb.id as usize] = em.code.len() as u32;
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
@@ -953,6 +976,20 @@ impl Emitter<'_> {
     #[inline]
     fn pos(&self) -> u32 {
         self.code.len() as u32
+    }
+
+    /// The instruction emitted last never continues to the next one: `b`,
+    /// `br`, `ret`, `brk`, or a call that does not return.
+    fn no_fallthrough(&self) -> bool {
+        let n = self.code.len();
+        if n < 4 {
+            return false;
+        }
+        if self.dead_end == n as u32 {
+            return true;
+        }
+        let w = u32::from_le_bytes([self.code[n - 4], self.code[n - 3], self.code[n - 2], self.code[n - 1]]);
+        w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
     }
 
     fn branch(&mut self, word: u32, label: u32, kind: FixKind) {
@@ -1701,10 +1738,13 @@ impl Emitter<'_> {
                 self.last_call = self.pos();
                 self.put(enc_blr(h(rn)))
             }
-            MInst::Invoke { normal, pad, catch } => {
+            MInst::Invoke { normal, pad, catch, noreturn } => {
                 self.call_sites.push((self.last_call, pad, catch));
                 let t = forward[normal as usize];
-                if t != next {
+                if noreturn && self.last_call != NONE && self.last_call + 4 == self.pos() {
+                    // The normal edge is never taken.
+                    self.dead_end = self.pos();
+                } else if t != next {
                     self.branch(enc_b(0), t, FixKind::B26);
                 }
             }
@@ -1775,7 +1815,9 @@ impl Emitter<'_> {
             MInst::Trap { code, after_noreturn } => {
                 // Nothing after a call that does not return (as LLVM does
                 // for Rust): one instruction per panic site.
-                if !(after_noreturn && self.last_call != NONE && self.last_call + 4 == self.pos()) {
+                if after_noreturn && self.last_call != NONE && self.last_call + 4 == self.pos() {
+                    self.dead_end = self.pos();
+                } else {
                     self.put(enc_brk(if code >= forge_ir::TRAP_BRK_IMM { code } else { 1 }))
                 }
             }

@@ -1036,7 +1036,9 @@ impl<'a> Lower<'a> {
                 self.push_aux(id, (a0, a1));
                 self.c.cur = saved;
                 self.c.invoke_call = Some(call);
-                self.emit(MInst::Invoke { normal: id, pad, catch });
+                let noreturn = self.decls.no_trap_after_noreturn
+                    && matches!(*f.inst(call), InstData::Call { callee, .. } if self.decls.func(callee).noreturn);
+                self.emit(MInst::Invoke { normal: id, pad, catch, noreturn });
                 Ok(none)
             }
             _ => Err(CodegenError::Invalid("block does not end in a terminator".into())),

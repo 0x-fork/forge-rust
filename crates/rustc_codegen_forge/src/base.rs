@@ -72,6 +72,7 @@ impl<'tcx> ModuleCx<'tcx> {
         let mut module = forge_ir::Module::new();
         module.decls.unwind = unwind;
         module.decls.no_trap_after_noreturn = true;
+        module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");
         ModuleCx {
             tcx,
             unwind,

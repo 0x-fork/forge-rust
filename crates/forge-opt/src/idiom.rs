@@ -406,17 +406,59 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     true
 }
 
+/// The default of switch `t` is a block that only is `trap 1`, which the
+/// front end says is never reached (an exhaustive `match`): the destination
+/// with the most cases becomes the default, and is not tested for.
+fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
+    let data = &f.switches[table.index()];
+    let d = data.default;
+    let insts = f.block_insts(d.block);
+    if !f.list(d.args).is_empty()
+        || insts.len() != 1
+        || !matches!(*f.inst(insts[0]), InstData::Trap { code } if code.0 == 1)
+        || data.cases.is_empty()
+    {
+        return false;
+    }
+    let same = |f: &Function, a: &BlockCall, b: &BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
+    // The destination of the most cases (the last one among equals).
+    let mut best = (0usize, data.cases[0].1);
+    for &(_, bc) in data.cases.iter() {
+        let n = data.cases.iter().filter(|c| same(f, &c.1, &bc)).count();
+        if n >= best.0 {
+            best = (n, bc);
+        }
+    }
+    let dest = best.1;
+    let cases: Vec<(u64, BlockCall)> = data.cases.iter().copied().filter(|c| !same(f, &c.1, &dest)).collect();
+    if cases.is_empty() {
+        f.insts[t.index()] = InstData::Jump { dest };
+        return true;
+    }
+    let data = &mut f.switches[table.index()];
+    data.cases = cases;
+    data.default = dest;
+    true
+}
+
 /// A `switch` whose cases form at most 3 clusters (runs of consecutive
 /// values with the same destination) becomes a chain of `brif`s: `x == k`
 /// or `(x - lo) ule (hi - lo)` per cluster, then the default. A jump table
 /// for an enum tag with two or three outcomes (syn's `Entry` and token
 /// matches) costs a bounds check, an address computation and an indirect
 /// branch.
-pub fn switch_to_branches(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
+    let mut dropped = false;
     for b in f.layout.clone() {
         let Some(t) = f.terminator(b) else { continue };
         let InstData::Switch { arg, table } = *f.inst(t) else { continue };
+        if cx.decls.unreachable_traps && unreachable_default(f, t, table) {
+            dropped = true;
+            if !matches!(*f.inst(t), InstData::Switch { .. }) {
+                continue;
+            }
+        }
         let data = f.switches[table.index()].clone();
         if data.cases.len() < 4 {
             continue;
@@ -494,5 +536,9 @@ pub fn switch_to_branches(f: &mut Function, _cx: &PassCtx) -> bool {
         }
         changed = true;
     }
-    changed
+    if dropped {
+        // The traps nothing branches to any more.
+        crate::util::remove_unreachable_blocks(f);
+    }
+    changed || dropped
 }
