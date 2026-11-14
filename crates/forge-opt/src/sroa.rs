@@ -339,14 +339,16 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                             }
                         }
                         MemOpKind::Copy | MemOpKind::Move => {
+                            // The bytes of a copy are not known to be 16-byte aligned.
+                            let flags_of = |ty: Type| if ty == Type::V128 { MemFlags::NOTRAP } else { fl };
                             let mut vals = Vec::with_capacity(chunks.len());
                             for &(off, ty) in &chunks {
-                                let (li, lv) = make1(f, InstData::Load { ty, flags: fl, addr: src, offset: off as i32 }, ty);
+                                let (li, lv) = make1(f, InstData::Load { ty, flags: flags_of(ty), addr: src, offset: off as i32 }, ty);
                                 out.push(li);
                                 vals.push(lv);
                             }
-                            for (&(off, _), &v) in chunks.iter().zip(&vals) {
-                                let si = f.make_inst(InstData::Store { flags: fl, value: v, addr: dst, offset: off as i32 }, &[]);
+                            for (&(off, ty), &v) in chunks.iter().zip(&vals) {
+                                let si = f.make_inst(InstData::Store { flags: flags_of(ty), value: v, addr: dst, offset: off as i32 }, &[]);
                                 out.push(si);
                             }
                         }

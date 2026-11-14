@@ -105,6 +105,35 @@ block0(v0: i64):
 }
 
 #[test]
+fn vector_copy_by_memcpy_is_one_load() {
+    // _mm_movemask_epi8(_mm_loadu_si128(p)): the copy into the vector's slot
+    // is one 16-byte load (not two 8-byte moves that keep the slot in
+    // memory), and the sign bits of `x < 0` are those of `x`.
+    let src = r#"
+func @mask(i64) -> i32 export {
+  ss0 = slot 16 align 16
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 16
+  memcpy v1, v0, v2
+  v3 = load.v128 v1
+  v4 = vconst 0x0, 0x0
+  v5 = vicmp.i8x16 slt v3, v4
+  v6 = vbitmask.i8x16 v5
+  return v6
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[]);
+    let t = text(&m, "mask");
+    assert_not(&t, "memcpy");
+    assert_not(&t, "slot");
+    assert_not(&t, "vicmp");
+    assert_has(&t, "vbitmask.i8x16");
+    assert_eq!(count(&t, "load.v128"), 1, "{t}");
+    assert_eq!(count(&t, "load"), 1, "{t}");
+}
+
+#[test]
 fn enum_tag_switch_folds() {
     // let x: Option<u32> = Some(v); match x { Some(y) => y + 1, None => 0 }
     let src = r#"
