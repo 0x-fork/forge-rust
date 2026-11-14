@@ -80,6 +80,11 @@ fn index(f: &Function) -> Index {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    // Every allocation must pass the filter below (a `memcpy` of its
+    // size): without a `memcpy` there is no need to look the callees up.
+    if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })) {
+        return false;
+    }
     let allocs: Vec<(Block, Inst)> = f
         .layout
         .iter()

@@ -97,7 +97,11 @@ fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
         .layout
         .iter()
         .flat_map(|&b| f.block_insts(b).iter().map(move |&i| (b, i)))
-        .filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee_is(cx.decls, callee, "__rust_alloc")))
+        // Two arguments and one result, as `try_one` requires: the name is
+        // looked up for those calls only.
+        .filter(|&(_, i)| {
+            matches!(*f.inst(i), InstData::Call { callee, args } if args.len == 2 && f.num_results(i) == 1 && callee_is(cx.decls, callee, "__rust_alloc"))
+        })
         .collect();
     // Without any deallocation in the function its allocations are handed
     // on (constructors): not worth indexing the uses.
