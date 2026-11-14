@@ -43,7 +43,7 @@ fn expensive(d: &InstData) -> bool {
 }
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    let mut changed = false;
+    let mut changed = sink_increments(f);
     for b in f.layout.clone() {
         let insts = f.block_insts(b);
         if insts.len() < 8 || insts.len() > MAX_INSTS || insts.iter().filter(|&&i| expensive(f.inst(i))).count() < 2 {
@@ -155,4 +155,127 @@ fn schedule(f: &mut Function, b: Block) -> bool {
     out.push(insts[n]);
     f.blocks[b.index()].insts = out;
     true
+}
+
+/// `q = p + k` moves right after the last use of `p` when every use of `p`
+/// is in this block (not its terminator): `p` then dies where `q` is born,
+/// so both can share a register (no copy on the back edge) and the backend
+/// can fold the add into the access as a post-index (`ldrb w, [x], #1`).
+fn sink_increments(f: &mut Function) -> bool {
+    let mut home: FxHashMap<Value, (Block, u32)> = FxHashMap::default();
+    let mut nuses: FxHashMap<Value, u32> = FxHashMap::default();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                *nuses.entry(v).or_default() += 1;
+                let e = home.entry(v).or_insert((b, 0));
+                if e.0 != b {
+                    e.1 = u32::MAX;
+                }
+                if e.1 != u32::MAX {
+                    e.1 += 1;
+                }
+            });
+        }
+    }
+    let mut changed = false;
+    let mut moved: rustc_hash::FxHashSet<Inst> = rustc_hash::FxHashSet::default();
+    for b in f.layout.clone() {
+        let mut k = 0;
+        while k < f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            k += 1;
+            if moved.contains(&i) {
+                continue;
+            }
+            let InstData::Binary { op, args: [x, y] } = *f.inst(i) else { continue };
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            let p = match op {
+                BinaryOp::Iadd if crate::util::iconst_of(f, y).is_some() => x,
+                BinaryOp::Iadd if crate::util::iconst_of(f, x).is_some() => y,
+                BinaryOp::Isub if crate::util::iconst_of(f, y).is_some() => x,
+                _ => continue,
+            };
+            if f.value_type(p) != Type::I64 {
+                continue;
+            }
+            // The pointer and its `nonnull` view.
+            let root = match f.value_inst_data(p) {
+                Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => f.resolve(arg),
+                _ => p,
+            };
+            let local = |v: Value| home.get(&v).is_some_and(|e| e.0 == b && e.1 != u32::MAX);
+            if !local(p) || !local(root) {
+                continue;
+            }
+            let insts = f.block_insts(b).to_vec();
+            let n = insts.len();
+            let uses_p = |j: usize| {
+                let mut u = false;
+                f.for_each_arg(insts[j], |v| {
+                    let v = f.resolve(v);
+                    u |= v == p || v == root;
+                });
+                u
+            };
+            if uses_p(n - 1) {
+                continue;
+            }
+            let pos = k - 1;
+            let Some(mut last) = (pos + 1..n - 1).rev().find(|&j| uses_p(j) && !(f.num_results(insts[j]) == 1 && f.first_result(insts[j]) == p)) else { continue };
+            // A load whose only use is an extension is emitted there (fused).
+            if matches!(f.inst(insts[last]), InstData::Load { .. }) && f.num_results(insts[last]) == 1 {
+                let r = f.first_result(insts[last]);
+                if nuses.get(&r) == Some(&1)
+                    && let Some(j) = (last + 1..n - 1).find(|&j| {
+                        let mut u = false;
+                        f.for_each_arg(insts[j], |v| u |= f.resolve(v) == r);
+                        u
+                    })
+                    && matches!(f.inst(insts[j]), InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, .. })
+                {
+                    last = j;
+                }
+            }
+            let q = f.first_result(i);
+            // `nonnull(q)` views move along; any other use of q before the
+            // new place forbids the move.
+            let mut group: Vec<usize> = vec![pos];
+            let mut vals: Vec<Value> = vec![q];
+            let mut blocked = false;
+            for j in pos + 1..=last {
+                let mut u = false;
+                f.for_each_arg(insts[j], |v| u |= vals.contains(&f.resolve(v)));
+                if !u {
+                    continue;
+                }
+                match *f.inst(insts[j]) {
+                    InstData::Unary { op: UnaryOp::NonNull, .. } if j != last => {
+                        group.push(j);
+                        vals.push(f.first_result(insts[j]));
+                    }
+                    _ => {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if blocked {
+                continue;
+            }
+            let v = &mut f.blocks[b.index()].insts;
+            let moving: Vec<Inst> = group.iter().map(|&j| insts[j]).collect();
+            v.retain(|x| !moving.contains(x));
+            let at = v.iter().position(|&x| x == insts[last]).unwrap() + 1;
+            for (o, &m) in moving.iter().enumerate() {
+                v.insert(at + o, m);
+                moved.insert(m);
+            }
+            moved.insert(i);
+            changed = true;
+            k -= 1;
+        }
+    }
+    changed
 }

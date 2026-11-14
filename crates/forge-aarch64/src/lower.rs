@@ -342,18 +342,43 @@ impl<'a> Lower<'a> {
                 first[mb.id as usize] = li as u32;
             }
         }
-        for &b in &ord {
+        // Position of each main block in the emission order.
+        let mut epos = vec![u32::MAX; norder as usize];
+        for (k, &b) in ord.iter().enumerate() {
+            epos[c.mblock_of[b.index()] as usize] = k as u32;
+        }
+        // Edge blocks jumping forward past the next block (loop exits with
+        // constant arguments: error and `None` results) go to the end, out
+        // of the hot path; the others stay after their block.
+        let mut deferred: Vec<u32> = Vec::new();
+        let cfg = forge_ir::analysis::Cfg::compute(f);
+        let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
+        let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+        // `t` leaves the innermost loop of `b`.
+        let exits = |b: Block, t: Block| match li.block_loop[b.index()] {
+            None => false,
+            Some(l) => !li.loops[l as usize].blocks.contains(&t),
+        };
+        for (k, &b) in ord.iter().enumerate() {
             let li = first[c.mblock_of[b.index()] as usize];
             if li == NONE {
                 continue;
             }
             c.emit_seq.push(li);
-            let mut k = li as usize + 1;
-            while k < c.mblocks.len() && c.mblocks[k].id >= norder {
-                c.emit_seq.push(k as u32);
-                k += 1;
+            let mut j = li as usize + 1;
+            while j < c.mblocks.len() && c.mblocks[j].id >= norder {
+                let mb = &c.mblocks[j];
+                let far_forward = mb.end > mb.start
+                    && matches!(c.insts[mb.end as usize - 1], MInst::Jump { target } if target < norder && epos[target as usize] != u32::MAX && epos[target as usize] > k as u32 + 1 && exits(b, c.order[target as usize]));
+                if far_forward && !f.blocks[b.index()].cold {
+                    deferred.push(j as u32);
+                } else {
+                    c.emit_seq.push(j as u32);
+                }
+                j += 1;
             }
         }
+        c.emit_seq.extend(deferred);
         debug_assert_eq!(c.emit_seq.len(), c.mblocks.len());
         debug_assert_eq!(c.emit_seq.first(), Some(&0));
     }

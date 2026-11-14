@@ -636,6 +636,7 @@ fn emit_body(
             em.last_cmp = None;
         }
         targets_of(mb, &mut prev_targets);
+        let mut skip_next = false;
         for i in mb.start..mb.end {
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
@@ -659,6 +660,22 @@ fn emit_body(
                 ek += 1;
             }
             let mi = lc.insts[i as usize];
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            // `ldr/str rt, [rn]; add rn, rn, #k`: post-index access.
+            if i + 1 < mb.end
+                && !(ek < edits.len() && edits[ek].gap == i + 1)
+                && let Some(word) = post_index(&mi, &lc.insts[i as usize + 1])
+            {
+                em.track_flags(&mi);
+                em.cp_after(&mi);
+                em.cp_after(&lc.insts[i as usize + 1]);
+                em.put(word);
+                skip_next = true;
+                continue;
+            }
             // A compare identical to the last one, with neither the flags
             // nor its registers changed since, is redundant (`a < b` then
             // `a == b` on the same operands, as in tuple comparisons).
@@ -690,6 +707,28 @@ fn emit_body(
         }
     }
     Ok(())
+}
+
+/// The post-index form of `a` (a load/store at `[rn]`) followed by `b`
+/// (`add/sub rn, rn, #k`, |k| < 256), if they fuse.
+fn post_index(a: &MInst, b: &MInst) -> Option<u32> {
+    let MInst::AluRRImm12 { op: op @ (AluOp::Add | AluOp::Sub), sz: Size::X, rd, rn: rs, imm, lsl12: false } = *b else { return None };
+    if rd != rs || imm >= 256 {
+        return None;
+    }
+    let k = if op == AluOp::Add { imm as i32 } else { -(imm as i32) };
+    let h = |r: Reg| hw(r.to_preg());
+    let (base, log2, rt, mem) = match *a {
+        MInst::Load { op, rd: rt, mem } => (ldst_base_load(op), op.log2(), rt, mem),
+        MInst::Store { op, rt, mem } => (ldst_base_store(op), op.log2(), rt, mem),
+        _ => return None,
+    };
+    let _ = log2;
+    let AMode::RegOff { rn, off: 0 } = mem else { return None };
+    if rn != rd || h(rn) == 31 || (!is_fpr(rt.to_preg()) && h(rt) == h(rn)) {
+        return None;
+    }
+    Some(enc_ldst_simm9(base, h(rt), h(rn), k) | 0x400)
 }
 
 /// A flag-setting compare with no other effect.

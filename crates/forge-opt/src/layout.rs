@@ -277,6 +277,29 @@ fn chain_order(f: &Function, decls: Option<&ModuleDecls>) -> Vec<Block> {
             x = next[x as usize];
         }
     }
+    // Blocks outside a loop placed between its blocks (exit stubs: error
+    // returns, `None` results) move after the loop's last block, so the
+    // loop body stays contiguous. Innermost loops first.
+    let mut loops_by_depth: Vec<usize> = (0..li.loops.len()).collect();
+    loops_by_depth.sort_by_key(|&l| std::cmp::Reverse(li.loops[l].depth));
+    for l in loops_by_depth {
+        let mut inl = BitSet::new(n);
+        for &b in &li.loops[l].blocks {
+            inl.insert(b.index());
+        }
+        let Some(first) = new.iter().position(|b| inl.contains(b.index())) else { continue };
+        let last = new.iter().rposition(|b| inl.contains(b.index())).unwrap();
+        let stubs: Vec<Block> = new[first..=last].iter().copied().filter(|b| !inl.contains(b.index())).collect();
+        if stubs.is_empty() {
+            continue;
+        }
+        let body: Vec<Block> = new[first..=last].iter().copied().filter(|b| inl.contains(b.index())).collect();
+        let mut rebuilt: Vec<Block> = new[..first].to_vec();
+        rebuilt.extend(body);
+        rebuilt.extend(stubs);
+        rebuilt.extend_from_slice(&new[last + 1..]);
+        new = rebuilt;
+    }
     // The entry block must come first.
     if new[0] != entry {
         let k = new.iter().position(|&b| b == entry).unwrap();
