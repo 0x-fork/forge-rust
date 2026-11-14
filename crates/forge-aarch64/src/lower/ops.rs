@@ -705,6 +705,22 @@ impl<'a> Lower<'a> {
                 return;
             }
         }
+        // Conditional increment: x + uext(cmp) is cinc.
+        if is_add {
+            for &(x, y) in &[(a, b), (b, a)] {
+                if let Some(d) = self.fusable(y, inst)
+                    && let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(d)
+                    && let Some(c) = self.fusable(arg, d)
+                    && matches!(self.f.inst(c), InstData::Icmp { .. } | InstData::Fcmp { .. })
+                {
+                    self.fuse(d);
+                    let rn = self.reg(x);
+                    let cond = self.cond_flags(arg, d);
+                    self.emit(MInst::CSel { op: CselOp::Csinc, sz, cond: cond.invert(), rd, rn, rm: rn });
+                    return;
+                }
+            }
+        }
         // Negation: 0 - x.
         if !is_add && self.iconst(a) == Some(0) {
             self.consume(a);

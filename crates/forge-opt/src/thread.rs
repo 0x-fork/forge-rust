@@ -30,8 +30,69 @@ use rustc_hash::FxHashMap;
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let a = branch_tail_dup(f);
     let b = eq_thread(f);
-    let c = merge_range_checks(f);
-    jump_thread(f) | a | b | c
+    let c = merge_range_checks(f) | bit_tests(f);
+    let d = fold_param_compares(f);
+    jump_thread(f) | a | b | c | d
+}
+
+/// `icmp cc p, k` on a block param `p` whose every incoming argument decides
+/// the compare the same way (by its constant value or its range) becomes
+/// that constant: `p` is a decoded `char` or the `None` niche, and every edge
+/// passes a decoded value.
+pub fn fold_param_compares(f: &mut Function) -> bool {
+    let entry = f.entry_block();
+    let mut incoming: Option<Vec<SmallVec<[(Inst, u32); 4]>>> = None;
+    let mut changed = false;
+    for b in f.layout.clone() {
+        if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
+            continue;
+        }
+        let mut idx = 0;
+        while idx < f.blocks[b.index()].insts.len() {
+            let ins = f.blocks[b.index()].insts[idx];
+            idx += 1;
+            let InstData::Icmp { cc, args: [x, y] } = *f.inst(ins) else { continue };
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            let (p, cc, k) = match (iconst_of(f, x), iconst_of(f, y)) {
+                (None, Some((_, k))) => (x, cc, k),
+                (Some((_, k)), None) => (y, cc.swap(), k),
+                _ => continue,
+            };
+            let ValueDef::Param(pb, pi) = f.values[p.index()].def else { continue };
+            if pb != b {
+                continue;
+            }
+            let ty = f.value_type(p);
+            let inc = incoming.get_or_insert_with(|| incoming_edges(f));
+            let mut res: Option<bool> = None;
+            let mut ok = !inc[b.index()].is_empty();
+            for &(t, e) in &inc[b.index()] {
+                let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
+                let r = match iconst_of(f, a) {
+                    Some((_, c)) => Some(fold::icmp(cc, ty, c, k)),
+                    None => icmp_by_range(f, b, &[], a, cc, k, ty),
+                };
+                match (r, res) {
+                    (Some(r), None) => res = Some(r),
+                    (Some(r), Some(q)) if r == q => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let (true, Some(r)) = (ok, res) else { continue };
+            let Some((ci, cv)) = make_const(f, Type::I8, r as u128) else { continue };
+            let old = f.first_result(ins);
+            f.blocks[b.index()].insts[idx - 1] = ci;
+            f.replace_uses(old, cv);
+            changed = true;
+        }
+    }
+    if changed {
+        f.resolve_all_aliases();
+    }
+    changed
 }
 
 /// The values of `x` for which `icmp cc x, k` is `want`, as an interval
@@ -155,6 +216,150 @@ pub fn merge_range_checks(f: &mut Function) -> bool {
                 break;
             }
         }
+    }
+    if changed {
+        remove_unreachable_blocks(f);
+    }
+    changed
+}
+
+/// The values `[lo, hi]` (unsigned, `hi < 64`) of `x` for which `cond` is
+/// true: `x == k`, `x ule k`, `x ult k`, `(x - lo) ule span`.
+fn small_set(f: &Function, cond: Value) -> Option<(Value, u128, u128)> {
+    let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(cond)? else { return None };
+    let (_, k) = iconst_of(f, b)?;
+    let a = f.resolve(a);
+    let ty = f.value_type(a);
+    if !ty.is_int() || ty.bits() > 64 {
+        return None;
+    }
+    let (x, lo, hi) = match cc {
+        IntCC::Eq => (a, k, k),
+        IntCC::Ule | IntCC::Ult => {
+            let hi = if cc == IntCC::Ule { k } else { k.checked_sub(1)? };
+            match f.value_inst_data(a) {
+                Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, d] }) if iconst_of(f, d).is_some() => {
+                    let lo = mask(ty, iconst_of(f, d)?.1.wrapping_neg());
+                    (f.resolve(x), lo, lo.checked_add(hi)?)
+                }
+                Some(&InstData::Binary { op: BinaryOp::Isub, args: [x, d] }) if iconst_of(f, d).is_some() => {
+                    let lo = iconst_of(f, d)?.1;
+                    (f.resolve(x), lo, lo.checked_add(hi)?)
+                }
+                _ => (a, 0, hi),
+            }
+        }
+        _ => return None,
+    };
+    (hi < 64 && lo <= hi && iconst_of(f, x).is_none()).then_some((x, lo, hi))
+}
+
+/// A chain of tests of one value against small constants, all sending
+/// their hits to the same place, becomes a range check and a bit test:
+/// ```text
+/// a: brif (x == 32), ws, b               a: brif (x ule 32), t, rest
+/// b: brif ((x - 9) ule 4), ws, rest  =>  t: brif ((0x100003e00 >> x) & 1), ws, rest
+/// ```
+/// (`char::is_whitespace`'s ASCII part). Values above the largest member
+/// leave after one compare.
+pub fn bit_tests(f: &mut Function) -> bool {
+    let cfg = Cfg::compute(f);
+    let home = inst_blocks(f);
+    let mut used_outside = BitSet::new(f.values.len());
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if f.value_inst(v).is_some_and(|d| home[d.index()] != b.0) {
+                    used_outside.insert(v.index());
+                }
+            });
+        }
+    }
+    let mut dead = BitSet::new(f.blocks.len());
+    let mut changed = false;
+    for a in f.layout.clone() {
+        if dead.contains(a.index()) {
+            continue;
+        }
+        let Some(ta) = f.terminator(a) else { continue };
+        let InstData::Brif { cond, then_dest: hit, else_dest: mut miss } = *f.inst(ta) else { continue };
+        let Some((x, lo, hi)) = small_set(f, cond) else { continue };
+        let mut set: u64 = (u64::MAX >> (63 - (hi - lo) as u32)) << lo;
+        let mut chain: SmallVec<[Block; 4]> = SmallVec::new();
+        let mut cur = a;
+        loop {
+            let b = miss.block;
+            if b == a || chain.contains(&b) || !miss.args.is_empty() || cfg.preds(b) != [cur] || !f.block_params(b).is_empty() {
+                break;
+            }
+            let ins = f.block_insts(b);
+            let Some(&tb) = ins.last() else { break };
+            let InstData::Brif { cond: cb, then_dest: bh, else_dest: bm } = *f.inst(tb) else { break };
+            let Some((xb, lb, hb)) = small_set(f, cb) else { break };
+            if xb != x || bh.block != hit.block || f.list(bh.args) != f.list(hit.args) {
+                break;
+            }
+            let pure = ins.iter().all(|&i| {
+                i == tb
+                    || (f.inst(i).is_pure()
+                        && matches!(f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. } | InstData::Binary { .. })
+                        && f.inst_results(i).all(|v| !used_outside.contains(v.index())))
+            });
+            if !pure {
+                break;
+            }
+            set |= (u64::MAX >> (63 - (hb - lb) as u32)) << lb;
+            chain.push(b);
+            cur = b;
+            miss = bm;
+        }
+        if chain.is_empty() || set.count_ones() < 3 {
+            continue;
+        }
+        // The final miss edge must not use values of the dropped blocks.
+        let missv: SmallVec<[Value; 4]> = f.list(miss.args).iter().map(|&v| f.resolve(v)).collect();
+        if missv.iter().any(|&v| f.value_inst(v).is_some_and(|d| chain.iter().any(|c| home[d.index()] == c.0))) {
+            continue;
+        }
+        let ty = f.value_type(x);
+        let top = 63 - set.leading_zeros() as u128;
+        let hitv: SmallVec<[Value; 4]> = f.list(hit.args).iter().copied().collect();
+        // a: brif (x ule top), t, miss
+        let (ki, kv) = make_const(f, ty, top).unwrap();
+        let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [x, kv] }, Type::I8);
+        let pos = f.blocks[a.index()].insts.len() - 1;
+        f.blocks[a.index()].insts.insert(pos, ki);
+        f.blocks[a.index()].insts.insert(pos + 1, qi);
+        let t = f.create_block();
+        let tc = f.block_call(t, &[]);
+        let mc = f.block_call(miss.block, &missv);
+        f.insts[ta.index()] = InstData::Brif { cond: qv, then_dest: tc, else_dest: mc };
+        // t: brif ((set >> x) & 1), hit, miss
+        let x64 = if ty == Type::I64 {
+            x
+        } else {
+            let (i, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: x }, Type::I64);
+            f.append_inst(t, i);
+            v
+        };
+        let (si, sv) = make_const(f, Type::I64, set as u128).unwrap();
+        let (hi_, hv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [sv, x64] }, Type::I64);
+        let (oi, ov) = make_const(f, Type::I64, 1).unwrap();
+        let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, Type::I64);
+        for i in [si, hi_, oi, bi] {
+            f.append_inst(t, i);
+        }
+        let hc = f.block_call(hit.block, &hitv);
+        let mc2 = f.block_call(miss.block, &missv);
+        let br = f.make_inst(InstData::Brif { cond: bv, then_dest: hc, else_dest: mc2 }, &[]);
+        f.append_inst(t, br);
+        let at = f.layout.iter().position(|&b| b == a).unwrap();
+        f.layout.insert(at + 1, t);
+        for &c in &chain {
+            dead.insert(c.index());
+        }
+        changed = true;
     }
     if changed {
         remove_unreachable_blocks(f);
@@ -481,9 +686,12 @@ fn eval(f: &Function, b: Block, body: &[Inst], v: Value, args: &[Value], depth: 
                     Some((ty, fold::binary(op, ty, a, c)?))
                 }
                 InstData::Icmp { cc, args: [x, y] } => {
-                    let (t, a) = eval(f, b, body, x, args, depth + 1)?;
-                    let (_, c) = eval(f, b, body, y, args, depth + 1)?;
-                    Some((Type::I8, fold::icmp(cc, t, a, c) as u128))
+                    match (eval(f, b, body, x, args, depth + 1), eval(f, b, body, y, args, depth + 1)) {
+                        (Some((t, a)), Some((_, c))) => Some((Type::I8, fold::icmp(cc, t, a, c) as u128)),
+                        (None, Some((t, c))) => Some((Type::I8, icmp_by_range(f, b, args, x, cc, c, t)? as u128)),
+                        (Some((t, c)), None) => Some((Type::I8, icmp_by_range(f, b, args, y, cc.swap(), c, t)? as u128)),
+                        _ => None,
+                    }
                 }
                 InstData::Select { cond, args: [x, y] } => {
                     let (_, c) = eval(f, b, body, cond, args, depth + 1)?;
@@ -493,6 +701,30 @@ fn eval(f: &Function, b: Block, body: &[Inst], v: Value, args: &[Value], depth: 
             }
         }
         ValueDef::Result(..) => const_of(f, v),
+        _ => None,
+    }
+}
+
+/// `icmp cc x, k` when the unsigned range of `x` (a param of `b`, taken from
+/// its incoming argument, or any other value) decides it.
+fn icmp_by_range(f: &Function, b: Block, args: &[Value], x: Value, cc: IntCC, k: u128, ty: Type) -> Option<bool> {
+    let x = f.resolve(x);
+    let src = match f.values[x.index()].def {
+        ValueDef::Param(pb, i) if pb == b => f.resolve(*args.get(i as usize)?),
+        ValueDef::Param(..) => return None,
+        _ => x,
+    };
+    if !ty.is_int() || f.value_type(src) != ty {
+        return None;
+    }
+    let m = crate::instcombine::umax_upto(f, src, 0, 8);
+    match cc {
+        IntCC::Eq if k > m => Some(false),
+        IntCC::Ne if k > m => Some(true),
+        IntCC::Ult if m < k => Some(true),
+        IntCC::Ule if m <= k => Some(true),
+        IntCC::Ugt if m <= k => Some(false),
+        IntCC::Uge if m < k => Some(false),
         _ => None,
     }
 }

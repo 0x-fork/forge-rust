@@ -235,7 +235,7 @@ fn find_self_loop(f: &Function, h: Block) -> Option<Plan> {
 fn reductions(f: &Function, p: &Plan, body: &[Inst], back: &[Value], exit_args: &[Value]) -> Vec<(usize, Value)> {
     let hparams = f.block_params(p.h);
     let mut uses: FxHashMap<Value, usize> = FxHashMap::default();
-    let mut count = |v: Value, uses: &mut FxHashMap<Value, usize>| *uses.entry(f.resolve(v)).or_default() += 1;
+    let count = |v: Value, uses: &mut FxHashMap<Value, usize>| *uses.entry(f.resolve(v)).or_default() += 1;
     for &i in body {
         f.for_each_arg(i, |v| count(v, &mut uses));
     }

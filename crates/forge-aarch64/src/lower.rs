@@ -950,6 +950,18 @@ impl<'a> Lower<'a> {
                     let c = self.emit_fcmp(cc, args[0], args[1]);
                     return CondBrKind::Cond(c);
                 }
+                // brif (x & (1 << k)): tbnz.
+                InstData::Binary { op: BinaryOp::Band, args: [x, m] } => {
+                    if let Some(k) = self.iconst(m)
+                        && k.is_power_of_two()
+                        && (k.trailing_zeros()) < self.ty(x).bits()
+                    {
+                        self.fuse(d);
+                        self.consume(m);
+                        let r = self.reg(x);
+                        return CondBrKind::TestBit(r, k.trailing_zeros() as u8, true);
+                    }
+                }
                 _ => {}
             }
         }

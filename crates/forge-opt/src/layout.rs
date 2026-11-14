@@ -57,9 +57,30 @@ pub fn layout(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     let mut stack: Vec<(Block, smallvec::SmallVec<[Block; 2]>)> = Vec::new();
     // `successors` is [then, else]; popping from the end visits `else`
     // first, so `then` is visited last and lands right after its branch.
+    // Inside a loop, a successor that stays in the loop falls through
+    // rather than one that leaves it.
+    let cfg = forge_ir::analysis::Cfg::compute(f);
+    let dt = forge_ir::analysis::DomTree::compute(f, &cfg);
+    let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+    let stays = |b: Block, s: Block| match li.block_loop[b.index()] {
+        None => true,
+        Some(l) => {
+            let mut x = li.block_loop[s.index()];
+            while let Some(y) = x {
+                if y == l {
+                    return true;
+                }
+                x = li.loops[y as usize].parent;
+            }
+            false
+        }
+    };
     let succ_rev = |b: Block| {
         let mut s = f.successors(b);
         s.dedup();
+        if s.len() == 2 && !stays(b, s[0]) && stays(b, s[1]) {
+            s.swap(0, 1);
+        }
         s
     };
     seen.insert(entry.index());

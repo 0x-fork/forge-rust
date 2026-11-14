@@ -543,12 +543,21 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
     direct.clear();
     direct.resize(n, NONE);
     for (li, mb) in lc.mblocks.iter().enumerate() {
-        if li == 0 || mb.end - mb.start != 1 {
+        if li == 0 || mb.end == mb.start {
             continue;
         }
-        if let MInst::Jump { target } = lc.insts[mb.start as usize] {
+        // Only moves of a register to itself (left by coalescing) before the jump.
+        let self_moves = lc.insts[mb.start as usize..mb.end as usize - 1].iter().all(|mi| match *mi {
+            MInst::Mov { rd, rm } => rd == rm,
+            MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => rd == rn,
+            _ => false,
+        });
+        if !self_moves {
+            continue;
+        }
+        if let MInst::Jump { target } = lc.insts[mb.end as usize - 1] {
             let k = edits.partition_point(|e| e.gap < mb.start);
-            if k < edits.len() && edits[k].gap == mb.start {
+            if k < edits.len() && edits[k].gap < mb.end {
                 continue;
             }
             direct[mb.id as usize] = target;

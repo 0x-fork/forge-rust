@@ -160,9 +160,15 @@ fn is_bool(f: &Function, v: Value) -> bool {
 
 /// An upper bound on the unsigned value of `v`.
 pub fn umax_of(f: &Function, v: Value, depth: u32) -> u128 {
+    umax_upto(f, v, depth, 4)
+}
+
+/// `umax_of` looking `limit` instructions deep.
+pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
+    let umax_of = |f: &Function, v: Value, depth: u32| umax_upto(f, v, depth, limit);
     let ty = f.value_type(v);
     let full = mask(ty, u128::MAX);
-    if ty.is_float() || depth > 4 {
+    if ty.is_float() || depth > limit {
         return full;
     }
     let Some(d) = f.value_inst_data(v) else { return full };
@@ -182,6 +188,13 @@ pub fn umax_of(f: &Function, v: Value, depth: u32) -> u128 {
             BinaryOp::Ushr => match iconst_of(f, b) {
                 Some((_, c)) => umax_of(f, a, depth + 1) >> (c % ty.bits() as u128),
                 None => umax_of(f, a, depth + 1),
+            },
+            BinaryOp::Ishl => match iconst_of(f, b) {
+                Some((_, c)) if c < ty.bits() as u128 => {
+                    let m = umax_of(f, a, depth + 1);
+                    if m.leading_zeros() as u128 >= c + (128 - ty.bits() as u128) { m << c } else { full }
+                }
+                _ => full,
             },
             BinaryOp::Udiv => match iconst_of(f, b) {
                 Some((_, c)) if c != 0 => umax_of(f, a, depth + 1) / c,
@@ -640,6 +653,12 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         }
         (Iadd, Some(InstData::Binary { op: Isub, args: [x, y] }), _) if y == b => return Act::Replace(x),
         (Iadd, _, Some(InstData::Binary { op: Isub, args: [x, y] })) if y == a => return Act::Replace(x),
+        // (x - y) - (x - w)  =>  w - y
+        (Isub, Some(InstData::Binary { op: Isub, args: [x, y] }), Some(InstData::Binary { op: Isub, args: [z, w] }))
+            if c.f.resolve(x) == c.f.resolve(z) =>
+        {
+            return Act::Rewrite(InstData::Binary { op: Isub, args: [w, y] });
+        }
         (Isub, Some(InstData::Binary { op: Isub, args: [x, y] }), _) if x == b => {
             return Act::Rewrite(InstData::Unary { op: UnaryOp::Ineg, ty, arg: y });
         }

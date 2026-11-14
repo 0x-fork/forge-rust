@@ -2753,3 +2753,57 @@ block3(v18: i64):
         check_runs(src, &m, &runs);
     }
 }
+
+#[test]
+fn whitespace_tests_become_a_bit_test_and_decoded_chars_skip_the_none_check() {
+    // f(c) = is ascii whitespace (c == 32 || c - 9 <= 4) ? 1 : 0, after a
+    // join whose incoming values are bounded (never the -1 "None" niche).
+    use forge_interp::Val;
+    let src = r#"
+func @f(i32, i8) -> i64 export {
+block0(v0: i32, v1: i8):
+  brif v1, block1, block2
+block1:
+  v2 = iconst.i32 127
+  v3 = band v0, v2
+  jump block3(v3)
+block2:
+  v4 = iconst.i32 63
+  v5 = band v0, v4
+  v6 = iconst.i32 6
+  v7 = ishl v5, v6
+  jump block3(v7)
+block3(v8: i32):
+  v9 = iconst.i32 4294967295
+  v10 = icmp ne v8, v9
+  brif v10, block4, block7
+block4:
+  v11 = iconst.i32 32
+  v12 = icmp eq v8, v11
+  brif v12, block6, block5
+block5:
+  v13 = iconst.i32 4294967287
+  v14 = iadd v8, v13
+  v15 = iconst.i32 4
+  v16 = icmp ule v14, v15
+  brif v16, block6, block7
+block6:
+  v17 = iconst.i64 1
+  return v17
+block7:
+  v18 = iconst.i64 0
+  return v18
+}
+"#;
+    let mut runs = Vec::new();
+    for c in [0u32, 8, 9, 10, 13, 14, 31, 32, 33, 64, 127, 200, 0xffff_ffff] {
+        for k in [0u8, 1] {
+            runs.push(("f", vec![Val::new(forge_ir::Type::I32, c as u128), Val::new(forge_ir::Type::I8, k as u128)]));
+        }
+    }
+    let m = passes(src, &["jump_thread"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "4294967295");
+    assert!(t.contains("ushr"), "{t}");
+}
