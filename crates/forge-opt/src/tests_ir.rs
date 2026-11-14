@@ -3330,6 +3330,61 @@ block3:
 }
 
 #[test]
+fn countdown_fill_loops_become_memset() {
+    // `v.extend(repeat(0u64).take(n))`: the store runs `c + 1` times and the
+    // new length (`i + 1`) is used after the loop.
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 128 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 -1
+  v6 = iconst.i64 3
+  v20 = iconst.i64 7
+  v21 = iconst.i64 9
+  store notrap aligned v20, v2+8
+  store notrap aligned v21, v2+24
+  jump block1(v0, v1)
+block1(v7: i64, v8: i64):
+  v9 = ishl v8, v6
+  v10 = iadd v2, v9
+  store notrap v3, v10
+  v11 = iadd v8, v4
+  brif v7, block2, block3
+block2:
+  v12 = iadd v7, v5
+  jump block1(v12, v11)
+block3:
+  v13 = load.i64 notrap v2+8
+  v14 = load.i64 notrap v2+24
+  v15 = iadd v13, v14
+  v16 = iadd v15, v11
+  return v16
+}
+"#;
+    let runs = [("f", vec![Val::i64(0), Val::i64(1)]), ("f", vec![Val::i64(2), Val::i64(1)]), ("f", vec![Val::i64(1), Val::i64(4)]), ("f", vec![Val::i64(15), Val::i64(0)])];
+    let m = passes(src, &["loop_idiom"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "f");
+    assert_has(&t, "memset");
+    assert_not(&t, "brif");
+    // The counter may be tested explicitly.
+    let tested = src.replace("  brif v7, block2, block3", "  v30 = icmp eq v7, v3\n  brif v30, block3, block2");
+    let m = passes(&tested, &["loop_idiom"]);
+    check_runs(&tested, &m, &runs);
+    assert_has(&text(&m, "f"), "memset");
+    // A store that may trap bounds the trip count: left alone. So is a
+    // counter that steps by two, and a loop whose counter is used later.
+    for (from, to) in [("store notrap v3, v10", "store v3, v10"), ("v5 = iconst.i64 -1", "v5 = iconst.i64 -2"), ("v16 = iadd v15, v11", "v16 = iadd v15, v7")] {
+        let other = src.replace(from, to);
+        assert_ne!(other, src);
+        assert_not(&text(&passes(&other, &["loop_idiom"]), "f"), "memset");
+    }
+}
+
+#[test]
 fn constants_sink_to_their_rare_uses() {
     use forge_interp::Val;
     let src = r#"

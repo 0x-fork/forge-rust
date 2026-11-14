@@ -13,6 +13,17 @@
 //! unused outside the loop, `n` and `base` loop-invariant, the exit edge's
 //! arguments independent of the loop. A large fill runs at `memset` speed
 //! (LLVM recognizes the same idiom); `ne` exit tests are accepted too.
+//!
+//! The bottom-tested fill that counts down (`Vec::extend(repeat(k).take(n))`
+//! and `resize` after inlining) is the same idiom:
+//!
+//! ```text
+//! H(c, i): store k, base + (i << s)            G(c0, i0): t = c0 + 1
+//!          i' = i + 1                      =>             memset base + (i0 << s), k, t << s
+//!          brif c, B, E(.. i' ..)                         jump E(.. i0 + t ..)
+//! B:       jump H(c - 1, i')
+//! ```
+//! It runs `c0 + 1` times; `i'` may be used after the loop (the new length).
 
 use forge_ir::*;
 
@@ -22,7 +33,7 @@ use crate::util::*;
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let mut changed = false;
     for (h, b) in crate::vectorize::two_block_loops(f) {
-        changed |= try_memset(f, h, b);
+        changed |= try_memset(f, h, b) || try_memset_countdown(f, h, b);
     }
     if changed {
         remove_unreachable_blocks(f);
@@ -197,6 +208,199 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
             }
         }
     }
+    true
+}
+
+/// The countdown form (see the module docs): `H(c, i)` stores and tests
+/// `c`, `B` decrements it.
+fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
+    let hp = f.block_params(h).to_vec();
+    if hp.len() != 2 || hp.iter().any(|&p| f.value_type(p) != Type::I64) {
+        return false;
+    }
+    let in_loop = |f: &Function, v: Value| match f.value_def(f.resolve(v)) {
+        ValueDef::Param(pb, _) => pb == h || pb == b,
+        ValueDef::Result(i, _) => f.block_insts(h).contains(&i) || f.block_insts(b).contains(&i),
+        ValueDef::Alias(_) => true,
+    };
+    let no_consts = |f: &Function, blk: Block| -> Vec<Inst> {
+        f.block_insts(blk).iter().copied().filter(|&i| !matches!(f.inst(i), InstData::Iconst { .. })).collect()
+    };
+    // B: c' = c - 1; jump H(c', i') (either parameter order).
+    let [dec, bt] = no_consts(f, b)[..] else { return false };
+    let InstData::Jump { dest } = *f.inst(bt) else { return false };
+    let InstData::Binary { op, args: [d0, d1] } = *f.inst(dec) else { return false };
+    let back: Vec<Value> = f.list(dest.args).iter().map(|&v| f.resolve(v)).collect();
+    if dest.block != h || back.len() != 2 {
+        return false;
+    }
+    let cn = f.first_result(dec);
+    let ci = if back[0] == cn {
+        0
+    } else if back[1] == cn {
+        1
+    } else {
+        return false;
+    };
+    let (c, p, next) = (hp[ci], hp[1 - ci], back[1 - ci]);
+    let (d0, d1) = (f.resolve(d0), f.resolve(d1));
+    let is_const = |f: &Function, v: Value, k: u64| iconst_of(f, v).map(|x| x.1) == Some(k as u128);
+    let steps_down = match op {
+        BinaryOp::Iadd => (d0 == c && is_const(f, d1, u64::MAX)) || (d1 == c && is_const(f, d0, u64::MAX)),
+        BinaryOp::Isub => d0 == c && is_const(f, d1, 1),
+        _ => false,
+    };
+    if !steps_down {
+        return false;
+    }
+    // H: [idx = i << s;] addr = base + (i | idx); store k, addr + off;
+    // i' = i + 1; brif c, B, E (or on `c != 0`).
+    let hi = no_consts(f, h);
+    let Some((&ht, hbody)) = hi.split_last() else { return false };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { return false };
+    let cond = f.resolve(cond);
+    let (stay_true, exit) = if then_dest.block == b { (true, else_dest) } else { (false, then_dest) };
+    let mut test = None;
+    if cond != c {
+        let Some(ti) = f.value_inst(cond) else { return false };
+        let InstData::Icmp { cc, args: [x, y] } = *f.inst(ti) else { return false };
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        let zero = if x == c { y } else if y == c { x } else { return false };
+        if !is_const(f, zero, 0) || cc != if stay_true { IntCC::Ne } else { IntCC::Eq } {
+            return false;
+        }
+        test = Some(ti);
+    } else if !stay_true {
+        return false;
+    }
+    let mut store = None;
+    let mut defs: Vec<Inst> = Vec::new();
+    for &i in hbody {
+        match f.inst(i) {
+            InstData::Store { .. } if store.is_none() => store = Some(i),
+            InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Ishl, .. } => defs.push(i),
+            InstData::Icmp { .. } if Some(i) == test => {}
+            _ => return false,
+        }
+    }
+    let Some(store) = store else { return false };
+    let InstData::Store { flags, value, addr: sa, offset } = *f.inst(store) else { return false };
+    let addr = f.resolve(sa);
+    let def_in = |f: &Function, v: Value| defs.iter().copied().find(|&i| f.first_result(i) == v);
+    let Some(ni) = def_in(f, next) else { return false };
+    let InstData::Binary { op: BinaryOp::Iadd, args: [i0, i1] } = *f.inst(ni) else { return false };
+    let (i0, i1) = (f.resolve(i0), f.resolve(i1));
+    let one = if i0 == p { i1 } else if i1 == p { i0 } else { return false };
+    if !is_const(f, one, 1) {
+        return false;
+    }
+    let Some(adi) = def_in(f, addr) else { return false };
+    if adi == ni {
+        return false;
+    }
+    let InstData::Binary { op: BinaryOp::Iadd, args: [a0, a1] } = *f.inst(adi) else { return false };
+    let (a0, a1) = (f.resolve(a0), f.resolve(a1));
+    let scaled = |f: &Function, v: Value| -> Option<(u32, Option<Inst>)> {
+        if v == p {
+            return Some((0, None));
+        }
+        let si = def_in(f, v)?;
+        let InstData::Binary { op: BinaryOp::Ishl, args: [x, c] } = *f.inst(si) else { return None };
+        let c = iconst_of(f, f.resolve(c))?.1;
+        (f.resolve(x) == p && (1..=3).contains(&c)).then_some((c as u32, Some(si)))
+    };
+    let (base, (shift, shi)) = if let Some(s) = scaled(f, a1) {
+        (a0, s)
+    } else if let Some(s) = scaled(f, a0) {
+        (a1, s)
+    } else {
+        return false;
+    };
+    if defs.len() != 2 + shi.is_some() as usize || in_loop(f, base) {
+        return false;
+    }
+    // One byte repeated, adjacent stores that cannot trap (so the count
+    // `c0 + 1` does not wrap).
+    let vty = f.value_type(value);
+    if flags.contains(MemFlags::VOLATILE)
+        || !flags.contains(MemFlags::NOTRAP)
+        || !matches!(vty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        || vty.bytes() != 1 << shift
+    {
+        return false;
+    }
+    let Some((_, kbits)) = iconst_of(f, f.resolve(value)) else { return false };
+    let byte = kbits as u8;
+    if (0..vty.bytes()).any(|j| (kbits >> (8 * j)) as u8 != byte) {
+        return false;
+    }
+    // Only `i'` is used outside the loop.
+    let exit_args: Vec<Value> = f.list(exit.args).iter().map(|&v| f.resolve(v)).collect();
+    if exit_args.iter().any(|&a| a != next && in_loop(f, a)) {
+        return false;
+    }
+    for &blk in &f.layout {
+        if blk == h || blk == b {
+            continue;
+        }
+        for &i in f.block_insts(blk) {
+            let mut bad = false;
+            f.for_each_arg(i, |v| bad |= f.resolve(v) != next && in_loop(f, v));
+            if bad {
+                return false;
+            }
+        }
+    }
+    // G(c0, i0), taking the entry edges.
+    let g = f.create_block();
+    let mut c0 = f.append_block_param(g, Type::I64);
+    let mut p0 = f.append_block_param(g, Type::I64);
+    if ci == 1 {
+        std::mem::swap(&mut c0, &mut p0);
+    }
+    let mut gi: Vec<Inst> = Vec::new();
+    let mut ins = |f: &mut Function, d: InstData, ty: Type| {
+        let (i, v) = make1(f, d, ty);
+        gi.push(i);
+        v
+    };
+    let one = ins(f, InstData::Iconst { ty: Type::I64, imm: 1 }, Type::I64);
+    let trips = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [c0, one] }, Type::I64);
+    let end = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [p0, trips] }, Type::I64);
+    let k = ins(f, InstData::Iconst { ty: Type::I8, imm: byte as i8 as i64 }, Type::I8);
+    let (mut lv, mut idx) = (trips, p0);
+    if shift != 0 {
+        let sc = ins(f, InstData::Iconst { ty: Type::I64, imm: shift as i64 }, Type::I64);
+        lv = ins(f, InstData::Binary { op: BinaryOp::Ishl, args: [trips, sc] }, Type::I64);
+        idx = ins(f, InstData::Binary { op: BinaryOp::Ishl, args: [p0, sc] }, Type::I64);
+    }
+    let mut av = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, idx] }, Type::I64);
+    if offset != 0 {
+        let oc = ins(f, InstData::Iconst { ty: Type::I64, imm: offset as i64 }, Type::I64);
+        av = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [av, oc] }, Type::I64);
+    }
+    gi.push(f.make_inst(InstData::MemOp { kind: MemOpKind::Set, args: [av, k, lv] }, &[]));
+    let out: Vec<Value> = exit_args.iter().map(|&a| if a == next { end } else { a }).collect();
+    let ec = f.block_call(exit.block, &out);
+    gi.push(f.make_inst(InstData::Jump { dest: ec }, &[]));
+    for i in gi {
+        f.append_inst(g, i);
+    }
+    let at = f.layout.iter().position(|&x| x == h).unwrap();
+    f.layout.insert(at, g);
+    for blk in f.layout.clone() {
+        if blk == b || blk == g {
+            continue;
+        }
+        let Some(t) = f.terminator(blk) else { continue };
+        for e in 0..num_edges(f, t) {
+            if edge(f, t, e).block == h {
+                edge_mut(f, t, e).block = g;
+            }
+        }
+    }
+    // H is unreachable now; what follows the loop reads `i'` from G.
+    f.replace_uses(next, end);
     true
 }
 
