@@ -250,6 +250,11 @@ mod ext {
             put16(vreinterpretq_u8_p16(vmull_p8(vreinterpret_p8_u8(lo), vreinterpret_p8_u8(vget_high_u8(b)))));
             put16(vreinterpretq_u8_u16(vabdl_u8(lo, vget_low_u8(b))));
             put16(vreinterpretq_u8_s32(vabdl_s16(vget_low_s16(s16a), vget_low_s16(s16b))));
+            // Consecutive stores of several vectors, at an odd address.
+            let mut mem = [0u8; 80];
+            vst1q_u16_x2(mem.as_mut_ptr().add(1) as *mut u16, uint16x8x2_t(a16, b16));
+            vst1_u8_x3(mem.as_mut_ptr().add(40), uint8x8x3_t(lo, vget_high_u8(a), vget_low_u8(b)));
+            out.extend(mem.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())));
             out
         }
     }
@@ -302,6 +307,15 @@ mod ext {
             put64(vmaxnmq_f64(c, d));
             put64(vabdq_f64(c, d));
             put64(vrecpeq_f64(c));
+            put64(vrndnq_f64(vmulq_f64(c, vdupq_n_f64(2.5))));
+            put64(vrndxq_f64(vmulq_f64(d, vdupq_n_f64(1.5))));
+            let mut put32 = |v: float32x4_t| {
+                let mut x = [0u64; 2];
+                vst1q_f32(x.as_mut_ptr() as *mut f32, v);
+                out.extend(x);
+            };
+            put32(vrndnq_f32(vmulq_f32(a, vdupq_n_f32(0.5))));
+            put32(vrndiq_f32(vmulq_f32(b, vdupq_n_f32(2.5))));
             let w = vld1q_u8(buf.as_ptr());
             let (s16, s32, s64) = (vreinterpretq_s16_u8(w), vreinterpretq_s32_u8(w), vreinterpretq_s64_u8(w));
             // Saturating conversions and in-place accumulations.

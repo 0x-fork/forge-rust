@@ -878,6 +878,21 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     if name.starts_with("llvm.x86.") {
         return codegen_x86_intrinsic_call(fx, name, args, ret, span);
     }
+    // Round to nearest, ties to even, of whole vectors (`vrndnq_f32`; `rint`
+    // and `nearbyint` are the same in the default rounding mode).
+    if ["llvm.roundeven.v", "llvm.rint.v", "llvm.nearbyint.v"].iter().any(|p| name.starts_with(p)) {
+        let at = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+        if let (Some(vt), Some(rt)) = (vec_ty(fx, at), vec_ty(fx, ret.layout().ty))
+            && vt.shape.is_float()
+            && vt == rt
+        {
+            let x = op(fx, 0);
+            let a = load_v(fx, x, vt);
+            let v = fx.bcx.vunary(UnaryOp::Nearest, rt.shape, a);
+            store_v(fx, ret, v, rt);
+            return;
+        }
+    }
     // Saturating float -> integer conversions of whole vectors (`vcvtq_u32_f32`).
     if name.starts_with("llvm.fptoui.sat.v") || name.starts_with("llvm.fptosi.sat.v") {
         let at = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
@@ -908,6 +923,22 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst);
         }
         "hint" | "yield" => {}
+        // Stores of 2..4 vectors one after the other (`vst1q_u16_x2`): the
+        // last operand is the address, with no alignment beyond a lane's.
+        "st1x2" | "st1x3" | "st1x4" => {
+            let n = args.len() - 1;
+            let addr = op(fx, n).load_scalar(fx);
+            let mut offset = 0;
+            for i in 0..n {
+                let v = op(fx, i);
+                let size = v.layout().size.bytes() as i64;
+                let src = mem(fx, v).get_addr(fx);
+                let dst = fx.bcx.iadd_imm(addr, offset);
+                let len = fx.bcx.iconst(Type::PTR, size);
+                fx.bcx.memop(forge_ir::MemOpKind::Copy, dst, src, len);
+                offset += size;
+            }
+        }
         // Pairwise: result = [op(x0,x1), op(x2,x3), .., op(y0,y1), ..]
         "umaxp" | "smaxp" | "uminp" | "sminp" | "addp" | "fmaxp" | "fminp" | "faddp" | "fmaxnmp" | "fminnmp" => {
             let (x, y) = (op(fx, 0), op(fx, 1));

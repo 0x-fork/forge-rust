@@ -1158,8 +1158,15 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             }
             let elem_size = operand.layout().size.bytes();
             if elem_size == 1 {
-                let val = operand.load_scalar(fx);
-                let val = fx.bitcast_to(val, Type::I8);
+                // A one-byte element need not be a scalar (`MaybeUninit<AtomicU8>`
+                // is a union in memory): then its byte is read from memory.
+                let val = if operand.layout().backend_repr.is_scalar() {
+                    let val = operand.load_scalar(fx);
+                    fx.bitcast_to(val, Type::I8)
+                } else {
+                    let ptr = operand.force_stack(fx).0;
+                    ptr.load(fx, Type::I8, forge_ir::MemFlags::default())
+                };
                 let addr = lval.to_ptr().get_addr(fx);
                 let len = fx.bcx.iconst(Type::PTR, times as i64);
                 fx.bcx.memop(MemOpKind::Set, addr, val, len);

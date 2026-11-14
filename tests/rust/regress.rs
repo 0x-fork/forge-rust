@@ -47,7 +47,22 @@ static ALIGNED: &AlignAs<[u8], u32> = &AlignAs { _align: [], bytes: *b"nested st
 static TABLE: &[&[u16]] = &[&[1, 2, 3], &[], &[40, 50]];
 static mut COUNTERS: &mut [u32] = &mut [5, 6, 7];
 
+// An array repeat of a one-byte element that is not a scalar (harfrust).
+#[inline(never)]
+fn repeat_union_bytes(k: u8) -> u32 {
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let mut cells: [MaybeUninit<AtomicU8>; 24] = [const { MaybeUninit::uninit() }; 24];
+    for (i, c) in cells.iter_mut().enumerate() {
+        c.write(AtomicU8::new(k.wrapping_mul(i as u8)));
+    }
+    let filled: [MaybeUninit<AtomicU8>; 9] = [MaybeUninit::new(AtomicU8::new(k)), MaybeUninit::uninit(), MaybeUninit::uninit(), MaybeUninit::uninit(), MaybeUninit::uninit(), MaybeUninit::uninit(), MaybeUninit::uninit(), MaybeUninit::uninit(), MaybeUninit::uninit()];
+    let first = unsafe { filled[0].assume_init_ref().load(Ordering::Relaxed) } as u32;
+    first + cells.iter().map(|c| unsafe { c.assume_init_ref().load(Ordering::Relaxed) } as u32).sum::<u32>()
+}
+
 fn main() {
+    println!("repeat: {}", repeat_union_bytes(black_box(7)));
     let xs: Vec<u32> = (0..100).collect();
     let e = (3u64, 5u64);
     println!("optional: {} {}", sum_with_optional(black_box(&xs), black_box(None)), sum_with_optional(black_box(&xs), black_box(Some(&e))));
