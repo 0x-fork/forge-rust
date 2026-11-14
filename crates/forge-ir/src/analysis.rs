@@ -7,33 +7,88 @@ use crate::entity::*;
 use crate::function::Function;
 
 /// Predecessor/successor lists for the blocks in the layout.
+///
+/// Stored as flat arrays (one allocation per direction instead of one small
+/// vector per block): computing a `Cfg` is the most frequent analysis of
+/// the optimizer.
 #[derive(Clone, Debug, Default)]
 pub struct Cfg {
-    pub preds: Vec<SmallVec<[Block; 2]>>,
-    pub succs: Vec<SmallVec<[Block; 2]>>,
+    /// `(start, len)` into `succ_data` per block.
+    succ_range: Vec<(u32, u32)>,
+    succ_data: Vec<Block>,
+    /// `pred_data[pred_start[b]..pred_start[b + 1]]` are the predecessors of `b`.
+    pred_start: Vec<u32>,
+    pred_data: Vec<Block>,
 }
 
 impl Cfg {
     pub fn compute(f: &Function) -> Cfg {
         let n = f.blocks.len();
-        let mut cfg = Cfg { preds: vec![SmallVec::new(); n], succs: vec![SmallVec::new(); n] };
+        let mut succ_range = vec![(0u32, 0u32); n];
+        let mut succ_data: Vec<Block> = Vec::with_capacity(f.layout.len() * 2);
+        // Counts at `s + 2`, so that after the prefix sum `pred_start[s + 1]`
+        // is the fill cursor of `s` and ends up as the start of `s + 1`.
+        let mut pred_start = vec![0u32; n + 2];
         for &b in &f.layout {
-            for s in f.successors(b) {
-                if !cfg.succs[b.index()].contains(&s) {
-                    cfg.succs[b.index()].push(s);
-                    cfg.preds[s.index()].push(b);
-                }
+            if succ_range[b.index()].1 != 0 {
+                continue;
+            }
+            let start = succ_data.len();
+            if let Some(t) = f.terminator(b) {
+                f.for_each_dest(t, |bc| {
+                    let s = bc.block;
+                    if !succ_data[start..].contains(&s) {
+                        succ_data.push(s);
+                        pred_start[s.index() + 2] += 1;
+                    }
+                });
+            }
+            succ_range[b.index()] = (start as u32, (succ_data.len() - start) as u32);
+        }
+        for i in 1..n + 2 {
+            pred_start[i] += pred_start[i - 1];
+        }
+        let mut pred_data = vec![Block::INVALID; succ_data.len()];
+        // Same order as the successor lists were built in: layout order.
+        let mut done = 0usize;
+        for &b in &f.layout {
+            let (start, len) = succ_range[b.index()];
+            // A block listed twice in the layout was recorded once.
+            if (start as usize) < done {
+                continue;
+            }
+            done = start as usize + len as usize;
+            for &s in &succ_data[start as usize..done] {
+                let at = &mut pred_start[s.index() + 1];
+                pred_data[*at as usize] = b;
+                *at += 1;
             }
         }
-        cfg
+        Cfg { succ_range, succ_data, pred_start, pred_data }
     }
     #[inline]
     pub fn preds(&self, b: Block) -> &[Block] {
-        &self.preds[b.index()]
+        &self.pred_data[self.pred_start[b.index()] as usize..self.pred_start[b.index() + 1] as usize]
     }
     #[inline]
     pub fn succs(&self, b: Block) -> &[Block] {
-        &self.succs[b.index()]
+        let (start, len) = self.succ_range[b.index()];
+        &self.succ_data[start as usize..(start + len) as usize]
+    }
+}
+
+/// Per-block lists stored flat; indexing by block index gives the list.
+#[derive(Clone, Debug, Default)]
+pub struct BlockLists {
+    start: Vec<u32>,
+    data: Vec<Block>,
+}
+
+impl std::ops::Index<usize> for BlockLists {
+    type Output = [Block];
+    #[inline]
+    fn index(&self, i: usize) -> &[Block] {
+        &self.data[self.start[i] as usize..self.start[i + 1] as usize]
     }
 }
 
@@ -70,8 +125,8 @@ pub struct DomTree {
     /// RPO index per block; `u32::MAX` if unreachable.
     pub rpo_index: Vec<u32>,
     pub rpo: Vec<Block>,
-    /// Dominator-tree children.
-    pub children: Vec<SmallVec<[Block; 2]>>,
+    /// Dominator-tree children (`children[b.index()]`, in RPO).
+    pub children: BlockLists,
     /// Pre/post DFS numbers on the dominator tree for O(1) `dominates`.
     pre: Vec<u32>,
     post: Vec<u32>,
@@ -87,7 +142,14 @@ impl DomTree {
         }
         let mut idom = vec![Block::INVALID; n];
         if rpo.is_empty() {
-            return DomTree { idom, rpo_index, rpo, children: vec![SmallVec::new(); n], pre: vec![0; n], post: vec![0; n] };
+            return DomTree {
+                idom,
+                rpo_index,
+                rpo,
+                children: BlockLists { start: vec![0; n + 1], data: Vec::new() },
+                pre: vec![0; n],
+                post: vec![0; n],
+            };
         }
         let entry = rpo[0];
         idom[entry.index()] = entry;
@@ -120,10 +182,22 @@ impl DomTree {
             }
         }
         idom[entry.index()] = Block::INVALID;
-        let mut children: Vec<SmallVec<[Block; 2]>> = vec![SmallVec::new(); n];
+        // Counting sort by parent, keeping RPO within each list (see `Cfg`).
+        let mut start = vec![0u32; n + 2];
         for &b in &rpo[1..] {
-            children[idom[b.index()].index()].push(b);
+            start[idom[b.index()].index() + 2] += 1;
         }
+        for i in 1..n + 2 {
+            start[i] += start[i - 1];
+        }
+        let mut data = vec![Block::INVALID; rpo.len() - 1];
+        for &b in &rpo[1..] {
+            let at = &mut start[idom[b.index()].index() + 1];
+            data[*at as usize] = b;
+            *at += 1;
+        }
+        start.pop();
+        let children = BlockLists { start, data };
         // DFS numbering.
         let mut pre = vec![0u32; n];
         let mut post = vec![0u32; n];
