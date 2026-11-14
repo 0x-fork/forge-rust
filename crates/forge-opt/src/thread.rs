@@ -947,8 +947,9 @@ pub fn jump_thread(f: &mut Function) -> bool {
     }
     let mut changed = false;
     let mut skip = BitSet::new(f.blocks.len());
+    let mut analyses: Option<ThreadAnalyses> = None;
     for _ in 0..MAX_ROUNDS {
-        match thread_one(f, &mut skip) {
+        match thread_one(f, &mut skip, &mut analyses) {
             Some(true) => changed = true,
             Some(false) => continue,
             None => break,
@@ -1105,10 +1106,18 @@ fn icmp_by_range(f: &Function, b: Block, args: &[Value], x: Value, cc: IntCC, k:
 
 /// Returns `Some(true)` if a block was threaded, `Some(false)` if a
 /// candidate was rejected (marked in `skip`), `None` if nothing is left.
-fn thread_one(f: &mut Function, skip: &mut BitSet) -> Option<bool> {
+/// CFG, dominator tree and incoming edges of the function, handed from one
+/// [`thread_one`] round to the next when the round left the function as it
+/// was (it only ruled a candidate out).
+type ThreadAnalyses = (Cfg, DomTree, Vec<SmallVec<[(Inst, u32); 4]>>);
+
+fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadAnalyses>) -> Option<bool> {
     let entry = f.entry_block()?;
-    let (cfg, dt) = cfg_dom(f);
-    let incoming = incoming_edges(f);
+    let (cfg, dt, incoming) = analyses.take().unwrap_or_else(|| {
+        let (cfg, dt) = cfg_dom(f);
+        let incoming = incoming_edges(f);
+        (cfg, dt, incoming)
+    });
     // Find a candidate.
     let mut cand: Option<(Block, SmallVec<[(Inst, u32, usize); 4]>)> = None;
     for &b in &dt.rpo {
@@ -1239,8 +1248,11 @@ fn thread_one(f: &mut Function, skip: &mut BitSet) -> Option<bool> {
     }
     if bad {
         skip.insert(b.index());
+        // Nothing was changed.
+        *analyses = Some((cfg, dt, incoming));
         return Some(false);
     }
+    let untouched = outside.is_empty();
     if !outside.is_empty() {
         let mut clones: SmallVec<[(Block, Value, Value); 4]> = SmallVec::new();
         for &(_, i, x) in &outside {
@@ -1298,6 +1310,9 @@ fn thread_one(f: &mut Function, skip: &mut BitSet) -> Option<bool> {
     }
     if bad {
         skip.insert(b.index());
+        if untouched {
+            *analyses = Some((cfg, dt, incoming));
+        }
         return Some(false);
     }
     // Successors receiving threaded edges get params for the b values they use.

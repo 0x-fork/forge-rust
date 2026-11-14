@@ -310,6 +310,10 @@ pub(crate) fn options() -> &'static Options {
 
 static PASS_NANOS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 static PASS_RUNS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+/// Time and count of the runs that changed nothing (what a cheaper
+/// "nothing to do" check could save).
+static PASS_IDLE_NANOS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static PASS_IDLE_RUNS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 pub(crate) static INLINE_NANOS: AtomicU64 = AtomicU64::new(0);
 /// Time in `fnattr`: per-function summaries, and the module-wide solve.
 pub(crate) static FNATTR_NANOS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -331,8 +335,13 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
         changed |= forge_ir::unwind::split_invoke_tails(func);
     }
     if let Some(t0) = t0 {
-        PASS_NANOS[idx].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = t0.elapsed().as_nanos() as u64;
+        PASS_NANOS[idx].fetch_add(ns, Ordering::Relaxed);
         PASS_RUNS[idx].fetch_add(1, Ordering::Relaxed);
+        if !changed {
+            PASS_IDLE_NANOS[idx].fetch_add(ns, Ordering::Relaxed);
+            PASS_IDLE_RUNS[idx].fetch_add(1, Ordering::Relaxed);
+        }
     }
     if opts.print_after.as_deref().is_some_and(|p| p == name || p == "all") && opts.prints(&func.name) {
         eprintln!("; after {name}\n{}", forge_ir::print::function_to_string(func, Some(cx.decls)));
@@ -378,23 +387,29 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
 }
 
 pub fn print_timings() {
-    let mut rows: Vec<(String, f64, u64)> = PASSES
+    let mut rows: Vec<(String, f64, u64, f64, u64)> = PASSES
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            (p.name.to_string(), PASS_NANOS[i].load(Ordering::Relaxed) as f64 / 1e6, PASS_RUNS[i].load(Ordering::Relaxed))
+            (
+                p.name.to_string(),
+                PASS_NANOS[i].load(Ordering::Relaxed) as f64 / 1e6,
+                PASS_RUNS[i].load(Ordering::Relaxed),
+                PASS_IDLE_NANOS[i].load(Ordering::Relaxed) as f64 / 1e6,
+                PASS_IDLE_RUNS[i].load(Ordering::Relaxed),
+            )
         })
         .collect();
-    rows.push(("inline(clone)".into(), INLINE_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0));
-    rows.push(("fnattr(func)".into(), FNATTR_NANOS[0].load(Ordering::Relaxed) as f64 / 1e6, 0));
-    rows.push(("fnattr(solve)".into(), FNATTR_NANOS[1].load(Ordering::Relaxed) as f64 / 1e6, 0));
+    rows.push(("inline(clone)".into(), INLINE_NANOS.load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
+    rows.push(("fnattr(func)".into(), FNATTR_NANOS[0].load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
+    rows.push(("fnattr(solve)".into(), FNATTR_NANOS[1].load(Ordering::Relaxed) as f64 / 1e6, 0, 0.0, 0));
     rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     eprintln!(
         "forge-opt pass timings (cpu ms, summed over threads); pipeline input volume {} insts:",
         PIPELINE_INSTS.load(Ordering::Relaxed)
     );
-    for (n, ms, runs) in rows {
-        eprintln!("  {n:<14} {ms:>10.2} ms  {runs:>8} runs");
+    for (n, ms, runs, idle_ms, idle_runs) in rows {
+        eprintln!("  {n:<14} {ms:>10.2} ms  {runs:>8} runs   unchanged: {idle_ms:>8.2} ms {idle_runs:>8} runs");
     }
 }
 
