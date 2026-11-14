@@ -29,8 +29,17 @@ use crate::PassCtx;
 use crate::alias::{AliasInfo, loc};
 use crate::util::*;
 
-fn callee_is(decls: &ModuleDecls, callee: FuncId, suffix: &str) -> bool {
-    decls.func(callee).name.ends_with(suffix)
+/// `callee` is the libc function or Rust allocator shim `name`: either the
+/// plain symbol (libc imports, tests) or the allocator symbol mangled in
+/// rustc's `__rustc` crate (`_R...7___rustc12___rust_alloc`). A user
+/// function that happens to be named `memcmp` is mangled in its own crate
+/// and does not match.
+fn callee_is(decls: &ModuleDecls, callee: FuncId, name: &str) -> bool {
+    let n = &decls.func(callee).name;
+    if n == name {
+        return true;
+    }
+    name.starts_with("__rust") && n.starts_with("_R") && n.contains("7___rustc") && n.ends_with(&format!("{}_{}", name.len(), name))
 }
 
 /// Per-function index, rebuilt after each rewrite.
