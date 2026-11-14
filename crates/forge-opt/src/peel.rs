@@ -118,24 +118,19 @@ fn analyze_in(f: &Function, cx: &PassCtx, h: Block, cfg: &Cfg, li: &LoopInfo) ->
         }
     }
     let (t, e) = entry?;
+    let args: SmallVec<[Value; 8]> = f.list(edge(f, t, e).args).iter().copied().collect();
+    let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
+    // The walking param first: few loops have one, and the uses outside
+    // the loop are a walk over the whole function.
+    let pi = args.iter().zip(&params).position(|(&a, &p)| rodata(f, cx, a) && loads_through(f, &l.blocks, &in_loop, h, p))?;
     if !outside_uses(f, &l.blocks, &in_loop).iter().all(|&v| is_const(f, v)) {
         return None;
     }
-    let args: SmallVec<[Value; 8]> = f.list(edge(f, t, e).args).iter().copied().collect();
-    let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
-    for (pi, (&a, &p)) in args.iter().zip(&params).enumerate() {
-        if !rodata(f, cx, a) {
-            continue;
-        }
-        if loads_through(f, &l.blocks, &in_loop, h, p) {
-            let mut blocks = l.blocks.clone();
-            // Header first.
-            blocks.retain(|&b| b != h);
-            blocks.insert(0, h);
-            return Some((blocks, t, e, pi));
-        }
-    }
-    None
+    let mut blocks = l.blocks.clone();
+    // Header first.
+    blocks.retain(|&b| b != h);
+    blocks.insert(0, h);
+    Some((blocks, t, e, pi))
 }
 
 /// Whether the loop loads from an address derived from the header param
