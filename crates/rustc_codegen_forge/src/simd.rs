@@ -1449,9 +1449,89 @@ fn lane_binop(fx: &mut FunctionCx<'_, '_, '_>, kind: &str, ty: Type, a: Value, b
     fx.bcx.binary(op, a, b)
 }
 
+/// `core::arch::x86_64::__cpuid_count` (`mov {0:r}, rbx; cpuid; xchg {0:r},
+/// rbx` with `eax`, `ecx` in and `eax`, `ecx`, `edx` and the scratch
+/// register out): the `cpuid` instruction, so vendor, family and cache data
+/// are the CPU's. The feature bits are another matter: code behind run-time
+/// detection (`is_x86_feature_detected!`, memchr's dispatch) is compiled by
+/// Forge, which has no 256-bit vectors and emulates few `llvm.x86.*`
+/// intrinsics (see `codegen_x86_intrinsic_call`), so the features that code
+/// would need are reported absent, as a hypervisor masks them:
+///
+/// * leaf 1: `ecx` keeps POPCNT only (SSE3..SSE4.2, AVX, XSAVE/OSXSAVE,
+///   AES, ... are hidden; `edx`, the x86-64 baseline, is untouched);
+/// * leaf 7: everything (AVX2, BMI, AVX-512, ...);
+/// * leaf 0x8000_0001: `ecx` keeps LZCNT only.
+///
+/// Returns false, having written nothing, for another operand shape.
+pub(crate) fn codegen_cpuid<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operands: &[mir::InlineAsmOperand<'tcx>]) -> bool {
+    use mir::InlineAsmOperand as Op;
+    use rustc_target::asm::{InlineAsmReg, InlineAsmRegOrRegClass, X86InlineAsmReg};
+    // Index of eax, ebx (the scratch register class operand), ecx, edx.
+    let index = |reg: &InlineAsmRegOrRegClass| match reg {
+        InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)) => Some(0),
+        InlineAsmRegOrRegClass::RegClass(_) => Some(1),
+        InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::cx)) => Some(2),
+        InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::dx)) => Some(3),
+        _ => None,
+    };
+    let mut ins: [Option<&Operand<'tcx>>; 4] = [None; 4];
+    let mut outs: [Option<mir::Place<'tcx>>; 4] = [None; 4];
+    for op in operands {
+        let (reg, input, output) = match op {
+            Op::In { reg, value } => (reg, Some(value), None),
+            Op::Out { reg, place, .. } => (reg, None, *place),
+            Op::InOut { reg, in_value, out_place, .. } => (reg, Some(in_value), *out_place),
+            _ => return false,
+        };
+        let Some(k) = index(reg) else { return false };
+        if (input.is_some() && ins[k].is_some()) || (output.is_some() && outs[k].is_some()) {
+            return false;
+        }
+        ins[k] = input.or(ins[k]);
+        outs[k] = output.or(outs[k]);
+    }
+    let [Some(leaf), None, Some(sub), None] = ins else { return false };
+    let is_u32 = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| fx.layout_of(fx.monomorphize(ty)).size.bytes() == 4;
+    if !is_u32(fx, leaf.ty(fx.mir, fx.tcx))
+        || !is_u32(fx, sub.ty(fx.mir, fx.tcx))
+        || outs.iter().flatten().any(|p| !is_u32(fx, p.ty(fx.mir, fx.tcx).ty))
+    {
+        return false;
+    }
+    let leaf = codegen_operand(fx, leaf).load_scalar(fx);
+    let sub = codegen_operand(fx, sub).load_scalar(fx);
+    let r = fx.lib_call("__forge_x86_cpuid", &[Type::I32, Type::I32], &[Type::I64, Type::I64], &[leaf, sub]);
+    let k32 = fx.bcx.iconst(Type::I64, 32);
+    let (hi0, hi1) = (fx.bcx.ushr(r[0], k32), fx.bcx.ushr(r[1], k32));
+    let [eax, ebx, ecx, edx] = [r[0], hi0, r[1], hi1].map(|v| fx.bcx.int_cast(v, Type::I32, false));
+    let is = |fx: &mut FunctionCx<'_, '_, 'tcx>, k: u32| {
+        let c = fx.bcx.iconst(Type::I32, k as i64);
+        fx.bcx.icmp(IntCC::Eq, leaf, c)
+    };
+    let (is1, is7, isx) = (is(fx, 1), is(fx, 7), is(fx, 0x8000_0001));
+    let zero = fx.bcx.iconst(Type::I32, 0);
+    let keep = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: Value, bits: u32| {
+        let m = fx.bcx.iconst(Type::I32, bits as i64);
+        fx.bcx.band(v, m)
+    };
+    let (popcnt, lzcnt) = (keep(fx, ecx, 1 << 23), keep(fx, ecx, 1 << 5));
+    let ecx = fx.bcx.select(is7, zero, ecx);
+    let ecx = fx.bcx.select(isx, lzcnt, ecx);
+    let ecx = fx.bcx.select(is1, popcnt, ecx);
+    let [eax, ebx, edx] = [eax, ebx, edx].map(|v| fx.bcx.select(is7, zero, v));
+    for (v, place) in [eax, ebx, ecx, edx].into_iter().zip(outs) {
+        if let Some(place) = place {
+            let p = crate::base::codegen_place(fx, place);
+            p.write_cvalue(fx, CValue::by_val(v, p.layout()));
+        }
+    }
+    true
+}
+
 /// `llvm.x86.*` intrinsics called by `core::arch`. Forge's x86-64 target has
-/// the baseline features only (SSE2), and `cpuid` reports no others (see
-/// `codegen_inline_asm`), so code behind run-time feature detection is never
+/// the baseline features only (SSE2), and `cpuid` hides the others (see
+/// `codegen_cpuid`), so code behind run-time feature detection is never
 /// selected: intrinsics of other features abort if they are ever reached.
 /// The SSE2 ones in common use are emulated lane by lane.
 fn codegen_x86_intrinsic_call<'tcx>(
@@ -1465,6 +1545,12 @@ fn codegen_x86_intrinsic_call<'tcx>(
     let rest = name.strip_prefix("llvm.x86.").unwrap();
     let (feature, base) = rest.split_once('.').unwrap_or((rest, ""));
     let base = base.trim_end_matches(".128").trim_end_matches(".256");
+    if rest == "xgetbv" {
+        let xcr = op(fx, 0).load_scalar(fx);
+        let r = fx.lib_call("__forge_x86_xgetbv", &[Type::I32], &[Type::I64], &[xcr]);
+        ret.write_cvalue(fx, CValue::by_val(r[0], ret.layout()));
+        return;
+    }
     match base {
         // High half of the 16x16 product.
         "pmulhu.w" | "pmulh.w" => {

@@ -1625,6 +1625,27 @@ impl Emitter<'_> {
                 enc::imm32(self.code, 0);
                 self.reloc(at, RelocKind::X86CallPc32, target, 0);
             }
+            // rbx is callee-saved and `cpuid` writes it: r8 keeps it.
+            MInst::RawCall { kind: 0, .. } => self.code.extend_from_slice(&[
+                0x49, 0x89, 0xD8, // mov r8, rbx
+                0x89, 0xF8, // mov eax, edi
+                0x89, 0xF1, // mov ecx, esi
+                0x0F, 0xA2, // cpuid
+                0x89, 0xC0, // mov eax, eax
+                0x48, 0xC1, 0xE3, 0x20, // shl rbx, 32
+                0x48, 0x09, 0xD8, // or rax, rbx
+                0x89, 0xC9, // mov ecx, ecx
+                0x48, 0xC1, 0xE2, 0x20, // shl rdx, 32
+                0x48, 0x09, 0xCA, // or rdx, rcx
+                0x4C, 0x89, 0xC3, // mov rbx, r8
+            ]),
+            MInst::RawCall { .. } => self.code.extend_from_slice(&[
+                0x89, 0xF9, // mov ecx, edi
+                0x0F, 0x01, 0xD0, // xgetbv
+                0x89, 0xC0, // mov eax, eax
+                0x48, 0xC1, 0xE2, 0x20, // shl rdx, 32
+                0x48, 0x09, 0xD0, // or rax, rdx
+            ]),
             MInst::CallInd { rn, info } => {
                 let mut r = h(rn);
                 if let Some(n) = self.infos[info as usize].vararg_xmm {

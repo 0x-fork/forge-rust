@@ -520,6 +520,9 @@ pub enum MInst {
 
     // ---------------------------------------------------------- control
     Call { target: RelocTarget, info: u32 },
+    /// An instruction with the register interface of a call (see
+    /// `X86_INTRINSIC_PREFIX`): 0 = `cpuid`, 1 = `xgetbv`.
+    RawCall { kind: u8, info: u32 },
     CallInd { rn: Reg, info: u32 },
     Ret { info: u32 },
     /// Epilogue, then `jmp target`: a call in tail position.
@@ -666,7 +669,11 @@ impl MInst {
                 v(rs, Use)
             }
             MInst::Mfence | MInst::Jump { .. } | MInst::Trap { .. } | MInst::CondBr { .. } => {}
-            MInst::Call { info, .. } | MInst::TlsAddr { info, .. } | MInst::Ret { info } | MInst::TailCall { info, .. } => {
+            MInst::Call { info, .. }
+            | MInst::RawCall { info, .. }
+            | MInst::TlsAddr { info, .. }
+            | MInst::Ret { info }
+            | MInst::TailCall { info, .. } => {
                 let ci = infos[*info as usize];
                 for p in ci.uses.iter() {
                     v(&mut Reg::preg(p), Use)
@@ -721,7 +728,7 @@ impl MInst {
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {
         match self {
-            MInst::Call { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
+            MInst::Call { info, .. } | MInst::RawCall { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
                 Some(infos[*info as usize].clobbers)
             }
             _ => None,

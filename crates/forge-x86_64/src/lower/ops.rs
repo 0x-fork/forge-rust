@@ -1022,6 +1022,14 @@ impl<'a> Lower<'a> {
         let vararg_xmm = sig.variadic_from.map(|_| abi.num_xmm);
         let info = self.add_info(CallInfo { uses, defs, clobbers: caller_saved(), vararg_xmm });
         match (target, callee) {
+            (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
+                let kind = match &self.decls.func(id).name[crate::X86_INTRINSIC_PREFIX.len()..] {
+                    "cpuid" => 0,
+                    "xgetbv" => 1,
+                    _ => return unsupported("x86 instruction intrinsic"),
+                };
+                self.emit(MInst::RawCall { kind, info });
+            }
             (Ok(t), _) => self.emit(MInst::Call { target: t, info }),
             (Err(_), Some(rn)) => self.emit(MInst::CallInd { rn, info }),
             _ => unreachable!(),

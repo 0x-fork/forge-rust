@@ -954,7 +954,8 @@ impl<'a> Lower<'a> {
                 &lib_sig
             }
             None => {
-                if self.decls.func(callee).name.starts_with("__forge_is_constant") {
+                let name = &self.decls.func(callee).name;
+                if name.starts_with("__forge_is_constant") || name.starts_with(crate::X86_INTRINSIC_PREFIX) {
                     return None;
                 }
                 &self.decls.func(callee).sig

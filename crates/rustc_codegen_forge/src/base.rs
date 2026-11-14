@@ -1701,7 +1701,22 @@ fn codegen_inline_asm<'tcx>(
             return;
         }
     }
-    // x86 feature detection (`__cpuid_count`, `_xgetbv`): the CPU reports
+    // `__cpuid_count`: the instruction, with the features Forge cannot
+    // compile code for hidden (see `codegen_cpuid`).
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+        && code.contains("cpuid")
+        && crate::simd::codegen_cpuid(fx, operands)
+    {
+        match targets.first() {
+            Some(&t) => {
+                let b = fx.get_block(t);
+                fx.bcx.jump(b, &[]);
+            }
+            None => fx.bcx.trap(1),
+        }
+        return;
+    }
+    // Any other form of x86 feature detection: the CPU reports
     // nothing, so only the compile-time (baseline) features are used and
     // code behind run-time detection is never selected.
     let no_features = code.contains("cpuid") || code == "xgetbv";

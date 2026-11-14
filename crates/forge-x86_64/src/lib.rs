@@ -25,6 +25,15 @@
 //! assembler) and `crates/forge/tests` run with
 //! `FORGE_TEST_TRIPLE=x86_64-apple-darwin`.
 
+/// Calls to functions with this prefix are single instructions the backend
+/// emits in place of the call (System V argument and result registers, the
+/// clobbers of a call):
+///
+/// * `__forge_x86_cpuid(leaf: i32, subleaf: i32) -> (i64, i64)`: `cpuid`;
+///   the results are `eax | ebx << 32` and `ecx | edx << 32`.
+/// * `__forge_x86_xgetbv(xcr: i32) -> i64`: `xgetbv`, `eax | edx << 32`.
+pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
+
 pub mod abi;
 pub mod emit;
 pub mod encode;
