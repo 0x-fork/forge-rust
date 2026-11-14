@@ -1181,7 +1181,9 @@ impl<'a> Lower<'a> {
         let [dst, src, len] = args;
         let limit = match kind {
             MemOpKind::Move => 16,
-            _ => 128,
+            // Rust moves values of a few hundred bytes (syn's `Expr`, 176–352
+            // bytes) by memcpy; a call clobbers the caller-saved registers.
+            _ => 256,
         };
         if let Some(n) = self.iconst(len)
             && n <= limit
