@@ -926,6 +926,18 @@ impl RegAllocator {
             if h2 != NO_REG {
                 return Some(PReg(h2));
             }
+            // Nor has it a fixed register: follow its own hint one step.
+            // A block argument reaches, through the parameter that is not
+            // allocated yet, the register of the argument of another edge:
+            // the parameter can then take the register of both, and
+            // neither edge moves anything.
+            let hv2 = self.hint_vreg[hv as usize];
+            if hv2 != NONE && hv2 != vreg {
+                let r = self.last_reg[hv2 as usize];
+                if r != NO_REG {
+                    return Some(PReg(r));
+                }
+            }
         }
         None
     }
