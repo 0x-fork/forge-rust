@@ -84,7 +84,7 @@ that is what makes `hashmap` (hashbrown's NEON groups) faster than LLVM.
 
 | workload | LLVM | Forge | Forge / LLVM |
 |---|---:|---:|---:|
-| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 7) | 3.85–3.98 G | 3.54 G | **0.89–0.92×: Forge is faster** (instructions 18.2 G / 15.5 G: 0.85×) |
+| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 7) | 3.85–3.98 G | 3.53 G | **0.89–0.92×: Forge is faster** (instructions 18.2 G / 15.5 G: 0.85×) |
 | `syn` (CPU time, min of 7, machine loaded) | 1.23 s | 1.12 s | ~0.91× |
 | `regex` + `serde_json` (bench/realworld) | 0.011 s | 0.014 s | ~1.3× (too short to be precise) |
 
@@ -110,6 +110,7 @@ they move far less than CPU time on the loaded machine. `syn` went from
 | loop constants hoisted only above call-free loops | −1.5% instructions |
 | two-sided range checks merged into one `(x - lo) ule (hi - lo)` | neutral |
 | loops walking constant data (`"&&".chars()` in `peek_punct`, inlined ~270×) peeled with constant folding until they disappear | −2.6% instructions, ~−3% cycles, −4% code |
+| the threading above also runs late (after unrolling) | −0.5% instructions, ~−1% cycles |
 
 Forge now executes 15% fewer instructions than LLVM on `syn`, mostly
 because it does not make the clones LLVM makes (time spent in `malloc` and
