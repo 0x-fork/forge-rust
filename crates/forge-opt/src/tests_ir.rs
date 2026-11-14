@@ -3194,3 +3194,36 @@ block3:
     assert_has(&t, "memset");
     assert_not(&t, "store");
 }
+
+#[test]
+fn constants_sink_to_their_rare_uses() {
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = iconst.i64 12345
+  v6 = icmp ult v3, v0
+  brif v6, block2, block5(v4)
+block2:
+  v7 = icmp eq v3, v1
+  brif v7, block3, block4(v4)
+block3:
+  v8 = iadd v4, v5
+  jump block4(v8)
+block4(v9: i64):
+  v10 = iconst.i64 1
+  v11 = iadd v3, v10
+  jump block1(v11, v9)
+block5(v12: i64):
+  return v12
+}
+"#;
+    let runs = vec![("f", vec![Val::u64(10), Val::u64(3)]), ("f", vec![Val::u64(2), Val::u64(5)])];
+    let m = passes(src, &["fsched"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "f");
+    assert!(t.find("block3").unwrap() < t.find("iconst.i64 12345").unwrap(), "{t}");
+}

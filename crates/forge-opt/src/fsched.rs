@@ -43,7 +43,8 @@ fn expensive(d: &InstData) -> bool {
 }
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    let mut changed = sink_increments(f);
+    let mut changed = sink_constants(f);
+    changed |= sink_increments(f);
     for b in f.layout.clone() {
         let insts = f.block_insts(b);
         if insts.len() < 8 || insts.len() > MAX_INSTS || insts.iter().filter(|&&i| expensive(f.inst(i))).count() < 2 {
@@ -52,6 +53,12 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         changed |= schedule(f, b);
     }
     changed
+}
+
+/// Blocks `fsched` reorders (several divisions / square roots): their
+/// measured instruction order is kept.
+fn fp_heavy(f: &Function, b: Block) -> bool {
+    f.block_insts(b).iter().filter(|&&i| expensive(f.inst(i))).count() >= 2
 }
 
 fn schedule(f: &mut Function, b: Block) -> bool {
@@ -277,5 +284,98 @@ fn sink_increments(f: &mut Function) -> bool {
             k -= 1;
         }
     }
+    changed
+}
+
+/// Constants move to the nearest common dominator of their uses when that
+/// block is not inside a deeper loop: a constant deduplicated into a loop
+/// header but used on a rare path (the lexer's `//` and `/*` tests) no
+/// longer occupies a register through the loop or gets rematerialized at
+/// the header on every iteration.
+fn sink_constants(f: &mut Function) -> bool {
+    use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let li = LoopInfo::compute(f, &cfg, &dt);
+    let mut home: FxHashMap<Inst, Block> = FxHashMap::default();
+    let mut users: FxHashMap<Value, SmallVec<[Block; 4]>> = FxHashMap::default();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            home.insert(i, b);
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                let e = users.entry(v).or_default();
+                if !e.contains(&b) {
+                    e.push(b);
+                }
+            });
+        }
+    }
+    let mut moves: Vec<(Inst, Block, Block)> = Vec::new();
+    for &b in &f.layout {
+        if !dt.is_reachable(b) {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            if !matches!(f.inst(i), InstData::Iconst { .. } | InstData::Fconst { .. }) {
+                continue;
+            }
+            let Some(us) = users.get(&f.first_result(i)) else { continue };
+            if us.iter().any(|&u| !dt.is_reachable(u)) {
+                continue;
+            }
+            // Nearest common dominator.
+            let mut ncd = us[0];
+            for &u in &us[1..] {
+                while !dt.dominates(ncd, u) {
+                    match dt.idom(ncd) {
+                        Some(p) => ncd = p,
+                        None => break,
+                    }
+                }
+            }
+            if ncd == b || !dt.dominates(b, ncd) || fp_heavy(f, ncd) || fp_heavy(f, b) {
+                continue;
+            }
+            // Never into a loop that does not contain `b`.
+            let inner_ok = match li.block_loop[ncd.index()] {
+                None => true,
+                Some(l) => {
+                    let mut x = Some(l);
+                    let mut ok = true;
+                    while let Some(y) = x {
+                        if !li.loops[y as usize].blocks.contains(&b) {
+                            ok = false;
+                            break;
+                        }
+                        x = li.loops[y as usize].parent;
+                    }
+                    ok
+                }
+            };
+            if !inner_ok {
+                continue;
+            }
+            moves.push((i, b, ncd));
+        }
+    }
+    let changed = !moves.is_empty();
+    for (i, from, to) in moves {
+        f.blocks[from.index()].insts.retain(|&x| x != i);
+        // Right before its first use in `to` (or at its end, before the
+        // terminator, when only dominated blocks use it).
+        let r = f.first_result(i);
+        let insts = f.block_insts(to);
+        let at = insts
+            .iter()
+            .position(|&j| {
+                let mut u = false;
+                f.for_each_arg(j, |v| u |= f.resolve(v) == r);
+                u
+            })
+            .unwrap_or(insts.len() - 1);
+        f.blocks[to.index()].insts.insert(at, i);
+    }
+    let _ = home;
     changed
 }
