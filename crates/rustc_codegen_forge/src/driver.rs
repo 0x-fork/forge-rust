@@ -59,6 +59,43 @@ pub(crate) struct ForgeModule {
     module: crate::backend::ir::Module,
     opts: crate::backend::CompileOptions,
     dump_ir: bool,
+    /// Functions defined here that only this crate's CGUs can reference
+    /// (see [`crate_private`]): once the CGUs are linked into one module
+    /// they are local to it.
+    crate_private: Vec<String>,
+}
+
+/// Whether a function rustc gave `Hidden` visibility can only be referenced
+/// from this crate: rustc's own `can_be_internalized` (it makes such a
+/// function internal itself when one CGU holds all its users). Not the
+/// symbols the linker resolves across crates: std-internal symbols
+/// (allocator, panic handler), externally implementable items, the entry
+/// point (called by the `main` wrapper).
+fn crate_private<'tcx>(tcx: TyCtxt<'tcx>, instance: rustc_middle::ty::Instance<'tcx>) -> bool {
+    use rustc_middle::ty::{InstanceKind, ShimKind};
+    let def_id = match instance.def {
+        InstanceKind::Item(def_id) | InstanceKind::Shim(ShimKind::DropGlue(def_id, Some(_))) => def_id,
+        // Compiler glue, never exported.
+        InstanceKind::Shim(
+            ShimKind::VTable(..)
+            | ShimKind::Reify(..)
+            | ShimKind::FnPtr(..)
+            | ShimKind::ClosureOnce { .. }
+            | ShimKind::DropGlue(..)
+            | ShimKind::Clone(..),
+        ) => return true,
+        _ => return false,
+    };
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    !(attrs.flags.intersects(
+        CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL
+            | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM
+            | CodegenFnAttrFlags::OFFLOAD_KERNEL
+            | CodegenFnAttrFlags::USED_COMPILER
+            | CodegenFnAttrFlags::USED_LINKER,
+    ) || attrs.symbol_name.is_some()
+        || attrs.linkage.is_some()
+        || tcx.is_entrypoint(def_id))
 }
 
 fn opt_level(tcx: TyCtxt<'_>) -> crate::backend::OptLevel {
@@ -109,6 +146,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let mono_items = cgu.items_in_deterministic_order(tcx);
     let mut mcx = ModuleCx::new(tcx);
     let is_compiler_builtins = tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE);
+    let mut private: Vec<String> = Vec::new();
 
     // Declare all functions of this CGU with their final linkage first so
     // calls between them are direct and local.
@@ -119,6 +157,13 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             }
             let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
             mcx.declare_instance(instance, linkage);
+            if data.linkage == RLinkage::External
+                && data.visibility == Visibility::Hidden
+                && !is_compiler_builtins
+                && crate_private(tcx, instance)
+            {
+                private.push(tcx.symbol_name(instance).name.to_string());
+            }
         }
     }
 
@@ -138,6 +183,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         module: mcx.module,
         opts: compile_options(tcx),
         dump_ir: crate::env_flag("FORGE_DUMP_MODULE"),
+        crate_private: private,
     }
 }
 
@@ -183,7 +229,7 @@ impl ExtraBackendMethods for ForgeDriver {
     fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, _module_name: &str, methods: &[AllocatorMethod]) -> ForgeModule {
         let mut mcx = ModuleCx::new(tcx);
         crate::shims::codegen_allocator(&mut mcx, methods);
-        ForgeModule { module: mcx.module, opts: compile_options(tcx), dump_ir: crate::env_flag("FORGE_DUMP_MODULE") }
+        ForgeModule { module: mcx.module, opts: compile_options(tcx), dump_ir: crate::env_flag("FORGE_DUMP_MODULE"), crate_private: Vec::new() }
     }
 
     fn compile_codegen_unit(
@@ -244,10 +290,10 @@ impl WriteBackendMethods for ForgeDriver {
     ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
         let _timer = prof.generic_activity("forge_link_cgus");
         let t0 = Instant::now();
-        let mut names = Vec::new();
         let mut parts = Vec::new();
         let mut opts = None;
         let mut dump_ir = false;
+        let mut private: std::collections::HashSet<String> = Default::default();
         for input in modules {
             let ThinLtoInput::Red { name, buffer: SerializedModule::Local(buf) } = input else {
                 dcx.fatal("rustc_codegen_forge: cached LTO modules are not supported");
@@ -255,17 +301,35 @@ impl WriteBackendMethods for ForgeDriver {
             let m = buf.0.into_inner().unwrap().expect("module taken twice");
             opts.get_or_insert(m.opts);
             dump_ir |= m.dump_ir;
-            names.push(name);
-            parts.push(m.module);
+            private.extend(m.crate_private);
+            parts.push((name, m.module));
         }
-        names.sort();
-        let module = crate::backend::ir::merge_modules(parts);
+        // The CGUs arrive in the order their codegen finished: merge them
+        // in name order, so that the module (function numbering, hence
+        // every tie the optimizer breaks by index) does not depend on
+        // thread timing.
+        parts.sort_by(|a, b| a.0.cmp(&b.0));
+        let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+        let mut module = crate::backend::ir::merge_modules(parts);
+        // Every CGU of the crate is in the module: what only they could
+        // reference is local now (dead once inlined everywhere, and free to
+        // change its calling convention).
+        if !crate::env_flag("FORGE_NO_INTERNALIZE") {
+            for (i, d) in module.decls.funcs.iter_mut().enumerate() {
+                if d.linkage == crate::backend::ir::Linkage::Hidden
+                    && module.bodies.get(i).is_some_and(|b| b.is_some())
+                    && private.contains(&d.name)
+                {
+                    d.linkage = crate::backend::ir::Linkage::Local;
+                }
+            }
+        }
         let mut opts = opts.expect("no modules");
         opts.threads = 0;
         if crate::env_flag("FORGE_TIME") {
             eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());
         }
-        let merged = ForgeBuffer(std::sync::Mutex::new(Some(ForgeModule { module, opts, dump_ir })));
+        let merged = ForgeBuffer(std::sync::Mutex::new(Some(ForgeModule { module, opts, dump_ir, crate_private: Vec::new() })));
         let name = std::ffi::CString::new(names.swap_remove(0)).unwrap();
         let shared = Arc::new(ThinShared { data: (), modules: vec![SerializedModule::Local(merged)], module_names: vec![name] });
         (vec![ThinModule { shared, idx: 0 }], vec![])
