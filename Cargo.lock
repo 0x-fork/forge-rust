@@ -112,6 +112,7 @@ version = "0.1.0"
 dependencies = [
  "forge-codegen",
  "forge-ir",
+ "object",
  "rustc-hash",
  "smallvec",
 ]

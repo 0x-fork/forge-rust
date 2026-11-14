@@ -1896,3 +1896,32 @@ impl Emitter<'_> {
         }
     }
 }
+
+/// Encodes one instruction whose operands are all physical registers, as it
+/// would be emitted in a frameless function (no stack slots; calls and
+/// literal-pool constants get zero displacements). For encoding tests.
+/// `flags_live`: the condition flags are read after the instruction.
+pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError> {
+    let frame = Frame { needs_frame: false, saved: Vec::new(), locals: 0, realign: 0, spill_base: 0 };
+    let infos = [CallInfo::default()];
+    let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut em = Emitter {
+        insts: std::slice::from_ref(mi),
+        infos: &infos,
+        remat_def: &[],
+        code: &mut code,
+        fixups: &mut fixups,
+        relocs: &mut relocs,
+        pool: &mut pool,
+        pool_fix: &mut pool_fix,
+        frame: &frame,
+        slot_off: &[],
+        bound: vec![NONE; 4],
+        scratch_busy: false,
+        rsp_bias: 0,
+        num_insts: 0,
+        darwin: true,
+    };
+    em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
+    Ok(code)
+}

@@ -1,0 +1,1495 @@
+//! Compares the x86-64 emitter against the system assembler
+//! (`clang -arch x86_64 -c -x assembler`, i.e. LLVM's integrated assembler).
+//!
+//! Every case is one `MInst` with physical-register operands, encoded with
+//! `emit::encode_inst`, and the Intel-syntax text of the instruction
+//! sequence it stands for (`;` separates statements; `@` in a label name is
+//! replaced by the case number, so `L@done` is a label local to the case).
+//! All cases are assembled in one clang run, each one after its own `fc_<n>`
+//! symbol, and the bytes between two symbols must equal the emitter's.
+//!
+//! Where LLVM picks another, equivalent encoding of the same instruction
+//! (accumulator short forms, `D1 /n` for shifts by one, ...), the case is
+//! declared with [`Table::alt`]: the text documents the instruction, and
+//! the expected bytes are spelled out. Each of these was checked by
+//! disassembling the bytes with `llvm-objdump`.
+//!
+//! On a mismatch the emitter's bytes are also written as `.byte` lines to
+//! `$CARGO_TARGET_TMPDIR/x64-enc-<tag>-mismatch.s`, ready to be assembled
+//! and disassembled.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+
+use forge_codegen::{PReg, Reg};
+use forge_x86_64::emit::encode_inst;
+use forge_x86_64::inst::*;
+use object::{Object, ObjectSection, ObjectSymbol};
+
+// ------------------------------------------------------------- registers
+
+fn g(n: u8) -> Reg {
+    Reg::preg(PReg(n))
+}
+fn x(n: u8) -> Reg {
+    Reg::preg(PReg(16 + n))
+}
+
+const N64: [&str; 16] =
+    ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+const N32: [&str; 16] = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+];
+const N16: [&str; 16] =
+    ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"];
+const N8: [&str; 16] =
+    ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"];
+
+fn hwn(r: Reg) -> usize {
+    (r.to_preg().0 & 15) as usize
+}
+/// Name of the GPR `r` at operand size `sz`.
+fn rn(r: Reg, sz: Sz) -> &'static str {
+    match sz {
+        Sz::B => N8[hwn(r)],
+        Sz::W => N16[hwn(r)],
+        Sz::L => N32[hwn(r)],
+        Sz::Q => N64[hwn(r)],
+    }
+}
+fn q(r: Reg) -> &'static str {
+    rn(r, Sz::Q)
+}
+fn d(r: Reg) -> &'static str {
+    rn(r, Sz::L)
+}
+fn b(r: Reg) -> &'static str {
+    rn(r, Sz::B)
+}
+fn xn(r: Reg) -> String {
+    format!("xmm{}", hwn(r))
+}
+fn ptr(sz: Sz) -> &'static str {
+    match sz {
+        Sz::B => "byte ptr",
+        Sz::W => "word ptr",
+        Sz::L => "dword ptr",
+        Sz::Q => "qword ptr",
+    }
+}
+
+fn mb(base: Reg, disp: i32) -> AMode {
+    AMode::Base { base, disp }
+}
+fn mx(base: Reg, index: Reg, shift: u8, disp: i32) -> AMode {
+    AMode::Index { base, index, shift, disp }
+}
+
+/// Simple condition codes in hardware order and their mnemonic suffixes
+/// (`CC[i ^ 1]` is the inverse of `CC[i]`).
+const CC: [(Cc, &str); 16] = [
+    (Cc::O, "o"),
+    (Cc::No, "no"),
+    (Cc::B, "b"),
+    (Cc::Ae, "ae"),
+    (Cc::E, "e"),
+    (Cc::Ne, "ne"),
+    (Cc::Be, "be"),
+    (Cc::A, "a"),
+    (Cc::S, "s"),
+    (Cc::Ns, "ns"),
+    (Cc::P, "p"),
+    (Cc::Np, "np"),
+    (Cc::L, "l"),
+    (Cc::Ge, "ge"),
+    (Cc::Le, "le"),
+    (Cc::G, "g"),
+];
+
+// --------------------------------------------------------------- harness
+
+struct Case {
+    mi: MInst,
+    flags_live: bool,
+    /// Intel-syntax text of the expected instruction sequence.
+    asm: String,
+    /// Expected bytes when the assembler encodes `asm` differently.
+    alt: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Table(Vec<Case>);
+
+impl Table {
+    fn c(&mut self, mi: MInst, asm: impl AsRef<str>) {
+        self.0.push(Case { mi, flags_live: false, asm: asm.as_ref().to_string(), alt: None });
+    }
+    /// Same with the condition flags live after the instruction.
+    fn live(&mut self, mi: MInst, asm: impl AsRef<str>) {
+        self.0.push(Case { mi, flags_live: true, asm: asm.as_ref().to_string(), alt: None });
+    }
+    /// `asm` is what the instruction is; `bytes` is its expected encoding,
+    /// which differs from the one the assembler chooses for `asm`.
+    fn alt(&mut self, mi: MInst, asm: &str, bytes: &[u8]) {
+        self.0.push(Case { mi, flags_live: false, asm: asm.to_string(), alt: Some(bytes.to_vec()) });
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+}
+
+fn clang(src: &Path, obj: &Path) -> Option<std::process::Output> {
+    Command::new("clang").args(["-arch", "x86_64", "-c", "-x", "assembler"]).arg(src).arg("-o").arg(obj).output().ok()
+}
+
+/// Assembles every case in one clang run; `None` when clang cannot
+/// assemble x86-64 code on this machine.
+fn assemble(tag: &str, cases: &[Case]) -> Option<Vec<Vec<u8>>> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let probe = dir.join(format!("x64-enc-{tag}-probe.s"));
+    let s = dir.join(format!("x64-enc-{tag}.s"));
+    let o = dir.join(format!("x64-enc-{tag}.o"));
+    std::fs::write(&probe, ".intel_syntax noprefix\n.text\n\tnop\n").ok()?;
+    let ok = clang(&probe, &o).is_some_and(|out| out.status.success());
+    let _ = std::fs::remove_file(&probe);
+    if !ok {
+        return None;
+    }
+    let mut src = String::from(".intel_syntax noprefix\n.text\n");
+    for (i, c) in cases.iter().enumerate() {
+        writeln!(src, "fc_{i}:").unwrap();
+        match &c.alt {
+            Some(bytes) => {
+                let list = bytes.iter().map(|b| format!("{b:#04x}")).collect::<Vec<_>>().join(", ");
+                writeln!(src, "\t.byte {list}").unwrap();
+            }
+            None => {
+                for st in c.asm.split(';').map(str::trim).filter(|st| !st.is_empty()) {
+                    writeln!(src, "\t{}", st.replace('@', &i.to_string())).unwrap();
+                }
+            }
+        }
+    }
+    writeln!(src, "fc_{}:", cases.len()).unwrap();
+    std::fs::write(&s, &src).unwrap();
+    let out = clang(&s, &o)?;
+    if !out.status.success() {
+        panic!("assembler failed on {}:\n{}", s.display(), String::from_utf8_lossy(&out.stderr));
+    }
+    let data = std::fs::read(&o).unwrap();
+    let file = object::File::parse(&*data).unwrap();
+    let text = file.section_by_name("__text").unwrap();
+    let bytes = text.data().unwrap();
+    let mut start = vec![usize::MAX; cases.len() + 1];
+    for sym in file.symbols() {
+        let Ok(name) = sym.name() else { continue };
+        if let Some(i) = name.trim_start_matches('_').strip_prefix("fc_").and_then(|n| n.parse::<usize>().ok()) {
+            start[i] = (sym.address() - text.address()) as usize;
+        }
+    }
+    assert!(start.iter().all(|&a| a != usize::MAX), "missing case symbols in {}", o.display());
+    let _ = std::fs::remove_file(&o);
+    Some((0..cases.len()).map(|i| bytes[start[i]..start[i + 1]].to_vec()).collect())
+}
+
+fn check(tag: &str, cases: &[Case]) {
+    let Some(expected) = assemble(tag, cases) else {
+        eprintln!("clang cannot assemble x86-64 here; skipping the x86-64 encoding test");
+        return;
+    };
+    let mut report = String::new();
+    let mut dump = String::from(".intel_syntax noprefix\n.text\n");
+    let mut failed = 0;
+    for (i, (c, want)) in cases.iter().zip(&expected).enumerate() {
+        let got = match encode_inst(&c.mi, c.flags_live) {
+            Ok(code) => code,
+            Err(e) => {
+                failed += 1;
+                writeln!(report, "case {i}: {:?}\n  asm:   {}\n  error: {e:?}", c.mi, c.asm).unwrap();
+                continue;
+            }
+        };
+        if got != *want {
+            failed += 1;
+            writeln!(
+                report,
+                "case {i}: {:?} (flags_live = {})\n  asm:   {}\n  forge: {}\n  clang: {}",
+                c.mi,
+                c.flags_live,
+                c.asm,
+                hex(&got),
+                hex(want)
+            )
+            .unwrap();
+            let list = got.iter().map(|b| format!("{b:#04x}")).collect::<Vec<_>>().join(", ");
+            writeln!(dump, "fc_{i}:").unwrap();
+            if !list.is_empty() {
+                writeln!(dump, "\t.byte {list}").unwrap();
+            }
+        }
+    }
+    if failed != 0 {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("x64-enc-{tag}-mismatch.s"));
+        std::fs::write(&path, dump).unwrap();
+        panic!("{failed} of {} encodings differ (forge bytes in {}):\n{report}", cases.len(), path.display());
+    }
+    eprintln!("x86-64 encoding ({tag}): {} cases match the assembler", cases.len());
+}
+
+// ----------------------------------------------------------------- cases
+
+/// Addressing modes: every ModRM/SIB/displacement shape.
+fn amodes() -> Vec<(AMode, &'static str)> {
+    let [rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi] = [0, 1, 2, 3, 4, 5, 6, 7].map(g);
+    let [r8, r9, r10, r12, r13, r14, r15] = [8, 9, 10, 12, 13, 14, 15].map(g);
+    vec![
+        (mb(rcx, 0), "[rcx]"),
+        (mb(rsi, 8), "[rsi + 8]"),
+        (mb(rdi, -8), "[rdi - 8]"),
+        (mb(rax, 0x1000), "[rax + 0x1000]"),
+        (mb(rdx, -0x1000), "[rdx - 0x1000]"),
+        (mb(r8, 127), "[r8 + 127]"),
+        (mb(r9, 128), "[r9 + 128]"),
+        (mb(r15, -128), "[r15 - 128]"),
+        (mb(r14, -129), "[r14 - 129]"),
+        // rsp / r12 as base need a SIB byte.
+        (mb(rsp, 0), "[rsp]"),
+        (mb(rsp, 24), "[rsp + 24]"),
+        (mb(rsp, 0x400), "[rsp + 0x400]"),
+        (mb(r12, 0), "[r12]"),
+        (mb(r12, -200), "[r12 - 200]"),
+        // rbp / r13 as base need a displacement.
+        (mb(rbp, 0), "[rbp]"),
+        (mb(rbp, -16), "[rbp - 16]"),
+        (mb(r13, 0), "[r13]"),
+        (mb(r13, 0x80), "[r13 + 0x80]"),
+        (mx(rax, rcx, 0, 0), "[rax + rcx]"),
+        (mx(rdx, rsi, 1, 0), "[rdx + rsi*2]"),
+        (mx(rdi, r8, 2, 4), "[rdi + r8*4 + 4]"),
+        (mx(r9, r10, 3, -8), "[r9 + r10*8 - 8]"),
+        (mx(rbx, rdx, 3, 0x7fff_fff0), "[rbx + rdx*8 + 0x7ffffff0]"),
+        (mx(rbp, rax, 0, 0), "[rbp + rax]"),
+        (mx(r13, r14, 2, 0), "[r13 + r14*4]"),
+        (mx(rsp, rbx, 3, 0x100), "[rsp + rbx*8 + 0x100]"),
+        (mx(r12, r15, 1, -0x12345), "[r12 + r15*2 - 0x12345]"),
+        (mx(rax, rbp, 0, 1), "[rax + rbp + 1]"),
+        (mx(rcx, r12, 3, 0), "[rcx + r12*8]"),
+        (mx(rbx, r13, 0, 0), "[rbx + r13]"),
+        (mx(r12, r12, 1, 0), "[r12 + r12*2]"),
+    ]
+}
+
+fn cases() -> Vec<Case> {
+    use AluOp::*;
+    use Sz::*;
+    let mut t = Table::default();
+    let [rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi] = [0, 1, 2, 3, 4, 5, 6, 7].map(g);
+    let [r8, r9, r10, r12, r13, r14, r15] = [8, 9, 10, 12, 13, 14, 15].map(g);
+    // Allocatable GPRs / xmm registers to rotate through.
+    let gprs = [rax, rcx, rdx, rbx, rsi, rdi, r8, r9, r10, r12, r13, r14, r15];
+    let gp = |k: usize| gprs[k % gprs.len()];
+    let xm = |k: usize| x((k % 15) as u8);
+    let ams = amodes();
+
+    // ------------------------------------------------------ Mov / MovImm
+    t.c(MInst::Mov { rd: rax, rm: rcx }, "mov rax, rcx");
+    t.c(MInst::Mov { rd: r8, rm: rdi }, "mov r8, rdi");
+    t.c(MInst::Mov { rd: rsi, rm: r15 }, "mov rsi, r15");
+    t.c(MInst::Mov { rd: r12, rm: r13 }, "mov r12, r13");
+    t.c(MInst::Mov { rd: rdx, rm: rdx }, "");
+
+    t.c(MInst::MovImm { sz: L, rd: rax, value: 0x1234_5678 }, "mov eax, 0x12345678");
+    t.c(MInst::MovImm { sz: L, rd: r9, value: 1 }, "mov r9d, 1");
+    t.c(MInst::MovImm { sz: L, rd: rcx, value: 0xffff_ffff_8000_0000 }, "mov ecx, 0x80000000");
+    t.c(MInst::MovImm { sz: L, rd: rdi, value: 0xffff_ffff }, "mov edi, 0xffffffff");
+    t.c(MInst::MovImm { sz: Q, rd: rdx, value: 0x7fff_ffff }, "mov edx, 0x7fffffff");
+    t.c(MInst::MovImm { sz: Q, rd: r15, value: 0xffff_ffff }, "mov r15d, 0xffffffff");
+    t.c(MInst::MovImm { sz: Q, rd: rbx, value: u64::MAX }, "mov rbx, -1");
+    t.c(MInst::MovImm { sz: Q, rd: r14, value: -0x8000_0000i64 as u64 }, "mov r14, -0x80000000");
+    t.c(MInst::MovImm { sz: Q, rd: rax, value: -2i64 as u64 }, "mov rax, -2");
+    t.c(MInst::MovImm { sz: Q, rd: rsi, value: 0x1_0000_0000 }, "movabs rsi, 0x100000000");
+    t.c(MInst::MovImm { sz: Q, rd: r10, value: 0x1234_5678_9abc_def0 }, "movabs r10, 0x123456789abcdef0");
+    t.c(MInst::MovImm { sz: Q, rd: rax, value: 1 << 63 }, "movabs rax, 0x8000000000000000");
+    t.c(MInst::MovImm { sz: Q, rd: rcx, value: 0xffff_ffff_7fff_ffff }, "movabs rcx, 0xffffffff7fffffff");
+    t.c(MInst::MovImm { sz: L, rd: rax, value: 0 }, "xor eax, eax");
+    t.c(MInst::MovImm { sz: Q, rd: r13, value: 0 }, "xor r13d, r13d");
+    t.c(MInst::MovImm { sz: Q, rd: rsi, value: 0 }, "xor esi, esi");
+    t.c(MInst::MovImm { sz: L, rd: rdi, value: 0x1_0000_0000 }, "xor edi, edi");
+    t.live(MInst::MovImm { sz: L, rd: rax, value: 0 }, "mov eax, 0");
+    t.live(MInst::MovImm { sz: Q, rd: r13, value: 0 }, "mov r13d, 0");
+    t.live(MInst::MovImm { sz: Q, rd: rdx, value: 7 }, "mov edx, 7");
+
+    // ---------------------------------------------------------------- Alu
+    let alu = |op, sz, flags, rd, rn, rm| MInst::Alu { op, sz, flags, rd, rn, rm };
+    t.c(alu(Add, Q, false, rax, rax, rcx), "add rax, rcx");
+    t.c(alu(Add, L, false, r8, r8, rdx), "add r8d, edx");
+    t.c(alu(Add, Q, false, rdx, rcx, rdx), "add rdx, rcx");
+    t.c(alu(Add, L, false, r9, rsi, r9), "add r9d, esi");
+    t.c(alu(Add, Q, false, rax, rcx, rdx), "lea rax, [rcx + rdx]");
+    t.c(alu(Add, L, false, r9, r10, rsi), "lea r9d, [r10 + rsi]");
+    t.c(alu(Add, Q, false, rdi, r13, rax), "lea rdi, [r13 + rax]");
+    t.c(alu(Add, Q, false, rdi, r12, rax), "lea rdi, [r12 + rax]");
+    t.c(alu(Add, Q, false, rdi, rax, r12), "lea rdi, [rax + r12]");
+    t.c(alu(Add, L, false, r14, rbx, r13), "lea r14d, [rbx + r13]");
+    t.c(alu(Add, Q, false, rcx, rcx, rcx), "add rcx, rcx");
+    t.c(alu(Add, Q, true, rax, rcx, rdx), "mov rax, rcx; add rax, rdx");
+    t.c(alu(Add, L, true, rax, rcx, rdx), "mov eax, ecx; add eax, edx");
+    t.c(alu(Add, Q, true, r10, r10, r15), "add r10, r15");
+    t.c(alu(Add, L, true, rdx, rcx, rdx), "add edx, ecx");
+    t.c(alu(Add, W, true, rsi, rdi, r8), "mov esi, edi; add si, r8w");
+    t.c(alu(Add, W, true, rcx, rcx, rdx), "add cx, dx");
+    t.c(alu(Add, B, true, rsi, rdi, rdx), "mov esi, edi; add sil, dl");
+    t.c(alu(Add, B, true, rsi, rsi, rdi), "add sil, dil");
+    t.c(alu(Add, B, true, rax, rax, rbx), "add al, bl");
+    t.c(alu(Add, B, true, rdx, rcx, rdx), "add dl, cl");
+    t.c(alu(Add, B, true, rcx, rcx, rsi), "add cl, sil");
+    t.c(alu(Add, B, true, rdi, rdi, r9), "add dil, r9b");
+    t.c(alu(Sub, Q, false, rax, rax, rcx), "sub rax, rcx");
+    t.c(alu(Sub, L, false, rbx, r14, r15), "mov ebx, r14d; sub ebx, r15d");
+    t.c(alu(Sub, Q, false, rsi, rdi, r8), "mov rsi, rdi; sub rsi, r8");
+    t.c(alu(Sub, Q, false, rdx, rcx, rdx), "neg rdx; add rdx, rcx");
+    t.c(alu(Sub, L, false, r8, r9, r8), "neg r8d; add r8d, r9d");
+    t.c(alu(Sub, Q, true, rdx, rcx, rdx), "mov r11, rcx; sub r11, rdx; mov rdx, r11");
+    t.c(alu(Sub, L, true, rdx, rcx, rdx), "mov r11d, ecx; sub r11d, edx; mov rdx, r11");
+    t.c(alu(Sub, B, true, rdx, rsi, rdx), "mov r11d, esi; sub r11b, dl; mov rdx, r11");
+    t.c(alu(Sub, W, true, r9, rax, r9), "mov r11d, eax; sub r11w, r9w; mov r9, r11");
+    t.c(alu(Sub, Q, true, rax, rcx, rdx), "mov rax, rcx; sub rax, rdx");
+    t.c(alu(Sub, W, true, rax, rax, rcx), "sub ax, cx");
+    t.c(alu(Sub, B, true, r9, r9, rsi), "sub r9b, sil");
+    t.c(alu(Sub, B, true, rbx, rdi, rax), "mov ebx, edi; sub bl, al");
+    t.c(alu(And, Q, false, rax, rcx, rdx), "mov rax, rcx; and rax, rdx");
+    t.c(alu(And, L, false, rcx, rcx, r12), "and ecx, r12d");
+    t.c(alu(And, Q, false, r13, rax, r13), "and r13, rax");
+    t.c(alu(Or, Q, false, r10, rdi, r10), "or r10, rdi");
+    t.c(alu(Or, L, false, rax, rbx, rcx), "mov eax, ebx; or eax, ecx");
+    t.c(alu(Or, Q, false, rsi, rsi, r14), "or rsi, r14");
+    t.c(alu(Xor, Q, false, rsi, rsi, rsi), "xor rsi, rsi");
+    t.c(alu(Xor, L, false, rdx, rax, r8), "mov edx, eax; xor edx, r8d");
+    t.c(alu(Xor, L, false, r15, r15, rbx), "xor r15d, ebx");
+    t.c(alu(Imul, Q, false, rax, rax, rcx), "imul rax, rcx");
+    t.c(alu(Imul, L, false, r8, r9, r10), "mov r8d, r9d; imul r8d, r10d");
+    t.c(alu(Imul, Q, false, rdx, rcx, rdx), "imul rdx, rcx");
+    t.c(alu(Imul, L, false, rsi, rsi, r12), "imul esi, r12d");
+    t.c(alu(Imul, Q, true, rdi, rsi, rdx), "mov rdi, rsi; imul rdi, rdx");
+    t.c(alu(Imul, L, true, rax, rax, r15), "imul eax, r15d");
+    t.c(alu(Imul, Q, true, r13, rbx, r13), "imul r13, rbx");
+
+    // ------------------------------------------------------------- AluImm
+    let alui = |op, sz, flags, rd, rn, imm| MInst::AluImm { op, sz, flags, rd, rn, imm };
+    t.c(alui(Add, Q, false, rcx, rcx, 8), "add rcx, 8");
+    t.c(alui(Add, Q, false, rcx, rcx, 1000), "add rcx, 1000");
+    t.c(alui(Add, L, false, r8, r8, -1), "add r8d, -1");
+    t.c(alui(Add, L, false, rdx, rdx, 127), "add edx, 127");
+    t.c(alui(Add, L, false, rdx, rdx, 128), "add edx, 128");
+    t.c(alui(Add, Q, false, r12, r12, -129), "add r12, -129");
+    t.c(alui(Add, Q, false, rax, rcx, 16), "lea rax, [rcx + 16]");
+    t.c(alui(Add, L, false, rax, r12, -4), "lea eax, [r12 - 4]");
+    t.c(alui(Add, Q, false, rdx, r13, 0), "lea rdx, [r13]");
+    t.c(alui(Add, Q, false, rsi, rdi, 0x12345), "lea rsi, [rdi + 0x12345]");
+    t.c(alui(Add, L, false, r9, rbx, -0x1000), "lea r9d, [rbx - 0x1000]");
+    t.c(alui(Add, Q, true, rax, rcx, 16), "mov rax, rcx; add rax, 16");
+    t.c(alui(Add, L, true, rdx, rdx, 200), "add edx, 200");
+    t.c(alui(Add, L, true, r8, rsi, 1), "mov r8d, esi; add r8d, 1");
+    t.c(alui(Add, W, true, rcx, rcx, 1000), "add cx, 1000");
+    t.c(alui(Add, W, true, rcx, rcx, 5), "add cx, 5");
+    t.c(alui(Add, W, true, r10, rdx, -300), "mov r10d, edx; add r10w, -300");
+    t.c(alui(Add, B, true, rcx, rcx, 5), "add cl, 5");
+    t.c(alui(Add, B, true, rdi, rsi, -1), "mov edi, esi; add dil, -1");
+    t.c(alui(Add, B, true, rsi, rsi, 100), "add sil, 100");
+    t.c(alui(Add, B, true, r14, r14, 1), "add r14b, 1");
+    t.c(alui(Sub, Q, false, rbx, rbx, 128), "sub rbx, 128");
+    t.c(alui(Sub, Q, false, rbx, rbx, -128), "sub rbx, -128");
+    t.c(alui(Sub, L, false, r9, rdi, 1), "mov r9d, edi; sub r9d, 1");
+    t.c(alui(Sub, Q, true, rdx, rsi, 0x10000), "mov rdx, rsi; sub rdx, 0x10000");
+    t.c(alui(Sub, W, true, rdx, rdx, 300), "sub dx, 300");
+    t.c(alui(Sub, B, true, r8, r8, 1), "sub r8b, 1");
+    t.c(alui(Sub, B, true, rdi, rdi, 0x7f), "sub dil, 0x7f");
+    t.c(alui(And, L, false, rcx, rcx, 0xff), "and ecx, 0xff");
+    t.c(alui(And, Q, false, rdx, rsi, -16), "mov rdx, rsi; and rdx, -16");
+    t.c(alui(And, Q, false, r15, r15, 0x7fff_ffff), "and r15, 0x7fffffff");
+    t.c(alui(Or, L, false, rdi, rdi, 1), "or edi, 1");
+    t.c(alui(Or, Q, false, r12, r12, 0x10000), "or r12, 0x10000");
+    t.c(alui(Or, L, false, rbx, rax, 0x80), "mov ebx, eax; or ebx, 0x80");
+    t.c(alui(Xor, L, false, rbx, rbx, -1), "xor ebx, -1");
+    t.c(alui(Xor, Q, false, r15, rcx, 0x7fff_ffff), "mov r15, rcx; xor r15, 0x7fffffff");
+    t.c(alui(Xor, Q, false, rsi, rsi, -0x8000_0000), "xor rsi, -0x80000000");
+    t.c(alui(Imul, Q, false, rax, rcx, 10), "imul rax, rcx, 10");
+    t.c(alui(Imul, L, false, r8, r8, 1000), "imul r8d, r8d, 1000");
+    t.c(alui(Imul, L, false, rdx, r9, -3), "imul edx, r9d, -3");
+    t.c(alui(Imul, Q, false, rsi, rsi, 0x1234_5678), "imul rsi, rsi, 0x12345678");
+    t.c(alui(Imul, Q, false, r13, rdi, -129), "imul r13, rdi, -129");
+    // imm8 forms on the accumulator are the shortest for the assembler too.
+    t.c(alui(Add, Q, false, rax, rax, 8), "add rax, 8");
+    t.c(alui(Xor, L, false, rax, rax, 31), "xor eax, 31");
+
+    // ------------------------------------------------------------- AluMem
+    let alum = |op, sz, rd, rn, mem| MInst::AluMem { op, sz, rd, rn, mem };
+    t.c(alum(Add, Q, rax, rax, mb(rcx, 0)), "add rax, qword ptr [rcx]");
+    t.c(alum(Add, L, rdx, rsi, mb(rdi, 8)), "mov edx, esi; add edx, dword ptr [rdi + 8]");
+    t.c(alum(Add, Q, rax, rax, mb(rax, 0)), "add rax, qword ptr [rax]");
+    t.c(alum(Add, W, rcx, rcx, mb(rdx, 0)), "add cx, word ptr [rdx]");
+    t.c(alum(Add, B, rsi, rsi, mb(rdx, 0)), "add sil, byte ptr [rdx]");
+    t.c(alum(Add, B, rbx, rbx, mb(r9, 3)), "add bl, byte ptr [r9 + 3]");
+    t.c(alum(Sub, Q, r8, r8, mb(rsp, 16)), "sub r8, qword ptr [rsp + 16]");
+    t.c(alum(Sub, L, r10, rax, mx(rbx, rcx, 2, 0)), "mov r10d, eax; sub r10d, dword ptr [rbx + rcx*4]");
+    t.c(alum(And, L, rcx, rcx, mb(r12, 0)), "and ecx, dword ptr [r12]");
+    t.c(alum(And, Q, r14, r14, mx(r13, rax, 3, 0x200)), "and r14, qword ptr [r13 + rax*8 + 0x200]");
+    t.c(
+        alum(Or, Q, rax, rdx, mx(rax, rcx, 3, 0)),
+        "mov r11, rdx; or r11, qword ptr [rax + rcx*8]; mov rax, r11",
+    );
+    t.c(
+        alum(Xor, L, rcx, rdx, mx(rax, rcx, 2, 4)),
+        "mov r11d, edx; xor r11d, dword ptr [rax + rcx*4 + 4]; mov rcx, r11",
+    );
+    t.c(alum(Sub, Q, rdi, rsi, mb(rdi, -8)), "mov r11, rsi; sub r11, qword ptr [rdi - 8]; mov rdi, r11");
+    t.c(alum(Xor, Q, rbx, rbx, mb(rbp, -24)), "xor rbx, qword ptr [rbp - 24]");
+    t.c(alum(Imul, Q, rsi, rsi, mb(r13, 0)), "imul rsi, qword ptr [r13]");
+    t.c(alum(Imul, L, rax, rax, mb(rbp, -8)), "imul eax, dword ptr [rbp - 8]");
+    t.c(alum(Imul, L, r9, rdx, mx(rdi, r10, 1, 0)), "mov r9d, edx; imul r9d, dword ptr [rdi + r10*2]");
+
+    // ------------------------------------------------- Cmp / Test families
+    let cmp = |sz, rn, rm| MInst::Cmp { sz, rn, rm };
+    t.c(cmp(Q, rax, rcx), "cmp rax, rcx");
+    t.c(cmp(Q, r12, r13), "cmp r12, r13");
+    t.c(cmp(L, r8, rdx), "cmp r8d, edx");
+    t.c(cmp(L, rsi, rdi), "cmp esi, edi");
+    t.c(cmp(W, rsi, r9), "cmp si, r9w");
+    t.c(cmp(W, rax, rbx), "cmp ax, bx");
+    t.c(cmp(B, rsi, rdi), "cmp sil, dil");
+    t.c(cmp(B, rax, rbx), "cmp al, bl");
+    t.c(cmp(B, rcx, r10), "cmp cl, r10b");
+    t.c(cmp(B, rdx, rsi), "cmp dl, sil");
+    t.c(cmp(B, rdi, rax), "cmp dil, al");
+    // spl / bpl need the REX prefix as well (never allocated, encodable).
+    t.c(cmp(B, rbp, rcx), "cmp bpl, cl");
+    t.c(cmp(B, rdx, rsp), "cmp dl, spl");
+
+    let cmpi = |sz, rn, imm| MInst::CmpImm { sz, rn, imm };
+    t.c(cmpi(Q, rcx, 5), "cmp rcx, 5");
+    t.c(cmpi(Q, rdx, 1000), "cmp rdx, 1000");
+    t.c(cmpi(Q, r13, -0x8000_0000), "cmp r13, -0x80000000");
+    t.c(cmpi(L, r9, -1), "cmp r9d, -1");
+    t.c(cmpi(L, rbx, 0x12345), "cmp ebx, 0x12345");
+    t.c(cmpi(W, rcx, 5), "cmp cx, 5");
+    t.c(cmpi(W, rdx, 1000), "cmp dx, 1000");
+    t.c(cmpi(W, r8, -2), "cmp r8w, -2");
+    t.c(cmpi(B, rcx, 5), "cmp cl, 5");
+    t.c(cmpi(B, rsi, -1), "cmp sil, -1");
+    t.c(cmpi(B, r8, 0x7f), "cmp r8b, 0x7f");
+    t.c(cmpi(B, rdi, 1), "cmp dil, 1");
+    t.c(cmpi(Q, rax, 1), "cmp rax, 1");
+    t.c(cmpi(Q, rax, 0), "test rax, rax");
+    t.c(cmpi(L, r10, 0), "test r10d, r10d");
+    t.c(cmpi(W, rcx, 0), "test cx, cx");
+    t.c(cmpi(B, rdi, 0), "test dil, dil");
+    t.c(cmpi(B, rdx, 0), "test dl, dl");
+    t.c(cmpi(B, r15, 0), "test r15b, r15b");
+
+    let cmpmi = |sz, mem, imm| MInst::CmpMemImm { sz, mem, imm };
+    t.c(cmpmi(B, mb(rax, 0), 32), "cmp byte ptr [rax], 32");
+    t.c(cmpmi(B, mb(rbp, 0x7f), -1), "cmp byte ptr [rbp + 0x7f], -1");
+    t.c(cmpmi(W, mb(r13, 0), 7), "cmp word ptr [r13], 7");
+    t.c(cmpmi(W, mb(rdi, -2), 0x1234), "cmp word ptr [rdi - 2], 0x1234");
+    t.c(cmpmi(L, mx(rcx, rdx, 2, 0), 1000), "cmp dword ptr [rcx + rdx*4], 1000");
+    t.c(cmpmi(L, mb(rsi, 4), 0), "cmp dword ptr [rsi + 4], 0");
+    t.c(cmpmi(Q, mb(rsp, 8), 1), "cmp qword ptr [rsp + 8], 1");
+    t.c(cmpmi(Q, mx(r12, r14, 3, -0x100), -1), "cmp qword ptr [r12 + r14*8 - 0x100], -1");
+    t.c(cmpmi(Q, mb(r8, 0), 0x1234_5678), "cmp qword ptr [r8], 0x12345678");
+
+    let cmpm = |sz, rn, mem| MInst::CmpMem { sz, rn, mem };
+    t.c(cmpm(Q, rax, mb(rcx, 0)), "cmp rax, qword ptr [rcx]");
+    t.c(cmpm(Q, r15, mb(rsp, 0)), "cmp r15, qword ptr [rsp]");
+    t.c(cmpm(L, r8, mb(rdx, 4)), "cmp r8d, dword ptr [rdx + 4]");
+    t.c(cmpm(W, rcx, mx(rsi, rdi, 1, 0)), "cmp cx, word ptr [rsi + rdi*2]");
+    t.c(cmpm(B, rsi, mb(rdi, 0)), "cmp sil, byte ptr [rdi]");
+    t.c(cmpm(B, rdx, mb(r9, -1)), "cmp dl, byte ptr [r9 - 1]");
+    t.c(cmpm(B, rdi, mx(r13, rax, 0, 0)), "cmp dil, byte ptr [r13 + rax]");
+
+    let test = |sz, rn, rm| MInst::Test { sz, rn, rm };
+    t.c(test(Q, rax, rcx), "test rax, rcx");
+    t.c(test(Q, r14, r14), "test r14, r14");
+    t.c(test(L, rdx, r8), "test edx, r8d");
+    t.c(test(W, r9, rcx), "test r9w, cx");
+    t.c(test(B, rsi, rdx), "test sil, dl");
+    t.c(test(B, rcx, rdi), "test cl, dil");
+    t.c(test(B, rax, rax), "test al, al");
+    t.c(test(B, rbx, r12), "test bl, r12b");
+
+    let testi = |sz, rn, imm| MInst::TestImm { sz, rn, imm };
+    t.c(testi(Q, rcx, 0x100), "test rcx, 0x100");
+    t.c(testi(Q, r12, -2), "test r12, -2");
+    t.c(testi(L, rdx, 1), "test edx, 1");
+    t.c(testi(L, r8, i32::MIN), "test r8d, 0x80000000");
+    t.c(testi(W, rcx, 0x8000), "test cx, 0x8000");
+    t.c(testi(W, r10, 1), "test r10w, 1");
+    t.c(testi(B, rcx, 1), "test cl, 1");
+    t.c(testi(B, rsi, 0x80), "test sil, 0x80");
+    t.c(testi(B, r9, 0xf), "test r9b, 0xf");
+    t.c(testi(B, rdi, 0x40), "test dil, 0x40");
+
+    // ----------------------------------------------------- Un / Shift
+    let un = |op, sz, rd, rn| MInst::Un { op, sz, rd, rn };
+    t.c(un(UnOp::Neg, Q, rax, rax), "neg rax");
+    t.c(un(UnOp::Neg, L, r8, rcx), "mov r8d, ecx; neg r8d");
+    t.c(un(UnOp::Neg, L, rsi, rsi), "neg esi");
+    t.c(un(UnOp::Not, Q, rdx, rsi), "mov rdx, rsi; not rdx");
+    t.c(un(UnOp::Not, L, r12, r12), "not r12d");
+    t.c(un(UnOp::Not, Q, r9, r9), "not r9");
+    t.c(un(UnOp::Bswap, L, rcx, rcx), "bswap ecx");
+    t.c(un(UnOp::Bswap, Q, r9, rax), "mov r9, rax; bswap r9");
+    t.c(un(UnOp::Bswap, Q, rdi, rdi), "bswap rdi");
+    t.c(un(UnOp::Bswap, L, r15, r15), "bswap r15d");
+    t.c(un(UnOp::Bswap, L, rax, r10), "mov eax, r10d; bswap eax");
+
+    let sh = |op, sz, rd, rn| MInst::Shift { op, sz, rd, rn };
+    t.c(sh(ShOp::Shl, Q, rax, rax), "shl rax, cl");
+    t.c(sh(ShOp::Shl, L, r9, r9), "shl r9d, cl");
+    t.c(sh(ShOp::Shr, L, rdx, rsi), "mov edx, esi; shr edx, cl");
+    t.c(sh(ShOp::Shr, Q, rbx, rbx), "shr rbx, cl");
+    t.c(sh(ShOp::Sar, Q, r8, r8), "sar r8, cl");
+    t.c(sh(ShOp::Sar, L, rdi, rdi), "sar edi, cl");
+    t.c(sh(ShOp::Rol, L, rbx, rbx), "rol ebx, cl");
+    t.c(sh(ShOp::Rol, Q, r13, rax), "mov r13, rax; rol r13, cl");
+    t.c(sh(ShOp::Ror, Q, rdi, r9), "mov rdi, r9; ror rdi, cl");
+    t.c(sh(ShOp::Ror, L, rsi, rsi), "ror esi, cl");
+    // The count register is also the destination.
+    t.c(sh(ShOp::Shl, Q, rcx, rdx), "mov r11, rdx; shl r11, cl; mov rcx, r11");
+    t.c(sh(ShOp::Shr, L, rcx, rax), "mov r11d, eax; shr r11d, cl; mov rcx, r11");
+    t.c(sh(ShOp::Sar, Q, rcx, rcx), "sar rcx, cl");
+    t.c(sh(ShOp::Shl, L, rax, rcx), "mov eax, ecx; shl eax, cl");
+    t.c(sh(ShOp::Rol, B, rsi, rsi), "rol sil, cl");
+    t.c(sh(ShOp::Ror, W, rdx, rdx), "ror dx, cl");
+    t.c(sh(ShOp::Shl, B, rax, rax), "shl al, cl");
+    t.c(sh(ShOp::Shr, B, rdi, rdx), "mov edi, edx; shr dil, cl");
+    t.c(sh(ShOp::Sar, W, r10, r10), "sar r10w, cl");
+    t.c(sh(ShOp::Rol, B, r8, r8), "rol r8b, cl");
+
+    let shi = |op, sz, rd, rn, amt| MInst::ShiftImm { op, sz, rd, rn, amt };
+    t.c(shi(ShOp::Shl, Q, rax, rax, 4), "shl rax, 4");
+    t.c(shi(ShOp::Shl, L, rdx, rdx, 31), "shl edx, 31");
+    t.c(shi(ShOp::Shl, Q, rax, rcx, 4), "mov rax, rcx; shl rax, 4");
+    t.c(shi(ShOp::Shl, L, r8, rdi, 16), "mov r8d, edi; shl r8d, 16");
+    t.c(shi(ShOp::Shl, Q, rsi, rsi, 3), "shl rsi, 3");
+    t.c(shi(ShOp::Shr, Q, r8, r8, 63), "shr r8, 63");
+    t.c(shi(ShOp::Shr, L, rcx, rsi, 3), "mov ecx, esi; shr ecx, 3");
+    t.c(shi(ShOp::Sar, Q, rdi, rdi, 2), "sar rdi, 2");
+    t.c(shi(ShOp::Sar, L, r10, rax, 7), "mov r10d, eax; sar r10d, 7");
+    t.c(shi(ShOp::Rol, L, rbx, rbx, 5), "rol ebx, 5");
+    t.c(shi(ShOp::Rol, Q, r14, r14, 17), "rol r14, 17");
+    t.c(shi(ShOp::Ror, Q, rsi, rcx, 13), "mov rsi, rcx; ror rsi, 13");
+    t.c(shi(ShOp::Ror, L, r9, r9, 30), "ror r9d, 30");
+    t.c(shi(ShOp::Rol, W, rcx, rcx, 8), "rol cx, 8");
+    t.c(shi(ShOp::Ror, W, r9, r9, 3), "ror r9w, 3");
+    t.c(shi(ShOp::Rol, W, rdx, rax, 4), "mov edx, eax; rol dx, 4");
+    t.c(shi(ShOp::Rol, B, rsi, rsi, 3), "rol sil, 3");
+    t.c(shi(ShOp::Ror, B, rdx, rdx, 7), "ror dl, 7");
+    t.c(shi(ShOp::Rol, B, r8, r8, 2), "rol r8b, 2");
+    t.c(shi(ShOp::Ror, B, rdi, rbx, 5), "mov edi, ebx; ror dil, 5");
+    t.c(shi(ShOp::Shl, W, rax, rax, 4), "shl ax, 4");
+    t.c(shi(ShOp::Shr, B, rdi, rdi, 2), "shr dil, 2");
+    t.c(shi(ShOp::Sar, W, r12, r12, 15), "sar r12w, 15");
+    t.c(shi(ShOp::Shl, B, rcx, rdx, 2), "mov ecx, edx; shl cl, 2");
+    // Left shifts by 1..=3 into another register are an index-only `lea`.
+    t.c(shi(ShOp::Shl, Q, rax, rcx, 1), "lea rax, [rcx*2]");
+    t.c(shi(ShOp::Shl, L, rdx, r8, 2), "lea edx, [r8*4]");
+    t.c(shi(ShOp::Shl, Q, r9, rdi, 3), "lea r9, [rdi*8]");
+    t.c(shi(ShOp::Shl, Q, rsi, r13, 3), "lea rsi, [r13*8]");
+    t.c(shi(ShOp::Shl, L, rax, r12, 1), "lea eax, [r12*2]");
+    t.c(shi(ShOp::Shl, L, r15, rbx, 2), "lea r15d, [rbx*4]");
+
+    // ---------------------------------------------------------------- Lea
+    for (k, &(mem, text)) in ams.iter().enumerate() {
+        let rd = gp(k + 3);
+        t.c(MInst::Lea { sz: Q, rd, mem }, format!("lea {}, {text}", q(rd)));
+        let rd = gp(k + 8);
+        t.c(MInst::Lea { sz: L, rd, mem }, format!("lea {}, {text}", d(rd)));
+    }
+
+    // ---------------------------------------------------------------- Ext
+    let ext = |signed, from, to, rd, rn| MInst::Ext { signed, from, to, rd, rn };
+    t.c(ext(false, B, L, rax, rcx), "movzx eax, cl");
+    t.c(ext(false, B, L, rdx, rsi), "movzx edx, sil");
+    t.c(ext(false, B, Q, r8, rdi), "movzx r8d, dil");
+    t.c(ext(false, B, L, rcx, r9), "movzx ecx, r9b");
+    t.c(ext(false, B, W, rbx, rbx), "movzx ebx, bl");
+    t.c(ext(false, W, L, rax, rcx), "movzx eax, cx");
+    t.c(ext(false, W, Q, r10, rbx), "movzx r10d, bx");
+    t.c(ext(false, W, L, rsi, r14), "movzx esi, r14w");
+    t.c(ext(true, B, L, rax, rcx), "movsx eax, cl");
+    t.c(ext(true, B, Q, rdx, rsi), "movsx rdx, sil");
+    t.c(ext(true, B, L, r9, rdi), "movsx r9d, dil");
+    t.c(ext(true, B, W, rbx, rax), "movsx ebx, al");
+    t.c(ext(true, B, Q, r15, r8), "movsx r15, r8b");
+    t.c(ext(true, W, L, rax, rdx), "movsx eax, dx");
+    t.c(ext(true, W, Q, r12, r13), "movsx r12, r13w");
+    t.c(ext(true, W, Q, rcx, rcx), "movsx rcx, cx");
+    t.c(ext(true, L, Q, rax, rcx), "movsxd rax, ecx");
+    t.c(ext(true, L, Q, r14, r8), "movsxd r14, r8d");
+    t.c(ext(true, L, Q, rdi, rdi), "movsxd rdi, edi");
+
+    // ------------------------------------------------- Load / Store
+    let loads: [(LoadOp, fn(usize) -> String); 12] = [
+        (LoadOp::U8, |k| format!("movzx {}, byte ptr", N32[k])),
+        (LoadOp::U16, |k| format!("movzx {}, word ptr", N32[k])),
+        (LoadOp::U32, |k| format!("mov {}, dword ptr", N32[k])),
+        (LoadOp::S8L, |k| format!("movsx {}, byte ptr", N32[k])),
+        (LoadOp::S8Q, |k| format!("movsx {}, byte ptr", N64[k])),
+        (LoadOp::S16L, |k| format!("movsx {}, word ptr", N32[k])),
+        (LoadOp::S16Q, |k| format!("movsx {}, word ptr", N64[k])),
+        (LoadOp::S32Q, |k| format!("movsxd {}, dword ptr", N64[k])),
+        (LoadOp::Q64, |k| format!("mov {}, qword ptr", N64[k])),
+        (LoadOp::F32, |k| format!("movss xmm{k}, dword ptr")),
+        (LoadOp::F64, |k| format!("movsd xmm{k}, qword ptr")),
+        (LoadOp::V128, |k| format!("movups xmm{k}, xmmword ptr")),
+    ];
+    for (i, &(op, head)) in loads.iter().enumerate() {
+        let fp = matches!(op, LoadOp::F32 | LoadOp::F64 | LoadOp::V128);
+        for (k, &(mem, text)) in ams.iter().enumerate() {
+            let rd = if fp { xm(i + 2 * k) } else { gp(i + k) };
+            t.c(MInst::Load { op, rd, mem }, format!("{} {text}", head(hwn(rd))));
+        }
+    }
+    let stores: [(StoreOp, fn(usize) -> String); 7] = [
+        (StoreOp::B8, |k| format!("byte ptr {{}}, {}", N8[k])),
+        (StoreOp::W16, |k| format!("word ptr {{}}, {}", N16[k])),
+        (StoreOp::L32, |k| format!("dword ptr {{}}, {}", N32[k])),
+        (StoreOp::Q64, |k| format!("qword ptr {{}}, {}", N64[k])),
+        (StoreOp::F32, |k| format!("dword ptr {{}}, xmm{k}")),
+        (StoreOp::F64, |k| format!("qword ptr {{}}, xmm{k}")),
+        (StoreOp::V128, |k| format!("xmmword ptr {{}}, xmm{k}")),
+    ];
+    for (i, &(op, tail)) in stores.iter().enumerate() {
+        let mnem = match op {
+            StoreOp::F32 => "movss",
+            StoreOp::F64 => "movsd",
+            StoreOp::V128 => "movups",
+            _ => "mov",
+        };
+        for (k, &(mem, text)) in ams.iter().enumerate() {
+            let rs = if mnem == "mov" { gp(2 * i + k) } else { xm(i + 3 * k) };
+            t.c(MInst::Store { op, rs, mem }, format!("{mnem} {}", tail(hwn(rs)).replace("{}", text)));
+        }
+    }
+    // Byte stores of sil / dil (REX) and of the legacy byte registers.
+    t.c(MInst::Store { op: StoreOp::B8, rs: rsi, mem: mb(rax, 0) }, "mov byte ptr [rax], sil");
+    t.c(MInst::Store { op: StoreOp::B8, rs: rdi, mem: mb(rdx, 1) }, "mov byte ptr [rdx + 1], dil");
+    t.c(MInst::Store { op: StoreOp::B8, rs: rbx, mem: mb(rdi, 0) }, "mov byte ptr [rdi], bl");
+    t.c(MInst::Store { op: StoreOp::B8, rs: rdx, mem: mx(rsi, rdi, 0, 0) }, "mov byte ptr [rsi + rdi], dl");
+
+    let sti = |sz, imm, mem| MInst::StoreImm { sz, imm, mem };
+    t.c(sti(B, 0x7f, mb(rax, 0)), "mov byte ptr [rax], 0x7f");
+    t.c(sti(B, -1, mb(rsp, 3)), "mov byte ptr [rsp + 3], -1");
+    t.c(sti(B, 0, mx(r8, r9, 0, 0)), "mov byte ptr [r8 + r9], 0");
+    t.c(sti(W, 0x1234, mb(rcx, 2)), "mov word ptr [rcx + 2], 0x1234");
+    t.c(sti(W, -1, mb(r13, 0)), "mov word ptr [r13], -1");
+    t.c(sti(W, 1, mx(rax, rbx, 1, 0x100)), "mov word ptr [rax + rbx*2 + 0x100], 1");
+    t.c(sti(L, 0x1234_5678, mx(rdx, rsi, 2, 0)), "mov dword ptr [rdx + rsi*4], 0x12345678");
+    t.c(sti(L, 0, mb(r12, 0)), "mov dword ptr [r12], 0");
+    t.c(sti(L, -1, mb(rbp, -4)), "mov dword ptr [rbp - 4], -1");
+    t.c(sti(Q, -1, mb(rdi, -8)), "mov qword ptr [rdi - 8], -1");
+    t.c(sti(Q, 0x7fff_ffff, mx(rbp, rax, 3, 16)), "mov qword ptr [rbp + rax*8 + 16], 0x7fffffff");
+    t.c(sti(Q, 0, mb(r15, 0x200)), "mov qword ptr [r15 + 0x200], 0");
+
+    // ------------------------------------------------------ Setcc / Cmov
+    for (k, &(cc, s)) in CC.iter().enumerate() {
+        let rd = gp(k);
+        t.c(MInst::Setcc { cc, rd }, format!("set{s} {0}; movzx {1}, {0}", b(rd), d(rd)));
+    }
+    for rd in [rax, rsi, r9, rbx, rdi] {
+        let (lo, e) = (b(rd), d(rd));
+        t.c(MInst::Setcc { cc: Cc::FEq, rd }, format!("setnp r11b; sete {lo}; and {lo}, r11b; movzx {e}, {lo}"));
+        t.c(MInst::Setcc { cc: Cc::FNe, rd }, format!("setp r11b; setne {lo}; or {lo}, r11b; movzx {e}, {lo}"));
+    }
+
+    for (k, &(cc, s)) in CC.iter().enumerate() {
+        let sz = if k % 2 == 0 { Q } else { L };
+        let inv = CC[k ^ 1].1;
+        let (rd, rn_, rm) = (gp(k), gp(k + 4), gp(k + 9));
+        // rd = cc ? rn : rm
+        t.c(
+            MInst::Cmov { sz, cc, rd, rn: rn_, rm },
+            format!("mov {}, {}; cmov{s} {}, {}", q(rd), q(rm), rn(rd, sz), rn(rn_, sz)),
+        );
+        t.c(MInst::Cmov { sz, cc, rd, rn: rd, rm }, format!("cmov{inv} {}, {}", rn(rd, sz), rn(rm, sz)));
+        t.c(MInst::Cmov { sz, cc, rd, rn: rn_, rm: rd }, format!("cmov{s} {}, {}", rn(rd, sz), rn(rn_, sz)));
+    }
+    let cmov = |sz, cc, rd, rn, rm| MInst::Cmov { sz, cc, rd, rn, rm };
+    t.c(cmov(Q, Cc::E, rax, rcx, rcx), "mov rax, rcx");
+    t.c(cmov(L, Cc::L, rdx, rdx, rdx), "");
+    // Narrow selects are done on the 32-bit registers.
+    t.c(cmov(B, Cc::A, rsi, rsi, rdi), "cmovbe esi, edi");
+    t.c(cmov(W, Cc::G, rax, rdx, r8), "mov rax, r8; cmovg eax, edx");
+    // FNe = ne || p: rd = (ne || p) ? rn : rm.
+    t.c(cmov(Q, Cc::FNe, rax, rcx, rdx), "mov rax, rdx; cmovne rax, rcx; cmovp rax, rcx");
+    t.c(cmov(L, Cc::FNe, r8, rsi, r8), "cmovne r8d, esi; cmovp r8d, esi");
+    t.c(cmov(Q, Cc::FNe, rbx, rbx, r12), "mov r11, r12; cmovne r11, rbx; cmovp r11, rbx; mov rbx, r11");
+    // FEq = !FNe: rd = (ne || p) ? rm : rn.
+    t.c(cmov(L, Cc::FEq, rax, rcx, rdx), "mov rax, rcx; cmovne eax, edx; cmovp eax, edx");
+    t.c(cmov(Q, Cc::FEq, rdi, rdi, r9), "cmovne rdi, r9; cmovp rdi, r9");
+    t.c(cmov(Q, Cc::FEq, r10, rsi, r10), "mov r11, rsi; cmovne r11, r10; cmovp r11, r10; mov r10, r11");
+    t.c(cmov(Q, Cc::FEq, r14, r15, r15), "mov r14, r15");
+
+    // -------------------------------------------------------------- FCmov
+    for (k, &(cc, s)) in CC.iter().enumerate() {
+        let inv = CC[k ^ 1].1;
+        let (rd, rn_, rm) = (xm(k), xm(k + 5), xm(k + 9));
+        let (dn, nn, mn) = (xn(rd), xn(rn_), xn(rm));
+        t.c(MInst::FCmov { cc, rd, rn: rd, rm }, format!("j{s} L@d; movaps {dn}, {mn}; L@d:"));
+        t.c(
+            MInst::FCmov { cc, rd, rn: rn_, rm },
+            format!("movaps {dn}, {mn}; j{inv} L@d; movaps {dn}, {nn}; L@d:"),
+        );
+        t.c(MInst::FCmov { cc, rd, rn: rn_, rm: rd }, format!("j{inv} L@d; movaps {dn}, {nn}; L@d:"));
+    }
+    let fcmov = |cc, rd, rn, rm| MInst::FCmov { cc, rd, rn, rm };
+    t.c(fcmov(Cc::FNe, x(0), x(0), x(1)), "jne L@d; jp L@d; movaps xmm0, xmm1; L@d:");
+    t.c(fcmov(Cc::FEq, x(9), x(9), x(2)), "jne L@o; jnp L@d; L@o:; movaps xmm9, xmm2; L@d:");
+    // Keep rm unless the condition holds: skip the move on the inverse.
+    t.c(
+        fcmov(Cc::FNe, x(3), x(4), x(5)),
+        "movaps xmm3, xmm5; jne L@o; jnp L@d; L@o:; movaps xmm3, xmm4; L@d:",
+    );
+    t.c(fcmov(Cc::FEq, x(3), x(12), x(5)), "movaps xmm3, xmm5; jne L@d; jp L@d; movaps xmm3, xmm12; L@d:");
+    t.c(fcmov(Cc::FEq, x(6), x(7), x(6)), "jne L@d; jp L@d; movaps xmm6, xmm7; L@d:");
+    t.c(fcmov(Cc::FNe, x(6), x(7), x(6)), "jne L@o; jnp L@d; L@o:; movaps xmm6, xmm7; L@d:");
+
+    // ------------------------------------------- Cqo / Div / Mul1 / Bit
+    t.c(MInst::Cqo { sz: Q }, "cqo");
+    t.c(MInst::Cqo { sz: L }, "cdq");
+    t.c(MInst::Div { signed: true, sz: Q, rm: rcx }, "idiv rcx");
+    t.c(MInst::Div { signed: false, sz: L, rm: r8 }, "div r8d");
+    t.c(MInst::Div { signed: true, sz: L, rm: rsi }, "idiv esi");
+    t.c(MInst::Div { signed: false, sz: Q, rm: r12 }, "div r12");
+    t.c(MInst::Div { signed: false, sz: Q, rm: rbx }, "div rbx");
+    t.c(MInst::Mul1 { signed: true, sz: Q, rm: rcx }, "imul rcx");
+    t.c(MInst::Mul1 { signed: false, sz: L, rm: r9 }, "mul r9d");
+    t.c(MInst::Mul1 { signed: false, sz: Q, rm: rdi }, "mul rdi");
+    t.c(MInst::Mul1 { signed: true, sz: L, rm: rbx }, "imul ebx");
+    t.c(MInst::Mul1 { signed: false, sz: Q, rm: r15 }, "mul r15");
+
+    let bit = |op, sz, rd, rn| MInst::Bit { op, sz, rd, rn };
+    t.c(bit(BitOp::Popcnt, Q, rax, rcx), "popcnt rax, rcx");
+    t.c(bit(BitOp::Popcnt, L, r8, rdx), "popcnt r8d, edx");
+    t.c(bit(BitOp::Popcnt, Q, rsi, r13), "popcnt rsi, r13");
+    t.c(bit(BitOp::Clz, Q, rax, rcx), "bsr rax, rcx; mov r11d, 127; cmove eax, r11d; xor eax, 63");
+    t.c(bit(BitOp::Clz, L, rdx, r9), "bsr edx, r9d; mov r11d, 63; cmove edx, r11d; xor edx, 31");
+    t.c(bit(BitOp::Clz, Q, r12, r12), "bsr r12, r12; mov r11d, 127; cmove r12d, r11d; xor r12d, 63");
+    t.c(bit(BitOp::Ctz, Q, rsi, rdi), "bsf rsi, rdi; mov r11d, 64; cmove esi, r11d");
+    t.c(bit(BitOp::Ctz, L, r10, rax), "bsf r10d, eax; mov r11d, 32; cmove r10d, r11d");
+    t.c(bit(BitOp::Ctz, L, rbx, rbx), "bsf ebx, ebx; mov r11d, 32; cmove ebx, r11d");
+
+    // ------------------------------------------------- SSE moves / consts
+    t.c(MInst::FMov { rd: x(0), rn: x(1) }, "movaps xmm0, xmm1");
+    t.c(MInst::FMov { rd: x(8), rn: x(3) }, "movaps xmm8, xmm3");
+    t.c(MInst::FMov { rd: x(2), rn: x(14) }, "movaps xmm2, xmm14");
+    t.c(MInst::FMov { rd: x(5), rn: x(5) }, "");
+    t.c(MInst::VMov { rd: x(13), rn: x(9) }, "movaps xmm13, xmm9");
+    t.c(MInst::VMov { rd: x(7), rn: x(6) }, "movaps xmm7, xmm6");
+    t.c(MInst::VMov { rd: x(11), rn: x(11) }, "");
+    t.c(MInst::FConst { sz: FSz::S, rd: x(3), bits: 0 }, "xorps xmm3, xmm3");
+    t.c(MInst::FConst { sz: FSz::D, rd: x(10), bits: 0 }, "xorps xmm10, xmm10");
+    t.c(MInst::VConst { rd: x(9), bits: [0, 0] }, "pxor xmm9, xmm9");
+    t.c(MInst::VConst { rd: x(2), bits: [u64::MAX, u64::MAX] }, "pcmpeqd xmm2, xmm2");
+
+    // --------------------------------------------------------------- VAlu
+    use sse::*;
+    let valu: &[(SseOp, &str, bool)] = &[
+        (ADDSS, "addss", true),
+        (ADDSD, "addsd", true),
+        (ADDPS, "addps", true),
+        (ADDPD, "addpd", true),
+        (MULSS, "mulss", true),
+        (MULSD, "mulsd", true),
+        (MULPS, "mulps", true),
+        (MULPD, "mulpd", true),
+        (SUBSS, "subss", false),
+        (SUBSD, "subsd", false),
+        (SUBPS, "subps", false),
+        (SUBPD, "subpd", false),
+        (MINSS, "minss", false),
+        (MINSD, "minsd", false),
+        (MINPS, "minps", false),
+        (MINPD, "minpd", false),
+        (DIVSS, "divss", false),
+        (DIVSD, "divsd", false),
+        (DIVPS, "divps", false),
+        (DIVPD, "divpd", false),
+        (MAXSS, "maxss", false),
+        (MAXSD, "maxsd", false),
+        (MAXPS, "maxps", false),
+        (MAXPD, "maxpd", false),
+        (ANDPS, "andps", true),
+        (ANDNPS, "andnps", false),
+        (ORPS, "orps", true),
+        (XORPS, "xorps", true),
+        (MOVSS, "movss", false),
+        (MOVSD, "movsd", false),
+        (MOVLHPS, "movlhps", false),
+        (MOVHLPS, "movhlps", false),
+        (UNPCKLPS, "unpcklps", false),
+        (UNPCKHPS, "unpckhps", false),
+        (PXOR, "pxor", true),
+        (PAND, "pand", true),
+        (PANDN, "pandn", false),
+        (POR, "por", true),
+        (PADDB, "paddb", true),
+        (PADDW, "paddw", true),
+        (PADDD, "paddd", true),
+        (PADDQ, "paddq", true),
+        (PSUBB, "psubb", false),
+        (PSUBW, "psubw", false),
+        (PSUBD, "psubd", false),
+        (PSUBQ, "psubq", false),
+        (PMULLW, "pmullw", true),
+        (PMULLD, "pmulld", true),
+        (PMULUDQ, "pmuludq", true),
+        (PCMPEQB, "pcmpeqb", true),
+        (PCMPEQW, "pcmpeqw", true),
+        (PCMPEQD, "pcmpeqd", true),
+        (PCMPEQQ, "pcmpeqq", true),
+        (PCMPGTB, "pcmpgtb", false),
+        (PCMPGTW, "pcmpgtw", false),
+        (PCMPGTD, "pcmpgtd", false),
+        (PCMPGTQ, "pcmpgtq", false),
+        (PMINUB, "pminub", true),
+        (PMAXUB, "pmaxub", true),
+        (PMINSW, "pminsw", true),
+        (PMAXSW, "pmaxsw", true),
+        (PMINSB, "pminsb", true),
+        (PMINSD, "pminsd", true),
+        (PMINUW, "pminuw", true),
+        (PMINUD, "pminud", true),
+        (PMAXSB, "pmaxsb", true),
+        (PMAXSD, "pmaxsd", true),
+        (PMAXUW, "pmaxuw", true),
+        (PMAXUD, "pmaxud", true),
+        (PSHUFB, "pshufb", false),
+        (PUNPCKLBW, "punpcklbw", false),
+        (PUNPCKLWD, "punpcklwd", false),
+        (PUNPCKLDQ, "punpckldq", false),
+        (PUNPCKLQDQ, "punpcklqdq", false),
+        (PUNPCKHBW, "punpckhbw", false),
+        (PUNPCKHWD, "punpckhwd", false),
+        (PUNPCKHDQ, "punpckhdq", false),
+        (PUNPCKHQDQ, "punpckhqdq", false),
+        (PSADBW, "psadbw", true),
+    ];
+    for (k, &(op, m, comm)) in valu.iter().enumerate() {
+        let (ra, rb, rc) = (xm(k), xm(k + 5), xm(k + 9));
+        let (a, b_, c) = (xn(ra), xn(rb), xn(rc));
+        t.c(MInst::VAlu { op, comm, rd: ra, rn: ra, rm: rb }, format!("{m} {a}, {b_}"));
+        t.c(MInst::VAlu { op, comm, rd: ra, rn: rb, rm: rc }, format!("movaps {a}, {b_}; {m} {a}, {c}"));
+        // rd is the second input: swap the inputs of a commutative op,
+        // else compute in the scratch register.
+        let want = if comm {
+            format!("{m} {a}, {b_}")
+        } else {
+            format!("movaps xmm15, {b_}; {m} xmm15, {a}; movaps {a}, xmm15")
+        };
+        t.c(MInst::VAlu { op, comm, rd: ra, rn: rb, rm: ra }, want);
+    }
+    t.c(MInst::VAlu { op: ADDSD, comm: true, rd: x(4), rn: x(4), rm: x(4) }, "addsd xmm4, xmm4");
+    t.c(MInst::VAlu { op: SUBPS, comm: false, rd: x(12), rn: x(12), rm: x(12) }, "subps xmm12, xmm12");
+    t.c(
+        MInst::VAlu { op: PADDD, comm: false, rd: x(1), rn: x(2), rm: x(1) },
+        "movaps xmm15, xmm2; paddd xmm15, xmm1; movaps xmm1, xmm15",
+    );
+
+    // ------------------------------------------- VAluImm / VUn / VUnImm
+    let valui: &[(SseOp, &str)] = &[
+        (CMPPS, "cmpps"),
+        (CMPPD, "cmppd"),
+        (SHUFPS, "shufps"),
+        (SHUFPD, "shufpd"),
+        (PALIGNR, "palignr"),
+        (INSERTPS, "insertps"),
+        (ROUNDSS, "roundss"),
+        (ROUNDSD, "roundsd"),
+    ];
+    for (k, &(op, m)) in valui.iter().enumerate() {
+        let (ra, rb, rc) = (xm(3 * k), xm(3 * k + 4), xm(3 * k + 11));
+        let (a, b_, c) = (xn(ra), xn(rb), xn(rc));
+        let imm = [1u8, 2, 0x4e, 3, 8, 0x30, 9, 0x0b][k];
+        t.c(MInst::VAluImm { op, rd: ra, rn: ra, rm: rb, imm }, format!("{m} {a}, {b_}, {imm}"));
+        t.c(MInst::VAluImm { op, rd: ra, rn: rb, rm: rc, imm }, format!("movaps {a}, {b_}; {m} {a}, {c}, {imm}"));
+        t.c(
+            MInst::VAluImm { op, rd: ra, rn: rb, rm: ra, imm },
+            format!("movaps xmm15, {b_}; {m} xmm15, {a}, {imm}; movaps {a}, xmm15"),
+        );
+    }
+    let vun: &[(SseOp, &str)] = &[
+        (SQRTSS, "sqrtss"),
+        (SQRTSD, "sqrtsd"),
+        (SQRTPS, "sqrtps"),
+        (SQRTPD, "sqrtpd"),
+        (CVTSS2SD, "cvtss2sd"),
+        (CVTSD2SS, "cvtsd2ss"),
+        (CVTDQ2PS, "cvtdq2ps"),
+        (CVTTPS2DQ, "cvttps2dq"),
+        (MOVUPS, "movups"),
+    ];
+    for (k, &(op, m)) in vun.iter().enumerate() {
+        let (ra, rb) = (xm(2 * k), xm(2 * k + 7));
+        t.c(MInst::VUn { op, rd: ra, rn: rb }, format!("{m} {}, {}", xn(ra), xn(rb)));
+        t.c(MInst::VUn { op, rd: rb, rn: rb }, format!("{m} {0}, {0}", xn(rb)));
+    }
+    let vuni: &[(SseOp, &str)] = &[
+        (PSHUFD, "pshufd"),
+        (PSHUFLW, "pshuflw"),
+        (PSHUFHW, "pshufhw"),
+        (ROUNDPS, "roundps"),
+        (ROUNDPD, "roundpd"),
+        (ROUNDSS, "roundss"),
+        (ROUNDSD, "roundsd"),
+    ];
+    for (k, &(op, m)) in vuni.iter().enumerate() {
+        let (ra, rb) = (xm(4 * k + 1), xm(4 * k + 7));
+        let imm = [0x1bu8, 0xe4, 0x4e, 8, 9, 10, 11][k];
+        t.c(MInst::VUnImm { op, rd: ra, rn: rb, imm }, format!("{m} {}, {}, {imm}", xn(ra), xn(rb)));
+        t.c(MInst::VUnImm { op, rd: rb, rn: rb, imm }, format!("{m} {0}, {0}, {imm}", xn(rb)));
+    }
+
+    // ---------------------------------------------------------- VShiftImm
+    let vsh: &[(SseOp, u8, &str, u8)] = &[
+        (PSHIFTW, 2, "psrlw", 3),
+        (PSHIFTW, 4, "psraw", 15),
+        (PSHIFTW, 6, "psllw", 1),
+        (PSHIFTD, 2, "psrld", 31),
+        (PSHIFTD, 4, "psrad", 7),
+        (PSHIFTD, 6, "pslld", 16),
+        (PSHIFTQ, 2, "psrlq", 63),
+        (PSHIFTQ, 3, "psrldq", 8),
+        (PSHIFTQ, 6, "psllq", 32),
+        (PSHIFTQ, 7, "pslldq", 4),
+    ];
+    for (k, &(op, e, m, amt)) in vsh.iter().enumerate() {
+        let (ra, rb) = (xm(3 * k + 1), xm(3 * k + 8));
+        t.c(MInst::VShiftImm { op, ext: e, rd: ra, rn: ra, amt }, format!("{m} {}, {amt}", xn(ra)));
+        t.c(
+            MInst::VShiftImm { op, ext: e, rd: rb, rn: ra, amt },
+            format!("movaps {0}, {1}; {m} {0}, {amt}", xn(rb), xn(ra)),
+        );
+    }
+
+    // ----------------------------------------- VInsr / VExtr / VMovmsk
+    let vins = |size, rd, rn, rm, lane| MInst::VInsr { size, rd, rn, rm, lane };
+    t.c(vins(0, x(0), x(0), rcx, 5), "pinsrb xmm0, ecx, 5");
+    t.c(vins(0, x(9), x(9), rsi, 0), "pinsrb xmm9, esi, 0");
+    t.c(vins(0, x(3), x(4), r10, 15), "movaps xmm3, xmm4; pinsrb xmm3, r10d, 15");
+    t.c(vins(1, x(1), x(1), rdx, 7), "pinsrw xmm1, edx, 7");
+    t.c(vins(1, x(12), x(12), r8, 0), "pinsrw xmm12, r8d, 0");
+    t.c(vins(1, x(2), x(13), rax, 3), "movaps xmm2, xmm13; pinsrw xmm2, eax, 3");
+    t.c(vins(2, x(8), x(8), r9, 3), "pinsrd xmm8, r9d, 3");
+    t.c(vins(2, x(5), x(5), rbx, 0), "pinsrd xmm5, ebx, 0");
+    t.c(vins(2, x(6), x(7), rdi, 1), "movaps xmm6, xmm7; pinsrd xmm6, edi, 1");
+    t.c(vins(3, x(2), x(2), rax, 1), "pinsrq xmm2, rax, 1");
+    t.c(vins(3, x(14), x(14), r15, 0), "pinsrq xmm14, r15, 0");
+    t.c(vins(3, x(0), x(10), rsi, 1), "movaps xmm0, xmm10; pinsrq xmm0, rsi, 1");
+
+    let vext = |size, rd, rn, lane| MInst::VExtr { size, rd, rn, lane };
+    t.c(vext(0, rax, x(1), 0), "pextrb eax, xmm1, 0");
+    t.c(vext(0, r9, x(10), 15), "pextrb r9d, xmm10, 15");
+    t.c(vext(0, rsi, x(3), 7), "pextrb esi, xmm3, 7");
+    t.c(vext(2, rax, x(1), 0), "movd eax, xmm1");
+    t.c(vext(2, r12, x(8), 0), "movd r12d, xmm8");
+    t.c(vext(2, r8, x(9), 3), "pextrd r8d, xmm9, 3");
+    t.c(vext(2, rdx, x(0), 1), "pextrd edx, xmm0, 1");
+    t.c(vext(3, rax, x(0), 0), "movq rax, xmm0");
+    t.c(vext(3, r13, x(14), 0), "movq r13, xmm14");
+    t.c(vext(3, rcx, x(2), 1), "pextrq rcx, xmm2, 1");
+    t.c(vext(3, r10, x(11), 1), "pextrq r10, xmm11, 1");
+
+    t.c(MInst::VMovmsk { op: PMOVMSKB, rd: rax, rn: x(1) }, "pmovmskb eax, xmm1");
+    t.c(MInst::VMovmsk { op: PMOVMSKB, rd: r10, rn: x(12) }, "pmovmskb r10d, xmm12");
+    t.c(MInst::VMovmsk { op: MOVMSKPS, rd: r8, rn: x(9) }, "movmskps r8d, xmm9");
+    t.c(MInst::VMovmsk { op: MOVMSKPS, rd: rcx, rn: x(0) }, "movmskps ecx, xmm0");
+    t.c(MInst::VMovmsk { op: MOVMSKPD, rd: rdx, rn: x(0) }, "movmskpd edx, xmm0");
+    t.c(MInst::VMovmsk { op: MOVMSKPD, rd: rsi, rn: x(13) }, "movmskpd esi, xmm13");
+
+    // ------------------------------------- GPR <-> xmm, compares, casts
+    t.c(MInst::GprToXmm { sz: L, rd: x(0), rn: rax }, "movd xmm0, eax");
+    t.c(MInst::GprToXmm { sz: L, rd: x(12), rn: r9 }, "movd xmm12, r9d");
+    t.c(MInst::GprToXmm { sz: Q, rd: x(9), rn: r10 }, "movq xmm9, r10");
+    t.c(MInst::GprToXmm { sz: Q, rd: x(1), rn: rcx }, "movq xmm1, rcx");
+    t.c(MInst::XmmToGpr { sz: L, rd: rax, rn: x(0) }, "movd eax, xmm0");
+    t.c(MInst::XmmToGpr { sz: L, rd: r14, rn: x(10) }, "movd r14d, xmm10");
+    t.c(MInst::XmmToGpr { sz: Q, rd: rdx, rn: x(8) }, "movq rdx, xmm8");
+    t.c(MInst::XmmToGpr { sz: Q, rd: r15, rn: x(1) }, "movq r15, xmm1");
+
+    t.c(MInst::FCmp { sz: FSz::S, rn: x(0), rm: x(1) }, "ucomiss xmm0, xmm1");
+    t.c(MInst::FCmp { sz: FSz::S, rn: x(13), rm: x(4) }, "ucomiss xmm13, xmm4");
+    t.c(MInst::FCmp { sz: FSz::D, rn: x(9), rm: x(2) }, "ucomisd xmm9, xmm2");
+    t.c(MInst::FCmp { sz: FSz::D, rn: x(3), rm: x(3) }, "ucomisd xmm3, xmm3");
+
+    let i2f = |isz, fsz, rd, rn| MInst::IntToF { isz, fsz, rd, rn };
+    t.c(i2f(L, FSz::S, x(0), rax), "xorps xmm0, xmm0; cvtsi2ss xmm0, eax");
+    t.c(i2f(Q, FSz::D, x(9), r8), "xorps xmm9, xmm9; cvtsi2sd xmm9, r8");
+    t.c(i2f(Q, FSz::S, x(1), rdi), "xorps xmm1, xmm1; cvtsi2ss xmm1, rdi");
+    t.c(i2f(L, FSz::D, x(2), rcx), "xorps xmm2, xmm2; cvtsi2sd xmm2, ecx");
+    t.c(i2f(L, FSz::S, x(14), r13), "xorps xmm14, xmm14; cvtsi2ss xmm14, r13d");
+
+    // The mask register xmm15 holds the sign bits (neg) or their
+    // complement (abs) of every lane.
+    let fna = |abs, sz, rd, rn| MInst::FNegAbs { abs, sz, rd, rn };
+    t.c(fna(false, FSz::D, x(0), x(0)), "pcmpeqd xmm15, xmm15; psllq xmm15, 63; xorps xmm0, xmm15");
+    t.c(
+        fna(false, FSz::D, x(8), x(2)),
+        "pcmpeqd xmm15, xmm15; psllq xmm15, 63; movaps xmm8, xmm2; xorps xmm8, xmm15",
+    );
+    t.c(fna(false, FSz::S, x(3), x(3)), "pcmpeqd xmm15, xmm15; pslld xmm15, 31; xorps xmm3, xmm15");
+    t.c(
+        fna(false, FSz::S, x(1), x(9)),
+        "pcmpeqd xmm15, xmm15; pslld xmm15, 31; movaps xmm1, xmm9; xorps xmm1, xmm15",
+    );
+    t.c(fna(true, FSz::D, x(4), x(4)), "pcmpeqd xmm15, xmm15; psrlq xmm15, 1; andps xmm4, xmm15");
+    t.c(
+        fna(true, FSz::D, x(5), x(13)),
+        "pcmpeqd xmm15, xmm15; psrlq xmm15, 1; movaps xmm5, xmm13; andps xmm5, xmm15",
+    );
+    t.c(fna(true, FSz::S, x(10), x(10)), "pcmpeqd xmm15, xmm15; psrld xmm15, 1; andps xmm10, xmm15");
+    t.c(
+        fna(true, FSz::S, x(0), x(1)),
+        "pcmpeqd xmm15, xmm15; psrld xmm15, 1; movaps xmm0, xmm1; andps xmm0, xmm15",
+    );
+
+    // rd = (sign mask & rm) | (!sign mask & rn)
+    let fcs = |sz, rd, rn, rm| MInst::FCopysign { sz, rd, rn, rm };
+    t.c(
+        fcs(FSz::D, x(0), x(1), x(2)),
+        "pcmpeqd xmm15, xmm15; psllq xmm15, 63; movaps xmm0, xmm15; andps xmm0, xmm2; andnps xmm15, xmm1; \
+         orps xmm0, xmm15",
+    );
+    t.c(
+        fcs(FSz::S, x(9), x(3), x(12)),
+        "pcmpeqd xmm15, xmm15; pslld xmm15, 31; movaps xmm9, xmm15; andps xmm9, xmm12; andnps xmm15, xmm3; \
+         orps xmm9, xmm15",
+    );
+    t.c(
+        fcs(FSz::D, x(4), x(10), x(10)),
+        "pcmpeqd xmm15, xmm15; psllq xmm15, 63; movaps xmm4, xmm15; andps xmm4, xmm10; andnps xmm15, xmm10; \
+         orps xmm4, xmm15",
+    );
+
+    // ------------------------------------------------------------ atomics
+    let cas = |sz, mem, rnew| MInst::LockCmpxchg { sz, mem, rnew };
+    t.c(cas(Q, mb(rdi, 0), rcx), "lock cmpxchg qword ptr [rdi], rcx");
+    t.c(cas(Q, mx(r12, rbx, 3, 8), r9), "lock cmpxchg qword ptr [r12 + rbx*8 + 8], r9");
+    t.c(cas(L, mb(rsi, 4), r8), "lock cmpxchg dword ptr [rsi + 4], r8d");
+    t.c(cas(L, mb(rsp, 0), rdx), "lock cmpxchg dword ptr [rsp], edx");
+    t.c(cas(B, mb(rcx, 0), rsi), "lock cmpxchg byte ptr [rcx], sil");
+    t.c(cas(B, mb(r12, 0), rdx), "lock cmpxchg byte ptr [r12], dl");
+    t.c(cas(B, mb(r13, 1), rdi), "lock cmpxchg byte ptr [r13 + 1], dil");
+
+    for (k, &(sz, sub)) in [(Q, false), (Q, true), (L, false), (L, true), (B, false), (B, true)].iter().enumerate() {
+        let (rd, rs) = (gp(k), gp(k + 5));
+        let (mem, text) = ams[(7 * k + 1) % ams.len()];
+        let neg = if sub { "neg r11; " } else { "" };
+        t.c(
+            MInst::LockXadd { sz, sub, rd, rs, mem },
+            format!("mov r11, {}; {neg}lock xadd {} {text}, {}; mov {}, r11", q(rs), ptr(sz), rn(g(11), sz), q(rd)),
+        );
+    }
+    for (k, &sz) in [Q, L, W, B, Q, L, W, B].iter().enumerate() {
+        let (rd, rs) = (gp(k + 2), gp(2 * k));
+        let (mem, text) = ams[(5 * k + 2) % ams.len()];
+        t.c(
+            MInst::Xchg { sz, rd, rs, mem },
+            format!("mov r11, {}; xchg {} {text}, {}; mov {}, r11", q(rs), ptr(sz), rn(g(11), sz), q(rd)),
+        );
+    }
+
+    // rax = old value; loop: r11 = op(rax, rs); lock cmpxchg [mem], r11.
+    let rmw_ops =
+        [RmwOp::And, RmwOp::Nand, RmwOp::Or, RmwOp::Xor, RmwOp::Smin, RmwOp::Smax, RmwOp::Umin, RmwOp::Umax];
+    for (i, &sz) in [Q, L, B].iter().enumerate() {
+        for (k, &op) in rmw_ops.iter().enumerate() {
+            let rs = [rcx, rdx, rbx, rsi, rdi, r8, r12, r15][(k + 3 * i) % 8];
+            let (mem, text) = [
+                (mb(rdi, 0), "[rdi]"),
+                (mb(rsi, 8), "[rsi + 8]"),
+                (mb(r12, 0), "[r12]"),
+                (mb(r13, 0), "[r13]"),
+                (mx(rbx, rcx, 2, 0), "[rbx + rcx*4]"),
+                (mb(r9, -4), "[r9 - 4]"),
+            ][(k + i) % 6];
+            let osz = if sz == Q { Q } else { L };
+            let (t11, ts) = (rn(g(11), sz), rn(rs, sz));
+            let (o11, os) = (rn(g(11), osz), rn(rs, osz));
+            let load = match sz {
+                B => format!("movzx eax, byte ptr {text}"),
+                L => format!("mov eax, dword ptr {text}"),
+                _ => format!("mov rax, qword ptr {text}"),
+            };
+            let body = match op {
+                RmwOp::And => format!("and {o11}, {os}"),
+                RmwOp::Nand => format!("and {o11}, {os}; not {o11}"),
+                RmwOp::Or => format!("or {o11}, {os}"),
+                RmwOp::Xor => format!("xor {o11}, {os}"),
+                RmwOp::Smin => format!("cmp {t11}, {ts}; cmovg {o11}, {os}"),
+                RmwOp::Smax => format!("cmp {t11}, {ts}; cmovl {o11}, {os}"),
+                RmwOp::Umin => format!("cmp {t11}, {ts}; cmova {o11}, {os}"),
+                RmwOp::Umax => format!("cmp {t11}, {ts}; cmovb {o11}, {os}"),
+            };
+            t.c(
+                MInst::AtomicRmwLoop { op, sz, mem, rs },
+                format!("{load}; L@top:; mov r11, rax; {body}; lock cmpxchg {} {text}, {t11}; jne L@top", ptr(sz)),
+            );
+        }
+    }
+
+    t.c(MInst::Mfence, "mfence");
+    t.c(MInst::CallInd { rn: rax, info: 0 }, "call rax");
+    t.c(MInst::CallInd { rn: r10, info: 0 }, "call r10");
+    t.c(MInst::CallInd { rn: rbx, info: 0 }, "call rbx");
+    t.c(MInst::CallInd { rn: r13, info: 0 }, "call r13");
+    t.c(MInst::Trap { code: 0 }, "ud2");
+    t.c(MInst::Trap { code: 7 }, "ud2");
+
+    // ------------------------------------------------- FMinMax / FToInt
+    // Ordered: combine op(b, a) and op(a, b) so that -0 < +0 either way;
+    // a NaN input selects the other one.
+    for (k, &(max, sz)) in [(false, FSz::S), (true, FSz::S), (false, FSz::D), (true, FSz::D)].iter().enumerate() {
+        for (rd, ra, rb) in [(x(0), x(1), x(2)), (x(9), x(3), x(12)), (x(4), x(10), x(k as u8))] {
+            let (dn, a, b_) = (xn(rd), xn(ra), xn(rb));
+            let (cmp, op) = match (sz, max) {
+                (FSz::S, false) => ("ucomiss", "minss"),
+                (FSz::S, true) => ("ucomiss", "maxss"),
+                (FSz::D, false) => ("ucomisd", "minsd"),
+                (FSz::D, true) => ("ucomisd", "maxsd"),
+            };
+            let join = if max { "andps" } else { "orps" };
+            t.c(
+                MInst::FMinMax { max, sz, rd, rn: ra, rm: rb },
+                format!(
+                    "{cmp} {a}, {b_}; jp L@nan; movaps xmm15, {b_}; {op} xmm15, {a}; movaps {dn}, {a}; \
+                     {op} {dn}, {b_}; {join} {dn}, xmm15; jmp L@done; L@nan:; {cmp} {a}, {a}; movaps {dn}, {b_}; \
+                     jp L@done; movaps {dn}, {a}; L@done:"
+                ),
+            );
+        }
+    }
+
+    for (k, &fsz) in [FSz::S, FSz::D, FSz::S, FSz::D].iter().enumerate() {
+        let (cvt, ucomi) = if fsz == FSz::S { ("cvttss2si", "ucomiss") } else { ("cvttsd2si", "ucomisd") };
+        let rd = [rax, rdi, r9, rbx][k];
+        let n = xn([x(0), x(9), x(3), x(14)][k]);
+        let rnx = [x(0), x(9), x(3), x(14)][k];
+        let (d64, d32) = (q(rd), d(rd));
+        // Signed: the conversion yields INT_MIN on NaN / overflow.
+        for isz in [L, Q] {
+            let di = rn(rd, isz);
+            let maxv = if isz == Q {
+                format!("movabs {d64}, 0x7fffffffffffffff")
+            } else {
+                format!("mov {d32}, 0x7fffffff")
+            };
+            t.c(
+                MInst::FToInt { signed: true, isz, fsz, rd, rn: rnx },
+                format!(
+                    "{cvt} {di}, {n}; cmp {di}, 1; jno L@done; {ucomi} {n}, {n}; jp L@nan; xorps xmm15, xmm15; \
+                     {ucomi} {n}, xmm15; jbe L@done; {maxv}; jmp L@done; L@nan:; mov {d32}, 0; L@done:"
+                ),
+            );
+        }
+        // Unsigned 32-bit: convert to 64 bits, in range iff the upper half
+        // is zero.
+        t.c(
+            MInst::FToInt { signed: false, isz: L, fsz, rd, rn: rnx },
+            format!(
+                "{cvt} {d64}, {n}; mov r11d, {d32}; cmp r11, {d64}; je L@done; xorps xmm15, xmm15; \
+                 {ucomi} {n}, xmm15; mov {d32}, 0; jbe L@done; mov {d32}, 0xffffffff; L@done:"
+            ),
+        );
+        // Unsigned 64-bit: values >= 2^63 are converted after subtracting
+        // 2^63 and get their top bit back.
+        let bias = if fsz == FSz::S {
+            format!("mov r11d, 0xdf000000; movd xmm15, r11d; addss xmm15, {n}; movd r11d, xmm15; test r11d, r11d")
+        } else {
+            format!(
+                "movabs r11, 0xc3e0000000000000; movq xmm15, r11; addsd xmm15, {n}; movq r11, xmm15; test r11, r11"
+            )
+        };
+        t.c(
+            MInst::FToInt { signed: false, isz: Q, fsz, rd, rn: rnx },
+            format!(
+                "{cvt} {d64}, {n}; test {d64}, {d64}; jns L@done; {ucomi} {n}, {n}; jp L@zero; {bias}; js L@zero; \
+                 {cvt} {d64}, xmm15; test {d64}, {d64}; js L@max; btc {d64}, 63; jmp L@done; L@max:; \
+                 mov {d64}, -1; jmp L@done; L@zero:; mov {d32}, 0; L@done:"
+            ),
+        );
+    }
+
+    // U64ToF: values with the top bit set are halved (keeping the low bit
+    // sticky), converted and doubled. `shr r11, 1` is emitted as C1 /5 ib,
+    // the assembler picks D1 /5: spelled as bytes (49 c1 eb 01).
+    for (fsz, rd, rnr) in [(FSz::S, x(0), rax), (FSz::D, x(1), rdi), (FSz::D, x(9), r8), (FSz::S, x(13), rbx)] {
+        let (cvt, add) = if fsz == FSz::S { ("cvtsi2ss", "addss") } else { ("cvtsi2sd", "addsd") };
+        let (dn, n) = (xn(rd), q(rnr));
+        t.c(
+            MInst::U64ToF { fsz, rd, rn: rnr },
+            format!(
+                "xorps {dn}, {dn}; test {n}, {n}; js L@big; {cvt} {dn}, {n}; jmp L@done; L@big:; mov r11, {n}; \
+                 .byte 0x49, 0xc1, 0xeb, 0x01; jae L@even; or r11, 1; L@even:; {cvt} {dn}, r11; {add} {dn}, {dn}; \
+                 L@done:"
+            ),
+        );
+    }
+
+    // ---------------------------------------------------------- MemInline
+    let mem = |kind, dst, src, len| MInst::MemInline { kind, dst, src, len };
+    let (cp, mv, set) = (MemKind::Copy, MemKind::Move, MemKind::Set);
+    t.c(mem(cp, rdi, rsi, 1), "movzx r11d, byte ptr [rsi]; mov byte ptr [rdi], r11b");
+    t.c(mem(cp, rdi, rsi, 2), "movzx r11d, word ptr [rsi]; mov word ptr [rdi], r11w");
+    t.c(
+        mem(cp, rdi, rsi, 3),
+        "movzx r11d, word ptr [rsi]; mov word ptr [rdi], r11w; movzx r11d, word ptr [rsi + 1]; \
+         mov word ptr [rdi + 1], r11w",
+    );
+    t.c(mem(cp, rax, rcx, 4), "mov r11d, dword ptr [rcx]; mov dword ptr [rax], r11d");
+    t.c(
+        mem(cp, rdx, r8, 7),
+        "mov r11d, dword ptr [r8]; mov dword ptr [rdx], r11d; mov r11d, dword ptr [r8 + 3]; \
+         mov dword ptr [rdx + 3], r11d",
+    );
+    t.c(mem(cp, rdi, rsi, 8), "mov r11, qword ptr [rsi]; mov qword ptr [rdi], r11");
+    t.c(
+        mem(cp, r12, r13, 12),
+        "mov r11, qword ptr [r13]; mov qword ptr [r12], r11; mov r11, qword ptr [r13 + 4]; \
+         mov qword ptr [r12 + 4], r11",
+    );
+    t.c(mem(cp, rdi, rsi, 16), "movups xmm15, xmmword ptr [rsi]; movups xmmword ptr [rdi], xmm15");
+    t.c(
+        mem(cp, rbx, r9, 20),
+        "movups xmm15, xmmword ptr [r9]; movups xmmword ptr [rbx], xmm15; movups xmm15, xmmword ptr [r9 + 4]; \
+         movups xmmword ptr [rbx + 4], xmm15",
+    );
+    t.c(
+        mem(cp, rdi, rsi, 32),
+        "movups xmm15, xmmword ptr [rsi]; movups xmmword ptr [rdi], xmm15; movups xmm15, xmmword ptr [rsi + 16]; \
+         movups xmmword ptr [rdi + 16], xmm15",
+    );
+    t.c(
+        mem(cp, r13, r12, 40),
+        "movups xmm15, xmmword ptr [r12]; movups xmmword ptr [r13], xmm15; movups xmm15, xmmword ptr [r12 + 16]; \
+         movups xmmword ptr [r13 + 16], xmm15; movups xmm15, xmmword ptr [r12 + 24]; \
+         movups xmmword ptr [r13 + 24], xmm15",
+    );
+    {
+        // 9 full vectors, then the last 16 bytes (offset 135: disp32).
+        let mut want = String::new();
+        for off in (0..144).step_by(16).chain([135]) {
+            let at = if off == 0 { String::new() } else { format!(" + {off}") };
+            write!(want, "movups xmm15, xmmword ptr [rcx{at}]; movups xmmword ptr [rax{at}], xmm15; ").unwrap();
+        }
+        t.c(mem(cp, rax, rcx, 151), want);
+    }
+    // Move: both halves are read before anything is written.
+    t.c(mem(mv, rdx, rcx, 1), "movzx r11d, byte ptr [rcx]; mov byte ptr [rdx], r11b");
+    t.c(mem(mv, rdx, rcx, 2), "movzx r11d, word ptr [rcx]; mov word ptr [rdx], r11w");
+    t.c(
+        mem(mv, rdx, rcx, 4),
+        "mov r11d, dword ptr [rcx]; movd xmm15, dword ptr [rcx]; mov dword ptr [rdx], r11d; \
+         movd dword ptr [rdx], xmm15",
+    );
+    t.c(
+        mem(mv, rdi, rsi, 6),
+        "mov r11d, dword ptr [rsi]; movd xmm15, dword ptr [rsi + 2]; mov dword ptr [rdi], r11d; \
+         movd dword ptr [rdi + 2], xmm15",
+    );
+    t.c(
+        mem(mv, r8, r13, 8),
+        "mov r11, qword ptr [r13]; movq xmm15, qword ptr [r13]; mov qword ptr [r8], r11; \
+         movq qword ptr [r8], xmm15",
+    );
+    t.c(
+        mem(mv, rdi, rsi, 13),
+        "mov r11, qword ptr [rsi]; movq xmm15, qword ptr [rsi + 5]; mov qword ptr [rdi], r11; \
+         movq qword ptr [rdi + 5], xmm15",
+    );
+    t.c(mem(mv, r12, rax, 16), "movups xmm15, xmmword ptr [rax]; movups xmmword ptr [r12], xmm15");
+    // Set: `src` holds the byte replicated to 64 bits.
+    t.c(mem(set, rdi, rax, 1), "mov byte ptr [rdi], al");
+    t.c(mem(set, rdx, rsi, 1), "mov byte ptr [rdx], sil");
+    t.c(mem(set, rdi, rax, 2), "mov word ptr [rdi], ax");
+    t.c(mem(set, rdi, rcx, 3), "mov word ptr [rdi], cx; mov word ptr [rdi + 1], cx");
+    t.c(mem(set, r9, rdx, 4), "mov dword ptr [r9], edx");
+    t.c(mem(set, rdi, rax, 7), "mov dword ptr [rdi], eax; mov dword ptr [rdi + 3], eax");
+    t.c(mem(set, r13, r8, 8), "mov qword ptr [r13], r8");
+    t.c(mem(set, rdi, rax, 15), "mov qword ptr [rdi], rax; mov qword ptr [rdi + 7], rax");
+    t.c(mem(set, rdi, rax, 16), "movq xmm15, rax; punpcklqdq xmm15, xmm15; movups xmmword ptr [rdi], xmm15");
+    t.c(
+        mem(set, r12, r10, 24),
+        "movq xmm15, r10; punpcklqdq xmm15, xmm15; movups xmmword ptr [r12], xmm15; \
+         movups xmmword ptr [r12 + 8], xmm15",
+    );
+    t.c(
+        mem(set, rbx, rsi, 48),
+        "movq xmm15, rsi; punpcklqdq xmm15, xmm15; movups xmmword ptr [rbx], xmm15; \
+         movups xmmword ptr [rbx + 16], xmm15; movups xmmword ptr [rbx + 32], xmm15",
+    );
+    t.c(
+        mem(cp, rdi, rsi, 5),
+        "mov r11d, dword ptr [rsi]; mov dword ptr [rdi], r11d; mov r11d, dword ptr [rsi + 1]; \
+         mov dword ptr [rdi + 1], r11d",
+    );
+    t.c(
+        mem(cp, rbp, rsp, 17),
+        "movups xmm15, xmmword ptr [rsp]; movups xmmword ptr [rbp], xmm15; movups xmm15, xmmword ptr [rsp + 1]; \
+         movups xmmword ptr [rbp + 1], xmm15",
+    );
+    t.c(
+        mem(set, r13, rcx, 17),
+        "movq xmm15, rcx; punpcklqdq xmm15, xmm15; movups xmmword ptr [r13], xmm15; \
+         movups xmmword ptr [r13 + 1], xmm15",
+    );
+    {
+        // Offsets 0 ..= 112 (disp8), 128 (disp32) and the tail at 129.
+        let mut want = String::from("movq xmm15, r9; punpcklqdq xmm15, xmm15; movups xmmword ptr [rdx], xmm15");
+        for off in (16..144).step_by(16).chain([129]) {
+            write!(want, "; movups xmmword ptr [rdx + {off}], xmm15").unwrap();
+        }
+        t.c(mem(set, rdx, r9, 145), want);
+    }
+
+    // ------------------------------------------------------------ VAluMem
+    let vmem = |op, rd, rn, mem| MInst::VAluMem { op, rd, rn, mem };
+    t.c(vmem(ADDSD, x(0), x(0), mb(rax, 0)), "addsd xmm0, qword ptr [rax]");
+    t.c(vmem(ADDSS, x(1), x(2), mb(rcx, 4)), "movaps xmm1, xmm2; addss xmm1, dword ptr [rcx + 4]");
+    t.c(vmem(PADDD, x(9), x(9), mx(r12, rdx, 2, 16)), "paddd xmm9, xmmword ptr [r12 + rdx*4 + 16]");
+    t.c(vmem(MULPS, x(3), x(13), mb(rsp, 32)), "movaps xmm3, xmm13; mulps xmm3, xmmword ptr [rsp + 32]");
+    t.c(vmem(UCOMISD, x(5), x(5), mb(r13, 0)), "ucomisd xmm5, qword ptr [r13]");
+    t.c(vmem(PSHUFB, x(14), x(14), mb(rbp, -0x90)), "pshufb xmm14, xmmword ptr [rbp - 0x90]");
+    t.c(vmem(DIVSD, x(8), x(6), mx(r13, r14, 3, 0)), "movaps xmm8, xmm6; divsd xmm8, qword ptr [r13 + r14*8]");
+
+    // A few degenerate operand combinations.
+    t.c(alu(Sub, Q, false, rax, rax, rax), "sub rax, rax");
+    t.c(alu(Sub, L, true, r9, r9, r9), "sub r9d, r9d");
+    t.c(alui(Add, B, true, rcx, rcx, 200), "add cl, 200");
+    t.c(alui(Add, L, false, rsi, rsi, 0), "add esi, 0");
+    t.c(cmov(Q, Cc::FNe, rsi, rsi, rsi), "");
+
+    alt_cases(&mut t);
+    t.0
+}
+
+/// Cases whose encoding is correct but is not the one the assembler picks
+/// for the text: the same instruction and operands, encoded another way.
+/// The bytes of every case below were disassembled with `llvm-objdump -d
+/// --x86-asm-syntax=intel` and decode to exactly the text next to them.
+fn alt_cases(t: &mut Table) {
+    use AluOp::*;
+    use Sz::*;
+    let [rax, rcx, rdx, rsi, rdi, r8, r9, r12] = [0, 1, 2, 6, 7, 8, 9, 12].map(g);
+
+    // (1) Immediates on the accumulator: the emitter always uses the
+    // generic `80/81 /n` (`F6/F7 /0` for test) forms, the assembler the
+    // one-byte-shorter `op al/ax/eax/rax, imm` opcodes (04, 05, 2C, 3D, A8,
+    // A9, ...) when the immediate does not fit in a sign-extended byte.
+    let alui = |op, sz, flags, rd, rn, imm| MInst::AluImm { op, sz, flags, rd, rn, imm };
+    t.alt(alui(Add, Q, false, rax, rax, 1000), "add rax, 1000", &[0x48, 0x81, 0xc0, 0xe8, 0x03, 0x00, 0x00]);
+    t.alt(alui(Sub, L, false, rax, rax, 0x12345), "sub eax, 0x12345", &[0x81, 0xe8, 0x45, 0x23, 0x01, 0x00]);
+    t.alt(alui(And, L, false, rax, rax, 0xffff), "and eax, 0xffff", &[0x81, 0xe0, 0xff, 0xff, 0x00, 0x00]);
+    t.alt(alui(Or, Q, false, rax, rax, 0x10000), "or rax, 0x10000", &[0x48, 0x81, 0xc8, 0x00, 0x00, 0x01, 0x00]);
+    t.alt(alui(Xor, L, false, rax, rax, i32::MIN), "xor eax, 0x80000000", &[0x81, 0xf0, 0x00, 0x00, 0x00, 0x80]);
+    t.alt(alui(Add, W, true, rax, rax, 1000), "add ax, 1000", &[0x66, 0x81, 0xc0, 0xe8, 0x03]);
+    t.alt(alui(Add, B, true, rax, rax, 5), "add al, 5", &[0x80, 0xc0, 0x05]);
+    t.alt(alui(Sub, B, true, rax, rax, -1), "sub al, -1", &[0x80, 0xe8, 0xff]);
+    // `sub rax, 0x1000` as 48 81 /5 id.
+    t.c(alui(Sub, Q, true, rax, rcx, 0x1000), "mov rax, rcx; .byte 0x48, 0x81, 0xe8, 0x00, 0x10, 0x00, 0x00");
+    t.alt(MInst::CmpImm { sz: Q, rn: rax, imm: 1000 }, "cmp rax, 1000", &[0x48, 0x81, 0xf8, 0xe8, 0x03, 0x00, 0x00]);
+    t.alt(MInst::CmpImm { sz: L, rn: rax, imm: 0x12345 }, "cmp eax, 0x12345", &[0x81, 0xf8, 0x45, 0x23, 0x01, 0x00]);
+    t.alt(MInst::CmpImm { sz: W, rn: rax, imm: 1000 }, "cmp ax, 1000", &[0x66, 0x81, 0xf8, 0xe8, 0x03]);
+    t.alt(MInst::CmpImm { sz: B, rn: rax, imm: 5 }, "cmp al, 5", &[0x80, 0xf8, 0x05]);
+    t.alt(
+        MInst::TestImm { sz: Q, rn: rax, imm: 0x100 },
+        "test rax, 0x100",
+        &[0x48, 0xf7, 0xc0, 0x00, 0x01, 0x00, 0x00],
+    );
+    t.alt(MInst::TestImm { sz: L, rn: rax, imm: 0xff }, "test eax, 0xff", &[0xf7, 0xc0, 0xff, 0x00, 0x00, 0x00]);
+    t.alt(MInst::TestImm { sz: W, rn: rax, imm: 0x8000 }, "test ax, 0x8000", &[0x66, 0xf7, 0xc0, 0x00, 0x80]);
+    t.alt(MInst::TestImm { sz: B, rn: rax, imm: 1 }, "test al, 1", &[0xf6, 0xc0, 0x01]);
+
+    // (2) Shifts and rotates by one: `C0/C1 /n 01` here, the implicit-one
+    // `D0/D1 /n` form from the assembler. (`U64ToF` above has the same
+    // `shr r11, 1`.)
+    let shi = |op, sz, rd, rn, amt| MInst::ShiftImm { op, sz, rd, rn, amt };
+    t.alt(shi(ShOp::Shl, Q, rax, rax, 1), "shl rax, 1", &[0x48, 0xc1, 0xe0, 0x01]);
+    t.alt(shi(ShOp::Shl, L, r9, r9, 1), "shl r9d, 1", &[0x41, 0xc1, 0xe1, 0x01]);
+    t.alt(shi(ShOp::Shr, L, rcx, rcx, 1), "shr ecx, 1", &[0xc1, 0xe9, 0x01]);
+    // `shr edx, 1` as C1 /5 01.
+    t.c(shi(ShOp::Shr, L, rdx, rsi, 1), "mov edx, esi; .byte 0xc1, 0xea, 0x01");
+    t.alt(shi(ShOp::Sar, Q, r8, r8, 1), "sar r8, 1", &[0x49, 0xc1, 0xf8, 0x01]);
+    t.alt(shi(ShOp::Rol, B, rsi, rsi, 1), "rol sil, 1", &[0x40, 0xc0, 0xc6, 0x01]);
+    t.alt(shi(ShOp::Ror, W, rdx, rdx, 1), "ror dx, 1", &[0x66, 0xc1, 0xca, 0x01]);
+    t.alt(shi(ShOp::Rol, L, rdi, rdi, 1), "rol edi, 1", &[0xc1, 0xc7, 0x01]);
+
+    // (3) Zero extension from 32 bits is `mov r32, r/m32` (8B /r, the
+    // load direction); the assembler encodes a register-register `mov` in
+    // the store direction (89 /r).
+    let zext = |rd, rn| MInst::Ext { signed: false, from: L, to: Q, rd, rn };
+    t.alt(zext(rax, rcx), "mov eax, ecx", &[0x8b, 0xc1]);
+    t.alt(zext(r8, r9), "mov r8d, r9d", &[0x45, 0x8b, 0xc1]);
+    t.alt(zext(rsi, r12), "mov esi, r12d", &[0x41, 0x8b, 0xf4]);
+    t.alt(zext(rdi, rdi), "mov edi, edi", &[0x8b, 0xff]);
+
+    // (4) Word extraction uses the SSE4.1 `pextrw r/m16, xmm, imm8`
+    // (66 0F 3A 15 /r ib, xmm in ModRM.reg); the assembler picks the SSE2
+    // `pextrw r32, xmm, imm8` (66 0F C5 /r ib) for a register destination.
+    let extw = |rd, rn, lane| MInst::VExtr { size: 1, rd, rn, lane };
+    t.alt(extw(rax, x(1), 0), "pextrw eax, xmm1, 0", &[0x66, 0x0f, 0x3a, 0x15, 0xc8, 0x00]);
+    t.alt(extw(r9, x(10), 7), "pextrw r9d, xmm10, 7", &[0x66, 0x45, 0x0f, 0x3a, 0x15, 0xd1, 0x07]);
+    t.alt(extw(rsi, x(3), 3), "pextrw esi, xmm3, 3", &[0x66, 0x0f, 0x3a, 0x15, 0xde, 0x03]);
+
+    // (5) 16-bit locked instructions: the prefixes are emitted as
+    // `F0 66` (lock, operand size), the assembler writes `66 F0`. Legacy
+    // prefixes may come in any order.
+    let cas = |mem, rnew| MInst::LockCmpxchg { sz: W, mem, rnew };
+    t.alt(cas(mb(rdx, 0), rcx), "lock cmpxchg word ptr [rdx], cx", &[0xf0, 0x66, 0x0f, 0xb1, 0x0a]);
+    t.alt(
+        cas(mb(r12, 2), r9),
+        "lock cmpxchg word ptr [r12 + 2], r9w",
+        &[0xf0, 0x66, 0x45, 0x0f, 0xb1, 0x4c, 0x24, 0x02],
+    );
+    // `lock xadd word ptr [rdi], r11w`
+    t.c(
+        MInst::LockXadd { sz: W, sub: false, rd: rax, rs: rcx, mem: mb(rdi, 0) },
+        "mov r11, rcx; .byte 0xf0, 0x66, 0x44, 0x0f, 0xc1, 0x1f; mov rax, r11",
+    );
+    // `lock xadd word ptr [r8 + 6], r11w`
+    t.c(
+        MInst::LockXadd { sz: W, sub: true, rd: rdx, rs: rsi, mem: mb(r8, 6) },
+        "mov r11, rsi; neg r11; .byte 0xf0, 0x66, 0x45, 0x0f, 0xc1, 0x58, 0x06; mov rdx, r11",
+    );
+    // `lock cmpxchg word ptr [rdi], r11w`
+    t.c(
+        MInst::AtomicRmwLoop { op: RmwOp::And, sz: W, mem: mb(rdi, 0), rs: rcx },
+        "movzx eax, word ptr [rdi]; L@top:; mov r11, rax; and r11d, ecx; \
+         .byte 0xf0, 0x66, 0x44, 0x0f, 0xb1, 0x1f; jne L@top",
+    );
+    // `lock cmpxchg word ptr [r12 + 4], r11w`
+    t.c(
+        MInst::AtomicRmwLoop { op: RmwOp::Smax, sz: W, mem: mb(r12, 4), rs: rsi },
+        "movzx eax, word ptr [r12 + 4]; L@top:; mov r11, rax; cmp r11w, si; cmovl r11d, esi; \
+         .byte 0xf0, 0x66, 0x45, 0x0f, 0xb1, 0x5c, 0x24, 0x04; jne L@top",
+    );
+    // `lock cmpxchg word ptr [rsi + 8], r11w`
+    t.c(
+        MInst::AtomicRmwLoop { op: RmwOp::Nand, sz: W, mem: mb(rsi, 8), rs: r8 },
+        "movzx eax, word ptr [rsi + 8]; L@top:; mov r11, rax; and r11d, r8d; not r11d; \
+         .byte 0xf0, 0x66, 0x44, 0x0f, 0xb1, 0x5e, 0x08; jne L@top",
+    );
+    // `lock cmpxchg word ptr [rdx], r11w`
+    t.c(
+        MInst::AtomicRmwLoop { op: RmwOp::Umin, sz: W, mem: mb(rdx, 0), rs: r9 },
+        "movzx eax, word ptr [rdx]; L@top:; mov r11, rax; cmp r11w, r9w; cmova r11d, r9d; \
+         .byte 0xf0, 0x66, 0x44, 0x0f, 0xb1, 0x1a; jne L@top",
+    );
+}
+
+#[test]
+fn encodings_match_the_assembler() {
+    check("main", &cases());
+}
