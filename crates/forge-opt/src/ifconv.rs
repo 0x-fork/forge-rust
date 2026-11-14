@@ -37,7 +37,7 @@ fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<BlockC
     if dest.block == b || dest.block == h {
         return None;
     }
-    if !body.iter().all(|&i| f.inst(i).is_pure() || covered_load(f, i, dest.block)) {
+    if !body.iter().all(|&i| f.inst(i).is_pure() || covered_load(f, i, dest.block) || loaded_before(f, i, h)) {
         return None;
     }
     Some(dest)
@@ -76,14 +76,84 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
                         return true;
                     }
                 }
+                // A copy reads its source before writing anything (e.g. the
+                // element moved into the scratch buffer of a partition).
+                InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, src, n] } => {
+                    let (b2, o2) = decompose(f, src, 0);
+                    return crate::util::iconst_of(f, n).is_some_and(|(_, len)| b2 == b1 && o2 <= o1 && o1 + s1 <= o2 + len as i64);
+                }
                 ref d if d.is_pure() => {}
                 _ => return false,
             }
         }
         match *f.inst(last) {
             InstData::Jump { dest } if dest.block != blk => blk = dest.block,
+            // Both edges to one block (a select not formed yet).
+            InstData::Brif { then_dest, else_dest, .. } if then_dest.block == else_dest.block && then_dest.block != blk => {
+                blk = then_dest.block
+            }
             _ => return false,
         }
+    }
+    false
+}
+
+/// A load that may run at the end of `h` because the same bytes were
+/// already read on every path to `h`, by a load in a dominator of `h`, and
+/// no call (which could free them) lies on any path from that load to `h`
+/// (e.g. the pivot of a partition, read once before the loop and compared
+/// field by field in it).
+pub(crate) fn loaded_before(f: &Function, i: Inst, h: Block) -> bool {
+    use crate::alias::{Base, decompose};
+    use forge_ir::analysis::{Cfg, DomTree};
+    let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
+    if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
+        return false;
+    }
+    let (b1, o1) = decompose(f, addr, offset as i64);
+    if matches!(b1, Base::Unknown) {
+        return false;
+    }
+    let s1 = ty.bytes() as i64;
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let is_call = |j: &Inst| f.inst(*j).is_call();
+    let mut d = Some(h);
+    for _ in 0..64 {
+        let Some(db) = d else { return false };
+        let ins = f.block_insts(db);
+        let cover = ins.iter().rposition(|&j| match *f.inst(j) {
+            InstData::Load { ty: t2, flags: fl2, addr: a2, offset: off2 } if !fl2.contains(MemFlags::VOLATILE) => {
+                let (b2, o2) = decompose(f, a2, off2 as i64);
+                b2 == b1 && o2 <= o1 && o1 + s1 <= o2 + t2.bytes() as i64
+            }
+            _ => false,
+        });
+        if let Some(k) = cover {
+            // No call after it in its block, nor on any path from it to h.
+            if ins[k + 1..].iter().any(is_call) {
+                return false;
+            }
+            if db == h {
+                return true;
+            }
+            let mut seen = vec![false; f.blocks.len()];
+            let mut work = vec![h];
+            seen[h.index()] = true;
+            while let Some(b) = work.pop() {
+                if f.block_insts(b).iter().any(is_call) {
+                    return false;
+                }
+                for &p in cfg.preds(b) {
+                    if p != db && !seen[p.index()] {
+                        seen[p.index()] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            return true;
+        }
+        d = dt.idom(db);
     }
     false
 }

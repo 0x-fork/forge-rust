@@ -578,8 +578,14 @@ fn mark_readonly_arg_loads<'tcx>(
     let params = func.block_params(entry).to_vec();
     let mut idx = usize::from(matches!(fn_abi.ret.mode, PassMode::Indirect { .. }));
     let mut ro: smallvec::SmallVec<[(Value, i64); 4]> = smallvec::SmallVec::new();
+    let mut noalias: Vec<u32> = Vec::new();
     for arg in fn_abi.args.iter() {
         let n = crate::abi::arg_abi_params(tcx, arg).len();
+        match arg.mode {
+            PassMode::Direct(attrs) if attrs.regular.contains(ArgAttribute::NoAlias) && n == 1 => noalias.push(idx as u32),
+            PassMode::Pair(a, _) if a.regular.contains(ArgAttribute::NoAlias) && n == 2 => noalias.push(idx as u32),
+            _ => {}
+        }
         if let PassMode::Direct(attrs) = arg.mode {
             let size = attrs.pointee_size.bytes() as i64;
             if attrs.regular.contains(ArgAttribute::NoAlias | ArgAttribute::ReadOnly) && size > 0 && n == 1 {
@@ -591,6 +597,7 @@ fn mark_readonly_arg_loads<'tcx>(
         idx += n;
     }
     func.ro_args = ro.iter().map(|&(p, n)| (params.iter().position(|&q| q == p).unwrap() as u32, n as u32)).collect();
+    func.noalias_args = noalias.into_iter().filter(|&i| (i as usize) < params.len()).collect();
 }
 
 /// An `assume` whose condition is known to be false in this session.

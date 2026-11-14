@@ -64,6 +64,11 @@ pub struct Function {
     /// dereferenceable for this many bytes while the function runs (`&T`
     /// arguments with T free of interior mutability).
     pub ro_args: Vec<(u32, u32)>,
+    /// Entry params that are `noalias` pointers (`&mut T`, `&T` of a
+    /// `Freeze` type, `Box<T>`, and the data pointers of such slices): while
+    /// the function runs, memory accessed through one of them is accessed
+    /// through no pointer derived from another.
+    pub noalias_args: Vec<u32>,
 }
 
 impl Function {

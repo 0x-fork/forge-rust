@@ -7,7 +7,12 @@
 //! * pure instructions (constants themselves stay put: they are copied into
 //!   the preheader when a hoisted instruction needs them);
 //! * division/remainder by a constant that is neither 0 nor -1;
-//! * non-volatile loads marked both `readonly` and `notrap`.
+//! * non-volatile loads marked both `readonly` and `notrap`;
+//! * other non-volatile loads when nothing in the loop may write their
+//!   bytes (no aliasing store or copy, no call that may touch them) and
+//!   they are already read before the loop with no call in between, so
+//!   reading them in the preheader cannot fault (e.g. a partition's pivot,
+//!   with the scratch buffer it writes being a different `noalias` slice).
 
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
@@ -108,6 +113,7 @@ pub fn licm(f: &mut Function) -> bool {
         li = LoopInfo::compute(f, &cfg, &dt);
     }
     let mut iblock = inst_blocks(f);
+    let alias = crate::alias::AliasInfo::compute(f);
     let mut in_loop = BitSet::new(f.blocks.len());
     // Innermost loops first (headers of inner loops come later in RPO).
     for l in li.loops.iter().rev() {
@@ -131,6 +137,31 @@ pub fn licm(f: &mut Function) -> bool {
                 ValueDef::Alias(_) => unreachable!(),
             }
         };
+        // Memory the loop may write (for hoisting plain loads).
+        let mut writes: SmallVec<[crate::alias::Loc; 8]> = SmallVec::new();
+        let mut opaque = false;
+        for &b in &l.blocks {
+            for &i in f.block_insts(b) {
+                match *f.inst(i) {
+                    InstData::Store { addr, offset, value, .. } => writes.push(crate::alias::loc(f, addr, offset as i64, f.value_type(value).bytes() as u64)),
+                    InstData::MemOp { args: [d, _, n], .. } => {
+                        let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
+                        writes.push(crate::alias::loc(f, d, 0, len));
+                    }
+                    ref d if d.is_call() || (d.writes_memory() && !matches!(d, InstData::Store { .. } | InstData::MemOp { .. })) => opaque = true,
+                    _ => {}
+                }
+            }
+        }
+        let alias = &alias;
+        let plain_load_ok = |f: &Function, i: Inst| -> bool {
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
+            if flags.contains(MemFlags::VOLATILE) || opaque || writes.len() > 64 {
+                return false;
+            }
+            let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
+            !writes.iter().any(|w| alias.may_alias(w, &l)) && crate::ifconv::loaded_before(f, i, ph)
+        };
         let mut hoisted: Vec<Inst> = Vec::new();
         let mut const_copies: FxHashMap<Value, Value> = FxHashMap::default();
         let mut hoisted_set = BitSet::new(f.insts.len());
@@ -140,7 +171,7 @@ pub fn licm(f: &mut Function) -> bool {
             for k in 0..n.saturating_sub(1) {
                 let i = f.blocks[b.index()].insts[k];
                 let d = *f.inst(i);
-                if !hoistable(f, &d) {
+                if !hoistable(f, &d) && !(matches!(d, InstData::Load { .. }) && plain_load_ok(f, i)) {
                     continue;
                 }
                 let mut ok = true;

@@ -2591,3 +2591,71 @@ block5:
     assert_not(&t, "@tok");
     let _ = Val::i64(0);
 }
+
+/// A partition loop: compares each element of `v` (param 0) with the pivot
+/// `v[k]` (read once before the loop) and writes into `scratch` (param 1).
+const PARTITION: &str = r#"
+decl @opaque() import
+func @f(i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = iconst.i64 3
+  v5 = ishl v3, v4
+  v6 = iadd v0, v5
+  v7 = load.i64 notrap v6
+  v8 = iconst.i64 0
+  jump block1(v8, v8)
+block1(v9: i64, v10: i64):
+  v11 = icmp ult v9, v2
+  brif v11, block2, block3
+block2:
+  v12 = ishl v9, v4
+  v13 = iadd v0, v12
+  v14 = load.i64 notrap v13
+  v15 = load.i64 notrap v6
+  v16 = icmp ult v14, v15
+  v17 = uext.i64 v16
+  v18 = ishl v10, v4
+  v19 = iadd DST, v18
+  store v14, v19
+  CALL
+  v20 = iadd v10, v17
+  v21 = iconst.i64 1
+  v22 = iadd v9, v21
+  jump block1(v22, v20)
+block3:
+  v23 = iadd v10, v7
+  return v23
+}
+"#;
+
+fn partition(dst: &str, call: bool, noalias: &[u32]) -> String {
+    let src = PARTITION.replace("DST", dst).replace("  CALL\n", if call { "  call @opaque()\n" } else { "" });
+    let mut m = parse(&src);
+    for b in m.bodies.iter_mut().flatten() {
+        b.noalias_args = noalias.to_vec();
+    }
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2 };
+    for b in m.bodies.iter_mut().flatten() {
+        run_pass("licm", b, &cx);
+        forge_ir::verify::verify_function(b, Some(&decls)).unwrap();
+    }
+    text(&m, "f")
+}
+
+#[test]
+fn licm_hoists_pivot_load_past_stores_to_another_noalias_slice() {
+    // The pivot load `v15` leaves the loop: stores go through param 1.
+    let t = partition("v1", false, &[0, 1]);
+    let body = t.split("block2:").nth(1).unwrap().split("block3:").next().unwrap();
+    assert!(!body.contains("load.i64 notrap v6"), "{t}");
+}
+
+#[test]
+fn licm_keeps_pivot_load_without_noalias_or_with_a_call() {
+    for (dst, call, na) in [("v1", false, &[][..]), ("v0", false, &[0, 1][..]), ("v1", true, &[0, 1][..])] {
+        let t = partition(dst, call, na);
+        let body = t.split("block2:").nth(1).unwrap().split("block3:").next().unwrap();
+        assert!(body.contains("load.i64 notrap v6"), "{dst} {call} {na:?}\n{t}");
+    }
+}

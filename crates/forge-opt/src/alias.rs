@@ -97,6 +97,92 @@ pub fn loc(f: &Function, addr: Value, off: i64, size: u64) -> Loc {
     Loc { base, off, size }
 }
 
+const ROOT_NONE: u32 = u32::MAX; // not computed / not derived
+const ROOT_MIXED: u32 = u32::MAX - 1; // several roots, or a root and something else
+
+/// For each value: the `noalias` entry param it is derived from by pointer
+/// arithmetic (`nonnull`, `iadd`/`isub` with a non-pointer operand,
+/// `select` and block params agreeing on one root), as a param index.
+fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
+    let mut root = vec![ROOT_NONE; f.values.len()];
+    let Some(entry) = f.entry_block() else { return root };
+    if f.noalias_args.is_empty() {
+        return root;
+    }
+    let params = f.block_params(entry);
+    for &i in &f.noalias_args {
+        if let Some(&p) = params.get(i as usize) {
+            root[p.index()] = i;
+        }
+    }
+    // A value is "plain" (no root) unless it is computed from a root; plain
+    // values never change, so only rooted ones need the fixpoint.
+    let join = |a: u32, b: u32| if a == ROOT_NONE { b } else if b == ROOT_NONE || a == b { a } else { ROOT_MIXED };
+    for _ in 0..8 {
+        let mut changed = false;
+        for &b in rpo {
+            for &i in f.block_insts(b) {
+                let r = match *f.inst(i) {
+                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[f.resolve(arg).index()],
+                    InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                        let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
+                        match (rx, ry) {
+                            (ROOT_NONE, r) | (r, ROOT_NONE) => r,
+                            _ => ROOT_MIXED,
+                        }
+                    }
+                    InstData::Binary { op: BinaryOp::Isub, args: [x, y] } if root[f.resolve(y).index()] == ROOT_NONE => root[f.resolve(x).index()],
+                    InstData::Select { args: [x, y], .. } => {
+                        let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
+                        if rx == ROOT_NONE || ry == ROOT_NONE { if rx == ry { ROOT_NONE } else { ROOT_MIXED } } else { join(rx, ry) }
+                    }
+                    _ => continue,
+                };
+                let v = f.first_result(i);
+                if r != root[v.index()] && root[v.index()] != ROOT_MIXED {
+                    root[v.index()] = if root[v.index()] == ROOT_NONE { r } else { join(root[v.index()], r) };
+                    changed = true;
+                }
+            }
+            // Block params: all incoming arguments must agree.
+            if let Some(t) = f.terminator(b) {
+                for e in 0..crate::util::num_edges(f, t) {
+                    let bc = crate::util::edge(f, t, e);
+                    for (k, &a) in f.list(bc.args).iter().enumerate() {
+                        let pv = f.block_params(bc.block)[k];
+                        let ra = root[f.resolve(a).index()];
+                        let cur = root[pv.index()];
+                        if cur == ROOT_MIXED || ra == cur {
+                            continue;
+                        }
+                        root[pv.index()] = if cur == ROOT_NONE { ra } else { ROOT_MIXED };
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A param that some edge feeds with a plain value is not rooted: the
+    // join above treats "plain" as "unknown yet"; recheck every edge.
+    for &b in rpo {
+        if let Some(t) = f.terminator(b) {
+            for e in 0..crate::util::num_edges(f, t) {
+                let bc = crate::util::edge(f, t, e);
+                for (k, &a) in f.list(bc.args).iter().enumerate() {
+                    let pv = f.block_params(bc.block)[k];
+                    if root[pv.index()] != ROOT_NONE && root[f.resolve(a).index()] == ROOT_NONE {
+                        root[pv.index()] = ROOT_MIXED;
+                    }
+                }
+            }
+        }
+    }
+    root
+}
+
 /// Per-function alias facts.
 pub struct AliasInfo {
     /// Slots whose address escapes.
@@ -104,6 +190,8 @@ pub struct AliasInfo {
     /// For each value: the slot it points into (if derived from `stack_addr`
     /// through constant offsets).
     pub slot_of: Vec<StackSlot>,
+    /// `noalias` param root of each value (see `noalias_roots`).
+    root: Vec<u32>,
 }
 
 impl AliasInfo {
@@ -156,7 +244,8 @@ impl AliasInfo {
                 }
             }
         }
-        AliasInfo { escaped, slot_of }
+        let root = noalias_roots(f, rpo);
+        AliasInfo { escaped, slot_of, root }
     }
 
     /// A base that only this function can access (non-escaping slot).
@@ -174,9 +263,22 @@ impl AliasInfo {
             (Slot(_), _) | (_, Slot(_)) => false,
             (Sym(x), Sym(y)) => x == y && a.overlaps(b),
             (Tls(x), Tls(y)) => x == y && a.overlaps(b),
-            (Val(x), Val(y)) => x != y || a.overlaps(b),
+            (Val(x), Val(y)) => {
+                if x != y {
+                    // Derived from two different noalias params: disjoint.
+                    let (rx, ry) = (self.root_of(x), self.root_of(y));
+                    !(rx < ROOT_MIXED && ry < ROOT_MIXED && rx != ry)
+                } else {
+                    a.overlaps(b)
+                }
+            }
             _ => true,
         }
+    }
+
+    #[inline]
+    fn root_of(&self, v: Value) -> u32 {
+        self.root.get(v.index()).copied().unwrap_or(ROOT_NONE)
     }
 
     /// Can a call (or other opaque memory effect) touch `l`?
