@@ -832,6 +832,9 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         }
         _ => {}
     }
+    if name.starts_with("llvm.x86.") {
+        return codegen_x86_intrinsic_call(fx, name, args, ret, span);
+    }
     let Some(rest) = name.strip_prefix("llvm.aarch64.") else {
         fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
     };
@@ -1029,4 +1032,119 @@ fn lane_binop(fx: &mut FunctionCx<'_, '_, '_>, kind: &str, ty: Type, a: Value, b
         _ => fx.tcx.dcx().span_fatal(span, format!("unsupported lane operation `{kind}` on {ty}")),
     };
     fx.bcx.binary(op, a, b)
+}
+
+/// `llvm.x86.*` intrinsics called by `core::arch`. Forge's x86-64 target has
+/// the baseline features only (SSE2), and `cpuid` reports no others (see
+/// `codegen_inline_asm`), so code behind run-time feature detection is never
+/// selected: intrinsics of other features abort if they are ever reached.
+/// The SSE2 ones in common use are emulated lane by lane.
+fn codegen_x86_intrinsic_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    name: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+    span: Span,
+) {
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let rest = name.strip_prefix("llvm.x86.").unwrap();
+    let (feature, base) = rest.split_once('.').unwrap_or((rest, ""));
+    let base = base.trim_end_matches(".128").trim_end_matches(".256");
+    match base {
+        // High half of the 16x16 product.
+        "pmulhu.w" | "pmulh.w" => {
+            let signed = base == "pmulh.w";
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let wa = fx.bcx.int_cast(a, Type::I32, signed);
+                let wb = fx.bcx.int_cast(b, Type::I32, signed);
+                let p = fx.bcx.imul(wa, wb);
+                let sh = fx.bcx.iconst(Type::I32, 16);
+                let hi = fx.bcx.ushr(p, sh);
+                let v = fx.bcx.int_cast(hi, l.ty, false);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        // r[i] = a[2i] * b[2i] + a[2i+1] * b[2i+1] (i16 lanes -> i32 lanes).
+        "pmadd.wd" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            for i in 0..rl.count {
+                let mut sum = fx.bcx.iconst(Type::I32, 0);
+                for j in [2 * i, 2 * i + 1] {
+                    let a = read_lane(fx, px, &l, j);
+                    let b = read_lane(fx, py, &l, j);
+                    let wa = fx.bcx.int_cast(a, Type::I32, true);
+                    let wb = fx.bcx.int_cast(b, Type::I32, true);
+                    let p = fx.bcx.imul(wa, wb);
+                    sum = fx.bcx.iadd(sum, p);
+                }
+                write_lane(fx, d.ptr, &rl, i, sum);
+            }
+            finish_dest(fx, d);
+        }
+        // Sum of absolute differences of each group of 8 bytes (-> u64 lanes).
+        "psad.bw" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            for i in 0..rl.count {
+                let mut sum = fx.bcx.iconst(Type::I64, 0);
+                for j in 8 * i..8 * i + 8 {
+                    let a = read_lane(fx, px, &l, j);
+                    let b = read_lane(fx, py, &l, j);
+                    let hi = fx.bcx.binary(BinaryOp::Umax, a, b);
+                    let lo = fx.bcx.binary(BinaryOp::Umin, a, b);
+                    let diff = fx.bcx.isub(hi, lo);
+                    let w = fx.bcx.int_cast(diff, Type::I64, false);
+                    sum = fx.bcx.iadd(sum, w);
+                }
+                write_lane(fx, d.ptr, &rl, i, sum);
+            }
+            finish_dest(fx, d);
+        }
+        // Byte shuffle within each 16-byte group:
+        // r[i] = idx[i] & 0x80 ? 0 : a[group + (idx[i] & 15)].
+        "pshuf.b" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let tbase = px.get_addr(fx);
+            for i in 0..l.count {
+                let k = read_lane(fx, py, &l, i);
+                let k64 = fx.bcx.int_cast(k, Type::PTR, false);
+                let zero = fx.bcx.icmp_imm(IntCC::Ugt, k64, 127);
+                let low = fx.bcx.band_imm(k64, 15);
+                let a = fx.bcx.iadd(tbase, low);
+                let v = fx.bcx.load(Type::I8, MemFlags::NOTRAP, a, (i & !15) as i32);
+                let z = fx.bcx.iconst(Type::I8, 0);
+                let v = fx.bcx.select(zero, z, v);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        _ if matches!(feature, "sse" | "sse2") => {
+            fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
+        }
+        // Not a baseline feature: never selected at run time.
+        _ => {
+            for i in 0..args.len() {
+                op(fx, i);
+            }
+            let abort = fx.mcx.lib_func("abort", &[], &[]);
+            fx.bcx.call(abort, &[], &[]);
+        }
+    }
 }
