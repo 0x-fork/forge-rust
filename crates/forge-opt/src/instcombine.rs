@@ -642,6 +642,17 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             _ => {}
         }
     }
+    // Shift amounts are taken modulo the width: `x >> (y & (w - 1))` is
+    // `x >> y`.
+    if matches!(op, Ishl | Ushr | Sshr | Rotl | Rotr)
+        && matches!(w, 32 | 64)
+        && let Some(InstData::Binary { op: Band, args: [y, m] }) = c.def(b)
+        && let Some(k) = c.ic(m)
+        && k & (w as u128 - 1) == w as u128 - 1
+        && c.f.value_type(y) == c.f.value_type(b)
+    {
+        return Act::Rewrite(InstData::Binary { op, args: [a, y] });
+    }
     // Patterns on the defining instructions.
     let da = c.def(a);
     let db = c.def(b);
@@ -1206,6 +1217,23 @@ pub(crate) fn ord3(f: &Function, v: Value, depth: u32) -> Option<(Value, Value, 
     }
 }
 
+/// Value of `v` if it is an i128 constant expression (constants combined
+/// with `bor`/`band`/`bxor`/`ishl`/`ushr`/`iadd`: wide constants are built
+/// that way since `iconst` holds 64 bits).
+fn const128(f: &Function, v: Value, depth: u32) -> Option<u128> {
+    if depth > 8 {
+        return None;
+    }
+    let v = f.resolve(v);
+    if let Some((_, k)) = const_of(f, v) {
+        return Some(k);
+    }
+    let InstData::Binary { op, args: [a, b] } = *f.value_inst_data(v)? else { return None };
+    let ty = f.value_type(v);
+    let (x, y) = (const128(f, a, depth + 1)?, const128(f, b, depth + 1)?);
+    fold::binary(op, ty, x, y)
+}
+
 /// `icmp cc t, k` for a three-way comparison `t` (see [`ord3`]): a
 /// constant, or the compare of its operands.
 fn ord_cmp(f: &Function, t: Value, cc: IntCC, k: u128, ty: Type) -> Option<Result<bool, InstData>> {
@@ -1232,6 +1260,41 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let res = |c: &mut Cx, x: bool| c.konst(Type::I8, x as u128).map_or(Act::Keep, Act::Replace);
     if let (Some(x), Some(y)) = (ca, cb) {
         return res(c, fold::icmp(cc, ty, x, y));
+    }
+    // `(C & (1 << x)) ==/!= 0` on i128 with a constant C (an
+    // ASCII class bitmap, `unicode-ident`'s ASCII_CONTINUE): test the bit in
+    // the right 64-bit half.
+    if ty == Type::I128 && matches!(cc, IntCC::Eq | IntCC::Ne) && (ca == Some(0) || cb == Some(0)) {
+        let t = if cb == Some(0) { a } else { b };
+        if let Some(&InstData::Binary { op: BinaryOp::Band, args: [p, q] }) = c.f.value_inst_data(c.f.resolve(t)) {
+            for (m, sh) in [(p, q), (q, p)] {
+                let Some(k) = const128(c.f, m, 0) else { continue };
+                let Some(&InstData::Binary { op: BinaryOp::Ishl, args: [one, x] }) = c.f.value_inst_data(c.f.resolve(sh)) else { continue };
+                // (Shift amounts are taken modulo 128.)
+                if c.ic(one) != Some(1) {
+                    continue;
+                }
+                let x64 = c.ins(InstData::Unary { op: UnaryOp::Trunc, ty: Type::I64, arg: x }, Type::I64);
+                let (Some(lo), Some(hi), Some(c64), Some(c63), Some(one64)) = (
+                    c.konst(Type::I64, k & u64::MAX as u128),
+                    c.konst(Type::I64, k >> 64),
+                    c.konst(Type::I64, 64),
+                    c.konst(Type::I64, 63),
+                    c.konst(Type::I64, 1),
+                ) else {
+                    continue;
+                };
+                let b6 = c.bin(BinaryOp::Band, x64, c64);
+                let Some(z0) = c.konst(Type::I64, 0) else { continue };
+                let up = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [b6, z0] }, Type::I8);
+                let half = c.ins(InstData::Select { cond: up, args: [hi, lo] }, Type::I64);
+                let s6 = c.bin(BinaryOp::Band, x64, c63);
+                let sh2 = c.bin(BinaryOp::Ushr, half, s6);
+                let bit = c.bin(BinaryOp::Band, sh2, one64);
+                let Some(z) = c.konst(Type::I64, 0) else { continue };
+                return Act::Rewrite(InstData::Icmp { cc, args: [bit, z] });
+            }
+        }
     }
     // A three-way comparison against a constant: compare the operands; a
     // select between such values (or constants): compare each arm.

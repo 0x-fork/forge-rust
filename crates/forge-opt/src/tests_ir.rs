@@ -2944,3 +2944,32 @@ block2(v12: i8):
     let t = text(&m, "f");
     assert_not(&t, "isub");
 }
+
+#[test]
+fn i128_bitmap_tests_use_one_64_bit_half() {
+    // (C & (1 << x)) != 0 on a 128-bit ASCII class bitmap (C = hi << 64 | lo).
+    use forge_interp::Val;
+    let src = r#"
+func @f(i32) -> i8 export {
+block0(v0: i32):
+  v3 = uext.i128 v0
+  v4 = iconst.i128 1
+  v5 = ishl v4, v3
+  v6 = iconst.i128 287948901175001088
+  v7 = iconst.i128 576460745995190270
+  v8 = iconst.i128 64
+  v9 = ishl v7, v8
+  v10 = bor v6, v9
+  v11 = band v5, v10
+  v12 = iconst.i128 0
+  v13 = icmp ne v11, v12
+  return v13
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = [0u32, 1, 47, 48, 57, 58, 63, 64, 65, 95, 97, 122, 123, 127, 128, 175, 200, 255]
+        .iter()
+        .map(|&x| ("f", vec![Val::new(forge_ir::Type::I32, x as u128)]))
+        .collect();
+    let m = opt(src, OptLevel::O2, &runs);
+    assert_not(&text(&m, "f"), "i128");
+}
