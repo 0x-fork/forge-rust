@@ -994,9 +994,10 @@ fn thread_one(f: &mut Function, skip: &mut BitSet) -> Option<bool> {
         for &i in f.block_insts(ub) {
             let (mut hit, mut param) = (false, false);
             f.for_each_arg(i, |v| match f.values[f.resolve(v).index()].def {
-                ValueDef::Result(d, n) if body.contains(&d) => {
+                ValueDef::Result(d, _) if body.contains(&d) => {
                     hit = true;
-                    bad |= n != 0;
+                    // Copies (of it and of the body values it uses) have one result.
+                    bad |= !body.iter().all(|&bi| f.num_results(bi) == 1);
                 }
                 ValueDef::Param(pb, _) if pb == b => param = true,
                 _ => {}

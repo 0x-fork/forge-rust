@@ -3653,3 +3653,40 @@ block3:
     assert_not(&t, "switch");
     assert_not(&t, "isub");
 }
+
+#[test]
+fn threading_keeps_two_result_body_values_used_later() {
+    // The merge block computes a checked add whose sum a successor uses:
+    // such a body value is not recomputed in the successor (the block is
+    // left alone), and the result stays valid.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = iconst.i64 7
+  jump block3(v2)
+block2:
+  jump block3(v1)
+block3(v3: i64):
+  v4 = iconst.i64 1
+  v5, v6 = uadd_overflow v3, v4
+  v7 = iconst.i64 8
+  v8 = icmp eq v5, v7
+  brif v8, block4, block5
+block4:
+  v9 = uext.i64 v6
+  v10 = iadd v5, v9
+  return v10
+block5:
+  v11 = iadd v5, v3
+  return v11
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> =
+        [(1u64, 0u64), (0, 7), (0, 9), (0, u64::MAX), (1, u64::MAX)].iter().map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)])).collect();
+    let m = passes(src, &["jump_thread", "dce", "cfg_simplify"]);
+    check_runs(src, &m, &runs);
+    opt(src, OptLevel::O3, &runs);
+}
