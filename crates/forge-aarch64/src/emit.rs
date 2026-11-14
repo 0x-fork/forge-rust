@@ -1511,6 +1511,23 @@ impl Emitter<'_> {
                     }
                 }
             }
+            MInst::TlsAddr { target, elf: true, .. } => {
+                // ELF TLS descriptor call. The linker relaxes these four
+                // instructions to initial-exec or local-exec when it links
+                // an executable, so their shape (x0, then `blr`) is fixed.
+                // The resolver returns the variable's offset from the
+                // thread pointer in x0.
+                self.reloc(RelocKind::Arm64TlsDescPage21, target, 0);
+                self.put(enc_adrp(0));
+                self.reloc(RelocKind::Arm64TlsDescLd64Lo12, target, 0);
+                self.put(enc_ldst_uimm(ldst_base_load(LoadOp::X64), 1, 0, 0));
+                self.reloc(RelocKind::Arm64TlsDescAddLo12, target, 0);
+                self.put(enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 0, false));
+                self.reloc(RelocKind::Arm64TlsDescCall, target, 0);
+                self.put(enc_blr(1));
+                self.put(MRS_TPIDR_EL0 | 1);
+                self.put(enc_alu_rrr(AluOp::Add, Size::X, 0, 1, 0));
+            }
             MInst::TlsAddr { target, .. } => {
                 self.reloc(RelocKind::Arm64TlvPage21, target, 0);
                 self.put(enc_adrp(0));

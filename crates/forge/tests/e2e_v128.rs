@@ -774,7 +774,7 @@ block0(a: v128):
 }
 "#;
     let m = forge::ir::parse::parse_module(ir).unwrap();
-    let opts = forge::CompileOptions { threads: 1, ..Default::default() };
+    let opts = forge::CompileOptions { triple: common::test_triple(), threads: 1, ..Default::default() };
     let e = forge::compile_module(m, &opts).unwrap_err().to_string();
     assert!(e.contains("variadic v128"), "{e}");
 }

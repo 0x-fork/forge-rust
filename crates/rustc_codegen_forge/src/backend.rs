@@ -5,6 +5,12 @@
 #[cfg(feature = "backend")]
 pub(crate) use forge::{CompileOptions, OptLevel, compile_module, ir};
 
+/// Whether Forge has a backend for the LLVM-style `triple`.
+#[cfg(feature = "backend")]
+pub(crate) fn check_target(triple: &str) -> Result<(), String> {
+    forge::lookup_isa(triple).map(|_| ()).map_err(|e| e.to_string())
+}
+
 #[cfg(not(feature = "backend"))]
 mod stub {
     pub(crate) use forge_ir as ir;
@@ -24,6 +30,10 @@ mod stub {
         pub verify: bool,
         pub threads: usize,
         pub function_sections: bool,
+    }
+
+    pub(crate) fn check_target(_triple: &str) -> Result<(), String> {
+        Ok(())
     }
 
     pub(crate) fn compile_module(_m: ir::Module, _o: &CompileOptions) -> Result<Vec<u8>, String> {

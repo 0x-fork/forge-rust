@@ -70,7 +70,7 @@ impl<'a> Lower<'a> {
                     defs: PRegSet::EMPTY.with(x(0)),
                     clobbers: caller_saved(),
                 });
-                self.emit(MInst::TlsAddr { target: RelocTarget::Data(data), info });
+                self.emit(MInst::TlsAddr { target: RelocTarget::Data(data), info, elf: !self.darwin });
                 self.emit(MInst::Mov { rd, rm: xr(0) });
             }
             InstData::Call { callee, args } => {
@@ -209,18 +209,27 @@ impl<'a> Lower<'a> {
         self.emit(MInst::CSel { op: CselOp::Csinc, sz: Size::W, cond: c.invert(), rd, rn: zr(), rm: zr() });
     }
 
+    /// Whether the address of a symbol with this linkage is loaded from the
+    /// GOT. Symbols defined elsewhere always are. On ELF so is every symbol
+    /// with default visibility: in a shared object it can be preempted, and
+    /// the linker rejects direct page relocations against it (it relaxes
+    /// the GOT load back to `adrp` + `add` when the symbol turns out local).
+    fn through_got(&self, l: Linkage) -> bool {
+        matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && l == Linkage::Export)
+    }
+
     fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {
         Ok(match sym {
             Symbol::Func(id) => {
                 let l = self.decls.func(id).linkage;
-                (RelocTarget::Func(id), matches!(l, Linkage::Import | Linkage::Weak))
+                (RelocTarget::Func(id), self.through_got(l))
             }
             Symbol::Data(id) => {
                 let d = self.decls.data(id);
                 if d.kind == DataKind::ThreadLocal {
                     return Err(CodegenError::Invalid(format!("symbol_addr of thread-local @{}; use tls_addr", d.name)));
                 }
-                (RelocTarget::Data(id), matches!(d.linkage, Linkage::Import | Linkage::Weak))
+                (RelocTarget::Data(id), self.through_got(d.linkage))
             }
         })
     }

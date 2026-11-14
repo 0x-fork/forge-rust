@@ -84,6 +84,15 @@ pub enum RelocKind {
     Arm64TlvPage21,
     /// AArch64 `ldr` offset of a thread-local variable descriptor.
     Arm64TlvPageOff12,
+    /// ELF TLS descriptor sequence (`adrp x0` / `ldr x1, [x0]` / `add x0` /
+    /// `blr x1`): page of the descriptor, on the `adrp`.
+    Arm64TlsDescPage21,
+    /// ... offset of the descriptor, on the `ldr`.
+    Arm64TlsDescLd64Lo12,
+    /// ... offset of the descriptor, on the `add`.
+    Arm64TlsDescAddLo12,
+    /// ... marker on the `blr` (lets the linker relax the sequence).
+    Arm64TlsDescCall,
     /// Absolute 64-bit address.
     Abs64,
 }

@@ -158,6 +158,7 @@ pub(crate) fn write(
                 RelocKind::Arm64TlvPage21 => (macho::ARM64_RELOC_TLVP_LOAD_PAGE21, true),
                 RelocKind::Arm64TlvPageOff12 => (macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false),
                 RelocKind::Abs64 => (macho::ARM64_RELOC_UNSIGNED, false),
+                k => return Err(ObjectError(format!("relocation {k:?} has no Mach-O form"))),
             };
             let r_length = if r.kind == RelocKind::Abs64 { 3 } else { 2 };
             if r.addend != 0

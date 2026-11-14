@@ -570,7 +570,7 @@ pub enum MInst {
 
     SymbolAddr { rd: Reg, target: RelocTarget, offset: i64, got: bool },
     /// x0 = address of the thread-local `target` (Mach-O TLV call).
-    TlsAddr { target: RelocTarget, info: u32 },
+    TlsAddr { target: RelocTarget, info: u32, elf: bool },
     /// rd = sp + offset of IR stack slot + off
     StackAddr { rd: Reg, slot: u32, off: i64 },
 

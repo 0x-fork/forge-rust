@@ -428,7 +428,9 @@ int main(void) {
     }
     let dis = common::disasm_ir(ir);
     let body = |name: &str| {
-        let s = &dis[dis.find(&format!("<_{name}>:")).unwrap_or_else(|| panic!("{name} in\n{dis}"))..];
+        // Mach-O symbols carry a `_` prefix, ELF symbols do not.
+        let at = dis.find(&format!("<_{name}>:")).or_else(|| dis.find(&format!("<{name}>:")));
+        let s = &dis[at.unwrap_or_else(|| panic!("{name} in\n{dis}"))..];
         s[..s[1..].find("\n\n").map_or(s.len(), |e| e + 1)].to_string()
     };
     // Straight-line bodies: a `b` can only be the tail call.

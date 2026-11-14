@@ -73,6 +73,11 @@ impl CodegenBackend for ForgeCodegenBackend {
             }
             (false, LtoCli::Unspecified | LtoCli::No) => {}
         }
+        // Refuse targets Forge has no ABI / object format for before any
+        // code is generated.
+        if let Err(e) = backend::check_target(&sess.target.llvm_target) {
+            sess.dcx().fatal(format!("rustc_codegen_forge: {e}"));
+        }
         CodegenBackendInit {
             global_backend_features: vec![],
             replaced_intrinsics: vec![],

@@ -57,10 +57,16 @@ impl From<CodegenError> for Error {
 
 /// Looks up the instruction-set backend for `triple`.
 pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
+    use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
-    match t.arch {
-        codegen::Arch::Aarch64 => Ok(forge_aarch64::isa(t)),
-        a => Err(Error(format!("no backend for architecture {a:?} yet"))),
+    // One arm per supported (architecture, OS) pair: a target without its
+    // own ABI and object-format support must be refused, not compiled with
+    // another platform's conventions.
+    match (t.arch, t.os) {
+        (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
+        _ => Err(Error(format!(
+            "target `{triple}` is not supported by Forge yet (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu)"
+        ))),
     }
 }
 
