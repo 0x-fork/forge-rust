@@ -276,18 +276,22 @@ fn binary_cases() -> Vec<Case> {
             v.push(vcase(format!("m = vconst 0x4100000000000003, 0xffffffffffffffff\n  r = v{op}.{s} a, m"), None));
         }
     }
-    // saturating doubling multiplies (high half), table lookup
-    for s in [VecShape::I16x8, VecShape::I32x4] {
-        for op in ["sqdmulh", "sqrdmulh"] {
-            v.push(vcase(format!("r = v{op}.{s} a, b"), None));
-            v.push(vcase(format!("r = v{op}.{s} a, a"), None));
-            v.push(vcase(format!("m = vconst 0x8000800080008000, 0x8000000080000000\n  r = v{op}.{s} a, m"), None));
+    // saturating doubling multiplies (high half), table lookup: AArch64
+    // NEON operations, generated only from `core::arch::aarch64` (the x86-64
+    // backend rejects them).
+    if common::native() {
+        for s in [VecShape::I16x8, VecShape::I32x4] {
+            for op in ["sqdmulh", "sqrdmulh"] {
+                v.push(vcase(format!("r = v{op}.{s} a, b"), None));
+                v.push(vcase(format!("r = v{op}.{s} a, a"), None));
+                v.push(vcase(format!("m = vconst 0x8000800080008000, 0x8000000080000000\n  r = v{op}.{s} a, m"), None));
+            }
         }
+        v.push(vcase("r = vswizzle.i8x16 a, b", None));
+        v.push(vcase("r = vswizzle.i8x16 a, a", None));
+        v.push(vcase("m = vconst 0x0f0e0d0c0b0a0908, 0x1011800001020304\n  r = vswizzle.i8x16 a, m", None));
+        v.push(vcase("k = iconst.i8 15\n  m = splat.i8x16 k\n  i = vband.i8x16 b, m\n  r = vswizzle.i8x16 a, i", None));
     }
-    v.push(vcase("r = vswizzle.i8x16 a, b", None));
-    v.push(vcase("r = vswizzle.i8x16 a, a", None));
-    v.push(vcase("m = vconst 0x0f0e0d0c0b0a0908, 0x1011800001020304\n  r = vswizzle.i8x16 a, m", None));
-    v.push(vcase("k = iconst.i8 15\n  m = splat.i8x16 k\n  i = vband.i8x16 b, m\n  r = vswizzle.i8x16 a, i", None));
     for s in FLOAT_SHAPES {
         for op in ["fadd", "fsub", "fmul", "fdiv", "fmin", "fmax", "fcopysign"] {
             v.push(vcase(format!("r = v{op}.{s} a, b"), Some(s)));

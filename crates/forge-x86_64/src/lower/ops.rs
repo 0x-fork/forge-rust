@@ -734,6 +734,9 @@ impl<'a> Lower<'a> {
             }
         };
         match op {
+            BinaryOp::Sqdmulh | BinaryOp::Sqrdmulh | BinaryOp::Swizzle => {
+                return Err(CodegenError::Invalid(format!("{op:?} is a vector-only operation (AArch64 NEON)")));
+            }
             BinaryOp::Iadd => self.emit(MInst::Alu { op: AluOp::Add, sz, flags: false, rd, rn, rm }),
             BinaryOp::Isub => self.emit(MInst::Alu { op: AluOp::Sub, sz, flags: false, rd, rn, rm }),
             BinaryOp::Imul => self.emit(MInst::Alu { op: AluOp::Imul, sz, flags: false, rd, rn, rm }),
