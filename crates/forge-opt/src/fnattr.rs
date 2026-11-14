@@ -282,7 +282,7 @@ pub fn summarize(f: &Function, me: FuncId, decls: &ModuleDecls, lookup: &dyn Fn(
                 for &i in f.block_insts(b) {
                     let d = f.inst(i);
                     match d {
-                        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
+                        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
                             for e in 0..num_edges(f, i) {
                                 let bc = edge(f, i, e);
                                 for (k, &a) in f.list(bc.args).iter().enumerate() {

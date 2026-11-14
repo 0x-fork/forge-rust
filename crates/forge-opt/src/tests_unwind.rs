@@ -381,3 +381,202 @@ block2: cold
     assert!(printed.contains("invoke block1, catch block2") && printed.contains("landingpad") && printed.starts_with("unwind"), "{printed}");
     assert!(printed.contains("decl @sink(i64) import nounwind"), "{printed}");
 }
+
+const ALLOC: &str = r#"
+decl @__rust_alloc(i64, i64) -> i64 import nounwind
+decl @__rust_dealloc(i64, i64, i64) import nounwind
+decl @memcmp(i64, i64, i64) -> i32 import nounwind
+"#;
+
+#[test]
+fn drop_glue_in_a_pad_is_inlined_and_the_allocation_goes() {
+    // `peek_keyword`: a heap copy is compared and freed; on a side path a
+    // call may unwind, and the pad frees the copy through drop glue. The
+    // glue is inlined into the pad (it is small), so the copy does not
+    // escape and `heapfwd` removes it, on the unwinding path as well.
+    let src = format!(
+        r#"{PRELUDE}{ALLOC}
+func @drop_buf(i64) local {{
+block0(v0: i64):
+  v1 = load.i64 v0
+  v2 = load.i64 v0+8
+  v3 = iconst.i64 1
+  brif v2, block1, block2
+block1:
+  call @__rust_dealloc(v1, v2, v3)
+  return
+block2:
+  return
+}}
+
+func @f(i64, i64, i64, i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = iconst.i64 1
+  v5 = stack_addr ss0
+  v6 = call @__rust_alloc(v1, v4)
+  brif v6, block1, block5
+block1:
+  memcpy v6, v0, v1
+  store v6, v5
+  store v1, v5+8
+  brif v3, block3, block2
+block2:
+  v8 = load.i64 v5
+  v9 = call @memcmp(v8, v2, v1)
+  v10 = uext.i64 v9
+  call @drop_buf(v5)
+  return v10
+block3: cold
+  v7 = call @opaque(v3)
+  invoke block6, unwind block4
+block6: cold
+  trap 1
+block4: cold
+  v12 = landingpad
+  call @drop_buf(v5)
+  call @_Unwind_Resume(v12)
+  trap 1
+block5: cold
+  trap 1
+}}
+"#
+    );
+    let orig = parse(&src);
+    let mut m = orig.clone();
+    optimize_module(&mut m, OptLevel::O2);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    let t = text(&m, "f");
+    assert!(!t.contains("__rust_alloc") && !t.contains("__rust_dealloc") && !t.contains("drop_buf"), "{t}");
+    assert!(t.contains("invoke") && t.contains("_Unwind_Resume"), "{t}");
+}
+
+#[test]
+fn big_callees_stay_out_of_cleanup_code() {
+    // The same shape with a destructor too large for a pad: the call stays
+    // there (cold code is not worth the growth).
+    let mut body = String::new();
+    for k in 0..60 {
+        body.push_str(&format!("  v{} = iconst.i64 {}\n  call @sink(v{})\n", k + 2, k, k + 2));
+    }
+    let src = format!(
+        r#"{PRELUDE}
+func @drop_big(i64) local {{
+block0(v0: i64):
+  v1 = load.i64 v0
+{body}  return
+}}
+
+func @f(i64, i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v5 = stack_addr ss0
+  store v0, v5
+  v7 = call @opaque(v1)
+  invoke block2, unwind block4
+block2:
+  call @drop_big(v5)
+  return v7
+block4: cold
+  v12 = landingpad
+  call @drop_big(v5)
+  call @_Unwind_Resume(v12)
+  trap 1
+}}
+"#
+    );
+    let m = opt_all(&src, &[("f", vals(&[1, 2]))]);
+    let t = text(&m, "f");
+    assert!(t.contains("call @drop_big"), "{t}");
+}
+
+#[test]
+fn an_allocation_passed_on_by_an_invoke_is_removed() {
+    // The pointer reaches its deallocation as an argument of the normal
+    // edge of an `invoke` (and the pad frees it too): never read, so
+    // `heap2stack` removes the allocation, its write and both frees.
+    let src = format!(
+        r#"{PRELUDE}{ALLOC}
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = iconst.i64 16
+  v4 = call @__rust_alloc(v3, v2)
+  brif v4, block1, block6
+block1:
+  store v0, v4
+  brif v1, block2, block3(v4)
+block2:
+  v5 = call @opaque(v1)
+  invoke block3(v4), unwind block5
+block3(v6: i64):
+  call @__rust_dealloc(v6, v3, v2)
+  return v0
+block5: cold
+  v7 = landingpad
+  call @__rust_dealloc(v4, v3, v2)
+  call @_Unwind_Resume(v7)
+  trap 1
+block6: cold
+  trap 1
+}}
+"#
+    );
+    let orig = parse(&src);
+    let mut m = orig.clone();
+    optimize_module(&mut m, OptLevel::O2);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    let t = text(&m, "f");
+    assert!(!t.contains("__rust_alloc") && !t.contains("__rust_dealloc"), "{t}");
+    assert!(t.contains("call @opaque"), "{t}");
+}
+
+#[test]
+fn a_pointer_passed_on_by_an_invoke_is_still_captured() {
+    // `keep` stores its parameter after it went through the normal edge of
+    // an `invoke` (into a block parameter): the parameter is captured, so
+    // the allocation its caller hands over stays on the heap.
+    let src = format!(
+        r#"{PRELUDE}{ALLOC}
+data @cell local data align 8 zero 8
+
+func @keep(i64, i64, i64) local noinline {{
+block0(v0: i64, v1: i64, v6: i64):
+  brif v1, block3, block1(v6)
+block3:
+  v2 = call @opaque(v1)
+  invoke block1(v0), unwind block2
+block1(v3: i64):
+  v4 = symbol_addr @cell
+  store v3, v4
+  return
+block2: cold
+  v5 = landingpad
+  call @_Unwind_Resume(v5)
+  trap 1
+}}
+
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v2 = iconst.i64 8
+  v4 = call @__rust_alloc(v2, v2)
+  brif v4, block1, block6
+block1:
+  store v0, v4
+  v3 = symbol_addr @cell
+  call @keep(v4, v0, v3)
+  v5 = load.i64 v4
+  call @__rust_dealloc(v4, v2, v2)
+  return v5
+block6: cold
+  trap 1
+}}
+"#
+    );
+    let orig = parse(&src);
+    let mut m = orig.clone();
+    optimize_module(&mut m, OptLevel::O2);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    let t = text(&m, "f");
+    assert!(t.contains("__rust_alloc"), "{t}");
+}

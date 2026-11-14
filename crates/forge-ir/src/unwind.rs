@@ -40,6 +40,28 @@ impl Function {
     }
 }
 
+/// The cleanup code of `f`: per block, whether it is only reached through
+/// an unwind edge (landing pads and what they alone lead to). Empty for a
+/// function without `invoke`.
+pub fn cleanup_blocks(f: &Function) -> Vec<bool> {
+    if !f.has_invoke() {
+        return Vec::new();
+    }
+    let mut pad = vec![true; f.blocks.len()];
+    let mut stack: Vec<Block> = f.entry_block().into_iter().collect();
+    while let Some(x) = stack.pop() {
+        if !std::mem::replace(&mut pad[x.index()], false) {
+            continue;
+        }
+        let Some(t) = f.terminator(x) else { continue };
+        match *f.inst(t) {
+            InstData::Invoke { normal, .. } => stack.push(normal.block),
+            _ => f.for_each_dest(t, |bc| stack.push(bc.block)),
+        }
+    }
+    pad
+}
+
 /// Is an instruction left between an invoking call and its `invoke`?
 pub fn has_invoke_tail(f: &Function) -> bool {
     f.layout.iter().any(|&b| {

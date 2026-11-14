@@ -348,7 +348,9 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
                 // of the set (everything else was left in `cand`).
                 let _ = cond;
             }
-            InstData::Jump { .. } => {}
+            // (An `invoke` only passes the pointer on, like a jump: its
+            // call is a use of its own.)
+            InstData::Jump { .. } | InstData::Invoke { .. } => {}
             _ => return false,
         }
     }

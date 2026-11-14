@@ -10,7 +10,8 @@
 //!   call chains.
 //! * Cost model on the callee's *optimized* body: `InlineHint::Always`
 //!   always (unless recursive), `Never` never; skip cold/noreturn callees and
-//!   call sites in cold blocks; threshold per level, doubled for `Hint`,
+//!   call sites in cold blocks (cleanup code takes small callees, see
+//!   `CLEANUP_THRESHOLD`); threshold per level, doubled for `Hint`,
 //!   raised for single-call-site local functions and calls inside loops;
 //!   caller growth is capped.
 //! * Afterwards, `Local` functions with no remaining references (calls,
@@ -33,7 +34,8 @@ pub fn inline_cost(f: &Function) -> usize {
     let mut c = 0;
     for (_, i) in f.layout_insts() {
         c += match f.inst(i) {
-            InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } => 0,
+            // (An `invoke` falls through to its normal edge.)
+            InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } | InstData::Invoke { .. } => 0,
             InstData::Call { args, .. } => 2 + args.len() / 2,
             InstData::CallIndirect { args, .. } => 3 + args.len() / 2,
             InstData::Switch { table, .. } => 2 + f.switches[table.index()].cases.len() / 2,
@@ -42,6 +44,16 @@ pub fn inline_cost(f: &Function) -> usize {
     }
     c
 }
+
+/// Largest callee inlined at a call in cleanup code (a landing pad and
+/// what only it reaches). Such a call is nearly always the drop glue of a
+/// local: out of line, it takes the address of the local, so the value
+/// lives in memory on the normal path too, and whatever the local owns
+/// escapes there. A heap allocation that `heap2stack` or `heapfwd` would
+/// remove (the `Ident` clone that `peek_keyword` compares and drops) then
+/// stays, although no panic ever happens. Small glue costs about what its
+/// call does; larger glue stays out of line, as in every cold block.
+const CLEANUP_THRESHOLD: usize = 45;
 
 struct ModInfo {
     /// SCC id per function in the full call graph (before cutting cycles):
@@ -843,6 +855,9 @@ fn inline_into(
     let li = LoopInfo::compute(f, &cfg, &dt);
     let mut depth: Vec<u32> = (0..f.blocks.len()).map(|b| li.loop_depth(Block::new(b))).collect();
 
+    // Cleanup code (see `CLEANUP_THRESHOLD`); the blocks inlined there
+    // are cleanup code as well.
+    let mut in_pad: Vec<bool> = if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
     let mut work: Vec<Block> = f.layout.iter().rev().copied().collect();
     let mut changed = false;
@@ -881,12 +896,16 @@ fn inline_into(
         };
         let cold = is_cold_block(f, b, decls);
         let only = dropped_only.contains(&b);
+        let pad = in_pad.get(b.index()).copied().unwrap_or(false);
         let mut pick = None;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let InstData::Call { callee, args } = *f.inst(i) {
                 let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst, false) };
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, cold && !pad, lvl_depth, nconst, false) };
+                if pad && decls.func(callee).inline != InlineHint::Always {
+                    choice = choice.filter(|&(cost, partial)| !partial && cost <= CLEANUP_THRESHOLD);
+                }
                 let mut dropped = false;
                 let inner = nested.contains(&b);
                 let fits = done.get(callee.index()).and_then(|d| d.get()).is_some_and(|d| if inner { d.allocs && d.cost <= DROPPED_RESULT_NESTED } else { orig_size <= DROPPED_RESULT_CALLER });
@@ -921,6 +940,10 @@ fn inline_into(
             depth[nb.index()] = d;
         }
         depth[cont.index()] = d;
+        if !in_pad.is_empty() {
+            let p = in_pad[b.index()];
+            in_pad.resize(f.blocks.len(), p);
+        }
         if dropped || only {
             if only {
                 dropped_only.insert(cont);

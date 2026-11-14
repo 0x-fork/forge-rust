@@ -225,11 +225,14 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
                         return false;
                     }
                 }
-                InstData::Jump { dest } => {
+                InstData::Jump { .. } | InstData::Invoke { .. } => {
                     // Passing the pointer on: the param must be in the set.
-                    for (k, &v) in f.list(dest.args).iter().enumerate() {
-                        if in_set(f, v) && !set.contains(&f.block_params(dest.block)[k]) {
-                            return false;
+                    for e in 0..num_edges(f, i) {
+                        let dest = edge(f, i, e);
+                        for (k, &v) in f.list(dest.args).iter().enumerate() {
+                            if in_set(f, v) && !set.contains(&f.block_params(dest.block)[k]) {
+                                return false;
+                            }
                         }
                     }
                 }
