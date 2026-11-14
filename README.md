@@ -86,7 +86,13 @@ binary owned by another package is not overwritten without `--force`.
 Anything else is cargo's own `install` run with the Forge backend and the
 store: `forge install <crate>`, `--git`, `--locked`, `--example`, a root
 set by `install.root` in a cargo configuration file, or
-`FORGE_CARGO_INSTALL=1`.
+`FORGE_CARGO_INSTALL=1`. Such installs are built in a target directory
+`forge` creates and removes, so that they use the store (cargo's temporary
+one is not marked as a target directory): `forge install cargo-bloat` takes
+1.5 s instead of cargo's 3.7 s, and 0.3 s the next time.
+
+**LTO.** The Forge backend has none: a profile's `lto` is overridden with
+`false` for the build, with a note (`--llvm` builds with LLVM and LTO).
 
 **Panics.** The panic strategy is what cargo makes it: `panic = "unwind"`
 unless the profile says `"abort"`, and always unwinding for `test` and
