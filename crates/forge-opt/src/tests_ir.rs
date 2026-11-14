@@ -3286,6 +3286,50 @@ block3:
 }
 
 #[test]
+fn word_fill_loops_of_a_repeated_byte_become_memset() {
+    // `repeat(0u32).take(n)`: 4-byte stores at base + (p << 2) + 8.
+    let fill = |k: &str| {
+        format!(
+            r#"
+func @f(i64, i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i32 {k}
+  v9 = iconst.i64 2
+  jump block1(v2)
+block1(v5: i64):
+  v6 = icmp ugt v1, v5
+  brif v6, block2, block3
+block2:
+  v10 = ishl v5, v9
+  v7 = iadd v0, v10
+  v4 = iconst.i64 1
+  store notrap aligned v3, v7+8
+  v8 = iadd v5, v4
+  jump block1(v8)
+block3:
+  return v1
+}}
+"#
+        )
+    };
+    for k in ["0", "-1", "16843009"] {
+        let m = passes(&fill(k), &["loop_idiom"]);
+        let t = text(&m, "f");
+        assert_has(&t, "memset");
+        assert_has(&t, "ishl");
+        assert_not(&t, "store");
+    }
+    // Bytes differ: not a memset.
+    let m = passes(&fill("1"), &["loop_idiom"]);
+    let t = text(&m, "f");
+    assert_not(&t, "memset");
+    assert_has(&t, "store");
+    // A 4-byte store every 8 bytes leaves gaps.
+    let m = passes(&fill("0").replace("iconst.i64 2", "iconst.i64 3"), &["loop_idiom"]);
+    assert_not(&text(&m, "f"), "memset");
+}
+
+#[test]
 fn constants_sink_to_their_rare_uses() {
     use forge_interp::Val;
     let src = r#"

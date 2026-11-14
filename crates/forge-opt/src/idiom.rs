@@ -6,7 +6,10 @@
 //! B:     store.i8 k, base + p                   =>   M:     memset base + p0, k, n - p0 ; jump E(..)
 //!        jump H(p + 1)
 //! ```
-//! (`vec![true; n]`'s fill loop.) `p` must be the only header param and
+//! (`vec![true; n]`'s fill loop.) Wider stores of a constant whose bytes are
+//! all equal count too (`base + (p << s)` with a `1 << s`-byte store, any
+//! store offset: `resize(n, 0)` and `repeat(0).take(n)` over `u32`/`u64`);
+//! the `memset` then covers `(n - p0) << s` bytes. `p` must be the only header param and
 //! unused outside the loop, `n` and `base` loop-invariant, the exit edge's
 //! arguments independent of the loop. A large fill runs at `memset` speed
 //! (LLVM recognizes the same idiom); `ne` exit tests are accepted too.
@@ -61,44 +64,80 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     if in_loop(f, n) || f.list(exit.args).iter().any(|&a| in_loop(f, a)) {
         return false;
     }
-    // Body: addr = base + p; store k, addr; p' = p + 1; jump H(p').
-    let bi = f.block_insts(b);
-    if bi.len() != 4 {
+    // Body (constants aside, in any order): [idx = p << s;] addr = base + (p | idx);
+    // store k, addr + off; p' = p + 1; jump H(p').
+    let bi: Vec<Inst> = f.block_insts(b).iter().copied().filter(|&i| !matches!(f.inst(i), InstData::Iconst { .. })).collect();
+    let Some((&bt, brest)) = bi.split_last() else { return false };
+    let InstData::Jump { dest } = *f.inst(bt) else { return false };
+    if dest.block != h || f.list(dest.args).len() != 1 {
         return false;
     }
-    let InstData::Binary { op: BinaryOp::Iadd, args: [a0, a1] } = *f.inst(bi[0]) else { return false };
-    let addr = f.first_result(bi[0]);
-    let (a0, a1) = (f.resolve(a0), f.resolve(a1));
-    let base = if a0 == p { a1 } else if a1 == p { a0 } else { return false };
-    if in_loop(f, base) {
-        return false;
+    let next = f.resolve(f.list(dest.args)[0]);
+    let mut store = None;
+    let mut defs: Vec<Inst> = Vec::new();
+    for &i in brest {
+        match f.inst(i) {
+            InstData::Store { .. } if store.is_none() => store = Some(i),
+            InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Ishl, .. } => defs.push(i),
+            _ => return false,
+        }
     }
-    let InstData::Store { flags, value, addr: sa, offset: 0 } = *f.inst(bi[1]) else { return false };
-    if f.resolve(sa) != addr || flags.contains(MemFlags::VOLATILE) || f.value_type(value) != Type::I8 || iconst_of(f, value).is_none() {
-        return false;
-    }
-    let InstData::Binary { op: BinaryOp::Iadd, args: [i0, i1] } = *f.inst(bi[2]) else { return false };
-    let next = f.first_result(bi[2]);
+    let Some(store) = store else { return false };
+    let InstData::Store { flags, value, addr: sa, offset } = *f.inst(store) else { return false };
+    let addr = f.resolve(sa);
+    let def_in = |f: &Function, v: Value| defs.iter().copied().find(|&i| f.first_result(i) == v);
+    // p' = p + 1.
+    let Some(ni) = def_in(f, next) else { return false };
+    let InstData::Binary { op: BinaryOp::Iadd, args: [i0, i1] } = *f.inst(ni) else { return false };
     let (i0, i1) = (f.resolve(i0), f.resolve(i1));
     let one = if i0 == p { i1 } else if i1 == p { i0 } else { return false };
     if iconst_of(f, one).map(|x| x.1) != Some(1) {
         return false;
     }
-    let InstData::Jump { dest } = *f.inst(bi[3]) else { return false };
-    if dest.block != h || f.list(dest.args).len() != 1 || f.resolve(f.list(dest.args)[0]) != next {
+    // addr = base + p or base + (p << s).
+    let Some(adi) = def_in(f, addr) else { return false };
+    if adi == ni {
         return false;
     }
-    // p, the address and p + 1 are not used outside the loop.
+    let InstData::Binary { op: BinaryOp::Iadd, args: [a0, a1] } = *f.inst(adi) else { return false };
+    let (a0, a1) = (f.resolve(a0), f.resolve(a1));
+    let scaled = |f: &Function, v: Value| -> Option<(u32, Option<Inst>)> {
+        if v == p {
+            return Some((0, None));
+        }
+        let si = def_in(f, v)?;
+        let InstData::Binary { op: BinaryOp::Ishl, args: [x, c] } = *f.inst(si) else { return None };
+        let c = iconst_of(f, f.resolve(c))?.1;
+        (f.resolve(x) == p && (1..=3).contains(&c)).then_some((c as u32, Some(si)))
+    };
+    let (base, (shift, shi)) = if let Some(s) = scaled(f, a1) {
+        (a0, s)
+    } else if let Some(s) = scaled(f, a0) {
+        (a1, s)
+    } else {
+        return false;
+    };
+    if defs.len() != 2 + shi.is_some() as usize || in_loop(f, base) {
+        return false;
+    }
+    // The stored constant is one byte repeated, and the stores are adjacent.
+    let vty = f.value_type(value);
+    if flags.contains(MemFlags::VOLATILE) || !matches!(vty, Type::I8 | Type::I16 | Type::I32 | Type::I64) || vty.bytes() != 1 << shift {
+        return false;
+    }
+    let Some((_, kbits)) = iconst_of(f, f.resolve(value)) else { return false };
+    let byte = kbits as u8;
+    if (0..vty.bytes()).any(|j| (kbits >> (8 * j)) as u8 != byte) {
+        return false;
+    }
+    // Nothing the loop defines is used outside it.
     for &blk in &f.layout {
         if blk == h || blk == b {
             continue;
         }
         for &i in f.block_insts(blk) {
             let mut bad = false;
-            f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                bad |= v == p || v == addr || v == next;
-            });
+            f.for_each_arg(i, |v| bad |= in_loop(f, f.resolve(v)));
             if bad {
                 return false;
             }
@@ -108,7 +147,6 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     let g = f.create_block();
     let p0 = f.append_block_param(g, Type::I64);
     let m = f.create_block();
-    let k = f.resolve(value);
     let (ci, cv) = make1(f, InstData::Icmp { cc: if ne_form { IntCC::Ne } else { IntCC::Ult }, args: [p0, n] }, Type::I8);
     f.append_inst(g, ci);
     let exit_args: Vec<Value> = f.list(exit.args).to_vec();
@@ -116,12 +154,32 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     let ec = f.block_call(exit.block, &exit_args);
     let br = f.make_inst(InstData::Brif { cond: cv, then_dest: mc, else_dest: ec }, &[]);
     f.append_inst(g, br);
-    let (li, lv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [n, p0] }, Type::I64);
-    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, p0] }, Type::I64);
+    // M: memset base + (p0 << s) + off, byte, (n - p0) << s.
+    let mut mi: Vec<Inst> = Vec::new();
+    let mut ins = |f: &mut Function, d: InstData, ty: Type| {
+        let (i, v) = make1(f, d, ty);
+        mi.push(i);
+        v
+    };
+    let k = ins(f, InstData::Iconst { ty: Type::I8, imm: byte as i8 as i64 }, Type::I8);
+    let mut lv = ins(f, InstData::Binary { op: BinaryOp::Isub, args: [n, p0] }, Type::I64);
+    let mut idx = p0;
+    if shift != 0 {
+        let sc = ins(f, InstData::Iconst { ty: Type::I64, imm: shift as i64 }, Type::I64);
+        lv = ins(f, InstData::Binary { op: BinaryOp::Ishl, args: [lv, sc] }, Type::I64);
+        idx = ins(f, InstData::Binary { op: BinaryOp::Ishl, args: [p0, sc] }, Type::I64);
+    }
+    let mut av = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, idx] }, Type::I64);
+    if offset != 0 {
+        let oc = ins(f, InstData::Iconst { ty: Type::I64, imm: offset as i64 }, Type::I64);
+        av = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [av, oc] }, Type::I64);
+    }
     let ms = f.make_inst(InstData::MemOp { kind: MemOpKind::Set, args: [av, k, lv] }, &[]);
     let ec2 = f.block_call(exit.block, &exit_args);
     let j = f.make_inst(InstData::Jump { dest: ec2 }, &[]);
-    for i in [li, ai, ms, j] {
+    mi.push(ms);
+    mi.push(j);
+    for i in mi {
         f.append_inst(m, i);
     }
     let at = f.layout.iter().position(|&x| x == h).unwrap();
