@@ -491,6 +491,7 @@ impl Store {
             }
         }
         if opts.all {
+            let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
         report

@@ -408,10 +408,16 @@ pub fn cargo(args: &[String]) -> i32 {
             cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID");
         }
     }
-    if let Ok(n) = std::env::var("FORGE_THREADS") {
-        if tc.nightly() && n != "0" && n != "1" {
-            cmd.env("__FORGE_THREADS", n);
-        }
+    // rustc's parallel frontend (nightly). Measured on cold release builds:
+    // 21-31% less wall time for 9-24% more CPU with 4 threads; 8 threads buy
+    // nothing more on the bigger project. rustc takes the extra threads
+    // from cargo's jobserver, so the machine is not oversubscribed.
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = std::env::var("FORGE_THREADS").unwrap_or_else(|_| if cores >= 4 { "4".into() } else { "1".into() });
+    if tc.nightly() && threads != "0" && threads != "1" {
+        cmd.env("__FORGE_THREADS", threads);
+    } else {
+        cmd.env_remove("__FORGE_THREADS");
     }
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let session = std::env::temp_dir().join(format!("forge-session-{}-{nanos}", std::process::id()));
@@ -428,7 +434,23 @@ pub fn cargo(args: &[String]) -> i32 {
         }
         Err(e) => note(&format!("cannot find my own path ({e}): building without the store or the Forge backend")),
     }
-    let status = cmd.status();
+    // A crate the Forge backend cannot compile yet fails the build once; the
+    // wrapper records it, and cargo is run again with LLVM for that crate.
+    let mut status = cmd.status();
+    let mut fallbacks = 0;
+    for _ in 0..100 {
+        let log = fs::read_to_string(&session).unwrap_or_default();
+        let new: Vec<&str> = log.lines().filter(|l| l.starts_with("fallback\t")).skip(fallbacks).collect();
+        if new.is_empty() || status.as_ref().is_ok_and(|s| s.success()) {
+            break;
+        }
+        for line in &new {
+            let f: Vec<&str> = line.split('\t').collect();
+            eprintln!("forge: the Forge backend cannot compile `{}` yet ({}): using LLVM for that crate and continuing the build", f[1], f.get(4).unwrap_or(&""));
+        }
+        fallbacks += new.len();
+        status = cmd.status();
+    }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
     if std::env::var_os("FORGE_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.

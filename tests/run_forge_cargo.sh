@@ -1,0 +1,267 @@
+#!/bin/sh
+# End-to-end test of `forge` as a cargo front-end: backend selection, the
+# shared store (hits across projects, no stale hits), tests, pass-through.
+#
+#   tests/run_forge_cargo.sh [path/to/forge] [path/to/librustc_codegen_forge.dylib]
+#
+# Works in a temporary directory with its own store; needs the crates of
+# bench/realworld in cargo's registry cache (or network access).
+
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+FORGE=${1:-$ROOT/target/release/forge}
+export FORGE_BACKEND=${2:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
+CARGO="$HOME/.cargo/bin/cargo +nightly"
+T=$(mktemp -d "${TMPDIR:-/tmp}/forge-cargo-test.XXXXXX")
+T=$(cd "$T" && pwd -P)
+export FORGE_HOME=$T/home
+unset RUSTFLAGS CARGO_TARGET_DIR RUSTC_WRAPPER
+trap 'rm -rf "$T"' EXIT
+[ -x "$FORGE" ] || { echo "no forge binary at $FORGE"; exit 2; }
+[ -f "$FORGE_BACKEND" ] || { echo "no plugin at $FORGE_BACKEND"; exit 2; }
+
+fails=0
+check() { # check <name> <expected> <actual>
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: expected '$2', got '$3'"; fails=$((fails + 1)); fi
+}
+contains() { # contains <name> <needle> <haystack>
+  case "$3" in *"$2"*) echo "ok    $1" ;; *) echo "FAIL  $1: '$2' not in: $3"; fails=$((fails + 1)) ;; esac
+}
+summary() { echo "$1" | grep '^forge: [0-9]* unit' | tail -1; }
+compiled() { summary "$1" | sed -n 's/.*, \([0-9]*\) compiled.*/\1/p'; }
+hits() { summary "$1" | sed -n 's/^forge: \([0-9]*\) unit.*/\1/p'; }
+
+# --- a workspace with a build script, generated code, a proc-macro, features, tests
+W=$T/ws
+mkdir -p $W/app/src $W/util/src $W/mac/src
+cat > $W/Cargo.toml <<'EOF'
+[workspace]
+members = ["app", "util", "mac"]
+resolver = "2"
+
+[profile.release]
+panic = "abort"
+EOF
+cat > $W/app/Cargo.toml <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+loud = ["util/loud"]
+
+[dependencies]
+util = { path = "../util" }
+mac = { path = "../mac" }
+EOF
+cat > $W/app/src/main.rs <<'EOF'
+fn main() {
+    let caught = std::panic::catch_unwind(|| if std::env::args().count() > 1 { panic!("boom") }).is_err();
+    println!("{} {} {} {} {} {}", util::GENERATED, util::shout("x"), util::DATA.trim(), util::stamp(), mac::answer!(), caught);
+}
+EOF
+cat > $W/util/Cargo.toml <<'EOF'
+[package]
+name = "util"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+loud = []
+EOF
+cat > $W/util/build.rs <<'EOF'
+fn main() {
+    println!("cargo:rerun-if-env-changed=GREETING");
+    let greeting = std::env::var("GREETING").unwrap_or("hello".into());
+    let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("gen.rs");
+    std::fs::write(out, format!("pub const GENERATED: &str = {greeting:?};\n")).unwrap();
+}
+EOF
+cat > $W/util/src/lib.rs <<'EOF'
+include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+pub const DATA: &str = include_str!("data.txt");
+pub fn shout(s: &str) -> String {
+    if cfg!(feature = "loud") { s.to_uppercase() } else { s.to_string() }
+}
+pub fn stamp() -> &'static str {
+    option_env!("APP_STAMP").unwrap_or("none")
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shout_is_quiet_by_default() {
+        assert_eq!(super::shout("a"), "a");
+    }
+    #[test]
+    fn panics_unwind_in_tests() {
+        assert!(std::panic::catch_unwind(|| panic!("x")).is_err());
+    }
+}
+EOF
+echo data1 > $W/util/src/data.txt
+cat > $W/mac/Cargo.toml <<'EOF'
+[package]
+name = "mac"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+EOF
+cat > $W/mac/src/lib.rs <<'EOF'
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    "42".parse().unwrap()
+}
+EOF
+
+cd $W
+( $CARGO build -q --release --target-dir $T/ref ) || { echo "reference cargo build failed"; exit 2; }
+ref=$($T/ref/release/app)
+check "reference build (cargo, LLVM)" "hello x data1 none 42 false" "$ref"
+
+log=$($FORGE build --release 2>&1); st=$?
+check "forge build --release succeeds" 0 $st
+check "same output as cargo's binary" "$ref" "$(./target/release/app)"
+check "nothing came from an empty store" 0 "$(hits "$log")"
+case "$log" in *"cannot unwind"*) echo "FAIL  no panic notice when the profile already aborts"; fails=$((fails + 1)) ;; *) echo "ok    no panic notice when the profile already aborts" ;; esac
+obj=$(nm $W/target/release/app 2>/dev/null | grep -c . )
+[ "$obj" -gt 0 ] && echo "ok    binary links" || { echo "FAIL  binary has no symbols"; fails=$((fails + 1)); }
+
+log=$($FORGE build --release 2>&1)
+check "no-op rebuild runs no rustc" "" "$(summary "$log")"
+
+# No stale hits: every kind of input change must produce the new output,
+# and going back must produce the old one (from the store).
+echo data2 > util/src/data.txt
+$FORGE build -q --release; check "include_str! file changed" "hello x data2 none 42 false" "$(./target/release/app)"
+echo data1 > util/src/data.txt
+log=$($FORGE build --release 2>&1); check "include_str! file changed back" "$ref" "$(./target/release/app)"
+# (`util` itself is recompiled: its generated source is included by its
+# path in this target dir, and a workspace member's paths are not remapped.)
+check "... and that came from the store, except the unit that embeds its path" 1 "$(compiled "$log")"
+APP_STAMP=v2 $FORGE build -q --release; check "env!() variable changed" "hello x data1 v2 42 false" "$(./target/release/app)"
+$FORGE build -q --release; check "env!() variable unset again" "$ref" "$(./target/release/app)"
+GREETING=bye $FORGE build -q --release; check "build script output changed" "bye x data1 none 42 false" "$(./target/release/app)"
+$FORGE build -q --release; check "build script output changed back" "$ref" "$(./target/release/app)"
+$FORGE build -q --release --features loud -p app; check "feature enabled" "hello X data1 none 42 false" "$(./target/release/app)"
+sed -i '' 's/"42"/"43"/' mac/src/lib.rs
+$FORGE build -q --release; check "proc-macro changed" "hello x data1 none 43 false" "$(./target/release/app)"
+sed -i '' 's/"43"/"42"/' mac/src/lib.rs
+$FORGE build -q --release; check "proc-macro changed back" "$ref" "$(./target/release/app)"
+
+# After a clean, the whole build comes from the store.
+$FORGE clean -q
+log=$($FORGE build --release 2>&1)
+check "after clean: only the path-embedding unit is compiled" 1 "$(compiled "$log")"
+contains "after clean: the rest comes from the store" "forge: 4 units from the store" "$log"
+check "after clean: same output" "$ref" "$(./target/release/app)"
+contains "forge du sees the shared blocks" "shared with clones" "$($FORGE du target)"
+
+# Backends and panic strategy.
+log=$($FORGE build --release --llvm 2>&1)
+contains "--llvm says so" "compiling with LLVM: --llvm" "$log"
+check "--llvm builds the same program" "$ref" "$(./target/release/app)"
+log=$($FORGE build 2>&1)
+contains "dev profile unwinds: forge says it switches to abort" "building with panic=abort" "$log"
+( ./target/debug/app x ) >/dev/null 2>&1; st=$?
+[ $st -ne 0 ] && echo "ok    with panic=abort a panic ends the process" || { echo "FAIL  panic did not abort"; fails=$((fails + 1)); }
+log=$($FORGE build --unwind 2>&1)
+contains "--unwind keeps cargo's semantics on LLVM" "compiling with LLVM: --unwind" "$log"
+check "--unwind: catch_unwind works" "hello x data1 none 42 true" "$(./target/debug/app x 2>/dev/null)"
+check "forge run" "hello x data1 none 42 false" "$($FORGE run -q --release 2>/dev/null)"
+
+# Tests run, on LLVM (they unwind), and failures are reported.
+log=$($FORGE test -p util 2>&1); st=$?
+check "forge test passes" 0 $st
+contains "forge test ran the tests" "2 passed" "$log"
+contains "forge test says why LLVM" "test harnesses need unwinding" "$log"
+sed -i '' 's/assert_eq!(super::shout("a"), "a")/assert_eq!(super::shout("a"), "b")/' util/src/lib.rs
+$FORGE test -q -p util >/dev/null 2>&1; st=$?
+[ $st -ne 0 ] && echo "ok    a failing test fails forge test" || { echo "FAIL  failing test not reported"; fails=$((fails + 1)); }
+sed -i '' 's/assert_eq!(super::shout("a"), "b")/assert_eq!(super::shout("a"), "a")/' util/src/lib.rs
+
+# Other cargo commands.
+$FORGE check -q --all-targets; check "forge check" 0 $?
+contains "forge metadata passes through" '"workspace_root"' "$($FORGE metadata --format-version 1 --no-deps 2>/dev/null)"
+contains "forge tree passes through" "util v0.1.0" "$($FORGE tree 2>/dev/null)"
+$FORGE build -q --release --no-such-flag 2>/dev/null; check "cargo's errors and exit code come through" 1 $?
+( cd $W && $FORGE doc -q --no-deps 2>/dev/null ); check "forge doc" 0 $?
+mkdir -p app/examples app/benches app/tests
+echo 'fn main() { println!("example {}", util::shout("e")); }' > app/examples/ex.rs
+echo 'fn main() { println!("bench ran"); }' > app/benches/b.rs
+printf '\n[[bench]]\nname = "b"\nharness = false\n' >> app/Cargo.toml
+printf '\n[profile.fast]\ninherits = "release"\nopt-level = 1\n' >> Cargo.toml
+echo '#[test] fn integration() { assert_eq!(util::shout("i"), "i"); }' > app/tests/it.rs
+check "forge run --example" "example e" "$($FORGE run -q --release --example ex 2>/dev/null)"
+contains "forge bench" "bench ran" "$($FORGE bench -q -p app 2>/dev/null)"
+contains "forge test: integration tests" "1 passed" "$($FORGE test -p app --test it 2>&1)"
+$FORGE build -q --profile fast -p app; check "custom profile (inherits panic=abort)" "$ref" "$(./target/fast/app)"
+$FORGE install -q --path app --root $T/installed 2>/dev/null; check "forge install" "$ref" "$($T/installed/bin/app)"
+if $CARGO fmt --version >/dev/null 2>&1; then
+  $FORGE fmt --all -- --check >/dev/null 2>&1; st=$?
+  [ $st -le 1 ] && echo "ok    forge fmt passes through (exit $st)" || { echo "FAIL  forge fmt: exit $st"; fails=$((fails + 1)); }
+fi
+if $CARGO clippy --version >/dev/null 2>&1; then
+  $FORGE clippy -q 2>/dev/null; check "forge clippy" 0 $?
+fi
+
+# A copy of the workspace elsewhere: path crates are never shared by name.
+cp -R $W $T/ws2 && rm -rf $T/ws2/target
+cd $T/ws2
+echo other > util/src/data.txt
+$FORGE build -q --release
+check "copied workspace with a different source file" "hello x other none 42 false" "$(./target/release/app)"
+cd $W
+
+# The store survives losing files, and gc empties it.
+find $FORGE_HOME/store/v1/blobs -type f | head -40 | xargs rm -f
+$FORGE clean -q
+$FORGE build -q --release; check "build with blobs missing from the store" "$ref" "$(./target/release/app)"
+contains "store status" "compiled units" "$($FORGE store status)"
+contains "gc --all" " 0 units left" "$($FORGE store gc --all)"
+$FORGE clean -q
+log=$($FORGE build --release 2>&1); check "build after gc --all" "$ref" "$(./target/release/app)"
+check "... recompiled everything" 0 "$(hits "$log")"
+
+# A crate the Forge backend cannot compile (here: a CRC32 instruction) is
+# compiled with LLVM instead, and the build goes on.
+mkdir -p $T/fb/src $T/fb/crc/src
+printf '[package]\nname = "fb"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ncrc = { path = "crc" }\n\n[profile.release]\npanic = "abort"\n' > $T/fb/Cargo.toml
+printf '[package]\nname = "crc"\nversion = "0.1.0"\nedition = "2021"\n' > $T/fb/crc/Cargo.toml
+cat > $T/fb/crc/src/lib.rs <<'EOF'
+#[target_feature(enable = "crc")]
+unsafe fn hw(crc: u32, data: &[u8]) -> u32 {
+    data.iter().fold(crc, |c, &b| core::arch::aarch64::__crc32b(c, b))
+}
+pub fn crc32(data: &[u8]) -> u32 {
+    assert!(std::arch::is_aarch64_feature_detected!("crc"));
+    !unsafe { hw(!0, data) }
+}
+EOF
+echo 'fn main() { println!("{:08x}", crc::crc32(b"123456789")); }' > $T/fb/src/main.rs
+cd $T/fb
+log=$($FORGE build --release 2>&1); check "a crate Forge cannot compile does not fail the build" 0 $?
+check "... and the program is right" "cbf43926" "$(./target/release/fb)"
+case "$log" in *"using LLVM for that crate"*) echo "ok    ... forge said which crate fell back to LLVM" ;; *) echo "note  the Forge backend compiled the CRC32 crate itself" ;; esac
+log=$($FORGE build --release 2>&1 && $FORGE clean -q && $FORGE build --release 2>&1)
+case "$log" in *"error"*) echo "FAIL  the fallback is not remembered: $log"; fails=$((fails + 1)) ;; *) echo "ok    the fallback is remembered: no failed attempt the next time" ;; esac
+cd $W
+
+# Registry dependencies are shared between projects.
+for p in one two; do
+  mkdir -p $T/$p && cp -R $ROOT/bench/realworld/Cargo.toml $ROOT/bench/realworld/src $T/$p/
+done
+cd $T/one && log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
+cp $T/one/Cargo.lock $T/two/
+cd $T/two && log=$($FORGE build --release 2>&1)
+check "second project: only its own crate is compiled" 1 "$(compiled "$log")"
+check "second project: same output" "$($T/one/target/release/realworld | md5)" "$($T/two/target/release/realworld | md5)"
+( cd $T/one && $CARGO build -q --release --target-dir $T/ref2 )
+check "realworld: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$($T/two/target/release/realworld | md5)"
+
+echo
+[ $fails -eq 0 ] && echo "all forge cargo tests passed" || echo "$fails FAILED"
+exit $fails

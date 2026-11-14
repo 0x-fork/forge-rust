@@ -319,8 +319,16 @@ fn gen_big(n: usize) -> String {
 }
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().collect();
     let code = |c: i32| ExitCode::from(c.clamp(0, 255) as u8);
+    let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let Some(argv) = os_args.iter().map(|a| a.to_str().map(str::to_string)).collect::<Option<Vec<String>>>() else {
+        // An argument that is not Unicode: nothing here can parse or key
+        // it. Run what we stand in for (rustc as a wrapper, cargo otherwise).
+        let wrapped = std::env::var_os("__FORGE_WRAPPER").is_some() && os_args.len() > 1;
+        let mut cmd = if wrapped { Command::new(&os_args[1]) } else { Command::new("cargo") };
+        let status = cmd.args(&os_args[if wrapped { 2 } else { 1 }..]).status();
+        return code(status.ok().and_then(|s| s.code()).unwrap_or(1));
+    };
     // Cargo runs us as `forge <rustc> <args>` during a `forge build`.
     let rustc_like = |a: &String| std::path::Path::new(a).file_name().is_some_and(|n| n == "rustc" || n == "clippy-driver");
     if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.get(1).is_some_and(rustc_like) {

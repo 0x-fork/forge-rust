@@ -38,7 +38,7 @@
 //! from another. An output that embeds the target directory's path is not
 //! stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -362,6 +362,28 @@ fn tree_hash(dir: &Path) -> String {
     h.hex()
 }
 
+/// Existing files named in a flag's value (`link-arg=-Wl,-T,script.ld`,
+/// `profile-use=/x/merged.profdata`, ...).
+fn mentioned_files(value: &str) -> Vec<PathBuf> {
+    value
+        .split(|c: char| c == ',' || c == '=' || c.is_whitespace())
+        .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
+        .flatten()
+        .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+/// A file's content hash; for a big file (a linker binary), its size and
+/// modification time.
+fn file_stamp(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(md) if md.len() > 16 << 20 => format!("big:{}", stamp(&md)),
+        _ => file_sha(path).unwrap_or_default(),
+    }
+}
+
 fn id_file(artifact: &Path) -> PathBuf {
     let name = artifact.file_name().unwrap_or_default();
     artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
@@ -431,6 +453,13 @@ pub fn level1_key(
     for (flag, value) in &inv.hashed {
         h.field(flag);
         h.field(paths.norm(value));
+        // A linker script, an object file or a PGO profile named by a flag
+        // is an input that no dep-info lists.
+        if matches!(flag.as_str(), "-C" | "--codegen" | "-Z") {
+            for file in mentioned_files(value) {
+                h.field(file_stamp(&file));
+            }
+        }
     }
     h.field("extra");
     for e in extra {
@@ -464,7 +493,15 @@ pub fn level1_key(
     for (k, v) in env {
         h.field(k);
         if k == "OUT_DIR" {
+            // What the build script generated, and what it told cargo
+            // (`cargo:rustc-env=...` reaches rustc as an environment
+            // variable that only this output identifies).
             h.field(tree_hash(Path::new(v)));
+            let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
+            for output in ["run/stdout", "output"] {
+                let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
+                h.field(paths.norm(&text));
+            }
         } else {
             h.field(paths.norm(v));
         }
@@ -514,9 +551,15 @@ fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<Stri
     h.hex()
 }
 
-fn inputs_match(m: &Manifest, paths: &Paths) -> bool {
-    m.inputs.iter().all(|(stored, sha)| paths.resolve_input(stored).and_then(|p| file_sha(&p)).as_deref() == Some(sha))
-        && m.env.iter().all(|(k, v)| std::env::var(k).ok().map(|x| paths.norm(&x)) == *v)
+/// Did rustc, for the unit recorded in `m`, read exactly what is on disk
+/// and in the environment now? `hashes` remembers the files already hashed:
+/// a crate edited many times has many manifests under one `K1`.
+fn inputs_match(m: &Manifest, paths: &Paths, hashes: &mut HashMap<String, Option<String>>) -> bool {
+    m.env.iter().all(|(k, v)| std::env::var(k).ok().map(|x| paths.norm(&x)) == *v)
+        && m.inputs.iter().all(|(stored, sha)| {
+            let now = hashes.entry(stored.clone()).or_insert_with(|| paths.resolve_input(stored).and_then(|p| file_sha(&p)));
+            now.as_deref() == Some(sha)
+        })
 }
 
 fn json_string_field(line: &str, key: &str) -> Option<String> {
@@ -589,7 +632,78 @@ fn exec_plain(rustc: &str, args: &[String], extra: &[String]) -> i32 {
     }
 }
 
+/// Runs rustc, passing its output through as it comes; `on_line` sees each
+/// stderr line before cargo does. Returns the exit code (`None`: killed by
+/// a signal), stderr and stdout.
+fn run_rustc(rustc: &str, args: &[String], extra: &[String], mut on_line: impl FnMut(&[u8])) -> io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    let mut child = Command::new(rustc).args(args).args(extra).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child_out = child.stdout.take().unwrap();
+    let out_thread = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = child_out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let _ = io::stdout().write_all(&buf[..n]);
+            all.extend_from_slice(&buf[..n]);
+        }
+        all
+    });
+    let mut stderr_all = Vec::new();
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        on_line(&line);
+        let _ = io::stderr().write_all(&line);
+        stderr_all.extend_from_slice(&line);
+    }
+    let status = child.wait()?;
+    Ok((status.code(), stderr_all, out_thread.join().unwrap_or_default()))
+}
+
+/// Where it is recorded that the Forge backend cannot compile this unit.
+/// The key holds the plugin's hash: a newer plugin gets another try.
+fn llvm_only_marker(ctx: &Ctx, inv: &Invocation) -> PathBuf {
+    let mut h = Sha256::new();
+    h.field("forge-llvm-only");
+    h.field(&ctx.rustc_id);
+    h.field(&ctx.backend_id);
+    for (flag, value) in &inv.hashed {
+        h.field(flag);
+        h.field(value);
+    }
+    ctx.store_root.join("v1/llvm-only").join(h.hex())
+}
+
+/// A unit compiled with Forge failed. If the backend is to blame (an
+/// unsupported construct, a crash), remember to use LLVM for this unit and
+/// tell the front-end, which runs cargo again. The metadata rustc already
+/// handed to dependent crates depends on the backend, so the retry cannot
+/// happen here, behind cargo's back.
+fn note_backend_failure(ctx: &Ctx, inv: &Invocation, marker: &Path, code: Option<i32>, stderr: &[u8]) {
+    let text = String::from_utf8_lossy(stderr);
+    let blamed = text.lines().find(|l| l.contains("rustc_codegen_forge"));
+    let crashed = code.is_none() || text.contains("internal compiler error") || text.contains("the compiler unexpectedly panicked");
+    if blamed.is_none() && !crashed {
+        return;
+    }
+    let reason = blamed.and_then(|l| json_string_field(l, "message")).unwrap_or_else(|| "the backend crashed".into());
+    let reason = reason.replace(['\t', '\n', '\\'], " ");
+    let _ = fs::create_dir_all(marker.parent().unwrap());
+    if fs::write(marker, format!("{}: {reason}\n", inv.crate_name)).is_ok() {
+        session_log(ctx, "fallback", inv, 0, 0, &reason);
+    }
+}
+
 struct Unit<'a> {
+    /// Set when this unit is being compiled by Forge.
+    llvm_only_marker: Option<&'a Path>,
     ctx: &'a Ctx,
     inv: &'a Invocation,
     paths: &'a Paths,
@@ -611,6 +725,12 @@ impl Unit<'_> {
         let bad = |rel: &str| rel.is_empty() || Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_)));
         if m.outputs.iter().any(|o| bad(&o.rel)) || dep.as_ref().is_some_and(|d| bad(d.0)) {
             return Err(io::Error::other("bad path in manifest"));
+        }
+        // Every file must be there, whole, before the out-dir is touched.
+        for o in &m.outputs {
+            if o.sha.len() != 64 || fs::metadata(self.store.blob_path(&o.sha))?.len() != o.size {
+                return Err(io::Error::other("store file missing or truncated"));
+            }
         }
         let (mut bytes, mut method) = (0, Method::Clone);
         for o in &m.outputs {
@@ -637,52 +757,29 @@ impl Unit<'_> {
     fn compile(&self, rustc: &str, args: &[String], extra: &[String], mut why_not: Option<&'static str>) -> i32 {
         let started = SystemTime::now();
         let clock = Instant::now();
-        let mut child = match Command::new(rustc).args(args).args(extra).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("forge: cannot run {rustc}: {e}");
-                return 1;
-            }
-        };
-        let mut child_out = child.stdout.take().unwrap();
-        let out_thread = std::thread::spawn(move || {
-            let mut all = Vec::new();
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = child_out.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let _ = io::stdout().write_all(&buf[..n]);
-                all.extend_from_slice(&buf[..n]);
-            }
-            all
-        });
-        let mut stderr_all = Vec::new();
-        let mut reader = BufReader::new(child.stderr.take().unwrap());
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            // With pipelining, cargo starts the dependents as soon as it
-            // sees the metadata: its id must be on disk before that.
-            if contains(&line, b"\"$message_type\":\"artifact\"") && contains(&line, b"\"emit\":\"metadata\"") {
-                if let Some(path) = std::str::from_utf8(&line).ok().and_then(|l| json_string_field(l, "artifact")) {
+        // With pipelining, cargo starts the dependents as soon as it sees
+        // the metadata: its id must be on disk before that.
+        let on_line = |line: &[u8]| {
+            if contains(line, b"\"$message_type\":\"artifact\"") && contains(line, b"\"emit\":\"metadata\"") {
+                if let Some(path) = std::str::from_utf8(line).ok().and_then(|l| json_string_field(l, "artifact")) {
                     if let Some(sha) = file_sha(Path::new(&path)) {
                         write_id(Path::new(&path), &unit_id(&self.k1, &sha), self.complete);
                     }
                 }
             }
-            let _ = io::stderr().write_all(&line);
-            stderr_all.extend_from_slice(&line);
-        }
-        let status = child.wait();
-        let stdout_all = out_thread.join().unwrap_or_default();
-        let code = status.map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-        if code != 0 {
-            return code;
+        };
+        let (code, stderr_all, stdout_all) = match run_rustc(rustc, args, extra, on_line) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("forge: cannot run {rustc}: {e}");
+                return 1;
+            }
+        };
+        if code != Some(0) {
+            if let Some(marker) = self.llvm_only_marker {
+                note_backend_failure(self.ctx, self.inv, marker, code, &stderr_all);
+            }
+            return code.unwrap_or(1);
         }
         let ms = clock.elapsed().as_millis() as u64;
         let outputs = match collect_outputs(self.inv, started) {
@@ -771,7 +868,9 @@ pub fn run(args: &[String]) -> i32 {
     let Some(ctx) = Ctx::from_env() else { return exec_plain(rustc, rargs, &[]) };
     let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[]) };
 
-    let uses_forge = inv.uses_forge(&ctx);
+    let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
+    let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
+    let marker = marker.filter(|_| uses_forge);
     let env = tracked_env(std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))));
     let mut extra = Vec::new();
     if let Some(n) = &ctx.threads {
@@ -799,7 +898,15 @@ pub fn run(args: &[String]) -> i32 {
         extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
     }
     if ctx.no_store {
-        return exec_plain(rustc, rargs, &extra);
+        let Some(marker) = &marker else { return exec_plain(rustc, rargs, &extra) };
+        return match run_rustc(rustc, rargs, &extra, |_| {}) {
+            Ok((Some(0), ..)) => 0,
+            Ok((code, stderr, _)) => {
+                note_backend_failure(&ctx, &inv, marker, code, &stderr);
+                code.unwrap_or(1)
+            }
+            Err(_) => exec_plain(rustc, rargs, &extra),
+        };
     }
 
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -818,10 +925,11 @@ pub fn run(args: &[String]) -> i32 {
         why_not = why_not.or(Some("a dependency was not built by forge"));
     }
     let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra) };
-    let unit = Unit { ctx: &ctx, inv: &inv, paths: &paths, store: &store, k1, complete };
+    let unit = Unit { llvm_only_marker: marker.as_deref(), ctx: &ctx, inv: &inv, paths: &paths, store: &store, k1, complete };
     if why_not.is_none() {
+        let mut hashes = HashMap::new();
         for (path, m) in store.manifests(&unit.k1) {
-            if inputs_match(&m, &paths) {
+            if inputs_match(&m, &paths, &mut hashes) {
                 match unit.restore(&path, &m) {
                     Ok(()) => return 0,
                     // A blob is gone (gc): the manifest is useless.
@@ -971,6 +1079,14 @@ mod tests {
         assert_ne!(with_id, f.key_of(&base));
         assert!(!extern_id(&dep).1);
 
+        // A file named by a codegen flag is keyed by content.
+        let script = f.dir.join("link.ld");
+        fs::write(&script, "SECTIONS {}").unwrap();
+        let linked = format!("{base} -C link-arg=-Wl,-T,{}", script.display());
+        differs("a linker script", f.key_of(&linked));
+        fs::write(&script, "SECTIONS { . = 0x1000; }").unwrap();
+        differs("the linker script's content", f.key_of(&linked));
+
         // Build-script output is keyed by content.
         let out = f.dir.join("proj/target/release/build/foo-1/out");
         fs::create_dir_all(&out).unwrap();
@@ -979,6 +1095,9 @@ mod tests {
         differs("OUT_DIR", f.key_of(&base));
         fs::write(out.join("gen.rs"), "pub fn b() {}").unwrap();
         differs("generated code", f.key_of(&base));
+        fs::create_dir_all(out.parent().unwrap().join("run")).unwrap();
+        fs::write(out.parent().unwrap().join("run/stdout"), "cargo:rustc-env=SECRET=1\n").unwrap();
+        differs("what the build script told cargo", f.key_of(&base));
         let _ = fs::remove_dir_all(&f.dir);
     }
 
