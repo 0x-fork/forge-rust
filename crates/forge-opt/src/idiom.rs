@@ -186,10 +186,15 @@ pub fn switch_to_branches(f: &mut Function, _cx: &PassCtx) -> bool {
                 new.push(qi);
                 qv
             } else {
-                let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
-                new.push(ci);
-                let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [arg, cv] }, ty);
-                new.push(si);
+                let sv = if lo == 0 {
+                    arg
+                } else {
+                    let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
+                    new.push(ci);
+                    let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [arg, cv] }, ty);
+                    new.push(si);
+                    sv
+                };
                 let (ki, kv) = make_const(f, ty, (hi - lo) as u128).unwrap();
                 new.push(ki);
                 let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [sv, kv] }, Type::I8);

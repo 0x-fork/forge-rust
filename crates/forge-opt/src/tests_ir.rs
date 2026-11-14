@@ -3573,3 +3573,83 @@ block0(v0: i64):
     // A 1-aligned slot's address keeps its test.
     assert_has(&text(&m, "g"), "band");
 }
+
+#[test]
+fn parts_of_an_assembled_word_are_its_pieces() {
+    // lo | hi << 32 (a load forwarded from two 4-byte stores) read back
+    // in halves: the word is not built.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = trunc.i32 v0
+  v3 = trunc.i32 v1
+  v4 = uext.i64 v2
+  v5 = uext.i64 v3
+  v6 = iconst.i64 32
+  v7 = ishl v5, v6
+  v8 = bor v4, v7
+  v9 = trunc.i32 v8
+  v10 = ushr v8, v6
+  v11 = trunc.i32 v10
+  v12 = iconst.i32 43
+  v13 = icmp eq v9, v12
+  v14 = uext.i64 v11
+  v15 = uext.i64 v13
+  v16 = iadd v14, v15
+  return v16
+}
+func @g(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v6 = iconst.i64 32
+  v7 = ishl v1, v6
+  v8 = bor v0, v7
+  v10 = ushr v8, v6
+  v11 = trunc.i32 v10
+  v14 = uext.i64 v11
+  return v14
+}
+"#;
+    let vals = [0u64, 43, 0x1_0000_002b, 0xdead_beef_0000_002b, u64::MAX];
+    let mut runs: Vec<(&str, Vec<Val>)> = Vec::new();
+    for &a in &vals {
+        for &b in &vals {
+            runs.push(("f", vec![Val::u64(a), Val::u64(b)]));
+            runs.push(("g", vec![Val::u64(a), Val::u64(b)]));
+        }
+    }
+    let m = passes(src, &["instcombine", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "bor");
+    assert_not(&t, "ishl");
+    assert_not(&t, "ushr");
+    // In `g` the low operand may have high bits: the shift stays.
+    assert_has(&text(&m, "g"), "ushr");
+}
+
+#[test]
+fn switch_range_tests_from_zero_do_not_subtract() {
+    use forge_interp::Val;
+    let src = r#"
+func @f(i8) -> i64 export {
+block0(v0: i8):
+  switch v0, block3 [0: block1, 1: block1, 2: block1, 3: block2]
+block1:
+  v1 = iconst.i64 10
+  return v1
+block2:
+  v2 = iconst.i64 20
+  return v2
+block3:
+  v3 = iconst.i64 30
+  return v3
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = (0u64..6).map(|x| ("f", vec![Val::u64(x)])).collect();
+    let m = passes(src, &["switch_branches"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "switch");
+    assert_not(&t, "isub");
+}

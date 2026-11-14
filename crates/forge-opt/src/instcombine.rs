@@ -552,6 +552,22 @@ fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
     None
 }
 
+/// True if the low `bits` bits of `v` are zero (a value shifted into the
+/// high part of a word, or masked/constant with a clear low part).
+fn low_bits_zero(c: &Cx, v: Value, bits: u32) -> bool {
+    let low = (1u128 << bits) - 1;
+    if let Some(k) = c.ic(v) {
+        return k & low == 0;
+    }
+    match c.def(v) {
+        Some(InstData::Binary { op: BinaryOp::Ishl, args: [_, k] }) => {
+            c.ic(k).is_some_and(|k| k >= bits as u128 && k < c.ty(v).bits() as u128)
+        }
+        Some(InstData::Binary { op: BinaryOp::Band, args: [_, m] }) => c.ic(m).is_some_and(|m| m & low == 0),
+        _ => false,
+    }
+}
+
 fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
     use UnaryOp::*;
     let from = c.ty(arg);
@@ -587,6 +603,38 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             }
         }
         (Trunc, InstData::Unary { op: Trunc, arg: y, .. }) => Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y }),
+        // The low part of a word assembled from pieces (`lo | hi << k`,
+        // loads forwarded from narrower stores): trunc (x | y) with the
+        // low bits of y zero is trunc x.
+        (Trunc, InstData::Binary { op: BinaryOp::Bor, args: [x, y] }) => {
+            let bits = ty.bits();
+            if low_bits_zero(c, y, bits) {
+                Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: x })
+            } else if low_bits_zero(c, x, bits) {
+                Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y })
+            } else {
+                Act::Keep
+            }
+        }
+        // The high part: trunc ((x | y << k) >> k) is trunc y when x fits
+        // in k bits and the result in the bits left.
+        (Trunc, InstData::Binary { op: BinaryOp::Ushr, args: [w, k] }) => {
+            if let Some(k) = c.ic(k)
+                && k < from.bits() as u128
+                && ty.bits() as u128 <= from.bits() as u128 - k
+                && let Some(InstData::Binary { op: BinaryOp::Bor, args: [p, q] }) = c.def(w)
+            {
+                for (x, y) in [(p, q), (q, p)] {
+                    if let Some(InstData::Binary { op: BinaryOp::Ishl, args: [hi, k2] }) = c.def(y)
+                        && c.ic(k2) == Some(k)
+                        && umax_of(c.f, x, 0) < (1u128 << k)
+                    {
+                        return Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: hi });
+                    }
+                }
+            }
+            Act::Keep
+        }
         // trunc (op x, y) for ops whose low bits only depend on low bits.
         _ => Act::Keep,
     }
