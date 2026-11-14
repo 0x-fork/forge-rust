@@ -35,7 +35,7 @@ fn main() {
             let mut m = p.module.clone();
             if let Some(ps) = &passes {
                 let decls = m.decls.clone();
-                let cx = PassCtx { decls: &decls, level };
+                let cx = PassCtx { decls: &decls, level, attrs: None };
                 for b in m.bodies.iter_mut().flatten() { for p in ps { run_pass(p, b, &cx); } }
             } else {
                 optimize_module(&mut m, level);

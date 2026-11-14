@@ -53,7 +53,7 @@ fn check_runs(src: &str, m: &Module, runs: &[(&str, Vec<Val>)]) {
 fn passes(src: &str, list: &[&str]) -> Module {
     let mut m = parse(src);
     let decls = m.decls.clone();
-    let cx = PassCtx { decls: &decls, level: OptLevel::O2 };
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
     for b in m.bodies.iter_mut().flatten() {
         for p in list {
             run_pass(p, b, &cx);
@@ -2635,7 +2635,7 @@ fn partition(dst: &str, call: bool, noalias: &[u32]) -> String {
         b.noalias_args = noalias.to_vec();
     }
     let decls = m.decls.clone();
-    let cx = PassCtx { decls: &decls, level: OptLevel::O2 };
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
     for b in m.bodies.iter_mut().flatten() {
         run_pass("licm", b, &cx);
         forge_ir::verify::verify_function(b, Some(&decls)).unwrap();
@@ -4284,4 +4284,429 @@ block4:
     assert_eq!(count(&t, "brif"), 1, "{t}");
     let runs: Vec<(&str, Vec<Val>)> = [0u64, 1, 2, 3, u64::MAX].iter().map(|&a| ("f", vec![Val::u64(a)])).collect();
     check_runs(src, &m, &runs);
+}
+
+
+// ------------------------------------------------- function attributes
+
+/// Applies a list of passes to every function, with the function
+/// attributes of the module ([`crate::fnattr`]).
+fn attr_passes(src: &str, list: &[&str]) -> Module {
+    let mut m = parse(src);
+    let decls = m.decls.clone();
+    let table = crate::fnattr::solve_module(&m.bodies, &decls).unwrap();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }) };
+    for b in m.bodies.iter_mut().flatten() {
+        for p in list {
+            run_pass(p, b, &cx);
+            forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("{p}: {e}\n{b}"));
+        }
+    }
+    m
+}
+
+#[test]
+fn fnattr_summaries_of_readers_writers_and_cycles() {
+    let src = r#"
+decl @panic(i64) import cold noreturn
+func @a(i64, i64) -> i64 local noinline {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 v0
+  brif v1, block1, block2
+block1:
+  v3 = iconst.i64 1
+  v4 = isub v1, v3
+  v5 = call @b(v0, v4)
+  return v5
+block2:
+  return v2
+}
+func @b(i64, i64) -> i64 local noinline {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 8
+  v3 = iadd v0, v2
+  v4 = call @a(v3, v1)
+  return v4
+}
+func @w(i64, i64) local noinline {
+block0(v0: i64, v1: i64):
+  store v1, v0+8
+  return
+}
+func @k(i64, i64) local noinline {
+block0(v0: i64, v1: i64):
+  store v0, v1
+  return
+}
+func @ret(i64) -> i64 local noinline {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iadd v0, v1
+  return v2
+}
+func @p(i64, i64) -> i64 local noinline {
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store v1, v2
+  v3 = load.i64 v0
+  brif v3, block1, block2
+block1:
+  call @panic(v0)
+  trap 0
+block2:
+  v4 = load.i64 v2
+  return v4
+}
+func @rec(i64, i64) local noinline {
+block0(v0: i64, v1: i64):
+  brif v1, block1, block2
+block1:
+  v2 = iconst.i64 1
+  v3 = isub v1, v2
+  store v3, v0
+  call @rec(v0, v3)
+  return
+block2:
+  return
+}
+"#;
+    let m = parse(src);
+    let t = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
+    let s = |n: &str| t.get(m.decls.func_by_name(n).unwrap()).unwrap();
+    // A mutually recursive pair of readers.
+    for n in ["a", "b"] {
+        assert!(s(n).no_write && s(n).arg_nocapture(0) && s(n).arg_readonly(0), "{n}: {:?}", s(n));
+    }
+    // Writes through its argument, keeps nothing.
+    assert!(!s("w").no_write && s("w").arg_nocapture(0) && !s("w").arg_readonly(0), "{:?}", s("w"));
+    // Stores argument 0 into argument 1.
+    assert!(!s("k").arg_nocapture(0) && s("k").arg_nocapture(1) && !s("k").arg_readonly(1), "{:?}", s("k"));
+    // A returned pointer is kept by the caller.
+    assert!(s("ret").no_write && !s("ret").arg_nocapture(0), "{:?}", s("ret"));
+    // Own stack slots and a call that does not return are not writes.
+    assert!(s("p").no_write && s("p").arg_readonly(0), "{:?}", s("p"));
+    // Self-recursion: writes through argument 0, in every instance.
+    assert!(!s("rec").no_write && s("rec").arg_nocapture(0) && !s("rec").arg_readonly(0), "{:?}", s("rec"));
+}
+
+#[test]
+fn memory_facts_survive_calls_that_do_not_write() {
+    let src = r#"
+func @peek(i64) -> i64 local noinline {
+block0(v0: i64):
+  v1 = load.i64 v0+8
+  return v1
+}
+func @poke(i64) -> i64 local noinline {
+block0(v0: i64):
+  v1 = load.i64 v0+8
+  store v1, v0+16
+  return v1
+}
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = load.i64 v0
+  v2 = call @peek(v0)
+  v3 = load.i64 v0
+  v4 = iadd v1, v3
+  v5 = iadd v4, v2
+  return v5
+}
+func @g(i64) -> i64 export {
+block0(v0: i64):
+  v1 = load.i64 v0
+  v2 = call @poke(v0)
+  v3 = load.i64 v0
+  v4 = iadd v1, v3
+  v5 = iadd v4, v2
+  return v5
+}
+"#;
+    let m = attr_passes(src, &["cse", "dce"]);
+    // `peek` only reads: the second load of `f` is the first one.
+    assert_eq!(count(&text(&m, "f"), "load"), 1, "{}", text(&m, "f"));
+    assert_has(&text(&m, "f"), "call @peek");
+    // `poke` writes: `g` reads again.
+    assert_eq!(count(&text(&m, "g"), "load"), 2, "{}", text(&m, "g"));
+    // Without module context every call writes.
+    let m0 = passes(src, &["cse", "dce"]);
+    assert_eq!(count(&text(&m0, "f"), "load"), 2);
+    let runs = [("f", vec![Val::i64(0x3_0000_0100)]), ("g", vec![Val::i64(0x3_0000_0100)])];
+    check_runs(src, &m, &runs);
+    let _ = opt(src, OptLevel::O2, &runs);
+    let _ = opt(src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn slot_passed_to_nocapture_callees_keeps_its_facts() {
+    let src = r#"
+func @fill(i64, i64) local noinline {
+block0(v0: i64, v1: i64):
+  store v1, v0
+  return
+}
+func @get(i64) -> i64 local noinline {
+block0(v0: i64):
+  v1 = load.i64 v0
+  return v1
+}
+func @other(i64) local noinline {
+block0(v0: i64):
+  v1 = iconst.i64 7
+  store v1, v0+8
+  return
+}
+func @keep(i64, i64) local noinline {
+block0(v0: i64, v1: i64):
+  store v0, v1+16
+  return
+}
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  call @fill(v2, v1)
+  v3 = load.i64 v2
+  store v1, v0
+  call @other(v0)
+  v4 = load.i64 v2
+  v5 = call @get(v2)
+  v6 = load.i64 v2
+  v7 = iadd v3, v4
+  v8 = iadd v7, v5
+  v9 = iadd v8, v6
+  return v9
+}
+func @g(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  call @fill(v2, v1)
+  v3 = load.i64 v2
+  call @fill(v2, v0)
+  v4 = load.i64 v2
+  v5 = iadd v3, v4
+  return v5
+}
+func @h(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  call @fill(v2, v1)
+  call @keep(v2, v0)
+  v3 = load.i64 v2
+  call @other(v0)
+  v4 = load.i64 v2
+  v5 = iadd v3, v4
+  return v5
+}
+"#;
+    let m = attr_passes(src, &["cse", "dce"]);
+    // ss0 only goes to callees that keep no pointer to it: the store
+    // through v0, `other` (not given ss0) and `get` (reads it) leave the
+    // value `fill` wrote.
+    assert_eq!(count(&text(&m, "f"), "load"), 1, "{}", text(&m, "f"));
+    // A second `fill` writes it again.
+    assert_eq!(count(&text(&m, "g"), "load"), 2, "{}", text(&m, "g"));
+    // `keep` stores the address: any call may write the slot from then on.
+    assert_eq!(count(&text(&m, "h"), "load"), 2, "{}", text(&m, "h"));
+    let p = Val::i64(0x3_0000_0100);
+    let runs = [("f", vec![p, Val::i64(5)]), ("g", vec![p, Val::i64(5)])];
+    check_runs(src, &m, &runs);
+    let _ = opt(src, OptLevel::O2, &runs);
+    let _ = opt(src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn slot_facts_cross_merges_with_calls_that_do_not_get_the_slot() {
+    let src = r#"
+func @fill(i64, i64) local noinline {
+block0(v0: i64, v1: i64):
+  store v1, v0
+  return
+}
+func @other(i64) local noinline {
+block0(v0: i64):
+  v1 = iconst.i64 7
+  store v1, v0+8
+  return
+}
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = stack_addr ss1
+  call @fill(v2, v1)
+  call @fill(v3, v1)
+  v4 = load.i64 v2
+  v5 = load.i64 v3
+  brif v1, block1, block2
+block1:
+  call @other(v0)
+  call @fill(v3, v0)
+  jump block2
+block2:
+  v6 = load.i64 v2
+  v7 = load.i64 v3
+  v8 = iadd v4, v5
+  v9 = iadd v6, v7
+  v10 = iadd v8, v9
+  return v10
+}
+"#;
+    let m = attr_passes(src, &["cse", "dce"]);
+    let t = text(&m, "f");
+    // ss0 is not written on the way to block2; ss1 is.
+    assert_eq!(count(&t, "load"), 3, "{t}");
+    assert_not(&t, "v6 = load");
+    assert_has(&t, "v7 = load");
+    let p = Val::i64(0x3_0000_0100);
+    let runs = [("f", vec![p, Val::i64(5)]), ("f", vec![p, Val::i64(0)])];
+    check_runs(src, &m, &runs);
+    let _ = opt(src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn stores_to_slots_only_calls_see_die() {
+    let src = r#"
+func @get(i64) -> i64 local noinline {
+block0(v0: i64):
+  v1 = load.i64 v0
+  return v1
+}
+func @other(i64) local noinline {
+block0(v0: i64):
+  v1 = iconst.i64 7
+  store v1, v0+8
+  return
+}
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store v1, v2
+  call @other(v0)
+  store v0, v2
+  v3 = call @get(v2)
+  store v1, v2+8
+  return v3
+}
+func @g(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store v1, v2
+  v3 = call @get(v2)
+  store v0, v2
+  v4 = call @get(v2)
+  v5 = iadd v3, v4
+  return v5
+}
+"#;
+    let m = attr_passes(src, &["dse"]);
+    // `other` cannot read ss0, so the first store is overwritten unseen;
+    // the last one is never read before the return.
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "store"), 1, "{t}");
+    assert_has(&t, "store v0, v2");
+    // `get` reads what was stored before each call.
+    assert_eq!(count(&text(&m, "g"), "store"), 2, "{}", text(&m, "g"));
+    let p = Val::i64(0x3_0000_0100);
+    let runs = [("f", vec![p, Val::i64(5)]), ("g", vec![p, Val::i64(5)])];
+    check_runs(src, &m, &runs);
+    let _ = opt(src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn abi_return_slot_and_byref_arguments_are_not_captured() {
+    let src = r#"
+decl @make(i64 sret, i64) import
+decl @take(i64 byref) import
+decl @ext(i64) import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = stack_addr ss1
+  call @make(v2, v1)
+  store v1, v3
+  call @take(v3)
+  v4 = load.i64 v2
+  v5 = load.i64 v3
+  call @ext(v0)
+  v6 = load.i64 v2
+  v7 = load.i64 v3
+  v8 = iadd v4, v5
+  v9 = iadd v6, v7
+  v10 = iadd v8, v9
+  return v10
+}
+func @g(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  call @ext(v2)
+  v3 = load.i64 v2
+  call @ext(v0)
+  v4 = load.i64 v2
+  v5 = iadd v3, v4
+  return v5
+}
+"#;
+    let m = attr_passes(src, &["cse", "dce"]);
+    // The callees may write the slots they are given, and `take` may have
+    // written ss1 (v5 is not the stored v1); `ext` cannot reach either.
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "load"), 2, "{t}");
+    assert_has(&t, "v5 = load");
+    // An ordinary pointer argument of an unknown function is kept.
+    assert_eq!(count(&text(&m, "g"), "load"), 2, "{}", text(&m, "g"));
+}
+
+#[test]
+fn new_allocation_does_not_alias_older_pointers() {
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 v0
+  v3 = iconst.i64 16
+  v4 = iconst.i64 8
+  v5 = call @__rust_alloc(v3, v4)
+  store v2, v5
+  v6 = load.i64 v0
+  store v6, v5+8
+  v7 = load.i64 v1
+  v8 = call @__rust_alloc(v3, v4)
+  store v7, v8
+  v9 = load.i64 v5
+  v10 = load.i64 v1
+  v11 = iadd v9, v10
+  store v11, v5
+  return v5
+}
+func @g(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 16
+  v2 = iconst.i64 8
+  v3 = call @__rust_alloc(v1, v2)
+  v4 = load.i64 v0+8
+  v5 = load.i64 v4
+  store v1, v3
+  v6 = load.i64 v4
+  v7 = iadd v5, v6
+  return v7
+}
+"#;
+    let m = attr_passes(src, &["cse", "dce"]);
+    // The allocation calls write nothing, and stores into the new blocks
+    // leave what v0/v1 (older) and the other block point to.
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "load"), 2, "{t}");
+    // v4 was loaded after the allocation: it may point into the block.
+    let t = text(&m, "g");
+    assert_has(&t, "v6 = load");
 }

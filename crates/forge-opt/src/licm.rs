@@ -22,8 +22,8 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    licm(f)
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    licm(f, cx)
 }
 
 fn hoistable(f: &Function, d: &InstData) -> bool {
@@ -94,7 +94,7 @@ fn make_preheaders(f: &mut Function, cfg: &Cfg, li: &LoopInfo) -> bool {
     created
 }
 
-pub fn licm(f: &mut Function) -> bool {
+pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
@@ -113,7 +113,7 @@ pub fn licm(f: &mut Function) -> bool {
         li = LoopInfo::compute(f, &cfg, &dt);
     }
     let mut iblock = inst_blocks(f);
-    let alias = crate::alias::AliasInfo::compute(f);
+    let alias = crate::alias::AliasInfo::compute_cx(f, cx);
     let mut in_loop = BitSet::new(f.blocks.len());
     // Innermost loops first (headers of inner loops come later in RPO).
     for l in li.loops.iter().rev() {
@@ -148,7 +148,7 @@ pub fn licm(f: &mut Function) -> bool {
                         let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
                         writes.push(crate::alias::loc(f, d, 0, len));
                     }
-                    ref d if d.is_call() || (d.writes_memory() && !matches!(d, InstData::Store { .. } | InstData::MemOp { .. })) => opaque = true,
+                    ref d if (d.is_call() && crate::fnattr::inst_clobbers(cx, d)) || (!d.is_call() && d.writes_memory() && !matches!(d, InstData::Store { .. } | InstData::MemOp { .. })) => opaque = true,
                     _ => {}
                 }
             }

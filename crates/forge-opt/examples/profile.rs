@@ -16,7 +16,7 @@ fn main() {
         let mut mm = m.clone();
         for b in mm.bodies.iter_mut().flatten() {
             match &pass {
-                Some(p) => { let cx = PassCtx { decls: &decls, level: OptLevel::O2 }; for p in p.split(',') { run_pass(p, b, &cx); } }
+                Some(p) => { let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None }; for p in p.split(',') { run_pass(p, b, &cx); } }
                 None => optimize_function(b, &decls, OptLevel::O2),
             }
         }

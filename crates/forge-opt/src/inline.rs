@@ -306,6 +306,27 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         }
     }
     let (scc, head, succ) = break_cycles(nf, succ, &sizes);
+    // Functions whose summary is not guaranteed final when another one
+    // looks at it: cycle heads (cut edges are not dependencies), members
+    // of cycles that could not be broken, and address-taken functions (a
+    // devirtualized `call_indirect` is not a call graph edge). Every other
+    // callee a body can name while it is processed is a dependency of it
+    // or of something inlined into it.
+    let mut unordered = BitSet::new(nf);
+    {
+        let mut count = vec![0u32; nf];
+        for &c in &scc {
+            count[c as usize] += 1;
+        }
+        for f in 0..nf {
+            if head.contains(f) || count[scc[f] as usize] > 1 || addr_taken.contains(f) {
+                unordered.insert(f);
+            }
+        }
+    }
+    let summaries = crate::fnattr::Summaries::new(decls);
+    let no_attrs = std::env::var_os("FORGE_NO_FNATTR").is_some();
+    let print_attrs = std::env::var_os("FORGE_PRINT_FNATTR").is_some();
     let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken };
 
     // Dependencies: callees in other SCCs.
@@ -327,7 +348,8 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
 
     let process = |fid: FuncId| {
         let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
-        let cx = PassCtx { decls, level };
+        let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
+        let cx = PassCtx { decls, level, attrs };
         devirtualize(&mut body, decls);
         let t0 = Instant::now();
         let inlined = inline_into(&mut body, fid, decls, &info, &done, level);
@@ -337,6 +359,14 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         }
         let _ = inlined;
         run_passes(crate::pipeline_early(level), &mut body, &cx);
+        if let Some(a) = attrs
+            && let Some(s) = crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g))
+        {
+            summaries.set(fid, s);
+            if print_attrs {
+                eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, unordered.contains(fid.index()));
+            }
+        }
         let cost = inline_cost(&body);
         let partial = if level >= OptLevel::O2 { partial_plan(&body, cost) } else { None };
         let _ = done[fid.index()].set(Done { body, cost, partial });
@@ -428,13 +458,25 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         }
     }
     remove_dead_functions(m);
-    // Phase 2: the rest of the pipeline on the surviving functions.
+    // Phase 2: the rest of the pipeline on the surviving functions. Their
+    // bodies are all known now: the summaries are solved again as a whole,
+    // which settles the recursive families.
     let late = crate::pipeline_late(level);
     let decls = &m.decls;
+    let summaries = if no_attrs { summaries } else { crate::fnattr::solve_module(&m.bodies, decls).unwrap_or(summaries) };
+    if print_attrs {
+        for (i, b) in m.bodies.iter().enumerate() {
+            if let (Some(b), Some(s)) = (b, summaries.get(FuncId::new(i))) {
+                eprintln!("fnattr2 {} no_write={} nocapture={:b} readonly={:b}", b.name, s.no_write, s.nocapture, s.readonly);
+            }
+        }
+    }
     let mut bodies: Vec<&mut Function> = m.bodies.iter_mut().flatten().collect();
     let total: usize = bodies.iter().map(|b| b.insts.len()).sum();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(bodies.len() / 4 + 1);
-    let cx = PassCtx { decls, level };
+    // Every summary is final now.
+    let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: None });
+    let cx = PassCtx { decls, level, attrs };
     if threads <= 1 || total < 20_000 {
         for b in bodies {
             run_passes(late, b, &cx);

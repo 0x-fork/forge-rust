@@ -15,6 +15,8 @@
 //!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
 //! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
 //! * `FORGE_VECTORIZE=0`: keep `loop_vectorize` and `slp` out of the pipelines.
+//! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
+//!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
 
 pub mod alias;
 pub mod cfg_simplify;
@@ -26,6 +28,7 @@ pub mod dse;
 pub mod heapfwd;
 pub mod hoist;
 pub mod eqprop;
+pub mod fnattr;
 pub mod fold;
 pub mod ifconv;
 pub mod inline;
@@ -73,6 +76,9 @@ pub enum OptLevel {
 pub struct PassCtx<'a> {
     pub decls: &'a ModuleDecls,
     pub level: OptLevel,
+    /// Inferred function attributes of the module ([`fnattr`]); `None`
+    /// without module context, and every call is then opaque.
+    pub attrs: Option<fnattr::AttrView<'a>>,
 }
 
 pub type PassFn = fn(&mut Function, &PassCtx) -> bool;
@@ -363,7 +369,7 @@ pub fn optimize_module(module: &mut Module, level: OptLevel) {
 
 /// Runs the per-function pipeline on one function.
 pub fn optimize_function(func: &mut Function, decls: &ModuleDecls, level: OptLevel) {
-    let cx = PassCtx { decls, level };
+    let cx = PassCtx { decls, level, attrs: None };
     run_passes(&pipeline(level), func, &cx);
 }
 

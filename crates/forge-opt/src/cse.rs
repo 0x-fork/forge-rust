@@ -22,8 +22,8 @@ use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, decompose};
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    cse(f)
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    cse(f, cx)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -222,11 +222,11 @@ fn normalize(d: &mut InstData) {
     }
 }
 
-pub fn cse(f: &mut Function) -> bool {
+pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let removed = remove_unreachable_blocks(f);
     let (cfg, dt) = cfg_dom(f);
     let has_loads = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. }));
-    let alias = if has_loads { Some(AliasInfo::compute_with_order(f, &dt.rpo)) } else { None };
+    let alias = if has_loads { Some(AliasInfo::compute_with_order_cx(f, &dt.rpo, Some(cx))) } else { None };
     let nblocks = f.blocks.len();
     // Incoming edge counts.
     let mut npreds = vec![0u32; nblocks];
@@ -240,14 +240,13 @@ pub fn cse(f: &mut Function) -> bool {
             .map(|b| {
                 f.blocks[b].insts.iter().any(|&i| {
                     let d = f.inst(i);
-                    d.writes_memory() || matches!(d, InstData::AtomicLoad { .. })
+                    crate::fnattr::inst_clobbers(cx, d) || matches!(d, InstData::AtomicLoad { .. })
                 })
             })
             .collect()
     } else {
         Vec::new()
     };
-
     // Blocks that may write a non-escaping stack slot (calls cannot).
     let clobbers_local: Vec<bool> = match &alias {
         Some(alias) => (0..nblocks)
@@ -263,6 +262,12 @@ pub fn cse(f: &mut Function) -> bool {
             })
             .collect(),
         None => Vec::new(),
+    };
+    // Per block, the slots it may write (see [`slot_region_clean`]); only
+    // needed when some slot escapes to `nocapture` parameters only.
+    let slot_writes: Vec<SlotWrites> = match &alias {
+        Some(alias) if alias.has_exposed() => (0..nblocks).map(|b| slot_writes_of(f, cx, alias, Block::new(b))).collect(),
+        _ => Vec::new(),
     };
 
     let mut st = State {
@@ -327,6 +332,36 @@ pub fn cse(f: &mut Function) -> bool {
                         if inherit {
                             mem.extend_from_slice(pmem);
                         } else if let Some(alias) = &alias
+                            && !slot_writes.is_empty()
+                            && pmem.iter().any(|m| alias.is_exposed(m.loc.base))
+                        {
+                            // Slots that only `nocapture` parameters were
+                            // given: each keeps its contents if nothing in
+                            // between writes it or passes it on to be
+                            // written (checked for the first few).
+                            let local_ok = pmem.iter().any(|m| alias.is_local(m.loc.base))
+                                && region_clean(&cfg, &dt, b, &clobbers_local, &mut clean_local, 0);
+                            let mut known: SmallVec<[(StackSlot, bool); 4]> = SmallVec::new();
+                            for m in pmem {
+                                let keep = m.readonly
+                                    || (local_ok && alias.is_local(m.loc.base))
+                                    || match m.loc.base {
+                                        Base::Slot(s) if alias.is_exposed(m.loc.base) => match known.iter().find(|k| k.0 == s) {
+                                            Some(k) => k.1,
+                                            None if known.len() < 4 => {
+                                                let ok = slot_region_clean(&cfg, &dt, b, s, &slot_writes);
+                                                known.push((s, ok));
+                                                ok
+                                            }
+                                            None => false,
+                                        },
+                                        _ => false,
+                                    };
+                                if keep {
+                                    mem.push(*m);
+                                }
+                            }
+                        } else if let Some(alias) = &alias
                             && pmem.iter().any(|m| alias.is_local(m.loc.base))
                             && region_clean(&cfg, &dt, b, &clobbers_local, &mut clean_local, 0)
                         {
@@ -339,7 +374,7 @@ pub fn cse(f: &mut Function) -> bool {
                     }
                 }
             }
-            let (c, r) = process_block(f, b, &mut st, alias.as_ref(), &mut mem, &mut out, replaced);
+            let (c, r) = process_block(f, cx, b, &mut st, alias.as_ref(), &mut mem, &mut out, replaced);
             changed |= c;
             replaced |= r;
             stack.push(Frame { block: b, child: 0, mem_out: mem });
@@ -357,6 +392,73 @@ pub fn cse(f: &mut Function) -> bool {
     // Every use was visited after its definition (dominator pre-order) and
     // resolved, so no aliased operands remain.
     changed
+}
+
+/// What a block may write of the stack slots.
+#[derive(Default)]
+struct SlotWrites {
+    /// A write through an address that could not be analyzed.
+    unknown: bool,
+    slots: SmallVec<[StackSlot; 4]>,
+}
+
+fn slot_writes_of(f: &Function, cx: &PassCtx, alias: &AliasInfo, b: Block) -> SlotWrites {
+    let mut w = SlotWrites::default();
+    let derived = |v: Value| alias.slot_of.get(f.resolve(v).index()).copied().filter(|s| s.is_valid());
+    for &i in f.block_insts(b) {
+        match *f.inst(i) {
+            InstData::Store { addr, .. }
+            | InstData::MemOp { args: [addr, ..], .. }
+            | InstData::AtomicStore { addr, .. }
+            | InstData::AtomicRmw { addr, .. }
+            | InstData::AtomicCas { addr, .. } => match decompose(f, addr, 0).0 {
+                Base::Slot(s) => w.slots.push(s),
+                Base::Unknown => w.unknown = true,
+                _ => {}
+            },
+            InstData::Call { callee, args } => {
+                let sum = crate::fnattr::summary_of(cx, callee);
+                for (j, &a) in f.list(args).iter().enumerate() {
+                    if let Some(s) = derived(a)
+                        && !sum.is_some_and(|x| x.arg_readonly(j))
+                    {
+                        w.slots.push(s);
+                    }
+                }
+            }
+            InstData::CallIndirect { .. } => f.for_each_arg(i, |a| {
+                if let Some(s) = derived(a) {
+                    w.slots.push(s);
+                }
+            }),
+            _ => {}
+        }
+    }
+    w
+}
+
+/// True if no block on a path from the immediate dominator of `b`
+/// (exclusive) to `b` may write slot `s`, a slot that only this function's
+/// accesses and the calls it is passed to can reach. Small regions only.
+fn slot_region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, s: StackSlot, writes: &[SlotWrites]) -> bool {
+    let Some(d) = dt.idom(b) else { return false };
+    let mut seen: SmallVec<[Block; 24]> = SmallVec::new();
+    let mut stack: SmallVec<[Block; 8]> = cfg.preds(b).iter().copied().collect();
+    while let Some(q) = stack.pop() {
+        if q == d || !dt.is_reachable(q) || seen.contains(&q) {
+            continue;
+        }
+        if seen.len() == 24 {
+            return false;
+        }
+        seen.push(q);
+        let w = &writes[q.index()];
+        if w.unknown || w.slots.contains(&s) {
+            return false;
+        }
+        stack.extend(cfg.preds(q).iter().copied());
+    }
+    true
 }
 
 const CLEAN_UNKNOWN: u8 = 0;
@@ -414,8 +516,10 @@ fn region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, clobbers:
 }
 
 /// Returns `(changed, created aliases)`.
+#[allow(clippy::too_many_arguments)]
 fn process_block(
     f: &mut Function,
+    cx: &PassCtx,
     b: Block,
     st: &mut State,
     alias: Option<&AliasInfo>,
@@ -596,7 +700,14 @@ fn process_block(
                 let l = Loc { base, off, size: u64::MAX };
                 mem.retain(|m| (m.readonly || !alias.call_may_touch(&m.loc)) && !alias.may_alias(&m.loc, &l));
             }
-            InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::AtomicLoad { .. } | InstData::Fence { .. } => {
+            InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                if cx.attrs.is_some() {
+                    mem.retain(|m| m.readonly || !alias.call_may_write(f, cx, inst, &m.loc));
+                } else {
+                    mem.retain(|m| m.readonly || !alias.call_may_touch(&m.loc));
+                }
+            }
+            InstData::AtomicLoad { .. } | InstData::Fence { .. } => {
                 mem.retain(|m| m.readonly || !alias.call_may_touch(&m.loc));
             }
             InstData::Brif { cond, then_dest, else_dest } => {

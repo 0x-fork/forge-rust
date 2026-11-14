@@ -185,13 +185,26 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
 
 /// Per-function alias facts.
 pub struct AliasInfo {
-    /// Slots whose address escapes.
+    /// Slots whose address escapes: it is used as something else than the
+    /// address of a load/store/memop of this function.
     pub escaped: BitSet,
+    /// The escaped slots whose address may be kept somewhere. An escaped
+    /// slot that is not captured only had its address passed to `nocapture`
+    /// parameters ([`crate::fnattr`]): besides this function's own
+    /// loads/stores, only those calls access it, while they run.
+    captured: BitSet,
     /// For each value: the slot it points into (if derived from `stack_addr`
     /// through constant offsets).
     pub slot_of: Vec<StackSlot>,
     /// `noalias` param root of each value (see `noalias_roots`).
     root: Vec<u32>,
+    /// Results of allocation calls ([`crate::fnattr::Summary::ret_fresh`]),
+    /// sorted, with their definition number and block.
+    fresh: Vec<(Value, u32, Block)>,
+    /// Per value, when the function allocates: a number that grows along
+    /// the walk (0: not seen) and the defining block.
+    seq: Vec<(u32, Block)>,
+    entry: Block,
 }
 
 impl AliasInfo {
@@ -201,9 +214,57 @@ impl AliasInfo {
         Self::compute_with_order(f, &rpo)
     }
 
+    /// [`Self::compute`] with the function attributes of `cx`.
+    pub fn compute_cx(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
+        let cfg = Cfg::compute(f);
+        let rpo = reverse_postorder(f, &cfg);
+        Self::compute_with_order_cx(f, &rpo, Some(cx))
+    }
+
     /// `order` must list every reachable block with dominators first (RPO).
     pub fn compute_with_order(f: &Function, rpo: &[Block]) -> AliasInfo {
+        Self::compute_with_order_cx(f, rpo, None)
+    }
+
+    pub fn compute_with_order_cx(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> AliasInfo {
+        let cx = cx.filter(|c| c.attrs.is_some());
         let mut escaped = BitSet::new(f.slots.len());
+        let mut captured = BitSet::new(f.slots.len());
+        let mut fresh: Vec<(Value, u32, Block)> = Vec::new();
+        if let Some(cx) = cx {
+            let mut n = 0u32;
+            for &b in rpo {
+                n += 1;
+                for &i in f.block_insts(b) {
+                    n += 1;
+                    if let InstData::Call { callee, .. } = *f.inst(i)
+                        && crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.ret_fresh)
+                        && f.num_results(i) == 1
+                    {
+                        fresh.push((f.first_result(i), n, b));
+                    }
+                }
+            }
+        }
+        // Definition numbers, only if they will be asked for.
+        let mut seq: Vec<(u32, Block)> = Vec::new();
+        if !fresh.is_empty() {
+            fresh.sort_unstable_by_key(|x| x.0);
+            seq = vec![(0, Block::INVALID); f.values.len()];
+            let mut n = 0u32;
+            for &b in rpo {
+                n += 1;
+                for &p in f.block_params(b) {
+                    seq[p.index()] = (n, b);
+                }
+                for &i in f.block_insts(b) {
+                    n += 1;
+                    for r in f.inst_results(i) {
+                        seq[r.index()] = (n, b);
+                    }
+                }
+            }
+        }
         let mut slot_of = vec![StackSlot::INVALID; f.values.len()];
         let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
             let s = slot_of[f.resolve(v).index()];
@@ -214,9 +275,25 @@ impl AliasInfo {
                 let mut esc = |slot_of: &[StackSlot], v: Value| {
                     if let Some(s) = derived(slot_of, v) {
                         escaped.insert(s.index());
+                        captured.insert(s.index());
                     }
                 };
                 match *f.inst(i) {
+                    InstData::Call { callee, args } if cx.is_some() => {
+                        let cx = cx.unwrap();
+                        // Nothing of this function runs after a call that
+                        // does not return: it keeps no pointer that matters.
+                        let noreturn = cx.decls.func(callee).noreturn;
+                        let s = crate::fnattr::summary_of(cx, callee);
+                        for (j, &a) in f.list(args).iter().enumerate() {
+                            if let Some(sl) = derived(&slot_of, a) {
+                                escaped.insert(sl.index());
+                                if !noreturn && !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                    captured.insert(sl.index());
+                                }
+                            }
+                        }
+                    }
                     InstData::StackAddr { slot, .. } => slot_of[f.first_result(i).index()] = slot,
                     InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [x, y] } => {
                         let cx = iconst_of(f, x).is_some();
@@ -229,6 +306,20 @@ impl AliasInfo {
                             _ => {
                                 esc(&slot_of, x);
                                 esc(&slot_of, y);
+                            }
+                        }
+                    }
+                    InstData::CallIndirect { sig, callee, args } if cx.is_some() => {
+                        // The ABI alone says what the return slot and
+                        // by-reference values are used for.
+                        let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                        esc(&slot_of, callee);
+                        for (j, &a) in f.list(args).iter().enumerate() {
+                            if let Some(sl) = derived(&slot_of, a) {
+                                escaped.insert(sl.index());
+                                if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                                    captured.insert(sl.index());
+                                }
                             }
                         }
                     }
@@ -245,7 +336,7 @@ impl AliasInfo {
             }
         }
         let root = noalias_roots(f, rpo);
-        AliasInfo { escaped, slot_of, root }
+        AliasInfo { escaped, captured, slot_of, root, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID) }
     }
 
     /// A base that only this function can access (non-escaping slot).
@@ -259,7 +350,7 @@ impl AliasInfo {
         match (a.base, b.base) {
             (Unknown, _) | (_, Unknown) => true,
             (Slot(x), Slot(y)) => x == y && a.overlaps(b),
-            (Slot(s), Val(_)) | (Val(_), Slot(s)) => self.escaped.contains(s.index()),
+            (Slot(s), Val(v)) | (Val(v), Slot(s)) => self.captured.contains(s.index()) && self.fresh_of(v).is_none(),
             (Slot(_), _) | (_, Slot(_)) => false,
             (Sym(x), Sym(y)) => x == y && a.overlaps(b),
             (Tls(x), Tls(y)) => x == y && a.overlaps(b),
@@ -267,12 +358,39 @@ impl AliasInfo {
                 if x != y {
                     // Derived from two different noalias params: disjoint.
                     let (rx, ry) = (self.root_of(x), self.root_of(y));
-                    !(rx < ROOT_MIXED && ry < ROOT_MIXED && rx != ry)
+                    !(rx < ROOT_MIXED && ry < ROOT_MIXED && rx != ry) && !self.fresh_apart(x, y) && !self.fresh_apart(y, x)
                 } else {
                     a.overlaps(b)
                 }
             }
+            // A new allocation is no global or thread-local.
+            (Val(v), _) | (_, Val(v)) => self.fresh_of(v).is_none(),
             _ => true,
+        }
+    }
+
+    #[inline]
+    fn fresh_of(&self, v: Value) -> Option<(u32, Block)> {
+        if self.fresh.is_empty() {
+            return None;
+        }
+        self.fresh.binary_search_by_key(&v, |x| x.0).ok().map(|k| (self.fresh[k].1, self.fresh[k].2))
+    }
+
+    /// `x` is the result of an allocation call and `y` cannot point into
+    /// that object: `y` is the result of another allocation call, or it was
+    /// computed before `x` on every path (in the entry block or earlier in
+    /// the same block), when the object did not exist yet. A pointer into
+    /// an object the same call made earlier (in a loop) is a pointer into
+    /// another object.
+    fn fresh_apart(&self, x: Value, y: Value) -> bool {
+        let Some((nx, bx)) = self.fresh_of(x) else { return false };
+        if self.fresh_of(y).is_some() {
+            return true;
+        }
+        match self.seq.get(y.index()) {
+            Some(&(ny, by)) => ny != 0 && ny < nx && (by == self.entry || by == bx),
+            None => false,
         }
     }
 
@@ -285,5 +403,57 @@ impl AliasInfo {
     #[inline]
     pub fn call_may_touch(&self, l: &Loc) -> bool {
         !self.is_local(l.base)
+    }
+
+    /// A slot that nothing outside this function holds a pointer to: only
+    /// its own accesses and the calls it passes the address to reach it.
+    #[inline]
+    pub fn is_private(&self, base: Base) -> bool {
+        matches!(base, Base::Slot(s) if !self.captured.contains(s.index()))
+    }
+
+    /// An escaped slot that is not captured.
+    #[inline]
+    pub fn is_exposed(&self, base: Base) -> bool {
+        matches!(base, Base::Slot(s) if self.escaped.contains(s.index()) && !self.captured.contains(s.index()))
+    }
+
+    /// Whether some slot escapes without being captured.
+    pub fn has_exposed(&self) -> bool {
+        self.escaped.iter().any(|s| !self.captured.contains(s))
+    }
+
+    /// Does `call` receive a pointer into slot `s`? With `written`, only
+    /// through a parameter the callee may write through.
+    fn passes_slot(&self, f: &Function, cx: &crate::PassCtx, call: Inst, s: StackSlot, written: bool) -> bool {
+        match *f.inst(call) {
+            InstData::Call { callee, args } => {
+                let sum = crate::fnattr::summary_of(cx, callee);
+                f.list(args).iter().enumerate().any(|(j, &a)| {
+                    self.slot_of.get(f.resolve(a).index()) == Some(&s) && !(written && sum.is_some_and(|x| x.arg_readonly(j)))
+                })
+            }
+            InstData::CallIndirect { args, .. } => f.list(args).iter().any(|&a| self.slot_of.get(f.resolve(a).index()) == Some(&s)),
+            _ => true,
+        }
+    }
+
+    /// Can the call instruction `call` write `l`, if it returns?
+    pub fn call_may_write(&self, f: &Function, cx: &crate::PassCtx, call: Inst, l: &Loc) -> bool {
+        let no_write = || matches!(*f.inst(call), InstData::Call { callee, .. } if crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.no_write));
+        match l.base {
+            Base::Slot(s) if !self.escaped.contains(s.index()) => false,
+            Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, true),
+            _ => !no_write(),
+        }
+    }
+
+    /// Can the call instruction `call` read `l`?
+    pub fn call_may_read(&self, f: &Function, cx: &crate::PassCtx, call: Inst, l: &Loc) -> bool {
+        match l.base {
+            Base::Slot(s) if !self.escaped.contains(s.index()) => false,
+            Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, false),
+            _ => true,
+        }
     }
 }

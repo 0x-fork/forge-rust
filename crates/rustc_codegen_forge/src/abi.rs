@@ -92,7 +92,14 @@ pub(crate) fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx
             if mode == IndirectMode::OnStack {
                 tcx.dcx().fatal("rustc_codegen_forge: byval (on-stack) arguments are not supported");
             }
-            smallvec![AbiParam::ext(Type::PTR, ext_of(attrs))]
+            // rustc: the callee "can capture the address of the argument,
+            // but not the provenance".
+            let purpose = if attrs.regular.contains(rustc_target::callconv::ArgAttribute::CapturesAddress) {
+                forge_ir::ArgPurpose::ByRef
+            } else {
+                forge_ir::ArgPurpose::Normal
+            };
+            smallvec![AbiParam { ty: Type::PTR, ext: ext_of(attrs), purpose }]
         }
         PassMode::IndirectUnsized { .. } => smallvec![AbiParam::new(Type::PTR), AbiParam::new(Type::PTR)],
     }

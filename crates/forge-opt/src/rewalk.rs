@@ -37,7 +37,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut changed = false;
     for _ in 0..8 {
-        if !replay_loops(f) {
+        if !replay_loops(f, cx) {
             break;
         }
         changed = true;
@@ -318,7 +318,7 @@ fn isomorphic(f: &Function, a: &Cand, b: &Cand) -> bool {
 
 /// Whether every path from `a`'s header to `p` is free of memory writes
 /// (backward search from `p`; `a.clean` remembers what was proven).
-fn clean_from(f: &Function, cfg: &Cfg, a: &mut Cand, p: Block) -> bool {
+fn clean_from(f: &Function, cx: &PassCtx, cfg: &Cfg, a: &mut Cand, p: Block) -> bool {
     let mut seen = BitSet::new(f.blocks.len());
     let mut stack = vec![p];
     let mut visited: Vec<Block> = Vec::new();
@@ -327,7 +327,7 @@ fn clean_from(f: &Function, cfg: &Cfg, a: &mut Cand, p: Block) -> bool {
         if a.clean.contains(x.index()) {
             continue;
         }
-        if visited.len() >= MAX_REGION || block_writes_memory(f, x) || cfg.preds(x).is_empty() {
+        if visited.len() >= MAX_REGION || crate::fnattr::block_clobbers(f, cx, x) || cfg.preds(x).is_empty() {
             return false;
         }
         visited.push(x);
@@ -410,7 +410,7 @@ fn replay(f: &mut Function, a: &Cand, b: &Cand) -> bool {
     true
 }
 
-fn replay_loops(f: &mut Function) -> bool {
+fn replay_loops(f: &mut Function, cx: &PassCtx) -> bool {
     let cfg = Cfg::compute(f);
     let dt = DomTree::compute(f, &cfg);
     let li = LoopInfo::compute(f, &cfg, &dt);
@@ -450,7 +450,7 @@ fn replay_loops(f: &mut Function) -> bool {
                 }
                 _ => false,
             };
-            if !same_entry || !isomorphic(f, a, b) || !b.entries.iter().all(|&(_, p)| clean_from(f, &cfg, a, p)) {
+            if !same_entry || !isomorphic(f, a, b) || !b.entries.iter().all(|&(_, p)| clean_from(f, cx, &cfg, a, p)) {
                 continue;
             }
             if replay(f, a, b) {

@@ -356,7 +356,7 @@ fn check_program(seed: u64, src: &str, passes: &[&str], cases: &[Vec<Val>]) -> b
     verify_module(&orig).unwrap_or_else(|e| panic!("seed {seed}: input does not verify: {e}\n{src}"));
     let mut m = orig.clone();
     let decls = m.decls.clone();
-    let cx = PassCtx { decls: &decls, level: OptLevel::O2 };
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
     let mut changed = false;
     for b in m.bodies.iter_mut().flatten() {
         for p in passes {
@@ -386,7 +386,7 @@ pub(crate) fn fuzz_loop_kernels(seeds: std::ops::Range<u64>) -> (usize, usize) {
         let m = parse_module(&src).unwrap_or_else(|e| panic!("seed {seed}: parse: {e}\n{src}"));
         let mut t = m.clone();
         let decls = t.decls.clone();
-        let cx = PassCtx { decls: &decls, level: OptLevel::O2 };
+        let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
         let kid = m.decls.func_by_name("kern").unwrap();
         if let Some(b) = t.bodies[kid.index()].as_mut() {
             if run_pass("loop_vectorize", b, &cx) {
@@ -699,7 +699,7 @@ pub(crate) fn fuzz_slp(seeds: std::ops::Range<u64>) -> (usize, usize) {
         verify_module(&m).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{src}"));
         let mut t = m.clone();
         let decls = t.decls.clone();
-        let cx = PassCtx { decls: &decls, level: OptLevel::O2 };
+        let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
         let changed = t.bodies.iter_mut().flatten().fold(false, |c, b| {
             let r = run_pass("slp", b, &cx);
             run_pass("dce", b, &cx);

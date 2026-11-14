@@ -15,7 +15,7 @@ fn main() {
         Some(l) => forge_opt::optimize_module(&mut m, l),
         None => {
             let decls = m.decls.clone();
-            let cx = forge_opt::PassCtx { decls: &decls, level: forge_opt::OptLevel::O2 };
+            let cx = forge_opt::PassCtx { decls: &decls, level: forge_opt::OptLevel::O2, attrs: None };
             for b in m.bodies.iter_mut().flatten() {
                 for p in arg.split(',') {
                     forge_opt::run_pass(p, b, &cx);

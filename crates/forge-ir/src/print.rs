@@ -55,8 +55,10 @@ fn write_param(s: &mut String, p: &AbiParam) {
         ArgExt::Zext => s.push_str(" zext"),
         ArgExt::Sext => s.push_str(" sext"),
     }
-    if p.purpose == ArgPurpose::StructReturn {
-        s.push_str(" sret");
+    match p.purpose {
+        ArgPurpose::Normal => {}
+        ArgPurpose::StructReturn => s.push_str(" sret"),
+        ArgPurpose::ByRef => s.push_str(" byref"),
     }
 }
 

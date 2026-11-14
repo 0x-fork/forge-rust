@@ -43,7 +43,7 @@ pub(crate) fn compare(
 pub(crate) fn apply_passes(seed: u64, m: &Module, passes: &[&str], level: OptLevel) -> Module {
     let mut out = m.clone();
     let decls = out.decls.clone();
-    let cx = PassCtx { decls: &decls, level };
+    let cx = PassCtx { decls: &decls, level, attrs: None };
     for body in out.bodies.iter_mut().flatten() {
         for p in passes {
             run_pass(p, body, &cx);

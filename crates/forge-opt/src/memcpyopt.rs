@@ -22,14 +22,14 @@ use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })) {
         return false;
     }
     // Building in place first: forwarding would turn reads of the final
     // destination into reads of the temporary and keep it alive.
     let mut changed = build_in_place(f);
-    changed |= forward(f);
+    changed |= forward(f, cx);
     changed
 }
 
@@ -48,10 +48,10 @@ fn const_len(f: &Function, v: Value) -> Option<u64> {
     iconst_of(f, v).map(|(_, k)| k as u64).filter(|&n| n > 0 && n < (1 << 30))
 }
 
-fn forward(f: &mut Function) -> bool {
+fn forward(f: &mut Function, cx: &PassCtx) -> bool {
     let cfg = Cfg::compute(f);
     let rpo = reverse_postorder(f, &cfg);
-    let alias = AliasInfo::compute_with_order(f, &rpo);
+    let alias = AliasInfo::compute_with_order_cx(f, &rpo, Some(cx));
     let mut end_facts: Vec<Option<Vec<Fact>>> = vec![None; f.blocks.len()];
     let mut changed = false;
     for &b in &rpo {
@@ -133,7 +133,11 @@ fn forward(f: &mut Function) -> bool {
                     }
                 }
                 ref d if d.is_call() => {
-                    facts.retain(|fa| !alias.call_may_touch(&fa.dst) && !alias.call_may_touch(&fa.src_loc));
+                    if cx.attrs.is_some() {
+                        facts.retain(|fa| !alias.call_may_write(f, cx, i, &fa.dst) && !alias.call_may_write(f, cx, i, &fa.src_loc));
+                    } else {
+                        facts.retain(|fa| !alias.call_may_touch(&fa.dst) && !alias.call_may_touch(&fa.src_loc));
+                    }
                 }
                 ref d if d.writes_memory() => facts.clear(),
                 _ => {}

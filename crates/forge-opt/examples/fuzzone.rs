@@ -25,7 +25,7 @@ fn main() {
         "O3" => optimize_module(&mut m, OptLevel::O3),
         list => {
             let decls = m.decls.clone();
-            let cx = PassCtx { decls: &decls, level: OptLevel::O2 };
+            let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
             for (id, body) in m.bodies.iter_mut().enumerate() {
                 let Some(body) = body else { continue };
                 if only.as_deref().is_some_and(|o| o != body.name) { continue; }

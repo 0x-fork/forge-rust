@@ -16,18 +16,24 @@ use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    dse(f)
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    dse(f, cx)
 }
 
-pub fn dse(f: &mut Function) -> bool {
+pub fn dse(f: &mut Function, cx: &PassCtx) -> bool {
     if f.layout.is_empty() || !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Store { .. } | InstData::MemOp { .. })) {
         return false;
     }
-    let alias = AliasInfo::compute(f);
+    let alias = AliasInfo::compute_cx(f, cx);
     let nslots = f.slots.len();
     let local_slot = |l: &Loc| match l.base {
         Base::Slot(s) if !alias.escaped.contains(s.index()) => Some(s),
+        _ => None,
+    };
+    // Slots only this function's accesses and the calls they are passed to
+    // can reach (a call that gets the address counts as a read below).
+    let private_slot = |l: &Loc| match l.base {
+        Base::Slot(s) if alias.is_private(l.base) => Some(s),
         _ => None,
     };
     // Slots that are read somewhere (derived-address tracking has no depth limit).
@@ -67,7 +73,7 @@ pub fn dse(f: &mut Function) -> bool {
                         continue;
                     }
                     let never_read = local_slot(&l).is_some_and(|s| !read.contains(s.index()));
-                    let dead_at_exit = exit_dead && local_slot(&l).is_some_and(|s| !read_after.contains(s.index()));
+                    let dead_at_exit = exit_dead && private_slot(&l).is_some_and(|s| !read_after.contains(s.index()));
                     if never_read || dead_at_exit || killed.iter().any(|k| k.covers(&l)) {
                         dead.push(i);
                     } else if l.base != Base::Unknown && killed.len() < 16 {
@@ -84,7 +90,7 @@ pub fn dse(f: &mut Function) -> bool {
                     let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
                     let ld = loc(f, dst, 0, size);
                     let never_read = local_slot(&ld).is_some_and(|s| !read.contains(s.index()));
-                    let dead_at_exit = exit_dead && local_slot(&ld).is_some_and(|s| !read_after.contains(s.index()));
+                    let dead_at_exit = exit_dead && private_slot(&ld).is_some_and(|s| !read_after.contains(s.index()));
                     if never_read || dead_at_exit || (size != u64::MAX && killed.iter().any(|k| k.covers(&ld))) {
                         dead.push(i);
                     } else if size != u64::MAX && ld.base != Base::Unknown && killed.len() < 16 {
@@ -105,6 +111,18 @@ pub fn dse(f: &mut Function) -> bool {
                     let l = loc(f, addr, 0, ty.bytes() as u64);
                     mark_read(&l, &mut read_after, nslots);
                     killed.retain(|k| alias.is_local(k.base) && !alias.may_alias(k, &l));
+                }
+                InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() => {
+                    // A store the call cannot read stays overwritten by the
+                    // later one (if the call does not return, nothing reads
+                    // it at all).
+                    killed.retain(|k| !alias.call_may_read(f, cx, i, k));
+                    f.for_each_arg(i, |a| {
+                        let s = alias.slot_of.get(f.resolve(a).index()).copied().unwrap_or(StackSlot::INVALID);
+                        if s.is_valid() {
+                            read_after.insert(s.index());
+                        }
+                    });
                 }
                 InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Fence { .. } | InstData::AtomicStore { .. } => {
                     killed.retain(|k| alias.is_local(k.base));

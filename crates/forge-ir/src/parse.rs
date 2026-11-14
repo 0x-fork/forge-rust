@@ -280,6 +280,8 @@ impl<'a> P<'a> {
                 p.ext = ArgExt::Sext
             } else if self.eat_ident("sret") {
                 p.purpose = ArgPurpose::StructReturn
+            } else if self.eat_ident("byref") {
+                p.purpose = ArgPurpose::ByRef
             } else {
                 break;
             }
