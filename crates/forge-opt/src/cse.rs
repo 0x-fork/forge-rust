@@ -610,6 +610,13 @@ fn process_block(
                     }
                 }
             }
+            // `b - a` is not zero where `a != b` is known (`rest.len()` after
+            // `i < len`): a branch on it folds.
+            if let InstData::Binary { op: BinaryOp::Isub | BinaryOp::Bxor, args: [x, y] } = d
+                && st.query(IntCC::Ne, x, y, b) == Some(true)
+            {
+                st.set_fact(f.first_result(inst), true, b);
+            }
             let mut key = d;
             normalize(&mut key);
             if key != d {
@@ -673,7 +680,7 @@ fn process_block(
                         replaced = true;
                         continue;
                     }
-                } else if let Some(v) = forward_pieces(f, mem, &l, ty, out) {
+                } else if let Some(v) = forward_pieces(f, mem, &l, ty, out).or_else(|| forward_vector(f, mem, &l, ty, out)) {
                     let r = f.first_result(inst);
                     f.replace_uses(r, v);
                     changed = true;
@@ -786,6 +793,36 @@ fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
         });
     }
     acc
+}
+
+/// Loads through a stored vector: a scalar load of one lane of a stored
+/// `v128` is that lane (`transmute::<_, [i32; 4]>(v)[2]`), and a `v128`
+/// load of two stored 8-byte constants is a vector constant.
+fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mut Vec<Inst>) -> Option<Value> {
+    if ty == Type::V128 {
+        let half = |off: i64| {
+            let m = mem.iter().rev().find(|m| m.loc.base == l.base && m.loc.off == off && m.loc.size == 8)?;
+            let (t, bits) = const_of(f, m.val)?;
+            (t.bytes() == 8).then_some(bits)
+        };
+        let (lo, hi) = (half(l.off)?, half(l.off.checked_add(8)?)?);
+        let (i, v) = make_vconst(f, lo | hi << 64);
+        out.push(i);
+        return Some(v);
+    }
+    let shape = VecShape::from_lane(ty)?;
+    let m = mem.iter().rev().find(|m| {
+        m.loc.base == l.base
+            && m.loc.size == 16
+            && f.value_type(m.val) == Type::V128
+            && m.loc.off <= l.off
+            && l.off + l.size as i64 <= m.loc.off + 16
+            && (l.off - m.loc.off) % l.size as i64 == 0
+    })?;
+    let lane = ((l.off - m.loc.off) / l.size as i64) as u8;
+    let (i, v) = make1(f, InstData::ExtractLane { shape, lane, arg: m.val }, ty);
+    out.push(i);
+    Some(v)
 }
 
 fn push_fact(mem: &mut Vec<MemFact>, m: MemFact) {

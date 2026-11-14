@@ -168,6 +168,18 @@ fn vector_simd_enabled() -> bool {
     *ON.get_or_init(|| !crate::env_flag("FORGE_NO_VECTOR_SIMD"))
 }
 
+/// `FORGE_SIMD_LOG=1` reports every SIMD intrinsic call that is emulated lane
+/// by lane (to find the ones worth a vector lowering).
+fn log_emulated<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, name: &str, args: &[Spanned<Operand<'tcx>>]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| crate::env_flag("FORGE_SIMD_LOG")) {
+        let tys: Vec<String> = rustc_middle::ty::print::with_no_trimmed_paths!(
+            args.iter().map(|a| fx.monomorphize(a.node.ty(fx.mir, fx.tcx)).to_string()).collect()
+        );
+        eprintln!("forge: emulated SIMD intrinsic {name}({})", tys.join(", "));
+    }
+}
+
 /// Lowers `name` with vector instructions when the types allow it. Returns
 /// false (having emitted nothing) to fall back to lane-by-lane emulation.
 fn try_vector_intrinsic<'tcx>(
@@ -312,6 +324,36 @@ fn try_vector_intrinsic<'tcx>(
                 let x = op(fx, 0);
                 let a = load_v(fx, x, vt);
                 let v = fx.bcx.shuffle(a, a, idx);
+                store_v(fx, ret, v, rt);
+                return true;
+            }
+            if rt.count == vt.count
+                && !vt.shape.is_float()
+                && !rt.shape.is_float()
+                && vt.bytes == 8
+                && rt.bytes == 16
+                && rt.shape.lane_bits() == 2 * vt.shape.lane_bits()
+            {
+                // Integer widening to double-width lanes (`uxtl` / `sxtl`):
+                // interleave the lanes with zeros, or with themselves and
+                // shift the copy out arithmetically.
+                let lb = (vt.shape.lane_bits() / 8) as u8;
+                let mut idx = [0u8; 16];
+                for i in 0..16u8 {
+                    let (lane, byte) = (i / (2 * lb), i % (2 * lb));
+                    idx[i as usize] = if byte < lb { lane * lb + byte } else { 16 + lane * lb + byte - lb };
+                }
+                let x = op(fx, 0);
+                let a = load_v(fx, x, vt);
+                let v = if vt.signed {
+                    let d = fx.bcx.shuffle(a, a, idx);
+                    let k = fx.bcx.iconst(rt.shape.lane_ty(), vt.shape.lane_bits() as i64);
+                    let k = fx.bcx.splat(rt.shape, k);
+                    fx.bcx.vbinary(BinaryOp::Sshr, rt.shape, d, k)
+                } else {
+                    let z = fx.bcx.vconst(0);
+                    fx.bcx.shuffle(a, z, idx)
+                };
                 store_v(fx, ret, v, rt);
                 return true;
             }
@@ -462,6 +504,7 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
     if try_vector_intrinsic(fx, n, args, ret) {
         return;
     }
+    log_emulated(fx, n, args);
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     match n {
         "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
@@ -842,6 +885,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     if try_vector_llvm(fx, base, args, ret) {
         return;
     }
+    log_emulated(fx, name, args);
     match base {
         "dmb" | "dsb" | "isb" => {
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst);
@@ -1013,6 +1057,24 @@ fn try_vector_llvm<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
                 r = fx.bcx.int_cast(r, rty, base.starts_with('s'));
             }
             ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        }
+        "sqdmulh" | "sqrdmulh" if matches!(vt.shape, VecShape::I16x8 | VecShape::I32x4) => {
+            let o = if base == "sqdmulh" { BinaryOp::Sqdmulh } else { BinaryOp::Sqrdmulh };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let v = fx.bcx.vbinary(o, vt.shape, a, b);
+            store_v(fx, ret, v, vt);
+        }
+        // Table lookup in one 16-byte table: out-of-range indices give 0.
+        "tbl1" if vt.shape == VecShape::I8x16 && vt.bytes == 16 => {
+            let Some(it) = vec_ty(fx, arg_ty(fx, 1)) else { return false };
+            if it.shape != VecShape::I8x16 {
+                return false;
+            }
+            let (t, i) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v(fx, t, vt), load_v(fx, i, it));
+            let v = fx.bcx.vbinary(BinaryOp::Swizzle, VecShape::I8x16, a, b);
+            store_v(fx, ret, v, it);
         }
         _ => return false,
     }

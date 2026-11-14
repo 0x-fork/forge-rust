@@ -41,6 +41,7 @@ pub mod memcpyopt;
 pub mod peel;
 pub mod rewalk;
 pub mod rotate;
+pub mod sink;
 pub mod slp;
 pub mod runroll;
 pub mod slotfwd;
@@ -140,6 +141,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
     Pass { name: "hoist", run: hoist::run },
+    Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
@@ -206,6 +208,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "branch_dup",
             "rotate",
             "hoist",
+            "sink",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
@@ -250,6 +253,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "branch_dup",
             "rotate",
             "hoist",
+            "sink",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",

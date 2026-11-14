@@ -138,6 +138,8 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                     let (a, bt) = (t(args[0]), t(args[1]));
                     if a.is_vector() {
                         Some(format!("{} on a vector", op.name()))
+                    } else if op.is_vector_only() {
+                        Some(format!("{} is a vector-only op", op.name()))
                     } else if a != bt {
                         Some(format!("{} operands {a} and {bt} differ", op.name()))
                     } else if op.is_float() != a.is_float() {
@@ -355,6 +357,8 @@ fn check_vbinary(op: BinaryOp, shape: VecShape) -> Option<String> {
         matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
     } else {
         matches!(op, Iadd | Isub | Imul | Band | Bor | Bxor | Ishl | Ushr | Sshr | Smin | Smax | Umin | Umax)
+            || (matches!(op, Sqdmulh | Sqrdmulh) && matches!(shape, VecShape::I16x8 | VecShape::I32x4))
+            || (op == Swizzle && shape == VecShape::I8x16)
     };
     (!ok).then(|| format!("v{}.{shape} is invalid", op.name()))
 }

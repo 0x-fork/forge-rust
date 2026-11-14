@@ -183,6 +183,7 @@ pub fn binary(op: BinaryOp, ty: Type, a: u64, b: u64) -> Option<u64> {
                 z.to_bits()
             }
         }
+        Sqdmulh | Sqrdmulh | Swizzle => unreachable!("vector-only op"),
     };
     Some(mask(ty, r))
 }

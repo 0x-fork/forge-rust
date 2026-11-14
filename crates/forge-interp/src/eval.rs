@@ -219,6 +219,17 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
         }
         Umin => a.min(b),
         Umax => a.max(b),
+        Sqdmulh | Sqrdmulh => {
+            // Only MIN * MIN leaves the lane's range: it saturates to MAX.
+            if sa() == signed_min(ty) && sb() == signed_min(ty) {
+                mask(ty, !(1u128 << (w - 1)))
+            } else {
+                let p = sa() * sb() * 2;
+                let p = if op == Sqrdmulh { p + (1i128 << (w - 1)) } else { p };
+                mask(ty, (p >> w) as u128)
+            }
+        }
+        Swizzle => unreachable!("swizzle is not lane-wise"),
         Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign => {
             if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
@@ -405,6 +416,12 @@ pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> u128 {
 }
 
 pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> u128 {
+    if op == BinaryOp::Swizzle {
+        return lanewise(shape, |i| {
+            let k = lane(shape, b, i);
+            if k < 16 { lane(shape, a, k as u32) } else { 0 }
+        });
+    }
     lanewise(shape, |i| {
         binary(op, shape.lane_ty(), lane(shape, a, i), lane(shape, b, i)).expect("trapping vector binary op")
     })

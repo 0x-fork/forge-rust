@@ -162,6 +162,16 @@ pub enum BinaryOp {
     /// IEEE maxNum (NaN-ignoring), matches Rust `f64::max`.
     Fmax,
     Fcopysign,
+    /// Vector only (`i16x8`, `i32x4`): saturating doubling multiply, high
+    /// half: `sat((2 * a * b) >> lane_bits)` (NEON `sqdmulh`).
+    Sqdmulh,
+    /// Vector only (`i16x8`, `i32x4`): like `sqdmulh`, rounding:
+    /// `sat((2 * a * b + (1 << (lane_bits - 1))) >> lane_bits)` (NEON
+    /// `sqrdmulh`, wasm `q15mulr_sat_s`).
+    Sqrdmulh,
+    /// Vector only (`i8x16`): table lookup with dynamic indices:
+    /// `r[i] = b[i] < 16 ? a[b[i]] : 0` (NEON `tbl`, wasm `swizzle`).
+    Swizzle,
 }
 
 impl BinaryOp {
@@ -171,7 +181,8 @@ impl BinaryOp {
         BinaryOp::Bor, BinaryOp::Bxor, BinaryOp::Ishl, BinaryOp::Ushr, BinaryOp::Sshr,
         BinaryOp::Rotl, BinaryOp::Rotr, BinaryOp::Smin, BinaryOp::Smax, BinaryOp::Umin,
         BinaryOp::Umax, BinaryOp::Fadd, BinaryOp::Fsub, BinaryOp::Fmul, BinaryOp::Fdiv,
-        BinaryOp::Fmin, BinaryOp::Fmax, BinaryOp::Fcopysign,
+        BinaryOp::Fmin, BinaryOp::Fmax, BinaryOp::Fcopysign, BinaryOp::Sqdmulh, BinaryOp::Sqrdmulh,
+        BinaryOp::Swizzle,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -203,6 +214,9 @@ impl BinaryOp {
             BinaryOp::Fmin => "fmin",
             BinaryOp::Fmax => "fmax",
             BinaryOp::Fcopysign => "fcopysign",
+            BinaryOp::Sqdmulh => "sqdmulh",
+            BinaryOp::Sqrdmulh => "sqrdmulh",
+            BinaryOp::Swizzle => "swizzle",
         }
     }
     pub fn is_commutative(self) -> bool {
@@ -234,6 +248,10 @@ impl BinaryOp {
                 | BinaryOp::Fmax
                 | BinaryOp::Fcopysign
         )
+    }
+    /// Ops that only exist as lane-wise vector instructions (`VBinary`).
+    pub fn is_vector_only(self) -> bool {
+        matches!(self, BinaryOp::Sqdmulh | BinaryOp::Sqrdmulh | BinaryOp::Swizzle)
     }
     /// Division/remainder: UB on zero divisor, so not freely speculatable.
     pub fn can_trap(self) -> bool {
@@ -372,6 +390,7 @@ impl FloatCC {
 /// Ops allowed per shape (checked by the verifier):
 /// * `VBinary`, integer shapes: `iadd isub imul band bor bxor ishl ushr sshr
 ///   smin smax umin umax`. Shift amounts are per lane, modulo the lane width.
+///   `sqdmulh sqrdmulh` on `i16x8`/`i32x4`, `swizzle` on `i8x16`.
 /// * `VBinary`, float shapes: `fadd fsub fmul fdiv fmin fmax fcopysign`
 ///   (`fmin`/`fmax` are IEEE minNum/maxNum like the scalar ops).
 /// * `VUnary`, integer shapes: `ineg bnot`, and `popcnt` on `i8x16` only.

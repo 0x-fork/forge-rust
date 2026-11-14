@@ -1737,6 +1737,25 @@ fn lane_bytes(shape: VecShape, lane: u8) -> (u32, u32) {
     (lane as u32 * w, (lane as u32 + 1) * w)
 }
 
+/// The two 64-bit halves of `v` are known to be equal.
+fn halves_equal(f: &Function, v: Value, depth: u32) -> bool {
+    let v = f.resolve(v);
+    let Some(d) = f.value_inst_data(v) else { return false };
+    let rec = |x: Value| depth > 0 && halves_equal(f, x, depth - 1);
+    match *d {
+        InstData::Vconst { bits } => bits[0] == bits[1],
+        InstData::Splat { .. } => true,
+        InstData::VUnary { arg, .. } => rec(arg),
+        InstData::VBinary { args: [a, b], .. }
+        | InstData::VIcmp { args: [a, b], .. }
+        | InstData::VFcmp { args: [a, b], .. } => rec(a) && rec(b),
+        InstData::VSelect { args: [m, a, b] } => rec(m) && rec(a) && rec(b),
+        // The high half selects the same source bytes as the low half.
+        InstData::Shuffle { idx, .. } => (0..8).all(|i| idx[i] == idx[i + 8]),
+        _ => false,
+    }
+}
+
 /// Constant folding and identities of the vector instructions. Float lanes
 /// only get bit-exact constant folding (as for scalars).
 fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
@@ -1745,6 +1764,16 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
         InstData::Splat { shape, arg } => {
             if let Some((_, x)) = const_of(c.f, arg) {
                 return Act::Replace(c.vkonst(fold::vsplat(shape, x)));
+            }
+            // splat.64(extractlane.64(v, 0)) is v when v's halves are equal
+            // (8-byte vectors are kept duplicated in a v128 between
+            // lane-wise operations).
+            if shape.lane_bits() == 64
+                && let Some(InstData::ExtractLane { shape: s2, lane: 0, arg: v }) = c.def(arg)
+                && s2.lane_bits() == 64
+                && halves_equal(c.f, v, 6)
+            {
+                return Act::Replace(v);
             }
             Act::Keep
         }

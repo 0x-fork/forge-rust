@@ -400,6 +400,8 @@ pub enum VecOp3 {
     Trn2,
     /// `tbl vd.16b, {vn.16b}, vm.16b`
     Tbl,
+    Sqdmulh,
+    Sqrdmulh,
 }
 
 /// NEON two-register (misc) ops on full 128-bit vectors.

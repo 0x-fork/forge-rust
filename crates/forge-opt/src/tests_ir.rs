@@ -5181,3 +5181,159 @@ block5:
     assert_eq!(count(&t, "call @__rust_dealloc"), 1, "{t}");
     check_runs(src, &m, &[("f", vec![Val::u64(1), Val::u64(0), Val::u64(42)])]);
 }
+
+#[test]
+fn cold_exit_computation_sinks_out_of_the_loop() {
+    // bytes.split_at(i) / split_first() in a scan loop: the rest of the
+    // slice is only needed by the exit that handles a special byte.
+    let src = r#"
+func @scan(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jump block1(v2)
+block1(v4: i64):
+  v5 = icmp ult v4, v1
+  brif v5, block2, block4
+block2:
+  v6 = isub v1, v4
+  brif v6, block3, block5
+block3:
+  v7 = isub v6, v3
+  v8 = iadd v0, v4
+  v9 = iadd v8, v3
+  v10 = load.i8 notrap v8
+  v11 = iadd v4, v3
+  brif v10, block6, block1(v11)
+block4:
+  return v2
+block5: cold
+  trap 1
+block6:
+  v12 = iadd v9, v7
+  return v12
+}
+"#;
+    let m = passes(src, &["cse", "cfg_simplify", "sink", "dce"]);
+    let t = text(&m, "scan");
+    // `len - i` is not zero inside `i < len`.
+    assert_not(&t, "trap 1");
+    // The remainder is computed on the exit, not in the loop.
+    let exit = t.split("block6:").nth(1).unwrap_or_else(|| panic!("{t}"));
+    assert_eq!(count(exit, "isub"), 2, "{t}");
+    assert_eq!(count(&t, "isub"), 2, "{t}");
+    let mut mem = vec![7u8, 9, 0, 3];
+    let p = mem.as_mut_ptr() as i64;
+    check_runs(src, &m, &[("scan", vec![Val::i64(p), Val::i64(4)]), ("scan", vec![Val::i64(p), Val::i64(0)])]);
+}
+
+#[test]
+fn sink_keeps_values_used_on_both_paths() {
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iadd v0, v1
+  v3 = imul v0, v1
+  brif v0, block1, block2
+block1:
+  v4 = iadd v2, v3
+  return v4
+block2:
+  return v2
+}
+"#;
+    let m = passes(src, &["sink"]);
+    let t = text(&m, "f");
+    let entry = t.split("block1:").next().unwrap();
+    assert_has(entry, "iadd v0, v1");
+    assert_not(entry, "imul");
+    check_runs(src, &m, &[("f", vec![Val::i64(3), Val::i64(5)]), ("f", vec![Val::i64(0), Val::i64(5)])]);
+}
+
+#[test]
+fn loads_through_a_stored_vector_are_lanes() {
+    // transmute::<int32x4_t, [i32; 4]>(v)[2], a zero vector built in memory,
+    // and a 16-byte copy out of a vector's slot.
+    let src = r#"
+func @f(v128, i64) -> i32, v128 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+  ss2 = slot 16 align 16
+block0(v0: v128, v1: i64):
+  v2 = stack_addr ss0
+  store notrap stack v0, v2
+  v3 = load.i32 notrap stack v2+8
+  v4 = stack_addr ss1
+  v5 = iconst.i64 0
+  store notrap stack v5, v4
+  store notrap stack v5, v4+8
+  v6 = load.v128 notrap stack v4
+  v7 = vicmp.i8x16 sgt v0, v6
+  v8 = stack_addr ss2
+  store notrap stack v7, v8
+  v9 = load.i64 notrap stack v8
+  store notrap v9, v1
+  v10 = load.i64 notrap stack v8+8
+  store notrap v10, v1+8
+  return v3, v7
+}
+"#;
+    let m = passes(src, &["cse", "dse", "dce"]);
+    let t = text(&m, "f");
+    assert_has(&t, "extractlane.i32x4 v0, 2");
+    assert_has(&t, "vconst 0x0, 0x0");
+    assert_not(&t, "load");
+    assert_not(&t, "stack_addr");
+    assert_eq!(count(&t, "store"), 1, "{t}");
+    assert_has(&t, "store notrap v7, v1");
+    let mut out = [0u8; 16];
+    let v = Val::new(forge_ir::Type::V128, 0x8001_7f02_0003_0004_0005_0006_ff07_0108);
+    check_runs(src, &m, &[("f", vec![v, Val::i64(out.as_mut_ptr() as i64)])]);
+}
+
+#[test]
+fn eight_byte_vector_ops_do_not_resplat() {
+    // 8-byte vectors live duplicated in a v128: the low half of a lane-wise
+    // result of duplicated operands needs no new splat.
+    let src = r#"
+func @f(f64, f64) -> f64 export {
+block0(v0: f64, v1: f64):
+  v2 = splat.f64x2 v0
+  v3 = splat.f64x2 v1
+  v4 = vsqdmulh.i32x4 v2, v3
+  v5 = extractlane.f64x2 v4, 0
+  v6 = splat.f64x2 v5
+  v7 = viadd.i32x4 v6, v2
+  v8 = extractlane.f64x2 v7, 0
+  return v8
+}
+"#;
+    let m = passes(src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "splat"), 2, "{t}");
+    assert_has(&t, "viadd.i32x4 v4, v2");
+    let a = f64::from_bits(0x8000_0000_4000_0001);
+    let b = f64::from_bits(0x8000_0000_7fff_ffff);
+    check_runs(src, &m, &[("f", vec![Val::f64(a), Val::f64(b)]), ("f", vec![Val::f64(1.5), Val::f64(-2.25)])]);
+}
+
+#[test]
+fn saturating_doubling_multiply_and_swizzle_fold() {
+    let src = r#"
+func @f() -> v128, v128, v128 export {
+block0:
+  v0 = vconst 0x7fff80004000c000, 0x0001ffff80008000
+  v1 = vconst 0x7fff800040004000, 0x7fff7fff80007fff
+  v2 = vsqdmulh.i16x8 v0, v1
+  v3 = vsqrdmulh.i16x8 v0, v1
+  v4 = vconst 0x0f0e0d0c0b0a0908, 0x10ff800001020304
+  v5 = vswizzle.i8x16 v0, v4
+  return v2, v3, v5
+}
+"#;
+    let m = passes(src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "mulh");
+    assert_not(&t, "swizzle");
+    check_runs(src, &m, &[("f", vec![])]);
+}

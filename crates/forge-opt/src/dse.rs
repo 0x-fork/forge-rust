@@ -17,7 +17,61 @@ use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    dse(f, cx)
+    let merged = merge_half_stores(f);
+    dse(f, cx) | merged
+}
+
+/// `store lane0(v), p; store lane1(v), p+8` (64-bit lanes) is `store v, p`:
+/// a 16-byte copy out of a vector's stack slot, once its loads were
+/// forwarded. Nothing between the two stores may touch memory.
+fn merge_half_stores(f: &mut Function) -> bool {
+    let half = |f: &Function, v: Value| match f.value_inst_data(f.resolve(v)) {
+        Some(&InstData::ExtractLane { shape, lane, arg }) if shape.lane_bits() == 64 => Some((f.resolve(arg), lane)),
+        _ => None,
+    };
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        // (position, vector, address, offset, flags) of a store of lane 0.
+        let mut first: Option<(usize, Value, Value, i32, MemFlags)> = None;
+        let mut dead: SmallVec<[usize; 2]> = SmallVec::new();
+        for k in 0..f.block_insts(b).len() {
+            let i = f.block_insts(b)[k];
+            let d = *f.inst(i);
+            if let InstData::Store { flags, value, addr, offset } = d
+                && !flags.contains(MemFlags::VOLATILE)
+                && let Some((v, lane)) = half(f, value)
+            {
+                let addr = f.resolve(addr);
+                if lane == 1
+                    && let Some((k0, v0, a0, o0, fl0)) = first
+                    && v0 == v
+                    && a0 == addr
+                    && o0.checked_add(8) == Some(offset)
+                {
+                    let flags = MemFlags(flags.0 & fl0.0).without(MemFlags::ALIGNED);
+                    f.insts[i.index()] = InstData::Store { flags, value: v, addr, offset: o0 };
+                    dead.push(k0);
+                    first = None;
+                    continue;
+                }
+                first = (lane == 0).then_some((k, v, addr, offset, flags));
+                continue;
+            }
+            if d.reads_memory() || d.writes_memory() || d.is_call() || !d.is_pure() {
+                first = None;
+            }
+        }
+        if !dead.is_empty() {
+            let mut k = 0;
+            f.blocks[b.index()].insts.retain(|_| {
+                k += 1;
+                !dead.contains(&(k - 1))
+            });
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn dse(f: &mut Function, cx: &PassCtx) -> bool {

@@ -602,6 +602,8 @@ pub fn enc_vec_rrr(op: VecOp3, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
         Trn2 => perm(0b110),
         Zip2 => perm(0b111),
         Tbl => 0x4E00_0000 | (rm << 16) | (rn << 5) | rd,
+        Sqdmulh => same(0, sz, 0b10110),
+        Sqrdmulh => same(1, sz, 0b10110),
     }
 }
 

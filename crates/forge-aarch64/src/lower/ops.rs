@@ -757,6 +757,9 @@ impl<'a> Lower<'a> {
                 let rm = self.reg(b);
                 self.emit(MInst::FCopysign { sz: fsize(ty), rd, rn, rm });
             }
+            BinaryOp::Sqdmulh | BinaryOp::Sqrdmulh | BinaryOp::Swizzle => {
+                return unsupported(format!("scalar {}", op.name()));
+            }
         }
         Ok(())
     }

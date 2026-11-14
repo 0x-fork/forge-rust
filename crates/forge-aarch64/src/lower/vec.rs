@@ -405,6 +405,9 @@ impl<'a> Lower<'a> {
                 fold
             }
             Bxor => VecOp3::Eor,
+            Sqdmulh => VecOp3::Sqdmulh,
+            Sqrdmulh => VecOp3::Sqrdmulh,
+            Swizzle => VecOp3::Tbl,
             Smin if size < 3 => VecOp3::Smin,
             Smax if size < 3 => VecOp3::Smax,
             Umin if size < 3 => VecOp3::Umin,

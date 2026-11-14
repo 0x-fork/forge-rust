@@ -210,6 +210,11 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         }
         Umin => a.min(b),
         Umax => a.max(b),
+        Sqdmulh | Sqrdmulh => {
+            let round = if op == Sqrdmulh { 1i128 << (w - 1) } else { 0 };
+            let r = (2 * sa * sb + round) >> w;
+            mask(ty, r.min(smax_of(ty)) as u128)
+        }
         _ => unreachable!(),
     })
 }
@@ -350,6 +355,12 @@ pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> Option<u128> {
 pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> Option<u128> {
     if op.can_trap() {
         return None;
+    }
+    if op == BinaryOp::Swizzle {
+        return lanewise(shape, |i| {
+            let k = lane(shape, b, i);
+            Some(if k < 16 { lane(shape, a, k as u32) } else { 0 })
+        });
     }
     lanewise(shape, |i| binary(op, shape.lane_ty(), lane(shape, a, i), lane(shape, b, i)))
 }

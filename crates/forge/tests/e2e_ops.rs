@@ -239,7 +239,7 @@ fn cases() -> Vec<Case> {
             v.push(Case::Unary(FToSSat, f, t));
             v.push(Case::Unary(FToUSat, f, t));
         }
-        for op in BinaryOp::ALL.iter().copied().filter(|o| !o.is_float()) {
+        for op in BinaryOp::ALL.iter().copied().filter(|o| !o.is_float() && !o.is_vector_only()) {
             v.push(Case::Binary(op, t, None));
         }
         let consts: &[u64] = &[0, 1, 3, 5, 8, 31, 255, 4095, 4096, 0x1000_000, 0xff00, u64::MAX, (-4095i64) as u64, 0x5555_5555_5555_5555, 0x0000_0000_ffff_0000, 0x1234_5678_9abc_def0];

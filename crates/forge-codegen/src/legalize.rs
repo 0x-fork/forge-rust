@@ -196,21 +196,124 @@ impl Legalizer<'_> {
     fn iconst(&mut self, b: Block, ty: Type, imm: i64) -> Value {
         self.add1(b, InstData::Iconst { ty, imm }, ty)
     }
+    /// The constant an `i64` value was built from, if any. The helpers
+    /// below fold on it: the halves of a zero-extended or constant `i128`
+    /// are constants, so a widening multiply or a shift by a constant
+    /// would otherwise expand to the general sequence.
+    fn k(&self, v: Value) -> Option<i64> {
+        if self.new.value_type(v) != Type::I64 {
+            return None;
+        }
+        self.new.iconst_value(v)
+    }
     fn bin(&mut self, b: Block, op: BinaryOp, x: Value, y: Value) -> Value {
+        use BinaryOp::*;
         let ty = self.new.value_type(x);
+        if ty == Type::I64 {
+            let (cx, cy) = (self.k(x), self.k(y));
+            if let (Some(p), Some(q)) = (cx, cy) {
+                let (pu, qu) = (p as u64, q as u64);
+                let r = match op {
+                    Iadd => Some(pu.wrapping_add(qu)),
+                    Isub => Some(pu.wrapping_sub(qu)),
+                    Imul => Some(pu.wrapping_mul(qu)),
+                    Umulhi => Some(((pu as u128 * qu as u128) >> 64) as u64),
+                    Band => Some(pu & qu),
+                    Bor => Some(pu | qu),
+                    Bxor => Some(pu ^ qu),
+                    Ishl if qu < 64 => Some(pu << qu),
+                    Ushr if qu < 64 => Some(pu >> qu),
+                    Sshr if qu < 64 => Some((p >> qu) as u64),
+                    _ => None,
+                };
+                if let Some(r) = r {
+                    return self.iconst(b, Type::I64, r as i64);
+                }
+            }
+            match (op, cx, cy) {
+                (Iadd | Bor | Bxor, Some(0), _) => return y,
+                (Iadd | Isub | Bor | Bxor | Ishl | Ushr | Sshr, _, Some(0)) => return x,
+                (Imul | Umulhi | Band, Some(0), _) | (Ishl | Ushr, Some(0), _) => return x,
+                (Imul | Umulhi | Band, _, Some(0)) => return y,
+                (Band, Some(-1), _) | (Imul, Some(1), _) => return y,
+                (Band, _, Some(-1)) | (Imul, _, Some(1)) => return x,
+                _ => {}
+            }
+            // (v << c1) << c2 and (v >> c1) >> c2 (logical).
+            if let (Ishl | Ushr, Some(c2)) = (op, cy)
+                && (0..64).contains(&c2)
+                && let Some(&InstData::Binary { op: op1, args: [v, c1v] }) = self.new.value_inst_data(x)
+                && op1 == op
+                && let Some(c1) = self.k(c1v)
+                && (0..64).contains(&c1)
+            {
+                if c1 + c2 >= 64 {
+                    return self.iconst(b, Type::I64, 0);
+                }
+                let c = self.iconst(b, Type::I64, c1 + c2);
+                return self.add1(b, InstData::Binary { op, args: [v, c] }, ty);
+            }
+        }
         self.add1(b, InstData::Binary { op, args: [x, y] }, ty)
     }
     fn un(&mut self, b: Block, op: UnaryOp, ty: Type, x: Value) -> Value {
+        if op == UnaryOp::Uext
+            && ty == Type::I64
+            && self.new.value_type(x) == Type::I8
+            && let Some(c) = self.new.iconst_value(x)
+        {
+            return self.iconst(b, Type::I64, c as u8 as i64);
+        }
         self.add1(b, InstData::Unary { op, ty, arg: x }, ty)
     }
     fn icmp(&mut self, b: Block, cc: IntCC, x: Value, y: Value) -> Value {
+        if let (Some(p), Some(q)) = (self.k(x), self.k(y)) {
+            let (pu, qu) = (p as u64, q as u64);
+            let r = match cc {
+                IntCC::Eq => p == q,
+                IntCC::Ne => p != q,
+                IntCC::Slt => p < q,
+                IntCC::Sle => p <= q,
+                IntCC::Sgt => p > q,
+                IntCC::Sge => p >= q,
+                IntCC::Ult => pu < qu,
+                IntCC::Ule => pu <= qu,
+                IntCC::Ugt => pu > qu,
+                IntCC::Uge => pu >= qu,
+            };
+            return self.iconst(b, Type::I8, r as i64);
+        }
         self.add1(b, InstData::Icmp { cc, args: [x, y] }, Type::I8)
     }
     fn select(&mut self, b: Block, c: Value, x: Value, y: Value) -> Value {
+        if x == y {
+            return x;
+        }
+        if self.new.value_type(c) == Type::I8
+            && let Some(k) = self.new.iconst_value(c)
+        {
+            return if k as u8 != 0 { x } else { y };
+        }
         let ty = self.new.value_type(x);
         self.add1(b, InstData::Select { cond: c, args: [x, y] }, ty)
     }
     fn ovf(&mut self, b: Block, op: OverflowOp, x: Value, y: Value) -> (Value, Value) {
+        if matches!(op, OverflowOp::Uadd | OverflowOp::Usub) && self.new.value_type(x) == Type::I64 {
+            let (cx, cy) = (self.k(x), self.k(y));
+            let add = op == OverflowOp::Uadd;
+            let folded = match (cx, cy) {
+                (Some(p), Some(q)) => {
+                    let (r, o) = if add { (p as u64).overflowing_add(q as u64) } else { (p as u64).overflowing_sub(q as u64) };
+                    Some((self.iconst(b, Type::I64, r as i64), o))
+                }
+                (_, Some(0)) => Some((x, false)),
+                (Some(0), _) if add => Some((y, false)),
+                _ => None,
+            };
+            if let Some((r, o)) = folded {
+                return (r, self.iconst(b, Type::I8, o as i64));
+            }
+        }
         let i = self.add(b, InstData::Overflow { op, args: [x, y] }, &[Type::I64, Type::I8]);
         (self.new.result(i, 0), self.new.result(i, 1))
     }
