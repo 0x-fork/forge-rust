@@ -200,6 +200,18 @@ contains "forge bench" "bench ran" "$($FORGE bench -q -p app 2>/dev/null)"
 contains "forge test: integration tests" "1 passed" "$($FORGE test -p app --test it 2>&1)"
 $FORGE build -q --profile fast -p app; check "custom profile (inherits panic=abort)" "$ref" "$(./target/fast/app)"
 $FORGE install -q --path app --root $T/installed 2>/dev/null; check "forge install" "$ref" "$($T/installed/bin/app)"
+# `install --path` is the release build and a copy, tracked the way cargo does.
+contains "forge install: cargo install --list sees it" "app v" "$($CARGO install --list --root $T/installed 2>/dev/null)"
+log=$($FORGE install --path app --root $T/installed 2>&1)
+contains "forge install again replaces the binary" "Replaced package" "$log"
+case "$log" in *Compiling*) echo "FAIL  forge install again compiled something: $log"; fails=$((fails + 1)) ;; *) echo "ok    forge install again compiles nothing" ;; esac
+$CARGO install -q --path app --root $T/installed-c 2>/dev/null
+check "forge install writes cargo's tracking files" "$(cat $T/installed-c/.crates.toml $T/installed-c/.crates2.json)" "$(cat $T/installed/.crates.toml $T/installed/.crates2.json)"
+$CARGO uninstall -q --root $T/installed app 2>/dev/null; check "cargo uninstall removes a forge install" "" "$(ls $T/installed/bin)"
+echo stray > $T/installed/bin/app
+$FORGE install -q --path app --root $T/installed 2>/dev/null; check "forge install keeps a binary it does not own" "101 stray" "$? $(cat $T/installed/bin/app)"
+$FORGE install -q --path app --root $T/installed --force 2>/dev/null; check "forge install --force" "$ref" "$($T/installed/bin/app)"
+$FORGE install -q --path app --root $T/installed-l --locked 2>/dev/null; check "forge install --locked (cargo's own install)" "$ref" "$($T/installed-l/bin/app)"
 if $CARGO fmt --version >/dev/null 2>&1; then
   $FORGE fmt --all -- --check >/dev/null 2>&1; st=$?
   [ $st -le 1 ] && echo "ok    forge fmt passes through (exit $st)" || { echo "FAIL  forge fmt: exit $st"; fails=$((fails + 1)); }
@@ -261,6 +273,9 @@ check "second project: only its own crate is compiled" 1 "$(compiled "$log")"
 check "second project: same output" "$($T/one/target/release/realworld | md5)" "$($T/two/target/release/realworld | md5)"
 ( cd $T/one && $CARGO build -q --release --target-dir $T/ref2 )
 check "realworld: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$($T/two/target/release/realworld | md5)"
+log=$($FORGE install --path . --root $T/inst2 2>&1)
+case "$log" in *Compiling*|*"Updating crates.io"*) echo "FAIL  forge install after a build compiled or resolved again: $log"; fails=$((fails + 1)) ;; *) echo "ok    forge install after a build: no compilation, no index update" ;; esac
+check "forge install: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$($T/inst2/bin/realworld | md5)"
 
 echo
 [ $fails -eq 0 ] && echo "all forge cargo tests passed" || echo "$fails FAILED"

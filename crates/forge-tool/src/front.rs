@@ -12,7 +12,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::sha256::{self, Sha256};
@@ -58,11 +59,15 @@ pub struct CargoArgs {
     pub quiet: bool,
     pub profile: String,
     pub targets: Vec<String>,
+    /// The directory of the package the command is about, when it is not
+    /// the current one: `--manifest-path`, or `install --path`.
+    pub project: Option<PathBuf>,
 }
 
 pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
     let mut out = CargoArgs { profile: "dev".into(), ..CargoArgs::default() };
     let mut args = args;
+    let mut install_path = None;
     if let Some(t) = args.first().and_then(|a| a.strip_prefix('+')) {
         out.toolchain = Some(t.to_string());
         args = &args[1..];
@@ -108,6 +113,10 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
                     out.profile = p;
                 } else if let Some(t) = value_of("--target", &mut i) {
                     out.targets.push(t);
+                } else if let Some(m) = value_of("--manifest-path", &mut i) {
+                    out.project = Path::new(&m).parent().map(Path::to_path_buf);
+                } else if let Some(p) = value_of("--path", &mut i) {
+                    install_path = Some(PathBuf::from(p));
                 }
                 if a == "-q" || a == "--quiet" {
                     out.quiet = true;
@@ -118,7 +127,13 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
         }
     }
     if matches!(out.subcommand.as_deref(), Some("install")) {
-        out.profile = "release".into();
+        if out.profile == "dev" {
+            out.profile = "release".into();
+        }
+        if out.cargo.iter().any(|a| a == "--debug") {
+            out.profile = "dev".into();
+        }
+        out.project = install_path;
     }
     if matches!(out.subcommand.as_deref(), Some("bench")) && out.profile == "dev" {
         out.profile = "bench".into();
@@ -338,6 +353,28 @@ pub fn cargo(args: &[String]) -> i32 {
         // third-party subcommand.)
         return finish(Command::new(proxy("cargo")).args(args).status());
     }
+    if parsed.subcommand.as_deref() == Some("install") {
+        // `install --path`: the project's release build, and a copy.
+        if let Some(code) = crate::install::run(&parsed) {
+            return code;
+        }
+    }
+    run_cargo(&parsed, kind, false).code
+}
+
+/// What a cargo run left behind.
+pub struct CargoRun {
+    pub code: i32,
+    /// cargo's standard output, when it was captured.
+    pub stdout: String,
+    /// `rustc -vV` of the toolchain that compiled.
+    pub rustc_version: String,
+}
+
+/// Runs the cargo command `parsed` with the backend, the store and the
+/// parallel frontend set up. With `capture`, cargo's standard output is
+/// returned instead of printed.
+pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     let note = |msg: &str| {
         if !parsed.quiet {
             eprintln!("forge: {msg}");
@@ -347,7 +384,7 @@ pub fn cargo(args: &[String]) -> i32 {
         Ok(tc) => tc,
         Err(e) => {
             eprintln!("forge: {e}");
-            return 101;
+            return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
     let mut cmd = Command::new(&tc.cargo);
@@ -381,9 +418,16 @@ pub fn cargo(args: &[String]) -> i32 {
             // needs to know which it is: in a `panic = "abort"` build, the
             // units that still unwind are host code and stay on LLVM.
             let var = format!("CARGO_PROFILE_{}_PANIC", parsed.profile.to_uppercase().replace('-', "_"));
-            let dir = std::env::current_dir().unwrap_or_default();
+            let mut dir = std::env::current_dir().unwrap_or_default();
+            if let Some(project) = &parsed.project {
+                dir = dir.join(project);
+            }
+            // `install <crate>` builds a package from the registry or a git
+            // repository: the manifest here says nothing about its profile.
+            let elsewhere = parsed.subcommand.as_deref() == Some("install") && parsed.project.is_none();
             let configured = match std::env::var(&var) {
                 Ok(v) => v,
+                Err(_) if elsewhere => "unwind".into(),
                 Err(_) => workspace_manifest(&dir).map_or("unwind".into(), |m| profile_panic(&m, &parsed.profile)),
             };
             if configured != "abort" || kind == Kind::Tests || parsed.unwind {
@@ -429,7 +473,18 @@ pub fn cargo(args: &[String]) -> i32 {
     }
     // A crate the Forge backend cannot compile yet fails the build once; the
     // wrapper records it, and cargo is run again with LLVM for that crate.
-    let mut status = cmd.status();
+    let mut stdout = String::new();
+    let mut spawn = |cmd: &mut Command| -> std::io::Result<std::process::ExitStatus> {
+        if !capture {
+            return cmd.status();
+        }
+        let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+        stdout.clear();
+        let read = child.stdout.take().map(|mut out| out.read_to_string(&mut stdout));
+        let status = child.wait()?;
+        read.transpose().map(|_| status)
+    };
+    let mut status = spawn(&mut cmd);
     let mut fallbacks = 0;
     for _ in 0..100 {
         let log = fs::read_to_string(&session).unwrap_or_default();
@@ -442,7 +497,7 @@ pub fn cargo(args: &[String]) -> i32 {
             eprintln!("forge: the Forge backend cannot compile `{}` yet ({}): using LLVM for that crate and continuing the build", f[1], f.get(4).unwrap_or(&""));
         }
         fallbacks += new.len();
-        status = cmd.status();
+        status = spawn(&mut cmd);
     }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
     if std::env::var_os("FORGE_VERBOSE").is_some() {
@@ -457,7 +512,7 @@ pub fn cargo(args: &[String]) -> i32 {
         }
     }
     let _ = fs::remove_file(&session);
-    finish(status)
+    CargoRun { code: finish(status), stdout, rustc_version: tc.version }
 }
 
 fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
@@ -648,6 +703,12 @@ mod tests {
         assert_eq!(a.cargo.join(" "), "run --profile bench-fast --target=aarch64-apple-darwin");
         assert_eq!(parse("--version").subcommand, None);
         assert_eq!(parse("install ripgrep").profile, "release");
+        assert_eq!(parse("install ripgrep").project, None);
+        let a = parse("install --path app --debug");
+        assert_eq!((a.profile.as_str(), a.project.as_deref()), ("dev", Some(Path::new("app"))));
+        assert_eq!(parse("install --path=app --profile fast").profile, "fast");
+        assert_eq!(parse("build --manifest-path sub/Cargo.toml").project.as_deref(), Some(Path::new("sub")));
+        assert_eq!(parse("build --path x").project, None);
     }
 
     #[test]

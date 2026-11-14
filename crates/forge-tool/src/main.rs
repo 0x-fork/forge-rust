@@ -21,6 +21,7 @@
 //! ```
 
 mod front;
+mod install;
 mod sha256;
 mod store;
 mod wrapper;

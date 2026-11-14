@@ -72,6 +72,22 @@ Every flag goes to cargo as given; `forge +toolchain ...` works like cargo's.
 The commands that compile use the nightly toolchain (the plugin needs it)
 unless `+toolchain` says otherwise.
 
+**`forge install --path DIR`** is `forge build --release` of that package
+and a copy of its binaries into `<root>/bin`: the project's `Cargo.lock`,
+target directory and store entries are the build's, so installing a project
+that is already built compiles nothing (20 ms). `cargo install --path`
+ignores the lock file unless `--locked` is given: it resolves the
+dependencies again on every install, which costs a round trip to the
+registry index and may select other versions than the ones just built and
+tested. `.crates.toml` and `.crates2.json` in the install root are written
+as cargo writes them (same bytes), under cargo's lock: `cargo install
+--list`, `cargo uninstall` and upgrades by either tool keep working, and a
+binary owned by another package is not overwritten without `--force`.
+Anything else is cargo's own `install` run with the Forge backend and the
+store: `forge install <crate>`, `--git`, `--locked`, `--example`, a root
+set by `install.root` in a cargo configuration file, or
+`FORGE_CARGO_INSTALL=1`.
+
 **Panics.** The panic strategy is what cargo makes it: `panic = "unwind"`
 unless the profile says `"abort"`, and always unwinding for `test` and
 `bench`. The Forge backend compiles both (see "Unwinding" below). In a
@@ -198,12 +214,13 @@ Each further project costs 37.8 MB with cargo and 0.93 MB with forge. `du`
 cannot see this (it reports 42 MB per `target/`: clones look like copies);
 `forge du` asks APFS how many bytes each file owns exclusively.
 
-`tests/run_forge_cargo.sh` checks, end to end (57 checks): same program
+`tests/run_forge_cargo.sh` checks, end to end (66 checks): same program
 output as cargo's build; no stale hit after changing a source file, an
 `include_str!` file, an `env!` variable, a build script's output, a
 feature or a proc-macro, and a store hit after changing each back;
 hits across projects for registry crates but not for a copied workspace;
-`test`, `bench`, `--example`, custom profiles, `install`, `doc`, `clippy`,
+`test`, `bench`, `--example`, custom profiles, `install` (no compilation
+after a build, cargo's tracking files, `cargo uninstall`, `--force`), `doc`, `clippy`,
 `fmt`, `metadata`; `catch_unwind` in a dev build, tests compiled by Forge,
 `--llvm`; the LLVM
 fallback for a crate the backend cannot compile; a store with files
