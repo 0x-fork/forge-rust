@@ -2659,3 +2659,40 @@ fn licm_keeps_pivot_load_without_noalias_or_with_a_call() {
         assert!(body.contains("load.i64 notrap v6"), "{dst} {call} {na:?}\n{t}");
     }
 }
+
+#[test]
+fn reversed_index_bounds_check_is_removed() {
+    // for i in 0..n { a[n - 1 - i] }: the check `n - 1 - i < n` follows
+    // from `i < n`.
+    use forge_interp::Val;
+    let src = r#"
+decl @panic() import cold noreturn
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1, v1)
+block1(v2: i64, v3: i64):
+  v4 = icmp ult v2, v0
+  brif v4, block2, block5
+block2:
+  v5 = iconst.i64 -1
+  v6 = iadd v0, v5
+  v7 = isub v6, v2
+  v8 = icmp ugt v0, v7
+  brif v8, block3, block4
+block3:
+  v9 = iadd v3, v7
+  v10 = iconst.i64 1
+  v11 = iadd v2, v10
+  jump block1(v11, v9)
+block4: cold
+  call @panic()
+  trap 1
+block5:
+  return v3
+}
+"#;
+    let runs = [("f", vec![Val::u64(0)]), ("f", vec![Val::u64(5)])];
+    let m = opt(src, OptLevel::O2, &runs);
+    assert_not(&text(&m, "f"), "@panic");
+}

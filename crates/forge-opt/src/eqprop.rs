@@ -14,11 +14,124 @@
 //! only predecessor, and only blocks it dominates are rewritten.
 
 use forge_ir::*;
+use smallvec::SmallVec;
 
 use crate::PassCtx;
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let a = eq_run(f, cx);
+    ult_run(f) | a
+}
+
+/// `x` as `(n - 1) - i` or `n - (i + 1)`: returns `(n, i)`.
+fn rev_index(f: &Function, x: Value) -> Option<(Value, Value)> {
+    let &InstData::Binary { op: BinaryOp::Isub, args: [a, b] } = f.value_inst_data(x)? else { return None };
+    let (a, b) = (f.resolve(a), f.resolve(b));
+    // (n - 1) - i
+    let minus_one = |v: Value| -> Option<Value> {
+        match *f.value_inst_data(v)? {
+            InstData::Binary { op: BinaryOp::Iadd, args: [n, k] } if iconst_of(f, k).is_some_and(|(ty, c)| c == mask(ty, u128::MAX)) => Some(f.resolve(n)),
+            InstData::Binary { op: BinaryOp::Isub, args: [n, k] } if iconst_of(f, k).is_some_and(|(_, c)| c == 1) => Some(f.resolve(n)),
+            _ => None,
+        }
+    };
+    if let Some(n) = minus_one(a) {
+        return Some((n, b));
+    }
+    // n - (i + 1)
+    if let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [i, k] }) = f.value_inst_data(b)
+        && iconst_of(f, k).is_some_and(|(_, c)| c == 1)
+    {
+        return Some((a, f.resolve(i)));
+    }
+    None
+}
+
+/// Order facts: below a branch that proves `i ult n` (single-predecessor
+/// target, dominated blocks), a bounds check of the reversed index
+/// `(n - 1) - i` against `n` is true (`slice::reverse`, `iter().rev()`
+/// indexing): `i < n` means `n >= 1` and `n - 1 - i` in `[0, n - 1]`.
+fn ult_run(f: &mut Function) -> bool {
+    // (target block, i, n)
+    let mut facts: Vec<(Block, Value, Value)> = Vec::new();
+    for &b in &f.layout {
+        let Some(term) = f.terminator(b) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { continue };
+        if then_dest.block == else_dest.block {
+            continue;
+        }
+        let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) else { continue };
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        let fact = match cc {
+            IntCC::Ult => Some((then_dest.block, x, y)),
+            IntCC::Ugt => Some((then_dest.block, y, x)),
+            IntCC::Uge => Some((else_dest.block, x, y)),
+            IntCC::Ule => Some((else_dest.block, y, x)),
+            _ => None,
+        };
+        if let Some(fa) = fact {
+            facts.push(fa);
+        }
+    }
+    if facts.is_empty() {
+        return false;
+    }
+    let (cfg, dt) = cfg_dom(f);
+    // Blocks where each fact holds.
+    let mut holds: Vec<SmallVec<[(Value, Value); 2]>> = vec![SmallVec::new(); f.blocks.len()];
+    let mut budget: usize = 100_000;
+    for (t, i, n) in facts {
+        if cfg.preds(t).len() != 1 || dt.idom(t).is_none() {
+            continue;
+        }
+        let mut stack = vec![t];
+        while let Some(b) = stack.pop() {
+            budget = budget.saturating_sub(1);
+            if budget == 0 {
+                break;
+            }
+            if holds[b.index()].len() < 8 {
+                holds[b.index()].push((i, n));
+            }
+            stack.extend(dt.children[b.index()].iter().copied());
+        }
+    }
+    let mut changed = false;
+    for b in f.layout.clone() {
+        if holds[b.index()].is_empty() {
+            continue;
+        }
+        let mut idx = 0;
+        while idx < f.blocks[b.index()].insts.len() {
+            let ins = f.blocks[b.index()].insts[idx];
+            idx += 1;
+            let InstData::Icmp { cc, args: [x, y] } = *f.inst(ins) else { continue };
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            // Normalize to `lhs ult rhs` being the in-bounds outcome.
+            let (lhs, rhs, want) = match cc {
+                IntCC::Ult => (x, y, true),
+                IntCC::Ugt => (y, x, true),
+                IntCC::Uge => (x, y, false),
+                IntCC::Ule => (y, x, false),
+                _ => continue,
+            };
+            let Some((n, i)) = rev_index(f, lhs) else { continue };
+            if n != rhs || !holds[b.index()].iter().any(|&(fi, fn_)| fi == i && fn_ == n) {
+                continue;
+            }
+            let r = f.first_result(ins);
+            let Some((ci, cv)) = make_const(f, Type::I8, want as u128) else { continue };
+            // Replace the compare in place by the constant.
+            f.blocks[b.index()].insts[idx - 1] = ci;
+            f.replace_uses(r, cv);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
     // (target block, value, type, constant bits)
     let mut facts: Vec<(Block, Value, Type, u128)> = Vec::new();
     for &b in &f.layout {
