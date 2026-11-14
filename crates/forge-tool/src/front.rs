@@ -144,6 +144,12 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
 /// The `panic` strategy a profile gets from the workspace manifest
 /// (`unwind` unless the manifest says otherwise).
 pub fn profile_panic(manifest: &str, profile: &str) -> String {
+    profile_setting(manifest, profile, "panic").unwrap_or_else(|| "unwind".into())
+}
+
+/// What the workspace manifest sets `key` to in a profile, directly or
+/// through `inherits`.
+pub fn profile_setting(manifest: &str, profile: &str, key: &str) -> Option<String> {
     let mut section = String::new();
     let mut settings: Vec<(String, String, String)> = Vec::new();
     for line in manifest.lines() {
@@ -158,15 +164,32 @@ pub fn profile_panic(manifest: &str, profile: &str) -> String {
     for _ in 0..8 {
         let section = format!("profile.{name}");
         let get = |key: &str| settings.iter().find(|s| s.0 == section && s.1 == key).map(|s| s.2.clone());
-        if let Some(p) = get("panic") {
-            return p;
+        if let Some(v) = get(key) {
+            return Some(v);
         }
         match get("inherits") {
             Some(parent) => name = parent,
             None => break,
         }
     }
-    "unwind".into()
+    None
+}
+
+/// Does a cargo configuration file that applies here (`.cargo/config.toml`
+/// of this directory and its parents, and of `CARGO_HOME`) contain one of
+/// `needles`?
+pub fn cargo_config_mentions(needles: &[&str]) -> bool {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cargo"));
+    let dirs = cwd.ancestors().map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home));
+    for dir in dirs {
+        for name in ["config.toml", "config"] {
+            if fs::read_to_string(dir.join(name)).is_ok_and(|t| needles.iter().any(|n| t.contains(n))) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The manifest that holds the profiles: the outermost `Cargo.toml` with a
@@ -407,6 +430,21 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
         cmd.env("DYLD_FALLBACK_LIBRARY_PATH", format!("{}:{old}", lib.display()));
     }
 
+    // `install <crate>` (from a registry or a git repository): cargo builds
+    // in a temporary directory it does not mark as a target directory,
+    // which the wrapper needs to find to use the store. Give it one.
+    let elsewhere = parsed.subcommand.as_deref() == Some("install") && parsed.project.is_none();
+    let mut temp_target = None;
+    let has_target_dir = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"].iter().any(|v| std::env::var_os(v).is_some())
+        || parsed.cargo.iter().any(|a| a.starts_with("--target-dir") || a == "--list")
+        || cargo_config_mentions(&["target-dir", "build-dir"]);
+    if elsewhere && !has_target_dir {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("forge-install-{}-{nanos}", std::process::id()));
+        cmd.env("CARGO_TARGET_DIR", &dir);
+        temp_target = Some(dir);
+    }
+
     let mut rustc_id = Sha256::new();
     rustc_id.field(&tc.version);
     rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
@@ -424,12 +462,22 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             }
             // `install <crate>` builds a package from the registry or a git
             // repository: the manifest here says nothing about its profile.
-            let elsewhere = parsed.subcommand.as_deref() == Some("install") && parsed.project.is_none();
+            let manifest = if elsewhere { None } else { workspace_manifest(&dir) };
             let configured = match std::env::var(&var) {
                 Ok(v) => v,
-                Err(_) if elsewhere => "unwind".into(),
-                Err(_) => workspace_manifest(&dir).map_or("unwind".into(), |m| profile_panic(&m, &parsed.profile)),
+                Err(_) => manifest.as_deref().map_or("unwind".into(), |m| profile_panic(m, &parsed.profile)),
             };
+            // The Forge backend has no LTO. Left on, the crate that links
+            // would go to LLVM and find no bitcode in its dependencies.
+            let prefix = var.strip_suffix("_PANIC").unwrap_or(&var);
+            let lto = std::env::var(format!("{prefix}_LTO")).ok().or_else(|| manifest.as_deref().and_then(|m| profile_setting(m, &parsed.profile, "lto")));
+            if lto.is_some_and(|v| !matches!(v.as_str(), "false" | "off")) {
+                note("the Forge backend has no LTO: building without it (`--llvm` builds with LLVM and LTO)");
+            }
+            cmd.env(format!("{prefix}_LTO"), "off");
+            if kind == Kind::Tests {
+                cmd.env("CARGO_PROFILE_TEST_LTO", "off").env("CARGO_PROFILE_BENCH_LTO", "off");
+            }
             if configured != "abort" || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
             } else {
@@ -512,6 +560,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
         }
     }
     let _ = fs::remove_file(&session);
+    if let Some(dir) = temp_target {
+        // The store keeps what was compiled.
+        let _ = fs::remove_dir_all(dir);
+    }
     CargoRun { code: finish(status), stdout, rustc_version: tc.version }
 }
 
@@ -732,6 +784,9 @@ mod tests {
         assert_eq!(profile_panic(manifest, "fast"), "abort");
         assert_eq!(profile_panic("[package]\nname = \"x\"\n", "release"), "unwind");
         assert_eq!(profile_panic("[profile.release]\ndebug = true\n", "release"), "unwind");
+        assert_eq!(profile_setting(manifest, "ci", "opt-level").as_deref(), Some("3"));
+        assert_eq!(profile_setting("[profile.release]\nlto = true\n[profile.x]\ninherits = \"release\"\n", "x", "lto").as_deref(), Some("true"));
+        assert_eq!(profile_setting(manifest, "ci", "lto"), None);
     }
 
     #[test]

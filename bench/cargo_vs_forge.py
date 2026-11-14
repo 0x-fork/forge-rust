@@ -10,7 +10,10 @@ For each project, four ways to get a release binary:
 * `forge warm`  : `forge build --release` of a second copy of the project,
                   same store (dependencies already built once)
 
-and `cargo install --path` vs `forge install --path` (empty store).
+and, for realworld, `cargo install --path` vs `forge install --path`: of a
+fresh copy (empty store), and of the copy that was just built. The installs
+are timed in the same round as the builds, so that both see the same machine
+load; the installed binaries must print what cargo's build prints.
 
 Every timing is `/usr/bin/time -p` (wall, and user+sys CPU of cargo and all
 rustc processes), min of N interleaved runs, fresh target dirs. Binary speed
@@ -72,6 +75,7 @@ def main():
     build = ["build", "--release", "--target", TRIPLE]
 
     rows = []
+    inst = {k: [] for k in ["cargo install", "forge install", "cargo install, built", "forge install, built"]}
     for name, (src, binname, args) in projects.items():
         res = {k: [] for k in ["cargo", "cargo best", "forge cold", "forge warm"]}
         bins = {}
@@ -89,6 +93,18 @@ def main():
             res["forge warm"].append(timed([FORGE] + build, d / "forge-warm", fe))
             for k in res:
                 bins[k] = d / k.replace(" ", "-") / "target" / TRIPLE / "release" / binname
+            if name != "realworld":
+                continue
+            # install: a fresh copy (empty store), then the copy built above.
+            for k in ["cargo install", "forge install"]:
+                proj = d / k.replace(" ", "-")
+                shutil.copytree(src, proj, ignore=shutil.ignore_patterns("target"))
+                for built, where in [("", proj), (", built", d / ("cargo" if k.startswith("cargo") else "forge-cold"))]:
+                    root = d / f"root-{k[0]}{len(built)}"
+                    cmd = (CARGO if k.startswith("cargo") else [FORGE]) + ["install", "--path", ".", "--root", str(root), "--target", TRIPLE]
+                    env = dict(base) if k.startswith("cargo") else dict(forge_env, FORGE_STORE=str(d / "store-install"))
+                    inst[k + built].append(timed(cmd, where, dict(env, CARGO_TARGET_DIR=str(where / "target"))))
+                    bins[k + built] = root / "bin" / binname
         speed = {k: cycles(b, args) for k, b in bins.items()}
         ref = speed["cargo"][1]
         for k, (c, out) in speed.items():
@@ -98,19 +114,6 @@ def main():
             wall = min(x[0] for x in res[k])
             cpu = min(x[1] for x in res[k])
             rows.append((name, k, wall, cpu, bins[k].stat().st_size, speed[k][0]))
-
-    # install: cargo install --path vs forge install --path (empty store)
-    inst = {"cargo install": [], "forge install": []}
-    src = ROOT / "bench/realworld"
-    for r in range(a.runs):
-        d = work / f"install-{r}"
-        shutil.rmtree(d, ignore_errors=True)
-        for k in inst:
-            proj = d / k.replace(" ", "-")
-            shutil.copytree(src, proj, ignore=shutil.ignore_patterns("target"))
-            cmd = (CARGO if k.startswith("cargo") else [FORGE]) + ["install", "--path", ".", "--root", str(d / f"root-{k[0]}"), "--target", TRIPLE]
-            env = dict(forge_env, FORGE_STORE=str(d / "store"), CARGO_TARGET_DIR=str(proj / "target")) if k.startswith("forge") else dict(base, CARGO_TARGET_DIR=str(proj / "target"))
-            inst[k].append(timed(cmd, proj, env))
 
     def ratio(x, y):
         return f"{x / y:.2f}x"
@@ -123,10 +126,14 @@ def main():
             print(f"{x[0]:<10} {x[1]:<11} {x[2]:>7.2f} {x[3]:>7.2f} {x[4] / 1024:>8.0f} {x[5] / 1e6:>9.1f}  "
                   f"{ratio(c[2], x[2])} faster / {ratio(c[3], x[3])} less / {ratio(c[5], x[5])} faster")
     print()
-    for k, v in inst.items():
-        print(f"{k:<14} wall {min(x[0] for x in v):6.2f} s   cpu {min(x[1] for x in v):6.2f} s")
-    ci, fi = (min(x[0] for x in inst[k]) for k in inst)
-    print(f"forge install is {ci / fi:.2f}x faster (wall)")
+    best = {k: (min(x[0] for x in v), min(x[1] for x in v)) for k, v in inst.items()}
+    for k, (wall, cpu) in best.items():
+        print(f"{k:<21} wall {wall:6.2f} s   cpu {cpu:6.2f} s")
+    for built in ["", ", built"]:
+        c, f = best["cargo install" + built], best["forge install" + built]
+        print(f"forge install{built} is {c[0] / max(f[0], 0.01):.2f}x faster (wall), {c[1] / max(f[1], 0.01):.2f}x less CPU")
+    cold = next(x for x in rows if x[:2] == ("realworld", "forge cold"))
+    print(f"forge install vs forge build (cold store): {best['forge install'][0] - cold[2]:+.2f} s wall, {best['forge install'][1] - cold[3]:+.2f} s cpu")
     print(f"\nwork dir: {work}")
 
 

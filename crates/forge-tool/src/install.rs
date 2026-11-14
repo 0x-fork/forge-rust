@@ -369,17 +369,11 @@ impl Plan {
         if let Some(r) = std::env::var_os("CARGO_INSTALL_ROOT").filter(|r| !r.is_empty()) {
             return Some(cwd.join(r));
         }
-        let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")))?;
         // `install.root` in a configuration file: let cargo resolve it.
-        let dirs = cwd.ancestors().map(|d| d.join(".cargo")).chain(std::iter::once(cargo_home.clone()));
-        for dir in dirs {
-            for name in ["config.toml", "config"] {
-                if fs::read_to_string(dir.join(name)).is_ok_and(|t| t.contains("[install]") || t.contains("install.root")) {
-                    return None;
-                }
-            }
+        if front::cargo_config_mentions(&["[install]", "install.root"]) {
+            return None;
         }
-        Some(cargo_home)
+        std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")))
     }
 }
 

@@ -214,7 +214,7 @@ Each further project costs 37.8 MB with cargo and 0.93 MB with forge. `du`
 cannot see this (it reports 42 MB per `target/`: clones look like copies);
 `forge du` asks APFS how many bytes each file owns exclusively.
 
-`tests/run_forge_cargo.sh` checks, end to end (66 checks): same program
+`tests/run_forge_cargo.sh` checks, end to end (68 checks): same program
 output as cargo's build; no stale hit after changing a source file, an
 `include_str!` file, an `env!` variable, a build script's output, a
 feature or a proc-macro, and a store hit after changing each back;
