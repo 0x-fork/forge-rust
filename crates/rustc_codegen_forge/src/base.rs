@@ -623,11 +623,17 @@ fn mark_readonly_arg_loads<'tcx>(
     let mut idx = usize::from(matches!(fn_abi.ret.mode, PassMode::Indirect { .. }));
     let mut ro: smallvec::SmallVec<[(Value, i64); 4]> = smallvec::SmallVec::new();
     let mut noalias: Vec<u32> = Vec::new();
+    if idx == 1 {
+        // The return slot: the caller hands out memory nothing else names.
+        noalias.push(0);
+    }
     for arg in fn_abi.args.iter() {
         let n = crate::abi::arg_abi_params(tcx, arg).len();
         match arg.mode {
             PassMode::Direct(attrs) if attrs.regular.contains(ArgAttribute::NoAlias) && n == 1 => noalias.push(idx as u32),
             PassMode::Pair(a, _) if a.regular.contains(ArgAttribute::NoAlias) && n == 2 => noalias.push(idx as u32),
+            // A value passed by reference: the callee's own copy.
+            PassMode::Indirect { attrs, .. } if attrs.regular.contains(ArgAttribute::NoAlias) && n == 1 => noalias.push(idx as u32),
             _ => {}
         }
         if let PassMode::Direct(attrs) = arg.mode {
