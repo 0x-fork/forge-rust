@@ -404,9 +404,12 @@ at about 1.02x. `sort` and `spectral_norm` (1.22x) do not move with that
 shift; Forge's code for them is instruction for instruction what it emits
 for x86_64-apple-darwin, where under Rosetta on macOS `spectral_norm` runs
 at LLVM's speed and `sort` at 1.16x, so these numbers need x86-64 hardware
-to be trusted. By hand: thread-locals from several threads, a `cdylib`
-with thread-locals loaded by a C program, and a panic backtrace through
-Forge frames.
+to be trusted. `regex` + `serde_json` (bench/realworld): same output, 2.0x
+less compile CPU, 1.18x LLVM's run time. By hand: thread-locals from
+several threads, a `cdylib` with thread-locals loaded by a C program, a
+static executable (`-Ctarget-feature=+crt-static`), a panic backtrace
+through Forge frames, and a panic unwinding out of them to `main` (exit
+status 101) in a build without `-Cpanic=abort`.
 
 `aarch64-pc-windows-msvc` writes COFF objects (COMDAT sections, `.pdata` /
 `.xdata`, TEB thread-locals, Windows variadic calls). No Windows machine
