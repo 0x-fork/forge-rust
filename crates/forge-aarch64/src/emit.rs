@@ -664,6 +664,13 @@ fn emit_body(
                 skip_next = false;
                 continue;
             }
+            // A constant whose register is written again before any read
+            // (a hoisted constant whose interval was split right away).
+            if let MInst::LoadConst { rd, .. } = mi
+                && const_is_dead(lc, edits, i, mb.end, rd.to_preg(), em.infos)
+            {
+                continue;
+            }
             // `ldr/str rt, [rn]; add rn, rn, #k`: post-index access.
             if i + 1 < mb.end
                 && !(ek < edits.len() && edits[ek].gap == i + 1)
@@ -707,6 +714,52 @@ fn emit_body(
         }
     }
     Ok(())
+}
+
+/// `r`, just defined by instruction `i`, is redefined before any read in
+/// the rest of the block (edits included); a branch, call or return counts
+/// as a read.
+fn const_is_dead(lc: &LowerCtx, edits: &[forge_codegen::Edit], i: u32, end: u32, r: PReg, infos: &[CallInfo]) -> bool {
+    let mut k = edits.partition_point(|e| e.gap <= i);
+    for j in i + 1..end {
+        while k < edits.len() && edits[k].gap < j {
+            k += 1;
+        }
+        while k < edits.len() && edits[k].gap == j {
+            let e = edits[k];
+            if e.from == Loc::Reg(r) {
+                return false;
+            }
+            if e.to == Loc::Reg(r) {
+                return true;
+            }
+            k += 1;
+        }
+        let mut mi = lc.insts[j as usize];
+        if matches!(
+            mi,
+            MInst::Call { .. } | MInst::CallInd { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. }
+        ) {
+            return false;
+        }
+        let (mut used, mut def) = (false, false);
+        mi.visit_operands(infos, &mut |x, kind| {
+            if x.to_preg() == r {
+                if kind == forge_codegen::OperandKind::Use {
+                    used = true;
+                } else {
+                    def = true;
+                }
+            }
+        });
+        if used {
+            return false;
+        }
+        if def {
+            return true;
+        }
+    }
+    false
 }
 
 /// The post-index form of `a` (a load/store at `[rn]`) followed by `b`
