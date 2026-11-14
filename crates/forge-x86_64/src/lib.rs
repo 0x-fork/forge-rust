@@ -77,6 +77,14 @@ impl TargetIsa for X64Isa {
         func: &Function,
         ctx: &mut CodegenContext,
     ) -> Result<CompiledFunction, CodegenError> {
+        // Unwind edges in the form the lowering expects (already the case
+        // for modules compiled through `forge::compile_module`).
+        let split = forge_ir::unwind::needs_unwind_split(func).then(|| {
+            let mut f = func.clone();
+            forge_ir::unwind::split_unwind_edges(&mut f);
+            f
+        });
+        let func = split.as_ref().unwrap_or(func);
         let legal = forge_codegen::legalize::legalize_i128(func, decls, &mut ctx.legalize)?;
         let func = legal.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();

@@ -107,6 +107,11 @@ struct Emitter<'a> {
     rsp_bias: i32,
     num_insts: u32,
     darwin: bool,
+    /// Offset and length of the call instruction emitted last.
+    last_call: (u32, u32),
+    /// (offset of the call, its length, landing pad label, catch) per
+    /// unwind edge.
+    call_sites: Vec<(u32, u32, u32, bool)>,
 }
 
 type R<T> = Result<T, CodegenError>;
@@ -180,9 +185,12 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         rsp_bias: 0,
         num_insts: 0,
         darwin,
+        last_call: (NONE, 0),
+        call_sites: Vec::new(),
     };
     let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
     let num_insts = em.num_insts;
+    let call_sites = std::mem::take(&mut em.call_sites);
     ec.slot_off = slot_off;
     r?;
     for fx in ec.fixups.iter() {
@@ -212,13 +220,27 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     } else if ec.code.len() < 16 {
         align = 4;
     }
+    // Landing pads: the call-site table (the pool after the code is never
+    // a return address; the table covers it all the same).
+    let mut lsda = Vec::new();
+    if !call_sites.is_empty() {
+        let mut sites = Vec::with_capacity(call_sites.len());
+        for &(start, len, pad, catch) in call_sites.iter() {
+            let pad = ec.label_off[ec.forward[pad as usize] as usize];
+            if pad == NONE || start == NONE {
+                return err("landing pad without code");
+            }
+            sites.push(forge_codegen::CallSite { start, len, pad, catch });
+        }
+        lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
+    }
     Ok(CompiledFunction {
         code: std::mem::take(&mut ec.code),
         relocs: ec.relocs.clone(),
         align,
         unwind: if darwin { compact_unwind(&frame) } else { UnwindInfo::None },
         num_insts,
-        lsda: Vec::new(),
+        lsda,
     })
 }
 
@@ -323,6 +345,10 @@ fn term_succs(mi: &MInst, jt: &[u32], out: &mut smallvec::SmallVec<[u32; 4]>) {
     out.clear();
     match *mi {
         MInst::Jump { target } => out.push(target),
+        MInst::Invoke { normal, pad, .. } => {
+            out.push(normal);
+            out.push(pad);
+        }
         MInst::CondBr { taken, not_taken, .. } => {
             out.push(taken);
             if not_taken != taken {
@@ -1658,10 +1684,12 @@ impl Emitter<'_> {
                 if let Some(n) = self.infos[info as usize].vararg_xmm {
                     self.mov_ri(0, n as u64);
                 }
+                let start = self.pos();
                 self.b(0xE8);
                 let at = self.code.len();
                 enc::imm32(self.code, 0);
                 self.reloc(at, RelocKind::X86CallPc32, target, 0);
+                self.last_call = (start, self.pos() - start);
             }
             // rbx is callee-saved and `cpuid` writes it: r8 keeps it.
             MInst::RawCall { kind: 0, .. } => self.code.extend_from_slice(&[
@@ -1693,7 +1721,9 @@ impl Emitter<'_> {
                     }
                     self.mov_ri(0, n as u64);
                 }
+                let start = self.pos();
                 enc::rr(self.code, 0, false, 0xFF, 2, r, 0);
+                self.last_call = (start, self.pos() - start);
             }
             MInst::Ret { .. } => {
                 self.epilogue();
@@ -1709,6 +1739,15 @@ impl Emitter<'_> {
             MInst::Jump { target } => {
                 if forward[target as usize] != next {
                     self.jmp_label(target, forward);
+                } else {
+                    self.num_insts -= 1;
+                }
+            }
+            MInst::Invoke { normal, pad, catch } => {
+                self.call_sites.push((self.last_call.0, self.last_call.1, pad, catch));
+                self.last_call = (NONE, 0);
+                if forward[normal as usize] != next {
+                    self.jmp_label(normal, forward);
                 } else {
                     self.num_insts -= 1;
                 }
@@ -1982,6 +2021,8 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         rsp_bias: 0,
         num_insts: 0,
         darwin: true,
+        last_call: (NONE, 0),
+        call_sites: Vec::new(),
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
     Ok(code)

@@ -16,8 +16,13 @@ impl<'a> Lower<'a> {
     pub(super) fn lower_inst(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
         match *f.inst(inst) {
-            InstData::Invoke { .. } | InstData::LandingPad => {
-                return Err(CodegenError::Invalid("unwinding (invoke/landingpad) is not supported on x86_64 yet: build with -Cpanic=abort".into()));
+            InstData::LandingPad => {
+                // The unwinder enters the block with the exception pointer in rax.
+                let r = f.first_result(inst);
+                if self.c.uses[r.index()] > 0 {
+                    let rd = self.vreg(r);
+                    self.emit(MInst::Mov { rd, rm: rr(RAX) });
+                }
             }
             InstData::Iconst { ty, imm } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -196,6 +201,7 @@ impl<'a> Lower<'a> {
             | InstData::VReduce { .. }
             | InstData::VBitmask { .. } => self.lower_vector(inst)?,
             InstData::Jump { .. }
+            | InstData::Invoke { .. }
             | InstData::Brif { .. }
             | InstData::Switch { .. }
             | InstData::Return { .. }
@@ -999,17 +1005,7 @@ impl<'a> Lower<'a> {
             self.emit(copy_inst(ty, p, r));
         }
         let mut defs = PRegSet::EMPTY;
-        let mut rets: SmallVec<[PReg; 4]> = SmallVec::new();
-        for r in &abi.rets {
-            match *r {
-                ArgLoc::Reg(p) => rets.push(p),
-                ArgLoc::RegPair(a, b) => {
-                    rets.push(a);
-                    rets.push(b);
-                }
-                _ => return unsupported("stack call result"),
-            }
-        }
+        let rets = self.ret_regs(&abi)?;
         for &p in &rets {
             defs.insert(p);
         }
@@ -1034,6 +1030,34 @@ impl<'a> Lower<'a> {
             (Err(_), Some(rn)) => self.emit(MInst::CallInd { rn, info }),
             _ => unreachable!(),
         }
+        if self.c.invoke_call == Some(inst) {
+            // The results are picked up on the normal edge.
+            self.c.invoke_call = None;
+        } else {
+            self.emit_call_results(inst, &rets);
+        }
+        Ok(())
+    }
+
+    /// The registers a call's results come back in, flattened.
+    pub(super) fn ret_regs(&self, abi: &crate::abi::AbiInfo) -> R<SmallVec<[PReg; 4]>> {
+        let mut rets: SmallVec<[PReg; 4]> = SmallVec::new();
+        for r in &abi.rets {
+            match *r {
+                ArgLoc::Reg(p) => rets.push(p),
+                ArgLoc::RegPair(a, b) => {
+                    rets.push(a);
+                    rets.push(b);
+                }
+                _ => return unsupported("stack call result"),
+            }
+        }
+        Ok(rets)
+    }
+
+    /// Moves the results of call `inst` out of their ABI registers.
+    pub(super) fn emit_call_results(&mut self, inst: Inst, rets: &[PReg]) {
+        let f = self.f;
         for (k, r) in f.inst_results(inst).enumerate() {
             if self.c.uses[r.index()] == 0 {
                 continue;
@@ -1042,7 +1066,6 @@ impl<'a> Lower<'a> {
             let rd = self.vreg(r);
             self.emit(copy_inst(self.ty(r), rd, Reg::preg(p)));
         }
-        Ok(())
     }
 
     // ------------------------------------------------------------ memops
