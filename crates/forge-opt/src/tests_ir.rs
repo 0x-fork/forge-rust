@@ -5638,3 +5638,35 @@ block4:
     let runs = [("f", vec![Val::i64(p), Val::i64(3)]), ("f", vec![Val::i64(p), Val::i64(1)])];
     check_runs(src, &m, &runs);
 }
+
+#[test]
+fn small_copy_into_a_new_allocation_leaves_one_to_three_bytes_to_the_call() {
+    // `String::from(s)`: the buffer is what the allocator just returned
+    // (or the dangling pointer of an empty string, through a block param).
+    let src = r#"
+decl @alloc(i64) -> i64 import
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  brif v1, block1, block2(v1)
+block1:
+  v2 = call @alloc(v1)
+  jump block2(v2)
+block2(v3: i64):
+  memcpy v3, v0, v1
+  return v3
+}
+func @g(i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64):
+  memcpy v0, v1, v2
+  return
+}
+"#;
+    let m = passes(src, &["small_copy"]);
+    let (f, g) = (text(&m, "f"), text(&m, "g"));
+    // Words and double words inline in both; single bytes only in `g`.
+    assert_has(&f, "load.i64");
+    assert_has(&f, "load.i32");
+    assert_not(&f, "load.i8");
+    assert_has(&g, "load.i8");
+    assert_eq!(count(&f, "memcpy"), 1, "{f}");
+}

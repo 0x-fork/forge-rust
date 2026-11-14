@@ -13,6 +13,11 @@
 //! of them. Every branch loads everything before it stores, so the
 //! expansion is also right for `memmove`.
 //!
+//! A copy into what a call just returned (the new buffer of `String::from`
+//! or `to_vec`) leaves lengths 1 to 3 to the call: right after the
+//! allocator returns, that branch chain costs more than it saves
+//! (serde_json deserializing short strings: 6% of the time spent there).
+//!
 //! Left alone: constant lengths (expanded by `instcombine` and the
 //! backend), lengths that are a multiple of 16 or more (`len * 32`: arrays
 //! of large elements are either empty or long), and cold blocks.
@@ -38,6 +43,41 @@ fn is_coarse(f: &Function, n: Value) -> bool {
     }
 }
 
+/// `dst` is what a call returned (a new allocation: `String::from`,
+/// `to_vec`), possibly through `nonnull` and block params fed by one.
+fn into_call_result(f: &Function, dst: Value) -> bool {
+    let mut v = f.resolve(dst);
+    for _ in 0..4 {
+        match f.value_inst_data(v) {
+            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
+            Some(InstData::Call { .. }) => return true,
+            Some(_) => return false,
+            None => {
+                // A block param: some edge passes a call's result.
+                let ValueDef::Param(pb, k) = f.value_def(v) else { return false };
+                let mut found = false;
+                for &b in &f.layout {
+                    let Some(t) = f.terminator(b) else { continue };
+                    for e in 0..num_edges(f, t) {
+                        let bc = edge(f, t, e);
+                        if bc.block == pb
+                            && let Some(&a) = f.list(bc.args).get(k as usize)
+                        {
+                            let mut a = f.resolve(a);
+                            if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(a) {
+                                a = f.resolve(arg);
+                            }
+                            found |= matches!(f.value_inst_data(a), Some(InstData::Call { .. }));
+                        }
+                    }
+                }
+                return found;
+            }
+        }
+    }
+    false
+}
+
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let mut sites = 0;
     let mut k = 0;
@@ -58,15 +98,19 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
             _ => false,
         });
         let Some(pos) = found else { continue };
-        done.push(f.block_insts(b)[pos]);
-        expand(f, b, k, pos);
+        let m = f.block_insts(b)[pos];
+        done.push(m);
+        let InstData::MemOp { args: [dst, ..], .. } = *f.inst(m) else { unreachable!() };
+        let tiny = !into_call_result(f, dst);
+        expand(f, b, k, pos, tiny);
         sites += 1;
     }
     sites > 0
 }
 
 /// Expands the copy at `pos` of `b`; the new blocks go to `layout[at..]`.
-fn expand(f: &mut Function, b: Block, at: usize, pos: usize) {
+/// Without `tiny`, lengths 1 to 3 go to the call.
+fn expand(f: &mut Function, b: Block, at: usize, pos: usize, tiny: bool) {
     let m = f.block_insts(b)[pos];
     let InstData::MemOp { args: [dst, src, n], .. } = *f.inst(m) else { unreachable!() };
     let (dst, src, n) = (f.resolve(dst), f.resolve(src), f.resolve(n));
@@ -122,6 +166,11 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize) {
         jump(f, body, cont);
     }
     // 1..=3: the first, the middle and the last byte.
+    if !tiny {
+        brif(f, lt4, n, call, cont);
+        jump(f, b1, cont);
+        return;
+    }
     brif(f, lt4, n, b1, cont);
     let k1 = konst(f, b1, 1);
     let h = ins(f, b1, InstData::Binary { op: BinaryOp::Ushr, args: [n, k1] }, Type::I64);
