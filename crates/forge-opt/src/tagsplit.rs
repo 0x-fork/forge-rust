@@ -120,6 +120,7 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
         Some(e) => e,
         None => return false,
     };
+    let cleanup = if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
     for &b in &f.layout.clone() {
         if b == entry || !dt.is_reachable(b) || cfg.preds(b).len() < 2 || f.block_params(b).is_empty() {
             continue;
@@ -129,7 +130,12 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
             continue;
         }
         let r = region(&dt, b);
-        let size: usize = r.iter().map(|&x| f.block_insts(x).len()).sum();
+        // The part of the region that runs without a panic: cleanup code
+        // (and the `invoke`s that lead to it) neither counts against the
+        // size limit nor motivates a split by testing the tag or freeing.
+        let hot: Vec<Block> = r.iter().copied().filter(|x| !cleanup.get(x.index()).copied().unwrap_or(false)).collect();
+        let size: usize =
+            hot.iter().map(|&x| f.block_insts(x).len() - usize::from(matches!(f.terminator(x).map(|t| f.inst(t)), Some(InstData::Invoke { .. })))).sum();
         if size > MAX_REGION {
             continue;
         }
@@ -162,10 +168,11 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
             // constant length) to a region that frees, where it meets
             // pointers of unknown origin. In its own copy `heap2stack`
             // sees the allocation and its deallocation alone.
-            let fresh = || nonconst && frees(f, decls, &r) && groups.iter().all(|g| edges_carry_alloc(f, decls, &g.1));
-            if tests_of(f, &r, t) < 2 && !fresh() {
+            let fresh = || nonconst && frees(f, decls, &hot) && groups.iter().all(|g| edges_carry_alloc(f, decls, &g.1));
+            if tests_of(f, &hot, t) < 2 && !fresh() {
                 continue;
             }
+
             // Without non-constant edges, the original keeps the last group.
             let ncopies = if nonconst { groups.len() } else { groups.len() - 1 };
             for (_, edges) in groups.iter().take(ncopies) {

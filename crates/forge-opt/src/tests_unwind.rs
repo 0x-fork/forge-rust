@@ -532,6 +532,62 @@ block6: cold
 }
 
 #[test]
+fn tests_in_cleanup_code_do_not_split_paths() {
+    // The tag is tested once on the path that runs and once more in the
+    // pad: `tagsplit` does not clone the region for the constant edge (as
+    // without unwinding, where the second test does not exist).
+    let src = format!(
+        r#"{PRELUDE}
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  brif v0, block1, block2(v2)
+block1:
+  v3 = call @opaque(v0)
+  invoke block2(v3), unwind block6
+block6: cold
+  v20 = landingpad
+  call @_Unwind_Resume(v20)
+  trap 1
+block2(v4: i64):
+  v5 = call @opaque(v1)
+  invoke block3, unwind block4
+block3:
+  brif v4, block7, block8
+block7:
+  call @sink(v4)
+  return v5
+block8:
+  return v5
+block4: cold
+  v6 = landingpad
+  brif v4, block5, block9
+block5: cold
+  call @sink(v4)
+  call @_Unwind_Resume(v6)
+  trap 1
+block9: cold
+  call @_Unwind_Resume(v6)
+  trap 1
+}}
+"#
+    );
+    let orig = parse(&src);
+    let mut m = orig.clone();
+    let id = m.decls.func_by_name("f").unwrap();
+    let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+    let f = m.bodies[id.index()].as_mut().unwrap();
+    assert!(!run_pass("tagsplit", f, &cx), "{}", function_to_string(f, Some(&m.decls)));
+    // With a second test on the normal path the region is split.
+    let src2 = src.replace("block7:\n  call @sink(v4)\n  return v5", "block7:\n  call @sink(v4)\n  brif v4, block8, block8");
+    let mut m = parse(&src2);
+    let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+    let f = m.bodies[id.index()].as_mut().unwrap();
+    assert!(run_pass("tagsplit", f, &cx), "{}", function_to_string(f, Some(&m.decls)));
+    check(&parse(&src2), &m, &[("f", vals(&[0, 1])), ("f", vals(&[3, 1]))]);
+}
+
+#[test]
 fn a_pointer_passed_on_by_an_invoke_is_still_captured() {
     // `keep` stores its parameter after it went through the normal edge of
     // an `invoke` (into a block parameter): the parameter is captured, so
