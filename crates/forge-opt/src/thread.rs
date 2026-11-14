@@ -30,7 +30,136 @@ use rustc_hash::FxHashMap;
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let a = branch_tail_dup(f);
     let b = eq_thread(f);
-    jump_thread(f) | a | b
+    let c = merge_range_checks(f);
+    jump_thread(f) | a | b | c
+}
+
+/// The values of `x` for which `icmp cc x, k` is `want`, as an interval
+/// `[lo, hi]` in the signed or unsigned order (`signed`), if it is one.
+fn cc_range(cc: IntCC, k: u128, ty: Type, want: bool) -> Option<(bool, u128, u128)> {
+    let cc = if want { cc } else { cc.inverse() };
+    let umax = mask(ty, u128::MAX);
+    let (smin, smax) = (fold::signed_min_bits(ty), fold::signed_max_bits(ty));
+    Some(match cc {
+        IntCC::Uge => (false, k, umax),
+        IntCC::Ugt if k < umax => (false, k + 1, umax),
+        IntCC::Ule => (false, 0, k),
+        IntCC::Ult if k > 0 => (false, 0, k - 1),
+        IntCC::Sge => (true, k, smax),
+        IntCC::Sgt if k != smax => (true, mask(ty, k.wrapping_add(1)), smax),
+        IntCC::Sle => (true, smin, k),
+        IntCC::Slt if k != smin => (true, smin, mask(ty, k.wrapping_sub(1))),
+        IntCC::Eq => (false, k, k),
+        _ => return None,
+    })
+}
+
+/// `x >= a` then `x <= b` (any order, either polarity, signed or not) with
+/// a shared failure target becomes one test `(x - lo) ule (hi - lo)`:
+/// ```text
+/// a: brif (x uge 48), b, fail        a: d = isub x, 48
+/// b: brif (x ule 55), ok, fail   =>     brif (d ule 7), ok, fail
+/// ```
+pub fn merge_range_checks(f: &mut Function) -> bool {
+    let test = |f: &Function, c: Value| -> Option<(Value, IntCC, u128)> {
+        let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(c)? else { return None };
+        match (iconst_of(f, a), iconst_of(f, b)) {
+            (None, Some((_, k))) => Some((f.resolve(a), cc, k)),
+            (Some((_, k)), None) => Some((f.resolve(b), cc.swap(), k)),
+            _ => None,
+        }
+    };
+    let mut changed = false;
+    let cfg = Cfg::compute(f);
+    let mut dead: Vec<Block> = Vec::new();
+    // Values used outside the block that defines them.
+    let mut used_outside = BitSet::new(f.values.len());
+    let home = inst_blocks(f);
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if f.value_inst(v).is_some_and(|d| home[d.index()] != b.0) {
+                    used_outside.insert(v.index());
+                }
+            });
+        }
+    }
+    for &a in &f.layout.clone() {
+        if dead.contains(&a) {
+            continue;
+        }
+        let Some(ta) = f.terminator(a) else { continue };
+        let InstData::Brif { cond: ca, then_dest: at, else_dest: ae } = *f.inst(ta) else { continue };
+        let Some((x, cca, ka)) = test(f, ca) else { continue };
+        let ty = f.value_type(x);
+        if !ty.is_int() || ty.bits() > 64 {
+            continue;
+        }
+        for (to_b, fail_a, b_on_true) in [(at, ae, true), (ae, at, false)] {
+            let b = to_b.block;
+            if b == a || !to_b.args.is_empty() || cfg.preds(b) != [a] || dead.contains(&b) || !f.block_params(b).is_empty() {
+                continue;
+            }
+            let ins = f.block_insts(b);
+            let Some(&tb) = ins.last() else { continue };
+            let InstData::Brif { cond: cb, then_dest: bt, else_dest: be } = *f.inst(tb) else { continue };
+            let Some((xb, ccb, kb)) = test(f, cb) else { continue };
+            if xb != x {
+                continue;
+            }
+            let local: SmallVec<[Value; 4]> = ins.iter().flat_map(|&i| f.inst_results(i)).collect();
+            let pure = ins.iter().all(|&i| i == tb || matches!(f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. }));
+            let escapes = local.iter().any(|v| used_outside.contains(v.index()));
+            if !pure || escapes {
+                continue;
+            }
+            for (ok, fail_b, ok_on_true) in [(bt, be, true), (be, bt, false)] {
+                let same_fail = fail_b.block == fail_a.block && f.list(fail_b.args) == f.list(fail_a.args);
+                if !same_fail || f.list(ok.args).iter().any(|v| local.contains(&f.resolve(*v))) {
+                    continue;
+                }
+                // Any value of b other than the branch must be unused elsewhere.
+                let Some((sa, la, ha)) = cc_range(cca, ka, ty, b_on_true) else { continue };
+                let Some((sb, lb, hb)) = cc_range(ccb, kb, ty, ok_on_true) else { continue };
+                if sa != sb {
+                    continue;
+                }
+                let key = |v: u128| if sa { v ^ fold::signed_min_bits(ty) } else { v };
+                let (lo, hi) = if key(la) >= key(lb) { (la, None) } else { (lb, None::<()>) };
+                let hi_v = if key(ha) <= key(hb) { ha } else { hb };
+                let _ = hi;
+                if key(lo) > key(hi_v) {
+                    continue;
+                }
+                let span = mask(ty, hi_v.wrapping_sub(lo));
+                // Rewrite a's branch: d = x - lo; brif (d ule span), ok, fail.
+                let (ki, kv) = make_const(f, ty, lo).unwrap();
+                let (di, dv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [x, kv] }, ty);
+                let (si, sv) = make_const(f, ty, span).unwrap();
+                let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [dv, sv] }, Type::I8);
+                let pos = f.blocks[a.index()].insts.len() - 1;
+                for (k, i) in [ki, di, si, qi].into_iter().enumerate() {
+                    f.blocks[a.index()].insts.insert(pos + k, i);
+                }
+                let okv: SmallVec<[Value; 4]> = f.list(ok.args).iter().copied().collect();
+                let failv: SmallVec<[Value; 4]> = f.list(fail_a.args).iter().copied().collect();
+                let okc = f.block_call(ok.block, &okv);
+                let failc = f.block_call(fail_a.block, &failv);
+                f.insts[ta.index()] = InstData::Brif { cond: qv, then_dest: okc, else_dest: failc };
+                dead.push(b);
+                changed = true;
+                break;
+            }
+            if changed && dead.last() == Some(&b) {
+                break;
+            }
+        }
+    }
+    if changed {
+        remove_unreachable_blocks(f);
+    }
+    changed
 }
 
 /// Threading on known equalities.
@@ -47,6 +176,17 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 /// its `brif`, has no params, and its targets' arguments are not defined in
 /// `b`; a predecessor knows `x == C` when a dominator of it is the
 /// single-predecessor target of the `== C` edge of a `brif` or `switch`.
+/// The block of every placed instruction (`u32::MAX` if none).
+fn inst_blocks(f: &Function) -> Vec<u32> {
+    let mut home = vec![u32::MAX; f.insts.len()];
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            home[i.index()] = b.0;
+        }
+    }
+    home
+}
+
 /// Moves constants (`iconst`, `symbol_addr`) used in exactly one other
 /// block to the start of that block.
 fn sink_constants(f: &mut Function) {
@@ -145,11 +285,12 @@ pub fn eq_thread(f: &mut Function) -> bool {
     // constants) feeding `brif c`, nothing defined here used elsewhere.
     let mut q: Vec<Option<(Value, IntCC, u128, BlockCall, BlockCall)>> = vec![None; nb];
     let mut used_outside = BitSet::new(f.values.len());
+    let home = inst_blocks(f);
     for &b in &f.layout {
         for &i in f.block_insts(b) {
             f.for_each_arg(i, |v| {
                 let v = f.resolve(v);
-                if f.value_inst(v).is_some_and(|d| !f.block_insts(b).contains(&d)) {
+                if f.value_inst(v).is_some_and(|d| home[d.index()] != b.0) {
                     used_outside.insert(v.index());
                 }
             });

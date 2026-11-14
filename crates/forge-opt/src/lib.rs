@@ -232,8 +232,8 @@ pub(crate) fn options() -> &'static Options {
     })
 }
 
-static PASS_NANOS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-static PASS_RUNS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static PASS_NANOS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static PASS_RUNS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 pub(crate) static INLINE_NANOS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PIPELINE_INSTS: AtomicU64 = AtomicU64::new(0);
 

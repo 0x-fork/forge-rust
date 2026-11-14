@@ -2453,3 +2453,27 @@ block10:
     let runs: Vec<(&str, Vec<Val>)> = vec![("f", vec![Val::u64(0), Val::u64(3)]), ("f", vec![Val::u64(0), Val::u64(5)])];
     check_runs(src, &m, &runs);
 }
+
+#[test]
+fn range_checks_merge_into_one_compare() {
+    use forge_interp::Val;
+    // Each case: (first test, branch order a, second test, branch order b).
+    let cases = [
+        ("icmp uge v0, v1", "block1, block3", "icmp ule v0, v2", "block2, block3", "48", "57"),
+        ("icmp ult v0, v1", "block3, block1", "icmp ugt v0, v2", "block3, block2", "48", "57"),
+        ("icmp ule v0, v2", "block1, block3", "icmp uge v0, v1", "block2, block3", "48", "57"),
+        ("icmp sge v0, v1", "block1, block3", "icmp sle v0, v2", "block2, block3", "-5", "9"),
+        ("icmp sgt v1, v0", "block3, block1", "icmp slt v0, v2", "block2, block3", "-128", "-100"),
+        ("icmp ugt v0, v1", "block1, block3", "icmp ult v0, v2", "block2, block3", "250", "255"),
+    ];
+    for (c1, o1, c2, o2, lo, hi) in cases {
+        let src = format!(
+            "func @f(i8) -> i8 export {{\nblock0(v0: i8):\n  v1 = iconst.i8 {lo}\n  v2 = iconst.i8 {hi}\n  v3 = {c1}\n  brif v3, {o1}\nblock1:\n  v4 = {c2}\n  brif v4, {o2}\nblock2:\n  v5 = iconst.i8 1\n  return v5\nblock3:\n  v6 = iconst.i8 0\n  return v6\n}}\n"
+        );
+        let m = passes(&src, &["jump_thread"]);
+        let t = text(&m, "f");
+        assert_eq!(count(&t, "brif"), 1, "{src}\n{t}");
+        let runs: Vec<(&str, Vec<Val>)> = (-128i32..128).map(|x| ("f", vec![Val::i8(x as i8)])).collect();
+        check_runs(&src, &m, &runs);
+    }
+}
