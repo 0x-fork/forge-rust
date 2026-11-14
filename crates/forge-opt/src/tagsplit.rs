@@ -156,6 +156,12 @@ fn split_one(f: &mut Function) -> bool {
 /// Clones the blocks of a dominator subtree (first = its root); returns the
 /// copy of the root. Edges leaving the region keep their targets.
 fn clone_region(f: &mut Function, r: &[Block]) -> Block {
+    clone_blocks(f, r)[&r[0]]
+}
+
+/// Clones `r` (edges between its blocks go to the copies, other edges keep
+/// their targets); returns the block map.
+pub(crate) fn clone_blocks(f: &mut Function, r: &[Block]) -> FxHashMap<Block, Block> {
     let mut bmap: FxHashMap<Block, Block> = FxHashMap::default();
     let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
     for &b in r {
@@ -198,5 +204,5 @@ fn clone_region(f: &mut Function, r: &[Block]) -> Block {
     }
     let copies: Vec<Block> = r.iter().map(|b| bmap[b]).collect();
     f.layout.extend(copies);
-    bmap[&r[0]]
+    bmap
 }

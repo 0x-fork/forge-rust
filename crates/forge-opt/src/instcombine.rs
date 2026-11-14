@@ -1126,6 +1126,17 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     if a == b {
         return res(c, matches!(cc, IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge));
     }
+    // Two addresses into the same symbol (`symbol_addr @s+k`, through
+    // constant adds): equality is decided by the offsets.
+    if matches!(cc, IntCC::Eq | IntCC::Ne) && ty == Type::I64 {
+        let (ba, oa) = crate::alias::decompose(c.f, a, 0);
+        let (bb, ob) = crate::alias::decompose(c.f, b, 0);
+        if let (crate::alias::Base::Sym(x), crate::alias::Base::Sym(y)) = (ba, bb)
+            && x == y
+        {
+            return res(c, (oa == ob) == (cc == IntCC::Eq));
+        }
+    }
     if ca.is_some() {
         return Act::Rewrite(InstData::Icmp { cc: cc.swap(), args: [b, a] });
     }

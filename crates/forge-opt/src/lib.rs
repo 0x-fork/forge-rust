@@ -33,6 +33,7 @@ pub mod layout;
 pub mod licm;
 pub mod magic;
 pub mod memcpyopt;
+pub mod peel;
 pub mod slp;
 pub mod sroa;
 pub mod tagsplit;
@@ -86,6 +87,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "deadloop", run: deadloop::run },
     Pass { name: "tagsplit", run: tagsplit::run },
     Pass { name: "heapfwd", run: heapfwd::run },
+    Pass { name: "peel", run: peel::run },
     Pass { name: "memcpyopt", run: memcpyopt::run },
     Pass { name: "licm", run: licm::run },
     Pass { name: "ifconv", run: ifconv::run },
@@ -129,7 +131,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O0 => &[],
         OptLevel::O1 => &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"],
         OptLevel::O2 | OptLevel::O3 => {
-            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "eqprop", "dce", "deadloop", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "compact"]
+            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "eqprop", "dce", "deadloop", "peel", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "compact"]
         }
     }
 }

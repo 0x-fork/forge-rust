@@ -1,0 +1,208 @@
+//! Repeated peeling of loops that walk constant data.
+//!
+//! ```text
+//! for (i, ch) in "&&".chars().enumerate() { .. }   (syn's peek_punct, inlined
+//!                                                  with a constant token)
+//! ```
+//! The iterator is a pointer into read-only data and its step depends on the
+//! bytes it reads (UTF-8 width), so the unroller cannot count iterations.
+//! Peeling one iteration in front of the loop, with the constant entry
+//! values, lets constant folding read the bytes: the peeled copy decodes
+//! `'&'` and enters the loop with another constant pointer. Peeling repeats
+//! while that holds; when the loop's entry edge folds away the loop is gone
+//! (fully unrolled by partial evaluation). If it is still there after a few
+//! peels, the function is restored.
+
+use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use forge_ir::*;
+use smallvec::SmallVec;
+
+use crate::PassCtx;
+use crate::alias::{Base, decompose};
+use crate::tagsplit::clone_blocks;
+use crate::util::*;
+
+const MAX_PEELS: usize = 8;
+const MAX_LOOP: usize = 200;
+
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    if !may_have_loops(f) {
+        return false;
+    }
+    let mut tried: Vec<Block> = Vec::new();
+    let mut changed = false;
+    for _ in 0..8 {
+        match peel_some_loop(f, cx, &mut tried) {
+            Some(true) => changed = true,
+            Some(false) => {}
+            None => break,
+        }
+    }
+    changed
+}
+
+fn rodata(f: &Function, cx: &PassCtx, v: Value) -> bool {
+    let (base, _) = decompose(f, v, 0);
+    let Base::Sym(Symbol::Data(d)) = base else { return false };
+    cx.decls.datas.get(d.index()).is_some_and(|dd| dd.kind == DataKind::ReadOnly && !matches!(dd.linkage, Linkage::Import | Linkage::Weak))
+}
+
+fn strip(f: &Function, v: Value) -> Value {
+    let mut v = f.resolve(v);
+    loop {
+        match f.value_inst_data(v) {
+            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) if iconst_of(f, b).is_some() => v = f.resolve(a),
+            _ => return v,
+        }
+    }
+}
+
+/// The loop with header `h`, its blocks, the single entry edge, and the index
+/// of a header param that walks read-only data (constant on entry, used as a
+/// load address in the loop).
+fn analyze(f: &Function, cx: &PassCtx, h: Block) -> Option<(Vec<Block>, Inst, usize, usize)> {
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let li = LoopInfo::compute(f, &cfg, &dt);
+    let l = li.loops.iter().find(|l| l.header == h)?;
+    let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
+    if size > MAX_LOOP {
+        return None;
+    }
+    let mut in_loop = BitSet::new(f.blocks.len());
+    for &b in &l.blocks {
+        in_loop.insert(b.index());
+    }
+    let mut entry: Option<(Inst, usize)> = None;
+    for &p in cfg.preds(h) {
+        if in_loop.contains(p.index()) {
+            continue;
+        }
+        let t = f.terminator(p)?;
+        for e in 0..num_edges(f, t) {
+            if edge(f, t, e).block == h {
+                if entry.is_some() {
+                    return None;
+                }
+                entry = Some((t, e));
+            }
+        }
+    }
+    let (t, e) = entry?;
+    if !outside_uses(f, &l.blocks, &in_loop).iter().all(|&v| is_const(f, v)) {
+        return None;
+    }
+    let args: SmallVec<[Value; 8]> = f.list(edge(f, t, e).args).iter().copied().collect();
+    let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
+    for (pi, (&a, &p)) in args.iter().zip(&params).enumerate() {
+        if !rodata(f, cx, a) {
+            continue;
+        }
+        let loads = l.blocks.iter().any(|&b| {
+            f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if strip(f, addr) == p))
+        });
+        if loads {
+            let mut blocks = l.blocks.clone();
+            // Header first.
+            blocks.retain(|&b| b != h);
+            blocks.insert(0, h);
+            return Some((blocks, t, e, pi));
+        }
+    }
+    None
+}
+
+fn is_const(f: &Function, v: Value) -> bool {
+    matches!(f.value_inst_data(v), Some(InstData::Iconst { .. } | InstData::SymbolAddr { .. }))
+}
+
+/// Values defined in the loop and used outside it.
+fn outside_uses(f: &Function, blocks: &[Block], in_loop: &BitSet) -> Vec<Value> {
+    let mut def = BitSet::new(f.values.len());
+    for &b in blocks {
+        for &p in f.block_params(b) {
+            def.insert(p.index());
+        }
+        for &i in f.block_insts(b) {
+            for r in f.inst_results(i) {
+                def.insert(r.index());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for &b in &f.layout {
+        if in_loop.contains(b.index()) {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if def.contains(v.index()) && !out.contains(&v) {
+                    out.push(v);
+                }
+            });
+        }
+    }
+    out
+}
+
+fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Option<bool> {
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let li = LoopInfo::compute(f, &cfg, &dt);
+    let h = li
+        .loops
+        .iter()
+        .rev()
+        .map(|l| l.header)
+        .find(|&h| !tried.contains(&h) && analyze(f, cx, h).is_some())?;
+    tried.push(h);
+    let backup = f.clone();
+    // Constants of the loop used after it move to the entry block, so they
+    // dominate those uses whichever copy runs.
+    {
+        let (blocks, ..) = analyze(f, cx, h)?;
+        let mut in_loop = BitSet::new(f.blocks.len());
+        for &b in &blocks {
+            in_loop.insert(b.index());
+        }
+        let outs = outside_uses(f, &blocks, &in_loop);
+        let entry = f.entry_block()?;
+        for v in outs {
+            let Some(i) = f.value_inst(v) else { continue };
+            for &b in &blocks {
+                f.blocks[b.index()].insts.retain(|&x| x != i);
+            }
+            f.blocks[entry.index()].insts.insert(0, i);
+        }
+    }
+    for _ in 0..MAX_PEELS {
+        let Some((blocks, t, e, _)) = analyze(f, cx, h) else { break };
+        let bmap = clone_blocks(f, &blocks);
+        let hc = bmap[&h];
+        // The copy's back edges continue into the original loop.
+        for &b in &blocks {
+            let c = bmap[&b];
+            let Some(ct) = f.terminator(c) else { continue };
+            for k in 0..num_edges(f, ct) {
+                if edge(f, ct, k).block == hc {
+                    edge_mut(f, ct, k).block = h;
+                }
+            }
+        }
+        // Enter the copy instead of the loop.
+        edge_mut(f, t, e).block = hc;
+        crate::run_pass("cfg_simplify", f, cx);
+        crate::run_pass("instcombine", f, cx);
+        crate::run_pass("dce", f, cx);
+        crate::run_pass("cfg_simplify", f, cx);
+        let cfg = Cfg::compute(f);
+        let dt = DomTree::compute(f, &cfg);
+        if !dt.is_reachable(h) {
+            return Some(true);
+        }
+    }
+    *f = backup;
+    Some(false)
+}

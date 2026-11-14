@@ -2547,3 +2547,47 @@ block9:
     let m = opt(src, OptLevel::O3, &runs);
     let _ = m;
 }
+
+#[test]
+fn loop_over_constant_str_chars_is_peeled_away() {
+    // for ch in "ab".chars() { if ch != input[i] { return 0 } } return 1,
+    // with a data-dependent step (UTF-8 width).
+    use forge_interp::Val;
+    let src = r#"
+data @tok local rodata align 1 = "ab"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = symbol_addr @tok
+  v2 = symbol_addr @tok+2
+  v3 = iconst.i64 0
+  jump block1(v1, v3)
+block1(v4: i64, v5: i64):
+  v6 = icmp eq v4, v2
+  brif v6, block5, block2
+block2:
+  v7 = load.i8 notrap v4
+  v8 = iconst.i8 128
+  v9 = icmp ult v7, v8
+  v10 = iconst.i64 1
+  v11 = iconst.i64 2
+  v12 = select v9, v10, v11
+  v13 = iadd v0, v5
+  v14 = load.i8 notrap v13
+  v15 = icmp ne v7, v14
+  brif v15, block4, block3
+block3:
+  v16 = iadd v4, v12
+  v17 = iadd v5, v10
+  jump block1(v16, v17)
+block4:
+  return v3
+block5:
+  v18 = iconst.i64 1
+  return v18
+}
+"#;
+    let m = passes(src, &["peel", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "@tok");
+    let _ = Val::i64(0);
+}

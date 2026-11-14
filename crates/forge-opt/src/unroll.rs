@@ -251,7 +251,7 @@ fn strip_nonnull(f: &Function, v: Value) -> Value {
 
 /// Whether a value defined in the loop is used outside it other than as a
 /// branch argument of a loop block's exit edge.
-fn loop_values_used_outside(f: &Function, blocks: &[Block], in_loop: &BitSet) -> bool {
+pub(crate) fn loop_values_used_outside(f: &Function, blocks: &[Block], in_loop: &BitSet) -> bool {
     let mut def = BitSet::new(f.values.len());
     for &b in blocks {
         for &p in f.block_params(b) {
