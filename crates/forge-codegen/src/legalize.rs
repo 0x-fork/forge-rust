@@ -139,6 +139,11 @@ impl Legalizer<'_> {
             self.new.create_block();
         }
         self.new.layout = old.layout.clone();
+        // The preferred emission order too: without it the backend emits
+        // the blocks in `layout` order with every edge block inline (blocks
+        // added below are not in it; they are emitted last, where `layout`
+        // has them).
+        self.new.emit_order = old.emit_order.clone();
         for (bi, bd) in old.blocks.iter().enumerate() {
             let b = Block::new(bi);
             self.new.blocks[bi].cold = bd.cold;
@@ -989,5 +994,39 @@ impl Legalizer<'_> {
         };
         self.set2(res, lo, hi);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rebuilt function keeps the block layout's emission order: without
+    /// it the backend emits every edge block inline and no chain.
+    #[test]
+    fn legalize_keeps_the_emission_order() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = uext.i128 v0
+  v3 = uext.i128 v1
+  v4 = imul v2, v3
+  v5 = trunc.i64 v4
+  brif v0, block1, block2
+block1:
+  return v5
+block2:
+  return v1
+}
+"#,
+        )
+        .unwrap();
+        let mut f = m.defined_funcs().next().unwrap().1.clone();
+        f.emit_order = vec![Block::new(0), Block::new(2), Block::new(1)];
+        let g = legalize_i128(&f, &m.decls, &mut LegalizeScratch::default()).unwrap().expect("the function uses i128");
+        assert!(g.values.iter().all(|v| v.ty != Type::I128));
+        assert_eq!(g.layout, f.layout);
+        assert_eq!(g.emit_order, f.emit_order);
     }
 }
