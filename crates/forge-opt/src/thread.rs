@@ -31,8 +31,78 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let a = branch_tail_dup(f);
     let b = eq_thread(f);
     let c = merge_range_checks(f) | bit_tests(f);
-    let d = fold_param_compares(f);
+    let d = fold_param_compares(f) | sink_ord_compares(f);
     jump_thread(f) | a | b | c | d
+}
+
+/// `icmp cc p, k` where `p` is a block param used only there and every
+/// incoming argument is a three-way comparison (an `Ordering`, see
+/// `instcombine::ord3`) or a constant: the compare moves to the incoming
+/// edges (an i8 param instead), where instcombine folds it to a compare of
+/// the operands. Lexicographic `cmp` chains (tuples, derived `Ord`) merge
+/// their `Ordering`s before testing them.
+pub fn sink_ord_compares(f: &mut Function) -> bool {
+    let entry = f.entry_block();
+    let mut changed = false;
+    let uses = use_counts(f);
+    for b in f.layout.clone() {
+        if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
+            continue;
+        }
+        let insts = f.block_insts(b).to_vec();
+        for &i in &insts {
+            let InstData::Icmp { cc, args: [x, y] } = *f.inst(i) else { continue };
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            let (p, cc, k) = match (iconst_of(f, x), iconst_of(f, y)) {
+                (None, Some((_, k))) => (x, cc, k),
+                (Some((_, k)), None) => (y, cc.swap(), k),
+                _ => continue,
+            };
+            let ValueDef::Param(pb, pi) = f.values[p.index()].def else { continue };
+            if pb != b || uses[p.index()] != 1 {
+                continue;
+            }
+            let inc = incoming_edges(f);
+            let edges = inc[b.index()].clone();
+            if edges.is_empty() {
+                continue;
+            }
+            let ok = edges.iter().all(|&(t, e)| {
+                let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
+                iconst_of(f, a).is_some() || crate::instcombine::ord3(f, a, 0).is_some()
+            });
+            if !ok {
+                continue;
+            }
+            let np = f.append_block_param(b, Type::I8);
+            let kty = f.value_type(p);
+            for &(t, e) in &edges {
+                let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
+                // The compare goes right before the predecessor's terminator.
+                let pblk = f.layout.iter().copied().find(|&bb| f.terminator(bb) == Some(t)).unwrap();
+                let (ki, kv) = make_const(f, kty, k).unwrap();
+                let (ci, cv) = make1(f, InstData::Icmp { cc, args: [a, kv] }, Type::I8);
+                let pos = f.blocks[pblk.index()].insts.len() - 1;
+                f.blocks[pblk.index()].insts.insert(pos, ki);
+                f.blocks[pblk.index()].insts.insert(pos + 1, ci);
+                append_edge_args(f, t, e as usize, &[cv]);
+            }
+            let r = f.first_result(i);
+            f.replace_uses(r, np);
+            f.blocks[b.index()].insts.retain(|&x| x != i);
+            // Drop the old param.
+            let inc = incoming_edges(f);
+            let n = f.block_params(b).len();
+            let keep: Vec<bool> = (0..n).map(|j| j != pi as usize).collect();
+            remove_block_params(f, b, &keep, &inc[b.index()]);
+            changed = true;
+            break;
+        }
+    }
+    if changed {
+        f.resolve_all_aliases();
+    }
+    changed
 }
 
 /// `icmp cc p, k` on a block param `p` whose every incoming argument decides

@@ -293,6 +293,15 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             if known_nonzero(c.f, cond) {
                 return Act::Rewrite(InstData::Jump { dest: then_dest });
             }
+            // brif on an Ordering: x != y.
+            if let Some((x, y, _, vals)) = ord3(c.f, cond, 0)
+                && vals[1] == 0
+                && vals[0] != 0
+                && vals[2] != 0
+            {
+                let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8);
+                return Act::Rewrite(InstData::Brif { cond: ne, then_dest, else_dest });
+            }
             match c.def(cond) {
                 Some(InstData::Icmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) if c.ic(y) == Some(0) => {
                     let (t, e) = if cc == IntCC::Ne { (then_dest, else_dest) } else { (else_dest, then_dest) };
@@ -1149,6 +1158,73 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
     Act::Keep
 }
 
+/// `v` is a three-way comparison `(x > y) - (x < y)` (an `Ordering`),
+/// possibly extended or truncated: returns `x`, `y`, whether the compares
+/// are signed, and `v`'s bits for Less, Equal, Greater.
+pub(crate) fn ord3(f: &Function, v: Value, depth: u32) -> Option<(Value, Value, bool, [u128; 3])> {
+    let v = f.resolve(v);
+    let d = f.value_inst_data(v)?;
+    match *d {
+        InstData::Unary { op: op @ (UnaryOp::Sext | UnaryOp::Uext | UnaryOp::Trunc), ty, arg } if depth < 4 => {
+            let from = f.value_type(arg);
+            let (x, y, s, vals) = ord3(f, arg, depth + 1)?;
+            let m = |k: u128| fold::unary(op, from, ty, k);
+            Some((x, y, s, [m(vals[0])?, m(vals[1])?, m(vals[2])?]))
+        }
+        InstData::Binary { op: BinaryOp::Isub, args: [p, q] } => {
+            let ty = f.value_type(v);
+            if !ty.is_int() {
+                return None;
+            }
+            // Each side: icmp (possibly zero-extended).
+            let cmp = |w: Value| -> Option<(IntCC, Value, Value)> {
+                let w = f.resolve(w);
+                match *f.value_inst_data(w)? {
+                    InstData::Icmp { cc, args: [a, b] } => Some((cc, f.resolve(a), f.resolve(b))),
+                    InstData::Unary { op: UnaryOp::Uext, arg, .. } => match *f.value_inst_data(f.resolve(arg))? {
+                        InstData::Icmp { cc, args: [a, b] } => Some((cc, f.resolve(a), f.resolve(b))),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let (c1, a1, b1) = cmp(p)?;
+            let (mut c2, a2, b2) = cmp(q)?;
+            if (a2, b2) == (b1, a1) {
+                c2 = c2.swap();
+            } else if (a2, b2) != (a1, b1) {
+                return None;
+            }
+            let k = |x: i64| mask(ty, x as i128 as u128);
+            match (c1, c2) {
+                (IntCC::Sgt, IntCC::Slt) | (IntCC::Ugt, IntCC::Ult) => Some((a1, b1, c1.is_signed(), [k(-1), k(0), k(1)])),
+                (IntCC::Slt, IntCC::Sgt) | (IntCC::Ult, IntCC::Ugt) => Some((a1, b1, c1.is_signed(), [k(1), k(0), k(-1)])),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `icmp cc t, k` for a three-way comparison `t` (see [`ord3`]): a
+/// constant, or the compare of its operands.
+fn ord_cmp(f: &Function, t: Value, cc: IntCC, k: u128, ty: Type) -> Option<Result<bool, InstData>> {
+    let (x, y, signed, vals) = ord3(f, t, 0)?;
+    let r = vals.map(|v| fold::icmp(cc, ty, v, k));
+    let s = signed;
+    let new_cc = match r {
+        [a, b, d] if a == b && b == d => return Some(Ok(a)),
+        [true, false, false] => if s { IntCC::Slt } else { IntCC::Ult },
+        [false, false, true] => if s { IntCC::Sgt } else { IntCC::Ugt },
+        [true, true, false] => if s { IntCC::Sle } else { IntCC::Ule },
+        [false, true, true] => if s { IntCC::Sge } else { IntCC::Uge },
+        [false, true, false] => IntCC::Eq,
+        [true, false, true] => IntCC::Ne,
+        _ => return None,
+    };
+    Some(Err(InstData::Icmp { cc: new_cc, args: [x, y] }))
+}
+
 fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let ty = c.ty(a);
     let ca = c.ic(a);
@@ -1156,6 +1232,37 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let res = |c: &mut Cx, x: bool| c.konst(Type::I8, x as u128).map_or(Act::Keep, Act::Replace);
     if let (Some(x), Some(y)) = (ca, cb) {
         return res(c, fold::icmp(cc, ty, x, y));
+    }
+    // A three-way comparison against a constant: compare the operands; a
+    // select between such values (or constants): compare each arm.
+    for (t, k, cc2) in [(a, cb, cc), (b, ca, cc.swap())] {
+        let Some(k) = k else { continue };
+        if let Some(r) = ord_cmp(c.f, t, cc2, k, ty) {
+            return match r {
+                Ok(x) => res(c, x),
+                Err(d) => Act::Rewrite(d),
+            };
+        }
+        let Some(&InstData::Select { cond, args: [p, q] }) = c.f.value_inst_data(c.f.resolve(t)) else { continue };
+        let (rp, rq) = (ord_cmp(c.f, p, cc2, k, ty), ord_cmp(c.f, q, cc2, k, ty));
+        let arm = |c: &mut Cx, v: Value, r: Option<Result<bool, InstData>>| -> Option<Value> {
+            match r {
+                Some(Ok(x)) => c.konst(Type::I8, x as u128),
+                Some(Err(d)) => Some(c.ins(d, Type::I8)),
+                None => {
+                    let x = c.ic(v)?;
+                    c.konst(Type::I8, fold::icmp(cc2, ty, x, k) as u128)
+                }
+            }
+        };
+        if rp.is_none() && rq.is_none() {
+            continue;
+        }
+        if (rp.is_none() && c.ic(p).is_none()) || (rq.is_none() && c.ic(q).is_none()) {
+            continue;
+        }
+        let (Some(ip), Some(iq)) = (arm(c, p, rp), arm(c, q, rq)) else { continue };
+        return Act::Rewrite(InstData::Select { cond, args: [ip, iq] });
     }
     if a == b {
         return res(c, matches!(cc, IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge));

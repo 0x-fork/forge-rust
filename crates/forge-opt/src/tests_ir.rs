@@ -2908,3 +2908,39 @@ block0(v0: i64, v1: f64, v2: f64):
     assert!(s1 < l && l < s2 && s2 < s3, "{t}");
     let _ = Val::u64(0);
 }
+
+#[test]
+fn ordering_compares_fold_to_operand_compares() {
+    // (a, b) < (c, d): cmp chains merge their Orderings, then test Less.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64, i32, i32) -> i8 export {
+block0(v0: i64, v1: i64, v2: i32, v3: i32):
+  v4 = icmp ugt v0, v1
+  v5 = icmp ult v0, v1
+  v6 = isub v4, v5
+  brif v6, block2(v6), block1
+block1:
+  v9 = icmp sgt v2, v3
+  v10 = icmp slt v2, v3
+  v11 = isub v9, v10
+  jump block2(v11)
+block2(v12: i8):
+  v13 = iconst.i8 255
+  v14 = icmp eq v12, v13
+  v15 = iconst.i8 254
+  v16 = icmp eq v12, v15
+  v17 = bor v14, v16
+  return v17
+}
+"#;
+    let mut runs = Vec::new();
+    for (a, b) in [(1u64, 2u64), (2, 1), (5, 5)] {
+        for (c, d) in [(-1i32, 3i32), (3, -1), (7, 7)] {
+            runs.push(("f", vec![Val::u64(a), Val::u64(b), Val::new(forge_ir::Type::I32, c as u32 as u128), Val::new(forge_ir::Type::I32, d as u32 as u128)]));
+        }
+    }
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "isub");
+}
