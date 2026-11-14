@@ -102,6 +102,8 @@ struct Emitter<'a> {
     /// Offsets of the labels bound so far (NONE otherwise).
     bound: Vec<u32>,
     scratch_busy: bool,
+    /// xmm15 holds the scratch value of a parallel move of floats.
+    xscratch_busy: bool,
     rsp_bias: i32,
     num_insts: u32,
     darwin: bool,
@@ -174,6 +176,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         slot_off: &slot_off,
         bound: vec![NONE; lc.num_mblock_ids as usize],
         scratch_busy: false,
+        xscratch_busy: false,
         rsp_bias: 0,
         num_insts: 0,
         darwin,
@@ -516,6 +519,7 @@ fn emit_body(
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         for i in mb.start..mb.end {
             em.scratch_busy = false;
+            em.xscratch_busy = false;
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
             }
@@ -876,16 +880,26 @@ impl Emitter<'_> {
     // ------------------------------------------------------------ edits
 
     fn emit_edit(&mut self, from: Loc, to: Loc, class: RegClass) -> R<()> {
+        // The scratch location of a parallel move: r11, or xmm15 for floats
+        // (a cycle of loop-carried floats then costs a `movaps` on the
+        // back edge, not a trip through a general register and back).
+        // 128-bit cycles go through a spill slot, never the scratch.
+        let fscratch = class == RegClass::Float;
+        let scratch = if fscratch { XMM15 } else { R11 };
         let reg_of = |l: Loc| match l {
             Loc::Reg(p) => Some(p),
-            Loc::Scratch => Some(R11),
+            Loc::Scratch => Some(scratch),
             _ => None,
         };
         if from == Loc::Scratch {
-            self.scratch_busy = false;
+            if fscratch {
+                self.xscratch_busy = false;
+            } else {
+                self.scratch_busy = false;
+            }
         }
         if let Loc::Remat(v) = from {
-            return self.remat(v, to);
+            return self.remat(v, to, scratch);
         }
         match (reg_of(from), reg_of(to)) {
             (Some(a), Some(b)) => {
@@ -922,7 +936,16 @@ impl Emitter<'_> {
             (None, None) => {
                 let (Loc::Stack(s), Loc::Stack(d)) = (from, to) else { return err("bad edit") };
                 let (ms, md) = (self.spill(s), self.spill(d));
-                if class == RegClass::Vector {
+                if self.xscratch_busy {
+                    // xmm15 is taken, so r11 is free (one scratch value at a time).
+                    for half in 0..if class == RegClass::Vector { 2 } else { 1 } {
+                        let (mut a, mut b) = (ms, md);
+                        a.disp += 8 * half;
+                        b.disp += 8 * half;
+                        self.load64(R11H, a);
+                        self.store64(R11H, b);
+                    }
+                } else if class == RegClass::Vector {
                     self.sse_m(sse::MOVUPS, X15, ms);
                     self.sse_m(sse::MOVUPS_ST, X15, md);
                 } else {
@@ -933,7 +956,11 @@ impl Emitter<'_> {
             }
         }
         if to == Loc::Scratch {
-            self.scratch_busy = true;
+            if fscratch {
+                self.xscratch_busy = true;
+            } else {
+                self.scratch_busy = true;
+            }
         }
         Ok(())
     }
@@ -951,14 +978,18 @@ impl Emitter<'_> {
     }
 
     /// Recomputes the rematerializable vreg `v` into `to` (flags untouched).
-    fn remat(&mut self, v: u32, to: Loc) -> R<()> {
+    fn remat(&mut self, v: u32, to: Loc, scratch: PReg) -> R<()> {
         let di = self.remat_def[v as usize];
         if di == NONE {
             return err("rematerialization of a non-constant");
         }
         let to = if to == Loc::Scratch {
-            self.scratch_busy = true;
-            Loc::Reg(R11)
+            if scratch == XMM15 {
+                self.xscratch_busy = true;
+            } else {
+                self.scratch_busy = true;
+            }
+            Loc::Reg(scratch)
         } else {
             to
         };
@@ -984,6 +1015,13 @@ impl Emitter<'_> {
                 self.store_imm64(m, bits);
             }
             (MInst::VConst { bits, .. }, Loc::Reg(p)) => self.vconst(hw(p), bits),
+            (MInst::VConst { bits, .. }, Loc::Stack(s)) if self.xscratch_busy => {
+                let m = self.spill(s);
+                let mut hi = m;
+                hi.disp += 8;
+                self.store_imm64(m, bits[0]);
+                self.store_imm64(hi, bits[1]);
+            }
             (MInst::VConst { bits, .. }, Loc::Stack(s)) => {
                 self.vconst(X15, bits);
                 let m = self.spill(s);
@@ -1940,6 +1978,7 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         slot_off: &[],
         bound: vec![NONE; 4],
         scratch_busy: false,
+        xscratch_busy: false,
         rsp_bias: 0,
         num_insts: 0,
         darwin: true,
