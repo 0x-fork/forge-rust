@@ -440,39 +440,67 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         let ready: VecDeque<FuncId> = todo.iter().copied().filter(|f| deps[f.index()] == 0).collect();
         let sched = Mutex::new(Sched { ready, deps, remaining: todo.len(), aborted: false });
         let cv = Condvar::new();
+        /// Functions a worker takes from the queue at once, at most.
+        const MAX_BATCH: usize = 8;
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
+                    // One critical section per batch: the lock taken to
+                    // record the functions just finished is kept to take
+                    // the next ones. A batch is this worker's share of a
+                    // long queue (the leaves, at the start), one function
+                    // when the queue is short.
+                    let mut batch: Vec<FuncId> = Vec::with_capacity(MAX_BATCH);
+                    let mut g = sched.lock().unwrap();
                     loop {
-                        let f = {
-                            let mut g = sched.lock().unwrap();
-                            loop {
-                                if g.aborted {
-                                    break None;
-                                }
-                                if let Some(f) = g.ready.pop_front() {
-                                    break Some(f);
-                                }
-                                if g.remaining == 0 {
-                                    break None;
-                                }
-                                g = cv.wait(g).unwrap();
+                        let found = loop {
+                            if g.aborted {
+                                break false;
                             }
+                            if !g.ready.is_empty() {
+                                let n = (g.ready.len() / threads).clamp(1, MAX_BATCH);
+                                batch.extend(g.ready.drain(..n));
+                                break true;
+                            }
+                            if g.remaining == 0 {
+                                break false;
+                            }
+                            g = cv.wait(g).unwrap();
                         };
-                        let Some(f) = f else { break };
+                        drop(g);
+                        if !found {
+                            break;
+                        }
                         {
                             let _abort = AbortOnPanic(&sched, &cv);
-                            process(f);
-                        }
-                        let mut g = sched.lock().unwrap();
-                        g.remaining -= 1;
-                        for &c in &rdeps[f.index()] {
-                            g.deps[c.index()] -= 1;
-                            if g.deps[c.index()] == 0 {
-                                g.ready.push_back(c);
+                            for &f in &batch {
+                                process(f);
                             }
                         }
-                        cv.notify_all();
+                        g = sched.lock().unwrap();
+                        g.remaining -= batch.len();
+                        let mut released = 0usize;
+                        for f in batch.drain(..) {
+                            for &c in &rdeps[f.index()] {
+                                g.deps[c.index()] -= 1;
+                                if g.deps[c.index()] == 0 {
+                                    g.ready.push_back(c);
+                                    released += 1;
+                                }
+                            }
+                        }
+                        // A worker waits only when the queue is empty, and
+                        // this one takes a function itself next: wake one
+                        // waiter per other function released, not all of
+                        // them for each function finished. Everyone at the
+                        // end.
+                        if g.remaining == 0 {
+                            cv.notify_all();
+                        } else {
+                            for _ in 1..released {
+                                cv.notify_one();
+                            }
+                        }
                     }
                 });
             }

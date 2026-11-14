@@ -137,7 +137,8 @@ pub fn reverse_postorder(f: &Function, cfg: &Cfg) -> Vec<Block> {
     let mut visited = BitSet::new(f.blocks.len());
     let mut post = Vec::with_capacity(f.layout.len());
     // Iterative DFS: (block, next successor index)
-    let mut stack: Vec<(Block, usize)> = vec![(entry, 0)];
+    let mut stack: Vec<(Block, usize)> = Vec::with_capacity(f.layout.len().min(32));
+    stack.push((entry, 0));
     visited.insert(entry.index());
     while let Some(&mut (b, ref mut i)) = stack.last_mut() {
         let succs = cfg.succs(b);

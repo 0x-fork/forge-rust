@@ -270,9 +270,12 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let has_exposed = alias.as_ref().is_some_and(|a| a.has_exposed());
     let mut slot_writes: Vec<SlotWrites> = Vec::new();
 
+    // Sized for a quarter of the instructions at once, instead of growing
+    // (and rehashing) through every power of two up to there.
+    let live: usize = f.layout.iter().map(|&b| f.blocks[b.index()].insts.len()).sum();
     let mut st = State {
         dt: &dt,
-        pure: FxHashMap::default(),
+        pure: FxHashMap::with_capacity_and_hasher((live / 4).min(224), Default::default()),
         facts: FxHashMap::default(),
         rel: FxHashMap::default(),
         upper: FxHashMap::default(),
@@ -330,6 +333,8 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                         let single = npreds[b.index()] == 1 && cfg.preds(b) == [p];
                         let inherit = single || region_clean(&cfg, &dt, b, &clobbers, &mut clean, 0);
                         if inherit {
+                            // Room for the block's own facts.
+                            mem.reserve(pmem.len() + 4);
                             mem.extend_from_slice(pmem);
                         } else if let Some(alias) = &alias
                             && has_exposed
@@ -821,6 +826,8 @@ fn process_block(
     let mut replaced = false;
     let mut insts = std::mem::take(&mut f.blocks[b.index()].insts);
     out.clear();
+    // `out` is the buffer of an earlier block: grow it once.
+    out.reserve(insts.len());
     for k in 0..insts.len() {
         let inst = insts[k];
         if replaced_before || replaced {

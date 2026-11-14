@@ -99,6 +99,8 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
     for &b in order {
         let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
         out.clear();
+        // `out` is the buffer of an earlier block: grow it once.
+        out.reserve(old.len());
         for k in 0..old.len() {
             let inst = old[k];
             if replaced {

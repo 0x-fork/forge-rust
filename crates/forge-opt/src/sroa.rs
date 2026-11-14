@@ -621,12 +621,14 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
                 log.push((v, cur[v as usize]));
                 cur[v as usize] = p;
             }
-            let old = std::mem::take(&mut f.blocks[b.index()].insts);
+            // The block gets `out`, and its old list is the next `out`.
+            let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
             out.clear();
+            out.reserve(old.len() + if b == entry { entry_prefix.len() } else { 0 });
             if b == entry {
                 out.extend(entry_prefix.drain(..));
             }
-            for i in old {
+            for &i in &old {
                 let ai = acc_of[i.index()];
                 if ai == u32::MAX {
                     // Loads replaced earlier in this walk dominate their uses.
@@ -708,7 +710,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
                     f.replace_uses(r, x);
                 }
             }
-            f.blocks[b.index()].insts = std::mem::take(&mut out);
+            old.clear();
+            f.blocks[b.index()].insts = std::mem::replace(&mut out, old);
             stack.push(Frame { block: b, child: 0, mark });
         }
         let Some(top) = stack.last_mut() else { break };
