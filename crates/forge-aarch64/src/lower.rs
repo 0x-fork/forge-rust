@@ -573,6 +573,15 @@ impl<'a> Lower<'a> {
             self.emit(MInst::LoadConst { sz: size_of(ty), rd: r, value: c });
             return r;
         }
+        // A slot address is one `add x, sp, #off`: recomputed at each use
+        // (usually straight into an argument register) instead of living
+        // in a callee-saved register or a spill slot across calls.
+        if let Some(&InstData::StackAddr { slot, offset }) = self.f.value_inst_data(v) {
+            self.consume(v);
+            let r = self.new_int();
+            self.emit(MInst::StackAddr { rd: r, slot: slot.0, off: offset as i64 });
+            return r;
+        }
         self.vreg(v)
     }
 

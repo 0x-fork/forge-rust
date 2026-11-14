@@ -424,7 +424,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     ec.remat_def.clear();
     ec.remat_def.resize(nv, NONE);
     for (i, mi) in lc.insts.iter().enumerate() {
-        if let MInst::LoadConst { rd, .. } | MInst::FpuLoadConst { rd, .. } | MInst::VecLoadConst { rd, .. } = *mi
+        if let MInst::LoadConst { rd, .. } | MInst::FpuLoadConst { rd, .. } | MInst::VecLoadConst { rd, .. } | MInst::StackAddr { rd, .. } = *mi
             && let Some(v) = rd.as_vreg()
         {
             ra.remat[v.index()] = true;
@@ -1110,6 +1110,20 @@ impl Emitter<'_> {
                         }
                     }
                     _ => return err(format!("internal: vector constant rematerialized into {to:?}")),
+                }
+                return Ok(());
+            }
+            MInst::StackAddr { slot, off, .. } => {
+                let o = self.slot_off[slot as usize] as i64 + off;
+                match to {
+                    Loc::Reg(p) if !is_fpr(p) => self.add_imm(hw(p), 31, o),
+                    Loc::Scratch => self.add_imm(16, 31, o),
+                    Loc::Stack(s) => {
+                        self.add_imm(17, 31, o);
+                        let off = self.spill_off(s);
+                        self.store(StoreOp::X64, 17, 31, off)?;
+                    }
+                    _ => return err(format!("internal: slot address rematerialized into {to:?}")),
                 }
                 return Ok(());
             }
