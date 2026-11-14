@@ -2973,3 +2973,198 @@ block0(v0: i32):
     let m = opt(src, OptLevel::O2, &runs);
     assert_not(&text(&m, "f"), "i128");
 }
+
+#[test]
+fn partial_inlining_keeps_the_slow_side_out_of_line() {
+    // g's fast side (x < 128) is inlined; the big side stays a call of g.
+    use forge_interp::Val;
+    let src = r#"
+func @g(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 128
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block1:
+  v3 = iconst.i64 7
+  v4 = iadd v0, v3
+  return v4
+block2:
+  v100 = iconst.i64 3
+  v200 = iconst.i64 5
+  v101 = imul v100, v0
+  v201 = iadd v101, v200
+  v102 = imul v101, v0
+  v202 = iadd v102, v201
+  v103 = imul v102, v0
+  v203 = iadd v103, v202
+  v104 = imul v103, v0
+  v204 = iadd v104, v203
+  v105 = imul v104, v0
+  v205 = iadd v105, v204
+  v106 = imul v105, v0
+  v206 = iadd v106, v205
+  v107 = imul v106, v0
+  v207 = iadd v107, v206
+  v108 = imul v107, v0
+  v208 = iadd v108, v207
+  v109 = imul v108, v0
+  v209 = iadd v109, v208
+  v110 = imul v109, v0
+  v210 = iadd v110, v209
+  v111 = imul v110, v0
+  v211 = iadd v111, v210
+  v112 = imul v111, v0
+  v212 = iadd v112, v211
+  v113 = imul v112, v0
+  v213 = iadd v113, v212
+  v114 = imul v113, v0
+  v214 = iadd v114, v213
+  v115 = imul v114, v0
+  v215 = iadd v115, v214
+  v116 = imul v115, v0
+  v216 = iadd v116, v215
+  v117 = imul v116, v0
+  v217 = iadd v117, v216
+  v118 = imul v117, v0
+  v218 = iadd v118, v217
+  v119 = imul v118, v0
+  v219 = iadd v119, v218
+  v120 = imul v119, v0
+  v220 = iadd v120, v219
+  v121 = imul v120, v0
+  v221 = iadd v121, v220
+  v122 = imul v121, v0
+  v222 = iadd v122, v221
+  v123 = imul v122, v0
+  v223 = iadd v123, v222
+  v124 = imul v123, v0
+  v224 = iadd v124, v223
+  v125 = imul v124, v0
+  v225 = iadd v125, v224
+  v126 = imul v125, v0
+  v226 = iadd v126, v225
+  v127 = imul v126, v0
+  v227 = iadd v127, v226
+  v128 = imul v127, v0
+  v228 = iadd v128, v227
+  v129 = imul v128, v0
+  v229 = iadd v129, v228
+  v130 = imul v129, v0
+  v230 = iadd v130, v229
+  v131 = imul v130, v0
+  v231 = iadd v131, v230
+  v132 = imul v131, v0
+  v232 = iadd v132, v231
+  v133 = imul v132, v0
+  v233 = iadd v133, v232
+  v134 = imul v133, v0
+  v234 = iadd v134, v233
+  v135 = imul v134, v0
+  v235 = iadd v135, v234
+  v136 = imul v135, v0
+  v236 = iadd v136, v235
+  v137 = imul v136, v0
+  v237 = iadd v137, v236
+  v138 = imul v137, v0
+  v238 = iadd v138, v237
+  v139 = imul v138, v0
+  v239 = iadd v139, v238
+  v140 = imul v139, v0
+  v240 = iadd v140, v239
+  v141 = imul v140, v0
+  v241 = iadd v141, v240
+  v142 = imul v141, v0
+  v242 = iadd v142, v241
+  v143 = imul v142, v0
+  v243 = iadd v143, v242
+  v144 = imul v143, v0
+  v244 = iadd v144, v243
+  v145 = imul v144, v0
+  v245 = iadd v145, v244
+  v146 = imul v145, v0
+  v246 = iadd v146, v245
+  v147 = imul v146, v0
+  v247 = iadd v147, v246
+  v148 = imul v147, v0
+  v248 = iadd v148, v247
+  v149 = imul v148, v0
+  v249 = iadd v149, v248
+  v150 = imul v149, v0
+  v250 = iadd v150, v249
+  v151 = imul v150, v0
+  v251 = iadd v151, v250
+  v152 = imul v151, v0
+  v252 = iadd v152, v251
+  v153 = imul v152, v0
+  v253 = iadd v153, v252
+  v154 = imul v153, v0
+  v254 = iadd v154, v253
+  v155 = imul v154, v0
+  v255 = iadd v155, v254
+  v156 = imul v155, v0
+  v256 = iadd v156, v255
+  v157 = imul v156, v0
+  v257 = iadd v157, v256
+  v158 = imul v157, v0
+  v258 = iadd v158, v257
+  v159 = imul v158, v0
+  v259 = iadd v159, v258
+  v160 = imul v159, v0
+  v260 = iadd v160, v259
+  v161 = imul v160, v0
+  v261 = iadd v161, v260
+  v162 = imul v161, v0
+  v262 = iadd v162, v261
+  v163 = imul v162, v0
+  v263 = iadd v163, v262
+  v164 = imul v163, v0
+  v264 = iadd v164, v263
+  v165 = imul v164, v0
+  v265 = iadd v165, v264
+  v166 = imul v165, v0
+  v266 = iadd v166, v265
+  v167 = imul v166, v0
+  v267 = iadd v167, v266
+  v168 = imul v167, v0
+  v268 = iadd v168, v267
+  v169 = imul v168, v0
+  v269 = iadd v169, v268
+  v170 = imul v169, v0
+  v270 = iadd v170, v269
+  v171 = imul v170, v0
+  v271 = iadd v171, v270
+  v172 = imul v171, v0
+  v272 = iadd v172, v271
+  v173 = imul v172, v0
+  v273 = iadd v173, v272
+  v174 = imul v173, v0
+  v274 = iadd v174, v273
+  v175 = imul v174, v0
+  v275 = iadd v175, v274
+  v176 = imul v175, v0
+  v276 = iadd v176, v275
+  v177 = imul v176, v0
+  v277 = iadd v177, v276
+  v178 = imul v177, v0
+  v278 = iadd v178, v277
+  v179 = imul v178, v0
+  v279 = iadd v179, v278
+  return v279
+}
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = call @g(v0)
+  v3 = call @g(v1)
+  v4 = iadd v2, v3
+  return v4
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = [(1u64, 2u64), (127, 128), (300, 5), (1000, 2000)]
+        .iter()
+        .map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)]))
+        .collect();
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "f");
+    assert_has(&t, "call @g");
+    assert_has(&t, "icmp ult");
+}

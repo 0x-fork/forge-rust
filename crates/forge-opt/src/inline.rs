@@ -56,6 +56,61 @@ struct ModInfo {
 struct Done {
     body: Function,
     cost: usize,
+    /// Partial inlining plan (see [`partial_plan`]).
+    partial: Option<Partial>,
+}
+
+/// Inline only the entry block and the cheap side of its branch; the other
+/// side (`slow`, entered only from the entry, with its dominated blocks in
+/// `region`) becomes a call of the function itself.
+struct Partial {
+    slow: Block,
+    region: Vec<bool>,
+    fast_cost: usize,
+}
+
+/// A partial plan for `f`: its entry block has no side effects (it runs
+/// again in the out-of-line call) and ends in a branch one side of which
+/// dominates most of the function (`<char as Pattern>::is_contained_in`:
+/// `if c < 128 { memchr } else { two-way search }`).
+fn partial_plan(f: &Function, cost: usize) -> Option<Partial> {
+    let entry = f.entry_block()?;
+    let insts = f.block_insts(entry);
+    let (&term, body) = insts.split_last()?;
+    if !body.iter().all(|&i| f.inst(i).is_pure() || matches!(f.inst(i), InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE))) {
+        return None;
+    }
+    let InstData::Brif { then_dest, else_dest, .. } = *f.inst(term) else { return None };
+    if then_dest.block == else_dest.block {
+        return None;
+    }
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let mut best: Option<Partial> = None;
+    for s in [then_dest.block, else_dest.block] {
+        if s == entry || cfg.preds(s) != [entry] {
+            continue;
+        }
+        let mut region = vec![false; f.blocks.len()];
+        let mut stack = vec![s];
+        let mut rcost = 0usize;
+        while let Some(x) = stack.pop() {
+            region[x.index()] = true;
+            for &i in f.block_insts(x) {
+                rcost += match f.inst(i) {
+                    InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } => 0,
+                    InstData::Call { args, .. } => 2 + f.list(*args).len() / 2,
+                    _ => 1,
+                };
+            }
+            stack.extend(dt.children[x.index()].iter().copied());
+        }
+        let fast = cost.saturating_sub(rcost) + 4 + f.block_params(entry).len() / 2;
+        if rcost >= 3 * fast && best.as_ref().is_none_or(|b| fast < b.fast_cost) {
+            best = Some(Partial { slow: s, region, fast_cost: fast });
+        }
+    }
+    best
 }
 
 fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
@@ -229,7 +284,8 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         let _ = inlined;
         run_passes(crate::pipeline_early(level), &mut body, &cx);
         let cost = inline_cost(&body);
-        let _ = done[fid.index()].set(Done { body, cost });
+        let partial = if level >= OptLevel::O2 { partial_plan(&body, cost) } else { None };
+        let _ = done[fid.index()].set(Done { body, cost, partial });
     };
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
@@ -372,7 +428,7 @@ fn should_inline(
     cold_site: bool,
     loop_depth: u32,
     nconst_args: usize,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     if callee == caller || info.head.contains(callee.index()) || info.scc[callee.index()] == info.scc[caller.index()] {
         return None;
     }
@@ -385,7 +441,7 @@ fn should_inline(
         return None;
     }
     if d.inline == InlineHint::Always {
-        return Some(cd.cost);
+        return Some((cd.cost, false));
     }
     if cold_site || d.cold || d.noreturn {
         return None;
@@ -414,7 +470,15 @@ fn should_inline(
         threshold += threshold / 2;
     }
     threshold += 4 * nconst_args;
-    (cd.cost <= threshold).then_some(cd.cost)
+    if cd.cost <= threshold {
+        return Some((cd.cost, false));
+    }
+    // Partial inlining: the fast side only (never for the function itself:
+    // its out-of-line call is the slow side).
+    match &cd.partial {
+        Some(p) if p.fast_cost <= threshold => Some((p.fast_cost, true)),
+        _ => None,
+    }
 }
 
 /// Inlines the profitable direct calls of `f`. Returns true if anything was inlined.
@@ -455,18 +519,20 @@ fn inline_into(
             if let InstData::Call { callee, args } = *f.inst(i) {
                 let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
-                if let Some(cost) = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst) {
+                if let Some((cost, partial)) = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst) {
                     let always = decls.func(callee).inline == InlineHint::Always;
                     if size + cost <= max_size || (always && size + cost <= 200_000) {
-                        pick = Some((pos, i, callee, cost));
+                        pick = Some((pos, i, callee, cost, partial));
                         break;
                     }
                 }
             }
         }
-        let Some((pos, call, callee, cost)) = pick else { continue };
-        let body = &done[callee.index()].get().unwrap().body;
-        let (mut blocks, cont) = inline_call(f, b, pos, call, body);
+        let Some((pos, call, callee, cost, partial)) = pick else { continue };
+        let dn = done[callee.index()].get().unwrap();
+        let body = &dn.body;
+        let slow = if partial { dn.partial.as_ref().map(|p| (p, callee)) } else { None };
+        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow);
         size += cost;
         count += 1;
         let d = depth.get(b.index()).copied().unwrap_or(0);
@@ -506,7 +572,19 @@ fn inline_into(
 /// Inlines `callee` at `call` (the `pos`-th instruction of `b`). Returns the
 /// cloned blocks (in callee layout order) and the continuation block.
 pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &Function) -> (SmallVec<[Block; 4]>, Block) {
+    inline_call_ex(f, b, pos, call, callee, None)
+}
+
+fn inline_call_ex(
+    f: &mut Function,
+    b: Block,
+    pos: usize,
+    call: Inst,
+    callee: &Function,
+    partial: Option<(&Partial, FuncId)>,
+) -> (SmallVec<[Block; 4]>, Block) {
     let InstData::Call { args, .. } = *f.inst(call) else { unreachable!() };
+    let skip = |cb: Block| partial.is_some_and(|(p, _)| p.region[cb.index()]);
     let args: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
     let cold = f.blocks[b.index()].cold;
 
@@ -529,10 +607,33 @@ pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &
     let mut bmap = vec![Block::INVALID; callee.blocks.len()];
     let mut blocks: SmallVec<[Block; 4]> = SmallVec::new();
     for &cb in &callee.layout {
+        if skip(cb) {
+            continue;
+        }
         let nb = f.create_block();
         f.blocks[nb.index()].cold = cold || callee.blocks[cb.index()].cold;
         bmap[cb.index()] = nb;
         blocks.push(nb);
+    }
+    // Partial: the slow side calls the function itself.
+    if let Some((p, fid)) = partial {
+        let sb = f.create_block();
+        f.blocks[sb.index()].cold = cold;
+        // Same params as the slow side's first block (the entry's edge
+        // still passes them; unused).
+        for &q in callee.block_params(p.slow) {
+            f.append_block_param(sb, callee.value_type(q));
+        }
+        let la = f.make_list(&args);
+        let tys: SmallVec<[Type; 2]> = callee.sig.returns.iter().map(|a| a.ty).collect();
+        let ci = f.make_inst(InstData::Call { callee: fid, args: la }, &tys);
+        f.append_inst(sb, ci);
+        let rs: SmallVec<[Value; 2]> = f.inst_results(ci).collect();
+        let jc = f.block_call(cont, &rs);
+        let j = f.make_inst(InstData::Jump { dest: jc }, &[]);
+        f.append_inst(sb, j);
+        bmap[p.slow.index()] = sb;
+        blocks.push(sb);
     }
     let mut vmap = vec![Value::INVALID; callee.values.len()];
     let centry = callee.layout[0];
@@ -540,6 +641,9 @@ pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &
         vmap[p.index()] = a;
     }
     for &cb in &callee.layout[1..] {
+        if skip(cb) {
+            continue;
+        }
         for &p in callee.block_params(cb) {
             vmap[p.index()] = f.append_block_param(bmap[cb.index()], callee.value_type(p));
         }
@@ -549,6 +653,9 @@ pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &
     // Pass 1: create instructions and map results.
     let mut pairs: Vec<(Inst, Inst)> = Vec::with_capacity(callee.insts.len());
     for &cb in &callee.layout {
+        if skip(cb) {
+            continue;
+        }
         let nb = bmap[cb.index()];
         for &ci in callee.block_insts(cb) {
             let tys: SmallVec<[Type; 2]> = callee.inst_results(ci).map(|v| callee.value_type(v)).collect();
