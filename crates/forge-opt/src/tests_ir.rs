@@ -1931,6 +1931,71 @@ fn str_eq_memcmp_is_expanded() {
 }
 
 #[test]
+fn any_over_constant_str_table_is_unrolled() {
+    // `["ab", "xyz", "q"].iter().any(|p| s.starts_with(p))`: a pointer loop
+    // over a rodata table with an early exit. Unrolled, every entry's
+    // pointer and length are constants and the memcmps become loads.
+    use forge_interp::Val;
+    let src = r#"
+data @a local rodata align 1 = "ab"
+data @b local rodata align 1 = "xyz"
+data @c local rodata align 1 = "q"
+data @tab local rodata align 8 = "\00\00\00\00\00\00\00\00\02\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\03\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00" reloc 0 @a reloc 16 @b reloc 32 @c
+data @s1 local rodata align 1 = "xyzw"
+data @s2 local rodata align 1 = "xyw!"
+decl @memcmp(i64, i64, i64) -> i32 import
+func @f(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v20 = symbol_addr @s1
+  v21 = symbol_addr @s2
+  v22 = iconst.i64 0
+  v23 = icmp eq v0, v22
+  v2 = select v23, v20, v21
+  v3 = symbol_addr @tab
+  v4 = iconst.i64 16
+  v5 = symbol_addr @tab+48
+  jump block1(v3)
+block1(v6: i64):
+  v7 = nonnull.i64 v6
+  v8 = icmp eq v5, v7
+  brif v8, block2, block3
+block2:
+  v9 = iconst.i8 0
+  return v9
+block3:
+  v10 = iadd v4, v7
+  v11 = load.i64 notrap v6
+  v12 = load.i64 notrap v6+8
+  v13 = nonnull.i64 v11
+  v14 = icmp uge v1, v12
+  brif v14, block4, block1(v10)
+block4:
+  v15 = call @memcmp(v13, v2, v12)
+  brif v15, block1(v10), block5
+block5:
+  v16 = iconst.i8 1
+  return v16
+}
+"#;
+    let runs = [
+        ("f", vec![Val::u64(0), Val::u64(4)]),
+        ("f", vec![Val::u64(1), Val::u64(4)]),
+        ("f", vec![Val::u64(0), Val::u64(2)]),
+        ("f", vec![Val::u64(1), Val::u64(1)]),
+    ];
+    let m = opt(src, OptLevel::O3, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "memcmp");
+    assert_not(&t, "@tab");
+    // The early exit uses a loop value directly (the matched length):
+    // copies would disagree on it, so the loop is kept, and stays correct.
+    let src2 = src.replace("  v16 = iconst.i8 1\n  return v16", "  v16 = trunc.i8 v12\n  return v16");
+    let runs2 = [("f", vec![Val::u64(0), Val::u64(4)]), ("f", vec![Val::u64(1), Val::u64(4)])];
+    let m = opt(&src2, OptLevel::O3, &runs2);
+    assert_has(&text(&m, "f"), "memcmp");
+}
+
+#[test]
 fn memcmp_with_ordering_use_is_kept() {
     // `a.cmp(b)` needs memcmp's sign: no expansion.
     let src = r#"

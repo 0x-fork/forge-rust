@@ -56,13 +56,20 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
     // counts are handled by a later round); `size` counts all their blocks.
     let _ = li;
     let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
-    // Single exit, from the header.
+    // The header's exit, plus possibly early exits from the body (e.g.
+    // `iter().any(..)` over a constant array). With early exits, no value
+    // defined in the loop may be used outside it except through branch
+    // arguments: each copy passes its own values on its own exit edges.
+    let mut early_exit = false;
     for &b in &l.blocks {
         for s in f.successors(b) {
             if !in_loop.contains(s.index()) && b != h {
-                return None;
+                early_exit = true;
             }
         }
+    }
+    if early_exit && loop_values_used_outside(f, &l.blocks, &in_loop) {
+        return None;
     }
     let t = f.terminator(h)?;
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return None };
@@ -100,7 +107,7 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
         (IntCC::Ne, cond_r, None, true)
     } else {
         let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(cond)? else { return None };
-        let (a, b) = (f.resolve(a), f.resolve(b));
+        let (a, b) = (strip_nonnull(f, a), strip_nonnull(f, b));
         if params.contains(&a) && !params.contains(&b) {
             (cc, a, Some(b), true)
         } else if params.contains(&b) && !params.contains(&a) {
@@ -124,9 +131,9 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
             let arg = f.resolve(f.list(bc.args)[pidx]);
             let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(arg)? else { return None };
             // `iv + k` or `k + iv`.
-            let k = if f.resolve(x) == iv {
+            let k = if strip_nonnull(f, x) == iv {
                 y
-            } else if f.resolve(y) == iv {
+            } else if strip_nonnull(f, y) == iv {
                 x
             } else {
                 return None;
@@ -201,6 +208,7 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
 enum AffBase {
     Const,
     Slot(StackSlot),
+    Sym(Symbol),
     Val(Value),
 }
 
@@ -213,6 +221,7 @@ fn affine(f: &Function, v: Value) -> (AffBase, i64) {
         match f.value_inst_data(v) {
             Some(&InstData::Iconst { imm, .. }) => return (AffBase::Const, off.wrapping_add(imm)),
             Some(&InstData::StackAddr { slot, offset }) => return (AffBase::Slot(slot), off.wrapping_add(offset as i64)),
+            Some(&InstData::SymbolAddr { sym, offset }) => return (AffBase::Sym(sym), off.wrapping_add(offset as i64)),
             Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
             Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
                 if let Some((_, k)) = iconst_of(f, y) {
@@ -229,6 +238,41 @@ fn affine(f: &Function, v: Value) -> (AffBase, i64) {
         }
     }
     (AffBase::Val(v), off)
+}
+
+/// `v` without `nonnull` markers (pointer induction variables).
+fn strip_nonnull(f: &Function, v: Value) -> Value {
+    let mut v = f.resolve(v);
+    while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
+        v = f.resolve(arg);
+    }
+    v
+}
+
+/// Whether a value defined in the loop is used outside it other than as a
+/// branch argument of a loop block's exit edge.
+fn loop_values_used_outside(f: &Function, blocks: &[Block], in_loop: &BitSet) -> bool {
+    let mut def = BitSet::new(f.values.len());
+    for &b in blocks {
+        for &p in f.block_params(b) {
+            def.insert(p.index());
+        }
+        for &i in f.block_insts(b) {
+            for r in f.inst_results(i) {
+                def.insert(r.index());
+            }
+        }
+    }
+    let mut used = false;
+    for &b in &f.layout {
+        if in_loop.contains(b.index()) {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            f.for_each_arg(i, |v| used |= def.contains(f.resolve(v).index()));
+        }
+    }
+    used
 }
 
 pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
