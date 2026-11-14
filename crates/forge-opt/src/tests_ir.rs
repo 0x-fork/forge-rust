@@ -4784,6 +4784,26 @@ block4: cold
   call @handle_alloc_error(v2, v0)
   trap 1
 }
+func @maybe_empty(i64) -> i64 export {
+block0(v0: i64):
+  v2 = iconst.i64 1
+  v9 = symbol_addr @msg
+  brif v0, block1, block2(v2)
+block1:
+  v3 = call @__rust_alloc(v0, v2)
+  brif v3, block2(v3), block4
+block2(v4: i64):
+  memcpy v4, v9, v0
+  brif v0, block5, block3
+block5:
+  call @__rust_dealloc(v4, v0, v2)
+  jump block3
+block3:
+  return v0
+block4: cold
+  call @handle_alloc_error(v2, v0)
+  trap 1
+}
 func @in_loop(i64) -> i64 export {
 block0(v0: i64):
   v1 = iconst.i64 16
@@ -4806,6 +4826,41 @@ block2:
   jump block1(v12, v10)
 block3:
   return v5
+}
+func @two_paths(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = iconst.i64 8
+  brif v0, block1, block2
+block1:
+  v4 = call @__rust_alloc(v2, v3)
+  store v1, v4+8
+  jump block3(v4)
+block2:
+  v5 = call @__rust_alloc(v2, v3)
+  v6 = iconst.i64 7
+  store v6, v5+8
+  jump block3(v5)
+block3(v7: i64):
+  v8 = load.i64 v7+8
+  call @__rust_dealloc(v7, v2, v3)
+  return v8
+}
+func @two_live(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = iconst.i64 8
+  v4 = call @__rust_alloc(v2, v3)
+  store v1, v4+8
+  v5 = call @__rust_alloc(v2, v3)
+  v6 = iconst.i64 7
+  store v6, v5+8
+  brif v0, block3(v4), block3(v5)
+block3(v7: i64):
+  v8 = load.i64 v7+8
+  v9 = load.i64 v4+8
+  v10 = iadd v8, v9
+  return v10
 }
 func @returned(i64) -> i64 export {
 block0(v0: i64):
@@ -4887,10 +4942,20 @@ fn private_heap_allocations_leave_the_heap() {
     assert_not(&t, "__rust_alloc");
     assert_not(&t, "__rust_dealloc");
     assert_not(&t, "memcpy");
+    // ... also when the empty case skips the allocation.
+    let t = text(&m, "maybe_empty");
+    assert_not(&t, "__rust_alloc");
+    assert_not(&t, "__rust_dealloc");
     // One slot serves every iteration.
     let t = text(&m, "in_loop");
     assert_not(&t, "__rust_alloc");
     assert_not(&t, "__rust_dealloc");
+    // Two allocations dropped by the same code share the slot...
+    let t = text(&m, "two_paths");
+    assert_not(&t, "__rust_alloc");
+    assert_not(&t, "__rust_dealloc");
+    // ... unless both exist at once.
+    assert_eq!(count(&text(&m, "two_live"), "call @__rust_alloc"), 2);
     // Returned, stored, handed to an unknown callee, reallocated, too
     // large for the stack, or merged with another pointer: unchanged.
     for name in ["returned", "stored", "passed", "grown", "large", "merged"] {
@@ -4901,9 +4966,15 @@ fn private_heap_allocations_leave_the_heap() {
         ("boxed", vec![Val::u64(41)]),
         ("message", vec![Val::u64(0)]),
         ("message", vec![Val::u64(16)]),
+        ("maybe_empty", vec![Val::u64(0)]),
+        ("maybe_empty", vec![Val::u64(9)]),
         ("in_loop", vec![Val::u64(0)]),
         ("in_loop", vec![Val::u64(7)]),
         ("large", vec![Val::u64(3)]),
+        ("two_paths", vec![Val::u64(0), Val::u64(5)]),
+        ("two_paths", vec![Val::u64(1), Val::u64(5)]),
+        ("two_live", vec![Val::u64(0), Val::u64(5)]),
+        ("two_live", vec![Val::u64(1), Val::u64(5)]),
         ("grown", vec![Val::u64(9)]),
     ];
     check_runs(HEAP_TEMPS, &m, &runs);
@@ -4998,4 +5069,115 @@ block0(v0: i64, v1: i64, v2: i64):
         check_runs(&src, &m, &runs);
         opt(&src, OptLevel::O3, &runs);
     }
+}
+
+#[test]
+fn callee_whose_result_is_dropped_at_once_is_inlined() {
+    // `peek` asks a parser for a value only to see whether there is one:
+    // the error the parser allocates is freed at once. The parser is far
+    // above the inlining threshold and has another caller; it is inlined
+    // into `peek` all the same, and the allocation disappears there.
+    use forge_interp::Val;
+    let mut chain = String::new();
+    for k in 0..160 {
+        chain.push_str(&format!("  v{} = imul v{}, v9\n  v{} = iadd v{}, v1\n", 20 + 2 * k, 18 + 2 * k + 1, 21 + 2 * k, 20 + 2 * k));
+    }
+    let last = 21 + 2 * 159;
+    let src = format!(
+        r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @make(i64, i64) local {{
+block0(v0: i64, v1: i64):
+  v9 = iconst.i64 31
+  v19 = iadd v1, v9
+  brif v1, block1, block2
+block1:
+{chain}  v2 = iconst.i64 0
+  store v2, v0
+  store v{last}, v0+8
+  return
+block2:
+  v3 = iconst.i64 24
+  v4 = iconst.i64 8
+  v5 = call @__rust_alloc(v3, v4)
+  store v9, v5
+  v6 = iconst.i64 1
+  store v6, v0
+  store v5, v0+8
+  return
+}}
+func @peek(i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  call @make(v1, v0)
+  v2 = load.i64 v1
+  brif v2, block1, block2
+block1:
+  v3 = load.i64 v1+8
+  v4 = iconst.i64 24
+  v5 = iconst.i64 8
+  call @__rust_dealloc(v3, v4, v5)
+  v6 = iconst.i64 0
+  return v6
+block2:
+  v7 = load.i64 v1+8
+  return v7
+}}
+func @keep(i64, i64) export {{
+block0(v0: i64, v1: i64):
+  call @make(v0, v1)
+  return
+}}
+"#
+    );
+    let runs = [("peek", vec![Val::u64(0)]), ("peek", vec![Val::u64(5)])];
+    let m = opt(&src, OptLevel::O3, &runs);
+    let t = text(&m, "peek");
+    assert_not(&t, "call @make");
+    assert_not(&t, "__rust_alloc");
+    assert_not(&t, "__rust_dealloc");
+    // The other caller keeps the call: the result is its own caller's.
+    assert_has(&text(&m, "keep"), "call @make");
+}
+
+#[test]
+fn fresh_allocation_meeting_unknown_pointers_gets_its_own_drop() {
+    // m(p, len): frees p. One edge brings a fresh allocation with a
+    // constant length, the other a pointer of unknown origin: the region is
+    // split, and the fresh copy needs neither allocation nor free.
+    use forge_interp::Val;
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 16
+  v4 = iconst.i64 8
+  brif v0, block1, block2
+block1:
+  v5 = call @__rust_alloc(v3, v4)
+  store v2, v5
+  v6 = iconst.i64 1
+  jump block3(v5, v6)
+block2:
+  v7 = load.i64 v1
+  v8 = load.i64 v1+8
+  jump block3(v7, v8)
+block3(v9: i64, v10: i64):
+  v11 = load.i64 v9
+  brif v10, block4, block5
+block4:
+  call @__rust_dealloc(v9, v3, v4)
+  jump block5
+block5:
+  return v11
+}
+"#;
+    let m = passes(src, &["tagsplit", "heap2stack"]);
+    let t = text(&m, "f");
+    assert_not(&t, "__rust_alloc");
+    assert_eq!(count(&t, "call @__rust_dealloc"), 1, "{t}");
+    check_runs(src, &m, &[("f", vec![Val::u64(1), Val::u64(0), Val::u64(42)])]);
 }

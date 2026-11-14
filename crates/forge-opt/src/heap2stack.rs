@@ -23,17 +23,26 @@
 //!
 //! * never read: the allocation, its writes and its deallocations are
 //!   removed, whatever the size (a `String` built for an error message that
-//!   is dropped unread);
+//!   is dropped unread). Here a block parameter may also hold a constant
+//!   (the dangling pointer of the empty string): nothing is written or
+//!   freed through that one in a program without undefined behavior;
 //! * constant size of at most [`MAX_ONE`] bytes: it becomes a stack slot
 //!   (at most [`MAX_TOTAL`] bytes per function, so frames of recursive
 //!   parsers stay small). One slot is enough even in a loop: without a
 //!   block parameter merging it with something else, a use always names the
 //!   latest allocation, and the earlier ones are unreachable.
 //!
+//! Allocations that meet in a block parameter (the two `Error`s of a
+//! constructor with two paths, dropped by one piece of code) are handled as
+//! a group: removed together when none is read; given one slot when they
+//! have the same size and no member is allocated while a pointer of the
+//! group is still live.
+//!
 //! An allocation that is not freed on some path is promoted as well: the
 //! pointer does not outlive the call, so the leak is not observable.
 //! `__rust_realloc` is an unknown use: growable buffers stay on the heap.
 
+use forge_ir::analysis::Cfg;
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -113,8 +122,13 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
         return false;
     }
     let p = f.first_result(ai);
-    let size = iconst_of(f, aargs[0]).map(|(_, s)| s);
-    let align = iconst_of(f, aargs[1]).map(|(_, a)| a);
+    // The allocations handled together: (block, call, size, align).
+    let mut group: Vec<(Block, Inst, Option<u128>, Option<u128>)> =
+        vec![(ab, ai, iconst_of(f, aargs[0]).map(|(_, s)| s), iconst_of(f, aargs[1]).map(|(_, a)| a))];
+    let mut params: Vec<(Value, Block)> = Vec::new();
+    // Some param also holds a constant (the dangling pointer of an empty
+    // `String`): fine for an allocation that is removed, not for a slot.
+    let mut const_merge = false;
     // The pointer set, with the offset of each member from `p`: nonnull
     // views, constant offsets, and block params every incoming value of
     // which is one member (or the param itself).
@@ -163,6 +177,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
         let mut grew = false;
         cand.retain(|&(pv, b, k)| {
             let mut off: Option<i64> = None;
+            let mut with_const = false;
             let ok = incoming[b.index()].iter().all(|&(t, e)| {
                 let a = f.resolve(f.list(edge(f, t, e).args)[k]);
                 if a == pv {
@@ -173,12 +188,19 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
                         off = Some(o);
                         true
                     }
-                    _ => false,
+                    Some(_) => false,
+                    None => {
+                        let k = iconst_of(f, a).is_some();
+                        with_const |= k;
+                        k
+                    }
                 }
             });
             match (ok, off) {
                 (true, Some(o)) => {
+                    const_merge |= with_const;
                     set.insert(pv, o);
+                    params.push((pv, b));
                     work.push(pv);
                     grew = true;
                     false
@@ -187,9 +209,46 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
             }
         });
         if !grew {
+            // A param also fed by another allocation: that one joins.
+            for &(pv, b, k) in &cand {
+                for &(t, e) in &incoming[b.index()] {
+                    let mut a = f.resolve(f.list(edge(f, t, e).args)[k]);
+                    if a == pv || set.contains_key(&a) {
+                        continue;
+                    }
+                    let root = loop {
+                        match f.value_inst_data(a) {
+                            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => a = f.resolve(arg),
+                            Some(&InstData::Call { callee, args }) if callee_is(decls, callee, "__rust_alloc") && f.list(args).len() == 2 => break Some(a),
+                            _ => break None,
+                        }
+                    };
+                    let Some(root) = root else { return false };
+                    if set.contains_key(&root) {
+                        // Reached through a view of it that is not in the set yet.
+                        continue;
+                    }
+                    let ri = f.value_inst(root).unwrap();
+                    let Some(rb) = f.layout.iter().copied().find(|&x| f.block_insts(x).contains(&ri)) else { return false };
+                    let InstData::Call { args, .. } = *f.inst(ri) else { unreachable!() };
+                    let (sz, al) = (f.list(args)[0], f.list(args)[1]);
+                    if group.len() >= 4 || f.num_results(ri) != 1 {
+                        return false;
+                    }
+                    group.push((rb, ri, iconst_of(f, sz).map(|(_, s)| s), iconst_of(f, al).map(|(_, a)| a)));
+                    set.insert(root, 0);
+                    work.push(root);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
             break;
         }
     }
+    // The common size and alignment, if there is one.
+    let size = group[0].2.filter(|_| group.iter().all(|g| g.2 == group[0].2));
+    let align = group[0].3.filter(|_| group.iter().all(|g| g.3 == group[0].3));
     if !cand.is_empty() {
         // Merged with another pointer somewhere.
         return false;
@@ -212,7 +271,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
     // (Hash order above: sort for determinism of the removal order.)
     seen.sort_unstable_by_key(|&(b, i)| (b.index(), i.index()));
     for &(b, i) in &seen {
-        if i == ai {
+        if group.iter().any(|g| g.1 == i) {
             return false;
         }
         match *f.inst(i) {
@@ -291,26 +350,18 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
             _ => return false,
         }
     }
-    let shim = {
-        let ins = f.block_insts(ab);
-        let k = ins.iter().position(|&x| x == ai).unwrap();
-        (k > 0)
-            .then(|| ins[k - 1])
-            .filter(|&x| matches!(*f.inst(x), InstData::Call { callee, args } if f.list(args).is_empty() && callee_is(decls, callee, "__rust_no_alloc_shim_is_unstable_v2")))
-    };
     let ty = f.value_type(p);
-    let new = if !read {
-        // Never read: drop the writes too; what is left of the pointer are
-        // null tests, and it is not null.
+    let slot = if !read {
+        // Never read: drop the writes too; what is left of the pointers
+        // are null tests, and they are not null.
         for &(b, i) in &writes {
             f.blocks[b.index()].insts.retain(|&x| x != i);
         }
-        let k = align.filter(|&a| a != 0).unwrap_or(1);
-        let Some((ci, c)) = make_const(f, ty, k) else { return false };
-        let at = f.block_insts(ab).iter().position(|&x| x == ai).unwrap();
-        f.blocks[ab.index()].insts.insert(at, ci);
-        c
+        None
     } else {
+        if const_merge {
+            return false;
+        }
         let (Some(size), Some(align)) = (size, align) else { return false };
         if size == 0 || size > MAX_ONE as u128 || align > 16 || !align.is_power_of_two() {
             return false;
@@ -319,19 +370,106 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
         if f.heap_promoted + size > MAX_TOTAL {
             return false;
         }
+        if group.len() > 1 && !group_is_exclusive(f, us, &set, &params, &group) {
+            return false;
+        }
         f.heap_promoted += size;
-        let slot = f.create_stack_slot(size, (align as u32).max(8));
-        let (si, s) = make1(f, InstData::StackAddr { slot, offset: 0 }, ty);
-        let at = f.block_insts(ab).iter().position(|&x| x == ai).unwrap();
-        f.blocks[ab.index()].insts.insert(at, si);
-        s
+        Some(f.create_stack_slot(size, (align as u32).max(8)))
     };
-    f.blocks[ab.index()].insts.retain(|&x| x != ai && Some(x) != shim);
+    for &(gb, gi, _, galign) in &group {
+        let at = f.block_insts(gb).iter().position(|&x| x == gi).unwrap();
+        let shim = (at > 0)
+            .then(|| f.block_insts(gb)[at - 1])
+            .filter(|&x| matches!(*f.inst(x), InstData::Call { callee, args } if f.list(args).is_empty() && callee_is(decls, callee, "__rust_no_alloc_shim_is_unstable_v2")));
+        let (ni, nv) = match slot {
+            Some(slot) => make1(f, InstData::StackAddr { slot, offset: 0 }, ty),
+            None => {
+                let Some(c) = make_const(f, ty, galign.filter(|&a| a != 0).unwrap_or(1)) else { return false };
+                c
+            }
+        };
+        f.blocks[gb.index()].insts[at] = ni;
+        f.blocks[gb.index()].insts.retain(|&x| Some(x) != shim);
+        let gp = f.first_result(gi);
+        f.replace_uses(gp, nv);
+    }
+    if let Some(slot) = slot {
+        // The params are the slot too (at their offset).
+        for &(pv, pb) in &params {
+            let (ni, nv) = make1(f, InstData::StackAddr { slot, offset: set[&pv] as i32 }, ty);
+            f.blocks[pb.index()].insts.insert(0, ni);
+            f.replace_uses(pv, nv);
+        }
+    }
     for (b, i) in deallocs {
         f.blocks[b.index()].insts.retain(|&x| x != i);
     }
-    f.replace_uses(p, new);
     resolve_aliases(f);
+    true
+}
+
+/// No allocation of the group runs while a pointer of the group may still
+/// be used: one slot can then hold whichever of them was made last.
+fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, i64>, params: &[(Value, Block)], group: &[(Block, Inst, Option<u128>, Option<u128>)]) -> bool {
+    let cfg = Cfg::compute(f);
+    let mut pos: FxHashMap<Inst, (Block, usize)> = Default::default();
+    for &b in &f.layout {
+        for (k, &i) in f.block_insts(b).iter().enumerate() {
+            pos.insert(i, (b, k));
+        }
+    }
+    let allocs: SmallVec<[(Block, usize); 4]> = group.iter().map(|g| pos[&g.1]).collect();
+    for &v in set.keys() {
+        // Definition point: after instruction `dk` of `db` (params: before
+        // everything, encoded as position 0 with `param` set).
+        let (db, dk, param) = match f.value_inst(v) {
+            Some(i) => match pos.get(&i) {
+                Some(&(b, k)) => (b, k, false),
+                None => return false,
+            },
+            None => match params.iter().find(|p| p.0 == v) {
+                Some(&(_, b)) => (b, 0, true),
+                None => return false,
+            },
+        };
+        let after_def = |k: usize| param || k > dk;
+        let mut live_in = vec![false; f.blocks.len()];
+        let mut live_out_def = false;
+        let mut last_use_in_def = None::<usize>;
+        let mut work: Vec<Block> = Vec::new();
+        for &(ub, ui) in us.get(&v).map(|u| u.as_slice()).unwrap_or(&[]) {
+            let Some(&(_, uk)) = pos.get(&ui) else { return false };
+            if ub == db && after_def(uk) {
+                last_use_in_def = Some(last_use_in_def.map_or(uk, |x: usize| x.max(uk)));
+            } else if !live_in[ub.index()] {
+                live_in[ub.index()] = true;
+                work.push(ub);
+            }
+        }
+        while let Some(b) = work.pop() {
+            for &p in cfg.preds(b) {
+                if p == db {
+                    live_out_def = true;
+                } else if !live_in[p.index()] {
+                    live_in[p.index()] = true;
+                    work.push(p);
+                }
+            }
+        }
+        if live_in[db.index()] {
+            // Live around a loop into its own definition: not strict SSA.
+            return false;
+        }
+        for &(xb, xk) in &allocs {
+            if xb != db {
+                if live_in[xb.index()] {
+                    return false;
+                }
+            } else if after_def(xk) && (live_out_def || last_use_in_def.is_some_and(|u| u > xk)) {
+                return false;
+            }
+        }
+    }
     true
 }
 

@@ -191,6 +191,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
             "cfg_simplify",
+            // Allocations that threading left alone with their free.
+            "heap2stack",
             "small_copy",
             "fsched",
             "switch_branches",
@@ -233,6 +235,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
             "cfg_simplify",
+            // Allocations that threading left alone with their free.
+            "heap2stack",
             "small_copy",
             "fsched",
             "switch_branches",

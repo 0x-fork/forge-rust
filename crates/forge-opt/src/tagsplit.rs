@@ -15,6 +15,9 @@
 //! Values from different variants then stop meeting in phis, which lets
 //! later passes see, e.g., that a pointer reaching a `dealloc` is always the
 //! one a clone allocated.
+//!
+//! The same split is made when the constant edges carry a fresh allocation
+//! into a region that frees (see `fresh` below).
 
 use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
@@ -28,12 +31,30 @@ use crate::util::*;
 const MAX_REGION: usize = 400;
 const MAX_COPIES: usize = 2;
 
+/// Every edge of `edges` passes the result of a `__rust_alloc` (maybe as
+/// `nonnull`) to the block.
+fn edges_carry_alloc(f: &Function, decls: &ModuleDecls, edges: &[(Inst, usize)]) -> bool {
+    edges.iter().all(|&(term, e)| {
+        f.list(edge(f, term, e).args).iter().any(|&a| {
+            let mut a = f.resolve(a);
+            if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(a) {
+                a = f.resolve(arg);
+            }
+            matches!(f.value_inst_data(a), Some(&InstData::Call { callee, .. }) if crate::heapfwd::callee_is(decls, callee, "__rust_alloc"))
+        })
+    })
+}
+
+fn frees(f: &Function, decls: &ModuleDecls, blocks: &[Block]) -> bool {
+    blocks.iter().any(|&b| f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc"))))
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     let size = |f: &Function| f.layout.iter().map(|&b| f.block_insts(b).len()).sum::<usize>();
     let limit = size(f) * 3 / 2 + 200;
     for _ in 0..4 {
-        if size(f) > limit || !split_one(f) {
+        if size(f) > limit || !split_one(f, cx.decls) {
             break;
         }
         changed = true;
@@ -92,7 +113,7 @@ fn tests_of(f: &Function, blocks: &[Block], t: Value) -> usize {
     n
 }
 
-fn split_one(f: &mut Function) -> bool {
+fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
     let cfg = Cfg::compute(f);
     let dt = DomTree::compute(f, &cfg);
     let entry = match f.entry_block() {
@@ -136,7 +157,13 @@ fn split_one(f: &mut Function) -> bool {
             if groups.is_empty() || (!nonconst && groups.len() < 2) || groups.len() > MAX_COPIES + usize::from(!nonconst) {
                 continue;
             }
-            if tests_of(f, &r, t) < 2 {
+            // Tested again and again; or: these edges bring a fresh
+            // allocation (the `Error` a constructor just built, with its
+            // constant length) to a region that frees, where it meets
+            // pointers of unknown origin. In its own copy `heap2stack`
+            // sees the allocation and its deallocation alone.
+            let fresh = || nonconst && frees(f, decls, &r) && groups.iter().all(|g| edges_carry_alloc(f, decls, &g.1));
+            if tests_of(f, &r, t) < 2 && !fresh() {
                 continue;
             }
             // Without non-constant edges, the original keeps the last group.

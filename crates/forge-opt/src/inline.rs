@@ -64,6 +64,8 @@ struct ModInfo {
 struct Done {
     body: Function,
     cost: usize,
+    /// The body calls `__rust_alloc` itself.
+    allocs: bool,
     /// Partial inlining plan (see [`partial_plan`]).
     partial: Option<Partial>,
 }
@@ -379,7 +381,8 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         }
         let cost = inline_cost(&body);
         let partial = if level >= OptLevel::O2 { partial_plan(&body, cost) } else { None };
-        let _ = done[fid.index()].set(Done { body, cost, partial });
+        let allocs = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_alloc")));
+        let _ = done[fid.index()].set(Done { body, cost, allocs, partial });
     };
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
@@ -560,6 +563,7 @@ fn should_inline(
     cold_site: bool,
     loop_depth: u32,
     nconst_args: usize,
+    dropped: bool,
 ) -> Option<(usize, bool)> {
     if callee == caller || info.head.contains(callee.index()) || info.scc[callee.index()] == info.scc[caller.index()] {
         return None;
@@ -606,6 +610,9 @@ fn should_inline(
         threshold += threshold / 2;
     }
     threshold += 4 * nconst_args;
+    if dropped {
+        threshold = threshold.max(DROPPED_RESULT_THRESHOLD);
+    }
     if cd.cost <= threshold {
         return Some((cd.cost, false));
     }
@@ -615,6 +622,195 @@ fn should_inline(
         Some(p) if p.fast_cost <= threshold => Some((p.fast_cost, true)),
         _ => None,
     }
+}
+
+/// Inlining threshold for a callee whose product the caller destroys at
+/// once (see [`dropped_at_once`]): a caller of at most
+/// `DROPPED_RESULT_CALLER` (a `peek` wrapper) takes a callee up to
+/// `DROPPED_RESULT_THRESHOLD`; inside that body, only the constructors
+/// (functions that allocate themselves) follow, up to
+/// `DROPPED_RESULT_NESTED`. Without the caller limit every `?` in a large
+/// parser qualifies and the code grows by a tenth for nothing.
+const DROPPED_RESULT_THRESHOLD: usize = 1500;
+const DROPPED_RESULT_CALLER: usize = 80;
+const DROPPED_RESULT_NESTED: usize = 400;
+
+/// What [`dropped_at_once`] needs of a function (rebuilt after every inlining).
+struct DropInfo {
+    /// `(from, to)`: a value loaded from slot `from` is stored into slot
+    /// `to`, or `from` is copied to `to`.
+    flows: Vec<(u32, u32)>,
+    /// Deallocations of a pointer loaded from a slot.
+    frees: Vec<(Inst, u32)>,
+}
+
+/// The stack slot `v` is an address in.
+fn slot_of(f: &Function, v: Value) -> Option<u32> {
+    let mut v = f.resolve(v);
+    for _ in 0..4 {
+        match *f.value_inst_data(v)? {
+            InstData::StackAddr { slot, .. } => return Some(slot.0),
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => v = f.resolve(arg),
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, k] } if f.iconst_value(k).is_some() => v = f.resolve(a),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The stack slots `v` (or the pointer it is an offset of) was loaded
+/// from, looking through block parameters (`srcs`: their incoming values).
+fn loaded_slots(f: &Function, srcs: &FxHashMap<Value, SmallVec<[Value; 2]>>, v: Value, depth: u32, out: &mut SmallVec<[u32; 4]>) {
+    let mut v = f.resolve(v);
+    for _ in 0..4 {
+        match f.value_inst_data(v) {
+            Some(&InstData::Load { addr, .. }) => {
+                if let Some(s) = slot_of(f, addr) {
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                return;
+            }
+            Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, k] }) if f.iconst_value(k).is_some() => v = f.resolve(a),
+            Some(_) => return,
+            None => {
+                if depth < 3 {
+                    for &s in srcs.get(&v).map(|l| l.as_slice()).unwrap_or(&[]) {
+                        loaded_slots(f, srcs, s, depth + 1, out);
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn drop_info(f: &Function, decls: &ModuleDecls) -> DropInfo {
+    let mut info = DropInfo { flows: Vec::new(), frees: Vec::new() };
+    // Every block: the ones inlined so far are not in the layout yet.
+    let insts = || f.blocks.iter().flat_map(|b| b.insts.iter().copied());
+    if !insts().any(|i| matches!(*f.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc"))) {
+        return info;
+    }
+    let mut srcs: FxHashMap<Value, SmallVec<[Value; 2]>> = FxHashMap::default();
+    for i in insts() {
+        if f.inst(i).is_terminator() {
+            f.for_each_dest(i, |bc| {
+                for (k, &a) in f.list(bc.args).iter().enumerate() {
+                    let a = f.resolve(a);
+                    let e = srcs.entry(f.block_params(bc.block)[k]).or_default();
+                    if !e.contains(&a) {
+                        e.push(a);
+                    }
+                }
+            });
+        }
+    }
+    let mut from: SmallVec<[u32; 4]> = SmallVec::new();
+    for i in insts() {
+        match *f.inst(i) {
+            InstData::Store { value, addr, .. } => {
+                let Some(y) = slot_of(f, addr) else { continue };
+                from.clear();
+                loaded_slots(f, &srcs, value, 0, &mut from);
+                for &x in &from {
+                    if x != y && !info.flows.contains(&(x, y)) {
+                        info.flows.push((x, y));
+                    }
+                }
+            }
+            InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [dst, src, _] } => {
+                if let (Some(x), Some(y)) = (slot_of(f, src), slot_of(f, dst)) {
+                    if x != y && !info.flows.contains(&(x, y)) {
+                        info.flows.push((x, y));
+                    }
+                }
+            }
+            InstData::Call { callee, args } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc") => {
+                from.clear();
+                if let Some(&p) = f.list(args).first() {
+                    loaded_slots(f, &srcs, p, 0, &mut from);
+                }
+                for &s in &from {
+                    info.frees.push((i, s));
+                }
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+/// The call at `pos` of `b` fills a stack slot of `f` with something `f`
+/// frees before it calls anything else: a pointer loaded from that slot
+/// (or from a slot it is copied to) reaches `__rust_dealloc` on a path
+/// without another call.
+///
+/// This is a value built to be thrown away (`input.parse::<T>().is_ok()`,
+/// `if let Ok(op) = ahead.parse::<BinOp>()`: syn builds an `Error`, with
+/// its message, for every failed attempt). With the callee inlined, the
+/// allocation and the deallocation meet in one function and `heap2stack`
+/// removes both; no size heuristic sees that.
+fn dropped_at_once(f: &Function, decls: &ModuleDecls, info: &DropInfo, b: Block, pos: usize, call: Inst) -> bool {
+    if info.frees.is_empty() {
+        return false;
+    }
+    let InstData::Call { args, .. } = *f.inst(call) else { return false };
+    let mut slots: SmallVec<[u32; 4]> = f.list(args).iter().filter_map(|&a| slot_of(f, a)).collect();
+    if slots.is_empty() {
+        return false;
+    }
+    let mut k = 0;
+    while k < slots.len() {
+        let s = slots[k];
+        k += 1;
+        for &(x, y) in &info.flows {
+            if x == s && !slots.contains(&y) {
+                slots.push(y);
+            }
+        }
+    }
+    let targets: SmallVec<[Inst; 4]> = info.frees.iter().filter(|(_, s)| slots.contains(s)).map(|&(i, _)| i).collect();
+    if targets.is_empty() {
+        return false;
+    }
+    let mut seen: SmallVec<[Block; 16]> = SmallVec::new();
+    let mut work: SmallVec<[(Block, usize); 8]> = SmallVec::new();
+    work.push((b, pos + 1));
+    while let Some((x, start)) = work.pop() {
+        if seen.len() > 48 {
+            return false;
+        }
+        let insts = f.block_insts(x);
+        let mut open = true;
+        for &i in &insts[start.min(insts.len())..] {
+            if targets.contains(&i) {
+                return true;
+            }
+            match *f.inst(i) {
+                InstData::Call { callee, .. } if !crate::heapfwd::callee_is(decls, callee, "__rust_dealloc") => {
+                    open = false;
+                    break;
+                }
+                InstData::CallIndirect { .. } => {
+                    open = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if open {
+            for s in f.successors(x) {
+                if !f.blocks[s.index()].cold && !seen.contains(&s) {
+                    seen.push(s);
+                    work.push((s, 0));
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Inlines the profitable direct calls of `f`. Returns true if anything was inlined.
@@ -648,23 +844,68 @@ fn inline_into(
     let mut work: Vec<Block> = f.layout.iter().rev().copied().collect();
     let mut changed = false;
     let mut count = 0usize;
-    while let Some(b) = work.pop() {
+    // Blocks of a body inlined for its dropped result: their calls were
+    // judged in the callee and are looked at again only for the same reason
+    // (the error constructor inside the parser that was just inlined).
+    let mut dropped_only: rustc_hash::FxHashSet<Block> = Default::default();
+    // Blocks of such a body (and what follows the calls inlined in them).
+    let mut nested: rustc_hash::FxHashSet<Block> = Default::default();
+    let mut dinfo: Option<DropInfo> = None;
+    let mut swept = level < OptLevel::O2;
+    loop {
+        let Some(b) = work.pop() else {
+            if swept {
+                break;
+            }
+            // The destructor of a result is often a call itself (drop
+            // glue), inlined after the call that produced the result was
+            // looked at: one more sweep, for dropped results only.
+            swept = true;
+            if !changed {
+                break;
+            }
+            let mut all: Vec<Block> = Vec::new();
+            let mut stack: Vec<Block> = f.layout.iter().rev().copied().collect();
+            while let Some(x) = stack.pop() {
+                all.push(x);
+                if let Some(list) = after.get(&x) {
+                    stack.extend(list.iter().rev().copied());
+                }
+            }
+            dropped_only.extend(all.iter().copied());
+            work.extend(all.into_iter().rev());
+            continue;
+        };
         let cold = is_cold_block(f, b, decls);
+        let only = dropped_only.contains(&b);
         let mut pick = None;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let InstData::Call { callee, args } = *f.inst(i) {
                 let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
-                if let Some((cost, partial)) = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst) {
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst, false) };
+                let mut dropped = false;
+                let inner = nested.contains(&b);
+                let fits = done.get(callee.index()).and_then(|d| d.get()).is_some_and(|d| if inner { d.allocs && d.cost <= DROPPED_RESULT_NESTED } else { orig_size <= DROPPED_RESULT_CALLER });
+                if choice.is_none() && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                    let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
+                    let hit = dropped_at_once(f, decls, di, b, pos, i);
+                    if hit {
+                        choice = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst, true).filter(|&(_, partial)| !partial);
+                        dropped = choice.is_some();
+                    }
+                }
+                if let Some((cost, partial)) = choice {
                     let always = decls.func(callee).inline == InlineHint::Always;
-                    if size + cost <= max_size || (always && size + cost <= 200_000) {
-                        pick = Some((pos, i, callee, cost, partial));
+                    if size + cost <= max_size || (always && size + cost <= 200_000) || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD) {
+                        pick = Some((pos, i, callee, cost, partial, dropped));
                         break;
                     }
                 }
             }
         }
-        let Some((pos, call, callee, cost, partial)) = pick else { continue };
+        let Some((pos, call, callee, cost, partial, dropped)) = pick else { continue };
+        dinfo = None;
         let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
         let slow = if partial { dn.partial.as_ref().map(|p| (p, callee)) } else { None };
@@ -677,6 +918,21 @@ fn inline_into(
             depth[nb.index()] = d;
         }
         depth[cont.index()] = d;
+        if dropped || only {
+            if only {
+                dropped_only.insert(cont);
+            }
+            if nested.contains(&b) {
+                nested.insert(cont);
+            }
+            if dropped {
+                for &nb in blocks.iter().rev() {
+                    dropped_only.insert(nb);
+                    nested.insert(nb);
+                    work.push(nb);
+                }
+            }
+        }
         blocks.push(cont);
         after.entry(b).or_default().extend(blocks);
         work.push(cont);
