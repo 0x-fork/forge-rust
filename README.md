@@ -458,7 +458,7 @@ ten microbenchmarks with unwinding run within 2% of their abort builds
   fast-math), strided or early-exit loops. Only the common
   `llvm.aarch64.neon.*` intrinsic families are supported; 32-byte and
   larger SIMD types are emulated lane by lane.
-* Inline assembly outside aarch64, and on aarch64 with `sym` or `label`
+* Inline assembly outside aarch64, and on aarch64 with `label`
   operands. Straight-line aarch64 templates are assembled by the plugin,
   one instruction each; any other template (labels and branches, explicit
   registers, exclusive load/store loops: portable-atomic's 128-bit

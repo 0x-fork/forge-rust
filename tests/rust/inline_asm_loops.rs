@@ -278,6 +278,28 @@ mod a64 {
         fn forge_test_gasm_count(a: u64) -> u64;
     }
 
+    // `sym` operands: a call to a Rust function, the address of a static.
+    static TABLE: [u64; 3] = [11, 0x2222_0000_0000, 33];
+    #[inline(never)]
+    fn with_syms(a: u64, i: u64) -> u64 {
+        let r: u64;
+        unsafe {
+            asm!(
+                "bl {f}",
+                "adrp x8, {t}@PAGE",
+                "add x8, x8, {t}@PAGEOFF",
+                "ldr x8, [x8, x20, lsl #3]",
+                "add x0, x0, x8",
+                f = sym triple,
+                t = sym TABLE,
+                inout("x0") a => r,
+                in("x20") i,
+                clobber_abi("C"),
+            );
+        }
+        r
+    }
+
     // Naked functions: the body is the template; a const operand, a call
     // to a Rust function by `sym`, a local label.
     extern "C" fn triple(x: u64) -> u64 {
@@ -359,6 +381,7 @@ mod a64 {
             println!("global {:x} {}", unsafe { forge_test_gasm_mix(x, y) }, unsafe { forge_test_gasm_count(x ^ y) });
             let f: extern "C" fn(u64) -> u64 = black_box(naked_swap_halves);
             println!("naked {:x} {:x} {:x}", naked_mix(x, y), naked_swap_halves(y), f(x));
+            println!("syms {:x} {:x}", with_syms(x, y % 3), with_syms(y, black_box(1)));
         }
     }
 }

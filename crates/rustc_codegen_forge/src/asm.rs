@@ -1002,7 +1002,8 @@ enum OolOp {
 
 /// Emits the block as a call to an assembled wrapper. Returns false (having
 /// emitted nothing that matters) for what it does not support: targets
-/// other than aarch64, `sym` and `label` operands, predicate registers.
+/// other than aarch64 Mach-O and ELF, `label` operands, thread-local
+/// `sym` operands, predicate registers.
 pub(crate) fn codegen_out_of_line<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     template: &[InlineAsmTemplatePiece],
@@ -1013,6 +1014,10 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         return false;
     }
     let darwin = fx.tcx.sess.target.is_like_darwin;
+    // The wrapper's directives are written for Mach-O and ELF.
+    if !darwin && fx.tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
+        return false;
+    }
     // Registers: explicit ones first, then one per class operand.
     let mut used = [0u32; 2];
     let mut ops: Vec<OolOp> = Vec::new();
@@ -1062,7 +1067,24 @@ pub(crate) fn codegen_out_of_line<'tcx>(
                 let Some(&InstData::Iconst { imm, .. }) = fx.bcx.func.value_inst_data(v) else { return false };
                 OolOp::Text(imm.to_string())
             }
-            InlineAsmOperand::SymFn { .. } | InlineAsmOperand::SymStatic { .. } | InlineAsmOperand::Label { .. } => return false,
+            InlineAsmOperand::SymFn { value } => {
+                let ty = fx.monomorphize(value.const_.ty());
+                let &rustc_middle::ty::FnDef(def_id, args) = ty.kind() else { return false };
+                let Some(args) = args.no_bound_vars() else { return false };
+                let f = rustc_middle::ty::Instance::expect_resolve(fx.tcx, rustc_middle::ty::TypingEnv::fully_monomorphized(), def_id, args, value.span);
+                let name = fx.tcx.symbol_name(f).name;
+                fx.mcx.asm_syms.push(name.to_string());
+                OolOp::Text(format!("{}{name}", if darwin { "_" } else { "" }))
+            }
+            InlineAsmOperand::SymStatic { def_id } => {
+                if fx.tcx.is_thread_local_static(*def_id) {
+                    return false;
+                }
+                let name = fx.tcx.symbol_name(rustc_middle::ty::Instance::mono(fx.tcx, *def_id)).name;
+                fx.mcx.asm_syms.push(name.to_string());
+                OolOp::Text(format!("{}{name}", if darwin { "_" } else { "" }))
+            }
+            InlineAsmOperand::Label { .. } => return false,
         };
         ops.push(o);
     }
@@ -1277,6 +1299,9 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     };
     let env = ty::TypingEnv::fully_monomorphized();
     let darwin = tcx.sess.target.is_like_darwin;
+    if !darwin && tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
+        tcx.dcx().fatal("naked functions are not supported by rustc_codegen_forge on this target yet");
+    }
     let prefix = if darwin { "_" } else { "" };
     let sym = format!("{prefix}{}", tcx.symbol_name(instance).name);
     let attrs = tcx.codegen_instance_attrs(instance.def);
