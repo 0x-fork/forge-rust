@@ -758,8 +758,8 @@ fn eval(f: &Function, b: Block, body: &[Inst], v: Value, args: &[Value], depth: 
                 InstData::Icmp { cc, args: [x, y] } => {
                     match (eval(f, b, body, x, args, depth + 1), eval(f, b, body, y, args, depth + 1)) {
                         (Some((t, a)), Some((_, c))) => Some((Type::I8, fold::icmp(cc, t, a, c) as u128)),
-                        (None, Some((t, c))) => Some((Type::I8, icmp_by_range(f, b, args, x, cc, c, t)? as u128)),
-                        (Some((t, c)), None) => Some((Type::I8, icmp_by_range(f, b, args, y, cc.swap(), c, t)? as u128)),
+                        (None, Some((t, c))) => Some((Type::I8, icmp_by_bits(f, b, body, args, x, cc, c, t)? as u128)),
+                        (Some((t, c)), None) => Some((Type::I8, icmp_by_bits(f, b, body, args, y, cc.swap(), c, t)? as u128)),
                         _ => None,
                     }
                 }
@@ -773,6 +773,84 @@ fn eval(f: &Function, b: Block, body: &[Inst], v: Value, args: &[Value], depth: 
         ValueDef::Result(..) => const_of(f, v),
         _ => None,
     }
+}
+
+/// Bits of `v` with a known value, as `(known mask, value)`: constants and
+/// `band`/`bor`/shifts/extensions of them. With `sub = (b, body, args)`,
+/// `v` is evaluated at the end of `b` entered with `args` for its params
+/// (which are substituted in `body` instructions only: an incoming
+/// argument may be computed from the params of an earlier iteration).
+fn known_bits(f: &Function, v: Value, sub: Option<(Block, &[Inst], &[Value])>, depth: u32) -> (u128, u128) {
+    let v = f.resolve(v);
+    let ty = f.value_type(v);
+    if !ty.is_int() || depth > 6 {
+        return (0, 0);
+    }
+    let all = mask(ty, u128::MAX);
+    let (inst, sub) = match f.values[v.index()].def {
+        ValueDef::Param(pb, i) => {
+            return match sub {
+                Some((b, _, args)) if pb == b => args.get(i as usize).map_or((0, 0), |&a| known_bits(f, a, None, depth + 1)),
+                _ => (0, 0),
+            };
+        }
+        ValueDef::Result(inst, 0) => (inst, sub.filter(|(_, body, _)| body.contains(&inst))),
+        _ => return (0, 0),
+    };
+    let shift_of = |y: Value| iconst_of(f, y).map(|(_, k)| k).filter(|&k| k < ty.bits() as u128).map(|k| k as u32);
+    match *f.inst(inst) {
+        InstData::Iconst { .. } => const_of(f, v).map_or((0, 0), |(_, c)| (all, c & all)),
+        InstData::Unary { op: UnaryOp::Trunc, arg, .. } => {
+            let (k, x) = known_bits(f, arg, sub, depth + 1);
+            (k & all, x & all)
+        }
+        InstData::Unary { op: UnaryOp::Uext, arg, .. } => {
+            let (k, x) = known_bits(f, arg, sub, depth + 1);
+            let am = mask(f.value_type(f.resolve(arg)), u128::MAX);
+            ((k & am) | (all & !am), x & am)
+        }
+        InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [x, y] } => {
+            let (ka, va) = known_bits(f, x, sub, depth + 1);
+            let (kb, vb) = known_bits(f, y, sub, depth + 1);
+            let (ones_a, zeros_a, ones_b, zeros_b) = (ka & va, ka & !va, kb & vb, kb & !vb);
+            let (ones, zeros) =
+                if op == BinaryOp::Bor { (ones_a | ones_b, zeros_a & zeros_b) } else { (ones_a & ones_b, zeros_a | zeros_b) };
+            ((ones | zeros) & all, ones & all)
+        }
+        InstData::Binary { op: BinaryOp::Ishl, args: [x, y] } => match shift_of(y) {
+            Some(c) => {
+                let (k, x) = known_bits(f, x, sub, depth + 1);
+                (((k << c) | ((1u128 << c) - 1)) & all, (x << c) & all)
+            }
+            None => (0, 0),
+        },
+        InstData::Binary { op: BinaryOp::Ushr, args: [x, y] } => match shift_of(y) {
+            Some(c) => {
+                let (k, x) = known_bits(f, x, sub, depth + 1);
+                (((k & all) >> c) | (all & !(all >> c)), (x & all) >> c)
+            }
+            None => (0, 0),
+        },
+        InstData::Icmp { .. } | InstData::Fcmp { .. } => (all & !1, 0),
+        _ => (0, 0),
+    }
+}
+
+/// `icmp cc x, k` decided by the known bits of `x` at the end of `b`
+/// entered with `args` (`None` tags written into the low half of a word
+/// that keeps its other bits), else by its unsigned range.
+fn icmp_by_bits(f: &Function, b: Block, body: &[Inst], args: &[Value], x: Value, cc: IntCC, k: u128, ty: Type) -> Option<bool> {
+    if ty.is_int() {
+        let (known, val) = known_bits(f, x, Some((b, body, args)), 0);
+        let all = mask(ty, u128::MAX);
+        if known == all {
+            return Some(fold::icmp(cc, ty, val, k));
+        }
+        if (val ^ k) & known != 0 && matches!(cc, IntCC::Eq | IntCC::Ne) {
+            return Some(cc == IntCC::Ne);
+        }
+    }
+    icmp_by_range(f, b, args, x, cc, k, ty)
 }
 
 /// `icmp cc x, k` when the unsigned range of `x` (a param of `b`, taken from
@@ -831,7 +909,17 @@ fn thread_one(f: &mut Function, skip: &mut BitSet) -> Option<bool> {
         let mut threads: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
         for &(pt, e) in &incoming[b.index()] {
             let args: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(edge(f, pt, e as usize).args));
-            let Some((_, c)) = eval(f, b, body, cond, &args, 0) else { continue };
+            let c = match eval(f, b, body, cond, &args, 0) {
+                Some((_, c)) => c,
+                None => {
+                    let ty = f.value_type(cond);
+                    let (known, val) = known_bits(f, cond, Some((b, body, &args)), 0);
+                    if !ty.is_int() || known != mask(ty, u128::MAX) {
+                        continue;
+                    }
+                    val
+                }
+            };
             let target = match *f.inst(term) {
                 InstData::Brif { .. } => {
                     if c != 0 {
@@ -885,9 +973,69 @@ fn thread_one(f: &mut Function, skip: &mut BitSet) -> Option<bool> {
     let nsucc = num_edges(f, term);
     let succ_blocks: SmallVec<[Block; 4]> = (0..nsucc).map(|k| edge(f, term, k).block).collect();
     let b_only = |s: Block| cfg.preds(s) == [b];
+    // The child of b in the dominator tree that dominates `ub`, if it is a
+    // successor of b that only b enters.
+    let owner = |ub: Block| -> Option<Block> {
+        let mut x = ub;
+        while dt.idom(x).is_some_and(|d| d != b) {
+            x = dt.idom(x).unwrap();
+        }
+        (dt.idom(x) == Some(b) && succ_blocks.contains(&x) && b_only(x)).then_some(x)
+    };
+    // Body values used outside b (a `trunc` of a param that later blocks
+    // test again) are recomputed at the top of the b-only successor
+    // owning the use, from b's params (carried there below).
+    let mut outside: SmallVec<[(Block, Inst, Block); 4]> = SmallVec::new();
+    let mut bad = false;
+    for &ub in &f.layout {
+        if ub == b {
+            continue;
+        }
+        for &i in f.block_insts(ub) {
+            let (mut hit, mut param) = (false, false);
+            f.for_each_arg(i, |v| match f.values[f.resolve(v).index()].def {
+                ValueDef::Result(d, n) if body.contains(&d) => {
+                    hit = true;
+                    bad |= n != 0;
+                }
+                ValueDef::Param(pb, _) if pb == b => param = true,
+                _ => {}
+            });
+            if hit || param {
+                match owner(ub) {
+                    Some(x) if hit => outside.push((ub, i, x)),
+                    Some(_) => {}
+                    None => bad = true,
+                }
+            }
+        }
+    }
+    if bad {
+        skip.insert(b.index());
+        return Some(false);
+    }
+    if !outside.is_empty() {
+        let mut clones: SmallVec<[(Block, Value, Value); 4]> = SmallVec::new();
+        for &(_, i, x) in &outside {
+            let mut vals: SmallVec<[Value; 2]> = SmallVec::new();
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if matches!(f.values[v.index()].def, ValueDef::Result(d, _) if body.contains(&d)) && !vals.contains(&v) {
+                    vals.push(v);
+                }
+            });
+            for &v in &vals {
+                clone_body_value(f, body, x, v, &mut clones);
+            }
+            if f.inst(i).is_terminator() || f.inst(i).is_call() {
+                clone_lists(f, i);
+            }
+            resolve_args(f, i);
+            f.map_args(i, |v| clones.iter().find(|&&(cx, o, _)| cx == x && o == v).map_or(v, |&(_, _, n)| n));
+        }
+    }
     // needs[s_block] = params of b used in s's region
     let mut needs: Vec<(Block, SmallVec<[usize; 4]>)> = Vec::new();
-    let mut bad = false;
     for &ub in &f.layout {
         if ub == b {
             continue;
@@ -1016,6 +1164,34 @@ fn thread_one(f: &mut Function, skip: &mut BitSet) -> Option<bool> {
 }
 
 /// Gives instruction `i` private copies of its value lists.
+/// Recomputes the body value `v` of a threaded block at the top of its
+/// successor `x` (operands defined in the body first); returns the copy.
+fn clone_body_value(f: &mut Function, body: &[Inst], x: Block, v: Value, clones: &mut SmallVec<[(Block, Value, Value); 4]>) -> Value {
+    if let Some(&(_, _, n)) = clones.iter().find(|&&(cx, o, _)| cx == x && o == v) {
+        return n;
+    }
+    let ValueDef::Result(d, _) = f.values[v.index()].def else { return v };
+    let mut ops: SmallVec<[Value; 2]> = SmallVec::new();
+    f.for_each_arg(d, |a| ops.push(f.resolve(a)));
+    let mut map: SmallVec<[(Value, Value); 2]> = SmallVec::new();
+    for a in ops {
+        if matches!(f.values[a.index()].def, ValueDef::Result(ad, _) if body.contains(&ad)) {
+            let n = clone_body_value(f, body, x, a, clones);
+            map.push((a, n));
+        }
+    }
+    let data = *f.inst(d);
+    let ty = f.value_type(v);
+    let (ni, nv) = make1(f, data, ty);
+    resolve_args(f, ni);
+    f.map_args(ni, |a| map.iter().find(|&&(o, _)| o == a).map_or(a, |&(_, n)| n));
+    // After the copies it depends on (inserted at the top before it).
+    let at = clones.iter().filter(|&&(cx, _, _)| cx == x).count();
+    f.blocks[x.index()].insts.insert(at, ni);
+    clones.push((x, v, nv));
+    nv
+}
+
 fn clone_lists(f: &mut Function, i: Inst) {
     match *f.inst(i) {
         InstData::Call { callee, args } => {

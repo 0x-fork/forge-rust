@@ -168,6 +168,9 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dce",
             "jump_thread",
             "branch_dup",
+            // Threading leaves values only dead paths used (the previous
+            // contents of a word whose tag was rewritten, carried around a loop).
+            "dce",
             "cfg_simplify",
             "fsched",
             "switch_branches",
@@ -203,6 +206,9 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dce",
             "jump_thread",
             "branch_dup",
+            // Threading leaves values only dead paths used (the previous
+            // contents of a word whose tag was rewritten, carried around a loop).
+            "dce",
             "cfg_simplify",
             "fsched",
             "switch_branches",

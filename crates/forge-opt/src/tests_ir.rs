@@ -3434,3 +3434,95 @@ block3:
     assert_has(&t, "block1(v5: i64, v6: i64, v");
     assert_eq!(t.lines().find(|l| l.starts_with("block1(")).unwrap().matches(": i64").count(), 3, "{t}");
 }
+
+#[test]
+fn none_tag_merged_into_a_kept_word_is_threaded_to_the_exit() {
+    // An inlined `next()` returning a 4-byte `None` tag in the low half of
+    // a word whose other bits keep their old contents (block3), tested
+    // after the merge (block4) by a `trunc` that later blocks use again.
+    // The known low bits decide the test on that edge; once it goes
+    // straight to the exit, the old word is no longer carried around the
+    // loop.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2, v2)
+block1(v3: i64, v4: i64, v20: i64):
+  v5 = icmp ult v3, v0
+  brif v5, block2, block3
+block2:
+  v6 = imul v3, v1
+  jump block4(v6)
+block3:
+  v8 = iconst.i64 4294967295
+  v9 = iconst.i64 -4294967296
+  v10 = band v20, v9
+  v11 = bor v10, v8
+  jump block4(v11)
+block4(v12: i64):
+  v13 = trunc.i32 v12
+  v14 = iconst.i32 4294967295
+  v15 = icmp ne v13, v14
+  brif v15, block5, block6
+block5:
+  v16 = uext.i64 v13
+  v17 = iadd v4, v16
+  v18 = iconst.i64 1
+  v19 = iadd v3, v18
+  jump block1(v19, v17, v12)
+block6:
+  return v4
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = [(0u64, 5u64), (3, 7), (9, 0x1_0000_0003), (5, 0xffff_ffff), (4, 0x7fff_ffff_ffff_ffff)]
+        .iter()
+        .map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)]))
+        .collect();
+    let m = passes(src, &["jump_thread", "dce", "cfg_simplify"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "band");
+    assert_not(&t, "bor");
+    let header = t.lines().find(|l| l.starts_with("block1(")).unwrap();
+    assert_eq!(header.matches(": i64").count(), 2, "{t}");
+    // The whole pipeline agrees.
+    opt(src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn unknown_tag_bits_are_not_threaded() {
+    // Same shape, but the `None` edge only sets 16 of the 32 tested bits.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  brif v0, block2, block3
+block2:
+  jump block4(v1)
+block3:
+  v8 = iconst.i64 65535
+  v11 = bor v1, v8
+  jump block4(v11)
+block4(v12: i64):
+  v13 = trunc.i32 v12
+  v14 = iconst.i32 4294967295
+  v15 = icmp ne v13, v14
+  brif v15, block5, block6
+block5:
+  v16 = uext.i64 v13
+  return v16
+block6:
+  v17 = iconst.i64 77
+  return v17
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = [(0u64, 5u64), (1, 5), (0, 0xffff_0000), (1, 0xffff_0000), (0, u64::MAX), (1, u64::MAX)]
+        .iter()
+        .map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)]))
+        .collect();
+    let m = passes(src, &["jump_thread", "dce", "cfg_simplify"]);
+    check_runs(src, &m, &runs);
+    assert_has(&text(&m, "f"), "icmp ne");
+}
