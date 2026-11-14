@@ -10,9 +10,12 @@
 //! * non-volatile loads marked both `readonly` and `notrap`;
 //! * other non-volatile loads when nothing in the loop may write their
 //!   bytes (no aliasing store or copy, no call that may touch them) and
-//!   they are already read before the loop with no call in between, so
-//!   reading them in the preheader cannot fault (e.g. a partition's pivot,
-//!   with the scratch buffer it writes being a different `noalias` slice).
+//!   reading them in the preheader cannot fault: they are already read
+//!   before the loop with no call in between (e.g. a partition's pivot,
+//!   with the scratch buffer it writes being a different `noalias` slice),
+//!   or they read an argument's dereferenceable bytes
+//!   ([`Function::deref_args`]: `self.table`'s pointer in a loop over
+//!   `&mut self` that only writes the table's elements).
 
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
@@ -113,6 +116,14 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         li = LoopInfo::compute(f, &cfg, &dt);
     }
     let mut iblock = inst_blocks(f);
+    // Entry params with their dereferenceable bytes.
+    let deref: SmallVec<[(Value, i64); 4]> = match f.entry_block() {
+        Some(e) => {
+            let params = f.block_params(e);
+            f.deref_args.iter().chain(&f.ro_args).filter_map(|&(i, n)| params.get(i as usize).map(|&p| (p, n as i64))).collect()
+        }
+        None => SmallVec::new(),
+    };
     let alias = crate::alias::AliasInfo::compute_cx(f, cx);
     let mut in_loop = BitSet::new(f.blocks.len());
     // Innermost loops first (headers of inner loops come later in RPO).
@@ -160,7 +171,15 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 return false;
             }
             let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
-            !writes.iter().any(|w| alias.may_alias(w, &l)) && crate::ifconv::loaded_before_in(f, &cfg, &dt, i, ph)
+            if writes.iter().any(|w| alias.may_alias(w, &l)) {
+                return false;
+            }
+            let in_arg = || {
+                let (base, off) = crate::alias::decompose(f, addr, offset as i64);
+                let crate::alias::Base::Val(v) = base else { return false };
+                !ty.is_vector() && deref.iter().any(|&(p, n)| p == v && off >= 0 && off + ty.bytes() as i64 <= n)
+            };
+            in_arg() || crate::ifconv::loaded_before_in(f, &cfg, &dt, i, ph)
         };
         let mut hoisted: Vec<Inst> = Vec::new();
         let mut const_copies: FxHashMap<Value, Value> = FxHashMap::default();

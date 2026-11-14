@@ -3385,6 +3385,54 @@ block3:
 }
 
 #[test]
+fn licm_hoists_loads_of_dereferenceable_arguments() {
+    // for i in 0..n { self.table[i] += 1 }: `self.table`'s pointer is read
+    // only inside the loop, which may not run; `self` is dereferenceable,
+    // and the element stores go through another pointer.
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 3
+  jump block1(v2)
+block1(v5: i64):
+  v6 = icmp ult v5, v1
+  brif v6, block2, block3
+block2:
+  v7 = load.i64 notrap v0+32
+  v8 = ishl v5, v4
+  v9 = iadd v7, v8
+  v10 = load.i64 notrap v9
+  v11 = iadd v10, v3
+  store notrap v11, v9
+  v12 = iadd v5, v3
+  jump block1(v12)
+block3:
+  return v2
+}
+"#;
+    let licm = |deref: &[(u32, u32)]| {
+        let mut m = parse(src);
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+        for b in m.bodies.iter_mut().flatten() {
+            b.noalias_args = vec![0];
+            b.deref_args = deref.to_vec();
+            run_pass("licm", b, &cx);
+            forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("licm: {e}\n{b}"));
+        }
+        let t = text(&m, "f");
+        t.find("load.i64 notrap v0+32").unwrap() < t.find("block1(").unwrap()
+    };
+    assert!(licm(&[(0, 48)]));
+    // Unknown or too few dereferenceable bytes: the load could fault.
+    assert!(!licm(&[]));
+    assert!(!licm(&[(0, 36)]));
+    assert!(!licm(&[(1, 48)]));
+}
+
+#[test]
 fn constants_sink_to_their_rare_uses() {
     use forge_interp::Val;
     let src = r#"

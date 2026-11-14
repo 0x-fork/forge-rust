@@ -69,6 +69,11 @@ pub struct Function {
     /// the function runs, memory accessed through one of them is accessed
     /// through no pointer derived from another.
     pub noalias_args: Vec<u32>,
+    /// Entry params (by index) pointing to memory that stays dereferenceable
+    /// for this many bytes while the function runs (`&T` and `&mut T`
+    /// arguments, values passed by reference, the return slot): a load from
+    /// it cannot fault wherever it is placed.
+    pub deref_args: Vec<(u32, u32)>,
     /// Preferred order to emit blocks in (set by block layout; empty means
     /// `layout`). `layout` stays the order code generation works in.
     pub emit_order: Vec<Block>,

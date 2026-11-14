@@ -632,9 +632,16 @@ fn mark_readonly_arg_loads<'tcx>(
     let mut idx = usize::from(matches!(fn_abi.ret.mode, PassMode::Indirect { .. }));
     let mut ro: smallvec::SmallVec<[(Value, i64); 4]> = smallvec::SmallVec::new();
     let mut noalias: Vec<u32> = Vec::new();
+    let mut deref: Vec<(u32, u32)> = Vec::new();
+    let mut add_deref = |idx: usize, size: u64| {
+        if size > 0 && idx < params.len() {
+            deref.push((idx as u32, size.min(u32::MAX as u64) as u32));
+        }
+    };
     if idx == 1 {
         // The return slot: the caller hands out memory nothing else names.
         noalias.push(0);
+        add_deref(0, fn_abi.ret.layout.size.bytes());
     }
     for arg in fn_abi.args.iter() {
         let n = crate::abi::arg_abi_params(tcx, arg).len();
@@ -643,6 +650,15 @@ fn mark_readonly_arg_loads<'tcx>(
             PassMode::Pair(a, _) if a.regular.contains(ArgAttribute::NoAlias) && n == 2 => noalias.push(idx as u32),
             // A value passed by reference: the callee's own copy.
             PassMode::Indirect { attrs, .. } if attrs.regular.contains(ArgAttribute::NoAlias) && n == 1 => noalias.push(idx as u32),
+            _ => {}
+        }
+        // rustc sets a pointee size only where the memory stays valid for
+        // the whole call (`&T` of a `Freeze` type, `&mut T` of an `Unpin`
+        // one: not `Box`); `Option<&T>` has it too but may be null.
+        match arg.mode {
+            PassMode::Direct(attrs) if attrs.regular.contains(ArgAttribute::NonNull) && n == 1 => add_deref(idx, attrs.pointee_size.bytes()),
+            PassMode::Pair(a, _) if a.regular.contains(ArgAttribute::NonNull) && n == 2 => add_deref(idx, a.pointee_size.bytes()),
+            PassMode::Indirect { attrs, .. } if attrs.regular.contains(ArgAttribute::NonNull) && n == 1 => add_deref(idx, attrs.pointee_size.bytes()),
             _ => {}
         }
         if let PassMode::Direct(attrs) = arg.mode {
@@ -661,6 +677,7 @@ fn mark_readonly_arg_loads<'tcx>(
     }
     func.ro_args = ro.iter().map(|&(p, n)| (params.iter().position(|&q| q == p).unwrap() as u32, n as u32)).collect();
     func.noalias_args = noalias.into_iter().filter(|&i| (i as usize) < params.len()).collect();
+    func.deref_args = deref;
 }
 
 /// An `assume` whose condition is known to be false in this session.
