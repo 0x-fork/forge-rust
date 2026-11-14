@@ -243,6 +243,34 @@ impl<'a> Lower<'a> {
     /// Address mode for an access of `size` bytes at `addr + offset`.
     pub(super) fn amode(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> AMode {
         let addr = self.f.resolve(addr);
+        // `base + (i << log2(size))` shared by several accesses of this
+        // block (a swap's load and store): each access uses `[base, i, lsl]`.
+        if offset == 0
+            && size.is_power_of_two()
+            && size > 1
+            && self.c.uses[addr.index()] > 1
+            && let Some(d) = self.f.value_inst(addr)
+            && self.c.inst_block[d.index()] == self.c.inst_block[user.index()]
+            && !self.c.fused[d.index()]
+            && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
+        {
+            let log2 = size.trailing_zeros() as u64;
+            for (base, idx) in [(args[0], args[1]), (args[1], args[0])] {
+                if let Some(di) = self.f.value_inst(self.f.resolve(idx))
+                    && let InstData::Binary { op: BinaryOp::Ishl, args: sa } = *self.f.inst(di)
+                    && self.iconst(sa[1]).map(|k| k & 63) == Some(log2)
+                    && self.iconst(base).is_none()
+                {
+                    let (base, x) = (self.f.resolve(base), self.f.resolve(sa[0]));
+                    self.c.uses[base.index()] += 1;
+                    self.c.uses[x.index()] += 1;
+                    self.consume(addr);
+                    let rn = self.reg(base);
+                    let rm = self.reg(x);
+                    return AMode::RegReg { rn, rm, scaled: true };
+                }
+            }
+        }
         if let Some(d) = self.f.value_inst(addr) {
             match *self.f.inst(d) {
                 InstData::StackAddr { slot, offset: o } => {
