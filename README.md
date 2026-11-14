@@ -376,9 +376,8 @@ writer: `R_X86_64_PLT32` calls, `REX_GOTPCRELX` GOT loads for imported, weak
 and exported symbols (relaxed by the linker when they bind locally),
 general-dynamic thread-locals (`lea rdi, sym@TLSGD` / `call
 __tls_get_addr` in the 16-byte form linkers relax to initial-exec or
-local-exec), `.eh_frame` built from the frame description. Panics abort
-(no landing pads in the x86-64 backend), and the code needs an x86-64-v2
-CPU (SSE4.2, POPCNT). The same scripts drive it with
+local-exec), `.eh_frame` built from the frame description, `panic=unwind`
+(see Unwinding). The code needs an x86-64-v2 CPU (SSE4.2, POPCNT). The same scripts drive it with
 `FORGE_LINUX_ARCH=amd64`, in a `linux/amd64` container (emulated on Apple
 silicon, so timings are indicative only):
 
@@ -424,14 +423,16 @@ per-function garbage collection.
 ## Unwinding
 
 `panic=unwind` works on aarch64-apple-darwin,
-aarch64-unknown-linux-gnu and x86_64-apple-darwin: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
+aarch64-unknown-linux-gnu, x86_64-apple-darwin and
+x86_64-unknown-linux-gnu: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
 during unwinding aborts like with LLVM, and libtest harnesses
 (`#[should_panic]`, failing tests) behave the same. `tests/run_unwind.sh`
 compares six programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
-`TARGET=aarch64-unknown-linux-gnu`, linked and run in the container; for
-x86-64 with `TARGET=x86_64-apple-darwin`, run under Rosetta 2);
-`regex-syntax`'s test suite (147 tests) gives the same output with both
-backends on both targets.
+`TARGET=aarch64-unknown-linux-gnu`, linked and run in the container, or
+`FORGE_LINUX_ARCH=amd64 TARGET=x86_64-unknown-linux-gnu` in the emulated
+one; for x86-64 Darwin with `TARGET=x86_64-apple-darwin`, run under
+Rosetta 2); `regex-syntax`'s test suite (147 tests) gives the same output
+with both backends on these targets.
 
 How it is built:
 
@@ -466,26 +467,36 @@ How it is built:
   section, so the linker can drop it with the function). Functions with
   landing pads have their FDE under a second CIE with the augmentation
   `zPLR`: the personality pointer is indirect and pc-relative
-  (`R_AARCH64_PREL32` to a hidden weak `DW.ref.rust_eh_personality` slot
-  in `.data`, which holds the `R_AARCH64_ABS64` address, as GCC and LLVM
+  (`R_AARCH64_PREL32` / `R_X86_64_PC32` to a hidden weak
+  `DW.ref.rust_eh_personality` slot in `.data`, which holds the
+  `R_AARCH64_ABS64` / `R_X86_64_64` address, as GCC and LLVM
   do: `.eh_frame` stays free of dynamic relocations), and the FDE's
   augmentation data is the pc-relative LSDA pointer. The relocations of
   `.eh_frame` are written in address order: GNU ld reads the section in
   one pass and otherwise gives up on `.eh_frame_hdr`.
-* **x86-64 (Mach-O).** The same scheme: the call ends its machine block,
+* **x86-64.** The same scheme: the call ends its machine block,
   the pad reads the exception pointer from `rax`, and each call site is
   recorded with the length of its `call` instruction (the personality
   looks up the return address minus one). Every function that calls is an
   `rbp` frame whose callee-saved registers (at most five: `rbx`,
   `r12`-`r15`) are pushed right below the saved `rbp`, which is exactly
   what `UNWIND_X86_64_MODE_RBP_FRAME` describes, so no function needs a
-  DWARF FDE. `FORGE_TEST_TRIPLE=x86_64-apple-darwin` runs the IR
+  DWARF FDE on Mach-O; on ELF the same description becomes the FDE, and
+  the LSDA and personality go the ELF way above.
+  `FORGE_TEST_TRIPLE=x86_64-apple-darwin` (or `FORGE_LINUX_ARCH=amd64
+  scripts/linux/test-e2e.sh`) runs the IR
   end-to-end test (C++ exceptions through cleanup and catch pads);
   `regex-syntax`'s 147 tests print the same as with LLVM (dev and
   release). syn with `panic=unwind` for x86_64-apple-darwin (parsing
   11 MB under Rosetta 2): compiled with 3.6x less CPU than LLVM (4.3 s
   against 15.6 s; 2.6 s against 4.0 s wall), runs 1.23x faster (8.18G
-  against 10.05G cycles).
+  against 10.05G cycles). For x86_64-unknown-linux-gnu (emulated
+  container, so indicative only): `tests/run_unwind.sh` and
+  `regex-syntax`'s 147 tests (dev and release) match LLVM, and syn with
+  `panic=unwind` (`CARGO_PROFILE_RELEASE_PANIC=unwind scripts/linux/compare.py
+  --crate bench/compile/synbench`) gives the same output, compiled with
+  3.7x less CPU (4.1 s against 15.3 s; 3.1 s against 4.7 s wall) and
+  running 1.23x faster (1.19 s against 1.46 s of CPU, minimum of 3).
 
 Cost (syn parsing 11 MB): with `panic=abort` nothing changes (the objects
 are byte-identical to before). With `panic=unwind` Forge runs 1.29x faster
@@ -506,8 +517,7 @@ ten microbenchmarks with unwinding run within 2% of their abort builds
 
 ## Not supported yet
 
-* Unwinding on x86-64 ELF (landing pads there are Mach-O only so far:
-  use `-Cpanic=abort`) and Windows (SEH). Foreign
+* Unwinding on Windows (SEH). Foreign
   exceptions are treated like LLVM does (cleanups run, `catch_unwind`
   aborts on them) but are untested.
 * Vectorization of float reductions (would reorder sums: Rust has no

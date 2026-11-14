@@ -20,7 +20,7 @@
 //! * [`emit`]: frame layout (rbp frames, described by a compact unwind
 //!   encoding that the ELF writer turns into `.eh_frame`), allocator edits,
 //!   encoding ([`encode`]), RIP-relative literal pool, call sites of
-//!   invoking calls for the LSDA (`panic=unwind`, Mach-O).
+//!   invoking calls for the LSDA (`panic=unwind`, Mach-O and ELF).
 //!
 //! Darwin and Linux differ in two places: on ELF the address of an exported
 //! symbol is loaded from the GOT (it can be preempted in a shared object),
