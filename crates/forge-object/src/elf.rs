@@ -8,9 +8,9 @@
 //!   collection drops the sections of the others.
 //! * Symbols carry no prefix. `Import` declarations only become undefined
 //!   symbols when a relocation refers to them (`symbols.rs`).
-//! * Unwind information is `.eh_frame` (see [`eh_frame`]); there is no LSDA
-//!   (Forge compiles for `panic=abort`), the tables serve backtraces,
-//!   debuggers and profilers.
+//! * Unwind information is `.eh_frame` (see [`eh_frame`]). Functions with
+//!   landing pads (`panic=unwind`) get their LSDA in
+//!   `.gcc_except_table.<name>` and a CIE that names the personality routine.
 //! * `.note.GNU-stack` marks the stack non-executable.
 
 use forge_codegen::{Arch, CompiledFunction, RelocKind, Triple, UnwindInfo};
@@ -144,7 +144,7 @@ pub(crate) fn write(
     }
 
     if opts.unwind_info && !funcs.is_empty() {
-        eh_frame(&mut obj, funcs, &func_sec)?;
+        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec)?;
     }
 
     // Non-executable stack.
@@ -210,6 +210,8 @@ const DW_CFA_DEF_CFA: u8 = 0x0c;
 const DW_CFA_DEF_CFA_OFFSET: u8 = 0x0e;
 /// DW_EH_PE_pcrel | DW_EH_PE_sdata4
 const PTR_ENC: u8 = 0x1b;
+/// DW_EH_PE_indirect | DW_EH_PE_pcrel | DW_EH_PE_sdata4
+const PERSONALITY_ENC: u8 = 0x9b;
 const DW_SP: u8 = 31;
 const DW_FP: u8 = 29;
 const DW_LR: u8 = 30;
@@ -311,41 +313,87 @@ fn pad8(out: &mut Vec<u8>, start: usize) {
     }
 }
 
-/// Writes `.eh_frame`: one CIE and an FDE per function. FDEs address their
-/// function through its section symbol (pc-relative, `R_AARCH64_PREL32`),
-/// so the linker drops the FDE along with a discarded function section.
-fn eh_frame(obj: &mut Object<'_>, funcs: &[(FuncId, CompiledFunction)], func_sec: &[SectionId]) -> Result<(), ObjectError> {
-    let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
-    // CIE.
+/// Appends a CIE with the common call frame setup (`CFA = sp`). With
+/// `personality`, the augmentation is "zPLR" and the offset of the
+/// personality pointer (to relocate) is returned; otherwise it is "zR".
+fn cie(data: &mut Vec<u8>, personality: bool) -> Option<u64> {
+    let start = data.len();
+    let mut at = None;
     data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
     data.extend_from_slice(&0u32.to_le_bytes()); // CIE id
     data.push(1); // version
-    data.extend_from_slice(b"zR\0");
-    uleb(&mut data, CODE_ALIGN as u64);
+    data.extend_from_slice(if personality { &b"zPLR\0"[..] } else { &b"zR\0"[..] });
+    uleb(data, CODE_ALIGN as u64);
     data.push((DATA_ALIGN & 0x7f) as u8); // sleb128(-8)
-    uleb(&mut data, DW_LR as u64); // return address register
-    uleb(&mut data, 1); // augmentation data length
-    data.push(PTR_ENC);
+    uleb(data, DW_LR as u64); // return address register
+    if personality {
+        uleb(data, 7); // augmentation data length
+        data.push(PERSONALITY_ENC);
+        at = Some(data.len() as u64);
+        data.extend_from_slice(&0u32.to_le_bytes()); // personality pointer slot (relocated)
+        data.push(PTR_ENC); // LSDA pointers
+    } else {
+        uleb(data, 1); // augmentation data length
+    }
+    data.push(PTR_ENC); // FDE pointers
     data.push(DW_CFA_DEF_CFA);
-    uleb(&mut data, DW_SP as u64);
-    uleb(&mut data, 0);
-    pad8(&mut data, 0);
-    let cie_len = (data.len() - 4) as u32;
-    data[0..4].copy_from_slice(&cie_len.to_le_bytes());
+    uleb(data, DW_SP as u64);
+    uleb(data, 0);
+    pad8(data, start);
+    let len = (data.len() - start - 4) as u32;
+    data[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    at
+}
 
+/// Writes `.eh_frame`: a CIE and an FDE per function. FDEs address their
+/// function through its section symbol (pc-relative, `R_AARCH64_PREL32`),
+/// so the linker drops the FDE along with a discarded function section.
+///
+/// Functions with landing pads (`panic=unwind`) use a second CIE with the
+/// augmentation "zPLR": it names the personality routine through a pointer
+/// slot (`DW.ref.<personality>`, a hidden weak data object like the ones
+/// GCC and LLVM emit, so the read-only `.eh_frame` needs no dynamic
+/// relocation), and each FDE points to the function's LSDA, which lives in
+/// its own `.gcc_except_table.<function>` section.
+fn eh_frame(
+    obj: &mut Object<'_>,
+    decls: &ModuleDecls,
+    syms: &mut Symbols<'_>,
+    funcs: &[(FuncId, CompiledFunction)],
+    func_sec: &[SectionId],
+) -> Result<(), ObjectError> {
+    let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
+    cie(&mut data, false);
+    let has_lsda = |cf: &CompiledFunction| !cf.lsda.is_empty() && matches!(cf.unwind, UnwindInfo::CompactUnwind(_));
+    let lsda_cie = data.len();
+    let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) { cie(&mut data, true) } else { None };
+
+    // (offset in .eh_frame, section the 32-bit pc-relative field points to)
     let mut relocs: Vec<(u64, SectionId)> = Vec::with_capacity(funcs.len());
-    for (k, (_, cf)) in funcs.iter().enumerate() {
+    for (k, (id, cf)) in funcs.iter().enumerate() {
         let UnwindInfo::CompactUnwind(enc) = cf.unwind else { continue };
         let Some(cfi) = aarch64_cfi(enc) else {
             return Err(ObjectError(format!("unwind encoding {enc:#x} has no DWARF form")));
         };
+        let lsda = has_lsda(cf);
         let start = data.len();
+        let cie_at = if lsda { lsda_cie } else { 0 };
         data.extend_from_slice(&0u32.to_le_bytes()); // length, patched below
-        data.extend_from_slice(&((start + 4) as u32).to_le_bytes()); // distance back to the CIE
+        data.extend_from_slice(&((start + 4 - cie_at) as u32).to_le_bytes()); // distance back to the CIE
         relocs.push((data.len() as u64, func_sec[k]));
         data.extend_from_slice(&0u32.to_le_bytes()); // pc begin (relocated)
         data.extend_from_slice(&(cf.code.len() as u32).to_le_bytes()); // pc range
-        data.push(0); // augmentation data length
+        if lsda {
+            let mut name = b".gcc_except_table.".to_vec();
+            name.extend_from_slice(decls.func(*id).name.as_bytes());
+            let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
+            obj.set_section_data(et, cf.lsda.clone(), 4);
+            data.push(4); // augmentation data length
+            relocs.push((data.len() as u64, et));
+            data.extend_from_slice(&0u32.to_le_bytes()); // LSDA (relocated)
+        } else {
+            data.push(0); // augmentation data length
+        }
         data.extend_from_slice(&cfi);
         pad8(&mut data, start);
         let len = (data.len() - start - 4) as u32;
@@ -353,13 +401,51 @@ fn eh_frame(obj: &mut Object<'_>, funcs: &[(FuncId, CompiledFunction)], func_sec
     }
     let sec = obj.add_section(Vec::new(), b".eh_frame".to_vec(), SectionKind::ReadOnlyData);
     obj.set_section_data(sec, data, 8);
-    for (at, fsec) in relocs {
-        let symbol = obj.section_symbol(fsec);
+    let prel32 = RelocationFlags::Elf { r_type: elf::R_AARCH64_PREL32 };
+    // Relocations in address order: GNU ld reads `.eh_frame` and its
+    // relocations in one pass (out of order, it gives up on `.eh_frame_hdr`).
+    if let Some(at) = personality_at {
+        let personality = match decls.personality.or_else(|| decls.func_by_name("rust_eh_personality")) {
+            Some(p) => syms.func(obj, p),
+            None => obj.add_symbol(Symbol {
+                name: b"rust_eh_personality".to_vec(),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Unknown,
+                weak: false,
+                section: SymbolSection::Undefined,
+                flags: SymbolFlags::None,
+            }),
+        };
+        let mut name = b"DW.ref.".to_vec();
+        name.extend_from_slice(&obj.symbol(personality).name);
+        // One slot per object; the linker binds every reference to one
+        // copy (weak, hidden), which also lets it merge the CIEs.
+        let slot = obj.add_symbol(Symbol {
+            name: name.clone(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope: SymbolScope::Linkage,
+            weak: true,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        let slot_sec = obj.add_subsection(StandardSection::Data, &name);
+        obj.add_symbol_data(slot, slot_sec, &[0; 8], 8);
         obj.add_relocation(
-            sec,
-            Relocation { offset: at, symbol, addend: 0, flags: RelocationFlags::Elf { r_type: elf::R_AARCH64_PREL32 } },
+            slot_sec,
+            Relocation { offset: 0, symbol: personality, addend: 0, flags: RelocationFlags::Elf { r_type: elf::R_AARCH64_ABS64 } },
         )
         .map_err(|e| ObjectError(e.to_string()))?;
+        obj.add_relocation(sec, Relocation { offset: at, symbol: slot, addend: 0, flags: prel32 })
+            .map_err(|e| ObjectError(e.to_string()))?;
+    }
+    for (at, target) in relocs {
+        let symbol = obj.section_symbol(target);
+        obj.add_relocation(sec, Relocation { offset: at, symbol, addend: 0, flags: prel32 })
+            .map_err(|e| ObjectError(e.to_string()))?;
     }
     Ok(())
 }
@@ -563,5 +649,80 @@ block0(v0: i64):
         assert!(strip(&fdes[1].2).is_empty());
         // w: stp x29, x30, [sp, #-16]! / mov x29, sp
         assert_eq!(strip(&fdes[2].2), [0x41, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x41, 0x0c, 29, 16]);
+    }
+
+    /// A function with landing pads: LSDA section, "zPLR" CIE, personality slot.
+    #[test]
+    fn lsda_and_personality() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let cf = |lsda: &[u8]| CompiledFunction {
+            code: code(&[0xD65F_03C0]),
+            relocs: vec![],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 1,
+            lsda: lsda.to_vec(),
+        };
+        let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00];
+        let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table)), (func("l"), cf(&table))];
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        assert_eq!(obj.section_by_name(".gcc_except_table.g").unwrap().data().unwrap(), table);
+        assert_eq!(obj.section_by_name(".gcc_except_table.l").unwrap().data().unwrap(), table);
+        assert!(obj.section_by_name(".gcc_except_table.f").is_none());
+
+        // The personality slot: hidden, weak, 8 bytes pointing to the routine.
+        let slot = obj.symbols().find(|s| s.name() == Ok("DW.ref.rust_eh_personality")).unwrap();
+        let object::SymbolFlags::Elf { st_info, st_other } = slot.flags() else { panic!() };
+        assert_eq!((st_info >> 4, st_info & 15, st_other, slot.size()), (elf::STB_WEAK, elf::STT_OBJECT, elf::STV_HIDDEN, 8));
+        let slot_sec = obj.section_by_name(".data.DW.ref.rust_eh_personality").unwrap();
+        let target = |r: &object::Relocation| {
+            let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+            let s = obj.symbol_by_index(i).unwrap();
+            match s.section_index() {
+                Some(sec) if s.kind() == object::SymbolKind::Section => obj.section_by_index(sec).unwrap().name().unwrap().to_string(),
+                _ => s.name().unwrap().to_string(),
+            }
+        };
+        let rs: Vec<_> = slot_sec.relocations().map(|(o, r)| (o, r.flags(), target(&r))).collect();
+        assert_eq!(rs, vec![(0, RF::Elf { r_type: elf::R_AARCH64_ABS64 }, "rust_eh_personality".to_string())]);
+
+        let sec = obj.section_by_name(".eh_frame").unwrap();
+        let data = sec.data().unwrap();
+        let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        // CIE 0 is "zR"; CIE 1 is "zPLR".
+        let c1 = 4 + u32_at(0) as usize;
+        assert_eq!(&data[8..12], b"\x01zR\0");
+        assert_eq!(u32_at(c1 + 4), 0);
+        assert_eq!(&data[c1 + 8..c1 + 14], b"\x01zPLR\0");
+        // code align, data align, return register, 7 bytes: P encoding + pointer, L, R encodings.
+        assert_eq!(&data[c1 + 14..c1 + 19], [4, 0x78, 30, 7, 0x9b]);
+        assert_eq!(&data[c1 + 23..c1 + 29], [0x1b, 0x1b, 0x0c, 31, 0, 0]);
+        // FDEs: f under CIE 0 without augmentation data, g and l under CIE 1 with an LSDA pointer.
+        let mut at = c1 + 4 + u32_at(c1) as usize;
+        let mut fdes = Vec::new();
+        while at < data.len() {
+            let len = u32_at(at) as usize;
+            assert_eq!((len + 4) % 8, 0);
+            fdes.push((at, at + 4 - u32_at(at + 4) as usize, data[at + 16]));
+            at += 4 + len;
+        }
+        assert_eq!(fdes.iter().map(|f| (f.1, f.2)).collect::<Vec<_>>(), [(0, 0), (c1, 4), (c1, 4)]);
+        let rs: Vec<_> = sec.relocations().map(|(o, r)| (o as usize, r.flags(), target(&r))).collect();
+        let prel = RF::Elf { r_type: elf::R_AARCH64_PREL32 };
+        let mut want = vec![
+            (fdes[0].0 + 8, prel, ".text.f".to_string()),
+            (fdes[1].0 + 8, prel, ".text.g".to_string()),
+            (fdes[1].0 + 17, prel, ".gcc_except_table.g".to_string()),
+            (fdes[2].0 + 8, prel, ".text.l".to_string()),
+            (fdes[2].0 + 17, prel, ".gcc_except_table.l".to_string()),
+            (c1 + 19, prel, "DW.ref.rust_eh_personality".to_string()),
+        ];
+        // In address order (GNU ld needs that to build `.eh_frame_hdr`).
+        want.sort_by_key(|w| w.0);
+        assert_eq!(rs, want);
     }
 }

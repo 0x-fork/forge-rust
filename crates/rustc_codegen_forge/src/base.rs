@@ -57,10 +57,10 @@ impl<'tcx> ModuleCx<'tcx> {
             None
         };
         // Landing pads need the LSDA and personality in the object's unwind
-        // tables: written for Mach-O only so far. Elsewhere panics keep the
+        // tables: written for Mach-O and ELF. Elsewhere panics keep the
         // old behaviour (no cleanup code: build with `-Cpanic=abort`).
         let unwind = tcx.sess.panic_strategy().unwinds()
-            && tcx.sess.target.llvm_target.contains("apple")
+            && (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux"))
             // The x86-64 backend has no landing pads yet.
             && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
             && !crate::env_flag("FORGE_NO_UNWIND");

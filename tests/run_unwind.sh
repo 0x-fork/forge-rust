@@ -6,19 +6,38 @@
 #   tests/run_unwind.sh                 # all programs, -Copt-level 0 1 2 3
 #   OPTS="3" tests/run_unwind.sh drop_order
 #   FORGE_VERIFY_EACH_PASS=1 tests/run_unwind.sh
+#   TARGET=aarch64-unknown-linux-gnu tests/run_unwind.sh   # links and runs in the container (scripts/linux)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${OUT:-$ROOT/bench/out/unwind}
 OPTS=${OPTS:-0 1 2 3}
 RUSTC="$HOME/.cargo/bin/rustc +nightly --edition=2021"
+RUNNER=
+if [ -n "$TARGET" ]; then
+    # Cross-compiled: the container links and runs, so OUT must be inside
+    # the repository (the container mounts it).
+    . "$ROOT/scripts/linux/env.sh"
+    RUSTC="$RUSTC --target $TARGET -Clinker=$FORGE_LINUX_CC"
+    RUNNER=$FORGE_LINUX_RUN
+    [ "$OUT" = "$ROOT/bench/out/unwind" ] && OUT="$ROOT/target-linux/unwind"
+fi
 export RUSTC_ICE=0
 mkdir -p "$OUT"
 names=${*:-$(cd "$ROOT/tests/rust_unwind" && ls *.rs | sed 's/\.rs$//')}
 fail=0
+# In the container stdout and stderr are merged there: docker forwards two
+# streams in no particular order.
+exe() {
+    if [ -n "$RUNNER" ]; then
+        $RUNNER sh -c '"$@" 2>&1' sh "$@"
+    else
+        "$@"
+    fi
+}
 # Runs a binary; stdout, stderr and the exit status, with the binary's own
 # name, the harness timing and thread ids normalized.
 run() {
-    (cd "$OUT" && "./$1" $2 2>&1; echo "exit $?") 2>/dev/null |
+    (cd "$OUT" && exe "./$1" $2 2>&1; echo "exit $?") 2>/dev/null |
         sed -e "s/$1/BIN/g" -e 's/finished in [0-9.]*s/finished in Ts/' -e "s/' ([0-9]*) panicked/' (TID) panicked/"
 }
 for name in $names; do
