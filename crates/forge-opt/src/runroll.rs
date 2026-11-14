@@ -16,6 +16,11 @@
 //! with `j < 4` differs from `end`. The unrolled copies then skip three
 //! tests and branches out of four, and constant folding merges the pointer
 //! increments into load/store offsets. The original loop runs the rest.
+//!
+//! A step with the sign bit set counts down (`k = -m`, reversed slice
+//! iterators): the distance left is then `p - end`, tested against `4m`.
+//! Steps whose fourfold does not fit the type are left alone, since the
+//! guard constant would wrap.
 
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
@@ -28,6 +33,16 @@ use crate::util::*;
 
 const FACTOR: usize = 4;
 const MAX_BODY: usize = 24;
+
+/// Direction and guard distance of a step: (counts down, `FACTOR * |step|`),
+/// or `None` if that distance does not fit `ty`.
+fn guard_distance(ty: Type, step: u128) -> Option<(bool, u128)> {
+    let step = mask(ty, step);
+    let down = sext(ty, step) < 0;
+    let mag = if down { mask(ty, step.wrapping_neg()) } else { step };
+    let dist = mag.checked_mul(FACTOR as u128)?;
+    (mag != 0 && mask(ty, dist) == dist).then_some((down, dist))
+}
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
@@ -156,7 +171,7 @@ fn find(f: &Function, done: &[Block]) -> Option<Plan> {
             None
         };
         let Some((ty, step)) = step else { continue };
-        if step == 0 || ty != f.value_type(pv) || !f.value_type(pv).is_int() {
+        if step == 0 || ty != f.value_type(pv) || !f.value_type(pv).is_int() || guard_distance(ty, step).is_none() {
             continue;
         }
         // Header values must not be used after the loop except through the
@@ -217,7 +232,7 @@ fn find_self_loop(f: &Function, h: Block) -> Option<Plan> {
     let &InstData::Binary { op: BinaryOp::Iadd, args: [a, c] } = f.value_inst_data(args[iv])? else { return None };
     let step = if strip(a) == pv { iconst_of(f, c) } else if strip(c) == pv { iconst_of(f, a) } else { None };
     let (ty, step) = step?;
-    if step == 0 || ty != f.value_type(pv) {
+    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() {
         return None;
     }
     // H's values reach the outside only through the exit edge's arguments.
@@ -303,8 +318,11 @@ fn apply(f: &mut Function, p: &Plan) {
     }
     let u = f.create_block();
     let div = dparams[p.iv];
-    let (ri, rv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [p.end, div] }, ty);
-    let (ki, kv) = make_const(f, ty, mask(ty, p.step.wrapping_mul(FACTOR as u128))).unwrap();
+    // Distance left to `end`, in the direction the induction value moves.
+    let (down, dist) = guard_distance(ty, p.step).expect("checked by find");
+    let left = if down { [div, p.end] } else { [p.end, div] };
+    let (ri, rv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: left }, ty);
+    let (ki, kv) = make_const(f, ty, dist).unwrap();
     let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Uge, args: [rv, kv] }, Type::I8);
     f.append_inst(d, ri);
     f.append_inst(d, ki);

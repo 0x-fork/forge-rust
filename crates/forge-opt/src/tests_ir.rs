@@ -2755,6 +2755,67 @@ block3(v18: i64):
 }
 
 #[test]
+fn runtime_unrolling_of_down_counting_loops_tests_the_distance_to_the_end() {
+    // p runs from 9n down to n in steps of -8 (a reversed slice iterator):
+    // the unrolled copies may run only while p - end >= 32. Testing
+    // `end - p uge -32` let them run past `end` (found by self-hosting:
+    // `Vec::extend(xs.iter().rev())` in forge-aarch64 wrote out of bounds).
+    use forge_interp::Val;
+    let top = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v30 = iconst.i64 3
+  v32 = ishl v0, v30
+  v31 = iadd v32, v0
+  jump block1(v31, v1)
+block1(v2: i64, v4: i64):
+  v5 = icmp ne v2, v0
+  brif v5, block2, block3
+block2:
+  v12 = imul v2, v2
+  v13 = iadd v4, v12
+  v14 = iconst.i64 -8
+  v15 = iadd v2, v14
+  jump block1(v15, v13)
+block3:
+  return v4
+}
+"#;
+    let bottom = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v30 = iconst.i64 3
+  v32 = ishl v0, v30
+  v31 = iadd v32, v0
+  v20 = icmp eq v0, v1
+  brif v20, block3(v1), block1(v31, v1)
+block1(v2: i64, v4: i64):
+  v12 = imul v2, v2
+  v13 = iadd v4, v12
+  v14 = iconst.i64 -8
+  v15 = iadd v2, v14
+  v5 = icmp ne v15, v0
+  brif v5, block1(v15, v13), block3(v13)
+block3(v18: i64):
+  return v18
+}
+"#;
+    for src in [top, bottom] {
+        let runs: Vec<(&str, Vec<Val>)> = (0..14).map(|n| ("f", vec![Val::u64(n)])).collect();
+        let m = passes(src, &["runroll", "cfg_simplify", "instcombine", "dce"]);
+        let t = text(&m, "f");
+        assert!(t.matches("imul").count() >= 4, "not unrolled:\n{t}");
+        check_runs(src, &m, &runs);
+    }
+    // A step whose fourfold wraps (2^62 * 4 = 0) has no usable guard.
+    let wraps = top.replace("iconst.i64 -8", "iconst.i64 4611686018427387904");
+    let m = passes(&wraps, &["runroll", "cfg_simplify", "instcombine", "dce"]);
+    assert_eq!(text(&m, "f").matches("imul").count(), 1);
+}
+
+#[test]
 fn whitespace_tests_become_a_bit_test_and_decoded_chars_skip_the_none_check() {
     // f(c) = is ascii whitespace (c == 32 || c - 9 <= 4) ? 1 : 0, after a
     // join whose incoming values are bounded (never the -1 "None" niche).
