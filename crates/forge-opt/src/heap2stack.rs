@@ -100,7 +100,9 @@ fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
         .flat_map(|&b| f.block_insts(b).iter().map(move |&i| (b, i)))
         .filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee_is(cx.decls, callee, "__rust_alloc")))
         .collect();
-    if allocs.is_empty() {
+    // Without any deallocation in the function its allocations are handed
+    // on (constructors): not worth indexing the uses.
+    if allocs.is_empty() || !f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee_is(cx.decls, callee, "__rust_dealloc"))) {
         return false;
     }
     let (mut us, mut incoming) = users(f);
