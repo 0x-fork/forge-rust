@@ -84,13 +84,13 @@ that is what makes `hashmap` (hashbrown's NEON groups) faster than LLVM.
 
 | workload | LLVM | Forge | Forge / LLVM |
 |---|---:|---:|---:|
-| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 7) | 3.86–3.98 G | 4.53 G | **1.14–1.17×** (instructions 18.1 G / 20.6 G: 1.14×) |
-| `syn` (CPU time) | 1.20 s | 1.57 s | ~1.3× |
+| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 5–7) | 3.86–3.98 G | 3.70–3.75 G | **0.94–0.97×: Forge is faster** (instructions 18.1 G / 15.9 G: 0.88×) |
+| `syn` (CPU time, min of 7, machine loaded) | 1.23 s | 1.12 s | ~0.91× |
 | `regex` + `serde_json` (bench/realworld) | 0.011 s | 0.014 s | ~1.3× (too short to be precise) |
 
 Outputs are identical. Cycles and instructions come from `/usr/bin/time -l`;
-they move far less than CPU time on the loaded machine. The `syn` gap went
-from 1.63× to ~1.21× (cycles) with these changes, measured one by one:
+they move far less than CPU time on the loaded machine. `syn` went from
+1.63× LLVM's cycles to ~0.95× with these changes, measured one by one:
 
 | change | syn cycles vs LLVM |
 |---|---:|
@@ -104,8 +104,19 @@ from 1.63× to ~1.21× (cycles) with these changes, measured one by one:
 | `assume(ub_checks)` blocks become unreachable when checks are off (release kept 145 precondition panics) | −1.5% instructions, cycles flat |
 | `memcpyopt`: values moved through temporaries are copied once, results are built in place in the return slot (memcpy calls 1314 → 732) | −1.7% instructions, ~−2% cycles |
 | constant `memcpy`/`memset` inlined up to 256 bytes (was 128) | −1.2% instructions |
+| `bool` loads carry their 0/1 range; `deadloop` deletes side-effect-free strided walks whose result is unused (LLVM cannot: no forward-progress guarantee in Rust) | −0.35% instructions |
+| `tagsplit` (clone the region below a merge per constant enum tag) + `heapfwd` (a heap copy that is only read, null-tested and freed reads its source instead: no `__rust_alloc`/`memcpy`/`__rust_dealloc`). syn's `peek_keyword` cloned the `Ident` under the cursor for every keyword peek; LLVM keeps that clone | **−19% cycles, −21% instructions: 0.98× LLVM** |
+| jump threading on equalities known from dominating tests (`match s.as_str()` re-tested the length before each of ~50 keywords) | −1.4% instructions, ~−3% cycles |
+| loop constants hoisted only above call-free loops | −1.5% instructions |
+| two-sided range checks merged into one `(x - lo) ule (hi - lo)` | neutral |
 
-What remains is spread out: Forge still executes ~14% more instructions.
+Forge now executes 12% fewer instructions than LLVM on `syn`, mostly
+because it does not make the clones LLVM makes (time spent in `malloc` and
+`free`: 303 → 161 profile samples). What LLVM still does better is spread
+out: `peek_punct` inlined at ~270 call sites keeps a UTF-8 decoding loop
+over a constant `&str` (LLVM calls it out of line; unrolling it needs
+partial evaluation of loads from constant data), and the lexer's
+`token_stream` (37 vs 28 samples).
 Register allocation is not the bottleneck it looked like: most of the
 "8× more stack stores" were the SROA zero stores above, and moving spill
 stores from definitions to the (less frequent) places where a value
