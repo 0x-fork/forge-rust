@@ -3526,3 +3526,50 @@ block6:
     check_runs(src, &m, &runs);
     assert_has(&text(&m, "f"), "icmp ne");
 }
+
+#[test]
+fn low_bits_of_a_slot_address_are_known() {
+    // `fmt::Arguments::new` tests bit 0 of the pointer to its argument
+    // array (a tag); for an 8-aligned slot it is 0, and so is the branch.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store notrap aligned stack v0, v1
+  v2 = iconst.i64 1
+  v3 = band v1, v2
+  v4 = icmp eq v3, v2
+  brif v4, block1, block2
+block1:
+  v5 = ushr v1, v2
+  return v5
+block2:
+  v6 = stack_addr ss0+4
+  v7 = iconst.i64 7
+  v8 = band v6, v7
+  v9 = load.i64 notrap aligned stack v1
+  v10 = iadd v8, v9
+  return v10
+}
+func @g(i64) -> i64 export {
+  ss0 = slot 4 align 1
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 1
+  v3 = band v1, v2
+  return v3
+}
+"#;
+    let runs = [("f", vec![Val::u64(5)]), ("f", vec![Val::u64(u64::MAX)])];
+    let m = passes(src, &["instcombine", "cfg_simplify", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "brif");
+    assert_not(&t, "ushr");
+    assert_has(&t, "iconst.i64 4");
+    assert_not(&t, "band");
+    // A 1-aligned slot's address keeps its test.
+    assert_has(&text(&m, "g"), "band");
+}

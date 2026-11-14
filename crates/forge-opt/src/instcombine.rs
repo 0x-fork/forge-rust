@@ -667,6 +667,17 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     // Patterns on the defining instructions.
     let da = c.def(a);
     let db = c.def(b);
+    // The low bits of a slot address follow from the slot's alignment
+    // (`fmt::Arguments` tags the low bit of the pointer to its pieces).
+    if op == Band
+        && let Some(k) = cb
+        && let Some(InstData::StackAddr { slot, offset }) = da
+    {
+        let align = c.f.slots[slot.index()].align.max(1) as u128;
+        if align.is_power_of_two() && k < align {
+            return c.konst(ty, offset as i64 as u128 & k).map_or(Act::Keep, Act::Replace);
+        }
+    }
     match (op, da, db) {
         (Iadd, _, Some(InstData::Unary { op: UnaryOp::Ineg, arg: y, .. })) => {
             return Act::Rewrite(InstData::Binary { op: Isub, args: [a, y] });
