@@ -1511,8 +1511,10 @@ fn codegen_inline_asm<'tcx>(
         }
     }
     match code.as_str() {
-        "" | "nop" | "yield" => {}
-        "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" => fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst),
+        "" | "nop" | "yield" | "pause" => {}
+        "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" | "mfence" | "lfence" | "sfence" => {
+            fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst)
+        }
         _ => fx.tcx.dcx().span_fatal(
             span,
             format!("inline assembly is not supported by rustc_codegen_forge yet (template: `{}`)", text.trim()),

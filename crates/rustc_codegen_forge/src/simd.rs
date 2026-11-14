@@ -823,6 +823,15 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     span: Span,
 ) {
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    // x86: spin-loop hint and fences.
+    match name {
+        "llvm.x86.sse2.pause" => return,
+        "llvm.x86.sse2.mfence" | "llvm.x86.sse2.lfence" | "llvm.x86.sse.sfence" => {
+            fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst);
+            return;
+        }
+        _ => {}
+    }
     let Some(rest) = name.strip_prefix("llvm.aarch64.") else {
         fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
     };
