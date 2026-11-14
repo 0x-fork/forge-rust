@@ -1261,6 +1261,13 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     if let (Some(x), Some(y)) = (ca, cb) {
         return res(c, fold::icmp(cc, ty, x, y));
     }
+    // (x ^ y) ==/!= 0  =>  x ==/!= y
+    if matches!(cc, IntCC::Eq | IntCC::Ne)
+        && cb == Some(0)
+        && let Some(&InstData::Binary { op: BinaryOp::Bxor, args: [x, y] }) = c.f.value_inst_data(c.f.resolve(a))
+    {
+        return Act::Rewrite(InstData::Icmp { cc, args: [x, y] });
+    }
     // `(C & (1 << x)) ==/!= 0` on i128 with a constant C (an
     // ASCII class bitmap, `unicode-ident`'s ASCII_CONTINUE): test the bit in
     // the right 64-bit half.
