@@ -452,7 +452,16 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
         return false;
     }
     let nvars = var_ty.len();
-    let dt = DomTree::compute(f, cfg);
+    // `cfg` is the cached one unless the function changed since: the
+    // dominator tree then comes with it, and stays for the next pass.
+    let ana = crate::util::analyses_dom(f);
+    let own;
+    let dt: &DomTree = if std::ptr::eq(&ana.cfg, cfg) {
+        ana.dt()
+    } else {
+        own = DomTree::compute(f, cfg);
+        &own
+    };
     let nb = f.blocks.len();
 
     // Per-var def blocks and upward-exposed use blocks.

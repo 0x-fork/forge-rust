@@ -17,7 +17,7 @@
 //!   ([`Function::deref_args`]: `self.table`'s pointer in a loop over
 //!   `&mut self` that only writes the table's elements).
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use forge_ir::analysis::{Cfg, LoopInfo};
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -102,19 +102,16 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let removed = remove_unreachable_blocks(f);
-    let mut cfg = Cfg::compute(f);
-    let mut dt = DomTree::compute(f, &cfg);
-    let mut li = LoopInfo::compute(f, &cfg, &dt);
-    if li.loops.is_empty() {
+    let mut ana = crate::util::analyses_loops(f);
+    if ana.li().loops.is_empty() {
         return removed;
     }
     let mut changed = removed;
-    if make_preheaders(f, &cfg, &li) {
+    if make_preheaders(f, &ana.cfg, ana.li()) {
         changed = true;
-        cfg = Cfg::compute(f);
-        dt = DomTree::compute(f, &cfg);
-        li = LoopInfo::compute(f, &cfg, &dt);
+        ana = crate::util::analyses_loops(f);
     }
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let mut iblock = inst_blocks(f);
     // Entry params with their dereferenceable bytes.
     let deref: SmallVec<[(Value, i64); 4]> = match f.entry_block() {
