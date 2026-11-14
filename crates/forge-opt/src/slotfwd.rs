@@ -107,10 +107,22 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut changed = false;
     for sl in &slots {
-        if sl.bad || sl.stores.is_empty() {
+        if sl.bad || (sl.stores.is_empty() && sl.loads.is_empty()) {
             continue;
         }
         for &(l, lo, ls) in &sl.loads {
+            // Bytes that nothing ever writes are uninitialized: any value
+            // will do (the padding of a value copied word by word).
+            if !sl.stores.iter().any(|&(_, so, ss)| so < lo + ls && lo < so + ss) {
+                let ty = f.value_type(f.first_result(l));
+                let Some(&(lb, lk)) = pos.get(&l) else { continue };
+                let (ci, cv) = if ty == Type::V128 { make_vconst(f, 0) } else if let Some(c) = make_const(f, ty, 0) { c } else { continue };
+                let old = f.first_result(l);
+                f.blocks[lb.index()].insts[lk] = ci;
+                f.replace_uses(old, cv);
+                changed = true;
+                continue;
+            }
             let mut writer = None;
             let mut n = 0;
             for &(s, so, ss) in &sl.stores {

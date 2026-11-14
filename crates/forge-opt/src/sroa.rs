@@ -406,6 +406,11 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
     let mut var_ty: Vec<Type> = Vec::new();
     let mut acc_of: Vec<u32> = vec![u32::MAX; f.insts.len()];
     let mut accs: Vec<AccInfo> = Vec::new();
+    // Per var: the bits some store writes. The others are uninitialized
+    // wherever they are read (padding copied along with a value), so a
+    // store covering all the written bits defines the whole field: it
+    // does not merge with (and keep alive) the previous contents.
+    let mut written: Vec<u128> = Vec::new();
     // Slots promoted only outside their escaped region: (slot, first var, fields).
     let mut partial: Vec<(StackSlot, u32, Vec<Field>)> = Vec::new();
     for (si, su) in an.slots.iter().enumerate() {
@@ -418,9 +423,13 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
         if regions[si].is_some() {
             partial.push((StackSlot::new(si), base, fields.clone()));
         }
+        written.resize(var_ty.len(), 0);
         for (a, &(fi, shift)) in su.accesses.iter().zip(&map) {
             acc_of[a.inst.index()] = accs.len() as u32;
             accs.push(AccInfo { var: base + fi as u32, shift, ty: a.ty, store: a.store });
+            if a.store {
+                written[base as usize + fi] |= bits_mask(a.ty) << shift;
+            }
         }
     }
     if var_ty.is_empty() {
@@ -444,7 +453,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
             }
             let a = accs[ai as usize];
             let v = a.var as usize;
-            let full = a.store && a.shift == 0 && a.ty.bytes() == var_ty[v].bytes();
+            let full = a.store && written[v] & !(bits_mask(a.ty) << a.shift) == 0;
             if !full && def_stamp[v] != bs && use_stamp[v] != bs {
                 use_stamp[v] = bs;
                 ue_blocks[v].push(b);
@@ -664,7 +673,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
                     let nv = if a.shift == 0 && a.ty.bytes() == fty.bytes() {
                         convert(f, &mut out, value, fty)
                     } else {
-                        insert_bits(f, &mut out, cur[v], value, a.shift)
+                        insert_bits(f, &mut out, cur[v], value, a.shift, written[v])
                     };
                     log.push((a.var, cur[v]));
                     cur[v] = nv;
@@ -731,7 +740,14 @@ fn extract_bits(f: &mut Function, out: &mut Vec<Inst>, field: Value, shift: u32,
     convert(f, out, x, ty)
 }
 
-fn insert_bits(f: &mut Function, out: &mut Vec<Inst>, old: Value, val: Value, shift: u32) -> Value {
+#[inline]
+fn bits_mask(ty: Type) -> u128 {
+    if ty.bits() >= 128 { u128::MAX } else { (1u128 << ty.bits()) - 1 }
+}
+
+/// `old` with `val` written at bit `shift`. `written`: the bits of the
+/// field that some store writes (the rest never holds a defined value).
+fn insert_bits(f: &mut Function, out: &mut Vec<Inst>, old: Value, val: Value, shift: u32, written: u128) -> Value {
     let fty = f.value_type(old);
     debug_assert!(fty.is_int());
     let vty = f.value_type(val);
@@ -744,8 +760,11 @@ fn insert_bits(f: &mut Function, out: &mut Vec<Inst>, old: Value, val: Value, sh
         out.push(ci);
         x = push1(f, out, InstData::Binary { op: BinaryOp::Ishl, args: [x, cv] }, fty);
     }
-    let vmask = if vty.bits() >= 128 { u128::MAX } else { (1u128 << vty.bits()) - 1 };
+    let vmask = bits_mask(vty);
     let keep = mask(fty, !(vmask << shift));
+    if keep & written == 0 {
+        return x;
+    }
     let (ki, kv) = make_const(f, fty, keep).unwrap();
     out.push(ki);
     let cleared = push1(f, out, InstData::Binary { op: BinaryOp::Band, args: [old, kv] }, fty);

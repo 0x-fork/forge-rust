@@ -3245,3 +3245,192 @@ block0(v0: i8):
     let t = text(&m, "f");
     assert!(t.matches("__forge_is_constant").count() == 1, "{t}");
 }
+
+/// `fill` writes a 16-byte enum through its out-pointer; `f` moves it to a
+/// second slot and reads fields of the copy (tag, a field straddling the
+/// two copied words, a field inside the second word).
+const MOVED_ENUM: &str = r#"
+func @fill(i64, i64) local {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 -8070450532247928832
+  v3 = bor v1, v2
+  store v3, v0
+  v4 = iconst.i64 1311768467463790320
+  v5 = bxor v1, v4
+  store v5, v0+8
+  return
+}
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  call @fill(v1, v0)
+  v2 = load.i64 notrap aligned stack v1
+  v3 = load.i64 notrap aligned stack v1+8
+  v4 = stack_addr ss1
+  store notrap aligned stack v2, v4
+  store notrap aligned stack v3, v4+8
+  v5 = load.i32 notrap stack v4
+  v6 = load.i64 notrap stack v4+4
+  v7 = load.i32 notrap stack v4+12
+  v8 = load.i8 notrap stack v4+9
+  v9 = uext.i64 v5
+  v10 = uext.i64 v7
+  v11 = uext.i64 v8
+  v12 = iadd v9, v6
+  v13 = imul v12, v10
+  v14 = bxor v13, v11
+  return v14
+}
+"#;
+
+#[test]
+fn fields_of_a_moved_value_are_read_from_the_moved_words() {
+    use forge_interp::Val;
+    let runs: Vec<(&str, Vec<Val>)> = [0u64, 1, 0x1234_5678_9abc_def0, u64::MAX].iter().map(|&x| ("f", vec![Val::u64(x)])).collect();
+    let m = passes(MOVED_ENUM, &["cse", "dse", "dce"]);
+    check_runs(MOVED_ENUM, &m, &runs);
+    let t = text(&m, "f");
+    // Only the two word loads of the call's buffer remain; the copy is gone.
+    assert_eq!(t.matches("load.").count(), 2, "{t}");
+    assert_not(&t, "store");
+    assert_has(&t, "trunc.i32");
+    assert_has(&t, "ushr");
+}
+
+#[test]
+fn local_slot_contents_are_known_past_a_conditional_call() {
+    // `if len == cap { grow() }` between building a value in a slot and
+    // copying it out: the call cannot touch the slot. Bytes 16..24 are
+    // never written (padding): any value will do for them.
+    use forge_interp::Val;
+    let src = r#"
+func @grow(i64) local {
+block0(v0: i64):
+  v1 = load.i64 v0
+  v2 = iconst.i64 1
+  v3 = iadd v1, v2
+  store v3, v0
+  return
+}
+func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 24 align 8
+  ss1 = slot 24 align 8
+  ss2 = slot 8 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = iconst.i32 3
+  store notrap stack v4, v3
+  store notrap stack v0, v3+4
+  v21 = trunc.i32 v1
+  store notrap stack v21, v3+12
+  v20 = stack_addr ss2
+  store notrap aligned stack v1, v20
+  brif v2, block1, block2
+block1:
+  call @grow(v20)
+  jump block2
+block2:
+  v5 = load.i64 notrap aligned stack v3
+  v6 = load.i64 notrap aligned stack v3+8
+  v22 = load.i64 notrap aligned stack v3+16
+  v7 = stack_addr ss1
+  store notrap aligned stack v5, v7
+  store notrap aligned stack v6, v7+8
+  store notrap aligned stack v22, v7+16
+  v8 = load.i64 notrap aligned stack v7
+  v9 = load.i64 notrap aligned stack v7+8
+  v11 = bxor v8, v9
+  v12 = load.i64 notrap aligned stack v20
+  v13 = iadd v11, v12
+  return v13
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = [(5u64, 7u64, 0u64), (0x1122_3344_5566_7788, 9, 1), (u64::MAX, 0, 1)]
+        .iter()
+        .map(|&(a, b, c)| ("f", vec![Val::u64(a), Val::u64(b), Val::u64(c)]))
+        .collect();
+    let m = passes(src, &["sroa", "cse", "dse", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "f");
+    // Only the escaped counter slot is still read.
+    assert_eq!(t.matches("load.").count(), 1, "{t}");
+    assert_not(&t, "stack_addr ss0");
+    assert_not(&t, "stack_addr ss1");
+}
+
+#[test]
+fn local_slot_contents_are_not_known_past_a_conditional_store() {
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store notrap aligned stack v0, v2
+  brif v1, block1, block2
+block1:
+  v3 = iconst.i8 7
+  store notrap stack v3, v2+3
+  jump block2
+block2:
+  v4 = load.i32 notrap stack v2+2
+  v5 = uext.i64 v4
+  return v5
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> =
+        [(0x1122_3344_5566_7788u64, 0u64), (0x1122_3344_5566_7788, 1)].iter().map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)])).collect();
+    let m = passes(src, &["cse", "dse", "dce"]);
+    check_runs(src, &m, &runs);
+    assert_has(&text(&m, "f"), "load.i32");
+}
+
+#[test]
+fn partial_store_covering_every_written_bit_does_not_merge_with_old_contents() {
+    // A 4-byte tag written into an 8-byte word that is then copied whole
+    // (tag + padding), in a loop: the padding is never written, so the
+    // word is just the zero-extended tag; nothing is carried around the
+    // loop. The second slot has two partial writers and still merges.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = stack_addr ss0
+  v4 = stack_addr ss1
+  store notrap aligned stack v1, v4
+  jump block1(v2, v2)
+block1(v5: i64, v6: i64):
+  v7 = icmp ult v5, v0
+  brif v7, block2, block3
+block2:
+  v8 = trunc.i32 v5
+  store notrap aligned stack v8, v3
+  v9 = load.i64 notrap aligned stack v3
+  v10 = trunc.i16 v5
+  store notrap aligned stack v10, v4+2
+  v11 = load.i64 notrap aligned stack v4
+  v12 = iadd v6, v9
+  v13 = bxor v12, v11
+  v14 = iconst.i64 1
+  v15 = iadd v5, v14
+  jump block1(v15, v13)
+block3:
+  return v6
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> =
+        [(0u64, 5u64), (1, 0x1122_3344_5566_7788), (9, u64::MAX)].iter().map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)])).collect();
+    let m = passes(src, &["sroa", "instcombine", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "f");
+    assert_not(&t, "stack_addr");
+    // One merge (the i16 into ss1's word), and one extra loop-carried value for it.
+    assert_eq!(t.matches("band").count(), 1, "{t}");
+    assert_has(&t, "block1(v5: i64, v6: i64, v");
+    assert_eq!(t.lines().find(|l| l.starts_with("block1(")).unwrap().matches(": i64").count(), 3, "{t}");
+}

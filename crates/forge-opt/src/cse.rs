@@ -248,6 +248,23 @@ pub fn cse(f: &mut Function) -> bool {
         Vec::new()
     };
 
+    // Blocks that may write a non-escaping stack slot (calls cannot).
+    let clobbers_local: Vec<bool> = match &alias {
+        Some(alias) => (0..nblocks)
+            .map(|b| {
+                f.blocks[b].insts.iter().any(|&i| match *f.inst(i) {
+                    InstData::Store { addr, .. } | InstData::MemOp { args: [addr, ..], .. } => {
+                        let (base, _) = decompose(f, addr, 0);
+                        base == Base::Unknown || alias.is_local(base)
+                    }
+                    InstData::AtomicStore { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
+                    _ => false,
+                })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
     let mut st = State {
         dt: &dt,
         pure: FxHashMap::default(),
@@ -301,6 +318,16 @@ pub fn cse(f: &mut Function) -> bool {
                         };
                         if inherit {
                             mem.extend_from_slice(pmem);
+                        } else if let Some(alias) = &alias
+                            && pmem.iter().any(|m| alias.is_local(m.loc.base))
+                            && {
+                                stamp += 1;
+                                region_clean(&cfg, b, p, &clobbers_local, &mut visit_stamp, stamp)
+                            }
+                        {
+                            // Only calls and stores elsewhere in between:
+                            // non-escaping slots keep their contents.
+                            mem.extend(pmem.iter().filter(|m| m.readonly || alias.is_local(m.loc.base)));
                         } else {
                             mem.extend(pmem.iter().filter(|m| m.readonly));
                         }
@@ -509,6 +536,12 @@ fn process_block(
                         replaced = true;
                         continue;
                     }
+                } else if let Some(v) = forward_pieces(f, mem, &l, ty, out) {
+                    let r = f.first_result(inst);
+                    f.replace_uses(r, v);
+                    changed = true;
+                    replaced = true;
+                    continue;
                 }
                 push_fact(mem, MemFact { loc: l, val: f.first_result(inst), readonly: flags.contains(MemFlags::READONLY) });
             }
@@ -527,13 +560,12 @@ fn process_block(
                 let l = Loc { base, off, size };
                 mem.retain(|m| !alias.may_alias(&m.loc, &l));
             }
-            InstData::Call { .. }
-            | InstData::CallIndirect { .. }
-            | InstData::AtomicLoad { .. }
-            | InstData::AtomicStore { .. }
-            | InstData::AtomicRmw { .. }
-            | InstData::AtomicCas { .. }
-            | InstData::Fence { .. } => {
+            InstData::AtomicStore { addr, .. } | InstData::AtomicRmw { addr, .. } | InstData::AtomicCas { addr, .. } => {
+                let (base, off) = decompose(f, addr, 0);
+                let l = Loc { base, off, size: u64::MAX };
+                mem.retain(|m| (m.readonly || !alias.call_may_touch(&m.loc)) && !alias.may_alias(&m.loc, &l));
+            }
+            InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::AtomicLoad { .. } | InstData::Fence { .. } => {
                 mem.retain(|m| m.readonly || !alias.call_may_touch(&m.loc));
             }
             InstData::Brif { cond, then_dest, else_dest } => {
@@ -549,6 +581,67 @@ fn process_block(
     insts.clear();
     f.blocks[b.index()].insts = std::mem::replace(out, insts);
     (changed, replaced)
+}
+
+/// An integer load whose bytes are all known from wider or neighbouring
+/// facts (no fact has exactly its location): the value is assembled from
+/// at most [`MAX_PIECES`] of them with shifts (little-endian). Reading a
+/// narrow field of a value stored whole (`store.i64 v, p; load.i32 p` is
+/// `trunc v`: an enum tag after the enum was moved) and reads that straddle
+/// two stores (`load.i64 p+4`) no longer go through memory, so a copy that
+/// is only read back this way is dead.
+fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mut Vec<Inst>) -> Option<Value> {
+    const MAX_PIECES: usize = 3;
+    if !ty.is_int() || ty.bits() > 64 || mem.is_empty() {
+        return None;
+    }
+    let end = l.off.checked_add(l.size as i64)?;
+    // (value, offset of the first wanted byte in it, position in the load)
+    let mut pieces: SmallVec<[(Value, i64, i64); MAX_PIECES]> = SmallVec::new();
+    let mut pos = l.off;
+    while pos < end {
+        if pieces.len() == MAX_PIECES {
+            return None;
+        }
+        let m = mem.iter().rev().find(|m| {
+            m.loc.base == l.base && m.loc.size <= 8 && m.loc.off <= pos && pos < m.loc.off + m.loc.size as i64 && {
+                let vt = f.value_type(m.val);
+                vt.is_int() && vt.bytes() as u64 == m.loc.size
+            }
+        })?;
+        pieces.push((m.val, pos - m.loc.off, pos - l.off));
+        pos = m.loc.off + m.loc.size as i64;
+    }
+    let mut acc: Option<Value> = None;
+    for (v, skip, at) in pieces {
+        let vt = f.value_type(v);
+        let mut x = v;
+        let emit = |f: &mut Function, out: &mut Vec<Inst>, d: InstData, ty: Type| {
+            let (i, r) = make1(f, d, ty);
+            out.push(i);
+            r
+        };
+        if skip > 0 {
+            let (ci, c) = make_const(f, vt, skip as u128 * 8)?;
+            out.push(ci);
+            x = emit(f, out, InstData::Binary { op: BinaryOp::Ushr, args: [x, c] }, vt);
+        }
+        if vt.bits() > ty.bits() {
+            x = emit(f, out, InstData::Unary { op: UnaryOp::Trunc, ty, arg: x }, ty);
+        } else if vt.bits() < ty.bits() {
+            x = emit(f, out, InstData::Unary { op: UnaryOp::Uext, ty, arg: x }, ty);
+        }
+        if at > 0 {
+            let (ci, c) = make_const(f, ty, at as u128 * 8)?;
+            out.push(ci);
+            x = emit(f, out, InstData::Binary { op: BinaryOp::Ishl, args: [x, c] }, ty);
+        }
+        acc = Some(match acc {
+            None => x,
+            Some(a) => emit(f, out, InstData::Binary { op: BinaryOp::Bor, args: [a, x] }, ty),
+        });
+    }
+    acc
 }
 
 fn push_fact(mem: &mut Vec<MemFact>, m: MemFact) {
