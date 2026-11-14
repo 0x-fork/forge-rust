@@ -5,7 +5,25 @@
 //! Pipeline per function, the same as the AArch64 backend: (i128
 //! legalization) -> instruction selection ([`lower`]) -> register
 //! allocation (`forge_codegen::regalloc`) -> frame layout and encoding
-//! ([`emit`]). See `README.md`.
+//! ([`emit`]).
+//!
+//! * [`inst`]: machine instructions in three-address form; the emitter turns
+//!   them into two-address x86 code (the allocator is asked to put the
+//!   result in the first input's register; r11 / xmm15 are reserved for the
+//!   cases where it could not). Fixed registers (rax/rdx for `div`/`mul`,
+//!   `cl` for shifts, rax for `cmpxchg`) are physical operands surrounded by
+//!   moves.
+//! * [`abi`]: System V argument classification.
+//! * [`lower`]: instruction selection (`lea` address arithmetic, immediate
+//!   and memory operands, compare/test + `jcc`/`setcc`/`cmov` fusion, SSE
+//!   scalar floats, SSE vectors with a lane-wise fallback).
+//! * [`emit`]: frame layout (rbp frames, compact unwind on Mach-O),
+//!   allocator edits, encoding ([`encode`]), RIP-relative literal pool.
+//!
+//! Baseline: x86-64-v2 (SSSE3, SSE4.1/4.2, POPCNT) for the code the backend
+//! itself selects. Tests: `tests/encoding.rs` (bytes against the system
+//! assembler) and `crates/forge/tests` run with
+//! `FORGE_TEST_TRIPLE=x86_64-apple-darwin`.
 
 pub mod abi;
 pub mod emit;
