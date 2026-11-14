@@ -635,6 +635,13 @@ pub enum MInst {
     /// rd = acc + rn * rm (`sub`: acc - rn * rm), lanes of 8-32 bits:
     /// mla/mls when rd shares acc's register, else mov+mla or mul+add/sub.
     VecMla { sub: bool, size: u8, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// One instruction given by its encoding (register fields zero) with up
+    /// to four registers put into fields at `shifts`: `regs[..ndef]` are
+    /// written (early defs), `regs[ndef..n]` read. Stands for an instruction
+    /// of inline assembly; flags and memory count as clobbered. `tied` (1:
+    /// general, 2: vector register) says the instruction also reads its
+    /// first result register, which must start as `regs[n]`.
+    Raw { enc: u32, regs: [Reg; 4], shifts: [u8; 4], n: u8, ndef: u8, tied: u8 },
     /// Crypto instruction on vector registers. Destructive ops compute
     /// `rd = op(acc, rn, rm)` with `rd` (an early def) first set to `acc`;
     /// the others ignore `acc`, except `eor3`/`bcax` whose third source it
@@ -788,6 +795,12 @@ impl MInst {
                 v(acc, Use);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::Raw { regs, n, ndef, tied, .. } => {
+                let (n, ndef) = (*n as usize + usize::from(*tied != 0), *ndef as usize);
+                for (i, r) in regs.iter_mut().enumerate().take(n) {
+                    v(r, if i < ndef { EarlyDef } else { Use });
+                }
             }
             MInst::VecCrypto { rd, acc, rn, rm, .. } => {
                 v(rd, EarlyDef);

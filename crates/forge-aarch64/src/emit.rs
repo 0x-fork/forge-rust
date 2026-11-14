@@ -1485,6 +1485,19 @@ impl Emitter<'_> {
                     self.put(enc_mla(sub, size, d, n, m));
                 }
             }
+            MInst::Raw { enc, regs, shifts, n, tied, .. } => {
+                if tied != 0 {
+                    let (d, s) = (h(regs[0]), h(regs[n as usize]));
+                    if d != s {
+                        self.put(if tied == 2 { enc_vmov16b(d, s) } else { enc_alu_rrr(AluOp::Orr, Size::X, d, 31, s) });
+                    }
+                }
+                let mut word = enc;
+                for i in 0..n as usize {
+                    word |= h(regs[i]) << shifts[i];
+                }
+                self.put(word);
+            }
             MInst::VecCrypto { op, rd, acc, rn, rm } => {
                 let (d, a) = (h(rd), h(acc));
                 if op.destructive() && d != a {

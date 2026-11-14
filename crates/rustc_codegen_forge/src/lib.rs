@@ -36,6 +36,7 @@ extern crate rustc_target;
 extern crate rustc_driver;
 
 mod abi;
+mod asm;
 mod backend;
 mod base;
 mod constant;

@@ -1167,10 +1167,59 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------- calls
 
+    /// `__forge_a64_raw_<encoding>_<fields>[_<types>]`: the instruction with
+    /// that encoding (8 hex digits, register fields zero). `<fields>` names
+    /// the register field of each result (upper case) and each argument
+    /// (lower case), in order: `d` bits 0-4, `n` 5-9, `a` 10-14, `m` 16-20.
+    /// A last argument `t` is the value the first result's register holds
+    /// before the instruction (which reads and writes that register).
+    /// The Rust frontend assembles inline assembly into these.
+    fn lower_a64_raw(&mut self, inst: Inst, spec: &str, args: &[Value]) -> R<()> {
+        let mut parts = spec.split('_');
+        let (Some(hex), Some(fields)) = (parts.next(), parts.next()) else {
+            return unsupported(format!("raw instruction `{spec}`"));
+        };
+        let Ok(enc) = u32::from_str_radix(hex, 16) else { return unsupported(format!("raw instruction `{spec}`")) };
+        let results: SmallVec<[Value; 2]> = self.f.inst_results(inst).collect();
+        let ndef = fields.chars().filter(char::is_ascii_uppercase).count();
+        let nuse = fields.chars().filter(char::is_ascii_lowercase).count();
+        if ndef != results.len() || nuse != args.len() || ndef + nuse > 4 || ndef + nuse != fields.len() {
+            return unsupported(format!("raw instruction `{spec}` with {} results and {} arguments", results.len(), args.len()));
+        }
+        let mut regs = [xr(0); 4];
+        let mut shifts = [0u8; 4];
+        let mut n = 0;
+        let mut tied = 0;
+        // Results first, then arguments, each in the order of its letters.
+        for (upper, vals) in [(true, &results[..]), (false, args)] {
+            for (c, &v) in fields.chars().filter(|c| c.is_ascii_uppercase() == upper).zip(vals) {
+                if c == 't' && ndef > 0 && n + 1 == ndef + nuse {
+                    tied = if self.ty(v).is_int() { 1 } else { 2 };
+                    regs[n] = self.reg(v);
+                    continue;
+                }
+                shifts[n] = match c.to_ascii_lowercase() {
+                    'd' => 0,
+                    'n' => 5,
+                    'a' => 10,
+                    'm' => 16,
+                    _ => return unsupported(format!("raw instruction `{spec}`")),
+                };
+                regs[n] = if upper { self.vreg(v) } else { self.reg(v) };
+                n += 1;
+            }
+        }
+        self.emit(MInst::Raw { enc, regs, shifts, n: n as u8, ndef: ndef as u8, tied });
+        Ok(())
+    }
+
     /// Calls to `__forge_a64_<mnemonic>`: one instruction of the CRC32 or
     /// crypto extensions each, emitted by the Rust frontend for the
     /// `llvm.aarch64.*` intrinsics behind `core::arch`.
     fn lower_a64_intrinsic(&mut self, inst: Inst, name: &str, args: &[Value]) -> R<()> {
+        if let Some(spec) = name.strip_prefix("raw_") {
+            return self.lower_a64_raw(inst, spec, args);
+        }
         let res = self.f.first_result(inst);
         let crc = match name {
             "crc32b" => Some(AluOp::Crc32b),

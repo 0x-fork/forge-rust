@@ -328,6 +328,7 @@ bench/run.py --dir tests/rust     # correctness programs
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
 tests/run_unwind.sh               # panic=unwind programs + libtest, -Copt-level 0..3
 tests/bootstrap.sh                # Forge builds Forge: test suite, same objects, stage 2 = stage 3
+tests/corpus/run.py               # 185 registry crates + 13 programs, LLVM vs Forge (offline)
 bench/compile.py                  # syn, dev + release, both backends
 bench/compile.py --crate bench/realworld --run-args
 tests/run_forge_cargo.sh target/release/forge target/release/librustc_codegen_forge.dylib   # forge as cargo, end to end
@@ -443,8 +444,12 @@ ten microbenchmarks with unwinding run within 2% of their abort builds
   fast-math), strided or early-exit loops. Only the common
   `llvm.aarch64.neon.*` intrinsic families are supported; 32-byte and
   larger SIMD types are emulated lane by lane.
-* Inline assembly beyond comment-only templates and a few hints
-  (`nop`/`yield`/`isb`/`dmb`); `global_asm!`, naked functions.
+* Inline assembly beyond straight-line aarch64 templates (scalar float
+  and integer instructions, compares and selects, `mrs`/`msr`, barriers,
+  loads/stores through a base register, a few vector instructions; see
+  `crates/rustc_codegen_forge/src/asm.rs`): labels and branches, explicit
+  registers, exclusive load/store loops (portable-atomic's 128-bit
+  atomics), directives. `global_asm!`, naked functions.
 * f16/f128, debug info, LTO, C-variadic function definitions.
 * Targets other than aarch64-apple-darwin and aarch64-unknown-linux-gnu
   (aarch64-pc-windows-msvc is experimental); other targets are refused.

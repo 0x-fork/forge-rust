@@ -1626,6 +1626,17 @@ fn codegen_inline_asm<'tcx>(
     targets: &[BasicBlock],
 ) {
     use rustc_ast::InlineAsmTemplatePiece;
+    // aarch64: straight-line templates are assembled instruction by instruction.
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 && crate::asm::try_codegen_aarch64(fx, template, operands) {
+        match targets.first() {
+            Some(&t) => {
+                let b = fx.get_block(t);
+                fx.bcx.jump(b, &[]);
+            }
+            None => fx.bcx.trap(1),
+        }
+        return;
+    }
     let mut text = String::new();
     for piece in template {
         match piece {
