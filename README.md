@@ -463,8 +463,8 @@ ten microbenchmarks with unwinding run within 2% of their abort builds
   one instruction each; any other template (labels and branches, explicit
   registers, exclusive load/store loops: portable-atomic's 128-bit
   atomics) becomes a wrapper function called with the operands in a
-  buffer, assembled by the system assembler (`cc -c`) like `global_asm!`;
-  see `crates/rustc_codegen_forge/src/asm.rs`. Naked functions.
+  buffer, assembled by the system assembler (`cc -c`) like `global_asm!`
+  and naked functions; see `crates/rustc_codegen_forge/src/asm.rs`.
 * f16/f128, debug info, LTO, C-variadic function definitions.
 * Targets other than aarch64-apple-darwin and aarch64-unknown-linux-gnu
   (aarch64-pc-windows-msvc is experimental); other targets are refused.

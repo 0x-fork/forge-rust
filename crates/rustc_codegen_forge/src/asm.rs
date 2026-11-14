@@ -24,8 +24,8 @@
 //! and a few vector instructions (bitwise, compares, `shrn`, `fcvtl`,
 //! `fcvtn`). Everything else (labels and branches, explicit registers,
 //! exclusive load/store loops, directives) goes out of line, to the system
-//! assembler: see [`codegen_out_of_line`], and [`codegen_global_asm`] for
-//! `global_asm!`.
+//! assembler: see [`codegen_out_of_line`], [`codegen_global_asm`] for
+//! `global_asm!` and [`codegen_naked_fn`] for naked functions.
 
 use forge_ir::{InstData, Type, Value};
 use rustc_abi::BackendRepr;
@@ -1184,7 +1184,12 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         };
         if let Some(value) = input {
             let v = codegen_operand(fx, value);
-            let Some((_, v)) = to_carrier(fx, v, class) else { return false };
+            let Some((carrier, mut v)) = to_carrier(fx, v, class) else { return false };
+            // The wrapper loads the whole x register: no stale stack bytes
+            // in its upper half.
+            if class == Class::Gpr && carrier != Type::I64 {
+                v = fx.bcx.int_cast(v, Type::I64, false);
+            }
             buf.offset_i64(fx, 16 * i as i64).store(fx, v, forge_ir::MemFlags::default());
         }
         if let Some(place) = output {
@@ -1233,16 +1238,104 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
                     let instance = Instance::expect_resolve(tcx, ty::TypingEnv::fully_monomorphized(), def_id, args.no_bound_vars().unwrap(), expr.span);
                     text.push_str(prefix);
                     text.push_str(tcx.symbol_name(instance).name);
+                    mcx.asm_syms.push(tcx.symbol_name(instance).name.to_string());
                 }
                 rustc_hir::InlineAsmOperand::SymStatic { def_id, .. } => {
                     let instance = Instance::mono(tcx, *def_id);
                     text.push_str(prefix);
                     text.push_str(tcx.symbol_name(instance).name);
+                    mcx.asm_syms.push(tcx.symbol_name(instance).name.to_string());
                 }
                 _ => tcx.dcx().span_fatal(*span, "unsupported global_asm! operand"),
             },
         }
     }
     text.push('\n');
+    mcx.asm.push((String::new(), text));
+}
+
+/// A naked function: its body is the template of its `naked_asm!` block,
+/// emitted as text under the function's symbol. The symbol is always
+/// visible to the linker (the callers are in the module's own object) and
+/// hidden unless the function is exported.
+pub(crate) fn codegen_naked_fn<'tcx>(
+    mcx: &mut crate::base::ModuleCx<'tcx>,
+    instance: rustc_middle::ty::Instance<'tcx>,
+    linkage: rustc_attr_ir::Linkage,
+    visibility: rustc_middle::mono::Visibility,
+) {
+    use std::fmt::Write;
+
+    use rustc_attr_ir::Linkage;
+    use rustc_middle::mir::interpret::Scalar;
+    use rustc_middle::mir::{ConstValue, START_BLOCK, TerminatorKind};
+    use rustc_middle::ty::{self, Instance};
+    let tcx = mcx.tcx;
+    let mir = tcx.instance_mir(instance.def);
+    let TerminatorKind::InlineAsm { template, ref operands, .. } = mir.basic_blocks[START_BLOCK].terminator().kind else {
+        tcx.dcx().fatal("a naked function must be one naked_asm! block")
+    };
+    let env = ty::TypingEnv::fully_monomorphized();
+    let darwin = tcx.sess.target.is_like_darwin;
+    let prefix = if darwin { "_" } else { "" };
+    let sym = format!("{prefix}{}", tcx.symbol_name(instance).name);
+    let attrs = tcx.codegen_instance_attrs(instance.def);
+    let align = attrs.alignment.map_or(4, |a| a.bytes()).max(4);
+    let weak = matches!(linkage, Linkage::WeakAny | Linkage::WeakODR | Linkage::LinkOnceAny | Linkage::LinkOnceODR);
+    let hidden = linkage == Linkage::Internal || visibility == rustc_middle::mono::Visibility::Hidden;
+    let mut text = String::new();
+    if darwin {
+        let _ = writeln!(text, "\t.section __TEXT,__text,regular,pure_instructions\n\t.globl {sym}");
+        if hidden {
+            let _ = writeln!(text, "\t.private_extern {sym}");
+        }
+        if weak {
+            let _ = writeln!(text, "\t.weak_definition {sym}");
+        }
+    } else {
+        let _ = writeln!(text, "\t.pushsection .text.{sym},\"ax\",%progbits\n\t.{} {sym}", if weak { "weak" } else { "globl" });
+        if hidden {
+            let _ = writeln!(text, "\t.hidden {sym}");
+        }
+        let _ = writeln!(text, "\t.type {sym},%function");
+    }
+    let _ = writeln!(text, "\t.balign {align}\n{sym}:");
+    for piece in template {
+        match piece {
+            InlineAsmTemplatePiece::String(s) => text.push_str(s),
+            InlineAsmTemplatePiece::Placeholder { operand_idx, span, .. } => match &operands[*operand_idx] {
+                InlineAsmOperand::Const { value } => {
+                    let c = instance
+                        .instantiate_mir_and_normalize_erasing_regions(tcx, env, ty::EarlyBinder::bind(tcx, value.const_))
+                        .eval(tcx, env, value.span)
+                        .expect("erroneous constant missed by mono item collection");
+                    let ty = instance.instantiate_mir_and_normalize_erasing_regions(tcx, env, ty::EarlyBinder::bind(tcx, value.ty()));
+                    let ConstValue::Scalar(Scalar::Int(int)) = c else {
+                        tcx.dcx().span_fatal(*span, "unsupported naked_asm! const operand")
+                    };
+                    let layout = tcx.layout_of(env.as_query_input(ty)).unwrap();
+                    text.push_str(&rustc_codegen_ssa::common::asm_const_to_str(tcx, *span, int, layout));
+                }
+                InlineAsmOperand::SymFn { value } => {
+                    let ty = instance.instantiate_mir_and_normalize_erasing_regions(tcx, env, ty::EarlyBinder::bind(tcx, value.ty()));
+                    let &ty::FnDef(def_id, args) = ty.kind() else { tcx.dcx().span_fatal(*span, "asm sym is not a function") };
+                    let f = Instance::expect_resolve(tcx, env, def_id, args.no_bound_vars().unwrap(), value.span);
+                    text.push_str(prefix);
+                    text.push_str(tcx.symbol_name(f).name);
+                    mcx.asm_syms.push(tcx.symbol_name(f).name.to_string());
+                }
+                InlineAsmOperand::SymStatic { def_id } => {
+                    text.push_str(prefix);
+                    text.push_str(tcx.symbol_name(Instance::mono(tcx, *def_id)).name);
+                    mcx.asm_syms.push(tcx.symbol_name(Instance::mono(tcx, *def_id)).name.to_string());
+                }
+                _ => tcx.dcx().span_fatal(*span, "invalid operand for naked_asm!"),
+            },
+        }
+    }
+    text.push('\n');
+    if !darwin {
+        let _ = writeln!(text, "\t.size {sym}, . - {sym}\n\t.popsection");
+    }
     mcx.asm.push((String::new(), text));
 }

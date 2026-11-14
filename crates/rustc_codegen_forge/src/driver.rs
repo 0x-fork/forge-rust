@@ -65,6 +65,8 @@ pub(crate) struct ForgeModule {
     crate_private: Vec<String>,
     /// Assembly text (`ModuleCx::asm`).
     asm: Vec<(String, String)>,
+    /// Symbols the assembly names (`ModuleCx::asm_syms`).
+    asm_syms: Vec<String>,
 }
 
 /// Whether a function rustc gave `Hidden` visibility can only be referenced
@@ -154,8 +156,10 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     // calls between them are direct and local.
     for &(item, data) in &mono_items {
         if let MonoItem::Fn(instance) = item {
+            // A naked function is defined by the module's assembly.
             if tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED) {
-                tcx.dcx().fatal("naked functions are not supported by rustc_codegen_forge yet");
+                mcx.declare_instance(instance, crate::backend::ir::Linkage::Import);
+                continue;
             }
             let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
             mcx.declare_instance(instance, linkage);
@@ -169,8 +173,11 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         }
     }
 
-    for (item, _data) in mono_items {
+    for (item, data) in mono_items {
         match item {
+            MonoItem::Fn(instance) if tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::NAKED) => {
+                crate::asm::codegen_naked_fn(&mut mcx, instance, data.linkage, data.visibility)
+            }
             MonoItem::Fn(instance) => crate::base::codegen_fn(&mut mcx, instance),
             MonoItem::Static(def_id) => crate::constant::codegen_static(&mut mcx, def_id),
             MonoItem::GlobalAsm(item_id) => crate::asm::codegen_global_asm(&mut mcx, item_id),
@@ -178,9 +185,24 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     }
     crate::shims::maybe_create_entry_wrapper(&mut mcx, cgu.is_primary());
     mcx.finalize_constants();
+    // What the assembly names is referenced from another object.
+    if !mcx.asm_syms.is_empty() {
+        use crate::backend::ir::Linkage;
+        for d in mcx.module.decls.funcs.iter_mut() {
+            if d.linkage == Linkage::Local && mcx.asm_syms.contains(&d.name) {
+                d.linkage = Linkage::Hidden;
+            }
+        }
+        for d in mcx.module.decls.datas.iter_mut() {
+            if d.linkage == Linkage::Local && mcx.asm_syms.contains(&d.name) {
+                d.linkage = Linkage::Hidden;
+            }
+        }
+    }
 
     ForgeModule {
         asm: std::mem::take(&mut mcx.asm),
+        asm_syms: std::mem::take(&mut mcx.asm_syms),
         module: mcx.module,
         opts: compile_options(tcx),
         dump_ir: crate::env_flag("FORGE_DUMP_MODULE"),
@@ -208,8 +230,9 @@ fn assemble_text(
             text.push('\n');
         }
     }
-    let object = output_filenames.temp_path_for_cgu(OutputType::Object, name).with_extension("asm.o");
-    let source = object.with_extension("s");
+    // The name rustc restores the object under from the incremental cache.
+    let object = output_filenames.temp_path_ext_for_cgu("asm.o", name);
+    let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
     let mut cmd = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".to_string()));
     if triple.contains("apple") {
@@ -276,7 +299,7 @@ impl ExtraBackendMethods for ForgeDriver {
     fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, _module_name: &str, methods: &[AllocatorMethod]) -> ForgeModule {
         let mut mcx = ModuleCx::new(tcx);
         crate::shims::codegen_allocator(&mut mcx, methods);
-        ForgeModule { module: mcx.module, opts: compile_options(tcx), dump_ir: crate::env_flag("FORGE_DUMP_MODULE"), crate_private: Vec::new(), asm: Vec::new() }
+        ForgeModule { module: mcx.module, opts: compile_options(tcx), dump_ir: crate::env_flag("FORGE_DUMP_MODULE"), crate_private: Vec::new(), asm: Vec::new(), asm_syms: Vec::new() }
     }
 
     fn compile_codegen_unit(
@@ -341,6 +364,7 @@ impl WriteBackendMethods for ForgeDriver {
         let mut opts = None;
         let mut dump_ir = false;
         let mut private: std::collections::HashSet<String> = Default::default();
+        let mut asm_syms: Vec<String> = Vec::new();
         for input in modules {
             let ThinLtoInput::Red { name, buffer: SerializedModule::Local(buf) } = input else {
                 dcx.fatal("rustc_codegen_forge: cached LTO modules are not supported");
@@ -349,6 +373,7 @@ impl WriteBackendMethods for ForgeDriver {
             opts.get_or_insert(m.opts);
             dump_ir |= m.dump_ir;
             private.extend(m.crate_private);
+            asm_syms.extend(m.asm_syms);
             parts.push((name, m.module, m.asm));
         }
         // The CGUs arrive in the order their codegen finished: merge them
@@ -367,6 +392,7 @@ impl WriteBackendMethods for ForgeDriver {
                 if d.linkage == crate::backend::ir::Linkage::Hidden
                     && module.bodies.get(i).is_some_and(|b| b.is_some())
                     && private.contains(&d.name)
+                    && !asm_syms.contains(&d.name)
                 {
                     d.linkage = crate::backend::ir::Linkage::Local;
                 }
@@ -377,7 +403,7 @@ impl WriteBackendMethods for ForgeDriver {
         if crate::env_flag("FORGE_TIME") {
             eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());
         }
-        let merged = ForgeBuffer(std::sync::Mutex::new(Some(ForgeModule { module, opts, dump_ir, crate_private: Vec::new(), asm })));
+        let merged = ForgeBuffer(std::sync::Mutex::new(Some(ForgeModule { module, opts, dump_ir, crate_private: Vec::new(), asm, asm_syms })));
         let name = std::ffi::CString::new(names.swap_remove(0)).unwrap();
         let shared = Arc::new(ThinShared { data: (), modules: vec![SerializedModule::Local(merged)], module_names: vec![name] });
         (vec![ThinModule { shared, idx: 0 }], vec![])

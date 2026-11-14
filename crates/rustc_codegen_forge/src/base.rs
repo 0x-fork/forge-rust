@@ -50,6 +50,9 @@ pub(crate) struct ModuleCx<'tcx> {
     /// Assembly for the system assembler: `global_asm!` (no name) and the
     /// wrappers of out-of-line `asm!` blocks (by symbol name).
     pub asm: Vec<(String, String)>,
+    /// Functions and statics the assembly names (`sym` operands): they
+    /// must stay visible to the linker, the assembly being its own object.
+    pub asm_syms: Vec<String>,
 }
 
 impl<'tcx> ModuleCx<'tcx> {
@@ -73,6 +76,7 @@ impl<'tcx> ModuleCx<'tcx> {
             tcx,
             unwind,
             asm: Vec::new(),
+            asm_syms: Vec::new(),
             module,
             instances: FxHashMap::default(),
             anon_allocs: FxHashMap::default(),

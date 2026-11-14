@@ -1,7 +1,8 @@
 // Inline assembly on aarch64 that the plugin hands to the system assembler
 // as an out-of-line wrapper (crates/rustc_codegen_forge/src/asm.rs): local
 // labels and branches, explicit registers, exclusive load/store loops, in
-// the style of portable-atomic's 128-bit atomics; and `global_asm!`.
+// the style of portable-atomic's 128-bit atomics; `global_asm!` and naked
+// functions.
 // Output must match LLVM.
 
 #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
@@ -277,6 +278,33 @@ mod a64 {
         fn forge_test_gasm_count(a: u64) -> u64;
     }
 
+    // Naked functions: the body is the template; a const operand, a call
+    // to a Rust function by `sym`, a local label.
+    extern "C" fn triple(x: u64) -> u64 {
+        x.wrapping_mul(3)
+    }
+    #[unsafe(naked)]
+    extern "C" fn naked_mix(a: u64, b: u64) -> u64 {
+        std::arch::naked_asm!(
+            "stp x29, x30, [sp, #-32]!",
+            "mov x29, sp",
+            "str x1, [sp, #16]",
+            "bl {triple}",
+            "ldr x1, [sp, #16]",
+            "cbz x1, 2f",
+            "add x0, x0, x1, lsl #{sh}",
+            "2:",
+            "ldp x29, x30, [sp], #32",
+            "ret",
+            triple = sym triple,
+            sh = const 4,
+        )
+    }
+    #[unsafe(naked)]
+    pub extern "C" fn naked_swap_halves(a: u64) -> u64 {
+        std::arch::naked_asm!("ror x0, x0, #32", "ret")
+    }
+
     static COUNTER: Atomic128 = Atomic128::new(0);
 
     pub fn run() {
@@ -329,6 +357,8 @@ mod a64 {
         for (x, y) in [(1u64, 2u64), (0xffff_0000_ffff_0000, 0x1234_5678_9abc_def0), (0, 0)] {
             let (x, y) = (black_box(x), black_box(y));
             println!("global {:x} {}", unsafe { forge_test_gasm_mix(x, y) }, unsafe { forge_test_gasm_count(x ^ y) });
+            let f: extern "C" fn(u64) -> u64 = black_box(naked_swap_halves);
+            println!("naked {:x} {:x} {:x}", naked_mix(x, y), naked_swap_halves(y), f(x));
         }
     }
 }
