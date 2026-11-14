@@ -327,6 +327,7 @@ bench/run.py --opt 3              # runtime + compile time, 10 programs
 bench/run.py --dir tests/rust     # correctness programs
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
 tests/run_unwind.sh               # panic=unwind programs + libtest, -Copt-level 0..3
+tests/bootstrap.sh                # Forge builds Forge: test suite, same objects, stage 2 = stage 3
 bench/compile.py                  # syn, dev + release, both backends
 bench/compile.py --crate bench/realworld --run-args
 tests/run_forge_cargo.sh target/release/forge target/release/librustc_codegen_forge.dylib   # forge as cargo, end to end
