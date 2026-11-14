@@ -387,7 +387,7 @@ per-function garbage collection.
 aarch64-unknown-linux-gnu and x86_64-apple-darwin: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
 during unwinding aborts like with LLVM, and libtest harnesses
 (`#[should_panic]`, failing tests) behave the same. `tests/run_unwind.sh`
-compares five programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
+compares six programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
 `TARGET=aarch64-unknown-linux-gnu`, linked and run in the container; for
 x86-64 with `TARGET=x86_64-apple-darwin`, run under Rosetta 2);
 `regex-syntax`'s test suite (147 tests) gives the same output with both
