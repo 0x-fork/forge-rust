@@ -13,15 +13,78 @@ impl Function {
         })
     }
 
-    /// The invoking call of `block`: the call right before its `invoke`.
+    /// The invoking call of `block`: the last call before its `invoke`.
+    /// (Right before it, except inside a pass that put instructions at
+    /// the end of the block: those run on the normal edge only, and
+    /// [`split_invoke_tails`] moves them there.)
     pub fn invoking_call(&self, block: Block) -> Option<Inst> {
         let insts = &self.blocks[block.index()].insts;
         let n = insts.len();
         if n < 2 || !matches!(self.insts[insts[n - 1].index()], InstData::Invoke { .. }) {
             return None;
         }
-        self.insts[insts[n - 2].index()].is_call().then_some(insts[n - 2])
+        insts[..n - 1].iter().rev().copied().find(|i| self.insts[i.index()].is_call())
     }
+
+    /// Where to insert an instruction at the end of `block` so that it runs
+    /// whichever edge is taken: before the terminator, or before the
+    /// invoking call of a block that ends in an `invoke` (what follows that
+    /// call does not run when it unwinds). Not for instructions that use
+    /// the call's results.
+    pub fn end_insert_pos(&self, block: Block) -> usize {
+        let insts = &self.blocks[block.index()].insts;
+        match self.invoking_call(block) {
+            Some(c) => insts.iter().position(|&i| i == c).unwrap(),
+            None => insts.len().saturating_sub(1),
+        }
+    }
+}
+
+/// Is an instruction left between an invoking call and its `invoke`?
+pub fn has_invoke_tail(f: &Function) -> bool {
+    f.layout.iter().any(|&b| {
+        let insts = &f.blocks[b.index()].insts;
+        let n = insts.len();
+        n >= 2
+            && matches!(f.insts[insts[n - 1].index()], InstData::Invoke { .. })
+            && !f.insts[insts[n - 2].index()].is_call()
+            && insts[..n - 1].iter().any(|i| f.insts[i.index()].is_call())
+    })
+}
+
+/// Moves the instructions between an invoking call and its `invoke` to a
+/// new block on the normal edge (they only run when the call returns), so
+/// that no value defined after the call looks available on the unwind
+/// path. Returns whether `f` changed.
+pub fn split_invoke_tails(f: &mut Function) -> bool {
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let Some(t) = f.terminator(b) else { continue };
+        let InstData::Invoke { normal, .. } = *f.inst(t) else { continue };
+        let insts = &f.blocks[b.index()].insts;
+        let Some(p) = insts[..insts.len() - 1].iter().rposition(|&i| f.insts[i.index()].is_call()) else { continue };
+        if p + 2 == insts.len() {
+            continue;
+        }
+        changed = true;
+        let tail: Vec<Inst> = insts[p + 1..insts.len() - 1].to_vec();
+        let nb = f.create_block();
+        f.layout.insert(bi + 1, nb);
+        f.blocks[nb.index()].cold = f.blocks[b.index()].cold;
+        f.blocks[b.index()].insts.retain(|i| !tail.contains(i));
+        f.blocks[nb.index()].insts = tail;
+        let j = f.make_inst(InstData::Jump { dest: normal }, &[]);
+        f.append_inst(nb, j);
+        if let InstData::Invoke { normal, .. } = f.inst_mut(t) {
+            *normal = BlockCall { block: nb, args: ValueList::EMPTY };
+        }
+        if !f.emit_order.is_empty() {
+            let at = f.emit_order.iter().position(|&x| x == b).map_or(f.emit_order.len(), |k| k + 1);
+            f.emit_order.insert(at, nb);
+        }
+    }
+    changed
 }
 
 /// True when [`split_unwind_edges`] would change `f`.
@@ -30,12 +93,13 @@ pub fn needs_unwind_split(f: &Function) -> bool {
         return false;
     }
     let in_edges = in_edges(f);
-    f.layout.iter().any(|&b| match f.terminator(b).map(|t| *f.inst(t)) {
-        Some(InstData::Invoke { unwind, .. }) => {
-            f.invoking_call(b).is_none() || !unwind.args.is_empty() || in_edges[unwind.block.index()] != 1
-        }
-        _ => false,
-    })
+    has_invoke_tail(f)
+        || f.layout.iter().any(|&b| match f.terminator(b).map(|t| *f.inst(t)) {
+            Some(InstData::Invoke { unwind, .. }) => {
+                f.invoking_call(b).is_none() || !unwind.args.is_empty() || in_edges[unwind.block.index()] != 1
+            }
+            _ => false,
+        })
 }
 
 fn in_edges(f: &Function) -> Vec<u32> {
@@ -61,31 +125,15 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
     if !f.has_invoke() {
         return false;
     }
-    let mut changed = false;
     // 1. Shape of the invoke blocks.
+    let mut changed = split_invoke_tails(f);
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let Some(t) = f.terminator(b) else { continue };
         let InstData::Invoke { normal, .. } = *f.inst(t) else { continue };
-        if f.invoking_call(b).is_some() {
-            continue;
-        }
-        changed = true;
-        let insts = &f.blocks[b.index()].insts;
-        match insts.iter().rposition(|&i| f.insts[i.index()].is_call()) {
-            None => *f.inst_mut(t) = InstData::Jump { dest: normal },
-            Some(p) => {
-                let tail: Vec<Inst> = insts[p + 1..insts.len() - 1].to_vec();
-                let nb = f.append_block();
-                f.blocks[nb.index()].cold = f.blocks[b.index()].cold;
-                f.blocks[b.index()].insts.retain(|i| !tail.contains(i));
-                f.blocks[nb.index()].insts = tail;
-                let j = f.make_inst(InstData::Jump { dest: normal }, &[]);
-                f.append_inst(nb, j);
-                if let InstData::Invoke { normal, .. } = f.inst_mut(t) {
-                    *normal = BlockCall { block: nb, args: ValueList::EMPTY };
-                }
-            }
+        if f.invoking_call(b).is_none() {
+            *f.inst_mut(t) = InstData::Jump { dest: normal };
+            changed = true;
         }
     }
     // 2. Unwind destinations.
@@ -115,6 +163,9 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
         }
         let s = f.append_block();
         f.blocks[s.index()].cold = true;
+        if !f.emit_order.is_empty() {
+            f.emit_order.push(s);
+        }
         let lp = f.make_inst(InstData::LandingPad, &[Type::PTR]);
         f.append_inst(s, lp);
         let mut args: Vec<Value> = f.list(unwind.args).to_vec();

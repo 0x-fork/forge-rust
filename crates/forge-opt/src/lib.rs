@@ -319,7 +319,13 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     }
     let idx = PASSES.iter().position(|p| p.name == name).unwrap_or_else(|| panic!("unknown pass {name}"));
     let t0 = opts.time.then(Instant::now);
-    let changed = (PASSES[idx].run)(func, cx);
+    let mut changed = (PASSES[idx].run)(func, cx);
+    // Instructions a pass left after an invoking call run on the normal
+    // edge only: give them their block, so that the next pass does not
+    // take their values for available on the unwind path.
+    if cx.decls.unwind && forge_ir::unwind::has_invoke_tail(func) {
+        changed |= forge_ir::unwind::split_invoke_tails(func);
+    }
     if let Some(t0) = t0 {
         PASS_NANOS[idx].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         PASS_RUNS[idx].fetch_add(1, Ordering::Relaxed);

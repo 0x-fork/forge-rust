@@ -51,6 +51,7 @@ use crate::store::{self, Manifest, Method, Output, Store};
 pub const HOST_TARGET: &str = "aarch64-apple-darwin";
 
 /// What the `forge` front-end decided, passed through the environment.
+#[derive(Clone)]
 pub struct Ctx {
     pub store_root: PathBuf,
     pub no_store: bool,
@@ -58,6 +59,11 @@ pub struct Ctx {
     /// The Forge plugin, when this build uses it.
     pub backend: Option<String>,
     pub backend_id: String,
+    /// The build unwinds on panic (cargo's default profile, tests,
+    /// benches): units without `-C panic=abort` go through Forge too.
+    /// When false, such units are host code of a `panic = "abort"` build
+    /// (build scripts, proc-macro dependencies) and stay on LLVM.
+    pub unwind: bool,
     /// Value for `-Zthreads`, if the front-end wants the parallel frontend.
     pub threads: Option<String>,
     pub session: Option<PathBuf>,
@@ -72,6 +78,7 @@ impl Ctx {
             rustc_id: var("__FORGE_RUSTC_ID")?,
             backend: var("__FORGE_BACKEND"),
             backend_id: var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()),
+            unwind: var("__FORGE_UNWIND").is_some(),
             threads: var("__FORGE_THREADS"),
             session: var("__FORGE_SESSION").map(PathBuf::from),
         })
@@ -239,10 +246,11 @@ impl Invocation {
     }
 
     /// Target code goes through Forge; proc-macros (dylibs loaded by rustc)
-    /// and everything cargo builds for the host with unwinding stay on LLVM.
+    /// stay on LLVM, and so does the host code of a `panic = "abort"`
+    /// build (build scripts, proc-macro dependencies).
     pub fn uses_forge(&self, ctx: &Ctx) -> bool {
         ctx.backend.is_some()
-            && self.panic_abort
+            && (self.panic_abort || ctx.unwind)
             && !self.crate_types.iter().any(|t| t == "proc-macro")
             && self.target.as_deref().is_none_or(|t| t == HOST_TARGET)
             && self.emit.iter().any(|e| e == "link")
@@ -973,6 +981,7 @@ mod tests {
                     backend_id: "plugin-hash-1".into(),
                     threads: None,
                     session: None,
+                    unwind: false,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -1022,7 +1031,11 @@ mod tests {
         let base = f.cmdline();
         let forge = |cmd: &str| Invocation::parse(&args(cmd)).unwrap().uses_forge(&f.ctx);
         assert!(forge(&base));
-        assert!(!forge(&base.replace("-C panic=abort", "")), "unwinding code (host deps, tests) stays on LLVM");
+        assert!(!forge(&base.replace("-C panic=abort", "")), "host code of a panic=abort build stays on LLVM");
+        let unwinding = Ctx { unwind: true, ..f.ctx.clone() };
+        let uw = |cmd: &str| Invocation::parse(&args(cmd)).unwrap().uses_forge(&unwinding);
+        assert!(uw(&base.replace("-C panic=abort", "")), "panic=unwind builds and tests go through Forge");
+        assert!(!uw(&base.replace("--crate-type lib", "--crate-type proc-macro")));
         assert!(!forge(&base.replace("--crate-type lib", "--crate-type proc-macro")));
         assert!(!forge(&format!("{base} --target x86_64-unknown-linux-gnu")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));

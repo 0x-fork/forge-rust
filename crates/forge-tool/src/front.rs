@@ -26,7 +26,8 @@ const PLUGIN: &str = "librustc_codegen_forge.dylib";
 pub enum Kind {
     /// Produces code that ships: Forge backend + store.
     Codegen,
-    /// Test harnesses need unwinding: LLVM + store.
+    /// Test and bench harnesses (they catch panics): Forge backend +
+    /// store, always unwinding.
     Tests,
     /// Compiles without (target) code generation: store only.
     Check,
@@ -269,8 +270,7 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBu
         return Err("--llvm".into());
     }
     match kind {
-        Kind::Codegen => {}
-        Kind::Tests => return Err("test harnesses need unwinding, which the Forge backend does not support yet".into()),
+        Kind::Codegen | Kind::Tests => {}
         _ => return Err(String::new()),
     }
     if !tc.nightly() {
@@ -290,9 +290,6 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBu
             let line = |v: &str| v.lines().next().unwrap_or("?").to_string();
             return Err(format!("the Forge plugin was built for `{}`, not `{}` (rebuild it and run `forge setup`)", line(&built_for), line(&tc.version)));
         }
-    }
-    if args.unwind {
-        return Err("--unwind: the Forge backend cannot unwind yet".into());
     }
     Ok(plugin)
 }
@@ -379,22 +376,20 @@ pub fn cargo(args: &[String]) -> i32 {
     cmd.env("__FORGE_RUSTC_ID", rustc_id.hex());
     match choose_backend(&parsed, kind, &tc) {
         Ok(plugin) => {
-            // Forge has no unwinder yet. Cargo's default is to unwind, so a
-            // profile that does not ask for `panic = "abort"` is switched,
-            // and said so: the binary's behaviour on panic changes.
+            // The panic strategy stays what cargo makes it (unwinding by
+            // default, and always for tests and benches). The wrapper only
+            // needs to know which it is: in a `panic = "abort"` build, the
+            // units that still unwind are host code and stay on LLVM.
             let var = format!("CARGO_PROFILE_{}_PANIC", parsed.profile.to_uppercase().replace('-', "_"));
             let dir = std::env::current_dir().unwrap_or_default();
             let configured = match std::env::var(&var) {
                 Ok(v) => v,
                 Err(_) => workspace_manifest(&dir).map_or("unwind".into(), |m| profile_panic(&m, &parsed.profile)),
             };
-            if configured != "abort" {
-                note(&format!(
-                    "profile `{}` unwinds on panic and the Forge backend cannot unwind yet: building with panic=abort \
-                     (a panic ends the process, `catch_unwind` cannot recover). Pass --unwind to keep cargo's behaviour and compile with LLVM.",
-                    parsed.profile
-                ));
-                cmd.env(&var, "abort");
+            if configured != "abort" || kind == Kind::Tests || parsed.unwind {
+                cmd.env("__FORGE_UNWIND", "1");
+            } else {
+                cmd.env_remove("__FORGE_UNWIND");
             }
             let hash = fs::read(&plugin).map(|d| sha256::hex_of(&d)).unwrap_or_default();
             cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", format!("forge:{hash}"));

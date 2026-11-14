@@ -373,7 +373,9 @@ fn sink_constants(f: &mut Function) -> bool {
                 f.for_each_arg(j, |v| u |= f.resolve(v) == r);
                 u
             })
-            .unwrap_or(insts.len() - 1);
+            .unwrap_or(insts.len() - 1)
+            // (Not after an invoking call: the unwind path may use it.)
+            .min(f.end_insert_pos(to));
         f.blocks[to.index()].insts.insert(at, i);
     }
     let _ = home;

@@ -960,6 +960,11 @@ fn inline_into(
             }
         }
         f.layout = layout;
+        // Calls inlined at an invoking call share its landing pad now:
+        // one pad block per unwind edge again.
+        if decls.unwind {
+            forge_ir::unwind::split_unwind_edges(f);
+        }
     }
     changed
 }
@@ -1130,8 +1135,9 @@ fn inline_call_ex(
     // that may unwind and has no unwind edge of its own (the callee's
     // `_Unwind_Resume` calls included) ends its block with an `invoke` to
     // that pad.
-    if let [t] = f.blocks[cont.index()].insts[..]
+    if let Some(&t) = f.blocks[cont.index()].insts.last()
         && let InstData::Invoke { normal, unwind, catch } = f.insts[t.index()]
+        && f.invoking_call(cont).is_none()
     {
         f.insts[t.index()] = InstData::Jump { dest: normal };
         let mut k = 0;

@@ -164,20 +164,20 @@ contains "forge du sees the shared blocks" "shared with clones" "$($FORGE du tar
 log=$($FORGE build --release --llvm 2>&1)
 contains "--llvm says so" "compiling with LLVM: --llvm" "$log"
 check "--llvm builds the same program" "$ref" "$(./target/release/app)"
+# The dev profile unwinds (cargo's default): Forge compiles it as is.
 log=$($FORGE build 2>&1)
-contains "dev profile unwinds: forge says it switches to abort" "building with panic=abort" "$log"
-( ./target/debug/app x ) >/dev/null 2>&1; st=$?
-[ $st -ne 0 ] && echo "ok    with panic=abort a panic ends the process" || { echo "FAIL  panic did not abort"; fails=$((fails + 1)); }
-log=$($FORGE build --unwind 2>&1)
-contains "--unwind keeps cargo's semantics on LLVM" "compiling with LLVM: --unwind" "$log"
-check "--unwind: catch_unwind works" "hello x data1 none 42 true" "$(./target/debug/app x 2>/dev/null)"
+case "$log" in *"panic=abort"*|*"compiling with LLVM"*) echo "FAIL  dev profile: forge changed the panic strategy or the backend: $log"; fails=$((fails + 1)) ;; *) echo "ok    dev profile unwinds, compiled by Forge" ;; esac
+check "panic=unwind: catch_unwind works" "hello x data1 none 42 true" "$(./target/debug/app x 2>/dev/null)"
+log=$($FORGE build --llvm 2>&1)
+contains "--llvm is the fallback" "compiling with LLVM: --llvm" "$log"
+check "--llvm: catch_unwind works" "hello x data1 none 42 true" "$(./target/debug/app x 2>/dev/null)"
 check "forge run" "hello x data1 none 42 false" "$($FORGE run -q --release 2>/dev/null)"
 
-# Tests run, on LLVM (they unwind), and failures are reported.
+# Tests run, compiled by Forge (they unwind), and failures are reported.
 log=$($FORGE test -p util 2>&1); st=$?
 check "forge test passes" 0 $st
 contains "forge test ran the tests" "2 passed" "$log"
-contains "forge test says why LLVM" "test harnesses need unwinding" "$log"
+case "$log" in *"compiling with LLVM"*) echo "FAIL  forge test fell back to LLVM: $log"; fails=$((fails + 1)) ;; *) echo "ok    forge test compiles with Forge" ;; esac
 sed -i '' 's/assert_eq!(super::shout("a"), "a")/assert_eq!(super::shout("a"), "b")/' util/src/lib.rs
 $FORGE test -q -p util >/dev/null 2>&1; st=$?
 [ $st -ne 0 ] && echo "ok    a failing test fails forge test" || { echo "FAIL  failing test not reported"; fails=$((fails + 1)); }

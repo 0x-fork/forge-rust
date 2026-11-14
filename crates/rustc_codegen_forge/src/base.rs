@@ -572,6 +572,12 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         codegen_fn_body(&mut fx, start_block);
         fx.bcx.finalize();
     }
+    if mcx.unwind {
+        // One landing-pad block per unwind edge, without block arguments:
+        // the optimizer then never has to compute anything "on" an unwind
+        // edge (which leaves from the middle of its block).
+        forge_ir::unwind::split_unwind_edges(&mut func);
+    }
     mcx.ssa = ssa;
     if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
         mark_readonly_arg_loads(tcx, &mut func, fn_abi);

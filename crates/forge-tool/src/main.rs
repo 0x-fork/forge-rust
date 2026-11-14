@@ -47,7 +47,8 @@ fn usage() -> ExitCode {
         "forge: cargo, with the Forge backend and a shared build store\n\n\
          usage:\n  forge build | run | test | check | install | doc | clippy ... [cargo args]\n\
          \x20     --llvm       compile with LLVM instead of the Forge backend\n\
-         \x20     --unwind     keep panic=unwind (implies LLVM: Forge cannot unwind yet)\n\
+         \x20     --unwind     compile the units without panic=abort with Forge too (the default\n\
+         \x20                  unless the profile says panic = \"abort\")\n\
          \x20     --no-store   do not read or write the shared store\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
          \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | path\n\

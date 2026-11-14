@@ -65,7 +65,13 @@ pub fn dse(f: &mut Function, cx: &PassCtx) -> bool {
         let insts = f.block_insts(b);
         let exit_dead = matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
         let mut dead: SmallVec<[Inst; 4]> = SmallVec::new();
+        let invoking = f.invoking_call(b);
         for &i in insts.iter().rev() {
+            if Some(i) == invoking {
+                // The unwind edge leaves here: what was stored before the
+                // call is what the landing pad sees.
+                killed.clear();
+            }
             match *f.inst(i) {
                 InstData::Store { flags, value, addr, offset } => {
                     let l = loc(f, addr, offset as i64, f.value_type(value).bytes() as u64);
