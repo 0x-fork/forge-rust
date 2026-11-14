@@ -1,5 +1,6 @@
-//! Compact unwind: C++ exceptions thrown through Forge-compiled frames must
-//! unwind correctly and restore callee-saved registers.
+//! Unwind tables: C++ exceptions thrown through Forge-compiled frames must
+//! unwind correctly and restore callee-saved registers, and landing pads
+//! (`invoke` / `landingpad`) must run as cleanups and as catch handlers.
 
 mod common;
 
@@ -70,4 +71,89 @@ int main() {
     let sx6: i64 = (0..n).map(|k| 6 * (k as i64 + 3)).sum();
     let want6 = 18 + sx6 + g as i64;
     assert_eq!(out, format!("{want5}\ncaught boom 85 141 7.50 4.25\n{want6}\n"));
+}
+
+#[test]
+fn landing_pads_clean_up_and_catch() {
+    require_cc!();
+    // Landing pads exist on aarch64 Mach-O and ELF (LSDA + personality).
+    let t = common::test_triple();
+    if !(t.starts_with("aarch64") || t.starts_with("arm64")) || t.contains("windows") {
+        eprintln!("skipping: no landing pads on {t}");
+        return;
+    }
+    // @cleanup has a cleanup pad (notes a value that lives across the call,
+    // then resumes); @catcher catches what comes out of @cleanup. Without a
+    // declared personality the object names `rust_eh_personality`, which
+    // the driver forwards to the C++ personality: the LSDA is the common
+    // Itanium format (cleanup = action 0, catch-all = a null type entry).
+    let ir = r#"
+unwind
+decl @thrower(i64) -> i64 import
+decl @note(i64) import nounwind
+decl @_Unwind_Resume(ptr) import cold
+decl @__cxa_begin_catch(ptr) -> ptr import nounwind
+decl @__cxa_end_catch() import nounwind
+func @cleanup(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 100
+  v2 = iadd v0, v1
+  v3 = call @thrower(v0)
+  invoke block1, unwind block2
+block1:
+  v4 = iadd v3, v2
+  return v4
+block2: cold
+  v5 = landingpad
+  call @note(v2)
+  call @_Unwind_Resume(v5)
+  trap 1
+}
+func @catcher(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 1000
+  v2 = iadd v0, v1
+  v3 = call @cleanup(v0)
+  invoke block1, catch block2
+block1:
+  return v3
+block2: cold
+  v5 = landingpad
+  v6 = call @__cxa_begin_catch(v5)
+  call @__cxa_end_catch()
+  call @note(v2)
+  v7 = iconst.i64 -1
+  return v7
+}
+"#;
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+#include <unwind.h>
+extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, _Unwind_Exception *, _Unwind_Context *);
+extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint64_t c, _Unwind_Exception *e, _Unwind_Context *x) {
+  return __gxx_personality_v0(v, a, c, e, x);
+}
+extern "C" int64_t cleanup(int64_t);
+extern "C" int64_t catcher(int64_t);
+extern "C" void note(int64_t v) { std::printf("note %lld\n", (long long)v); }
+extern "C" int64_t thrower(int64_t a) {
+  if (a == 13) throw std::runtime_error("boom");
+  return a * 2;
+}
+int main() {
+  std::printf("%lld\n", (long long)catcher(5));
+  std::printf("%lld\n", (long long)catcher(13));
+  try {
+    cleanup(13);
+  } catch (const std::exception &e) {
+    std::printf("caught %s\n", e.what());
+  }
+  std::printf("%lld\n", (long long)catcher(6));
+  return 0;
+}
+"#;
+    let out = common::run_cpp("landingpad", ir, cpp);
+    assert_eq!(out, "115\nnote 113\nnote 1013\n-1\nnote 113\ncaught boom\n118\n");
 }

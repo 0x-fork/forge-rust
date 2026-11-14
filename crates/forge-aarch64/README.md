@@ -212,6 +212,7 @@ through the descriptor for thread-locals.
 | atomics                  | LSE                        | `ldxr`/`stxr` loops (ARMv8.0)        | `ldxr`/`stxr` loops                 |
 | callee-saved pair order  | compact unwind's           | compact unwind's                     | lower register first (unwind codes) |
 | unwind tables            | compact unwind             | `.eh_frame` (from the same encoding) | `.pdata` / `.xdata`                 |
+| landing pads (LSDA)      | `__gcc_except_tab`         | `.gcc_except_table`, `zPLR` CIE      | not yet (SEH)                       |
 
 The frame has one shape everywhere, so `UnwindInfo::CompactUnwind` is the
 frame description on every platform; the ELF and COFF writers expand it

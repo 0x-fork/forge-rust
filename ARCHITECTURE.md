@@ -75,8 +75,8 @@ values are passed and maps it onto IR signatures.
 
 ## Current limitations
 
-* Unwinding (`panic=unwind`) on aarch64-apple-darwin only; the other
-  targets need `-Cpanic=abort`.
+* Unwinding (`panic=unwind`) on aarch64-apple-darwin and
+  aarch64-unknown-linux-gnu only; the other targets need `-Cpanic=abort`.
 * SIMD: 128-bit vectors only. One `v128` type; each vector instruction names
   its lane shape (`f64x2`, `i8x16`, ...), so scalar passes never see vector
   operands by accident. 8-byte SIMD types run in the low half of a `v128`;

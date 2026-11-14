@@ -17,7 +17,8 @@ and rustc frontend are target-independent; a new target is a new
 ~/.cargo/bin/cargo +nightly build --release -p rustc_codegen_forge
 
 # 2. build any crate with it (panic=unwind, cargo's default, works on
-#    aarch64-apple-darwin; -Cpanic=abort gives the fastest code, see "Unwinding")
+#    aarch64-apple-darwin and aarch64-unknown-linux-gnu; -Cpanic=abort gives
+#    the fastest code, see "Unwinding")
 RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib" \
   cargo +nightly build --release --target aarch64-apple-darwin
 ```
@@ -341,7 +342,7 @@ CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo +nightly test --relea
 ## aarch64 Linux (and Windows on ARM, experimental)
 
 `aarch64-unknown-linux-gnu` is a second target: ELF objects with
-`.eh_frame`, AAPCS64 variadic calls, TLS descriptors, GOT access for
+`.eh_frame` and `.gcc_except_table`, AAPCS64 variadic calls, TLS descriptors, GOT access for
 preemptible symbols, ARMv8.0 atomics, x18 as a normal register (table in
 `crates/forge-aarch64/README.md`). From a Mac, rustc cross-compiles on the
 host and an arm64 Linux container links and runs (Docker's VM is
@@ -353,6 +354,7 @@ scripts/linux/test-e2e.sh                       # IR end-to-end tests, linked an
 scripts/linux/compare.py --dir tests/rust       # same output as LLVM
 scripts/linux/compare.py                        # the 10 benchmarks: output, runtime, compile time
 scripts/linux/compare.py --crate bench/compile/synbench --run-args big.rs
+TARGET=aarch64-unknown-linux-gnu tests/run_unwind.sh   # panic=unwind programs + libtest, same output as LLVM
 . scripts/linux/env.sh                          # then: cargo build/run --target aarch64-unknown-linux-gnu
 ```
 
@@ -380,13 +382,14 @@ per-function garbage collection.
 
 ## Unwinding
 
-`panic=unwind` works on aarch64-apple-darwin: `Drop` runs while a panic
-unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
+`panic=unwind` works on aarch64-apple-darwin and
+aarch64-unknown-linux-gnu: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
 during unwinding aborts like with LLVM, and libtest harnesses
 (`#[should_panic]`, failing tests) behave the same. `tests/run_unwind.sh`
-compares five programs with LLVM at `-Copt-level` 0 to 3;
+compares five programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
+`TARGET=aarch64-unknown-linux-gnu`, linked and run in the container);
 `regex-syntax`'s test suite (147 tests) gives the same output with both
-backends.
+backends on both targets.
 
 How it is built:
 
@@ -417,6 +420,16 @@ How it is built:
   (call-site table covering the whole function, one catch-all action
   record for `catch_unwind`) in `__TEXT,__gcc_except_tab`; the compact
   unwind entry names `rust_eh_personality` and the LSDA.
+* **ELF.** The same LSDA goes to `.gcc_except_table.<function>` (its own
+  section, so the linker can drop it with the function). Functions with
+  landing pads have their FDE under a second CIE with the augmentation
+  `zPLR`: the personality pointer is indirect and pc-relative
+  (`R_AARCH64_PREL32` to a hidden weak `DW.ref.rust_eh_personality` slot
+  in `.data`, which holds the `R_AARCH64_ABS64` address, as GCC and LLVM
+  do: `.eh_frame` stays free of dynamic relocations), and the FDE's
+  augmentation data is the pc-relative LSDA pointer. The relocations of
+  `.eh_frame` are written in address order: GNU ld reads the section in
+  one pass and otherwise gives up on `.eh_frame_hdr`.
 
 Cost (syn parsing 11 MB): with `panic=abort` nothing changes (the objects
 are byte-identical to before). With `panic=unwind` Forge runs 1.29x faster
@@ -437,8 +450,8 @@ ten microbenchmarks with unwinding run within 2% of their abort builds
 
 ## Not supported yet
 
-* Unwinding on Linux (`.gcc_except_table` and the `zPLR` CIE are not
-  written yet: use `-Cpanic=abort` there) and Windows (SEH). Foreign
+* Unwinding on x86-64 (no landing pads in that backend yet: use
+  `-Cpanic=abort` there) and Windows (SEH). Foreign
   exceptions are treated like LLVM does (cleanups run, `catch_unwind`
   aborts on them) but are untested.
 * Vectorization of float reductions (would reorder sums: Rust has no

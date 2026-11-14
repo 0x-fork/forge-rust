@@ -8,7 +8,8 @@
 #   rustc +nightly --target aarch64-unknown-linux-gnu -C linker=$FORGE_LINUX_CC ...
 #   $FORGE_LINUX_RUN ./program
 #
-# Add RUSTFLAGS="-Zcodegen-backend=<plugin dylib> -Cpanic=abort" for Forge.
+# Add RUSTFLAGS="-Zcodegen-backend=<plugin dylib>" for Forge (and
+# -Cpanic=abort for the fastest code).
 # The target directory must be inside the repository (the container mounts
 # it), e.g. CARGO_TARGET_DIR=$PWD/target-linux.
 _forge_linux=$(cd "$(dirname "${BASH_SOURCE:-$0}")" && pwd)
