@@ -399,6 +399,30 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
         }
     };
     let mut changed = false;
+    // A candidate is a test of `x` that leads straight to another test of
+    // `x`: look for one (the conditions of the loop below that need no
+    // analysis) before paying for the CFG and the use scan.
+    let candidate = f.layout.iter().any(|&a| {
+        let Some(ta) = f.terminator(a) else { return false };
+        let InstData::Brif { cond: ca, then_dest: at, else_dest: ae } = *f.inst(ta) else { return false };
+        let Some((x, _, _)) = test(f, ca) else { return false };
+        let ty = f.value_type(x);
+        if !ty.is_int() || ty.bits() > 64 {
+            return false;
+        }
+        [at, ae].iter().any(|to_b| {
+            let b = to_b.block;
+            if b == a || !to_b.args.is_empty() || !f.block_params(b).is_empty() {
+                return false;
+            }
+            let Some(&tb) = f.block_insts(b).last() else { return false };
+            let InstData::Brif { cond: cb, .. } = *f.inst(tb) else { return false };
+            test(f, cb).is_some_and(|(xb, _, _)| xb == x)
+        })
+    });
+    if !candidate {
+        return false;
+    }
     let cfg = Cfg::compute(f);
     let mut dead: Vec<Block> = Vec::new();
     // Replaced conditions, with the block that tested them.
