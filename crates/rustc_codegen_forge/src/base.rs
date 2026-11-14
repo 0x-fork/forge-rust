@@ -67,9 +67,7 @@ impl<'tcx> ModuleCx<'tcx> {
         // old behaviour (no cleanup code: build with `-Cpanic=abort`).
         let unwind = tcx.sess.panic_strategy().unwinds()
             && (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux"))
-            // The x86-64 backend has landing pads on Mach-O only.
-            && (tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
-                || (tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && tcx.sess.target.llvm_target.contains("apple")))
+            && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64)
             && !crate::env_flag("FORGE_NO_UNWIND");
         let mut module = forge_ir::Module::new();
         module.decls.unwind = unwind;

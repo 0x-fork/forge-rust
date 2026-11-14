@@ -901,4 +901,65 @@ block0(v0: i64):
         want.sort_by_key(|w| w.0);
         assert_eq!(rs, want);
     }
+
+    /// The same on x86-64: `R_X86_64_PC32` for the pc-relative fields of
+    /// `.eh_frame` (functions, LSDAs, the personality slot) and
+    /// `R_X86_64_64` in the slot.
+    #[test]
+    fn lsda_and_personality_x86_64() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let cf = |lsda: &[u8]| CompiledFunction {
+            code: vec![0xC3],
+            relocs: vec![],
+            align: 16,
+            unwind: UnwindInfo::CompactUnwind(0x0102_000A),
+            num_insts: 1,
+            lsda: lsda.to_vec(),
+        };
+        let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00];
+        let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table))];
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        assert_eq!(obj.section_by_name(".gcc_except_table.g").unwrap().data().unwrap(), table);
+        assert!(obj.section_by_name(".gcc_except_table.f").is_none());
+        let target = |r: &object::Relocation| {
+            let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+            let s = obj.symbol_by_index(i).unwrap();
+            match s.section_index() {
+                Some(sec) if s.kind() == object::SymbolKind::Section => obj.section_by_index(sec).unwrap().name().unwrap().to_string(),
+                _ => s.name().unwrap().to_string(),
+            }
+        };
+        let slot_sec = obj.section_by_name(".data.DW.ref.rust_eh_personality").unwrap();
+        let rs: Vec<_> = slot_sec.relocations().map(|(o, r)| (o, r.flags(), r.addend(), target(&r))).collect();
+        assert_eq!(rs, vec![(0, RF::Elf { r_type: elf::R_X86_64_64 }, 0, "rust_eh_personality".to_string())]);
+
+        let sec = obj.section_by_name(".eh_frame").unwrap();
+        let data = sec.data().unwrap();
+        let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        let c1 = 4 + u32_at(0) as usize;
+        assert_eq!(&data[c1 + 8..c1 + 14], b"\x01zPLR\0");
+        // code align 1, data align -8, return address column 16, then P, L, R.
+        assert_eq!(&data[c1 + 14..c1 + 19], [1, 0x78, 16, 7, 0x9b]);
+        assert_eq!(&data[c1 + 23..c1 + 25], [0x1b, 0x1b]);
+        let f = c1 + 4 + u32_at(c1) as usize;
+        let g = f + 4 + u32_at(f) as usize;
+        assert_eq!((f + 4 - u32_at(f + 4) as usize, data[f + 16]), (0, 0));
+        assert_eq!((g + 4 - u32_at(g + 4) as usize, data[g + 16]), (c1, 4));
+        // Data fields: the addend is 0 (no -4 as in an instruction operand).
+        let rs: Vec<_> = sec.relocations().map(|(o, r)| (o as usize, r.flags(), r.addend(), target(&r))).collect();
+        let pc32 = RF::Elf { r_type: elf::R_X86_64_PC32 };
+        assert_eq!(
+            rs,
+            vec![
+                (c1 + 19, pc32, 0, "DW.ref.rust_eh_personality".to_string()),
+                (f + 8, pc32, 0, ".text.f".to_string()),
+                (g + 8, pc32, 0, ".text.g".to_string()),
+                (g + 17, pc32, 0, ".gcc_except_table.g".to_string()),
+            ]
+        );
+    }
 }
