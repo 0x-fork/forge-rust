@@ -581,6 +581,17 @@ fn mark_readonly_arg_loads<'tcx>(
     func.ro_args = ro.iter().map(|&(p, n)| (params.iter().position(|&q| q == p).unwrap() as u32, n as u32)).collect();
 }
 
+/// An `assume` whose condition is known to be false in this session.
+fn assumes_false<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>) -> bool {
+    match &stmt.kind {
+        StatementKind::Intrinsic(i) => match &**i {
+            NonDivergingIntrinsic::Assume(Operand::RuntimeChecks(c)) => !c.value(fx.tcx.sess),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) {
     let arg_uninhabited =
         fx.mir.args_iter().any(|arg| fx.layout_of(fx.monomorphize(fx.mir.local_decls[arg].ty)).is_uninhabited());
@@ -611,6 +622,13 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
         fx.bcx.switch_to_block(block);
         if !reachable.contains(bb) || bb_data.is_cleanup {
             // Unwinding is not supported (panic=abort semantics): cleanup blocks are dead.
+            fx.bcx.trap(1);
+            continue;
+        }
+        if bb_data.statements.iter().any(|s| assumes_false(fx, s)) {
+            // `assume(false)`: reaching the block is UB. This is how MIR
+            // spells a disabled `if ub_checks() { precondition_check() }`
+            // whose else branch was unreachable.
             fx.bcx.trap(1);
             continue;
         }
