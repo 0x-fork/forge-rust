@@ -451,6 +451,100 @@ fn simple_straight_line() {
     assert_eq!(run_alloc(&p, &o, &e, 1), vec![3]);
 }
 
+#[test]
+fn spilled_param_and_argument_share_a_slot() {
+    // A value carried around a loop through two block params (the header's
+    // and a merge's), never used in the loop, with a call in the loop: it
+    // waits in memory. Its two params get one slot, so no edge copies it
+    // from slot to slot.
+    //
+    // B0: a = 3; m1 = -1; x = 7; n = 4; jump B1(x, n)
+    // B1(p, i): call; t = a + i; brif t, B2, B3
+    // B2: jump B4(p, i)        B3: jump B4(p, i)
+    // B4(q, j): j2 = j - 1; w = a + j2; z = w - 1; out z; brif j2, B5, B6
+    //           (a, m1, j2 and w need the four registers: q waits in memory)
+    // B5: jump B1(q, j2)       B6: out q; out a; ret
+    let mut f = RaFunc::default();
+    let v: Vec<VReg> = (0..12).map(|_| f.new_vreg(RegClass::Int)).collect();
+    let (a, m1, x, n, p, i, t, q, j, j2) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+    let (w, z) = (v[10], v[11]);
+    let mut insts: Vec<TI> = Vec::new();
+    let caller: PRegSet = PRegSet::EMPTY.with(PReg(0)).with(PReg(1));
+    let mut emit = |f: &mut RaFunc, t: TI| {
+        let s = f.operands.len() as u32;
+        let mut clob = NO_CLOBBER;
+        match &t {
+            TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+            TI::Op(d, a, b, _) => {
+                f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+                f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                f.operands.push(Operand::new(Reg::vreg(*b), OperandKind::Use));
+            }
+            TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
+            TI::Call => clob = f.add_clobber_set(caller),
+            _ => {}
+        }
+        f.add_inst(s, 0, clob);
+        insts.push(t);
+    };
+    // B0
+    f.begin_block();
+    for t in [TI::Const(a, 3), TI::Const(m1, u64::MAX), TI::Const(x, 7), TI::Const(n, 4), TI::Jump] {
+        emit(&mut f, t);
+    }
+    f.add_succ(1);
+    f.add_arg(x);
+    f.add_arg(n);
+    // B1
+    f.begin_block();
+    f.add_param(p);
+    f.add_param(i);
+    for t in [TI::Call, TI::Op(t, a, i, 0), TI::CondBr(t)] {
+        emit(&mut f, t);
+    }
+    f.add_succ(2);
+    f.add_succ(3);
+    // B2, B3
+    for _ in 0..2 {
+        f.begin_block();
+        emit(&mut f, TI::Jump);
+        f.add_succ(4);
+        f.add_arg(p);
+        f.add_arg(i);
+    }
+    // B4
+    f.begin_block();
+    f.add_param(q);
+    f.add_param(j);
+    for t in [TI::Op(j2, j, m1, 0), TI::Op(w, a, j2, 0), TI::Op(z, w, m1, 0), TI::Out(z), TI::CondBr(j2)] {
+        emit(&mut f, t);
+    }
+    f.add_succ(5);
+    f.add_succ(6);
+    // B5
+    f.begin_block();
+    emit(&mut f, TI::Jump);
+    f.add_succ(1);
+    f.add_arg(q);
+    f.add_arg(j2);
+    // B6
+    f.begin_block();
+    for t in [TI::Out(q), TI::Out(a), TI::Ret] {
+        emit(&mut f, t);
+    }
+    let prog = Prog { f, insts };
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    let e = env(4);
+    ra.run(&prog.f, &e, &mut o).unwrap();
+    let want = run_ref(&prog);
+    assert_eq!(want.len(), 6, "{want:?}");
+    assert_eq!(run_alloc(&prog, &o, &e, 1), want);
+    // p and q are both spilled, in one slot: no edge moves them.
+    let slot_to_slot = o.edits.iter().filter(|m| matches!((m.from, m.to), (Loc::Stack(_), Loc::Stack(_)))).count();
+    assert_eq!(slot_to_slot, 0, "{:?}\n{}", o.edits, ra.dump());
+}
+
 // ---------------------------------------------------------------------------
 // Vector (128-bit) values sharing the float bank with 64-bit floats.
 //

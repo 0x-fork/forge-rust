@@ -29,6 +29,11 @@
 //!   spill store right after each spilled value's definition (later stores
 //!   to its slot are redundant in SSA and elided). Moves at one gap form a
 //!   parallel move that is sequentialized with one scratch location.
+//!   A spilled block parameter and its spilled arguments share one slot
+//!   when their live ranges allow it: the edge then moves nothing, and a
+//!   parameter defined in a register is stored on the edges that do not
+//!   already have it in the slot instead of at the block start (a value
+//!   that waits in memory around a loop costs no store per turn).
 //! * **Vector values** ([`RegClass::Vector`]): allocated in the float bank
 //!   together with `Float` values, but the [`RegEnv::partially_saved`]
 //!   registers count as clobbered by every call for them (e.g. AArch64
