@@ -1283,6 +1283,7 @@ fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
     let fr: &Function = f;
     // Shrink the set of bundles until every back-edge value packs.
     let mut bundles = cands;
+    let mut tried: Vec<SmallVec<[usize; 4]>> = Vec::new();
     let (parts, lp) = loop {
         if bundles.is_empty() {
             return false;
@@ -1321,9 +1322,45 @@ fn slp_loop(f: &mut Function, h: Block, b: Block) -> bool {
         }
         match failed {
             Some(bi) => {
-                bundles.remove(bi);
+                let bd = bundles.remove(bi);
+                tried.push(bd);
             }
             None => {
+                // Params left out (a greedy scan can pair `[z, vx]` and
+                // `[vy, vz]`, both failing, and never try `[vx, vy]`): try
+                // new consecutive bundles among them.
+                let mut fresh: Vec<SmallVec<[usize; 4]>> = Vec::new();
+                let mut k = 0;
+                while k < params.len() {
+                    let free = |p: usize| !bundles.iter().any(|b| b.contains(&p)) && !fresh.iter().any(|b| b.contains(&p));
+                    let Some(w) = lane_bits(fr.value_type(params[k])) else {
+                        k += 1;
+                        continue;
+                    };
+                    let l = (128 / w) as usize;
+                    let cand: SmallVec<[usize; 4]> = (k..k + l).collect();
+                    let ok = k + l <= params.len()
+                        && cand.iter().all(|&p| free(p) && lane_bits(fr.value_type(params[p])) == Some(w) && largs[p] != params[p])
+                        && !tried.contains(&cand)
+                        && {
+                            let t0 = top_op(fr, largs[k]);
+                            t0.is_some() && cand.iter().all(|&p| top_op(fr, largs[p]) == t0)
+                        };
+                    if ok {
+                        fresh.push(cand);
+                        k += l;
+                    } else {
+                        k += 1;
+                    }
+                }
+                if !fresh.is_empty() {
+                    tried.extend(fresh.iter().cloned());
+                    bundles.extend(fresh);
+                    continue;
+                }
+                if std::env::var_os("FORGE_SLP_DEBUG").is_some() {
+                    eprintln!("slp_loop {} bundles {:?} (of {} params)", fr.name, bundles, params.len());
+                }
                 let parts = g.into_parts();
                 break (parts, lp);
             }

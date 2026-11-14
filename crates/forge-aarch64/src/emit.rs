@@ -304,6 +304,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VecExt { .. }
         | MInst::VecDupGpr { .. }
         | MInst::VecDupElem { .. }
+        | MInst::VecFmulElem { .. }
         | MInst::VecUmov { .. }
         | MInst::VecInsGpr { .. }
         | MInst::VecInsElem { .. }
@@ -1090,7 +1091,9 @@ impl Emitter<'_> {
         }
         match (is_fpr(rd), is_fpr(rn)) {
             (false, false) => self.put(enc_alu_rrr(AluOp::Orr, Size::X, hw(rd), 31, hw(rn))),
-            (true, true) => self.put(enc_fmov_rr(hw(rd), hw(rn))),
+            // mov.16b: a rename-time move, where fmov d, d is an FP uop
+            // with latency (the upper lanes of a scalar are don't-care).
+            (true, true) => self.put(enc_vmov16b(hw(rd), hw(rn))),
             (true, false) => self.put(enc_mov_to_fpu(FSize::D, hw(rd), hw(rn))),
             (false, true) => self.put(enc_mov_from_fpu(FSize::D, hw(rd), hw(rn))),
         }
@@ -1254,6 +1257,7 @@ impl Emitter<'_> {
             MInst::VecExt { rd, rn, rm, imm } => self.put(enc_vec_ext(h(rd), h(rn), h(rm), imm)),
             MInst::VecDupGpr { size, rd, rn } => self.put(enc_dup_gpr(size, h(rd), h(rn))),
             MInst::VecDupElem { size, rd, rn, lane, scalar } => self.put(enc_dup_elem(size, h(rd), h(rn), lane, scalar)),
+            MInst::VecFmulElem { rd, rn, rm, lane } => self.put(enc_fmul_elem_2d(h(rd), h(rn), h(rm), lane)),
             MInst::VecUmov { size, rd, rn, lane } => self.put(enc_umov(size, h(rd), h(rn), lane)),
             MInst::VecInsGpr { size, rd, rn, rm, lane } => {
                 self.vmov(rd.to_preg(), rn.to_preg());
@@ -1310,7 +1314,7 @@ impl Emitter<'_> {
             MInst::VecLd1r { size, rd, rn } => self.put(enc_ld1r(size, h(rd), h(rn))),
             MInst::VecLane0 { rd, rn } => {
                 if rd != rn {
-                    self.put(enc_fmov_rr(h(rd), h(rn)));
+                    self.put(enc_vmov16b(h(rd), h(rn)));
                 }
             }
             MInst::VecAddv { rd, rn } => self.put(enc_addv8b(h(rd), h(rn))),

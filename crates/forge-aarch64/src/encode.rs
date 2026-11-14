@@ -690,6 +690,11 @@ pub fn enc_dup_gpr(size: u8, rd: u32, rn: u32) -> u32 {
 }
 
 /// dup vd.T, vn.T[lane] (`scalar`: dup b/h/s/d, vn.T[lane])
+/// fmul.2d vd, vn, vm.d[lane]
+pub fn enc_fmul_elem_2d(rd: u32, rn: u32, rm: u32, lane: u8) -> u32 {
+    0x4FC0_9000 | (rm << 16) | ((lane as u32 & 1) << 11) | (rn << 5) | rd
+}
+
 pub fn enc_dup_elem(size: u8, rd: u32, rn: u32, lane: u8, scalar: bool) -> u32 {
     let base = if scalar { 0x5E00_0400 } else { 0x4E00_0400 };
     base | (imm5(size, lane) << 16) | (rn << 5) | rd

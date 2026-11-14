@@ -365,6 +365,27 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // x * splat(s): fmul by element (one uop, no dup).
+        if op == Fmul && shape == VecShape::F64x2 {
+            for (x, s) in [(a, b), (b, a)] {
+                let Some(d) = self.fusable(s, inst) else { continue };
+                let InstData::Splat { arg, .. } = *self.f.inst(d) else { continue };
+                if self.scalar_const_bits(arg).is_some() {
+                    continue;
+                }
+                self.fuse(d);
+                let (rm, lane) = match self.fusable(arg, d).map(|e| *self.f.inst(e)) {
+                    Some(InstData::ExtractLane { shape: s2, lane, arg: w }) if s2.lane_bits() == 64 => {
+                        self.fuse(self.f.value_inst(self.f.resolve(arg)).unwrap());
+                        (self.reg(w), lane)
+                    }
+                    _ => (self.reg(arg), 0),
+                };
+                let rn = self.reg(x);
+                self.emit(MInst::VecFmulElem { rd, rn, rm, lane });
+                return Ok(());
+            }
+        }
         let op3 = match op {
             Iadd => VecOp3::Add,
             Isub => VecOp3::Sub,
