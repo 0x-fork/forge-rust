@@ -340,7 +340,7 @@ CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo +nightly test --relea
   -p forge-ir -p forge-opt -p forge-interp -p forge-codegen -p forge-aarch64 -p forge-object -p forge
 ```
 
-## aarch64 Linux (and Windows on ARM, experimental)
+## Linux: aarch64 and x86_64 (and Windows on ARM, experimental)
 
 `aarch64-unknown-linux-gnu` is a second target: ELF objects with
 `.eh_frame` and `.gcc_except_table`, AAPCS64 variadic calls, TLS descriptors, GOT access for
@@ -370,6 +370,43 @@ exceptions unwinding through them, and a run on an emulated ARMv8.0 CPU
 `aarch64-unknown-linux-musl` needs no container to link: `-Clinker=rust-lld
 -Clink-self-contained=yes` produces a static executable on the host (same
 output as LLVM for the programs tried).
+
+`x86_64-unknown-linux-gnu` uses the x86-64 backend with the same ELF
+writer: `R_X86_64_PLT32` calls, `REX_GOTPCRELX` GOT loads for imported, weak
+and exported symbols (relaxed by the linker when they bind locally),
+general-dynamic thread-locals (`lea rdi, sym@TLSGD` / `call
+__tls_get_addr` in the 16-byte form linkers relax to initial-exec or
+local-exec), `.eh_frame` built from the frame description. Panics abort
+(no landing pads in the x86-64 backend), and the code needs an x86-64-v2
+CPU (SSE4.2, POPCNT). The same scripts drive it with
+`FORGE_LINUX_ARCH=amd64`, in a `linux/amd64` container (emulated on Apple
+silicon, so timings are indicative only):
+
+```sh
+rustup target add x86_64-unknown-linux-gnu --toolchain nightly
+export FORGE_LINUX_ARCH=amd64
+scripts/linux/test-e2e.sh                       # IR end-to-end tests
+scripts/linux/compare.py --dir tests/rust       # same output as LLVM (-Copt-level 0, 1, 3)
+scripts/linux/compare.py                        # the 10 benchmarks
+scripts/linux/compare.py --crate bench/compile/synbench --run-args big.rs
+```
+
+Checked this way: the IR end-to-end tests, `tests/rust` (11 programs; the
+NEON one does not build for x86-64) and the 10 benchmarks give LLVM's
+output; `syn` too, compiling with 3.3x less CPU and running 1.10x faster
+than LLVM's build under emulation. The benchmarks take 1.10x LLVM's time
+(geomean, min of 5): `matmul` (1.96x) and `sort` (1.39x) are the slow ones.
+`matmul`'s gap is an artifact of the emulator: its inner loop happens to
+straddle a 4 KiB page boundary in the linked binary, which Rosetta's
+translator handles badly. Linked 100 bytes further (an extra object in
+front), the same code runs at LLVM's speed (0.09 s), which puts the geomean
+at about 1.02x. `sort` and `spectral_norm` (1.22x) do not move with that
+shift; Forge's code for them is instruction for instruction what it emits
+for x86_64-apple-darwin, where under Rosetta on macOS `spectral_norm` runs
+at LLVM's speed and `sort` at 1.16x, so these numbers need x86-64 hardware
+to be trusted. By hand: thread-locals from several threads, a `cdylib`
+with thread-locals loaded by a C program, and a panic backtrace through
+Forge frames.
 
 `aarch64-pc-windows-msvc` writes COFF objects (COMDAT sections, `.pdata` /
 `.xdata`, TEB thread-locals, Windows variadic calls). No Windows machine

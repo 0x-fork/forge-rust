@@ -17,14 +17,22 @@
 //! * [`lower`]: instruction selection (`lea` address arithmetic, immediate
 //!   and memory operands, compare/test + `jcc`/`setcc`/`cmov` fusion, SSE
 //!   scalar floats, SSE vectors with a lane-wise fallback).
-//! * [`emit`]: frame layout (rbp frames, compact unwind on Mach-O),
-//!   allocator edits, encoding ([`encode`]), RIP-relative literal pool,
-//!   call sites of invoking calls for the LSDA (`panic=unwind`).
+//! * [`emit`]: frame layout (rbp frames, described by a compact unwind
+//!   encoding that the ELF writer turns into `.eh_frame`), allocator edits,
+//!   encoding ([`encode`]), RIP-relative literal pool, call sites of
+//!   invoking calls for the LSDA (`panic=unwind`, Mach-O).
+//!
+//! Darwin and Linux differ in two places: on ELF the address of an exported
+//! symbol is loaded from the GOT (it can be preempted in a shared object),
+//! and a thread-local is reached with the general-dynamic sequence (`lea
+//! rdi, sym@TLSGD` / `call __tls_get_addr`) instead of a Mach-O TLV
+//! descriptor.
 //!
 //! Baseline: x86-64-v2 (SSSE3, SSE4.1/4.2, POPCNT) for the code the backend
 //! itself selects. Tests: `tests/encoding.rs` (bytes against the system
 //! assembler) and `crates/forge/tests` run with
-//! `FORGE_TEST_TRIPLE=x86_64-apple-darwin`.
+//! `FORGE_TEST_TRIPLE=x86_64-apple-darwin` (Rosetta 2) or, for Linux,
+//! `FORGE_LINUX_ARCH=amd64 scripts/linux/test-e2e.sh` (a container).
 
 /// Calls to functions with this prefix are single instructions the backend
 /// emits in place of the call (System V argument and result registers, the

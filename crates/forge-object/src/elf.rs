@@ -696,6 +696,80 @@ block0(v0: i64):
         assert_eq!(relocs(".data.rel.ro.tab"), vec![(0, elf::R_AARCH64_ABS64, "g".to_string(), 0)]);
     }
 
+    /// x86-64: relocation types (the 32-bit fields are relative to the end
+    /// of the field), the CIE and the call frame instructions of a frame.
+    #[test]
+    fn x86_64_relocations_and_eh_frame() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
+        let r = |offset: u32, kind, target, addend| Reloc { offset, kind, target, addend };
+        let f = CompiledFunction {
+            code: vec![
+                0xE8, 0, 0, 0, 0, // call ext
+                0x48, 0x8D, 0x05, 0, 0, 0, 0, // lea rax, [rip + msg + 2]
+                0x48, 0x8B, 0x05, 0, 0, 0, 0, // mov rax, [rip + imp@GOTPCREL]
+                0x66, 0x48, 0x8D, 0x3D, 0, 0, 0, 0, // data16 lea rdi, [rip + tl@TLSGD]
+                0x66, 0x66, 0x48, 0xE8, 0, 0, 0, 0, // data16 data16 rex.W call __tls_get_addr
+                0xC3,
+            ],
+            relocs: vec![
+                r(1, K::X86CallPc32, RelocTarget::Func(func("ext")), 0),
+                r(8, K::X86PcRel32, data("msg"), 2),
+                r(15, K::X86GotPcRel32, data("imp"), 0),
+                r(23, K::X86TlsGd, data("tl"), 0),
+                r(31, K::X86CallPc32, RelocTarget::LibCall(forge_codegen::LibCall::TlsGetAddr), 0),
+            ],
+            align: 16,
+            // rbp frame, rbx then r12 pushed.
+            unwind: UnwindInfo::CompactUnwind(0x0102_000A),
+            num_insts: 6,
+            lsda: Vec::new(),
+        };
+        let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, d, &[(func("f"), f)], &ObjectOptions { unwind_info: true }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        assert_eq!(obj.architecture(), Architecture::X86_64);
+        let relocs = |sec: &str| -> Vec<(u64, u32, String, i64)> {
+            let s = obj.section_by_name(sec).unwrap();
+            s.relocations()
+                .map(|(off, r)| {
+                    let RF::Elf { r_type } = r.flags() else { panic!() };
+                    let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                    (off, r_type, obj.symbol_by_index(i).unwrap().name().unwrap().to_string(), r.addend())
+                })
+                .collect()
+        };
+        let want: Vec<(u64, u32, &str, i64)> = vec![
+            (1, elf::R_X86_64_PLT32, "ext", -4),
+            (8, elf::R_X86_64_PC32, "msg", -2),
+            (15, elf::R_X86_64_REX_GOTPCRELX, "imp", -4),
+            (23, elf::R_X86_64_TLSGD, "tl", -4),
+            (31, elf::R_X86_64_PLT32, "__tls_get_addr", -4),
+        ];
+        let have = relocs(".text.f");
+        assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), want);
+        assert_eq!(relocs(".data.rel.ro.tab"), vec![(0, elf::R_X86_64_64, "g".to_string(), 0)]);
+
+        let sec = obj.section_by_name(".eh_frame").unwrap();
+        let eh = sec.data().unwrap();
+        // CIE: code align 1, data align -8, return address column 16, pcrel
+        // sdata4, CFA = rsp + 8, return address at CFA - 8.
+        assert_eq!(&eh[8..12], b"\x01zR\0");
+        assert_eq!(&eh[12..22], [1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1]);
+        let cie_len = u32::from_le_bytes(eh[0..4].try_into().unwrap()) as usize;
+        let fde = &eh[4 + cie_len..];
+        assert_eq!(u32::from_le_bytes(fde[12..16].try_into().unwrap()), 36, "pc range");
+        // push rbp; mov rbp, rsp; push rbx; push r12.
+        assert_eq!(&fde[17..31], [0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x41, 0x83, 3, 0x42, 0x8c, 4]);
+        let (off, r) = sec.relocations().next().unwrap();
+        assert_eq!((off as usize, r.flags()), (4 + cie_len + 8, RF::Elf { r_type: elf::R_X86_64_PC32 }));
+        // Frameless: no instructions; an unknown encoding is refused.
+        assert_eq!(x86_64_cfi(0x0201_0000), Some(vec![]));
+        assert_eq!(x86_64_cfi(0x0301_0000), None);
+    }
+
     #[test]
     fn eh_frame_records() {
         let bytes = build();
