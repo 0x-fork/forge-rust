@@ -361,9 +361,27 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
             ready: VecDeque<FuncId>,
             deps: Vec<u32>,
             remaining: usize,
+            /// A worker panicked: the others stop instead of waiting for
+            /// functions that will never become ready.
+            aborted: bool,
+        }
+        /// Armed while a worker processes a function. If that panics (a
+        /// pass bug, `FORGE_VERIFY_EACH_PASS`), the function's dependents
+        /// would never be released and the other workers would wait on the
+        /// condvar forever; this stops them, and the scope then re-raises
+        /// the panic.
+        struct AbortOnPanic<'a>(&'a Mutex<Sched>, &'a Condvar);
+        impl Drop for AbortOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    g.aborted = true;
+                    self.1.notify_all();
+                }
+            }
         }
         let ready: VecDeque<FuncId> = todo.iter().copied().filter(|f| deps[f.index()] == 0).collect();
-        let sched = Mutex::new(Sched { ready, deps, remaining: todo.len() });
+        let sched = Mutex::new(Sched { ready, deps, remaining: todo.len(), aborted: false });
         let cv = Condvar::new();
         std::thread::scope(|s| {
             for _ in 0..threads {
@@ -372,6 +390,9 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
                         let f = {
                             let mut g = sched.lock().unwrap();
                             loop {
+                                if g.aborted {
+                                    break None;
+                                }
                                 if let Some(f) = g.ready.pop_front() {
                                     break Some(f);
                                 }
@@ -382,7 +403,10 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
                             }
                         };
                         let Some(f) = f else { break };
-                        process(f);
+                        {
+                            let _abort = AbortOnPanic(&sched, &cv);
+                            process(f);
+                        }
                         let mut g = sched.lock().unwrap();
                         g.remaining -= 1;
                         for &c in &rdeps[f.index()] {
