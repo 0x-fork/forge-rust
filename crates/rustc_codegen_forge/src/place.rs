@@ -192,7 +192,8 @@ impl<'tcx> CValue<'tcx> {
                 match layout.backend_repr {
                     BackendRepr::Scalar(s) => {
                         let ty = fx.scalar_ty(s);
-                        let v = ptr.load(fx, ty, MemFlags::default());
+                        let fl = fx.scalar_load_flags(s);
+                        let v = ptr.load(fx, ty, fl);
                         fx.mark_nonnull(v, s)
                     }
                     BackendRepr::SimdVector { .. } => {
@@ -217,8 +218,9 @@ impl<'tcx> CValue<'tcx> {
                     bug(format_args!("load_scalar_pair on non-pair layout {:?}", layout.ty))
                 };
                 let (ta, tb) = (fx.scalar_ty(a), fx.scalar_ty(b));
-                let va = ptr.load(fx, ta, MemFlags::default());
-                let vb = ptr.offset_i64(fx, b_offset.bytes() as i64).load(fx, tb, MemFlags::default());
+                let (fa, fb) = (fx.scalar_load_flags(a), fx.scalar_load_flags(b));
+                let va = ptr.load(fx, ta, fa);
+                let vb = ptr.offset_i64(fx, b_offset.bytes() as i64).load(fx, tb, fb);
                 (fx.mark_nonnull(va, a), fx.mark_nonnull(vb, b))
             }
             _ => bug(format_args!("load_scalar_pair on {:?}", layout.ty)),

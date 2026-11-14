@@ -2272,3 +2272,45 @@ block0(v0: i64, v1: i64):
     let t = text(&m, "f");
     assert_has(&t, "memcpy v0, v4");
 }
+
+const DEAD_WALK: &str = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  jump block1(v0)
+block1(v3: i64):
+  v4 = load.i32 notrap v3
+  v5 = iconst.i32 5
+  v6 = icmp eq v4, v5
+  brif v6, block2, block4(v2)
+block2:
+  v7 = icmp eq v3, v1
+  brif v7, block4(v2), block3
+block3:
+  v8 = iconst.i64 32
+  v9 = iadd v3, v8
+  STEP
+  jump block1(v9)
+block4(v10: i64):
+  return v10
+}
+"#;
+
+#[test]
+fn dead_pointer_walk_is_removed() {
+    // `Cursor` skipping `None` groups whose result is dropped.
+    let src = DEAD_WALK.replace("  STEP\n", "");
+    let m = passes(&src, &["deadloop", "cfg_simplify"]);
+    let t = text(&m, "f");
+    assert_not(&t, "load");
+}
+
+#[test]
+fn loops_with_effects_or_no_progress_are_kept() {
+    let with_store = DEAD_WALK.replace("  STEP\n", "  store v4, v2\n");
+    let t = text(&passes(&with_store, &["deadloop"]), "f");
+    assert_has(&t, "load");
+    // Without a strided pointer the loop may spin forever (defined in Rust).
+    let no_progress = DEAD_WALK.replace("  STEP\n", "").replace("jump block1(v9)", "jump block1(v3)");
+    let t = text(&passes(&no_progress, &["deadloop"]), "f");
+    assert_has(&t, "load");
+}

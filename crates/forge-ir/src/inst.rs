@@ -484,6 +484,8 @@ impl MemFlags {
     /// `readonly` only holds inside this function (a load through a `&T`
     /// argument): inlining drops `readonly` from such loads.
     pub const SCOPED: MemFlags = MemFlags(32);
+    /// The loaded value is 0 or 1 (a Rust `bool`: validity invariant).
+    pub const BOOL: MemFlags = MemFlags(64);
 
     pub const NAMES: &'static [(&'static str, MemFlags)] = &[
         ("notrap", MemFlags::NOTRAP),
@@ -492,6 +494,7 @@ impl MemFlags {
         ("volatile", MemFlags::VOLATILE),
         ("stack", MemFlags::STACK),
         ("scoped", MemFlags::SCOPED),
+        ("bool", MemFlags::BOOL),
     ];
 
     #[inline]

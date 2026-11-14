@@ -168,6 +168,7 @@ pub fn umax_of(f: &Function, v: Value, depth: u32) -> u128 {
     let r = match *d {
         InstData::Iconst { .. } => iconst_of(f, v).unwrap().1,
         InstData::Icmp { .. } | InstData::Fcmp { .. } => 1,
+        InstData::Load { flags, .. } if flags.contains(MemFlags::BOOL) => 1,
         InstData::Unary { op: UnaryOp::Uext, arg, .. } => umax_of(f, arg, depth + 1),
         InstData::Unary { op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt, ty, .. } => ty.bits() as u128,
         InstData::Binary { op, args: [a, b] } => match op {

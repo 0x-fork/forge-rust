@@ -256,6 +256,18 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     /// Wraps `v` in a `nonnull` marker if values of scalar `s` can never be
     /// zero (references, `NonNull`, `Box`, `NonZero*`), so the optimizer can
     /// fold the null checks of `Option<&T>` and friends.
+    /// Load flags implied by a scalar's validity range (`bool`: 0 or 1).
+    pub fn scalar_load_flags(&self, s: Scalar) -> MemFlags {
+        match s {
+            Scalar::Initialized { value: Primitive::Int(rustc_abi::Integer::I8, _), valid_range }
+                if valid_range.start == 0 && valid_range.end == 1 =>
+            {
+                MemFlags::BOOL
+            }
+            _ => MemFlags::default(),
+        }
+    }
+
     pub fn mark_nonnull(&mut self, v: Value, s: Scalar) -> Value {
         if !self.emit_nonnull || !matches!(s.primitive(), Primitive::Pointer(_) | Primitive::Int(..)) {
             return v;

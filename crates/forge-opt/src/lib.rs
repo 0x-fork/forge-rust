@@ -21,6 +21,7 @@ pub mod cfg_simplify;
 pub mod compact;
 pub mod cse;
 pub mod dce;
+pub mod deadloop;
 pub mod dse;
 pub mod eqprop;
 pub mod fold;
@@ -80,6 +81,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "cse", run: cse::run },
     Pass { name: "dce", run: dce::run },
     Pass { name: "dse", run: dse::run },
+    Pass { name: "deadloop", run: deadloop::run },
     Pass { name: "memcpyopt", run: memcpyopt::run },
     Pass { name: "licm", run: licm::run },
     Pass { name: "ifconv", run: ifconv::run },
@@ -123,7 +125,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O0 => &[],
         OptLevel::O1 => &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"],
         OptLevel::O2 | OptLevel::O3 => {
-            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "eqprop", "dce", "jump_thread", "cfg_simplify", "compact"]
+            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "eqprop", "dce", "deadloop", "jump_thread", "cfg_simplify", "compact"]
         }
     }
 }
