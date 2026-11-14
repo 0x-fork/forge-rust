@@ -53,11 +53,15 @@ pub fn hw(p: PReg) -> u32 {
 
 /// Registers clobbered by a call (AAPCS64): x0-x17, lr, v0-v7, v16-v31
 /// (v8-v15 are callee-saved in their low 64 bits only: see
-/// [`partially_saved`] for 128-bit vector values).
-pub fn caller_saved() -> PRegSet {
+/// [`partially_saved`] for 128-bit vector values), and x18 where it is an
+/// ordinary temporary (`x18`) rather than the platform register.
+pub fn caller_saved(x18: bool) -> PRegSet {
     let mut s = PRegSet::EMPTY;
     for i in 0..=17 {
         s.insert(x(i));
+    }
+    if x18 {
+        s.insert(x(18));
     }
     s.insert(LR);
     for i in (0..8).chain(16..32) {
@@ -87,8 +91,13 @@ pub fn partially_saved() -> PRegSet {
     s
 }
 
-pub fn reg_env() -> RegEnv {
+/// The allocator's registers. `x18`: the platform leaves x18 to the
+/// program (Linux; Darwin, Windows and Android reserve it).
+pub fn reg_env(x18: bool) -> RegEnv {
     let mut ints: Vec<PReg> = (9..=15).map(x).collect();
+    if x18 {
+        ints.push(x(18));
+    }
     ints.push(x(8));
     ints.extend((0..8).rev().map(x));
     ints.extend((19..=28).map(x));
@@ -98,10 +107,11 @@ pub fn reg_env() -> RegEnv {
     RegEnv { allocatable: [ints, floats], callee_saved: callee_saved(), partially_saved: partially_saved() }
 }
 
-/// Allocatable-or-ABI register (appears as an allocator operand).
+/// Allocatable-or-ABI register (appears as an allocator operand). x18
+/// counts: where it is reserved, no instruction names it.
 #[inline]
 pub fn is_ra_preg(p: PReg) -> bool {
-    p.0 < 64 && p != XZR && p != X16 && p != X17 && p != FP && p != LR && p.0 != 18
+    p.0 < 64 && p != XZR && p != X16 && p != X17 && p != FP && p != LR
 }
 
 pub fn reg_name(p: PReg, is64: bool) -> String {

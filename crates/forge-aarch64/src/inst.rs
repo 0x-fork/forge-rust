@@ -555,12 +555,16 @@ pub enum MInst {
     /// full copy for emission-time copy tracking.
     VecLane0 { rd: Reg, rn: Reg },
 
-    /// LSE atomic: rt = old value of [rn]; [rn] = op([rn], rs).
-    AtomicRmw { op: AtomicOp, size: u8, ord: Ordering, rs: Reg, rt: Reg, rn: Reg },
-    /// rd = old value; expanded as `mov x16, rexp; cas x16, rnew, [rn]; mov rd, x16`.
-    AtomicCas { size: u8, ord: Ordering, rd: Reg, rexp: Reg, rnew: Reg, rn: Reg },
-    /// rd (early def) = old value; [rn] = !(old & rv), via a CAS loop.
-    AtomicNand { size: u8, ord: Ordering, rd: Reg, rn: Reg, rv: Reg },
+    /// Atomic read-modify-write: rt = old value of [rn]; [rn] = op([rn], rs).
+    /// One LSE instruction when `lse`; otherwise an exclusive load/store
+    /// loop (ARMv8.0), in which `rt` is an early def.
+    AtomicRmw { op: AtomicOp, size: u8, ord: Ordering, rs: Reg, rt: Reg, rn: Reg, lse: bool },
+    /// rd = old value. With `lse`: `mov x16, rexp; cas x16, rnew, [rn]; mov
+    /// rd, x16`; otherwise an exclusive load/store loop (`rd` early def).
+    AtomicCas { size: u8, ord: Ordering, rd: Reg, rexp: Reg, rnew: Reg, rn: Reg, lse: bool },
+    /// rd (early def) = old value; [rn] = !(old & rv), via a CAS loop
+    /// (`lse`) or an exclusive load/store loop.
+    AtomicNand { size: u8, ord: Ordering, rd: Reg, rn: Reg, rv: Reg, lse: bool },
     /// ldar
     LoadAcquire { size: u8, rt: Reg, rn: Reg },
     /// stlr
@@ -740,13 +744,13 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
-            MInst::AtomicRmw { rs, rt, rn, .. } => {
-                v(rt, Def);
+            MInst::AtomicRmw { rs, rt, rn, lse, .. } => {
+                v(rt, if *lse { Def } else { EarlyDef });
                 v(rs, Use);
                 v(rn, Use)
             }
-            MInst::AtomicCas { rd, rexp, rnew, rn, .. } => {
-                v(rd, Def);
+            MInst::AtomicCas { rd, rexp, rnew, rn, lse, .. } => {
+                v(rd, if *lse { Def } else { EarlyDef });
                 v(rexp, Use);
                 v(rnew, Use);
                 v(rn, Use)

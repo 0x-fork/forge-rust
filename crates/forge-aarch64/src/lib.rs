@@ -22,6 +22,12 @@ pub struct Aarch64Isa {
     triple: Triple,
     env: RegEnv,
     darwin: bool,
+    /// LSE atomics (ARMv8.1): every Apple arm64 CPU has them; the baseline
+    /// of the other targets is ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
+    lse: bool,
+    /// x18 is free for the program: Linux, but not Android (shadow call
+    /// stack); Darwin and Windows reserve it.
+    x18: bool,
 }
 
 #[derive(Default)]
@@ -33,7 +39,12 @@ struct Scratch {
 impl Aarch64Isa {
     pub fn new(triple: Triple) -> Self {
         let darwin = triple.is_darwin();
-        Aarch64Isa { triple, env: regs::reg_env(), darwin }
+        let lse = match std::env::var("FORGE_AARCH64_LSE") {
+            Ok(v) => v != "0",
+            Err(_) => darwin,
+        };
+        let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
+        Aarch64Isa { triple, env: regs::reg_env(x18), darwin, lse, x18 }
     }
 }
 
@@ -54,7 +65,7 @@ impl TargetIsa for Aarch64Isa {
         let func = legal.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
-            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0 };
+            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, lse: self.lse, x18: self.x18, cur_block: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func)
         })();

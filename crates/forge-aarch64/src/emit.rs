@@ -1460,13 +1460,84 @@ impl Emitter<'_> {
                 }
             }
             MInst::VecAddv { rd, rn } => self.put(enc_addv8b(h(rd), h(rn))),
-            MInst::AtomicRmw { op, size, ord, rs, rt, rn } => self.put(enc_lse(op, size, ord, h(rs), h(rt), h(rn))),
-            MInst::AtomicCas { size, ord, rd, rexp, rnew, rn } => {
+            MInst::AtomicRmw { op, size, ord, rs, rt, rn, lse: true } => self.put(enc_lse(op, size, ord, h(rs), h(rt), h(rn))),
+            MInst::AtomicRmw { op, size, ord, rs, rt, rn, lse: false } => {
+                // rt (early def: not rs, not rn) = old; x17 = new; w16 = status.
+                let (s, t, n) = (h(rs), h(rt), h(rn));
+                let sz = if size == 3 { Size::X } else { Size::W };
+                let top = self.pos();
+                self.put(enc_ldxr(size, ord.acquire, t, n));
+                let new = match op {
+                    AtomicOp::Swp => s,
+                    AtomicOp::Add | AtomicOp::Clr | AtomicOp::Eor | AtomicOp::Set => {
+                        let alu = match op {
+                            AtomicOp::Add => AluOp::Add,
+                            AtomicOp::Clr => AluOp::Bic,
+                            AtomicOp::Eor => AluOp::Eor,
+                            _ => AluOp::Orr,
+                        };
+                        self.put(enc_alu_rrr(alu, Size::X, 17, t, s));
+                        17
+                    }
+                    AtomicOp::Smax | AtomicOp::Smin | AtomicOp::Umax | AtomicOp::Umin => {
+                        // The load zero-extended the old value; the upper
+                        // bits of rs are unspecified below 32 bits.
+                        let signed = matches!(op, AtomicOp::Smax | AtomicOp::Smin);
+                        if size >= 2 {
+                            self.put(enc_alu_rrr(AluOp::Subs, sz, 31, t, s));
+                        } else if signed {
+                            let ext = if size == 0 { ExtOp::Sxtb } else { ExtOp::Sxth };
+                            self.put(enc_bfm(true, Size::W, 17, t, 0, if size == 0 { 7 } else { 15 }));
+                            self.put(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, 17, s, ext, 0));
+                        } else {
+                            let ext = if size == 0 { ExtOp::Uxtb } else { ExtOp::Uxth };
+                            self.put(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, t, s, ext, 0));
+                        }
+                        let keep_old = match op {
+                            AtomicOp::Smax => Cond::Gt,
+                            AtomicOp::Smin => Cond::Lt,
+                            AtomicOp::Umax => Cond::Hi,
+                            _ => Cond::Lo,
+                        };
+                        self.put(enc_csel(CselOp::Csel, sz, keep_old, 17, t, s));
+                        17
+                    }
+                };
+                self.put(enc_stxr(size, ord.release, 16, new, n));
+                let off = top as i64 - self.pos() as i64;
+                self.put(enc_cbz(true, Size::W, 16, off));
+            }
+            MInst::AtomicCas { size, ord, rd, rexp, rnew, rn, lse: false } => {
+                // rd (early def) = old; stored only when it equals rexp.
+                let (d, e, n) = (h(rd), h(rexp), h(rn));
+                let top = self.pos();
+                self.put(enc_ldxr(size, ord.acquire, d, n));
+                match size {
+                    0 => self.put(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, d, e, ExtOp::Uxtb, 0)),
+                    1 => self.put(enc_alu_rrr_ext(AluOp::Subs, Size::W, 31, d, e, ExtOp::Uxth, 0)),
+                    2 => self.put(enc_alu_rrr(AluOp::Subs, Size::W, 31, d, e)),
+                    _ => self.put(enc_alu_rrr(AluOp::Subs, Size::X, 31, d, e)),
+                }
+                self.put(enc_bcond(Cond::Ne, 12));
+                self.put(enc_stxr(size, ord.release, 16, h(rnew), n));
+                let off = top as i64 - self.pos() as i64;
+                self.put(enc_cbz(true, Size::W, 16, off));
+            }
+            MInst::AtomicNand { size, ord, rd, rn, rv, lse: false } => {
+                let top = self.pos();
+                self.put(enc_ldxr(size, ord.acquire, h(rd), h(rn)));
+                self.put(enc_alu_rrr(AluOp::And, Size::X, 17, h(rd), h(rv)));
+                self.put(enc_alu_rrr(AluOp::Orn, Size::X, 17, 31, 17));
+                self.put(enc_stxr(size, ord.release, 16, 17, h(rn)));
+                let off = top as i64 - self.pos() as i64;
+                self.put(enc_cbz(true, Size::W, 16, off));
+            }
+            MInst::AtomicCas { size, ord, rd, rexp, rnew, rn, .. } => {
                 self.put(enc_alu_rrr(AluOp::Orr, Size::X, 16, 31, h(rexp)));
                 self.put(enc_cas(size, ord, 16, h(rnew), h(rn)));
                 self.put(enc_alu_rrr(AluOp::Orr, Size::X, h(rd), 31, 16));
             }
-            MInst::AtomicNand { size, ord, rd, rn, rv } => {
+            MInst::AtomicNand { size, ord, rd, rn, rv, .. } => {
                 let lop = match size {
                     0 => LoadOp::U8,
                     1 => LoadOp::U16,

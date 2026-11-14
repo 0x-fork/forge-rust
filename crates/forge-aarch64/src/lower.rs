@@ -105,6 +105,10 @@ pub struct Lower<'a> {
     pub decls: &'a ModuleDecls,
     pub c: &'a mut LowerCtx,
     pub darwin: bool,
+    /// The target has the LSE atomic instructions (ARMv8.1).
+    pub lse: bool,
+    /// x18 is an ordinary caller-saved register (not reserved by the platform).
+    pub x18: bool,
     /// IR block being lowered (index).
     pub cur_block: u32,
 }

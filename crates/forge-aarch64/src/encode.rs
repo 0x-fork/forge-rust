@@ -461,6 +461,16 @@ pub fn enc_cas(size: u8, ord: Ordering, rs: u32, rt: u32, rn: u32) -> u32 {
     0x08A0_7C00 | ((size as u32) << 30) | ((ord.acquire as u32) << 22) | (rs << 16) | ((ord.release as u32) << 15) | (rn << 5) | rt
 }
 
+/// ldxr / ldaxr rt, [rn]
+pub fn enc_ldxr(size: u8, acquire: bool, rt: u32, rn: u32) -> u32 {
+    0x085F_7C00 | ((size as u32) << 30) | ((acquire as u32) << 15) | (rn << 5) | rt
+}
+/// stxr / stlxr ws, rt, [rn] (`ws` = 0 when the store succeeded; it must
+/// differ from `rt` and `rn`)
+pub fn enc_stxr(size: u8, release: bool, rs: u32, rt: u32, rn: u32) -> u32 {
+    0x0800_7C00 | ((size as u32) << 30) | (rs << 16) | ((release as u32) << 15) | (rn << 5) | rt
+}
+
 pub fn enc_ldar(size: u8, rt: u32, rn: u32) -> u32 {
     0x08DF_FC00 | ((size as u32) << 30) | (rn << 5) | rt
 }

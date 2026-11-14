@@ -68,7 +68,7 @@ impl<'a> Lower<'a> {
                 let info = self.add_info(CallInfo {
                     uses: PRegSet::EMPTY,
                     defs: PRegSet::EMPTY.with(x(0)),
-                    clobbers: caller_saved(),
+                    clobbers: caller_saved(self.x18),
                 });
                 self.emit(MInst::TlsAddr { target: RelocTarget::Data(data), info, elf: !self.darwin });
                 self.emit(MInst::Mov { rd, rm: xr(0) });
@@ -142,7 +142,7 @@ impl<'a> Lower<'a> {
                 let (aop, rs) = match op {
                     AtomicRmwOp::Nand => {
                         let rv = self.reg(value);
-                        self.emit(MInst::AtomicNand { size, ord, rd, rn, rv });
+                        self.emit(MInst::AtomicNand { size, ord, rd, rn, rv, lse: self.lse });
                         return Ok(());
                     }
                     AtomicRmwOp::Xchg => (AtomicOp::Swp, self.reg(value)),
@@ -166,7 +166,7 @@ impl<'a> Lower<'a> {
                     AtomicRmwOp::Umax => (AtomicOp::Umax, self.reg(value)),
                     AtomicRmwOp::Umin => (AtomicOp::Umin, self.reg(value)),
                 };
-                self.emit(MInst::AtomicRmw { op: aop, size, ord, rs, rt: rd, rn });
+                self.emit(MInst::AtomicRmw { op: aop, size, ord, rs, rt: rd, rn, lse: self.lse });
             }
             InstData::AtomicCas { ty, order, addr, expected, replacement } => {
                 if !ty.is_int() || ty == Type::I128 {
@@ -176,7 +176,7 @@ impl<'a> Lower<'a> {
                 let rn = self.reg(addr);
                 let rexp = self.reg(expected);
                 let rnew = self.reg(replacement);
-                self.emit(MInst::AtomicCas { size: ty.bytes().trailing_zeros() as u8, ord: ordering(order), rd, rexp, rnew, rn });
+                self.emit(MInst::AtomicCas { size: ty.bytes().trailing_zeros() as u8, ord: ordering(order), rd, rexp, rnew, rn, lse: self.lse });
             }
             InstData::Fence { order } => match order {
                 AtomicOrdering::Relaxed => {}
@@ -1220,7 +1220,7 @@ impl<'a> Lower<'a> {
             self.emit(MInst::TailCall { target: t, info });
             return Ok(());
         }
-        let info = self.add_info(CallInfo { uses, defs, clobbers: caller_saved() });
+        let info = self.add_info(CallInfo { uses, defs, clobbers: caller_saved(self.x18) });
         match (target, callee) {
             (Ok(t), _) => self.emit(MInst::Call { target: t, info }),
             (Err(_), Some(rn)) => self.emit(MInst::CallInd { rn, info }),
@@ -1292,7 +1292,7 @@ impl<'a> Lower<'a> {
         self.emit(MInst::Mov { rd: xr(2), rm: l });
         self.c.has_calls = true;
         let uses = PRegSet::EMPTY.with(x(0)).with(x(1)).with(x(2));
-        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(x(0)), clobbers: caller_saved() });
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(x(0)), clobbers: caller_saved(self.x18) });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
         Ok(())
     }
