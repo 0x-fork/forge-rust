@@ -3168,3 +3168,29 @@ block0(v0: i64, v1: i64):
     assert_has(&t, "call @g");
     assert_has(&t, "icmp ult");
 }
+
+#[test]
+fn byte_fill_loops_become_memset() {
+    let src = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i8 1
+  v4 = iconst.i64 1
+  jump block1(v2)
+block1(v5: i64):
+  v6 = icmp ult v5, v1
+  brif v6, block2, block3
+block2:
+  v7 = iadd v0, v5
+  store notrap v3, v7
+  v8 = iadd v5, v4
+  jump block1(v8)
+block3:
+  return v1
+}
+"#;
+    let m = passes(src, &["loop_idiom"]);
+    let t = text(&m, "f");
+    assert_has(&t, "memset");
+    assert_not(&t, "store");
+}

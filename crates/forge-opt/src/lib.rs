@@ -38,6 +38,7 @@ pub mod slp;
 pub mod runroll;
 pub mod slotfwd;
 pub mod fsched;
+pub mod idiom;
 pub mod sroa;
 pub mod tagsplit;
 pub mod thread;
@@ -102,6 +103,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "runroll", run: runroll::run },
     Pass { name: "loop_vectorize", run: vectorize::run },
     Pass { name: "slp", run: slp::run },
+    Pass { name: "loop_idiom", run: idiom::run },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
@@ -158,6 +160,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
+            "loop_idiom",
             "loop_vectorize",
             "slp",
             "instcombine",
@@ -184,6 +187,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dce",
             "cfg_simplify",
             "runroll",
+            "loop_idiom",
             "loop_vectorize",
             // Unrolling makes addresses constant only after the folds above;
             // promote the stack slots that became scalarizable.
