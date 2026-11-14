@@ -239,6 +239,21 @@ fn try_vector_intrinsic<'tcx>(
             };
             store_v(fx, ret, m, rt);
         }
+        "simd_bitmask" => {
+            // A full 16-byte vector and an integer result: one `vbitmask`
+            // (`pmovmskb`, `movmskps`, `movmskpd` on x86-64).
+            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
+            let rty = fx.scalar_ty(s);
+            if vt.bytes != 16 || !rty.is_int() {
+                return false;
+            }
+            let x = op(fx, 0);
+            let v = load_v(fx, x, vt);
+            let m = fx.bcx.vbitmask(vt.shape, v);
+            let m = fx.bcx.int_cast(m, rty, false);
+            ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
+        }
         "simd_relaxed_fma" => {
             // Fusing is optional for the relaxed form; mul + add is a valid result.
             let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };

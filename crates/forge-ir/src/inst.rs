@@ -700,6 +700,9 @@ pub enum InstData {
     Shuffle { args: [Value; 2], idx: [u8; 16] },
     /// Horizontal reduction of all lanes to a scalar of the lane type.
     VReduce { op: BinaryOp, shape: VecShape, arg: Value },
+    /// Sign bits of the lanes as an `i32`: bit `i` = most significant bit
+    /// of lane `i`, the other bits zero (`pmovmskb`/`movmskps`/`movmskpd`).
+    VBitmask { shape: VecShape, arg: Value },
     /// The exception pointer of the unwind edge the block was entered
     /// through (see [`InstData::Invoke`]). Only valid in a block reached by
     /// unwind edges; one result of pointer type.
@@ -761,7 +764,8 @@ impl InstData {
             | InstData::VFcmp { .. }
             | InstData::VSelect { .. }
             | InstData::Shuffle { .. }
-            | InstData::VReduce { .. } => true,
+            | InstData::VReduce { .. }
+            | InstData::VBitmask { .. } => true,
             InstData::Binary { op, .. } => !op.can_trap(),
             _ => false,
         }
@@ -846,6 +850,7 @@ impl InstData {
             InstData::VSelect { .. } => "vselect",
             InstData::Shuffle { .. } => "shuffle",
             InstData::VReduce { .. } => "vreduce",
+            InstData::VBitmask { .. } => "vbitmask",
             InstData::LandingPad => "landingpad",
             InstData::Jump { .. } => "jump",
             InstData::Brif { .. } => "brif",

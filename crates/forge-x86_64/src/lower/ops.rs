@@ -193,7 +193,8 @@ impl<'a> Lower<'a> {
             | InstData::VFcmp { .. }
             | InstData::VSelect { .. }
             | InstData::Shuffle { .. }
-            | InstData::VReduce { .. } => self.lower_vector(inst)?,
+            | InstData::VReduce { .. }
+            | InstData::VBitmask { .. } => self.lower_vector(inst)?,
             InstData::Jump { .. }
             | InstData::Brif { .. }
             | InstData::Switch { .. }

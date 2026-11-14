@@ -367,6 +367,10 @@ impl<'a> FunctionBuilder<'a> {
     pub fn shuffle(&mut self, a: Value, b: Value, idx: [u8; 16]) -> Value {
         self.ins1(InstData::Shuffle { args: [a, b], idx }, Type::V128)
     }
+    /// Sign bit of every lane, lane 0 in bit 0, as an `i32`.
+    pub fn vbitmask(&mut self, shape: VecShape, v: Value) -> Value {
+        self.ins1(InstData::VBitmask { shape, arg: v }, Type::I32)
+    }
     pub fn vreduce(&mut self, op: BinaryOp, shape: VecShape, v: Value) -> Value {
         self.ins1(InstData::VReduce { op, shape, arg: v }, shape.lane_ty())
     }

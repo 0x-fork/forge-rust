@@ -316,7 +316,8 @@ impl Function {
             | InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
-            | InstData::VReduce { arg, .. } => f(*arg),
+            | InstData::VReduce { arg, .. }
+            | InstData::VBitmask { arg, .. } => f(*arg),
             InstData::VSelect { args } => args.iter().for_each(|&v| f(v)),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
@@ -406,7 +407,8 @@ impl Function {
             | InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
-            | InstData::VReduce { arg, .. } => *arg = f(*arg),
+            | InstData::VReduce { arg, .. }
+            | InstData::VBitmask { arg, .. } => *arg = f(*arg),
             InstData::VSelect { args } => args.iter_mut().for_each(|v| *v = f(*v)),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }

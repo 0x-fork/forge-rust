@@ -758,7 +758,8 @@ impl Legalizer<'_> {
             InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
             | InstData::VUnary { arg, .. }
-            | InstData::VReduce { arg, .. } => m(arg),
+            | InstData::VReduce { arg, .. }
+            | InstData::VBitmask { arg, .. } => m(arg),
             InstData::InsertLane { args, .. }
             | InstData::VBinary { args, .. }
             | InstData::VIcmp { args, .. }

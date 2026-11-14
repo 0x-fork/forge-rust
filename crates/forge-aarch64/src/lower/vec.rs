@@ -201,6 +201,7 @@ impl<'a> Lower<'a> {
             InstData::VSelect { args } => self.lower_vselect(inst, args, res),
             InstData::Shuffle { args, idx } => self.lower_shuffle(args[0], args[1], idx, res),
             InstData::VReduce { op, shape, arg } => self.lower_vreduce(op, shape, arg, res)?,
+            InstData::VBitmask { shape, arg } => self.lower_vbitmask(shape, arg, res),
             _ => unreachable!(),
         }
         Ok(())
@@ -242,6 +243,41 @@ impl<'a> Lower<'a> {
         } else {
             self.emit(MInst::VecDupGpr { size, rd, rn });
         }
+    }
+
+    /// Sign bits of the lanes: each 64-bit half keeps its sign bits, and one
+    /// multiply gathers them in the top bits of the product (no two partial
+    /// products meet, so nothing carries).
+    fn lower_vbitmask(&mut self, shape: VecShape, arg: Value, res: Value) {
+        let rd = self.vreg(res);
+        let rn = self.reg(arg);
+        let w = shape.lane_bits();
+        let k = 64 / w;
+        let (lo, hi) = (self.new_int(), self.new_int());
+        self.emit(MInst::MovFromFpu { sz: FSize::D, rd: lo, rn });
+        self.emit(MInst::VecUmov { size: 3, rd: hi, rn, lane: 1 });
+        let mut half = [lo, hi];
+        if k > 1 {
+            let mut signs = 0u64;
+            let mut mul = 0u64;
+            for j in 0..k {
+                signs |= 1 << (j * w + w - 1);
+                mul |= 1 << (64 - k - (w - 1) * (j + 1));
+            }
+            let (signs, mul) = (self.load_const(Size::X, signs), self.load_const(Size::X, mul));
+            for h in &mut half {
+                let (a, p) = (self.new_int(), self.new_int());
+                self.emit(MInst::AluRRR { op: AluOp::And, sz: Size::X, rd: a, rn: *h, rm: signs });
+                self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz: Size::X, rd: p, rn: a, rm: mul, ra: zr() });
+                *h = p;
+            }
+        }
+        // lsr #(64 - k)
+        let s = (64 - k) as u8;
+        let (l, h) = (self.new_int(), self.new_int());
+        self.emit(MInst::Bfm { signed: false, sz: Size::X, rd: l, rn: half[0], immr: s, imms: 63 });
+        self.emit(MInst::Bfm { signed: false, sz: Size::X, rd: h, rn: half[1], immr: s, imms: 63 });
+        self.emit(MInst::AluRRRShift { op: AluOp::Orr, sz: Size::W, rd, rn: l, rm: h, shift: ShiftOp::Lsl, amt: k as u8 });
     }
 
     fn lower_extract(&mut self, inst: Inst, shape: VecShape, lane: u8, arg: Value, res: Value) {

@@ -280,6 +280,9 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
+                InstData::VBitmask { arg, .. } => {
+                    (t(arg) != Type::V128 || res(0) != Type::I32).then(|| "vbitmask takes a v128 and gives an i32".into())
+                }
                 InstData::VReduce { op, shape, arg } => {
                     use BinaryOp::*;
                     let ok = if shape.is_float() {

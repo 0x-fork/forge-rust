@@ -451,6 +451,12 @@ pub fn shuffle(a: u128, b: u128, idx: &[u8; 16]) -> u128 {
 }
 
 /// Sequential left fold over the lanes: `op(op(l0, l1), l2) ...`.
+/// Bit `i` = most significant bit of lane `i`.
+pub fn vbitmask(shape: VecShape, v: u128) -> u128 {
+    let w = shape.lane_bits();
+    (0..shape.lanes()).fold(0, |acc, i| acc | ((v >> (i * w + w - 1)) & 1) << i)
+}
+
 pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> u128 {
     let t = shape.lane_ty();
     (1..shape.lanes()).fold(lane(shape, v, 0), |acc, i| {

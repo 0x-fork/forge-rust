@@ -610,6 +610,10 @@ fn parse_inst(p: &mut P<'_>, f: &mut Function, cx: &mut FnCtx, decls: &ModuleDec
                 let arg = val!();
                 f.make_inst(InstData::Splat { shape, arg }, &[Type::V128])
             }
+            "vbitmask" => {
+                let arg = val!();
+                f.make_inst(InstData::VBitmask { shape, arg }, &[Type::I32])
+            }
             "extractlane" => {
                 let arg = val!();
                 comma!();

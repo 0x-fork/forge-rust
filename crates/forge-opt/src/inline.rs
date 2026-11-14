@@ -1207,7 +1207,8 @@ fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
         | InstData::Splat { arg, .. }
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
-        | InstData::VReduce { arg, .. } => *arg = mv(*arg),
+        | InstData::VReduce { arg, .. }
+            | InstData::VBitmask { arg, .. } => *arg = mv(*arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 *a = mv(*a);

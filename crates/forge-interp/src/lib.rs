@@ -543,6 +543,7 @@ impl<'m> Interpreter<'m> {
                     InstData::VFcmp { cc, shape, args } => set!(0, eval::vfcmp(cc, shape, get!(args[0]), get!(args[1]))),
                     InstData::VSelect { args } => set!(0, eval::vselect(get!(args[0]), get!(args[1]), get!(args[2]))),
                     InstData::Shuffle { args, ref idx } => set!(0, eval::shuffle(get!(args[0]), get!(args[1]), idx)),
+                    InstData::VBitmask { shape, arg } => set!(0, eval::vbitmask(shape, get!(arg))),
                     InstData::VReduce { op, shape, arg } => set!(0, eval::vreduce(op, shape, get!(arg))),
                     InstData::Unary { op, ty, arg } => set!(0, eval::unary(op, ty!(arg), ty, get!(arg))),
                     InstData::Binary { op, args } => {

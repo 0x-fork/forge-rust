@@ -128,6 +128,21 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            InstData::VBitmask { shape, arg } => {
+                let rn = self.reg(arg);
+                match shape {
+                    VecShape::I8x16 => self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn }),
+                    VecShape::I32x4 | VecShape::F32x4 => self.emit(MInst::VMovmsk { op: sse::MOVMSKPS, rd, rn }),
+                    VecShape::I64x2 | VecShape::F64x2 => self.emit(MInst::VMovmsk { op: sse::MOVMSKPD, rd, rn }),
+                    VecShape::I16x8 => {
+                        // The high byte of every lane to the low 8 bytes, the rest zero.
+                        let c = self.vconst([0x0F0D_0B09_0705_0301, 0x8080_8080_8080_8080]);
+                        let t = self.new_vec();
+                        self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: t, rn, rm: c });
+                        self.emit(MInst::VMovmsk { op: sse::PMOVMSKB, rd, rn: t });
+                    }
+                }
+            }
             InstData::VReduce { op, shape, arg } => {
                 // Fold the lanes in order with the scalar operation.
                 let rn = self.reg(arg);

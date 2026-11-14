@@ -263,7 +263,8 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
         | InstData::VFcmp { .. }
         | InstData::VSelect { .. }
         | InstData::Shuffle { .. }
-        | InstData::VReduce { .. } => simplify_vector(c, d),
+        | InstData::VReduce { .. }
+        | InstData::VBitmask { .. } => simplify_vector(c, d),
         InstData::Store { flags, value, addr, offset } => {
             if let Some((base, off)) = fold_addr(c, addr, offset) {
                 return Act::Rewrite(InstData::Store { flags, value, addr: base, offset: off });
@@ -1954,6 +1955,21 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                         _ => {}
                     }
                 }
+            }
+            Act::Keep
+        }
+        InstData::VBitmask { shape, arg } => {
+            if let Some(v) = c.vc(arg) {
+                let w = shape.lane_bits();
+                let bits = (0..shape.lanes()).fold(0u128, |acc, i| acc | ((v >> (i * w + w - 1)) & 1) << i);
+                return c.konst(Type::I32, bits).map_or(Act::Keep, Act::Replace);
+            }
+            // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8`).
+            if let Some(InstData::VIcmp { cc: IntCC::Slt, shape: s2, args: [x, z] }) = c.def(arg)
+                && s2.lane_bits() == shape.lane_bits()
+                && c.vc(z) == Some(0)
+            {
+                return Act::Rewrite(InstData::VBitmask { shape, arg: x });
             }
             Act::Keep
         }

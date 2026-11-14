@@ -266,9 +266,14 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     let len = iconst_of(f, len).unwrap().1 as u64;
                     // Breakpoints from the field layouts of the slots involved.
                     let mut cuts: Vec<i64> = vec![0, len as i64];
+                    // Starts of the 16-byte ranges a slot accesses as one vector.
+                    let mut vecs: SmallVec<[i64; 2]> = SmallVec::new();
                     let mut add_cuts = |v: Value| {
                         if let Some((s, o)) = an.derived(f, v) {
                             for acc in &an.slots[s.index()].accesses {
+                                if acc.ty == Type::V128 && kind != MemOpKind::Set {
+                                    vecs.push(acc.off - o);
+                                }
                                 for p in [acc.off - o, acc.off + acc.ty.bytes() as i64 - o] {
                                     if p > 0 && p < len as i64 {
                                         cuts.push(p);
@@ -286,6 +291,14 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     let mut chunks: Vec<(i64, Type)> = Vec::new();
                     for w in cuts.windows(2) {
                         let (mut p, end) = (w[0], w[1]);
+                        // A vector moves as one value: the slot then has a
+                        // single `v128` field, where two 8-byte stores
+                        // followed by a 16-byte load would keep it in
+                        // memory (and defeat store-to-load forwarding).
+                        if end - p == 16 && vecs.contains(&p) {
+                            chunks.push((p, Type::V128));
+                            continue;
+                        }
                         while p < end {
                             let rem = end - p;
                             let sz = [8i64, 4, 2, 1].into_iter().find(|&s| s <= rem).unwrap();

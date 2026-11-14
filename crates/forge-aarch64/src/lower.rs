@@ -649,6 +649,7 @@ impl<'a> Lower<'a> {
                 InstData::AtomicLoad { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
                 // umov / fmov w, s / reductions zero the upper bits.
                 InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => !shape.is_float(),
+                InstData::VBitmask { .. } => true,
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     ty.bits() <= 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some())
                 }

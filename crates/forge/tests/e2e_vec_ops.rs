@@ -375,6 +375,14 @@ fn reduce_cases() -> Vec<Case> {
             v.push(scase(format!("r = vreduce_{op}.{s} a"), s.lane_ty()));
         }
     }
+    // Sign bits of the lanes, also of a compare and of `x < 0`.
+    for &s in VecShape::ALL {
+        v.push(scase(format!("r = vbitmask.{s} a"), Type::I32));
+    }
+    for s in INT_SHAPES {
+        v.push(scase(format!("m = vicmp.{s} eq a, b\n  r = vbitmask.{s} m"), Type::I32));
+        v.push(scase(format!("z = vconst 0x0, 0x0\n  m = vicmp.{s} slt a, z\n  r = vbitmask.{s} m"), Type::I32));
+    }
     v
 }
 

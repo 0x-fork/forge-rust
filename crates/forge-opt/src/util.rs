@@ -346,7 +346,8 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::Splat { arg, .. }
         | InstData::ExtractLane { arg, .. }
         | InstData::VUnary { arg, .. }
-        | InstData::VReduce { arg, .. } => r(arg),
+        | InstData::VReduce { arg, .. }
+            | InstData::VBitmask { arg, .. } => r(arg),
         InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
