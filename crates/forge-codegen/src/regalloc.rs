@@ -24,6 +24,11 @@
 //!   When no register is free, the interval whose next use is farthest away
 //!   is split and spilled. Every use gets a register; spilled pieces are
 //!   reloaded by moves before their next use.
+//!   A piece whose next use is in a loop that begins after the place where
+//!   it lost its register starts at the header of the outermost such loop,
+//!   so that edge resolution reloads it on the edges entering the loop and
+//!   not on every turn. It only takes a register that is free through the
+//!   loop: it evicts nothing, and otherwise waits in its slot for the use.
 //! * **Resolution**: moves between split pieces inside blocks, data-flow
 //!   resolution on CFG edges (including block-parameter moves), and one
 //!   spill store right after each spilled value's definition (later stores
@@ -244,6 +249,11 @@ struct Interval {
     uses: SmallVec<[UsePos; 4]>,
     reg: u8,
     spilled: bool,
+    /// Not 0: the piece starts at a loop header only to be reloaded outside
+    /// the loop, which ends here. It takes a register that is free up to
+    /// there (or to its own end) and otherwise waits in its slot for its
+    /// first use, as it would have without the loop: it evicts nothing.
+    lazy_until: u32,
 }
 
 impl Interval {
@@ -298,6 +308,15 @@ pub struct RegAllocator {
     preds: Vec<u32>,
     block_mark: Vec<u32>,
     worklist: Vec<u32>,
+    /// Loops, taken from the linear block order: a block that is the target
+    /// of a backward edge heads the loop of all blocks up to the last such
+    /// edge. Per block: the last block of the loop it heads (or NONE), the
+    /// header of the innermost loop it is in (itself for a header), and for
+    /// a header the header of the enclosing loop.
+    loop_end: Vec<u32>,
+    loop_inner: Vec<u32>,
+    loop_parent: Vec<u32>,
+    block_start: Vec<u32>,
 
     def_pos: Vec<u32>,
     def_block: Vec<u32>,
@@ -360,6 +379,7 @@ impl RegAllocator {
         let now = || if stats { Some(std::time::Instant::now()) } else { None };
         let t0 = now();
         self.prepare(f, env)?;
+        self.find_loops(f);
         let t1 = now();
         self.build_intervals(f, env)?;
         let t2 = now();
@@ -396,6 +416,76 @@ impl RegAllocator {
     }
 
     // ------------------------------------------------------------ prepare
+
+    fn find_loops(&mut self, f: &RaFunc) {
+        let nb = f.blocks.len();
+        self.loop_end.clear();
+        self.loop_end.resize(nb, NONE);
+        self.loop_inner.clear();
+        self.loop_inner.resize(nb, NONE);
+        self.loop_parent.clear();
+        self.loop_parent.resize(nb, NONE);
+        self.block_start.clear();
+        self.block_start.extend(f.blocks.iter().map(|b| 2 * b.inst_start));
+        let mut any = false;
+        for b in 0..nb {
+            for &s in f.block_succs(b) {
+                let e = &mut self.loop_end[s as usize];
+                if s as usize <= b && (*e == NONE || (*e as usize) < b) {
+                    *e = b as u32;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.worklist);
+        stack.clear();
+        for b in 0..nb as u32 {
+            while stack.last().is_some_and(|&h| self.loop_end[h as usize] < b) {
+                stack.pop();
+            }
+            let e = self.loop_end[b as usize];
+            if e != NONE {
+                // Loops that overlap without nesting: widen the outer ones.
+                for &h in &stack {
+                    if self.loop_end[h as usize] < e {
+                        self.loop_end[h as usize] = e;
+                    }
+                }
+                self.loop_parent[b as usize] = stack.last().copied().unwrap_or(NONE);
+                stack.push(b);
+            }
+            self.loop_inner[b as usize] = stack.last().copied().unwrap_or(NONE);
+        }
+        stack.clear();
+        self.worklist = stack;
+    }
+
+    /// Where to reload a value that waits in its slot from `lo` to a use at
+    /// `u`: the start of the outermost loop that holds the use and begins at
+    /// or after `lo` (edge resolution then reloads on the edges entering the
+    /// loop, not on every turn), or `u` itself when there is none. Also the
+    /// end of that loop (0 without one), see [`Interval::lazy_until`].
+    #[inline]
+    fn reload_pos(&self, lo: u32, u: u32) -> (u32, u32) {
+        let u = u & !1;
+        let mut h = self.loop_inner[self.inst_block[(u / 2) as usize] as usize];
+        let mut best = (u, 0);
+        while h != NONE {
+            let hs = self.block_start[h as usize];
+            if hs < lo {
+                break;
+            }
+            if hs < u {
+                let e = self.loop_end[h as usize] as usize + 1;
+                best = (hs, self.block_start.get(e).copied().unwrap_or(u32::MAX));
+            }
+            h = self.loop_parent[h as usize];
+        }
+        best
+    }
 
     fn prepare(&mut self, f: &RaFunc, env: &RegEnv) -> Result<(), String> {
         let ni = f.insts.len();
@@ -723,6 +813,7 @@ impl RegAllocator {
                 uses,
                 reg: NO_REG,
                 spilled: false,
+                lazy_until: 0,
             });
         }
         self.livein_start[nv] = self.livein.len() as u32;
@@ -995,6 +1086,24 @@ impl RegAllocator {
                 free_until[r.index()] = free_until[r.index()].min(p);
             }
         }
+        let lazy = std::mem::take(&mut self.intervals[id as usize].lazy_until);
+        let cur = &self.intervals[id as usize];
+        if lazy != 0 && !regs.iter().any(|r| free_until[r.index()] >= end.min(lazy)) {
+            // No register is free through the loop: wait in the slot.
+            if let Some(fu) = cur.next_reg_use(start)
+                && (fu & !1) > start
+            {
+                let (vreg, class) = (cur.vreg, cur.class);
+                self.slot_of(vreg, class);
+                let child = self.split(id, fu & !1);
+                self.intervals[id as usize].spilled = true;
+                if child != NONE {
+                    self.push_unhandled(child);
+                }
+                return true;
+            }
+        }
+        let cur = &self.intervals[id as usize];
         // Whole-interval candidates.
         if let Some(h) = self.hint_for(cur.vreg)
             && regs.contains(&h)
@@ -1095,16 +1204,17 @@ impl RegAllocator {
         if use_pos[reg.index()] <= fu {
             // Every register is needed before `cur` needs one: spill `cur`
             // up to its first register use.
-            let sp = fu & !1;
-            if sp <= start {
+            if (fu & !1) <= start {
                 return Err(format!(
                     "no register available for vreg %{vreg} at position {start} (too many simultaneously live operands)"
                 ));
             }
+            let (sp, lazy) = self.reload_pos((start & !1) + 2, fu);
             self.slot_of(vreg, class);
             let child = self.split(id, sp);
             self.intervals[id as usize].spilled = true;
             if child != NONE {
+                self.intervals[child as usize].lazy_until = lazy;
                 self.push_unhandled(child);
             }
             return Ok(());
@@ -1172,10 +1282,17 @@ impl RegAllocator {
             }
             Some(u) if (u & !1) <= rs => self.push_unhandled(rem),
             Some(u) => {
+                let (q, lazy) = self.reload_pos(rs.max(pe), u);
+                if q <= rs {
+                    self.intervals[rem as usize].lazy_until = lazy;
+                    self.push_unhandled(rem);
+                    return;
+                }
                 self.slot_of(vreg, class);
-                let c2 = self.split(rem, u & !1);
+                let c2 = self.split(rem, q);
                 self.intervals[rem as usize].spilled = true;
                 if c2 != NONE {
+                    self.intervals[c2 as usize].lazy_until = lazy;
                     self.push_unhandled(c2);
                 }
             }
@@ -1211,6 +1328,7 @@ impl RegAllocator {
             uses: child_uses,
             reg: NO_REG,
             spilled: false,
+            lazy_until: 0,
         };
         self.intervals.push(child);
         (self.intervals.len() - 1) as u32

@@ -545,6 +545,85 @@ fn spilled_param_and_argument_share_a_slot() {
     assert_eq!(slot_to_slot, 0, "{:?}\n{}", o.edits, ra.dump());
 }
 
+#[test]
+fn value_evicted_before_a_loop_is_reloaded_on_its_entry() {
+    // `a` loses its register before the loop (b, c, d and e need the four)
+    // and is next used in the loop, which has a register to spare: it is
+    // reloaded on the edge entering the loop, not on every turn.
+    //
+    // B0: a = 5; b = 6; c = 7; d = 8; e = b + c; out e; out b; out c; out d;
+    //     n = 3; m1 = -1; jump B1(n)
+    // B1(i): i2 = i + m1; t = a + i2; out t; brif i2, B2, B3
+    // B2: jump B1(i2)          B3: ret
+    let mut f = RaFunc::default();
+    let v: Vec<VReg> = (0..10).map(|_| f.new_vreg(RegClass::Int)).collect();
+    let (a, b, c, d, e, n, m1, i, t, i2) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+    let mut insts: Vec<TI> = Vec::new();
+    let mut emit = |f: &mut RaFunc, t: TI| {
+        let s = f.operands.len() as u32;
+        match &t {
+            TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+            TI::Op(d, a, b, _) => {
+                f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+                f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                f.operands.push(Operand::new(Reg::vreg(*b), OperandKind::Use));
+            }
+            TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
+            _ => {}
+        }
+        f.add_inst(s, 0, NO_CLOBBER);
+        insts.push(t);
+    };
+    // B0
+    f.begin_block();
+    for t in [
+        TI::Const(a, 5),
+        TI::Const(b, 6),
+        TI::Const(c, 7),
+        TI::Const(d, 8),
+        TI::Op(e, b, c, 0),
+        TI::Out(e),
+        TI::Out(b),
+        TI::Out(c),
+        TI::Out(d),
+        TI::Const(n, 3),
+        TI::Const(m1, u64::MAX),
+        TI::Jump,
+    ] {
+        emit(&mut f, t);
+    }
+    f.add_succ(1);
+    f.add_arg(n);
+    // B1
+    f.begin_block();
+    f.add_param(i);
+    for t in [TI::Op(i2, i, m1, 0), TI::Op(t, a, i2, 0), TI::Out(t), TI::CondBr(i2)] {
+        emit(&mut f, t);
+    }
+    f.add_succ(2);
+    f.add_succ(3);
+    // B2
+    f.begin_block();
+    emit(&mut f, TI::Jump);
+    f.add_succ(1);
+    f.add_arg(i2);
+    // B3
+    f.begin_block();
+    emit(&mut f, TI::Ret);
+    let loop_start = f.blocks[1].inst_start;
+    let prog = Prog { f, insts };
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    let env = env(4);
+    ra.run(&prog.f, &env, &mut o).unwrap();
+    let want = run_ref(&prog);
+    assert_eq!(want.len(), 7, "{want:?}");
+    assert_eq!(run_alloc(&prog, &o, &env, 1), want);
+    let reloads: Vec<u32> = o.edits.iter().filter(|m| matches!(m.from, Loc::Stack(_))).map(|m| m.gap).collect();
+    assert_eq!(reloads.len(), 1, "{:?}\n{}", o.edits, ra.dump());
+    assert!(reloads[0] < loop_start, "{:?}\n{}", o.edits, ra.dump());
+}
+
 // ---------------------------------------------------------------------------
 // Vector (128-bit) values sharing the float bank with 64-bit floats.
 //
