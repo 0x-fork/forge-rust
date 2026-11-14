@@ -109,3 +109,82 @@ fn find(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags, usize
     let keep = MemFlags::NOTRAP.0 | MemFlags::READONLY.0 | MemFlags::SCOPED.0;
     Some((pl, ol, MemFlags(fl.0 & fh.0 & keep), at))
 }
+
+/// Two adjacent 4-byte loads put together as `lo | hi << 32` are one
+/// 8-byte load (little-endian on both targets):
+///
+/// ```text
+/// a = load.i32 p               w = load.i64 p
+/// b = load.i32 p+4        =>
+/// w = uext a | uext b << 32
+/// ```
+/// Both halves are loaded in the block of the `or`, and nothing writes
+/// memory between the first of them and the `or`, where the wide load goes.
+pub fn join_words(f: &mut Function) -> bool {
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let mut k = 2;
+        while k < f.blocks[b.index()].insts.len() {
+            if let Some((p, off, flags)) = find_halves(f, b, k) {
+                let l = f.blocks[b.index()].insts[k];
+                let (ni, nv) = make1(f, InstData::Load { ty: Type::I64, flags, addr: p, offset: off }, Type::I64);
+                let old = f.first_result(l);
+                f.replace_uses(old, nv);
+                f.blocks[b.index()].insts[k] = ni;
+                changed = true;
+            }
+            k += 1;
+        }
+    }
+    if changed {
+        resolve_aliases(f);
+    }
+    changed
+}
+
+/// The `or` at position `k` of `b` joins two adjacent 4-byte loads: the
+/// address of the low one and the flags of the 8-byte load to make.
+fn find_halves(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags)> {
+    let insts = &f.blocks[b.index()].insts;
+    let InstData::Binary { op: BinaryOp::Bor, args: [x, y] } = *f.inst(insts[k]) else { return None };
+    if f.value_type(x) != Type::I64 {
+        return None;
+    }
+    let def = |v: Value| -> Option<InstData> {
+        let ValueDef::Result(i, 0) = f.value_def(f.resolve(v)) else { return None };
+        Some(*f.inst(i))
+    };
+    // A zero-extended 4-byte load: its instruction, flags and address.
+    let half = |v: Value| -> Option<(Inst, MemFlags, Value, i32)> {
+        let InstData::Unary { op: UnaryOp::Uext, arg, .. } = def(v)? else { return None };
+        let ValueDef::Result(i, 0) = f.value_def(f.resolve(arg)) else { return None };
+        match *f.inst(i) {
+            InstData::Load { ty: Type::I32, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                Some((i, flags, f.resolve(addr), offset))
+            }
+            _ => None,
+        }
+    };
+    for (lo, hi) in [(x, y), (y, x)] {
+        let Some(InstData::Binary { op: BinaryOp::Ishl, args: [h, s] }) = def(hi) else { continue };
+        if iconst_of(f, s).map(|(_, bits)| bits) != Some(32) {
+            continue;
+        }
+        let (Some((il, fl, pl, ol)), Some((ih, fh, ph, oh))) = (half(lo), half(h)) else { continue };
+        if pl != ph || oh as i64 != ol as i64 + 4 {
+            continue;
+        }
+        let start = k.saturating_sub(WINDOW);
+        let pos_l = insts[start..k].iter().position(|&i| i == il)?;
+        let pos_h = insts[start..k].iter().position(|&i| i == ih)?;
+        let first = start + pos_l.min(pos_h);
+        if insts[first..k].iter().any(|&i| f.inst(i).writes_memory()) {
+            return None;
+        }
+        // Not `aligned`: the halves were only known aligned to 4, if that.
+        let keep = MemFlags::NOTRAP.0 | MemFlags::READONLY.0 | MemFlags::SCOPED.0 | MemFlags::STACK.0;
+        return Some((pl, ol, MemFlags(fl.0 & fh.0 & keep)));
+    }
+    None
+}

@@ -74,7 +74,7 @@ impl Cx<'_> {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let a = crate::vecload::run(f);
+    let a = crate::vecload::run(f) | crate::vecload::join_words(f);
     combine(f, cx.decls) | a
 }
 
@@ -682,6 +682,80 @@ fn low_bits_source(c: &Cx, v: Value, bits: u32, depth: u32) -> Option<Value> {
     Some(low_bits_source(c, next, bits, depth + 1).unwrap_or(next))
 }
 
+/// The value `a | b` puts back together from its two parts: `lo | hi << k`
+/// is `x` when `lo` is the low `k` bits of `x` and `hi` has the bits above
+/// them (a word split in halves by SROA or a piecewise copy and rebuilt
+/// unchanged, also through a copy that sat 4 bytes off the words).
+fn rejoined(c: &Cx, a: Value, b: Value) -> Option<Value> {
+    let ty = c.ty(a);
+    let w = ty.bits();
+    if !ty.is_int() || w > 64 {
+        return None;
+    }
+    for (lo, hi) in [(a, b), (b, a)] {
+        let Some(InstData::Binary { op: BinaryOp::Ishl, args: [h, k] }) = c.def(hi) else { continue };
+        let Some(k) = c.ic(k).filter(|&k| k > 0 && k < w as u128) else { continue };
+        let k = k as u32;
+        let Some(x) = low_part(c, lo, k) else { continue };
+        if c.ty(x) == ty && shifted_part(c, h, k) == Some(x) {
+            return Some(x);
+        }
+    }
+    None
+}
+
+/// `x` when `v` is the low `k` bits of `x`, zero-extended: `uext (trunc x)`,
+/// `x & mask`, or `(p | x << s) >> s` with `p` below `1 << s` and `s` the
+/// bits above `k`.
+fn low_part(c: &Cx, v: Value, k: u32) -> Option<Value> {
+    let w = c.ty(v).bits();
+    let x = match c.def(v)? {
+        InstData::Unary { op: UnaryOp::Uext, arg: t, .. } if c.ty(t).bits() == k => match c.def(t)? {
+            InstData::Unary { op: UnaryOp::Trunc, arg: x, .. } => x,
+            _ => return None,
+        },
+        InstData::Binary { op: BinaryOp::Band, args: [x, m] } if c.ic(m) == Some((1u128 << k) - 1) => x,
+        InstData::Binary { op: BinaryOp::Ushr, args: [o, s] } if c.ic(s) == Some((w - k) as u128) => {
+            let InstData::Binary { op: BinaryOp::Bor, args: [p, q] } = c.def(o)? else { return None };
+            let mut found = None;
+            for (p, q) in [(p, q), (q, p)] {
+                if let Some(InstData::Binary { op: BinaryOp::Ishl, args: [x, s2] }) = c.def(q)
+                    && c.ic(s2) == Some((w - k) as u128)
+                    && umax_of(c.f, p, 0) < 1u128 << (w - k)
+                {
+                    found = Some(x);
+                    break;
+                }
+            }
+            found?
+        }
+        _ => return None,
+    };
+    Some(c.f.resolve(x))
+}
+
+/// `x` when the low bits of `h` that a left shift by `k` keeps are those of
+/// `x >> k`.
+fn shifted_part(c: &Cx, h: Value, k: u32) -> Option<Value> {
+    let w = c.ty(h).bits();
+    let mut src = h;
+    if let Some(InstData::Unary { op: UnaryOp::Uext, arg: t, .. }) = c.def(src)
+        && c.ty(t).bits() >= w - k
+        && let Some(InstData::Unary { op: UnaryOp::Trunc, arg: y, .. }) = c.def(t)
+        && c.ty(y).bits() == w
+    {
+        src = y;
+    }
+    for cand in [Some(src), low_bits_source(c, src, w - k, 0)].into_iter().flatten() {
+        if let Some(InstData::Binary { op: BinaryOp::Ushr, args: [x, k2] }) = c.def(cand)
+            && c.ic(k2) == Some(k as u128)
+        {
+            return Some(c.f.resolve(x));
+        }
+    }
+    None
+}
+
 fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> Act {
     use BinaryOp::*;
     let ty = c.ty(a);
@@ -760,6 +834,11 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
     // Fields of one word put back together: `x & k1 | x & k2` is
     // `x & (k1 | k2)`, also with another field in between (`x & k1 |
     // (y | x & k2)`: a word of bitfields rebuilt with one field replaced).
+    if op == Bor
+        && let Some(x) = rejoined(c, a, b)
+    {
+        return Act::Replace(x);
+    }
     if op == Bor {
         for (p, q) in [(a, b), (b, a)] {
             let Some(InstData::Binary { op: Band, args: [x, k1] }) = c.def(p) else { continue };

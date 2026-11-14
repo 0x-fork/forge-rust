@@ -109,6 +109,107 @@ block0(v0: i64):
 }
 
 #[test]
+fn two_adjacent_half_loads_joined_are_one_word_load() {
+    // lo | hi << 32 of two 4-byte loads next to each other: one 8-byte load.
+    let src = r#"
+func @word(i64) -> i64 export {
+block0(v0: i64):
+  v1 = load.i32 notrap aligned v0+8
+  v2 = load.i32 notrap aligned v0+12
+  v3 = uext.i64 v1
+  v4 = uext.i64 v2
+  v5 = iconst.i64 32
+  v6 = ishl v4, v5
+  v7 = bor v3, v6
+  return v7
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[]);
+    let t = text(&m, "word");
+    assert_not(&t, "ishl");
+    assert_not(&t, "bor");
+    assert_eq!(count(&t, "load"), 1, "{t}");
+    assert_has(&t, "load.i64 notrap v0+8");
+}
+
+#[test]
+fn half_loads_with_a_store_in_between_stay_apart() {
+    let src = r#"
+func @word(i64, i64) -> i64 export {
+block0(v0: i64, v8: i64):
+  v1 = load.i32 notrap aligned v0+8
+  v2 = load.i32 notrap aligned v0+12
+  v9 = iconst.i32 7
+  store notrap v9, v8
+  v3 = uext.i64 v1
+  v4 = uext.i64 v2
+  v5 = iconst.i64 32
+  v6 = ishl v4, v5
+  v7 = bor v3, v6
+  return v7
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[]);
+    let t = text(&m, "word");
+    assert_eq!(count(&t, "load.i32"), 2, "{t}");
+}
+
+#[test]
+fn word_split_in_halves_and_rejoined_is_the_word() {
+    let src = r#"
+func @same(i64) -> i64 export {
+block0(v0: i64):
+  v1 = trunc.i32 v0
+  v2 = iconst.i64 32
+  v3 = ushr v0, v2
+  v4 = trunc.i32 v3
+  v5 = uext.i64 v1
+  v6 = uext.i64 v4
+  v7 = ishl v6, v2
+  v8 = bor v5, v7
+  return v8
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[]);
+    let t = text(&m, "same");
+    assert_not(&t, "bor");
+    assert_not(&t, "ushr");
+    assert_has(&t, "return v0");
+}
+
+#[test]
+fn words_shifted_by_half_and_back_are_the_words() {
+    // Two words copied through a place 4 bytes off and back: each word is
+    // its own halves again.
+    let src = r#"
+func @back(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 32
+  v4 = ushr v0, v3
+  v5 = ishl v1, v3
+  v6 = bor v4, v5
+  v7 = ushr v1, v3
+  v8 = ishl v2, v3
+  v9 = bor v7, v8
+  v10 = ushr v6, v3
+  v11 = ishl v9, v3
+  v12 = bor v10, v11
+  v13 = trunc.i32 v0
+  v14 = uext.i64 v13
+  v15 = ishl v6, v3
+  v16 = bor v14, v15
+  v17 = bxor v12, v16
+  return v17
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("back", vec![Val::i64(0x1122334455667788), Val::i64(0x99aabbccddeeff00u64 as i64), Val::i64(5)])]);
+    let t = text(&m, "back");
+    assert_not(&t, "bor");
+    assert_not(&t, "ushr");
+    assert_has(&t, "bxor v0, v1");
+}
+
+#[test]
 fn vector_load_of_a_two_word_copy_is_one_load() {
     // vld1q_u8(p) arriving as a copy of two words into the vector's slot:
     // one unaligned 16-byte load, no slot.
