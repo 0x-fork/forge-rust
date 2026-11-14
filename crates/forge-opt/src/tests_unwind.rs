@@ -1,0 +1,383 @@
+//! Unwind edges (`invoke` / `landingpad`) through the passes. The
+//! interpreter unwinds for real: `__forge_test_throw(x)` and
+//! `_Unwind_Resume(x)` unwind with exception pointer `x`, an `invoke`
+//! catches it on its unwind edge, and an uncaught unwind is the outcome of
+//! the run. `@sink` calls are logged, so the cleanups that run, and their
+//! order, are compared before and after optimization.
+
+use forge_interp::{Val, check_refines, run_outcome};
+use forge_ir::parse::parse_module;
+use forge_ir::print::function_to_string;
+use forge_ir::verify::verify_module;
+
+use crate::*;
+
+fn parse(src: &str) -> Module {
+    let m = parse_module(src).unwrap_or_else(|e| panic!("parse: {e}\n{src}"));
+    verify_module(&m).unwrap_or_else(|e| panic!("input does not verify: {e}"));
+    assert!(m.decls.unwind, "the test module must say `unwind`");
+    m
+}
+
+fn text(m: &Module, name: &str) -> String {
+    let id = m.decls.func_by_name(name).unwrap();
+    m.body(id).map_or(String::from("<removed>"), |f| function_to_string(f, Some(&m.decls)))
+}
+
+fn check(orig: &Module, m: &Module, runs: &[(&str, Vec<Val>)]) {
+    verify_module(m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    for (name, args) in runs {
+        let id = orig.decls.func_by_name(name).unwrap();
+        let a = run_outcome(orig, id, args, 1_000_000);
+        let b = run_outcome(m, id, args, 1_000_000);
+        check_refines(&a, &b).unwrap_or_else(|e| panic!("{name}({args:?}): {e}\n{m}"));
+    }
+}
+
+/// Optimizes at every level and compares with the original on `runs`.
+fn opt_all(src: &str, runs: &[(&str, Vec<Val>)]) -> Module {
+    let orig = parse(src);
+    let mut last = orig.clone();
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        let mut m = orig.clone();
+        optimize_module(&mut m, level);
+        check(&orig, &m, runs);
+        last = m;
+    }
+    last
+}
+
+const PRELUDE: &str = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(i64) import cold
+decl @sink(i64) import nounwind
+decl @opaque(i64) -> i64 import
+"#;
+
+fn vals(xs: &[u64]) -> Vec<Val> {
+    xs.iter().map(|&x| Val::u64(x)).collect()
+}
+
+/// Throws when its argument is odd; has a cleanup of its own that logs and
+/// resumes.
+const THROWER: &str = r#"
+func @thrower(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = band v0, v1
+  brif v2, block1, block2
+block1: cold
+  call @__forge_test_throw(v0)
+  trap 1
+block2:
+  v3 = iconst.i64 10
+  v4 = iadd v0, v3
+  return v4
+}
+
+func @guarded(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 100
+  v2 = iadd v0, v1
+  v3 = call @thrower(v0)
+  invoke block1, unwind block2
+block1:
+  call @sink(v2)
+  v4 = iadd v3, v2
+  return v4
+block2: cold
+  v5 = landingpad
+  v6 = iconst.i64 7
+  call @sink(v6)
+  call @sink(v2)
+  call @_Unwind_Resume(v5)
+  trap 1
+}
+"#;
+
+#[test]
+fn inlined_calls_unwind_to_the_callers_pad() {
+    // `guarded` and `thrower` are inlined into `outer`, whose pad catches:
+    // the throw must run guarded's cleanup, then outer's, in that order.
+    let src = format!(
+        r#"{PRELUDE}{THROWER}
+func @outer(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = imul v0, v1
+  v3 = call @guarded(v0)
+  invoke block1, catch block2
+block1:
+  v4 = iadd v3, v2
+  return v4
+block2: cold
+  v5 = landingpad
+  call @sink(v2)
+  call @sink(v5)
+  v6 = iconst.i64 -1
+  return v6
+}}
+"#
+    );
+    let runs: Vec<(&str, Vec<Val>)> = (0..6).map(|x| ("outer", vals(&[x]))).collect();
+    let m = opt_all(&src, &runs);
+    let t = text(&m, "outer");
+    // Everything was inlined: the throw itself is the invoking call now.
+    assert!(t.contains("call @__forge_test_throw"), "{t}");
+    assert!(t.contains("invoke"), "{t}");
+    assert!(!t.contains("call @guarded") && !t.contains("call @thrower"), "{t}");
+    // The inlined resume re-enters the unwinder at outer's pad.
+    assert!(t.contains("catch"), "{t}");
+}
+
+#[test]
+fn invoke_of_a_function_that_cannot_unwind_is_a_jump() {
+    // `quiet` calls nothing that unwinds: its invoke folds and the pad dies,
+    // also when it is not inlined.
+    let src = format!(
+        r#"{PRELUDE}
+func @quiet(i64) -> i64 local noinline {{
+block0(v0: i64):
+  call @sink(v0)
+  v1 = iconst.i64 5
+  v2 = iadd v0, v1
+  return v2
+}}
+
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @quiet(v0)
+  invoke block1, unwind block2
+block1:
+  return v1
+block2: cold
+  v2 = landingpad
+  call @sink(v2)
+  call @_Unwind_Resume(v2)
+  trap 1
+}}
+"#
+    );
+    let m = opt_all(&src, &[("f", vals(&[1])), ("f", vals(&[2]))]);
+    let t = text(&m, "f");
+    assert!(!t.contains("invoke") && !t.contains("landingpad") && !t.contains("_Unwind_Resume"), "{t}");
+}
+
+#[test]
+fn an_import_keeps_its_invoke() {
+    // Nothing is known about `@opaque`: it may unwind.
+    let src = format!(
+        r#"{PRELUDE}
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @opaque(v0)
+  invoke block1, unwind block2
+block1:
+  return v1
+block2: cold
+  v2 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v2)
+  trap 1
+}}
+"#
+    );
+    let m = opt_all(&src, &[("f", vals(&[1]))]);
+    let t = text(&m, "f");
+    assert!(t.contains("invoke") && t.contains("landingpad"), "{t}");
+}
+
+#[test]
+fn stores_before_a_call_that_unwinds_stay() {
+    // The first store to the caller's memory is overwritten after the call,
+    // but the call may unwind: the caller's pad then reads it. Same for the
+    // stack slot the function's own pad reads.
+    let src = format!(
+        r#"{PRELUDE}{THROWER}
+func @writer(i64, i64) -> i64 local noinline {{
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 11
+  store v2, v0
+  v3 = stack_addr ss0
+  v4 = iconst.i64 21
+  store v4, v3
+  v5 = call @thrower(v1)
+  invoke block1, unwind block2
+block1:
+  v6 = iconst.i64 12
+  store v6, v0
+  v7 = iconst.i64 22
+  store v7, v3
+  v8 = load.i64 v3
+  v9 = iadd v8, v5
+  return v9
+block2: cold
+  v10 = landingpad
+  v11 = load.i64 v3
+  call @sink(v11)
+  call @_Unwind_Resume(v10)
+  trap 1
+}}
+
+func @plain(i64, i64) -> i64 local noinline {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 31
+  store v2, v0
+  v3 = call @thrower(v1)
+  v4 = iconst.i64 32
+  store v4, v0
+  return v3
+}}
+
+func @f(i64) -> i64 export {{
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 1
+  store v2, v1
+  v3 = call @writer(v1, v0)
+  invoke block1, unwind block3
+block1:
+  v4 = call @plain(v1, v0)
+  invoke block2, unwind block3
+block2:
+  v5 = load.i64 v1
+  v6 = iadd v5, v3
+  v7 = iadd v6, v4
+  return v7
+block3: cold
+  v8 = landingpad
+  v9 = load.i64 v1
+  call @sink(v9)
+  v10 = iconst.i64 -1
+  return v10
+}}
+"#
+    );
+    let runs: Vec<(&str, Vec<Val>)> = (0..4).map(|x| ("f", vals(&[x]))).collect();
+    let m = opt_all(&src, &runs);
+    // `plain`: both stores survive (the call between them may unwind).
+    let t = text(&m, "plain");
+    assert_eq!(t.matches("store").count(), 2, "{t}");
+}
+
+#[test]
+fn loops_with_unwind_edges() {
+    // An invoke in a loop, values live across it and into the pad; the
+    // loop passes (licm, unroll, rotate, peel) see the unwind edge as an
+    // exit.
+    let src = format!(
+        r#"{PRELUDE}{THROWER}
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = icmp ult v3, v0
+  brif v5, block2, block4
+block2:
+  v6 = imul v1, v1
+  v7 = iadd v3, v3
+  v8 = iadd v7, v1
+  v9 = call @thrower(v8)
+  invoke block3, unwind block5
+block3:
+  v10 = iadd v4, v9
+  v11 = iadd v10, v6
+  v12 = iconst.i64 1
+  v13 = iadd v3, v12
+  jump block1(v13, v11)
+block4:
+  return v4
+block5: cold
+  v14 = landingpad
+  call @sink(v3)
+  call @sink(v4)
+  call @sink(v6)
+  v15 = iadd v14, v4
+  return v15
+}}
+"#
+    );
+    let mut runs: Vec<(&str, Vec<Val>)> = Vec::new();
+    for n in [0, 1, 3, 9] {
+        for k in [0, 1, 2] {
+            runs.push(("f", vals(&[n, k])));
+        }
+    }
+    opt_all(&src, &runs);
+}
+
+#[test]
+fn split_unwind_edges_gives_each_invoke_its_pad() {
+    // Two invokes share a pad that takes a block argument: after the
+    // split each has a pad of its own, without arguments, and the shared
+    // block gets the exception pointer as a parameter.
+    let src = format!(
+        r#"{PRELUDE}{THROWER}
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @thrower(v0)
+  invoke block1, unwind block3(v0)
+block1:
+  v2 = iconst.i64 1
+  v3 = iadd v0, v2
+  v4 = call @thrower(v3)
+  v5 = iadd v4, v1
+  invoke block2, unwind block3(v1)
+block2:
+  return v5
+block3(v6: i64): cold
+  v7 = landingpad
+  call @sink(v6)
+  v8 = iadd v7, v6
+  return v8
+}}
+"#
+    );
+    // (The second invoke has an instruction after its call: only the
+    // normal edge runs it. The strict verifier form is restored by the
+    // split, so parse without verifying.)
+    let orig = parse_module(&src).unwrap();
+    let mut m = orig.clone();
+    let id = m.decls.func_by_name("f").unwrap();
+    let f = m.bodies[id.index()].as_mut().unwrap();
+    assert!(forge_ir::unwind::needs_unwind_split(f));
+    assert!(forge_ir::unwind::split_unwind_edges(f));
+    assert!(!forge_ir::unwind::needs_unwind_split(f));
+    let runs: Vec<(&str, Vec<Val>)> = (0..4).map(|x| ("f", vals(&[x]))).collect();
+    check(&orig, &m, &runs);
+    let t = text(&m, "f");
+    assert_eq!(t.matches("landingpad").count(), 2, "{t}");
+    assert!(!t.contains("unwind block3"), "{t}");
+    // And the optimizer keeps it right.
+    let mut o = m.clone();
+    optimize_module(&mut o, OptLevel::O3);
+    check(&orig, &o, &runs);
+}
+
+#[test]
+fn text_round_trip() {
+    let src = format!(
+        r#"{PRELUDE}
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @opaque(v0)
+  invoke block1, catch block2
+block1:
+  return v1
+block2: cold
+  v2 = landingpad
+  return v2
+}}
+"#
+    );
+    let m = parse(&src);
+    let printed = format!("{m}");
+    let again = parse(&printed);
+    assert_eq!(printed, format!("{again}"));
+    assert!(printed.contains("invoke block1, catch block2") && printed.contains("landingpad") && printed.starts_with("unwind"), "{printed}");
+    assert!(printed.contains("decl @sink(i64) import nounwind"), "{printed}");
+}

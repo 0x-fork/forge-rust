@@ -38,8 +38,9 @@ every layer small and fast.
 
 ## Design choices that make it fast
 
-* **Rust-only IR.** No generic metadata, no debug intrinsics, no exception
-  edges, no vector types we don't use. Every instruction is a fixed-size enum;
+* **Rust-only IR.** No generic metadata, no debug intrinsics, no vector
+  types we don't use; unwinding is one terminator (`invoke`) after an
+  ordinary call. Every instruction is a fixed-size enum;
   operands that vary in count live in one shared pool.
 * **Rely on rustc's MIR optimizer.** rustc already inlines, does GVN and SROA
   at the MIR level. Forge's passes target what MIR can't do: lower-level
@@ -74,8 +75,8 @@ values are passed and maps it onto IR signatures.
 
 ## Current limitations
 
-* Unwinding: panics abort (build with `-Cpanic=abort`). Cleanup blocks are not
-  emitted.
+* Unwinding (`panic=unwind`) on aarch64-apple-darwin only; the other
+  targets need `-Cpanic=abort`.
 * SIMD: 128-bit vectors only. One `v128` type; each vector instruction names
   its lane shape (`f64x2`, `i8x16`, ...), so scalar passes never see vector
   operands by accident. 8-byte SIMD types run in the low half of a `v128`;

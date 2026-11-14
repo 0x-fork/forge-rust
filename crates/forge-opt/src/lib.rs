@@ -422,3 +422,6 @@ mod tests_ir;
 
 #[cfg(test)]
 mod tests_vec;
+
+#[cfg(test)]
+mod tests_unwind;

@@ -16,8 +16,9 @@ and rustc frontend are target-independent; a new target is a new
 # 1. build the plugin (needs the nightly in rust-toolchain.toml + rustc-dev)
 ~/.cargo/bin/cargo +nightly build --release -p rustc_codegen_forge
 
-# 2. build any crate with it (panics abort: unwinding isn't supported yet)
-RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib -Cpanic=abort" \
+# 2. build any crate with it (panic=unwind, cargo's default, works on
+#    aarch64-apple-darwin; -Cpanic=abort gives the fastest code, see "Unwinding")
+RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_forge.dylib" \
   cargo +nightly build --release --target aarch64-apple-darwin
 ```
 
@@ -51,8 +52,7 @@ forge store gc [--older-than DAYS] [--max-size 5G] [--all]
 forge du                          # what ./target really costs on disk
 ```
 
-`forge`'s own flags: `--llvm` (compile with LLVM), `--unwind` (keep
-`panic=unwind`, which implies LLVM), `--no-store`. Environment: `FORGE_STORE`
+`forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`. Environment: `FORGE_STORE`
 (store location), `FORGE_HOME` (default `~/.forge`), `FORGE_BACKEND` (path
 of the plugin), `FORGE_THREADS` (`1` turns the parallel frontend off),
 `FORGE_VERBOSE=1` (one line per rustc invocation: hit or miss, and why a unit
@@ -61,7 +61,7 @@ was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key).
 | cargo command | what `forge` does |
 |---|---|
 | `build`, `run`, `rustc`, `install` | Forge backend + store + parallel frontend |
-| `test`, `bench` | LLVM (test harnesses unwind) + store + parallel frontend |
+| `test`, `bench` | Forge backend (test harnesses catch panics: `panic=unwind`) + store + parallel frontend |
 | `check`, `clippy`, `doc`, `rustdoc`, `fix`, `package`, `publish` | store + parallel frontend (no target code is generated; what rustdoc and clippy do themselves is not cached) |
 | everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, aliases, third-party `cargo-*` ... | `cargo <args>`, unchanged |
 
@@ -69,15 +69,15 @@ Every flag goes to cargo as given; `forge +toolchain ...` works like cargo's.
 The commands that compile use the nightly toolchain (the plugin needs it)
 unless `+toolchain` says otherwise.
 
-**Panics.** The Forge backend cannot unwind yet, and cargo's default is
-`panic = "unwind"`. If the profile being built does not set
-`panic = "abort"`, `forge build`/`run`/`install` build it with `panic=abort`
-and say so on every run: a panic then ends the process and `catch_unwind`
-cannot recover. `--unwind` keeps cargo's behaviour and compiles with LLVM.
-Tests always unwind, so `forge test` compiles with LLVM (and says so).
+**Panics.** The panic strategy is what cargo makes it: `panic = "unwind"`
+unless the profile says `"abort"`, and always unwinding for `test` and
+`bench`. The Forge backend compiles both (see "Unwinding" below). In a
+`panic = "abort"` build, the units cargo still compiles without
+`-C panic=abort` are host code (build scripts, proc-macro dependencies) and
+stay on LLVM.
 
-**When LLVM is used instead**, with a one-line reason: `--llvm`, `--unwind`,
-tests, a toolchain that is not nightly, a target other than
+**When LLVM is used instead**, with a one-line reason: `--llvm`,
+a toolchain that is not nightly, a target other than
 `aarch64-apple-darwin`, no plugin (or one built for another rustc). Per
 crate: proc-macros, build scripts and their dependencies (they run inside
 the compiler and unwind), and any crate the backend cannot compile yet
@@ -200,7 +200,8 @@ output as cargo's build; no stale hit after changing a source file, an
 feature or a proc-macro, and a store hit after changing each back;
 hits across projects for registry crates but not for a copied workspace;
 `test`, `bench`, `--example`, custom profiles, `install`, `doc`, `clippy`,
-`fmt`, `metadata`; the panic notice, `--unwind`, `--llvm`; the LLVM
+`fmt`, `metadata`; `catch_unwind` in a dev build, tests compiled by Forge,
+`--llvm`; the LLVM
 fallback for a crate the backend cannot compile; a store with files
 missing; `gc`.
 
@@ -325,6 +326,7 @@ currently block hoisting loads from the slice).
 bench/run.py --opt 3              # runtime + compile time, 10 programs
 bench/run.py --dir tests/rust     # correctness programs
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
+tests/run_unwind.sh               # panic=unwind programs + libtest, -Copt-level 0..3
 bench/compile.py                  # syn, dev + release, both backends
 bench/compile.py --crate bench/realworld --run-args
 tests/run_forge_cargo.sh target/release/forge target/release/librustc_codegen_forge.dylib   # forge as cargo, end to end
@@ -373,9 +375,60 @@ Known gaps there: `dllimport` data, the fast-fail code of `__fastfail`,
 epilogue unwind codes, objects needing more than 2^16 sections lose
 per-function garbage collection.
 
+## Unwinding
+
+`panic=unwind` works on aarch64-apple-darwin: `Drop` runs while a panic
+unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
+during unwinding aborts like with LLVM, and libtest harnesses
+(`#[should_panic]`, failing tests) behave the same. `tests/run_unwind.sh`
+compares five programs with LLVM at `-Copt-level` 0 to 3;
+`regex-syntax`'s test suite (147 tests) gives the same output with both
+backends.
+
+How it is built:
+
+* **IR.** A call that may unwind is an ordinary `call` followed by the
+  block terminator `invoke normal, unwind pad` (`catch pad` for
+  `catch_unwind`); the pad starts with `landingpad`, which yields the
+  exception pointer. Everything that looks at calls keeps working; the new
+  terminator is a two-way branch whose unwind edge leaves from the call.
+  `ModuleDecls::unwind` says whether calls unwind at all, `FuncDecl::nounwind`
+  which callees never do. Before code generation
+  (`forge_ir::unwind::split_unwind_edges`, also run by the plugin and after
+  inlining) every unwind edge has a pad block of its own and passes no
+  block arguments.
+* **Optimizer.** Inlining at an invoking call turns the callee's calls that
+  may unwind (its `_Unwind_Resume` included) into invokes to the caller's
+  pad. `fnattr` infers `nounwind` bottom-up; `cfg_simplify` turns the invoke
+  of a call that cannot unwind into a jump, so the pad dies. `dse` keeps
+  stores to caller-visible memory before a call that may unwind. A pass
+  that leaves instructions after an invoking call gets them moved to the
+  normal edge before the next pass runs.
+* **aarch64.** The call ends its machine block (its result moves sit in a
+  block on the normal edge), so the allocator resolves the unwind edge with
+  the state right after the call: live values are in callee-saved
+  registers or spill slots, which is what the unwinder restores. The pad
+  reads the exception pointer from `x0`. Call sites go into an LSDA
+  (call-site table covering the whole function, one catch-all action
+  record for `catch_unwind`) in `__TEXT,__gcc_except_tab`; the compact
+  unwind entry names `rust_eh_personality` and the LSDA.
+
+Cost (syn parsing 11 MB): with `panic=abort` nothing changes (the objects
+are byte-identical to before). With `panic=unwind` Forge is on par with
+LLVM's unwinding build (4.1G cycles each; 18.1G against 18.5G
+instructions) and compiles it with 3.9x less CPU (4.1 s against 15.8 s;
+2.7 s against 5.7 s wall). But it is 1.25x slower than Forge's own
+`panic=abort` build (3.3G cycles), where LLVM loses only 3%: the cleanup
+paths keep allocations and stack slots alive that the abort build
+removes. That is the next thing to recover. The microbenchmarks stay
+within 2% of their abort builds.
+
 ## Not supported yet
 
-* Unwinding (`panic=unwind`): use `-Cpanic=abort`.
+* Unwinding on Linux (`.gcc_except_table` and the `zPLR` CIE are not
+  written yet: use `-Cpanic=abort` there) and Windows (SEH). Foreign
+  exceptions are treated like LLVM does (cleanups run, `catch_unwind`
+  aborts on them) but are untested.
 * Vectorization of float reductions (would reorder sums: Rust has no
   fast-math), strided or early-exit loops. Only the common
   `llvm.aarch64.neon.*` intrinsic families are supported; 32-byte and

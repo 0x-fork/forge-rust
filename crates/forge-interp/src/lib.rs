@@ -679,7 +679,7 @@ impl<'m> Interpreter<'m> {
     fn unwind_edge(&self, f: &Function, block: Block, call: Inst) -> Option<BlockCall> {
         let insts = f.block_insts(block);
         match *f.inst(*insts.last()?) {
-            InstData::Invoke { unwind, .. } if insts.len() >= 2 && insts[insts.len() - 2] == call => Some(unwind),
+            InstData::Invoke { unwind, .. } if f.invoking_call(block) == Some(call) => Some(unwind),
             _ => None,
         }
     }
