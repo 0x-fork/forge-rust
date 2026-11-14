@@ -282,8 +282,8 @@ pub fn cse(f: &mut Function) -> bool {
     }
     let mut stack: Vec<Frame> = Vec::new();
     let mut out: Vec<Inst> = Vec::new();
-    let mut visit_stamp = vec![0u32; if has_loads { nblocks } else { 0 }];
-    let mut stamp = 0u32;
+    let mut clean = vec![CLEAN_UNKNOWN; if has_loads { nblocks } else { 0 }];
+    let mut clean_local = vec![CLEAN_UNKNOWN; if has_loads && !clobbers_local.is_empty() { nblocks } else { 0 }];
     let mut replaced = false;
 
     let mut pending: Option<(Block, Option<usize>)> = Some((entry, None));
@@ -312,18 +312,12 @@ pub fn cse(f: &mut Function) -> bool {
                     let pmem = &stack[pi].mem_out;
                     if !pmem.is_empty() {
                         let single = npreds[b.index()] == 1 && cfg.preds(b) == [p];
-                        let inherit = single || {
-                            stamp += 1;
-                            region_clean(&cfg, b, p, &clobbers, &mut visit_stamp, stamp)
-                        };
+                        let inherit = single || region_clean(&cfg, &dt, b, &clobbers, &mut clean, 0);
                         if inherit {
                             mem.extend_from_slice(pmem);
                         } else if let Some(alias) = &alias
                             && pmem.iter().any(|m| alias.is_local(m.loc.base))
-                            && {
-                                stamp += 1;
-                                region_clean(&cfg, b, p, &clobbers_local, &mut visit_stamp, stamp)
-                            }
+                            && region_clean(&cfg, &dt, b, &clobbers_local, &mut clean_local, 0)
                         {
                             // Only calls and stores elsewhere in between:
                             // non-escaping slots keep their contents.
@@ -354,37 +348,58 @@ pub fn cse(f: &mut Function) -> bool {
     changed
 }
 
-/// True if no block on a path from `dom` (exclusive) to `b` (inclusive of
-/// loops through `b`) writes memory. Bounded backward search.
-fn region_clean(
-    cfg: &forge_ir::analysis::Cfg,
-    b: Block,
-    dom: Block,
-    clobbers: &[bool],
-    seen: &mut [u32],
-    stamp: u32,
-) -> bool {
-    let mut work: SmallVec<[Block; 16]> = SmallVec::new();
-    let mut count = 0;
-    for &p in cfg.preds(b) {
-        if p != dom && seen[p.index()] != stamp {
-            seen[p.index()] = stamp;
-            work.push(p);
-        }
+const CLEAN_UNKNOWN: u8 = 0;
+const CLEAN_YES: u8 = 1;
+const CLEAN_NO: u8 = 2;
+const CLEAN_BUSY: u8 = 3;
+
+/// True if no block on a path from the immediate dominator of `b`
+/// (exclusive) to `b` (inclusive of loops through `b`) writes memory.
+///
+/// Every such path enters `b` from a predecessor `p`, and goes through the
+/// dominators of `p` below `idom(b)`: the region is those dominators plus,
+/// for each of them, its own region. The answers are kept in `memo`, so a
+/// long chain of merges (one inlined call after another, none writing) costs
+/// one walk up the dominator tree per merge instead of a search of
+/// everything between.
+fn region_clean(cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, clobbers: &[bool], memo: &mut [u8], depth: u32) -> bool {
+    match memo[b.index()] {
+        CLEAN_YES => return true,
+        CLEAN_NO => return false,
+        // A cycle that is not a loop through `b` (irreducible): give up.
+        CLEAN_BUSY => return false,
+        _ => {}
     }
-    while let Some(x) = work.pop() {
-        count += 1;
-        if count > 32 || clobbers[x.index()] {
-            return false;
+    let Some(d) = dt.idom(b) else { return false };
+    if depth > 48 {
+        return false;
+    }
+    memo[b.index()] = CLEAN_BUSY;
+    let mut ok = true;
+    let mut steps = 0;
+    'preds: for &p in cfg.preds(b) {
+        if !dt.is_reachable(p) {
+            continue;
         }
-        for &p in cfg.preds(x) {
-            if p != dom && seen[p.index()] != stamp {
-                seen[p.index()] = stamp;
-                work.push(p);
+        let mut q = p;
+        while q != d {
+            steps += 1;
+            // `q == b`: a loop through `b`; its region is the one being checked.
+            if steps > 256 || clobbers[q.index()] || (q != b && !region_clean(cfg, dt, q, clobbers, memo, depth + 1)) {
+                ok = false;
+                break 'preds;
+            }
+            match dt.idom(q) {
+                Some(i) => q = i,
+                None => {
+                    ok = false;
+                    break 'preds;
+                }
             }
         }
     }
-    true
+    memo[b.index()] = if ok { CLEAN_YES } else { CLEAN_NO };
+    ok
 }
 
 /// Returns `(changed, created aliases)`.
@@ -518,7 +533,12 @@ fn process_block(
                     out.push(inst);
                     continue;
                 }
-                if let Some(m) = mem.iter().rev().find(|m| m.loc == l) {
+                if let Some(k) = mem.iter().rposition(|m| m.loc == l) {
+                    // Most recently used last: the oldest facts go first when
+                    // the list is full, and a fact that keeps hitting (the
+                    // same field read by every inlined call) must stay.
+                    let m = mem.remove(k);
+                    mem.push(m);
                     let v = m.val;
                     let vt = f.value_type(v);
                     let r = f.first_result(inst);

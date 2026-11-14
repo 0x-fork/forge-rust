@@ -44,6 +44,111 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     a | b | c | d | e
 }
 
+/// Threading on dominating branches.
+///
+/// ```text
+/// a: brif c, t, e             (t and e entered only from a)
+/// ..                          p is below t: c is true there
+/// p: jump j            =>     p: jump x
+/// j: brif c, x, y             j: brif c, x, y      (for the other preds)
+/// ```
+/// `j` holds nothing but a `brif` on a condition computed above it. A
+/// predecessor that lies below one side of an earlier `brif` on the same
+/// condition knows the outcome and goes to that successor directly, and on
+/// through further such blocks. Chains of inlined calls that each start by
+/// testing the same thing (syn's `peek`s of one cursor) skip the tests of
+/// the next call this way.
+pub fn fact_thread(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let nb = f.blocks.len();
+    let mut test: Vec<Option<(Value, BlockCall, BlockCall)>> = vec![None; nb];
+    let mut any = false;
+    for &b in &f.layout {
+        if b == entry || !f.block_params(b).is_empty() || f.block_insts(b).len() != 1 {
+            continue;
+        }
+        if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(f.block_insts(b)[0]) {
+            if then_dest.block != else_dest.block {
+                test[b.index()] = Some((f.resolve(cond), then_dest, else_dest));
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return false;
+    }
+    let (cfg, dt) = cfg_dom(f);
+    // The condition known on entry to a block: it has one incoming edge, a
+    // side of a `brif`.
+    let mut fact: Vec<Option<(Value, bool)>> = vec![None; nb];
+    for &p in &f.layout {
+        let Some(t) = f.terminator(p) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { continue };
+        if then_dest.block == else_dest.block {
+            continue;
+        }
+        for (d, truth) in [(then_dest, true), (else_dest, false)] {
+            if cfg.preds(d.block) == [p] {
+                fact[d.block.index()] = Some((f.resolve(cond), truth));
+            }
+        }
+    }
+    let known = |p: Block, c: Value| -> Option<bool> {
+        let mut d = p;
+        for _ in 0..64 {
+            if let Some((c2, t)) = fact[d.index()] {
+                if c2 == c {
+                    return Some(t);
+                }
+            }
+            d = dt.idom(d)?;
+        }
+        None
+    };
+    let mut edits: Vec<(Inst, usize, BlockCall)> = Vec::new();
+    for &j in &f.layout {
+        if test[j.index()].is_none() || !dt.is_reachable(j) {
+            continue;
+        }
+        let mut done: SmallVec<[Block; 4]> = SmallVec::new();
+        for &p in cfg.preds(j) {
+            if p == j || done.contains(&p) || !dt.is_reachable(p) {
+                continue;
+            }
+            done.push(p);
+            let mut target: Option<BlockCall> = None;
+            let mut cur = j;
+            for _ in 0..64 {
+                let Some((c, t, e)) = test[cur.index()] else { break };
+                let Some(k) = known(p, c) else { break };
+                let d = if k { t } else { e };
+                target = Some(d);
+                if !d.args.is_empty() || d.block == cur || d.block == j {
+                    break;
+                }
+                cur = d.block;
+            }
+            let Some(d) = target else { continue };
+            let Some(pt) = f.terminator(p) else { continue };
+            for e in 0..num_edges(f, pt) {
+                if edge(f, pt, e).block == j {
+                    edits.push((pt, e, d));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return false;
+    }
+    for (pt, e, d) in edits {
+        let vals: SmallVec<[Value; 4]> = f.list(d.args).iter().copied().collect();
+        let bc = f.block_call(d.block, &vals);
+        *edge_mut(f, pt, e) = bc;
+    }
+    remove_unreachable_blocks(f);
+    true
+}
+
 /// `trunc p` where `p` is a block param used only there and some incoming
 /// argument is a constant or assembled from pieces (`lo | hi << 32`, an
 /// `Option<(Punct, Cursor)>` whose `None` writes only the niche half): the

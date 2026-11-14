@@ -3924,3 +3924,146 @@ block3:
     let runs: Vec<(&str, Vec<Val>)> = (0..6).map(|x| ("f", vec![Val::i8(x)])).collect();
     check_runs(src, &m, &runs);
 }
+
+/// Two inlined `peek`s of one cursor: each walks over the entries equal to
+/// 5 from the same start (`@ents + v0`), then tests the entry it stops at.
+const TWO_WALKS: &str = r#"
+data @ents local rodata align 1 = "\05\05+\00\05-\00*\00\05\05\05\00"
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = symbol_addr @ents
+  v20 = iadd v1, v0
+  jump block1(v20)
+block1(v2: i64):
+  v3 = load.i8 notrap v2
+  v4 = iconst.i8 5
+  v5 = icmp eq v3, v4
+  brif v5, block2, block3
+block2:
+  v6 = iconst.i64 1
+  v7 = iadd v2, v6
+  jump block1(v7)
+block3:
+  v8 = iconst.i8 43
+  v9 = icmp eq v3, v8
+  brif v9, block9, block4
+block4:
+  BETWEEN
+  jump block5(v20)
+block5(v10: i64):
+  v11 = load.i8 notrap v10
+  v12 = iconst.i8 5
+  v13 = icmp eq v12, v11
+  brif v13, block6, block7
+block6:
+  v14 = iconst.i64 1
+  v15 = iadd v14, v10
+  jump block5(v15)
+block7:
+  v16 = iconst.i8 45
+  v17 = icmp eq v11, v16
+  brif v17, block10, block8
+block8:
+  v18 = iconst.i64 0
+  return v18
+block9:
+  v19 = iconst.i64 1
+  return v19
+block10:
+  v21 = iconst.i64 2
+  return v21
+}
+"#;
+
+#[test]
+fn repeated_walk_from_the_same_start_reuses_the_first_one() {
+    use forge_interp::Val;
+    let src = TWO_WALKS.replace("  BETWEEN\n", "");
+    let m = passes(&src, &["rewalk", "cfg_simplify", "dce"]);
+    let t = text(&m, "f");
+    // The second walk is gone (one load, one loop); its test reads the entry
+    // the first walk stopped at.
+    assert_eq!(count(&t, "load"), 1, "{t}");
+    assert_eq!(count(&t, "iadd"), 2, "{t}");
+    let runs: Vec<(&str, Vec<Val>)> = [0, 1, 2, 4, 5, 7, 9, 12].iter().map(|&k| ("f", vec![Val::u64(k)])).collect();
+    check_runs(&src, &m, &runs);
+}
+
+#[test]
+fn walk_is_repeated_after_a_memory_write_or_from_another_start() {
+    // A store between the walks: the entries may have changed.
+    let store = TWO_WALKS.replace("  BETWEEN\n", "  v30 = stack_addr ss0\n  store v0, v30\n");
+    let t = text(&passes(&store, &["rewalk", "cfg_simplify", "dce"]), "f");
+    assert_eq!(count(&t, "load"), 2, "{t}");
+    // Another start.
+    let other = TWO_WALKS.replace("  BETWEEN\n", "").replace("jump block5(v20)", "jump block5(v1)");
+    let t = text(&passes(&other, &["rewalk", "cfg_simplify", "dce"]), "f");
+    assert_eq!(count(&t, "load"), 2, "{t}");
+    // Another step.
+    let step = TWO_WALKS.replace("  BETWEEN\n", "").replace("v14 = iconst.i64 1", "v14 = iconst.i64 2");
+    let t = text(&passes(&step, &["rewalk", "cfg_simplify", "dce"]), "f");
+    assert_eq!(count(&t, "load"), 2, "{t}");
+}
+
+#[test]
+fn branch_on_a_condition_decided_above_is_threaded() {
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 10
+  v3 = icmp ult v0, v2
+  brif v3, block1, block2
+block1:
+  v4 = icmp eq v1, v2
+  brif v4, block3, block4
+block2:
+  v5 = icmp ugt v1, v2
+  brif v5, block3, block4
+block3:
+  return v0
+block4:
+  brif v3, block5, block6
+block5:
+  v6 = iconst.i64 100
+  return v6
+block6:
+  v7 = iconst.i64 200
+  return v7
+}
+"#;
+    let mut m = parse(src);
+    let id = m.decls.func_by_name("f").unwrap();
+    assert!(crate::thread::fact_thread(m.bodies[id.index()].as_mut().unwrap()));
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    let t = text(&m, "f");
+    // block1 knows v3, block2 knows it is false: block4's test is skipped.
+    assert_eq!(count(&t, "brif v3"), 1, "{t}");
+    let runs: Vec<(&str, Vec<Val>)> =
+        [(3, 10), (3, 11), (30, 10), (30, 11), (30, 9)].iter().map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)])).collect();
+    check_runs(src, &m, &runs);
+}
+
+#[test]
+fn load_is_reused_below_a_long_write_free_region() {
+    use forge_interp::Val;
+    // block0 stores, then one side is a chain of 40 blocks; the merge block
+    // loads what was stored. `WRITE` goes into the middle of the chain.
+    let mut src = String::from(
+        "data @d local rodata align 8 = \"\\07\\00\\00\\00\\00\\00\\00\\00\"\nfunc @f(i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(v0: i64):\n  v1 = symbol_addr @d\n  v2 = stack_addr ss0\n  store v0, v2\n  v3 = load.i64 v2\n  brif v0, block1, block50\n",
+    );
+    for k in 1..=40 {
+        let w = if k == 20 { "WRITE" } else { "" };
+        src.push_str(&format!("block{k}:\n{w}  jump block{}\n", if k == 40 { 50 } else { k + 1 }));
+    }
+    src.push_str("block50:\n  v4 = load.i64 v2\n  v5 = iadd v3, v4\n  return v5\n}\n");
+    let clean = src.replace("WRITE", "");
+    let m = passes(&clean, &["cse"]);
+    assert_eq!(count(&text(&m, "f"), "load"), 0, "{}", text(&m, "f"));
+    check_runs(&clean, &m, &[("f", vec![Val::u64(0)]), ("f", vec![Val::u64(5)])]);
+    let dirty = src.replace("WRITE", "  v9 = iconst.i64 1\n  store v9, v2\n");
+    let m = passes(&dirty, &["cse"]);
+    assert_eq!(count(&text(&m, "f"), "load"), 1, "{}", text(&m, "f"));
+    check_runs(&dirty, &m, &[("f", vec![Val::u64(0)]), ("f", vec![Val::u64(5)])]);
+}
