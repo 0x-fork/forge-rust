@@ -178,6 +178,20 @@ recursion heads and address-taken functions). Users: `cse` (facts survive
 `no_write` calls and calls that cannot write the slot), `dse`, `licm`,
 `rewalk`, `heapfwd`, `memcpyopt`.
 
+## Analyses
+
+Passes ask `util::analyses(f)` for the `Cfg` of the function, and
+`analyses_rpo`, `analyses_dom`, `analyses_loops` for the block order, the
+`DomTree` and the `LoopInfo` on top of it, instead of computing their own.
+The last result is kept per thread and handed out again while the blocks,
+the entry and the edges of the function are the ones it was computed for:
+`Cfg::is_current` checks that with one walk over the terminators, so a
+pass never has to say what it changed, and a pass that only rewrites
+instructions leaves the analyses to the next one. The three analyses are
+functions of exactly those inputs, so what a pass gets is always what a
+fresh computation returns. Fetch them where they are used: a pass that
+changed the CFG and asks again gets new ones.
+
 ## Debugging
 
 Environment variables (read once):
