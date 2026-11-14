@@ -141,3 +141,89 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     }
     true
 }
+
+/// A `switch` whose cases form at most 3 clusters (runs of consecutive
+/// values with the same destination) becomes a chain of `brif`s: `x == k`
+/// or `(x - lo) ule (hi - lo)` per cluster, then the default. A jump table
+/// for an enum tag with two or three outcomes (syn's `Entry` and token
+/// matches) costs a bounds check, an address computation and an indirect
+/// branch.
+pub fn switch_to_branches(f: &mut Function, _cx: &PassCtx) -> bool {
+    let mut changed = false;
+    for b in f.layout.clone() {
+        let Some(t) = f.terminator(b) else { continue };
+        let InstData::Switch { arg, table } = *f.inst(t) else { continue };
+        let data = f.switches[table.index()].clone();
+        if data.cases.len() < 4 {
+            continue;
+        }
+        let ty = f.value_type(arg);
+        if !ty.is_int() || ty.bits() > 64 {
+            continue;
+        }
+        let mut cases = data.cases.clone();
+        cases.sort_by_key(|c| c.0);
+        let same = |f: &Function, a: &BlockCall, b: &BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
+        let mut clusters: Vec<(u64, u64, BlockCall)> = Vec::new();
+        for &(v, bc) in &cases {
+            match clusters.last_mut() {
+                Some((_, hi, d)) if *hi + 1 == v && same(f, d, &bc) => *hi = v,
+                _ => clusters.push((v, v, bc)),
+            }
+        }
+        if clusters.len() > 3 {
+            continue;
+        }
+        // Build the chain: block b tests cluster 0, new blocks the others.
+        let mut cur = b;
+        let ins_pos = |f: &Function, blk: Block| f.block_insts(blk).len() - usize::from(blk == b);
+        for (k, &(lo, hi, dest)) in clusters.iter().enumerate() {
+            let mut new: Vec<Inst> = Vec::new();
+            let cond = if lo == hi {
+                let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
+                new.push(ci);
+                let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [arg, cv] }, Type::I8);
+                new.push(qi);
+                qv
+            } else {
+                let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
+                new.push(ci);
+                let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [arg, cv] }, ty);
+                new.push(si);
+                let (ki, kv) = make_const(f, ty, (hi - lo) as u128).unwrap();
+                new.push(ki);
+                let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [sv, kv] }, Type::I8);
+                new.push(qi);
+                qv
+            };
+            let hit_args: Vec<Value> = f.list(dest.args).to_vec();
+            let hit = f.block_call(dest.block, &hit_args);
+            let (miss, next) = if k + 1 < clusters.len() {
+                let nb = f.create_block();
+                f.blocks[nb.index()].cold = f.blocks[b.index()].cold;
+                (f.block_call(nb, &[]), Some(nb))
+            } else {
+                let dargs: Vec<Value> = f.list(data.default.args).to_vec();
+                (f.block_call(data.default.block, &dargs), None)
+            };
+            let br = f.make_inst(InstData::Brif { cond, then_dest: hit, else_dest: miss }, &[]);
+            if cur == b {
+                let p = ins_pos(f, b);
+                let insts = &mut f.blocks[b.index()].insts;
+                insts.splice(p..p + 1, new.into_iter().chain(std::iter::once(br)));
+            } else {
+                for i in new {
+                    f.append_inst(cur, i);
+                }
+                f.append_inst(cur, br);
+            }
+            if let Some(nb) = next {
+                let at = f.layout.iter().position(|&x| x == cur).unwrap();
+                f.layout.insert(at + 1, nb);
+                cur = nb;
+            }
+        }
+        changed = true;
+    }
+    changed
+}
