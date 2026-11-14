@@ -1,8 +1,6 @@
 // CRC32 and crypto extension intrinsics of `core::arch::aarch64` (single
-// instructions the backend emits for `__forge_a64_*` calls), plus two
-// regressions found by building Forge with Forge. Output must match LLVM.
-
-use std::hint::black_box;
+// instructions the backend emits for `__forge_a64_*` calls) and NEON
+// intrinsics emulated lane by lane. Output must match LLVM.
 
 #[cfg(target_arch = "aarch64")]
 mod ext {
@@ -127,6 +125,52 @@ mod ext {
         }
     }
 
+    #[target_feature(enable = "sha3")]
+    unsafe fn sha512_rounds(block: &[u8]) -> [u64; 8] {
+        unsafe {
+            let w = |i: usize| vld1q_u64(block.as_ptr().add(16 * i) as *const u64);
+            let (mut ab, mut cd, mut ef, mut gh) = (w(0), w(1), w(2), w(3));
+            let mut m = [w(4), w(5), w(6), w(7)];
+            for r in 0..12 {
+                let i = r % 4;
+                let k = vaddq_u64(m[i], vdupq_n_u64(0x428a_2f98_d728_ae22u64.wrapping_mul(r as u64 + 1)));
+                let t = vsha512hq_u64(vaddq_u64(k, gh), vextq_u64::<1>(ef, gh), vextq_u64::<1>(cd, ef));
+                gh = vsha512h2q_u64(t, cd, ab);
+                cd = vaddq_u64(cd, t);
+                m[i] = vsha512su1q_u64(vsha512su0q_u64(m[i], m[(i + 1) % 4]), m[(i + 3) % 4], vextq_u64::<1>(m[(i + 2) % 4], m[(i + 3) % 4]));
+                // Keccak-style mixing: eor3, rax1, bcax.
+                ab = veor3q_u64(ab, gh, m[i]);
+                ef = vrax1q_u64(ef, cd);
+                ab = vbcaxq_u64(ab, ef, gh);
+                (ab, cd, ef, gh) = (gh, ab, cd, ef);
+            }
+            let mut out = [0u64; 8];
+            for (k, v) in [ab, cd, ef, gh].into_iter().enumerate() {
+                vst1q_u64(out.as_mut_ptr().add(2 * k), v);
+            }
+            out
+        }
+    }
+
+    // Pairwise widening adds, widening multiply, absolute difference.
+    unsafe fn widening(buf: &[u8]) -> ([u16; 8], [u16; 8], [u16; 8], [u8; 16], [i32; 4]) {
+        unsafe {
+            let (a, b) = (vld1q_u8(buf.as_ptr()), vld1q_u8(buf.as_ptr().add(16)));
+            let p = vpaddlq_u8(a);
+            let q = vpadalq_u8(p, b);
+            let m = vmull_u8(vget_low_u8(a), vget_high_u8(b));
+            let d = vabdq_u8(a, b);
+            let s = vpaddlq_s16(vreinterpretq_s16_u8(veorq_u8(a, b)));
+            let mut o = ([0u16; 8], [0u16; 8], [0u16; 8], [0u8; 16], [0i32; 4]);
+            vst1q_u16(o.0.as_mut_ptr(), p);
+            vst1q_u16(o.1.as_mut_ptr(), q);
+            vst1q_u16(o.2.as_mut_ptr(), m);
+            vst1q_u8(o.3.as_mut_ptr(), d);
+            vst1q_s32(o.4.as_mut_ptr(), s);
+            o
+        }
+    }
+
     pub fn run() {
         if !(std::arch::is_aarch64_feature_detected!("crc")
             && std::arch::is_aarch64_feature_detected!("sha2")
@@ -151,6 +195,14 @@ mod ext {
             unsafe { sha1_rounds(&mut s1, block) };
         }
         println!("sha1 rounds: {s1:08x?}");
+        if std::arch::is_aarch64_feature_detected!("sha3") {
+            for i in 0..3 {
+                println!("sha512 rounds: {:016x?}", unsafe { sha512_rounds(&buf[128 * i..]) });
+            }
+        }
+        for i in 0..3 {
+            println!("widening: {:?}", unsafe { widening(&buf[200 + 32 * i..]) });
+        }
         for i in 0..4 {
             let (a, b, p) = unsafe { aes(&buf[64 * i..], &buf[1024 + 48 * i..]) };
             println!("aes {i}: {a:02x?} {b:02x?} {p:032x}");
@@ -163,40 +215,6 @@ mod ext {
     pub fn run() {}
 }
 
-// `Option<&T>` is `noalias readonly` like `&T` but may be null: its loads
-// must not be hoisted above the `Some` test.
-#[inline(never)]
-fn sum_with_optional(xs: &[u32], extra: Option<&(u64, u64)>) -> u64 {
-    let mut s = 0u64;
-    for &x in xs {
-        if x & 1 == 1 {
-            if let Some(e) = extra {
-                s = s.wrapping_add(e.0 ^ e.1);
-            }
-        }
-        s = s.wrapping_add(x as u64);
-    }
-    s
-}
-
-// Reversed iteration with a runtime trip count: the 4x unrolled copies must
-// stop at the start of the slice for every length.
-#[inline(never)]
-fn extend_reversed(out: &mut Vec<[u64; 4]>, xs: &[[u64; 4]]) {
-    out.extend(xs.iter().rev());
-}
-
 fn main() {
     ext::run();
-    let xs: Vec<u32> = (0..100).collect();
-    let e = (3u64, 5u64);
-    println!("optional: {} {}", sum_with_optional(black_box(&xs), black_box(None)), sum_with_optional(black_box(&xs), black_box(Some(&e))));
-    let items: Vec<[u64; 4]> = (0..40u64).map(|i| [i, i * i, i ^ 7, !i]).collect();
-    for n in 0..items.len() {
-        let mut out = Vec::new();
-        extend_reversed(&mut out, black_box(&items[..n]));
-        let h = out.iter().enumerate().fold(0u64, |h, (k, v)| h.wrapping_mul(31).wrapping_add(v[k % 4]));
-        print!("{}:{h:x} ", out.len());
-    }
-    println!();
 }

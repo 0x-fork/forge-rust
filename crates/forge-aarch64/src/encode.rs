@@ -362,8 +362,10 @@ pub fn enc_fmov_rr(rd: u32, rn: u32) -> u32 {
 }
 
 /// mov vd.16b, vn.16b (orr vd.16b, vn.16b, vn.16b)
-/// Crypto extension instructions; two-operand forms ignore `rm`.
-pub fn enc_crypto(op: CryptoOp, rd: u32, rn: u32, rm: u32) -> u32 {
+/// Crypto extension instructions; two-operand forms ignore `rm`, and only
+/// `eor3`/`bcax` use `ra`.
+pub fn enc_crypto(op: CryptoOp, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    let sha512 = |opc: u32| 0xCE60_8000 | (rm << 16) | (opc << 10) | (rn << 5) | rd;
     let three = |opc: u32| 0x5E00_0000 | (rm << 16) | (opc << 12) | (rn << 5) | rd;
     let two = |base: u32| base | (rn << 5) | rd;
     match op {
@@ -382,6 +384,13 @@ pub fn enc_crypto(op: CryptoOp, rd: u32, rn: u32, rm: u32) -> u32 {
         CryptoOp::Aesmc => two(0x4E28_6800),
         CryptoOp::Aesimc => two(0x4E28_7800),
         CryptoOp::Pmull64 => 0x0EE0_E000 | (rm << 16) | (rn << 5) | rd,
+        CryptoOp::Sha512h => sha512(0),
+        CryptoOp::Sha512h2 => sha512(1),
+        CryptoOp::Sha512su1 => sha512(2),
+        CryptoOp::Rax1 => sha512(3),
+        CryptoOp::Sha512su0 => two(0xCEC0_8000),
+        CryptoOp::Eor3 => 0xCE00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd,
+        CryptoOp::Bcax => 0xCE20_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd,
     }
 }
 

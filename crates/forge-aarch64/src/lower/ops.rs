@@ -1199,8 +1199,8 @@ impl<'a> Lower<'a> {
         const V: Type = Type::V128;
         use CryptoOp::*;
         let shape: &[Type] = match op {
-            Sha256h | Sha256h2 | Sha256su1 | Sha1su0 => &[V, V, V],
-            Sha256su0 | Sha1su1 | Aese | Aesd => &[V, V],
+            Sha256h | Sha256h2 | Sha256su1 | Sha1su0 | Sha512h | Sha512h2 | Sha512su1 | Eor3 | Bcax => &[V, V, V],
+            Sha256su0 | Sha1su1 | Aese | Aesd | Sha512su0 | Rax1 => &[V, V],
             Aesmc | Aesimc => &[V],
             Sha1c | Sha1p | Sha1m => &[V, Type::I32, V],
             Sha1h => &[Type::I32],
@@ -1218,8 +1218,12 @@ impl<'a> Lower<'a> {
             t
         };
         match op {
-            Sha256h | Sha256h2 | Sha256su1 | Sha1su0 => self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: rs[1], rm: rs[2] }),
-            Sha256su0 | Sha1su1 | Aese | Aesd => self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: rs[1], rm: rs[1] }),
+            Sha256h | Sha256h2 | Sha256su1 | Sha1su0 | Sha512h | Sha512h2 | Sha512su1 => {
+                self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: rs[1], rm: rs[2] })
+            }
+            Sha256su0 | Sha1su1 | Aese | Aesd | Sha512su0 => self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: rs[1], rm: rs[1] }),
+            Rax1 => self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: rs[0], rm: rs[1] }),
+            Eor3 | Bcax => self.emit(MInst::VecCrypto { op, rd, acc: rs[2], rn: rs[0], rm: rs[1] }),
             Aesmc | Aesimc => self.emit(MInst::VecCrypto { op, rd, acc: rs[0], rn: rs[0], rm: rs[0] }),
             Sha1c | Sha1p | Sha1m => {
                 let e = to_fpu(self, FSize::S, rs[1]);

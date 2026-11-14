@@ -935,6 +935,71 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             let acc = if acc_ty == rty { acc } else { fx.bcx.int_cast(acc, rty, signed) };
             ret.write_cvalue(fx, CValue::by_val(acc, ret.layout()));
         }
+        // Pairwise widening add: result[i] = ext(x[2i]) + ext(x[2i+1]),
+        // for `uadalp`/`sadalp` added to the accumulator's lane.
+        "uaddlp" | "saddlp" | "uadalp" | "sadalp" => {
+            let acc = base.contains("adalp");
+            let x = op(fx, usize::from(acc));
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let px = mem(fx, x);
+            let pa = if acc {
+                let a = op(fx, 0);
+                Some(mem(fx, a))
+            } else {
+                None
+            };
+            let d = dest(fx, ret);
+            let signed = base.starts_with('s');
+            for i in 0..rl.count {
+                let a = read_lane(fx, px, &l, 2 * i);
+                let b = read_lane(fx, px, &l, 2 * i + 1);
+                let a = fx.bcx.int_cast(a, rl.ty, signed);
+                let b = fx.bcx.int_cast(b, rl.ty, signed);
+                let mut v = fx.bcx.iadd(a, b);
+                if let Some(pa) = pa {
+                    let s = read_lane(fx, pa, &rl, i);
+                    v = fx.bcx.iadd(v, s);
+                }
+                write_lane(fx, d.ptr, &rl, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        // Widening multiply: result[i] = ext(x[i]) * ext(y[i]).
+        "umull" | "smull" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let rl = lanes(fx, ret.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let signed = base.starts_with('s');
+            for i in 0..rl.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let a = fx.bcx.int_cast(a, rl.ty, signed);
+                let b = fx.bcx.int_cast(b, rl.ty, signed);
+                let v = fx.bcx.imul(a, b);
+                write_lane(fx, d.ptr, &rl, i, v);
+            }
+            finish_dest(fx, d);
+        }
+        // Absolute difference: max(x, y) - min(x, y) per lane.
+        "uabd" | "sabd" => {
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let l = lanes(fx, x.layout().ty);
+            let (px, py) = (mem(fx, x), mem(fx, y));
+            let d = dest(fx, ret);
+            let (mx, mn) = if base.starts_with('s') { ("smax", "smin") } else { ("umax", "umin") };
+            for i in 0..l.count {
+                let a = read_lane(fx, px, &l, i);
+                let b = read_lane(fx, py, &l, i);
+                let hi = lane_binop(fx, mx, l.ty, a, b, span);
+                let lo = lane_binop(fx, mn, l.ty, a, b, span);
+                let v = fx.bcx.isub(hi, lo);
+                write_lane(fx, d.ptr, &l, i, v);
+            }
+            finish_dest(fx, d);
+        }
         // Saturating (rounding) doubling multiply returning high half:
         // sat((2*a*b [+ 2^(n-1)]) >> n) per lane (i16/i32 lanes).
         "sqdmulh" | "sqrdmulh" => {
@@ -1000,11 +1065,17 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
 /// intrinsics or unexpected operand types.
 fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
     const V: Type = Type::V128;
+    // `eor3s.v16i8` / `eor3u.v2i64`, `bcaxs` / `bcaxu`: one instruction each.
+    let base = match base {
+        "eor3s" | "eor3u" => "eor3",
+        "bcaxs" | "bcaxu" => "bcax",
+        b => b,
+    };
     let (params, result): (&[Type], Type) = match base {
         "crc32b" | "crc32h" | "crc32w" | "crc32cb" | "crc32ch" | "crc32cw" => (&[Type::I32, Type::I32], Type::I32),
         "crc32x" | "crc32cx" => (&[Type::I32, Type::I64], Type::I32),
-        "sha256h" | "sha256h2" | "sha256su1" | "sha1su0" => (&[V, V, V], V),
-        "sha256su0" | "sha1su1" | "aese" | "aesd" => (&[V, V], V),
+        "sha256h" | "sha256h2" | "sha256su1" | "sha1su0" | "sha512h" | "sha512h2" | "sha512su1" | "eor3" | "bcax" => (&[V, V, V], V),
+        "sha256su0" | "sha1su1" | "aese" | "aesd" | "sha512su0" | "rax1" => (&[V, V], V),
         "aesmc" | "aesimc" => (&[V], V),
         "sha1c" | "sha1p" | "sha1m" => (&[V, Type::I32, V], V),
         "sha1h" => (&[Type::I32], Type::I32),

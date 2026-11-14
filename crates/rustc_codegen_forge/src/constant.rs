@@ -152,8 +152,13 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
     }
     let tls = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
     let linkage = if definition { static_linkage(tcx, def_id) } else { Linkage::Import };
+    // The anonymous statics made for nested allocations of a static's
+    // initializer have no type; their mutability says where they live.
+    let nested = matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::Static { nested: true, .. });
     let kind = if tls {
         DataKind::ThreadLocal
+    } else if nested {
+        if tcx.is_mutable_static(def_id) { DataKind::Writable } else { DataKind::ReadOnly }
     } else if tcx.is_mutable_static(def_id) || !tcx.type_of(def_id).skip_binder().is_freeze(tcx, ty::TypingEnv::fully_monomorphized()) {
         DataKind::Writable
     } else {

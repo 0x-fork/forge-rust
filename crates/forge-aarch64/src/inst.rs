@@ -108,12 +108,23 @@ pub enum CryptoOp {
     Aesimc,
     /// pmull vd.1q, vn.1d, vm.1d
     Pmull64,
+    Sha512h,
+    Sha512h2,
+    Sha512su1,
+    Sha512su0,
+    /// rd = rn ^ rol64(rm, 1)
+    Rax1,
+    /// rd = rn ^ rm ^ ra (`acc` is `ra`)
+    Eor3,
+    /// rd = rn ^ (rm & !ra) (`acc` is `ra`)
+    Bcax,
 }
 
 impl CryptoOp {
     /// True if the instruction updates `rd` in place (its first source).
     pub fn destructive(self) -> bool {
-        !matches!(self, CryptoOp::Sha1h | CryptoOp::Aesmc | CryptoOp::Aesimc | CryptoOp::Pmull64)
+        use CryptoOp::*;
+        !matches!(self, Sha1h | Aesmc | Aesimc | Pmull64 | Rax1 | Eor3 | Bcax)
     }
     pub fn from_name(name: &str) -> Option<CryptoOp> {
         Some(match name {
@@ -132,6 +143,13 @@ impl CryptoOp {
             "aesmc" => CryptoOp::Aesmc,
             "aesimc" => CryptoOp::Aesimc,
             "pmull64" => CryptoOp::Pmull64,
+            "sha512h" => CryptoOp::Sha512h,
+            "sha512h2" => CryptoOp::Sha512h2,
+            "sha512su1" => CryptoOp::Sha512su1,
+            "sha512su0" => CryptoOp::Sha512su0,
+            "rax1" => CryptoOp::Rax1,
+            "eor3" => CryptoOp::Eor3,
+            "bcax" => CryptoOp::Bcax,
             _ => return None,
         })
     }
@@ -619,7 +637,8 @@ pub enum MInst {
     VecMla { sub: bool, size: u8, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// Crypto instruction on vector registers. Destructive ops compute
     /// `rd = op(acc, rn, rm)` with `rd` (an early def) first set to `acc`;
-    /// the others ignore `acc`. Two-operand forms repeat `rn` as `rm`.
+    /// the others ignore `acc`, except `eor3`/`bcax` whose third source it
+    /// is. Two-operand forms repeat `rn` as `rm`.
     VecCrypto { op: CryptoOp, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// rd (early def) = tbl {a}, ia; tbx {b}, ib (two-source byte shuffle).
     VecTbl2 { rd: Reg, a: Reg, b: Reg, ia: Reg, ib: Reg },

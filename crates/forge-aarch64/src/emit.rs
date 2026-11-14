@@ -1490,7 +1490,7 @@ impl Emitter<'_> {
                 if op.destructive() && d != a {
                     self.put(enc_vmov16b(d, a));
                 }
-                self.put(enc_crypto(op, d, h(rn), h(rm)));
+                self.put(enc_crypto(op, d, h(rn), h(rm), a));
             }
             MInst::VecTbl2 { rd, a, b, ia, ib } => {
                 self.put(enc_vec_rrr(VecOp3::Tbl, 0, h(rd), h(a), h(ia)));
