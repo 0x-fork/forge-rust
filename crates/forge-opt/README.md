@@ -116,12 +116,50 @@ chains longer than 64 are "unknown" and alias everything).
   escaped slot vs. pointer value) may alias.
 * Memory marked `readonly` is never written while the function runs.
 
+With module context (`PassCtx::attrs`, see below):
+
+* A slot whose address only goes to `nocapture` parameters is *not
+  captured*: a pointer value that is not derived from it never aliases it,
+  and a call can only read or write it if it is given its address (write:
+  through a parameter that is not `readonly`).
+* The result of an allocation call does not alias another allocation's
+  result, a stack slot, a symbol, or a pointer computed before it (in the
+  entry block, or earlier in its own block).
+
+### Function attributes (`fnattr.rs`)
+
+`optimize_module` gives every function a summary, computed from its body
+once the early pipeline has run on it, bottom-up, then solved again for the
+whole module (greatest fixpoint, so recursive families get one too) before
+the late pipeline:
+
+* `no_write`: if a call returns, it wrote nothing its caller can name (its
+  own stack slots aside), freed nothing, ran no atomic operation or fence.
+  The call is not pure: it may read, trap or not return, and is never
+  removed or moved.
+* `nocapture` per pointer parameter: the pointer is only used during the
+  call (not stored, returned, or passed to a parameter that may keep it).
+  The ABI's return slot (`sret`) and by-reference values (`byref`) are never
+  captured, whoever the callee is.
+* `readonly` per parameter: `nocapture`, and nothing is written through it.
+* `ret_fresh`: the result is a new allocation (`__rust_alloc` and friends).
+
+Calls to `noreturn` functions are ignored (nothing runs after them: revisit
+with unwinding). Imports are unknown except `memcmp`/`bcmp`/`strlen` and the
+Rust allocation entry points. During the parallel bottom-up phase a pass
+only sees summaries that are final whatever the thread timing (not those of
+recursion heads and address-taken functions). Users: `cse` (facts survive
+`no_write` calls and calls that cannot write the slot), `dse`, `licm`,
+`rewalk`, `heapfwd`, `memcpyopt`.
+
 ## Debugging
 
 Environment variables (read once):
 
 * `FORGE_VERIFY_EACH_PASS=1`: verify after every pass, panic naming the pass
   and printing the function.
+* `FORGE_NO_FNATTR=1`: no function attributes (every call is opaque);
+  `FORGE_PRINT_FNATTR=1` prints the summaries.
 * `FORGE_OPT_DISABLE=licm,dse`: skip passes (bisecting miscompiles).
 * `FORGE_PRINT_AFTER=pass` (or `all`, or `inline`): print the function after a pass.
 * With `FORGE_VERIFY_EACH_PASS=1` the pass manager also checks the invariant
