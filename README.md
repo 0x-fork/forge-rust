@@ -84,7 +84,7 @@ that is what makes `hashmap` (hashbrown's NEON groups) faster than LLVM.
 
 | workload | LLVM | Forge | Forge / LLVM |
 |---|---:|---:|---:|
-| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 5) | 3.86 G | ~4.55 G | **~1.18×** (instructions 18.2 G / 20.7 G: 1.14×) |
+| `syn`: parse + print 11 MB of Rust (CPU cycles, min of 7) | 3.86–3.98 G | 4.53 G | **1.14–1.17×** (instructions 18.1 G / 20.6 G: 1.14×) |
 | `syn` (CPU time) | 1.20 s | 1.57 s | ~1.3× |
 | `regex` + `serde_json` (bench/realworld) | 0.011 s | 0.014 s | ~1.3× (too short to be precise) |
 
@@ -105,7 +105,7 @@ from 1.63× to ~1.21× (cycles) with these changes, measured one by one:
 | `memcpyopt`: values moved through temporaries are copied once, results are built in place in the return slot (memcpy calls 1314 → 732) | −1.7% instructions, ~−2% cycles |
 | constant `memcpy`/`memset` inlined up to 256 bytes (was 128) | −1.2% instructions |
 
-What remains is spread out: Forge still executes ~17% more instructions.
+What remains is spread out: Forge still executes ~14% more instructions.
 Register allocation is not the bottleneck it looked like: most of the
 "8× more stack stores" were the SROA zero stores above, and moving spill
 stores from definitions to the (less frequent) places where a value
