@@ -12,6 +12,7 @@ use forge_ir::{FuncId, ModuleDecls};
 
 mod coff;
 mod elf;
+mod fold;
 mod macho;
 mod symbols;
 
@@ -31,8 +32,9 @@ pub struct ObjectOptions {
     /// `.pdata` / `.xdata` on COFF).
     pub unwind_info: bool,
     /// Identical code folding: functions with the same machine code share
-    /// one body, and identical anonymous constants one copy (Mach-O; off
-    /// for unoptimized builds, where every function keeps its own code).
+    /// one body, and identical anonymous constants one copy (Mach-O and
+    /// ELF; off for unoptimized builds, where every function keeps its own
+    /// code).
     pub fold_identical: bool,
 }
 

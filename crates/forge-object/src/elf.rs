@@ -22,6 +22,7 @@ use object::{
 };
 
 use crate::symbols::Symbols;
+use crate::fold::{ANON_DATA_PREFIX, fold_identical};
 use crate::{ObjectError, ObjectOptions};
 
 fn scope_of(l: Linkage) -> (SymbolScope, bool) {
@@ -50,12 +51,21 @@ pub(crate) fn write(
     let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
 
+    let (fcanon, dcanon) = fold_identical(decls, funcs, opts.fold_identical);
+
     // Functions: one section each.
     let mut func_sec: Vec<SectionId> = Vec::with_capacity(funcs.len());
-    for (id, cf) in funcs {
+    for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
         if syms.funcs[id.index()].is_some() {
             return Err(ObjectError(format!("function {} compiled twice", d.name)));
+        }
+        let rep = fcanon[k] as usize;
+        if rep != k && d.linkage == Linkage::Local {
+            // Folded: references go to the representative.
+            syms.funcs[id.index()] = syms.funcs[funcs[rep].0.index()];
+            func_sec.push(func_sec[rep]);
+            continue;
         }
         let (scope, weak) = scope_of(d.linkage);
         let sym = obj.add_symbol(Symbol {
@@ -69,6 +79,12 @@ pub(crate) fn write(
             flags: SymbolFlags::None,
         });
         syms.funcs[id.index()] = Some(sym);
+        if rep != k {
+            // Folded: an alias of the representative.
+            obj.set_symbol_data(sym, func_sec[rep], 0, cf.code.len() as u64);
+            func_sec.push(func_sec[rep]);
+            continue;
+        }
         let sec = obj.add_subsection(StandardSection::Text, d.name.as_bytes());
         obj.add_symbol_data(sym, sec, &cf.code, cf.align.max(4) as u64);
         func_sec.push(sec);
@@ -80,7 +96,31 @@ pub(crate) fn write(
         if d.linkage == Linkage::Import {
             continue;
         }
+        if dcanon[i] != i as u32 {
+            // Folded: references go to the representative.
+            syms.datas[i] = syms.datas[dcanon[i] as usize];
+            continue;
+        }
         let tls = d.kind == DataKind::ThreadLocal;
+        let align = d.align.max(1) as u64;
+        // An anonymous allocation has no symbol of its own (it would end up
+        // in the linked symbol table): it is the start of its section.
+        if d.linkage == Linkage::Local
+            && d.name.starts_with(ANON_DATA_PREFIX)
+            && matches!(d.kind, DataKind::ReadOnly | DataKind::Writable)
+            && !d.bytes.is_empty()
+        {
+            let std = match d.kind {
+                DataKind::ReadOnly if d.relocs.is_empty() => StandardSection::ReadOnlyData,
+                DataKind::ReadOnly => StandardSection::ReadOnlyDataWithRel,
+                _ => StandardSection::Data,
+            };
+            let sec = obj.add_subsection(std, d.name.as_bytes());
+            obj.set_section_data(sec, d.bytes.clone(), align);
+            syms.datas[i] = Some(obj.section_symbol(sec));
+            data_sec[i] = Some(sec);
+            continue;
+        }
         let (scope, weak) = scope_of(d.linkage);
         let sym = obj.add_symbol(Symbol {
             name: d.name.as_bytes().to_vec(),
@@ -93,7 +133,6 @@ pub(crate) fn write(
             flags: SymbolFlags::None,
         });
         syms.datas[i] = Some(sym);
-        let align = d.align.max(1) as u64;
         let all_zero = d.relocs.is_empty() && d.bytes.iter().all(|&b| b == 0);
         let std = match d.kind {
             DataKind::ReadOnly if d.relocs.is_empty() => StandardSection::ReadOnlyData,
@@ -114,6 +153,9 @@ pub(crate) fn write(
 
     // Code relocations.
     for (k, (id, cf)) in funcs.iter().enumerate() {
+        if fcanon[k] != k as u32 {
+            continue;
+        }
         for r in &cf.relocs {
             let at = r.offset as usize;
             let word = cf.code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
@@ -157,7 +199,7 @@ pub(crate) fn write(
     }
 
     if opts.unwind_info && !funcs.is_empty() {
-        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, x86)?;
+        eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, &fcanon, x86)?;
     }
 
     // Non-executable stack.
@@ -461,6 +503,7 @@ fn eh_frame(
     syms: &mut Symbols<'_>,
     funcs: &[(FuncId, CompiledFunction)],
     func_sec: &[SectionId],
+    fcanon: &[u32],
     x86: bool,
 ) -> Result<(), ObjectError> {
     let mut data: Vec<u8> = Vec::with_capacity(32 + 40 * funcs.len());
@@ -472,6 +515,10 @@ fn eh_frame(
     // (offset in .eh_frame, section the 32-bit pc-relative field points to)
     let mut relocs: Vec<(u64, SectionId)> = Vec::with_capacity(funcs.len());
     for (k, (id, cf)) in funcs.iter().enumerate() {
+        if fcanon[k] != k as u32 {
+            // Folded: the representative's FDE covers it.
+            continue;
+        }
         let UnwindInfo::CompactUnwind(enc) = cf.unwind else { continue };
         let Some(cfi) = (if x86 { x86_64_cfi(enc) } else { aarch64_cfi(enc) }) else {
             return Err(ObjectError(format!("unwind encoding {enc:#x} has no DWARF form")));
@@ -641,6 +688,90 @@ block0(v0: i64):
         ];
         let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
         write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap()
+    }
+
+    /// `a` and `b` load identical anonymous constants; `c` and `d` only
+    /// differ by which of them they call.
+    #[test]
+    fn identical_code_folding() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+data @__forge_alloc.0 local rodata align 1 = "hi\00"
+data @__forge_alloc.1 local rodata align 1 = "hi\00"
+data @named local rodata align 1 = "hi\00"
+func @a(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @b(i64) -> i64 local {
+block0(v0: i64):
+  return v0
+}
+func @c(i64) -> i64 hidden {
+block0(v0: i64):
+  return v0
+}
+func @d(i64) -> i64 export {
+block0(v0: i64):
+  return v0
+}
+"#,
+        )
+        .unwrap();
+        let d = &m.decls;
+        let func = |n: &str| d.func_by_name(n).unwrap();
+        let cf = |words: &[u32], relocs: Vec<Reloc>| CompiledFunction {
+            code: code(words),
+            relocs,
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: words.len() as u32,
+            lsda: Vec::new(),
+        };
+        let load = |alloc: &str| {
+            let target = RelocTarget::Data(d.data_by_name(alloc).unwrap());
+            vec![Reloc { offset: 0, kind: K::Arm64Page21, target, addend: 0 }, Reloc { offset: 4, kind: K::Arm64PageOff12, target, addend: 0 }]
+        };
+        let call = |f: &str| vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(func(f)), addend: 0 }];
+        const LOAD: [u32; 3] = [0x9000_0000, 0x9100_0000, 0xD65F_03C0];
+        let funcs = vec![
+            (func("a"), cf(&LOAD, load("__forge_alloc.0"))),
+            (func("b"), cf(&LOAD, load("__forge_alloc.1"))),
+            (func("c"), cf(&[0x1400_0000], call("a"))),
+            (func("d"), cf(&[0x1400_0000], call("b"))),
+        ];
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        let names: Vec<_> = obj.sections().map(|s| s.name().unwrap().to_string()).collect();
+        for (sec, present) in [
+            (".text.a", true),
+            (".text.b", false),
+            (".text.c", true),
+            (".text.d", false),
+            (".rodata.__forge_alloc.0", true),
+            (".rodata.__forge_alloc.1", false),
+            (".rodata.named", true),
+        ] {
+            assert_eq!(names.iter().any(|n| n == sec), present, "{sec} in {names:?}");
+        }
+        let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n));
+        // A folded local function and the anonymous constants have no
+        // symbol; a folded exported function is an alias.
+        assert!(sym("a").is_some() && sym("b").is_none() && sym("named").is_some());
+        assert!(sym("__forge_alloc.0").is_none() && sym("__forge_alloc.1").is_none());
+        let (c, dd) = (sym("c").unwrap(), sym("d").unwrap());
+        assert_eq!((c.section_index(), c.address(), c.size()), (dd.section_index(), dd.address(), dd.size()));
+        // `a` addresses the constant through its section symbol.
+        let text_a = obj.section_by_name(".text.a").unwrap();
+        let (_, r) = text_a.relocations().next().unwrap();
+        let object::RelocationTarget::Symbol(target) = r.target() else { panic!("{r:?}") };
+        let target = obj.symbol_by_index(target).unwrap();
+        assert_eq!(target.kind(), object::SymbolKind::Section);
+        assert_eq!(target.section_index(), Some(obj.section_by_name(".rodata.__forge_alloc.0").unwrap().index()));
+        // One FDE per emitted function: a CIE, then two FDEs.
+        let eh = obj.section_by_name(".eh_frame").unwrap();
+        assert_eq!(eh.relocations().count(), 2);
     }
 
     #[test]
