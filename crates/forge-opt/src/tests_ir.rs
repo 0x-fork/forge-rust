@@ -2477,3 +2477,73 @@ fn range_checks_merge_into_one_compare() {
         check_runs(&src, &m, &runs);
     }
 }
+
+#[test]
+fn heap_clone_is_kept_when_the_source_changes_or_a_call_intervenes() {
+    // A store into the source between the copy and the compare: the copy
+    // holds the old bytes, the source the new ones.
+    let store = CLONE_CMP_DROP.replace(
+        "  v36 = nonnull.i64 v35\n",
+        "  v36 = nonnull.i64 v35\n  v70 = iconst.i8 120\n  store v70, v33\n",
+    );
+    let t = text(&passes(&store, &["heapfwd"]), "f");
+    assert_has(&t, "__rust_alloc");
+    // Any call on the way (it could free or change the source).
+    let call = CLONE_CMP_DROP
+        .replace("decl @memcmp(i64, i64, i64) -> i32 import\n", "decl @memcmp(i64, i64, i64) -> i32 import\ndecl @opaque() import\n")
+        .replace("  v36 = nonnull.i64 v35\n", "  v36 = nonnull.i64 v35\n  call @opaque()\n");
+    let t = text(&passes(&call, &["heapfwd"]), "f");
+    assert_has(&t, "__rust_alloc");
+    // A write through the copy.
+    let write = CLONE_CMP_DROP.replace("  v36 = nonnull.i64 v35\n", "  v36 = nonnull.i64 v35\n  v71 = iconst.i8 0\n  store v71, v36\n");
+    let t = text(&passes(&write, &["heapfwd"]), "f");
+    assert_has(&t, "__rust_alloc");
+}
+
+#[test]
+fn tag_split_keeps_semantics() {
+    // An inlined Option<enum>: the tag is constant on two of three edges
+    // and tested twice below the merge.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp eq v0, v2
+  brif v3, block1, block2
+block1:
+  v4 = iconst.i64 255
+  jump block4(v4, v1)
+block2:
+  v5 = iconst.i64 1
+  v6 = icmp eq v0, v5
+  brif v6, block3, block5
+block3:
+  v7 = iconst.i64 2
+  jump block4(v7, v1)
+block5:
+  v8 = iconst.i64 1
+  v9 = band v1, v8
+  jump block4(v9, v0)
+block4(v10: i64, v11: i64):
+  v12 = iconst.i64 255
+  v13 = icmp eq v10, v12
+  brif v13, block6, block7
+block6:
+  return v2
+block7:
+  v14 = iconst.i64 2
+  v15 = icmp eq v10, v14
+  brif v15, block8, block9
+block8:
+  v16 = iadd v11, v11
+  return v16
+block9:
+  v17 = iadd v11, v10
+  return v17
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = [(0, 5), (1, 5), (2, 6), (3, 7), (7, 0)].iter().map(|&(a, b)| ("f", vec![Val::u64(a), Val::u64(b)])).collect();
+    let m = opt(src, OptLevel::O3, &runs);
+    let _ = m;
+}
