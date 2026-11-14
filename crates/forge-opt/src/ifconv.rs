@@ -16,8 +16,12 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let a = ifconv(f);
+    if a {
+        // Merge the blocks left behind so both loads of a swap meet.
+        crate::run_pass("cfg_simplify", f, cx);
+    }
     swap_loads(f) | a
 }
 
@@ -25,6 +29,27 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 /// (sorting networks: `swap_if_less`), loads both `p` and `q` either way:
 /// load them first and select the values, so the loads do not wait for the
 /// compare.
+/// `addr` as `c ? p : q` with `p`, `q` as (base, constant offset): a select
+/// of pointers, or a base plus a select of constants (what instcombine makes
+/// of `c ? base + k1 : base + k2`).
+fn select_addr(f: &Function, addr: Value) -> Option<(Value, (Value, i64), (Value, i64))> {
+    match *f.value_inst_data(addr)? {
+        InstData::Select { cond, args: [p, q] } => Some((f.resolve(cond), (f.resolve(p), 0), (f.resolve(q), 0))),
+        InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+            let (x, y) = (f.resolve(x), f.resolve(y));
+            for (base, sel) in [(x, y), (y, x)] {
+                if let Some(&InstData::Select { cond, args: [a, b] }) = f.value_inst_data(sel)
+                    && let (Some((_, ka)), Some((_, kb))) = (iconst_of(f, a), iconst_of(f, b))
+                {
+                    return Some((f.resolve(cond), (base, ka as u64 as i64), (base, kb as u64 as i64)));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn swap_loads(f: &mut Function) -> bool {
     let mut changed = false;
     for b in f.layout.clone() {
@@ -35,7 +60,7 @@ fn swap_loads(f: &mut Function) -> bool {
                 k += 1;
                 continue;
             };
-            let Some(&InstData::Select { cond, args: [p, q] }) = f.value_inst_data(addr) else {
+            let Some((cond, p, q)) = select_addr(f, addr) else {
                 k += 1;
                 continue;
             };
@@ -43,7 +68,10 @@ fn swap_loads(f: &mut Function) -> bool {
                 k += 1;
                 continue;
             }
-            let (cond, p, q) = (f.resolve(cond), f.resolve(p), f.resolve(q));
+            let (Ok(op), Ok(oq)) = (i32::try_from(offset as i64 + p.1), i32::try_from(offset as i64 + q.1)) else {
+                k += 1;
+                continue;
+            };
             // The partner load, with nothing writing memory in between.
             let mut partner = None;
             for (j, &i2) in f.blocks[b.index()].insts.iter().enumerate().skip(k + 1) {
@@ -52,10 +80,10 @@ fn swap_loads(f: &mut Function) -> bool {
                     && t2 == ty
                     && o2 == offset
                     && !fl2.contains(MemFlags::VOLATILE)
-                    && let Some(&InstData::Select { cond: c2, args: [p2, q2] }) = f.value_inst_data(a2)
-                    && f.resolve(c2) == cond
-                    && f.resolve(p2) == q
-                    && f.resolve(q2) == p
+                    && let Some((c2, p2, q2)) = select_addr(f, a2)
+                    && c2 == cond
+                    && p2 == q
+                    && q2 == p
                 {
                     partner = Some((j, i2, fl2));
                     break;
@@ -71,8 +99,8 @@ fn swap_loads(f: &mut Function) -> bool {
             // Each pointer is read by one of the two loads whatever `c` is:
             // keep only the guarantees both loads had.
             let flags = MemFlags(flags.0 & fl2.0);
-            let (li_p, vp) = make1(f, InstData::Load { ty, flags, addr: p, offset }, ty);
-            let (li_q, vq) = make1(f, InstData::Load { ty, flags, addr: q, offset }, ty);
+            let (li_p, vp) = make1(f, InstData::Load { ty, flags, addr: p.0, offset: op }, ty);
+            let (li_q, vq) = make1(f, InstData::Load { ty, flags, addr: q.0, offset: oq }, ty);
             let (s1, v1) = make1(f, InstData::Select { cond, args: [vq, vp] }, ty);
             let (s2, v2) = make1(f, InstData::Select { cond, args: [vp, vq] }, ty);
             // x = *(c ? p : q) = c ? *p : *q ; y = *(c ? q : p)

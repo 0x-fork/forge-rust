@@ -115,6 +115,8 @@ struct Emitter<'a> {
     no_pool: bool,
     /// Offset of labels already placed (backward branch targets), or NONE.
     bound: Vec<u32>,
+    /// The last compare emitted in this block, while its flags hold.
+    last_cmp: Option<MInst>,
 }
 
 type R<T> = Result<T, CodegenError>;
@@ -192,6 +194,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             pool_fix: &mut ec.pool_fix,
             no_pool,
             bound: vec![NONE; lc.num_mblock_ids as usize],
+            last_cmp: None,
         };
         let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
         let num_insts = em.num_insts;
@@ -599,11 +602,13 @@ fn emit_body(
         em.bound[mb.id as usize] = em.code.len() as u32;
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         em.copies = [NO_COPY; 64];
+        em.last_cmp = None;
         for i in mb.start..mb.end {
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
             }
             while ek < edits.len() && edits[ek].gap == i {
+                em.last_cmp = None;
                 let e = edits[ek];
                 let vec = e.class == RegClass::Vector;
                 match (e.from, e.to) {
@@ -621,6 +626,19 @@ fn emit_body(
                 ek += 1;
             }
             let mi = lc.insts[i as usize];
+            // A compare identical to the last one, with neither the flags
+            // nor its registers changed since, is redundant (`a < b` then
+            // `a == b` on the same operands, as in tuple comparisons).
+            if is_compare(&mi) {
+                if em.last_cmp == Some(mi) {
+                    continue;
+                }
+                em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
+                em.cp_after(&mi);
+                em.last_cmp = Some(mi);
+                continue;
+            }
+            em.track_flags(&mi);
             // (A copy relation recorded by a 64-bit move never makes a later
             // 128-bit move look redundant: a register holds one value, of
             // one class, until it is redefined, which clears its relations.)
@@ -641,7 +659,77 @@ fn emit_body(
     Ok(())
 }
 
+/// A flag-setting compare with no other effect.
+fn is_compare(mi: &MInst) -> bool {
+    let s = |op: AluOp, rd: Reg| matches!(op, AluOp::Subs | AluOp::Adds | AluOp::Ands) && rd == zr();
+    match *mi {
+        MInst::AluRRR { op, rd, .. }
+        | MInst::AluRRRShift { op, rd, .. }
+        | MInst::AluRRRExt { op, rd, .. }
+        | MInst::AluRRImm12 { op, rd, .. }
+        | MInst::AluRRImmLogic { op, rd, .. } => s(op, rd),
+        MInst::FpuCmp { .. } => true,
+        _ => false,
+    }
+}
+
+/// Instructions that leave the flags alone.
+fn keeps_flags(mi: &MInst) -> bool {
+    let s = |op: AluOp| matches!(op, AluOp::Subs | AluOp::Adds | AluOp::Ands);
+    match *mi {
+        MInst::AluRRR { op, .. }
+        | MInst::AluRRRShift { op, .. }
+        | MInst::AluRRRExt { op, .. }
+        | MInst::AluRRImm12 { op, .. }
+        | MInst::AluRRImmLogic { op, .. } => !s(op),
+        MInst::AluRRRR { .. }
+        | MInst::BitRR { .. }
+        | MInst::Bfm { .. }
+        | MInst::Extr { .. }
+        | MInst::LoadConst { .. }
+        | MInst::Mov { .. }
+        | MInst::CSel { .. }
+        | MInst::Load { .. }
+        | MInst::Store { .. }
+        | MInst::LoadPair { .. }
+        | MInst::StorePair { .. }
+        | MInst::FpuRR { .. }
+        | MInst::FpuRRR { .. }
+        | MInst::FpuCsel { .. }
+        | MInst::FMov { .. }
+        | MInst::VMov { .. }
+        | MInst::FpuLoadConst { .. }
+        | MInst::MovToFpu { .. }
+        | MInst::MovFromFpu { .. }
+        | MInst::IntToFpu { .. }
+        | MInst::FpuToInt { .. } => true,
+        _ => false,
+    }
+}
+
 impl Emitter<'_> {
+    /// Forgets the last compare when `mi` may change the flags or one of
+    /// the compare's registers.
+    fn track_flags(&mut self, mi: &MInst) {
+        let Some(mut c) = self.last_cmp else { return };
+        if !keeps_flags(mi) {
+            self.last_cmp = None;
+            return;
+        }
+        let mut used: smallvec::SmallVec<[PReg; 3]> = smallvec::SmallVec::new();
+        c.visit_operands(self.infos, &mut |r, _| used.push(r.to_preg()));
+        let mut m = *mi;
+        let mut hit = false;
+        m.visit_operands(self.infos, &mut |r, k| {
+            if k != forge_codegen::OperandKind::Use && used.contains(&r.to_preg()) {
+                hit = true;
+            }
+        });
+        if hit {
+            self.last_cmp = None;
+        }
+    }
+
     // ------------------------------------------------- copy propagation
 
     /// Records `d = s`; returns true if `d` already holds `s`'s value (the

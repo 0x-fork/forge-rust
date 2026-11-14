@@ -1226,6 +1226,34 @@ impl<'a> Lower<'a> {
                 _ => {}
             }
         }
+        // A compare in this block with other uses: compare again here rather
+        // than test its 0/1 value (two selects on one condition become
+        // cmp, csel, csel once the repeated compare is dropped at emission).
+        let cv = self.f.resolve(cond);
+        if let Some(d) = self.f.value_inst(cv)
+            && self.c.inst_block[d.index()] == self.c.inst_block[user.index()]
+            && !self.c.fused[d.index()]
+        {
+            match *self.f.inst(d) {
+                InstData::Icmp { cc, args } if self.ty(args[0]).bits() <= 64 => {
+                    for a in args {
+                        let a = self.f.resolve(a);
+                        self.c.uses[a.index()] += 1;
+                    }
+                    self.consume(cond);
+                    return self.emit_icmp(cc, args[0], args[1], None);
+                }
+                InstData::Fcmp { cc, args } => {
+                    for a in args {
+                        let a = self.f.resolve(a);
+                        self.c.uses[a.index()] += 1;
+                    }
+                    self.consume(cond);
+                    return self.emit_fcmp(cc, args[0], args[1]);
+                }
+                _ => {}
+            }
+        }
         let ty = self.ty(cond);
         let r = self.reg(cond);
         match ty.bits() {
