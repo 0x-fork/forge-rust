@@ -931,7 +931,6 @@ impl<'a> Lower<'a> {
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
-        let f = self.f;
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
         let abi = classify(sig, &extra)?;
