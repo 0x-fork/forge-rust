@@ -30,6 +30,7 @@ pub mod instcombine;
 pub mod layout;
 pub mod licm;
 pub mod magic;
+pub mod memcpyopt;
 pub mod slp;
 pub mod sroa;
 pub mod thread;
@@ -79,6 +80,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "cse", run: cse::run },
     Pass { name: "dce", run: dce::run },
     Pass { name: "dse", run: dse::run },
+    Pass { name: "memcpyopt", run: memcpyopt::run },
     Pass { name: "licm", run: licm::run },
     Pass { name: "ifconv", run: ifconv::run },
     Pass { name: "jump_thread", run: thread::run },
@@ -121,7 +123,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O0 => &[],
         OptLevel::O1 => &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"],
         OptLevel::O2 | OptLevel::O3 => {
-            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "eqprop", "dce", "jump_thread", "cfg_simplify", "compact"]
+            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "eqprop", "dce", "jump_thread", "cfg_simplify", "compact"]
         }
     }
 }
@@ -137,6 +139,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "licm",
             "instcombine",
             "cse",
+            "memcpyopt",
             "dse",
             "ifconv",
             "dce",
@@ -158,6 +161,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "sroa",
             "instcombine",
             "cse",
+            "memcpyopt",
             "dse",
             "ifconv",
             "dce",
@@ -168,6 +172,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "sroa",
             "instcombine",
             "cse",
+            "memcpyopt",
             "dse",
             "slp",
             "dce",

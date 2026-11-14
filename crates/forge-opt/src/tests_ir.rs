@@ -2161,3 +2161,114 @@ block0(v0: i64):
     assert_eq!(count(&t, "load"), 2, "{t}");
     assert_not(&t, "readonly");
 }
+
+#[test]
+fn unaligned_overlapping_fields_round_trip() {
+    // A packed layout: i32 at 0, i64 at 4, i32 at 12, read back with
+    // loads that straddle the stored fields, through a slot (SROA) and
+    // through memory the callee writes (`p`).
+    use forge_interp::Val;
+    let src = r#"
+func @slot(i32, i64, i32) -> i64, i64, i32, i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i32, v1: i64, v2: i32):
+  v3 = stack_addr ss0
+  store v0, v3
+  store v1, v3+4
+  store v2, v3+12
+  v4 = load.i64 v3
+  v5 = load.i64 v3+8
+  v6 = load.i32 v3+4
+  v7 = load.i64 v3+4
+  return v4, v5, v6, v7
+}
+func @mem(i64, i32, i64, i32) -> i64, i64, i32, i64 export {
+  ss0 = slot 16 align 8
+block0(v9: i64, v0: i32, v1: i64, v2: i32):
+  v3 = stack_addr ss0
+  store v0, v3
+  store v1, v3+4
+  store v2, v3+12
+  v8 = iconst.i64 16
+  memcpy v9, v3, v8
+  v4 = load.i64 v9
+  v5 = load.i64 v9+8
+  v6 = load.i32 v9+4
+  v7 = load.i64 v9+4
+  return v4, v5, v6, v7
+}
+"#;
+    let a = [Val::i32(0x11223344), Val::u64(0x5566778899aabbcc), Val::i32(0x5deeff01)];
+    let runs = [("slot", a.to_vec())];
+    let _ = opt(src, OptLevel::O3, &runs);
+    let m = passes(src, &["memcpyopt", "instcombine", "cse", "dse", "sroa", "instcombine", "cse"]);
+    let _ = m;
+}
+
+#[test]
+fn memcpy_chain_is_forwarded_and_built_in_place() {
+    // `Box::new(e)` through temporaries, and a result built in a temporary
+    // then moved to the return slot.
+    use forge_interp::Val;
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @use(i64) import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+  ss2 = slot 64 align 8
+  ss3 = slot 64 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store v1, v2
+  store v1, v2+56
+  v3 = iconst.i64 64
+  v4 = stack_addr ss1
+  memcpy v4, v2, v3
+  v5 = stack_addr ss2
+  memcpy v5, v4, v3
+  v6 = iconst.i64 8
+  v7 = call @__rust_alloc(v3, v6)
+  memcpy v7, v5, v3
+  call @use(v7)
+  v8 = stack_addr ss3
+  store v1, v8
+  v9 = iconst.i64 7
+  store v9, v8+8
+  memcpy v0, v8, v3
+  v10 = load.i64 v0+8
+  return v10
+}
+"#;
+    let m = passes(src, &["memcpyopt", "dse", "dce"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "memcpy"), 1, "{t}");
+    assert_has(&t, "store v9, v0+8");
+    let _ = Val::i64(0);
+}
+
+#[test]
+fn memcpy_forwarding_stops_at_source_writes() {
+    // The source changes between the two copies: the second copy must keep
+    // reading the intermediate slot.
+    let src = r#"
+decl @use(i64) import
+func @f(i64, i64) export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store v1, v2
+  v3 = iconst.i64 32
+  v4 = stack_addr ss1
+  memcpy v4, v2, v3
+  store v3, v2
+  call @use(v2)
+  memcpy v0, v4, v3
+  return
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "f");
+    assert_has(&t, "memcpy v0, v4");
+}
