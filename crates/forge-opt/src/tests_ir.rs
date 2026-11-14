@@ -4619,10 +4619,12 @@ block2:
 "#;
     let m = attr_passes(src, &["cse", "dce"]);
     let t = text(&m, "f");
-    // ss0 is not written on the way to block2; ss1 is.
+    // ss0 is not written on the way to block2; ss1 is, in block1, which
+    // reloads it for block2 (a block param).
     assert_eq!(count(&t, "load"), 3, "{t}");
     assert_not(&t, "v6 = load");
-    assert_has(&t, "v7 = load");
+    assert_not(&t, "v7 = load");
+    assert_has(&t, "brif v1, block1, block2(v5)");
     let p = Val::i64(0x3_0000_0100);
     let runs = [("f", vec![p, Val::i64(5)]), ("f", vec![p, Val::i64(0)])];
     check_runs(src, &m, &runs);
@@ -5428,4 +5430,211 @@ block2:
             assert!(s.no_write && s.arg_readonly(0), "{s:?}");
         }
     }
+}
+
+/// [`attr_passes`] with entry params `noalias` of `func` marked `noalias`.
+fn noalias_passes(src: &str, func: &str, noalias: &[u32], list: &[&str]) -> Module {
+    let mut m = parse(src);
+    let id = m.decls.func_by_name(func).unwrap();
+    m.bodies[id.index()].as_mut().unwrap().noalias_args = noalias.to_vec();
+    let decls = m.decls.clone();
+    let table = crate::fnattr::solve_module(&m.bodies, &decls).unwrap();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }) };
+    for b in m.bodies.iter_mut().flatten() {
+        for p in list {
+            run_pass(p, b, &cx);
+            forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("{p}: {e}\n{b}"));
+        }
+    }
+    m
+}
+
+/// Two `Vec::push`es through `v0: &mut Vec` (cap, ptr, len), the buffer
+/// pointer read from the vector each time, `grow` on the cold side.
+const TWO_PUSHES: &str = r#"
+func @grow(i64) local noinline {
+block0(v0: i64):
+  v1 = load.i64 v0
+  v2 = iconst.i64 4
+  v3 = iadd v1, v2
+  store v3, v0
+  return
+}
+func @keep(i64, i64) local noinline {
+block0(v0: i64, v1: i64):
+  store v0, v1
+  return
+}
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  store v1, v0+8
+  KEEP
+  v3 = load.i64 v0+16
+  v4 = load.i64 v0
+  v5 = icmp eq v3, v4
+  brif v5, block1, block2
+block1:
+  call @grow(v0)
+  jump block2
+block2:
+  v6 = load.i64 v0+16
+  v7 = load.i64 v0+8
+  v8 = iadd v7, v6
+  store.i8 v2, v8
+  v9 = load.i64 v0+16
+  v10 = iconst.i64 1
+  v11 = iadd v9, v10
+  store v11, v0+16
+  v12 = load.i64 v0+16
+  v13 = load.i64 v0
+  v14 = icmp eq v12, v13
+  brif v14, block3, block4
+block3:
+  call @grow(v0)
+  jump block4
+block4:
+  v15 = load.i64 v0+16
+  v16 = load.i64 v0+8
+  v17 = iadd v16, v15
+  store.i8 v2, v17
+  v18 = load.i64 v0+16
+  v19 = iadd v18, v10
+  store v19, v0+16
+  v20 = load.i64 v0+16
+  return v20
+}
+"#;
+
+#[test]
+fn vec_len_stays_in_a_value_across_pushes_through_a_noalias_vec() {
+    let src = TWO_PUSHES.replace("  KEEP\n", "");
+    let m = noalias_passes(&src, "f", &[0], &["cse", "dce"]);
+    let t = text(&m, "f");
+    // The byte stores go through a pointer read from memory, which is not
+    // based on the `noalias` v0: `len` is not reloaded after them, and the
+    // one stored is the one the next push uses. Only the cold blocks
+    // reload it (for a block param of the merge).
+    for gone in ["v6 = load", "v9 = load", "v12 = load", "v15 = load", "v18 = load", "v20 = load"] {
+        assert_not(&t, gone);
+    }
+    let cold = |n: &str| t.split(&format!("{n}:")).nth(1).unwrap().split("block").next().unwrap().to_string();
+    assert_has(&cold("block1"), "load.i64 v0+16");
+    assert_has(&cold("block3"), "load.i64 v0+16");
+    let p = 0x3_0000_0100i64;
+    let runs = [("f", vec![Val::i64(p), Val::i64(p + 0x40), Val::i64(0x61)])];
+    check_runs(&src, &m, &runs);
+
+    // Without `noalias`, the byte stores may write the vector itself; the
+    // load at the merge still becomes a block param.
+    let m = noalias_passes(&src, "f", &[], &["cse", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "v6 = load");
+    assert_has(&t, "v9 = load");
+    assert_has(&t, "v18 = load");
+    check_runs(&src, &m, &runs);
+
+    // A function that keeps a copy of v0 may reach the vector through
+    // any pointer it reads back.
+    let src = TWO_PUSHES.replace("KEEP", "call @keep(v0, v1)");
+    let m = noalias_passes(&src, "f", &[0], &["cse", "dce"]);
+    let t = text(&m, "f");
+    assert_has(&t, "v9 = load");
+    assert_has(&t, "v18 = load");
+}
+
+#[test]
+fn calls_not_given_a_noalias_param_leave_its_memory() {
+    let src = r#"
+func @other(i64) local noinline {
+block0(v0: i64):
+  v1 = iconst.i64 7
+  store v1, v0
+  return
+}
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 v0
+  call @other(v1)
+  v3 = load.i64 v0
+  v4 = iconst.i64 9
+  store v4, v0+8
+  brif v2, block1, block2
+block1:
+  call @other(v1)
+  jump block2
+block2:
+  v5 = load.i64 v0
+  v6 = load.i64 v0+8
+  call @other(v0)
+  v7 = load.i64 v0
+  v8 = iadd v2, v3
+  v9 = iadd v5, v6
+  v10 = iadd v8, v9
+  v11 = iadd v10, v7
+  return v11
+}
+"#;
+    let m = noalias_passes(src, "f", &[0], &["cse", "dce"]);
+    let t = text(&m, "f");
+    // `other(v1)` has no pointer based on v0, in block0 or on the way to
+    // block2; `other(v0)` does.
+    assert_eq!(count(&t, "load"), 2, "{t}");
+    assert_has(&t, "v2 = load");
+    assert_has(&t, "v7 = load");
+    assert_not(&t, "block2(");
+    let p = 0x3_0000_0100i64;
+    let runs = [("f", vec![Val::i64(p), Val::i64(p + 0x40)])];
+    check_runs(src, &m, &runs);
+    // Not `noalias`: every call may write it.
+    let m = noalias_passes(src, "f", &[], &["cse", "dce"]);
+    assert_eq!(count(&text(&m, "f"), "load"), 5, "{}", text(&m, "f"));
+    check_runs(src, &m, &runs);
+}
+
+#[test]
+fn a_block_param_fed_the_location_on_every_edge_is_its_value() {
+    // `len` kept in a variable around the cold call and around a loop: the
+    // param is what the memory holds, so the loads of it go.
+    let src = r#"
+func @grow(i64) local noinline {
+block0(v0: i64):
+  v1 = load.i64 v0
+  v2 = iconst.i64 4
+  v3 = iadd v1, v2
+  store v3, v0
+  return
+}
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 v0+16
+  brif v1, block1, block2(v2)
+block1:
+  call @grow(v0)
+  v3 = load.i64 v0+16
+  jump block2(v3)
+block2(v4: i64):
+  v5 = load.i64 v0+16
+  v6 = iadd v4, v5
+  jump block3(v5, v1)
+block3(v7: i64, v8: i64):
+  v9 = load.i64 v0+16
+  v10 = iconst.i64 1
+  v11 = iadd v9, v10
+  store v11, v0+16
+  v12 = isub v8, v10
+  brif v12, block3(v11, v12), block4
+block4:
+  v13 = load.i64 v0+16
+  v14 = iadd v13, v6
+  return v14
+}
+"#;
+    let m = attr_passes(src, &["cse", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "v5 = load");
+    assert_not(&t, "v9 = load");
+    assert_not(&t, "v13 = load");
+    let p = 0x3_0000_0100i64;
+    let runs = [("f", vec![Val::i64(p), Val::i64(3)]), ("f", vec![Val::i64(p), Val::i64(1)])];
+    check_runs(src, &m, &runs);
 }

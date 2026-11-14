@@ -19,7 +19,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
-use crate::alias::{AliasInfo, Base, Loc, decompose};
+use crate::alias::{AliasInfo, Base, Loc, decompose, loc};
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -373,6 +373,9 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                         } else {
                             mem.extend(pmem.iter().filter(|m| m.readonly));
                         }
+                        if !inherit && let Some(alias) = &alias {
+                            changed |= merge_loads(f, cx, alias, &cfg, &dt, b, p, pmem, &mut mem, &clobbers, &mut clean);
+                        }
                     }
                 }
             }
@@ -393,6 +396,290 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     }
     // Every use was visited after its definition (dominator pre-order) and
     // resolved, so no aliased operands remain.
+    changed
+}
+
+/// What a predecessor of a merge does to memory, taken alone: the facts
+/// its own instructions establish (as [`process_block`] would from no
+/// fact), and what may undo a fact that held on entry.
+struct PredMem {
+    block: Block,
+    /// Every fact of the merge's dominator holds at the end.
+    clean: bool,
+    /// The only way in is from the merge's dominator.
+    below_dom: bool,
+    /// An instruction that may write anything (or too many to look at).
+    opaque: bool,
+    facts: SmallVec<[MemFact; 8]>,
+    writes: SmallVec<[Loc; 8]>,
+    calls: SmallVec<[Inst; 2]>,
+}
+
+impl PredMem {
+    fn scan(f: &Function, cx: &PassCtx, alias: &AliasInfo, block: Block, below_dom: bool) -> PredMem {
+        let mut pm = PredMem { block, clean: false, below_dom, opaque: false, facts: SmallVec::new(), writes: SmallVec::new(), calls: SmallVec::new() };
+        let insts = f.block_insts(block);
+        if insts.len() > 64 {
+            pm.opaque = true;
+            return pm;
+        }
+        for &i in insts {
+            match *f.inst(i) {
+                InstData::Load { ty, flags, addr, offset } => {
+                    let (base, off) = decompose(f, addr, offset as i64);
+                    let l = Loc { base, off, size: ty.bytes() as u64 };
+                    if base != Base::Unknown && !flags.contains(MemFlags::VOLATILE) && !pm.facts.iter().any(|m| m.loc == l) && pm.facts.len() < 8 {
+                        pm.facts.push(MemFact { loc: l, val: f.first_result(i), readonly: false });
+                    }
+                }
+                InstData::Store { flags, value, addr, offset } => {
+                    let (base, off) = decompose(f, addr, offset as i64);
+                    let l = Loc { base, off, size: f.value_type(value).bytes() as u64 };
+                    pm.facts.retain(|m| !alias.may_alias(&m.loc, &l));
+                    if pm.writes.len() == 8 {
+                        pm.opaque = true;
+                    } else {
+                        pm.writes.push(l);
+                    }
+                    if !flags.contains(MemFlags::VOLATILE) && base != Base::Unknown && pm.facts.len() < 8 {
+                        pm.facts.push(MemFact { loc: l, val: f.resolve(value), readonly: false });
+                    }
+                }
+                InstData::MemOp { args: [dst, _, len], .. } => {
+                    let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
+                    let (base, off) = decompose(f, dst, 0);
+                    let l = Loc { base, off, size };
+                    pm.facts.retain(|m| !alias.may_alias(&m.loc, &l));
+                    if pm.writes.len() == 8 {
+                        pm.opaque = true;
+                    } else {
+                        pm.writes.push(l);
+                    }
+                }
+                InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() && pm.calls.len() < 2 => {
+                    pm.facts.retain(|m| !alias.call_may_write(f, cx, i, &m.loc));
+                    pm.calls.push(i);
+                }
+                InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {}
+                ref d if d.is_pure() => {}
+                _ => {
+                    pm.facts.clear();
+                    pm.opaque = true;
+                }
+            }
+        }
+        pm
+    }
+
+    /// The value of `m.loc` at the end of the block, given that `m` holds
+    /// at the end of the merge's dominator.
+    fn value(&self, f: &Function, cx: &PassCtx, alias: &AliasInfo, m: &MemFact) -> Option<Value> {
+        if self.clean {
+            return Some(m.val);
+        }
+        let kept = self.below_dom
+            && !self.opaque
+            && !self.writes.iter().any(|w| alias.may_alias(w, &m.loc))
+            && !self.calls.iter().any(|&c| alias.call_may_write(f, cx, c, &m.loc));
+        if kept {
+            return Some(m.val);
+        }
+        let fa = self.facts.iter().find(|fa| fa.loc == m.loc)?;
+        (f.value_type(fa.val) == f.value_type(m.val)).then_some(fa.val)
+    }
+}
+
+/// Memory facts at a merge. `b` has several predecessors and something
+/// between its immediate dominator `d` and `b` may write memory, so the
+/// facts `pmem` of the end of `d` do not all hold in `b`. Each of them is
+/// looked at on its own: the location has a known value at the end of a
+/// predecessor if the fact still holds there (nothing on the way from `d`
+/// writes memory, or the predecessor is a block below `d` that does not
+/// write this location), or if the predecessor itself loads or stores it
+/// last. Then:
+/// * the same value everywhere: the fact holds in `b`;
+/// * a block param of `b` that is fed exactly those values: the param is
+///   the location's value (`len` kept in a variable around a cold
+///   `reserve`, or around a loop);
+/// * otherwise, if `b` starts by loading the location, a new block param
+///   gets the values, and a predecessor without one that only jumps to `b`
+///   reloads the location at its end (partial redundancy elimination). The
+///   typical one is the cold call of a conditional `reserve`: the `len` of
+///   a `Vec` then stays in a register from one `push` to the next instead
+///   of going through memory each time.
+#[allow(clippy::too_many_arguments)]
+fn merge_loads(
+    f: &mut Function,
+    cx: &PassCtx,
+    alias: &AliasInfo,
+    cfg: &forge_ir::analysis::Cfg,
+    dt: &DomTree,
+    b: Block,
+    d: Block,
+    pmem: &[MemFact],
+    mem: &mut Vec<MemFact>,
+    clobbers: &[bool],
+    clean: &mut [u8],
+) -> bool {
+    const MAX_NEW: usize = 4;
+    let preds = cfg.preds(b);
+    if preds.len() < 2 || preds.len() > 6 || !pmem.iter().any(|m| !m.readonly) {
+        return false;
+    }
+    let mut pms: SmallVec<[PredMem; 4]> = SmallVec::new();
+    for &p in preds {
+        if pms.iter().any(|x| x.block == p) {
+            continue;
+        }
+        if !dt.is_reachable(p) || f.terminator(p).is_none() {
+            return false;
+        }
+        let mut q = p;
+        let mut ok = true;
+        let mut steps = 0;
+        while q != d {
+            steps += 1;
+            if steps > 64 || clobbers[q.index()] || !region_clean(cfg, dt, q, clobbers, clean, 0) {
+                ok = false;
+                break;
+            }
+            match dt.idom(q) {
+                Some(i) => q = i,
+                None => return false,
+            }
+        }
+        if ok {
+            pms.push(PredMem { block: p, clean: true, below_dom: false, opaque: false, facts: SmallVec::new(), writes: SmallVec::new(), calls: SmallVec::new() });
+        } else {
+            pms.push(PredMem::scan(f, cx, alias, p, cfg.preds(p) == [d]));
+        }
+    }
+    // Edges into `b`: (index in `pms`, terminator, edge).
+    let mut edges: SmallVec<[(usize, Inst, usize); 6]> = SmallVec::new();
+    // New params need edges that can take an argument, and no back edge
+    // (the value would be carried around the loop for a load per turn).
+    let mut can_add = true;
+    for (k, pm) in pms.iter().enumerate() {
+        let t = f.terminator(pm.block).unwrap();
+        can_add &= matches!(*f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. });
+        for e in 0..num_edges(f, t) {
+            if edge(f, t, e).block == b {
+                edges.push((k, t, e));
+            }
+        }
+    }
+    // What the start of `b` loads before anything that may write it or may
+    // not return (found when first asked).
+    let mut wanted: Option<SmallVec<[(Loc, MemFlags); 4]>> = None;
+    let find_wanted = |f: &Function| {
+        let mut w: SmallVec<[(Loc, MemFlags); 4]> = SmallVec::new();
+        let mut stores: SmallVec<[Loc; 4]> = SmallVec::new();
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Load { ty, flags, addr, offset } => {
+                    let (base, off) = decompose(f, addr, offset as i64);
+                    let l = Loc { base, off, size: ty.bytes() as u64 };
+                    if !flags.contains(MemFlags::VOLATILE)
+                        && matches!(base, Base::Val(_) | Base::Slot(_))
+                        && i32::try_from(off).is_ok()
+                        && !stores.iter().any(|s| alias.may_alias(s, &l))
+                        && !w.iter().any(|x| x.0 == l)
+                    {
+                        if w.len() == 4 {
+                            break;
+                        }
+                        w.push((l, flags));
+                    }
+                }
+                InstData::Store { value, addr, offset, .. } => {
+                    if stores.len() == 4 {
+                        break;
+                    }
+                    stores.push(loc(f, addr, offset as i64, f.value_type(value).bytes() as u64));
+                }
+                InstData::MemOp { args: [dst, _, len], .. } => {
+                    if stores.len() == 4 {
+                        break;
+                    }
+                    stores.push(loc(f, dst, 0, iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64)));
+                }
+                ref d if d.is_pure() => {}
+                _ => break,
+            }
+        }
+        w
+    };
+    let mut changed = false;
+    let mut added = 0;
+    let mut vals: SmallVec<[Option<Value>; 4]> = SmallVec::new();
+    for m in pmem {
+        if m.readonly || mem.iter().any(|k| k.loc == m.loc) {
+            continue;
+        }
+        vals.clear();
+        vals.extend(pms.iter().map(|pm| pm.value(f, cx, alias, m).map(|v| f.resolve(v))));
+        let known = vals.iter().filter(|v| v.is_some()).count();
+        if known == 0 {
+            continue;
+        }
+        if known == vals.len() {
+            let v0 = vals[0].unwrap();
+            if vals.iter().all(|v| *v == Some(v0)) {
+                push_fact(mem, MemFact { loc: m.loc, val: v0, readonly: false });
+                continue;
+            }
+            let ty = f.value_type(m.val);
+            let param = f.block_params(b).iter().enumerate().find_map(|(k, &pv)| {
+                (f.value_type(pv) == ty
+                    && edges.iter().all(|&(pi, t, e)| f.list(edge(f, t, e).args).get(k).is_some_and(|&a| Some(f.resolve(a)) == vals[pi])))
+                .then_some(pv)
+            });
+            if let Some(pv) = param {
+                push_fact(mem, MemFact { loc: m.loc, val: pv, readonly: false });
+                continue;
+            }
+        }
+        if !can_add || added == MAX_NEW {
+            continue;
+        }
+        // A predecessor without a value gets a reload.
+        if pms.iter().zip(&vals).any(|(pm, v)| v.is_none() && (dt.dominates(b, pm.block) || !matches!(f.inst(f.terminator(pm.block).unwrap()), InstData::Jump { .. }))) {
+            continue;
+        }
+        let w = wanted.get_or_insert_with(|| find_wanted(f));
+        let Some(&(_, flags)) = w.iter().find(|x| x.0 == m.loc) else { continue };
+        let ty = f.value_type(m.val);
+        if ty.bytes() as u64 != m.loc.size {
+            continue;
+        }
+        let pv = f.append_block_param(b, ty);
+        for (k, pm) in pms.iter().enumerate() {
+            if vals[k].is_some() {
+                continue;
+            }
+            let p = pm.block;
+            let addr = match m.loc.base {
+                Base::Val(v) => v,
+                Base::Slot(slot) => {
+                    let (i, v) = make1(f, InstData::StackAddr { slot, offset: 0 }, Type::PTR);
+                    let insts = &mut f.blocks[p.index()].insts;
+                    insts.insert(insts.len() - 1, i);
+                    v
+                }
+                _ => unreachable!(),
+            };
+            let (li, lv) = make1(f, InstData::Load { ty, flags, addr, offset: m.loc.off as i32 }, ty);
+            let insts = &mut f.blocks[p.index()].insts;
+            insts.insert(insts.len() - 1, li);
+            vals[k] = Some(lv);
+        }
+        for &(pi, t, e) in &edges {
+            append_edge_args(f, t, e, &[vals[pi].unwrap()]);
+        }
+        push_fact(mem, MemFact { loc: m.loc, val: pv, readonly: false });
+        added += 1;
+        changed = true;
+    }
     changed
 }
 

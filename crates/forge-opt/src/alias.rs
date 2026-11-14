@@ -183,6 +183,118 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
     root
 }
 
+/// What the `noalias` entry params (the first 32 of `f.noalias_args`, one
+/// bit each) flow into.
+///
+/// Returns, per value, the params it may be computed from (any instruction
+/// but a memory read, a call or a compare carries its operands over), and
+/// the params this function may keep a copy of: a value computed from one is
+/// stored, or handed to a call that may keep it. A param that is not kept
+/// is only ever named by the values that carry its bit, so an address
+/// without the bit is not based on it: by `noalias`, the two do not reach
+/// the same memory while one of them writes it.
+fn noalias_taint(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Vec<u32>, u32) {
+    let Some(&entry) = rpo.first() else { return (Vec::new(), u32::MAX) };
+    let params = f.block_params(entry);
+    let mut taint = vec![0u32; f.values.len()];
+    let mut any = false;
+    for (k, &i) in f.noalias_args.iter().enumerate().take(32) {
+        if let Some(&p) = params.get(i as usize) {
+            taint[p.index()] |= 1 << k;
+            any = true;
+        }
+    }
+    if !any {
+        return (Vec::new(), u32::MAX);
+    }
+    let mut seen = vec![false; f.blocks.len()];
+    let mut captured = 0u32;
+    for round in 0.. {
+        if round == 8 {
+            return (Vec::new(), u32::MAX);
+        }
+        let mut again = false;
+        captured = 0;
+        seen.iter_mut().for_each(|s| *s = false);
+        for &b in rpo {
+            seen[b.index()] = true;
+            for &i in f.block_insts(b) {
+                let t = |v: Value| taint[f.resolve(v).index()];
+                match *f.inst(i) {
+                    InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::Icmp { .. } | InstData::Fcmp { .. } => {}
+                    InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => captured |= t(value),
+                    InstData::AtomicCas { expected, replacement, .. } => captured |= t(expected) | t(replacement),
+                    InstData::MemOp { kind, args: [_, src, len] } => {
+                        captured |= t(len);
+                        if kind == MemOpKind::Set {
+                            captured |= t(src);
+                        }
+                    }
+                    InstData::Call { callee, args } => {
+                        // Nothing of this function runs after a call that
+                        // does not return.
+                        let noreturn = cx.is_some_and(|c| c.decls.func(callee).noreturn);
+                        if !noreturn {
+                            let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
+                            for (j, &a) in f.list(args).iter().enumerate() {
+                                if !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                    captured |= t(a);
+                                }
+                            }
+                        }
+                    }
+                    InstData::CallIndirect { sig, callee, args } => {
+                        let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                        captured |= t(callee);
+                        for (j, &a) in f.list(args).iter().enumerate() {
+                            if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                                captured |= t(a);
+                            }
+                        }
+                    }
+                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                        for e in 0..crate::util::num_edges(f, i) {
+                            let bc = crate::util::edge(f, i, e);
+                            let ps = f.block_params(bc.block);
+                            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                                let ta = taint[f.resolve(a).index()];
+                                let Some(&pv) = ps.get(k) else { continue };
+                                if ta & !taint[pv.index()] != 0 {
+                                    taint[pv.index()] |= ta;
+                                    // The uses of the param were already
+                                    // looked at: once more.
+                                    again |= seen[bc.block.index()];
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if f.num_results(i) == 0 {
+                            // Any other consumer (a return aside: nothing
+                            // runs after it) is taken to keep the value.
+                            if !matches!(*f.inst(i), InstData::Return { .. }) {
+                                f.for_each_arg(i, |v| captured |= taint[f.resolve(v).index()]);
+                            }
+                            continue;
+                        }
+                        let mut ta = 0;
+                        f.for_each_arg(i, |v| ta |= taint[f.resolve(v).index()]);
+                        if ta != 0 {
+                            for r in f.inst_results(i) {
+                                taint[r.index()] |= ta;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !again {
+            break;
+        }
+    }
+    (taint, captured)
+}
+
 /// Per-function alias facts.
 pub struct AliasInfo {
     /// Slots whose address escapes: it is used as something else than the
@@ -198,6 +310,13 @@ pub struct AliasInfo {
     pub slot_of: Vec<StackSlot>,
     /// `noalias` param root of each value (see `noalias_roots`).
     root: Vec<u32>,
+    /// Per value, the `noalias` params it may be computed from, and the
+    /// params the function may keep (see `noalias_taint`); the bit of a
+    /// param is its position in `noalias_args`.
+    taint: Vec<u32>,
+    kept: u32,
+    /// Bit of each `noalias` param in `taint`, by param index.
+    root_bit: Vec<(u32, u32)>,
     /// Results of allocation calls ([`crate::fnattr::Summary::ret_fresh`]),
     /// sorted, with their definition number and block.
     fresh: Vec<(Value, u32, Block)>,
@@ -330,7 +449,9 @@ impl AliasInfo {
             }
         }
         let root = noalias_roots(f, rpo);
-        AliasInfo { escaped, captured, slot_of, root, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID) }
+        let (taint, kept) = if f.noalias_args.is_empty() { (Vec::new(), u32::MAX) } else { noalias_taint(f, rpo, cx) };
+        let root_bit = if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
+        AliasInfo { escaped, captured, slot_of, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID) }
     }
 
     /// A base that only this function can access (non-escaping slot).
@@ -344,7 +465,7 @@ impl AliasInfo {
         match (a.base, b.base) {
             (Unknown, _) | (_, Unknown) => true,
             (Slot(x), Slot(y)) => x == y && a.overlaps(b),
-            (Slot(s), Val(v)) | (Val(v), Slot(s)) => self.captured.contains(s.index()) && self.fresh_of(v).is_none(),
+            (Slot(s), Val(v)) | (Val(v), Slot(s)) => self.captured.contains(s.index()) && self.fresh_of(v).is_none() && self.private_root(v) == 0,
             (Slot(_), _) | (_, Slot(_)) => false,
             (Sym(x), Sym(y)) => x == y && a.overlaps(b),
             (Tls(x), Tls(y)) => x == y && a.overlaps(b),
@@ -352,13 +473,18 @@ impl AliasInfo {
                 if x != y {
                     // Derived from two different noalias params: disjoint.
                     let (rx, ry) = (self.root_of(x), self.root_of(y));
-                    !(rx < ROOT_MIXED && ry < ROOT_MIXED && rx != ry) && !self.fresh_apart(x, y) && !self.fresh_apart(y, x)
+                    !(rx < ROOT_MIXED && ry < ROOT_MIXED && rx != ry)
+                        && !self.fresh_apart(x, y)
+                        && !self.fresh_apart(y, x)
+                        && !self.root_apart(x, y)
+                        && !self.root_apart(y, x)
                 } else {
                     a.overlaps(b)
                 }
             }
-            // A new allocation is no global or thread-local.
-            (Val(v), _) | (_, Val(v)) => self.fresh_of(v).is_none(),
+            // A new allocation is no global or thread-local, and neither is
+            // what a `noalias` param that is not kept points to.
+            (Val(v), _) | (_, Val(v)) => self.fresh_of(v).is_none() && self.private_root(v) == 0,
             _ => true,
         }
     }
@@ -386,6 +512,32 @@ impl AliasInfo {
             Some(&(ny, by)) => ny != 0 && ny < nx && (by == self.entry || by == bx),
             None => false,
         }
+    }
+
+    /// The bit of the `noalias` param `v` is derived from by pointer
+    /// arithmetic, if the function keeps no copy of that param: only
+    /// values that carry the bit are based on it. 0 otherwise.
+    #[inline]
+    fn private_root(&self, v: Value) -> u32 {
+        if self.taint.is_empty() {
+            return 0;
+        }
+        let r = self.root_of(v);
+        if r >= ROOT_MIXED {
+            return 0;
+        }
+        match self.root_bit.iter().find(|x| x.0 == r) {
+            Some(&(_, bit)) if self.kept & bit == 0 => bit,
+            _ => 0,
+        }
+    }
+
+    /// `x` is based on a `noalias` param the function keeps no copy of,
+    /// and `y` is not computed from that param.
+    #[inline]
+    fn root_apart(&self, x: Value, y: Value) -> bool {
+        let bit = self.private_root(x);
+        bit != 0 && self.taint.get(y.index()).is_some_and(|&t| t & bit == 0)
     }
 
     #[inline]
@@ -432,12 +584,27 @@ impl AliasInfo {
         }
     }
 
+    /// `v` is based on a `noalias` param the function keeps no copy of,
+    /// and `call` is given nothing computed from that param: the callee has
+    /// no pointer based on it, so (by `noalias`) it does not touch the
+    /// memory this function reaches through `v`.
+    fn call_blind_to(&self, f: &Function, call: Inst, v: Value) -> bool {
+        let bit = self.private_root(v);
+        if bit == 0 {
+            return false;
+        }
+        let mut blind = true;
+        f.for_each_arg(call, |a| blind &= self.taint.get(f.resolve(a).index()).is_some_and(|&t| t & bit == 0));
+        blind
+    }
+
     /// Can the call instruction `call` write `l`, if it returns?
     pub fn call_may_write(&self, f: &Function, cx: &crate::PassCtx, call: Inst, l: &Loc) -> bool {
         let no_write = || matches!(*f.inst(call), InstData::Call { callee, .. } if crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.no_write));
         match l.base {
             Base::Slot(s) if !self.escaped.contains(s.index()) => false,
             Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, true),
+            Base::Val(v) if self.call_blind_to(f, call, v) => false,
             _ => !no_write(),
         }
     }
@@ -447,6 +614,7 @@ impl AliasInfo {
         match l.base {
             Base::Slot(s) if !self.escaped.contains(s.index()) => false,
             Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, false),
+            Base::Val(v) => !self.call_blind_to(f, call, v),
             _ => true,
         }
     }
