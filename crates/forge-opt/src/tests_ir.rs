@@ -3690,3 +3690,237 @@ block5:
     check_runs(src, &m, &runs);
     opt(src, OptLevel::O3, &runs);
 }
+
+/// syn's `peek_punct(cursor, "^=")`: the string iterator's `next()` returns
+/// an `Option<&u8>` (block2's first param: the pointer or 0), the entry is
+/// read at the cursor, and `rest` comes from a walk over skipped entries.
+const PEEK_PUNCT: &str = r#"
+data @tok local rodata align 1 = "^="
+data @ents local rodata align 1 = "\05^\05\05=\00^=\00\05\05^\00\00\00"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = symbol_addr @tok
+  v2 = symbol_addr @tok+2
+  v3 = iconst.i64 0
+  v30 = symbol_addr @ents
+  v31 = iadd v30, v0
+  jump block1(v1, v3, v31)
+block1(v4: i64, v5: i64, v20: i64):
+  v6 = nonnull.i64 v4
+  v7 = icmp eq v6, v2
+  brif v7, block2(v3, v4), block3
+block3:
+  v8 = iconst.i64 1
+  v9 = iadd v6, v8
+  jump block2(v6, v9)
+block2(v10: i64, v11: i64):
+  brif v10, block4, block7
+block4:
+  v12 = load.i8 notrap v10
+  v13 = load.i8 notrap v20
+  v15 = iconst.i64 1
+  v40 = iadd v20, v15
+  jump block9(v40)
+block9(v41: i64):
+  v42 = load.i8 notrap v41
+  v43 = iconst.i8 5
+  v44 = icmp eq v42, v43
+  brif v44, block10, block11
+block10:
+  v45 = iadd v41, v15
+  jump block9(v45)
+block11:
+  v14 = icmp ne v12, v13
+  brif v14, block7, block5
+block5:
+  v16 = icmp eq v5, v15
+  brif v16, block6, block8
+block8:
+  v17 = iadd v5, v15
+  jump block1(v11, v17, v41)
+block6:
+  return v15
+block7:
+  return v3
+}
+"#;
+
+#[test]
+fn peel_follows_the_iterator_option_and_drops_the_last_walk() {
+    use forge_interp::Val;
+    let m = passes(PEEK_PUNCT, &["peel", "dce"]);
+    let t = text(&m, "f");
+    // The string is gone: both characters were decoded at compile time.
+    assert_not(&t, "@tok");
+    // Entry and walk of the first character, entry of the second: the walk
+    // after the last character computed a `rest` nobody reads.
+    assert_eq!(count(&t, "load"), 3, "{t}");
+    let runs: Vec<(&str, Vec<Val>)> = [1, 4, 6, 11].iter().map(|&k| ("f", vec![Val::u64(k)])).collect();
+    check_runs(PEEK_PUNCT, &m, &runs);
+}
+
+#[test]
+fn trunc_of_a_value_assembled_from_halves_reads_the_low_half() {
+    use forge_interp::Val;
+    // An SROA'd `(u32, u32)` slot: `lo | hi << 32`, then the `None` niche
+    // written over the low half only.
+    let src = r#"
+func @f(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = uext.i64 v0
+  v3 = uext.i64 v1
+  v4 = iconst.i64 32
+  v5 = ishl v3, v4
+  v6 = bor v2, v5
+  v7 = trunc.i32 v6
+  return v7
+}
+func @g(i64) -> i32 export {
+block0(v0: i64):
+  v1 = iconst.i64 -4294967296
+  v2 = band v0, v1
+  v3 = iconst.i64 4294967295
+  v4 = bor v3, v2
+  v5 = trunc.i32 v4
+  return v5
+}
+func @h(i32, i32) -> i16 export {
+block0(v0: i32, v1: i32):
+  v2 = uext.i64 v0
+  v3 = uext.i64 v1
+  v4 = iconst.i64 8
+  v5 = ishl v3, v4
+  v6 = bor v2, v5
+  v7 = trunc.i16 v6
+  return v7
+}
+"#;
+    let m = passes(src, &["instcombine", "dce"]);
+    assert_has(&text(&m, "f"), "return v0");
+    assert_has(&text(&m, "g"), "iconst.i32 4294967295");
+    assert_not(&text(&m, "g"), "band");
+    // A shift by less than the kept width mixes the halves.
+    assert_has(&text(&m, "h"), "ishl");
+    let runs = vec![
+        ("f", vec![Val::i32(0x1234_5678), Val::i32(-7)]),
+        ("g", vec![Val::u64(0x1122_3344_5566_7788)]),
+        ("h", vec![Val::i32(0x1234_5678), Val::i32(0x0bad_cafe)]),
+    ];
+    check_runs(src, &m, &runs);
+}
+
+/// `Option<(Punct, Cursor)>` as an i64 block param: `ch | span << 32` or the
+/// niche 0xFFFF_FFFF over the low half, then `ch != NONE`, `ch == '='`.
+const NICHE_PARAM: &str = r#"
+func @f(i32, i32, i64, i8) -> i8 export {
+block0(v0: i32, v1: i32, v2: i64, v3: i8):
+  brif v3, block1, block2
+block1:
+  v4 = iconst.i32 39
+  v5 = icmp eq v0, v4
+  brif v5, block7, block5
+block5:
+  v6 = uext.i64 v0
+  v7 = uext.i64 v1
+  v8 = iconst.i64 32
+  v9 = ishl v7, v8
+  v10 = bor v6, v9
+  jump block3(v10)
+block2:
+  v11 = iconst.i64 -4294967296
+  v12 = band v2, v11
+  v13 = iconst.i64 4294967295
+  v14 = bor v13, v12
+  jump block3(v14)
+block3(v15: i64):
+  v16 = trunc.i32 v15
+  v17 = iconst.i32 4294967295
+  v18 = icmp ne v16, v17
+  brif v18, block4, block7
+block4:
+  v19 = iconst.i32 61
+  v20 = icmp ne v16, v19
+  brif v20, block7, block6
+block6:
+  v21 = iconst.i8 1
+  return v21
+block7:
+  v22 = iconst.i8 0
+  return v22
+}
+"#;
+
+#[test]
+fn niche_half_of_a_wide_param_threads_and_single_value_tests_merge() {
+    use forge_interp::Val;
+    let m = passes(NICHE_PARAM, &["jump_thread", "instcombine", "dce", "jump_thread", "cfg_simplify", "jump_thread", "dce"]);
+    let t = text(&m, "f");
+    // The param is narrowed to the half that is tested, the `None` edge is
+    // threaded to the failure, and `ch != '\''`, `ch != NONE`, `ch == '='`
+    // are one compare.
+    assert_not(&t, "trunc");
+    assert_not(&t, "ishl");
+    assert_not(&t, "iconst.i32 39");
+    assert_not(&t, "iconst.i32 4294967295");
+    assert_eq!(count(&t, "icmp"), 1, "{t}");
+    let mut runs: Vec<(&str, Vec<Val>)> = Vec::new();
+    for ch in [61i32, 39, -1, 0, 94] {
+        for some in [0i8, 1] {
+            runs.push(("f", vec![Val::i32(ch), Val::i32(7), Val::u64(0x55_0000_003d), Val::i8(some)]));
+        }
+    }
+    check_runs(NICHE_PARAM, &m, &runs);
+}
+
+#[test]
+fn excluded_value_then_single_value_test_is_one_compare() {
+    use forge_interp::Val;
+    // (first test, its branch order, second test, its branch order, merges)
+    let cases = [
+        ("icmp eq v0, v1", "block3, block1", "icmp eq v0, v2", "block2, block3", true),
+        ("icmp ne v0, v1", "block1, block3", "icmp ne v0, v2", "block3, block2", true),
+        // 255 is the niche: all values but an end of the range.
+        ("icmp ne v0, v3", "block1, block3", "icmp eq v0, v2", "block2, block3", true),
+        ("icmp ne v0, v4", "block1, block3", "icmp ule v0, v2", "block2, block3", true),
+        // The second test accepts the value the first one rejects.
+        ("icmp eq v0, v2", "block3, block1", "icmp eq v0, v2", "block2, block3", false),
+        // Two values pass the second test; the first one removes neither end.
+        ("icmp ne v0, v1", "block1, block3", "icmp ule v0, v2", "block2, block3", false),
+    ];
+    for (c1, o1, c2, o2, merges) in cases {
+        let src = format!(
+            "func @f(i8) -> i8 export {{\nblock0(v0: i8):\n  v1 = iconst.i8 39\n  v2 = iconst.i8 61\n  v3 = iconst.i8 255\n  v4 = iconst.i8 0\n  v5 = {c1}\n  brif v5, {o1}\nblock1:\n  v6 = {c2}\n  brif v6, {o2}\nblock2:\n  v7 = iconst.i8 1\n  return v7\nblock3:\n  v8 = iconst.i8 0\n  return v8\n}}\n"
+        );
+        let m = passes(&src, &["jump_thread"]);
+        let t = text(&m, "f");
+        assert_eq!(count(&t, "brif"), if merges { 1 } else { 2 }, "{src}\n{t}");
+        let runs: Vec<(&str, Vec<Val>)> = (-128i32..128).map(|x| ("f", vec![Val::i8(x as i8)])).collect();
+        check_runs(&src, &m, &runs);
+    }
+}
+
+#[test]
+fn switch_cluster_starting_at_zero_needs_no_subtraction() {
+    use forge_interp::Val;
+    let src = r#"
+func @f(i8) -> i8 export {
+block0(v0: i8):
+  switch v0, block3 [0: block1, 1: block1, 2: block1, 3: block2]
+block1:
+  v1 = iconst.i8 10
+  return v1
+block2:
+  v2 = iconst.i8 20
+  return v2
+block3:
+  v3 = iconst.i8 30
+  return v3
+}
+"#;
+    let m = passes(src, &["switch_branches"]);
+    let t = text(&m, "f");
+    assert_not(&t, "switch");
+    assert_not(&t, "isub");
+    let runs: Vec<(&str, Vec<Val>)> = (0..6).map(|x| ("f", vec![Val::i8(x)])).collect();
+    check_runs(src, &m, &runs);
+}

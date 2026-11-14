@@ -552,22 +552,6 @@ fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
     None
 }
 
-/// True if the low `bits` bits of `v` are zero (a value shifted into the
-/// high part of a word, or masked/constant with a clear low part).
-fn low_bits_zero(c: &Cx, v: Value, bits: u32) -> bool {
-    let low = (1u128 << bits) - 1;
-    if let Some(k) = c.ic(v) {
-        return k & low == 0;
-    }
-    match c.def(v) {
-        Some(InstData::Binary { op: BinaryOp::Ishl, args: [_, k] }) => {
-            c.ic(k).is_some_and(|k| k >= bits as u128 && k < c.ty(v).bits() as u128)
-        }
-        Some(InstData::Binary { op: BinaryOp::Band, args: [_, m] }) => c.ic(m).is_some_and(|m| m & low == 0),
-        _ => false,
-    }
-}
-
 fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
     use UnaryOp::*;
     let from = c.ty(arg);
@@ -603,19 +587,6 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             }
         }
         (Trunc, InstData::Unary { op: Trunc, arg: y, .. }) => Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y }),
-        // The low part of a word assembled from pieces (`lo | hi << k`,
-        // loads forwarded from narrower stores): trunc (x | y) with the
-        // low bits of y zero is trunc x.
-        (Trunc, InstData::Binary { op: BinaryOp::Bor, args: [x, y] }) => {
-            let bits = ty.bits();
-            if low_bits_zero(c, y, bits) {
-                Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: x })
-            } else if low_bits_zero(c, x, bits) {
-                Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y })
-            } else {
-                Act::Keep
-            }
-        }
         // The high part: trunc ((x | y << k) >> k) is trunc y when x fits
         // in k bits and the result in the bits left.
         (Trunc, InstData::Binary { op: BinaryOp::Ushr, args: [w, k] }) => {
@@ -635,9 +606,66 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             }
             Act::Keep
         }
-        // trunc (op x, y) for ops whose low bits only depend on low bits.
+        // trunc of a value assembled from pieces: only the low piece counts.
+        (Trunc, _) if ty.is_int() && ty.bits() <= 64 => match low_bits_source(c, arg, ty.bits(), 0) {
+            Some(y) if c.ty(y) == ty => Act::Replace(y),
+            Some(y) => Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y }),
+            None => Act::Keep,
+        },
         _ => Act::Keep,
     }
+}
+
+/// Whether the low `bits` bits of `v` are zero: a constant, a left shift by
+/// at least `bits`, or a mask without low bits.
+fn low_bits_zero(c: &Cx, v: Value, bits: u32) -> bool {
+    let low = (1u128 << bits) - 1;
+    if let Some(k) = c.ic(v) {
+        return k & low == 0;
+    }
+    match c.def(v) {
+        Some(InstData::Binary { op: BinaryOp::Ishl, args: [_, s] }) => {
+            c.ic(s).is_some_and(|s| s >= bits as u128 && s < c.ty(v).bits() as u128)
+        }
+        Some(InstData::Binary { op: BinaryOp::Band, args: [x, y] }) => {
+            c.ic(y).is_some_and(|k| k & low == 0) || c.ic(x).is_some_and(|k| k & low == 0)
+        }
+        _ => false,
+    }
+}
+
+/// A value other than `v`, at least `bits` wide, with the same low `bits`
+/// bits: looks through `or`/`xor` with values whose low bits are zero (an
+/// SROA'd wide slot rebuilt as `lo | hi << 32`), masks that keep the low
+/// bits, and extensions.
+fn low_bits_source(c: &Cx, v: Value, bits: u32, depth: u32) -> Option<Value> {
+    if depth > 4 {
+        return None;
+    }
+    let low = (1u128 << bits) - 1;
+    let next = match c.def(v)? {
+        InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor, args: [x, y] } => {
+            if low_bits_zero(c, y, bits) {
+                x
+            } else if low_bits_zero(c, x, bits) {
+                y
+            } else {
+                return None;
+            }
+        }
+        InstData::Binary { op: BinaryOp::Band, args: [x, y] } => {
+            if c.ic(y).is_some_and(|k| k & low == low) {
+                x
+            } else if c.ic(x).is_some_and(|k| k & low == low) {
+                y
+            } else {
+                return None;
+            }
+        }
+        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg: y, .. } if depth > 0 && c.ty(y).bits() >= bits => y,
+        _ => return None,
+    };
+    Some(low_bits_source(c, next, bits, depth + 1).unwrap_or(next))
 }
 
 fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> Act {

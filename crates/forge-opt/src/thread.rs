@@ -31,8 +31,86 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     let a = branch_tail_dup(f);
     let b = eq_thread(f);
     let c = merge_range_checks(f) | bit_tests(f);
-    let d = fold_param_compares(f) | sink_ord_compares(f);
-    jump_thread(f) | a | b | c | d
+    let d = fold_param_compares(f) | sink_ord_compares(f) | sink_param_truncs(f);
+    let e = jump_thread(f);
+    // Threading a `None` edge past a niche test leaves tests of one value in
+    // a row (`x != '\''` then `x == '='`).
+    if e {
+        if crate::cfg_simplify::remove_trivial_params(f) {
+            f.resolve_all_aliases();
+        }
+        merge_range_checks(f);
+    }
+    a | b | c | d | e
+}
+
+/// `trunc p` where `p` is a block param used only there and some incoming
+/// argument is a constant or assembled from pieces (`lo | hi << 32`, an
+/// `Option<(Punct, Cursor)>` whose `None` writes only the niche half): the
+/// param takes the narrow type and the trunc moves to the incoming edges,
+/// where instcombine folds it to the low piece. The param then carries a
+/// constant on the `None` edge, which jump threading needs.
+pub fn sink_param_truncs(f: &mut Function) -> bool {
+    let entry = f.entry_block();
+    let mut changed = false;
+    let mut uses: Option<Vec<u32>> = None;
+    for b in f.layout.clone() {
+        if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
+            continue;
+        }
+        let insts = f.block_insts(b).to_vec();
+        for &i in &insts {
+            let InstData::Unary { op: UnaryOp::Trunc, ty, arg } = *f.inst(i) else { continue };
+            let p = f.resolve(arg);
+            let ValueDef::Param(pb, pi) = f.values[p.index()].def else { continue };
+            if pb != b || !ty.is_int() {
+                continue;
+            }
+            if uses.get_or_insert_with(|| use_counts(f))[p.index()] != 1 {
+                continue;
+            }
+            let inc = incoming_edges(f);
+            let edges = inc[b.index()].clone();
+            let folds = |f: &Function, a: Value| {
+                iconst_of(f, a).is_some()
+                    || matches!(
+                        f.value_inst_data(a),
+                        Some(
+                            InstData::Binary { op: BinaryOp::Bor | BinaryOp::Band, .. }
+                                | InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, .. }
+                        )
+                    )
+            };
+            let arg_of = |f: &Function, t: Inst, e: u32| f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
+            if edges.is_empty() || !edges.iter().all(|&(t, e)| folds(f, arg_of(f, t, e))) {
+                continue;
+            }
+            let np = f.append_block_param(b, ty);
+            let home = inst_blocks(f);
+            for &(t, e) in &edges {
+                let a = arg_of(f, t, e);
+                let pblk = home[t.index()] as usize;
+                let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty, arg: a }, ty);
+                let pos = f.blocks[pblk].insts.len() - 1;
+                f.blocks[pblk].insts.insert(pos, ti);
+                append_edge_args(f, t, e as usize, &[tv]);
+            }
+            let r = f.first_result(i);
+            f.replace_uses(r, np);
+            f.blocks[b.index()].insts.retain(|&x| x != i);
+            let inc = incoming_edges(f);
+            let n = f.block_params(b).len();
+            let keep: Vec<bool> = (0..n).map(|j| j != pi as usize).collect();
+            remove_block_params(f, b, &keep, &inc[b.index()]);
+            changed = true;
+            uses = None;
+            break;
+        }
+    }
+    if changed {
+        f.resolve_all_aliases();
+    }
+    changed
 }
 
 /// `icmp cc p, k` where `p` is a block param used only there and every
@@ -181,6 +259,9 @@ fn cc_range(cc: IntCC, k: u128, ty: Type, want: bool) -> Option<(bool, u128, u12
         IntCC::Sle => (true, smin, k),
         IntCC::Slt if k != smin => (true, smin, mask(ty, k.wrapping_sub(1))),
         IntCC::Eq => (false, k, k),
+        // All but an end of the range (a niche: `Option<char>`'s `None`).
+        IntCC::Ne if k == umax => (false, 0, umax - 1),
+        IntCC::Ne if k == 0 => (false, 1, umax),
         _ => return None,
     })
 }
@@ -192,6 +273,18 @@ fn cc_range(cc: IntCC, k: u128, ty: Type, want: bool) -> Option<(bool, u128, u12
 /// b: brif (x ule 55), ok, fail   =>     brif (d ule 7), ok, fail
 /// ```
 pub fn merge_range_checks(f: &mut Function) -> bool {
+    // A merged test can merge with the one above it: a few rounds.
+    let mut changed = false;
+    for _ in 0..4 {
+        if !merge_range_checks_once(f) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn merge_range_checks_once(f: &mut Function) -> bool {
     let test = |f: &Function, c: Value| -> Option<(Value, IntCC, u128)> {
         let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(c)? else { return None };
         match (iconst_of(f, a), iconst_of(f, b)) {
@@ -203,6 +296,8 @@ pub fn merge_range_checks(f: &mut Function) -> bool {
     let mut changed = false;
     let cfg = Cfg::compute(f);
     let mut dead: Vec<Block> = Vec::new();
+    // Replaced conditions, with the block that tested them.
+    let mut stale: Vec<(Block, Value)> = Vec::new();
     // Values used outside the block that defines them.
     let mut used_outside = BitSet::new(f.values.len());
     let home = inst_blocks(f);
@@ -251,8 +346,14 @@ pub fn merge_range_checks(f: &mut Function) -> bool {
                     continue;
                 }
                 // Any value of b other than the branch must be unused elsewhere.
-                let Some((sa, la, ha)) = cc_range(cca, ka, ty, b_on_true) else { continue };
                 let Some((sb, lb, hb)) = cc_range(ccb, kb, ty, ok_on_true) else { continue };
+                let (sa, la, ha) = match cc_range(cca, ka, ty, b_on_true) {
+                    Some(r) => r,
+                    // b accepts one value and a lets it through (`x != '\''`
+                    // then `x == '='`): a adds nothing.
+                    None if lb == hb && fold::icmp(cca, ty, lb, ka) == b_on_true => (sb, lb, hb),
+                    None => continue,
+                };
                 if sa != sb {
                     continue;
                 }
@@ -264,20 +365,31 @@ pub fn merge_range_checks(f: &mut Function) -> bool {
                     continue;
                 }
                 let span = mask(ty, hi_v.wrapping_sub(lo));
-                // Rewrite a's branch: d = x - lo; brif (d ule span), ok, fail.
+                // Rewrite a's branch: d = x - lo; brif (d ule span), ok, fail
+                // (x == lo for a single value).
                 let (ki, kv) = make_const(f, ty, lo).unwrap();
-                let (di, dv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [x, kv] }, ty);
-                let (si, sv) = make_const(f, ty, span).unwrap();
-                let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [dv, sv] }, Type::I8);
                 let pos = f.blocks[a.index()].insts.len() - 1;
-                for (k, i) in [ki, di, si, qi].into_iter().enumerate() {
-                    f.blocks[a.index()].insts.insert(pos + k, i);
-                }
+                let qv = if span == 0 {
+                    let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [x, kv] }, Type::I8);
+                    for (k, i) in [ki, qi].into_iter().enumerate() {
+                        f.blocks[a.index()].insts.insert(pos + k, i);
+                    }
+                    qv
+                } else {
+                    let (di, dv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [x, kv] }, ty);
+                    let (si, sv) = make_const(f, ty, span).unwrap();
+                    let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [dv, sv] }, Type::I8);
+                    for (k, i) in [ki, di, si, qi].into_iter().enumerate() {
+                        f.blocks[a.index()].insts.insert(pos + k, i);
+                    }
+                    qv
+                };
                 let okv: SmallVec<[Value; 4]> = f.list(ok.args).iter().copied().collect();
                 let failv: SmallVec<[Value; 4]> = f.list(fail_a.args).iter().copied().collect();
                 let okc = f.block_call(ok.block, &okv);
                 let failc = f.block_call(fail_a.block, &failv);
                 f.insts[ta.index()] = InstData::Brif { cond: qv, then_dest: okc, else_dest: failc };
+                stale.push((a, f.resolve(ca)));
                 dead.push(b);
                 changed = true;
                 break;
@@ -289,6 +401,15 @@ pub fn merge_range_checks(f: &mut Function) -> bool {
     }
     if changed {
         remove_unreachable_blocks(f);
+        // The old compares are usually dead now.
+        let uses = use_counts(f);
+        for (a, c) in stale {
+            if uses[c.index()] == 0 {
+                if let Some(i) = f.value_inst(c) {
+                    f.blocks[a.index()].insts.retain(|&x| x != i);
+                }
+            }
+        }
     }
     changed
 }

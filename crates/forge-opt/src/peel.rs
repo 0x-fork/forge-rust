@@ -12,6 +12,14 @@
 //! while that holds; when the loop's entry edge folds away the loop is gone
 //! (fully unrolled by partial evaluation). If it is still there after a few
 //! peels, the function is restored.
+//!
+//! The byte loads may go through block params of the loop: the iterator's
+//! `next()` returns an `Option<&u8>`, a param that is the pointer or 0.
+//! Folding one copy takes several cleanup rounds then (each round resolves
+//! one level of params), so the cleanup repeats until the loop's new entry
+//! is constant again. After the last peel the copies are folded to the end
+//! and `deadloop` runs: work of the last iteration that only fed the next
+//! one (syn's cursor walk computing `rest`) is dead.
 
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
@@ -24,6 +32,7 @@ use crate::util::*;
 
 const MAX_PEELS: usize = 8;
 const MAX_LOOP: usize = 200;
+const MAX_ROUNDS: usize = 6;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
@@ -36,6 +45,21 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             Some(true) => changed = true,
             Some(false) => {}
             None => break,
+        }
+    }
+    if changed {
+        // The last copy may be half folded. Once it is, the cursor walk that
+        // computed the unused `rest` of the last iteration is a dead loop.
+        for _ in 0..MAX_ROUNDS {
+            let mut ch = crate::run_pass("cfg_simplify", f, cx);
+            ch |= crate::run_pass("instcombine", f, cx);
+            ch |= crate::run_pass("dce", f, cx);
+            if !ch {
+                break;
+            }
+        }
+        if crate::run_pass("deadloop", f, cx) {
+            crate::run_pass("cfg_simplify", f, cx);
         }
     }
     changed
@@ -99,10 +123,7 @@ fn analyze(f: &Function, cx: &PassCtx, h: Block) -> Option<(Vec<Block>, Inst, us
         if !rodata(f, cx, a) {
             continue;
         }
-        let loads = l.blocks.iter().any(|&b| {
-            f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if strip(f, addr) == p))
-        });
-        if loads {
+        if loads_through(f, &l.blocks, &in_loop, h, p) {
             let mut blocks = l.blocks.clone();
             // Header first.
             blocks.retain(|&b| b != h);
@@ -111,6 +132,37 @@ fn analyze(f: &Function, cx: &PassCtx, h: Block) -> Option<(Vec<Block>, Inst, us
         }
     }
     None
+}
+
+/// Whether the loop loads from an address derived from the header param
+/// `p`: `p` plus constants, possibly through block params inside the loop
+/// (the `Option<&u8>` of the iterator's `next()`: a phi of the pointer and 0).
+fn loads_through(f: &Function, blocks: &[Block], in_loop: &BitSet, h: Block, p: Value) -> bool {
+    let mut derived: SmallVec<[Value; 8]> = SmallVec::new();
+    derived.push(p);
+    loop {
+        let n = derived.len();
+        for &b in blocks {
+            let Some(t) = f.terminator(b) else { continue };
+            for k in 0..num_edges(f, t) {
+                let e = edge(f, t, k);
+                if e.block == h || !in_loop.contains(e.block.index()) {
+                    continue;
+                }
+                for (&a, &q) in f.list(e.args).iter().zip(f.block_params(e.block)) {
+                    if derived.contains(&strip(f, a)) && !derived.contains(&q) {
+                        derived.push(q);
+                    }
+                }
+            }
+        }
+        if derived.len() == n {
+            break;
+        }
+    }
+    blocks.iter().any(|&b| {
+        f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if derived.contains(&strip(f, addr))))
+    })
 }
 
 fn is_const(f: &Function, v: Value) -> bool {
@@ -193,14 +245,23 @@ fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Opt
         }
         // Enter the copy instead of the loop.
         edge_mut(f, t, e).block = hc;
-        crate::run_pass("cfg_simplify", f, cx);
-        crate::run_pass("instcombine", f, cx);
-        crate::run_pass("dce", f, cx);
-        crate::run_pass("cfg_simplify", f, cx);
-        let cfg = Cfg::compute(f);
-        let dt = DomTree::compute(f, &cfg);
-        if !dt.is_reachable(h) {
-            return Some(true);
+        // Fold the copy. One round resolves one level of block params (a
+        // folded branch makes its target's params constants for the next
+        // round), so repeat until the loop is gone, its new entry is
+        // constant again, or nothing changes.
+        for _ in 0..MAX_ROUNDS {
+            let mut ch = crate::run_pass("cfg_simplify", f, cx);
+            ch |= crate::run_pass("instcombine", f, cx);
+            crate::run_pass("dce", f, cx);
+            ch |= crate::run_pass("cfg_simplify", f, cx);
+            let cfg = Cfg::compute(f);
+            let dt = DomTree::compute(f, &cfg);
+            if !dt.is_reachable(h) {
+                return Some(true);
+            }
+            if !ch || analyze(f, cx, h).is_some() {
+                break;
+            }
         }
     }
     *f = backup;
