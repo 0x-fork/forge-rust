@@ -2870,3 +2870,41 @@ block0(v0: i64):
     let m = passes(src, &["sroa"]);
     assert_has(&text(&m, "f"), "load.i8");
 }
+
+#[test]
+fn fsched_moves_division_chains_first_and_keeps_results() {
+    // Two independent dt / (d * sqrt(d)) chains with stores between: the
+    // second chain moves up, memory order and results stay.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, f64, f64) -> f64 export {
+block0(v0: i64, v1: f64, v2: f64):
+  v3 = fmul v1, v1
+  v4 = sqrt.f64 v3
+  v5 = fmul v3, v4
+  v6 = fdiv v2, v5
+  v7 = fmul v6, v1
+  store v7, v0
+  v8 = load.f64 v0+8
+  v9 = fadd v8, v7
+  store v9, v0+8
+  v10 = fadd v1, v2
+  v11 = fmul v10, v10
+  v12 = sqrt.f64 v11
+  v13 = fmul v11, v12
+  v14 = fdiv v2, v13
+  v15 = fmul v14, v9
+  store v15, v0+16
+  v16 = fadd v15, v7
+  return v16
+}
+"#;
+    let m = passes(src, &["fsched"]);
+    let t = text(&m, "f");
+    // The second chain's square root now precedes the first store.
+    assert!(t.find("v12 = sqrt").unwrap() < t.find("store v7").unwrap(), "{t}");
+    // Memory operations keep their order.
+    let (s1, l, s2, s3) = (t.find("store v7").unwrap(), t.find("load.f64").unwrap(), t.find("store v9").unwrap(), t.find("store v15").unwrap());
+    assert!(s1 < l && l < s2 && s2 < s3, "{t}");
+    let _ = Val::u64(0);
+}

@@ -37,6 +37,7 @@ pub mod peel;
 pub mod slp;
 pub mod runroll;
 pub mod slotfwd;
+pub mod fsched;
 pub mod sroa;
 pub mod tagsplit;
 pub mod thread;
@@ -101,6 +102,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "runroll", run: runroll::run },
     Pass { name: "loop_vectorize", run: vectorize::run },
     Pass { name: "slp", run: slp::run },
+    Pass { name: "fsched", run: fsched::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
 ];
@@ -163,6 +165,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "jump_thread",
             "branch_dup",
             "cfg_simplify",
+            "fsched",
             "layout",
             "compact",
         ],
@@ -195,6 +198,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "jump_thread",
             "branch_dup",
             "cfg_simplify",
+            "fsched",
             "layout",
             "compact",
         ],
