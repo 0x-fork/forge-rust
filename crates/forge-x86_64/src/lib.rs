@@ -18,7 +18,8 @@
 //!   and memory operands, compare/test + `jcc`/`setcc`/`cmov` fusion, SSE
 //!   scalar floats, SSE vectors with a lane-wise fallback).
 //! * [`emit`]: frame layout (rbp frames, compact unwind on Mach-O),
-//!   allocator edits, encoding ([`encode`]), RIP-relative literal pool.
+//!   allocator edits, encoding ([`encode`]), RIP-relative literal pool,
+//!   call sites of invoking calls for the LSDA (`panic=unwind`).
 //!
 //! Baseline: x86-64-v2 (SSSE3, SSE4.1/4.2, POPCNT) for the code the backend
 //! itself selects. Tests: `tests/encoding.rs` (bytes against the system

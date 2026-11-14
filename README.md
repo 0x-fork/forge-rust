@@ -329,6 +329,7 @@ bench/run.py --opt 3              # runtime + compile time, 10 programs
 bench/run.py --dir tests/rust     # correctness programs
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
 tests/run_unwind.sh               # panic=unwind programs + libtest, -Copt-level 0..3
+TARGET=x86_64-apple-darwin tests/run_unwind.sh   # the same for x86-64 (runs under Rosetta 2)
 tests/bootstrap.sh                # Forge builds Forge: test suite, same objects, stage 2 = stage 3
 tests/corpus/run.py               # 185 registry crates + 13 programs, LLVM vs Forge (offline)
 bench/compile.py                  # syn, dev + release, both backends
@@ -382,12 +383,13 @@ per-function garbage collection.
 
 ## Unwinding
 
-`panic=unwind` works on aarch64-apple-darwin and
-aarch64-unknown-linux-gnu: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
+`panic=unwind` works on aarch64-apple-darwin,
+aarch64-unknown-linux-gnu and x86_64-apple-darwin: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
 during unwinding aborts like with LLVM, and libtest harnesses
 (`#[should_panic]`, failing tests) behave the same. `tests/run_unwind.sh`
 compares five programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
-`TARGET=aarch64-unknown-linux-gnu`, linked and run in the container);
+`TARGET=aarch64-unknown-linux-gnu`, linked and run in the container; for
+x86-64 with `TARGET=x86_64-apple-darwin`, run under Rosetta 2);
 `regex-syntax`'s test suite (147 tests) gives the same output with both
 backends on both targets.
 
@@ -430,6 +432,15 @@ How it is built:
   augmentation data is the pc-relative LSDA pointer. The relocations of
   `.eh_frame` are written in address order: GNU ld reads the section in
   one pass and otherwise gives up on `.eh_frame_hdr`.
+* **x86-64 (Mach-O).** The same scheme: the call ends its machine block,
+  the pad reads the exception pointer from `rax`, and each call site is
+  recorded with the length of its `call` instruction (the personality
+  looks up the return address minus one). Every function that calls is an
+  `rbp` frame whose callee-saved registers (at most five: `rbx`,
+  `r12`-`r15`) are pushed right below the saved `rbp`, which is exactly
+  what `UNWIND_X86_64_MODE_RBP_FRAME` describes, so no function needs a
+  DWARF FDE. `FORGE_TEST_TRIPLE=x86_64-apple-darwin` runs the IR
+  end-to-end test (C++ exceptions through cleanup and catch pads).
 
 Cost (syn parsing 11 MB): with `panic=abort` nothing changes (the objects
 are byte-identical to before). With `panic=unwind` Forge runs 1.29x faster
@@ -450,8 +461,8 @@ ten microbenchmarks with unwinding run within 2% of their abort builds
 
 ## Not supported yet
 
-* Unwinding on x86-64 (no landing pads in that backend yet: use
-  `-Cpanic=abort` there) and Windows (SEH). Foreign
+* Unwinding on x86-64 ELF (landing pads there are Mach-O only so far:
+  use `-Cpanic=abort`) and Windows (SEH). Foreign
   exceptions are treated like LLVM does (cleanups run, `catch_unwind`
   aborts on them) but are untested.
 * Vectorization of float reductions (would reorder sums: Rust has no

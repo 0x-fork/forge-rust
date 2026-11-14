@@ -76,9 +76,11 @@ int main() {
 #[test]
 fn landing_pads_clean_up_and_catch() {
     require_cc!();
-    // Landing pads exist on aarch64 Mach-O and ELF (LSDA + personality).
+    // Landing pads exist on aarch64 Mach-O and ELF and on x86-64 Mach-O
+    // (LSDA + personality).
     let t = common::test_triple();
-    if !(t.starts_with("aarch64") || t.starts_with("arm64")) || t.contains("windows") {
+    let x86_darwin = t.starts_with("x86_64") && (t.contains("apple") || t.contains("darwin"));
+    if !(t.starts_with("aarch64") || t.starts_with("arm64") || x86_darwin) || t.contains("windows") {
         eprintln!("skipping: no landing pads on {t}");
         return;
     }
