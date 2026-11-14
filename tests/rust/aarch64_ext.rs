@@ -254,6 +254,91 @@ mod ext {
         }
     }
 
+    // Rounding doubling multiply-accumulate: updates its first operand.
+    #[target_feature(enable = "rdm")]
+    unsafe fn rdm(buf: &[u8]) -> [u64; 6] {
+        unsafe {
+            let (a, b, c) = (vld1q_u8(buf.as_ptr()), vld1q_u8(buf.as_ptr().add(16)), vld1q_u8(buf.as_ptr().add(32)));
+            let x = vqrdmlahq_s16(vreinterpretq_s16_u8(a), vreinterpretq_s16_u8(b), vreinterpretq_s16_u8(c));
+            let y = vqrdmlshq_s32(vreinterpretq_s32_u8(a), vreinterpretq_s32_u8(b), vreinterpretq_s32_u8(c));
+            let z = vqrdmlah_s16(vget_low_s16(x), vget_high_s16(x), vget_low_s16(vreinterpretq_s16_u8(c)));
+            let mut out = [0u64; 6];
+            vst1q_s16(out.as_mut_ptr() as *mut i16, x);
+            vst1q_s32(out.as_mut_ptr().add(2) as *mut i32, y);
+            vst1_s16(out.as_mut_ptr().add(4) as *mut i16, z);
+            out
+        }
+    }
+
+    // Float min/max and estimates, narrowing shifts by a constant.
+    unsafe fn neon_float(buf: &[u8], fs: &[f32; 8], ds: &[f64; 4]) -> Vec<u64> {
+        unsafe {
+            let mut out: Vec<u64> = Vec::new();
+            let (a, b) = (vld1q_f32(fs.as_ptr()), vld1q_f32(fs.as_ptr().add(4)));
+            let (c, d) = (vld1q_f64(ds.as_ptr()), vld1q_f64(ds.as_ptr().add(2)));
+            let mut put32 = |v: float32x4_t| {
+                let mut x = [0u64; 2];
+                vst1q_f32(x.as_mut_ptr() as *mut f32, v);
+                out.extend(x);
+            };
+            put32(vmaxq_f32(a, b));
+            put32(vminq_f32(a, b));
+            put32(vmaxnmq_f32(a, b));
+            put32(vminnmq_f32(a, b));
+            put32(vmulxq_f32(a, b));
+            put32(vabdq_f32(a, b));
+            put32(vrecpsq_f32(a, b));
+            put32(vrsqrtsq_f32(a, b));
+            put32(vrecpeq_f32(a));
+            put32(vrsqrteq_f32(vabsq_f32(b)));
+            put32(vcombine_f32(vmax_f32(vget_low_f32(a), vget_high_f32(b)), vmin_f32(vget_high_f32(a), vget_low_f32(b))));
+            let mut put64 = |v: float64x2_t| {
+                let mut x = [0u64; 2];
+                vst1q_f64(x.as_mut_ptr() as *mut f64, v);
+                out.extend(x);
+            };
+            put64(vmaxq_f64(c, d));
+            put64(vminq_f64(c, d));
+            put64(vmaxnmq_f64(c, d));
+            put64(vabdq_f64(c, d));
+            put64(vrecpeq_f64(c));
+            let w = vld1q_u8(buf.as_ptr());
+            let (s16, s32, s64) = (vreinterpretq_s16_u8(w), vreinterpretq_s32_u8(w), vreinterpretq_s64_u8(w));
+            // Saturating conversions and in-place accumulations.
+            let big = vmulq_f32(a, vdupq_n_f32(3.0e9));
+            let mut put = |v: uint8x16_t| {
+                let mut x = [0u64; 2];
+                vst1q_u8(x.as_mut_ptr() as *mut u8, v);
+                out.extend(x);
+            };
+            put(vreinterpretq_u8_u32(vcvtq_u32_f32(big)));
+            put(vreinterpretq_u8_s32(vcvtq_s32_f32(big)));
+            put(vreinterpretq_u8_u64(vcvtq_u64_f64(vmulq_f64(c, vdupq_n_f64(-1e19)))));
+            put(vreinterpretq_u8_s64(vcvtq_s64_f64(vmulq_f64(d, vdupq_n_f64(1e19)))));
+            let half = vaddq_f32(vmulq_f32(a, vdupq_n_f32(7.0)), vdupq_n_f32(0.5));
+            put(vreinterpretq_u8_u32(vcvtaq_u32_f32(half)));
+            put(vreinterpretq_u8_s32(vcvtnq_s32_f32(half)));
+            put(vreinterpretq_u8_s32(vcvtmq_s32_f32(half)));
+            put(vreinterpretq_u8_u32(vcvtpq_u32_f32(half)));
+            put(vreinterpretq_u8_s64(vcvtaq_s64_f64(vmulq_f64(c, vdupq_n_f64(25.0)))));
+            put(vreinterpretq_u8_u64(vcvtmq_u64_f64(vmulq_f64(d, vdupq_n_f64(-8.5)))));
+            let w2 = vld1q_u8(buf.as_ptr().add(16));
+            put(vabaq_u8(w, w2, vmvnq_u8(w)));
+            put(vreinterpretq_u8_s16(vabaq_s16(s16, vreinterpretq_s16_u8(w2), vdupq_n_s16(-300))));
+            out.extend([
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vqshrun_n_s16::<3>(s16))),
+                vget_lane_u64::<0>(vreinterpret_u64_u16(vqshrun_n_s32::<16>(s32))),
+                vget_lane_u64::<0>(vreinterpret_u64_u16(vqrshrun_n_s32::<9>(s32))),
+                vget_lane_u64::<0>(vreinterpret_u64_s8(vqshrn_n_s16::<1>(s16))),
+                vget_lane_u64::<0>(vreinterpret_u64_u16(vqshrn_n_u32::<7>(vreinterpretq_u32_u8(w)))),
+                vget_lane_u64::<0>(vreinterpret_u64_s32(vqrshrn_n_s64::<32>(s64))),
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vqrshrn_n_u16::<8>(vreinterpretq_u16_u8(w)))),
+                vget_lane_u64::<0>(vreinterpret_u64_u16(vrshrn_n_u32::<5>(vreinterpretq_u32_u8(w)))),
+            ]);
+            out
+        }
+    }
+
     pub fn run() {
         if !(std::arch::is_aarch64_feature_detected!("crc")
             && std::arch::is_aarch64_feature_detected!("sha2")
@@ -295,6 +380,15 @@ mod ext {
             edge[k] = if k % 3 == 0 { v } else { !v };
         }
         println!("neon edge: {:016x?}", unsafe { neon_int(&edge) });
+        if std::arch::is_aarch64_feature_detected!("rdm") {
+            println!("rdm: {:016x?} {:016x?}", unsafe { rdm(&buf[300..]) }, unsafe { rdm(&buf[700..]) });
+        }
+        let fs = [1.5f32, -0.0, f32::NAN, 1e30, 0.0, -2.25, 3.0, f32::INFINITY];
+        let ds = [0.1f64, f64::NAN, 0.3, -7.5];
+        for i in 0..3 {
+            println!("neon float: {:016x?}", unsafe { neon_float(black_box(&buf[900 + 16 * i..]), black_box(&fs), black_box(&ds)) });
+        }
+        println!("neon float edge: {:016x?}", unsafe { neon_float(&edge, black_box(&[4.0, 0.25, -1.0, 9.0, 4.0, 8.0, -3.0, 0.5]), black_box(&ds)) });
         for i in 0..4 {
             let (a, b, p) = unsafe { aes(&buf[64 * i..], &buf[1024 + 48 * i..]) };
             println!("aes {i}: {a:02x?} {b:02x?} {p:032x}");

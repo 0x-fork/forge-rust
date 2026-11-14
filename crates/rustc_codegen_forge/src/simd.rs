@@ -878,6 +878,23 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     if name.starts_with("llvm.x86.") {
         return codegen_x86_intrinsic_call(fx, name, args, ret, span);
     }
+    // Saturating float -> integer conversions of whole vectors (`vcvtq_u32_f32`).
+    if name.starts_with("llvm.fptoui.sat.v") || name.starts_with("llvm.fptosi.sat.v") {
+        let at = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+        if let (Some(vt), Some(rt)) = (vec_ty(fx, at), vec_ty(fx, ret.layout().ty))
+            && vt.shape.is_float()
+            && matches!(rt.shape, VecShape::I32x4 | VecShape::I64x2)
+            && rt.count == vt.count
+            && rt.shape.lane_bits() == vt.shape.lane_bits()
+        {
+            let x = op(fx, 0);
+            let a = load_v(fx, x, vt);
+            let conv = if name.starts_with("llvm.fptoui") { UnaryOp::FToUSat } else { UnaryOp::FToSSat };
+            let v = fx.bcx.vunary(conv, rt.shape, a);
+            store_v(fx, ret, v, rt);
+            return;
+        }
+    }
     let Some(rest) = name.strip_prefix("llvm.aarch64.") else {
         fx.tcx.dcx().span_fatal(span, format!("LLVM intrinsic `{name}` is not supported by rustc_codegen_forge"));
     };
@@ -1103,8 +1120,9 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
 
 /// NEON intrinsics that are one instruction on integer vectors of one
 /// shape (halving and saturating arithmetic, shifts by a vector, absolute
-/// values), a saturating narrowing or a widening multiply / absolute
-/// difference of the low halves: emitted as that instruction through
+/// values), a saturating narrowing (also after a shift by a constant), a
+/// widening multiply / absolute difference of the low halves, or float
+/// min/max/estimates: emitted as that instruction through
 /// a `__forge_a64_raw_*` call (see `asm.rs`), with the arrangement taken
 /// from the vector type. Returns false (having emitted nothing) otherwise.
 fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
@@ -1120,7 +1138,19 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
         Same,
         Narrow,
         Long,
+        /// Float lanes, result of the operands' shape.
+        Float,
+        /// Narrowing right shift by a constant (the last operand).
+        NarrowShift,
+        /// `Same` with the first operand updated in place.
+        Accum,
+        /// Float lanes to integer lanes of the same width.
+        FloatToInt,
     }
+    // Float "three same": 0 Q U 01110 a sz 1 Rm opcode 1 Rn Rd.
+    let fthree = |u: u32, a: u32, opcode: u32| 0x0E20_0400 | (u << 29) | (a << 23) | (opcode << 11);
+    // Shift by immediate: 0 Q U 011110 immh immb opcode 1 Rn Rd.
+    let shift = |u: u32, opcode: u32| 0x0F00_0400 | (u << 29) | (opcode << 11);
     // (word, operands, kind, widest operand lane)
     let (word, nargs, kind, max_lane) = match base {
         "shadd" => (three(0, 0b00000), 2, Kind::Same, 32),
@@ -1155,12 +1185,57 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
         "sabdl" => (long(0, 0b0111), 2, Kind::Long, 32),
         "uabdl" => (long(1, 0b0111), 2, Kind::Long, 32),
         "pmull" => (long(0, 0b1110), 2, Kind::Long, 8),
+        "fmaxnm" => (fthree(0, 0, 0b11000), 2, Kind::Float, 64),
+        "fminnm" => (fthree(0, 1, 0b11000), 2, Kind::Float, 64),
+        "fmulx" => (fthree(0, 0, 0b11011), 2, Kind::Float, 64),
+        "fmax" => (fthree(0, 0, 0b11110), 2, Kind::Float, 64),
+        "fmin" => (fthree(0, 1, 0b11110), 2, Kind::Float, 64),
+        "frecps" => (fthree(0, 0, 0b11111), 2, Kind::Float, 64),
+        "frsqrts" => (fthree(0, 1, 0b11111), 2, Kind::Float, 64),
+        "fabd" => (fthree(1, 1, 0b11010), 2, Kind::Float, 64),
+        "frecpe" => (0x0EA1_D800, 1, Kind::Float, 64),
+        "frsqrte" => (0x2EA1_D800, 1, Kind::Float, 64),
+        "sqshrun" => (shift(1, 0b10000), 2, Kind::NarrowShift, 32),
+        "sqrshrun" => (shift(1, 0b10001), 2, Kind::NarrowShift, 32),
+        "sqshrn" => (shift(0, 0b10010), 2, Kind::NarrowShift, 32),
+        "uqshrn" => (shift(1, 0b10010), 2, Kind::NarrowShift, 32),
+        "sqrshrn" => (shift(0, 0b10011), 2, Kind::NarrowShift, 32),
+        "uqrshrn" => (shift(1, 0b10011), 2, Kind::NarrowShift, 32),
+        "rshrn" => (shift(0, 0b10001), 2, Kind::NarrowShift, 32),
+        // Float to integer with a rounding mode: 0 Q U 01110 a sz 10000 opcode 10 Rn Rd.
+        "fcvtns" => (0x0E21_A800, 1, Kind::FloatToInt, 64),
+        "fcvtnu" => (0x2E21_A800, 1, Kind::FloatToInt, 64),
+        "fcvtms" => (0x0E21_B800, 1, Kind::FloatToInt, 64),
+        "fcvtmu" => (0x2E21_B800, 1, Kind::FloatToInt, 64),
+        "fcvtas" => (0x0E21_C800, 1, Kind::FloatToInt, 64),
+        "fcvtau" => (0x2E21_C800, 1, Kind::FloatToInt, 64),
+        "fcvtps" => (0x0EA1_A800, 1, Kind::FloatToInt, 64),
+        "fcvtpu" => (0x2EA1_A800, 1, Kind::FloatToInt, 64),
+        "saba" => (three(0, 0b01111), 3, Kind::Accum, 32),
+        "uaba" => (three(1, 0b01111), 3, Kind::Accum, 32),
+        // 0 Q 1 01110 size 0 Rm 1000 S 1 Rn Rd
+        "sqrdmlah" => (0x2E00_8400, 3, Kind::Accum, 32),
+        "sqrdmlsh" => (0x2E00_8C00, 3, Kind::Accum, 32),
         _ => return false,
     };
     if args.len() != nargs {
         return false;
     }
     let Some(rt) = vec_ty(fx, ret.layout().ty) else { return false };
+    // The shift amount of a narrowing shift must be a constant.
+    let mut amount = 0;
+    let args = if kind == Kind::NarrowShift {
+        let v = codegen_operand(fx, &args[1].node);
+        if !v.layout().backend_repr.is_scalar() {
+            return false;
+        }
+        let v = v.load_scalar(fx);
+        let Some(&forge_ir::InstData::Iconst { imm, .. }) = fx.bcx.func.value_inst_data(v) else { return false };
+        amount = imm;
+        &args[..1]
+    } else {
+        args
+    };
     let mut ats = Vec::new();
     for a in args {
         let Some(vt) = vec_ty(fx, fx.monomorphize(a.node.ty(fx.mir, fx.tcx))) else { return false };
@@ -1168,30 +1243,57 @@ fn try_native_neon<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[
     }
     // Lane width of the operands.
     let lane = ats[0].shape.lane_bits();
-    let ints = !rt.shape.is_float() && ats.iter().all(|a| !a.shape.is_float() && a.shape.lane_bits() == lane && a.bytes == ats[0].bytes);
+    let float = matches!(kind, Kind::Float | Kind::FloatToInt);
+    let ints = rt.shape.is_float() == (kind == Kind::Float)
+        && ats.iter().all(|a| a.shape.is_float() == float && a.shape.lane_bits() == lane && a.bytes == ats[0].bytes);
     let ok = ints
         && rt.count > 1
         && ats[0].count > 1
         && match kind {
-            Kind::Same => lane <= max_lane && rt.bytes == ats[0].bytes && rt.shape.lane_bits() == lane,
+            Kind::Same | Kind::Accum => {
+                lane <= max_lane && rt.bytes == ats[0].bytes && rt.shape.lane_bits() == lane && (base.starts_with("sqrdml") <= (lane >= 16))
+            }
             // The source lanes are twice the result's: at most 64 bits.
             Kind::Narrow => lane <= 2 * max_lane && rt.bytes == 8 && ats[0].bytes == 16 && 2 * rt.shape.lane_bits() == lane,
             Kind::Long => lane <= max_lane && rt.bytes == 16 && ats[0].bytes == 8 && rt.shape.lane_bits() == 2 * lane,
+            Kind::Float | Kind::FloatToInt => rt.bytes == ats[0].bytes && rt.shape.lane_bits() == lane,
+            Kind::NarrowShift => {
+                lane <= 2 * max_lane
+                    && rt.bytes == 8
+                    && ats[0].bytes == 16
+                    && 2 * rt.shape.lane_bits() == lane
+                    && (1..=(lane / 2) as i64).contains(&amount)
+            }
         };
     if !ok {
         return false;
     }
     // The size field is the narrower lane's.
     let size = if kind == Kind::Narrow { lane / 2 } else { lane }.trailing_zeros().saturating_sub(3);
-    let q = u32::from(kind == Kind::Same && rt.bytes == 16);
-    let word = word | (q << 30) | (size << 22);
+    let q = u32::from(matches!(kind, Kind::Same | Kind::Float | Kind::Accum | Kind::FloatToInt) && rt.bytes == 16);
+    let word = match kind {
+        // sz: 0 for f32 lanes, 1 for f64 lanes.
+        Kind::Float | Kind::FloatToInt => word | (q << 30) | (u32::from(lane == 64) << 22),
+        // immh:immb = source lane width - shift amount.
+        Kind::NarrowShift => word | ((lane - amount as u32) << 16),
+        _ => word | (q << 30) | (size << 22),
+    };
     let vals: Vec<Value> = args.iter().zip(&ats).map(|(a, &vt)| {
         let v = codegen_operand(fx, &a.node);
         load_v(fx, v, vt)
     }).collect();
-    let (fields, types) = if nargs == 2 { ("Dnm", "v128v128v128") } else { ("Dn", "v128v128") };
+    let mut vals = vals;
+    let (fields, types) = match (kind, vals.len()) {
+        (Kind::Accum, _) => {
+            // The accumulator goes last, as the tied operand.
+            vals.rotate_left(1);
+            ("Dnmt", "v128v128v128v128")
+        }
+        (_, 2) => ("Dnm", "v128v128v128"),
+        _ => ("Dn", "v128v128"),
+    };
     let name = format!("__forge_a64_raw_{word:08x}_{fields}_{types}");
-    let params = vec![Type::V128; nargs];
+    let params = vec![Type::V128; vals.len()];
     let r = fx.lib_call(&name, &params, &[Type::V128], &vals)[0];
     store_v(fx, ret, r, rt);
     true
