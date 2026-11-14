@@ -89,6 +89,11 @@ fn analyze(f: &Function, cx: &PassCtx, h: Block) -> Option<(Vec<Block>, Inst, us
     let cfg = Cfg::compute(f);
     let dt = DomTree::compute(f, &cfg);
     let li = LoopInfo::compute(f, &cfg, &dt);
+    analyze_in(f, cx, h, &cfg, &li)
+}
+
+/// [`analyze`] with the CFG and loops of `f` at hand.
+fn analyze_in(f: &Function, cx: &PassCtx, h: Block, cfg: &Cfg, li: &LoopInfo) -> Option<(Vec<Block>, Inst, usize, usize)> {
     let l = li.loops.iter().find(|l| l.header == h)?;
     let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
     if size > MAX_LOOP {
@@ -208,13 +213,13 @@ fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Opt
         .iter()
         .rev()
         .map(|l| l.header)
-        .find(|&h| !tried.contains(&h) && analyze(f, cx, h).is_some())?;
+        .find(|&h| !tried.contains(&h) && analyze_in(f, cx, h, &cfg, &li).is_some())?;
     tried.push(h);
     let backup = f.clone();
     // Constants of the loop used after it move to the entry block, so they
     // dominate those uses whichever copy runs.
     {
-        let (blocks, ..) = analyze(f, cx, h)?;
+        let (blocks, ..) = analyze_in(f, cx, h, &cfg, &li)?;
         let mut in_loop = BitSet::new(f.blocks.len());
         for &b in &blocks {
             in_loop.insert(b.index());
@@ -259,7 +264,7 @@ fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Opt
             if !dt.is_reachable(h) {
                 return Some(true);
             }
-            if !ch || analyze(f, cx, h).is_some() {
+            if !ch || analyze_in(f, cx, h, &cfg, &LoopInfo::compute(f, &cfg, &dt)).is_some() {
                 break;
             }
         }

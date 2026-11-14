@@ -138,7 +138,7 @@ const MAX_SIDE_INSTS: usize = 3;
 const MAX_SELECTS: usize = 3;
 
 /// If `b` is a candidate side block, returns its jump target.
-fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<BlockCall> {
+fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block, an: &mut Option<Analyses>) -> Option<BlockCall> {
     if npreds[b.index()] != 1 || f.blocks[b.index()].cold || b == h {
         return None;
     }
@@ -152,7 +152,7 @@ fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<BlockC
     if dest.block == b || dest.block == h {
         return None;
     }
-    if !body.iter().all(|&i| f.inst(i).is_pure() || covered_load(f, i, dest.block) || loaded_before(f, i, h)) {
+    if !body.iter().all(|&i| f.inst(i).is_pure() || covered_load(f, i, dest.block) || loaded_before_cached(f, i, h, an)) {
         return None;
     }
     Some(dest)
@@ -213,22 +213,30 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     false
 }
 
+/// The CFG and dominator tree of the function, computed on first use and
+/// dropped by the caller whenever it changes the function.
+type Analyses = (forge_ir::analysis::Cfg, forge_ir::analysis::DomTree);
+
 /// A load that may run at the end of `h` because the same bytes were
 /// already read on every path to `h`, by a load in a dominator of `h`, and
 /// no call (which could free them) lies on any path from that load to `h`
 /// (e.g. the pivot of a partition, read once before the loop and compared
 /// field by field in it).
-pub(crate) fn loaded_before(f: &Function, i: Inst, h: Block) -> bool {
+/// The analyses are shared between queries.
+fn loaded_before_cached(f: &Function, i: Inst, h: Block, an: &mut Option<Analyses>) -> bool {
     use forge_ir::analysis::{Cfg, DomTree};
     if !matches!(*f.inst(i), InstData::Load { flags, ty, .. } if !flags.contains(MemFlags::VOLATILE) && !ty.is_vector()) {
         return false;
     }
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    loaded_before_in(f, &cfg, &dt, i, h)
+    let (cfg, dt) = an.get_or_insert_with(|| {
+        let cfg = Cfg::compute(f);
+        let dt = DomTree::compute(f, &cfg);
+        (cfg, dt)
+    });
+    loaded_before_in(f, cfg, dt, i, h)
 }
 
-/// [`loaded_before`] with the CFG and dominator tree of `f` at hand.
+/// [`loaded_before_cached`] with the CFG and dominator tree of `f` at hand.
 pub(crate) fn loaded_before_in(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: &forge_ir::analysis::DomTree, i: Inst, h: Block) -> bool {
     use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
@@ -295,6 +303,7 @@ pub fn ifconv(f: &mut Function) -> bool {
         }
     }
     let mut changed = false;
+    let mut an: Option<Analyses> = None;
     for bi in 0..f.layout.len() {
         let h = f.layout[bi];
         let Some(t) = f.terminator(h) else { continue };
@@ -327,6 +336,7 @@ pub fn ifconv(f: &mut Function) -> bool {
             f.insts[term.index()] = InstData::Jump { dest };
             npreds[tb.index()] -= 1;
             changed = true;
+            an = None;
             continue;
         }
         if tb == entry || eb == entry {
@@ -373,10 +383,11 @@ pub fn ifconv(f: &mut Function) -> bool {
             let r = f.make_inst(InstData::Return { args }, &[]);
             f.append_inst(h, r);
             changed = true;
+            an = None;
             continue;
         }
-        let ts = side_block(f, tb, &npreds, h);
-        let es = side_block(f, eb, &npreds, h);
+        let ts = side_block(f, tb, &npreds, h, &mut an);
+        let es = side_block(f, eb, &npreds, h, &mut an);
         // (then side, else side, join call args from each side)
         let (join, targs, eargs, t_side, e_side): (Block, SmallVec<[Value; 4]>, SmallVec<[Value; 4]>, Option<Block>, Option<Block>) =
             match (ts, es) {
@@ -451,6 +462,7 @@ pub fn ifconv(f: &mut Function) -> bool {
         // The join keeps the same number of incoming edges from h's side.
         npreds[join.index()] = npreds[join.index()].saturating_sub(1);
         changed = true;
+        an = None;
     }
     if changed {
         remove_unreachable_blocks(f);
