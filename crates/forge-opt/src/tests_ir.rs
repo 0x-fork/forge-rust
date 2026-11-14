@@ -2696,3 +2696,60 @@ block5:
     let m = opt(src, OptLevel::O2, &runs);
     assert_not(&text(&m, "f"), "@panic");
 }
+
+#[test]
+fn runtime_unrolling_with_split_accumulators_keeps_results() {
+    // count and sum over i in 0..n (top-tested), and a bottom-tested loop.
+    use forge_interp::Val;
+    let top = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1, v1, v1)
+block1(v2: i64, v3: i64, v4: i64):
+  v5 = icmp ne v2, v0
+  brif v5, block2, block3
+block2:
+  v6 = iconst.i64 3
+  v7 = band v2, v6
+  v8 = iconst.i64 0
+  v9 = icmp eq v7, v8
+  v10 = uext.i64 v9
+  v11 = iadd v3, v10
+  v12 = imul v2, v2
+  v13 = iadd v4, v12
+  v14 = iconst.i64 1
+  v15 = iadd v2, v14
+  jump block1(v15, v11, v13)
+block3:
+  v16 = iconst.i64 1000
+  v17 = imul v3, v16
+  v18 = iadd v17, v4
+  return v18
+}
+"#;
+    let bottom = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v20 = icmp eq v0, v1
+  brif v20, block3(v1), block1(v1, v1)
+block1(v2: i64, v4: i64):
+  v12 = imul v2, v2
+  v13 = iadd v4, v12
+  v14 = iconst.i64 1
+  v15 = iadd v2, v14
+  v5 = icmp ne v15, v0
+  brif v5, block1(v15, v13), block3(v13)
+block3(v18: i64):
+  return v18
+}
+"#;
+    for src in [top, bottom] {
+        let runs: Vec<(&str, Vec<Val>)> = (0..12).map(|n| ("f", vec![Val::u64(n)])).collect();
+        let m = passes(src, &["runroll", "cfg_simplify", "instcombine", "dce"]);
+        let t = text(&m, "f");
+        assert!(t.matches("imul").count() >= 4, "not unrolled:\n{t}");
+        check_runs(src, &m, &runs);
+    }
+}

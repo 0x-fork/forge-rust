@@ -35,6 +35,7 @@ pub mod magic;
 pub mod memcpyopt;
 pub mod peel;
 pub mod slp;
+pub mod runroll;
 pub mod sroa;
 pub mod tagsplit;
 pub mod thread;
@@ -96,6 +97,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "ro_args", run: |f, _| util::mark_ro_arg_loads(f) },
     Pass { name: "branch_dup", run: |f, _| thread::branch_tail_dup(f) },
     Pass { name: "unroll", run: unroll::run },
+    Pass { name: "runroll", run: runroll::run },
     Pass { name: "loop_vectorize", run: vectorize::run },
     Pass { name: "slp", run: slp::run },
     Pass { name: "layout", run: layout::run },
@@ -177,6 +179,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
+            "runroll",
             "loop_vectorize",
             // Unrolling makes addresses constant only after the folds above;
             // promote the stack slots that became scalarizable.

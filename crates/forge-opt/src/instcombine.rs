@@ -1363,6 +1363,35 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
             return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [ra, e] });
         }
     }
+    // Conditional accumulation: `c ? a + x : a` is `a + (c ? x : 0)`, so the
+    // accumulator chain is one add (a reduction the unroller can split).
+    if ty.is_int() && ty != Type::I128 {
+        let (ra, rb) = (c.f.resolve(a), c.f.resolve(b));
+        let other = |c: &Cx, v: Value, acc: Value| match c.def(v) {
+            Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) => {
+                if c.f.resolve(p) == acc {
+                    Some(c.f.resolve(q))
+                } else if c.f.resolve(q) == acc {
+                    Some(c.f.resolve(p))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(x) = other(c, ra, rb)
+            && let Some(z) = c.konst(ty, 0)
+        {
+            let s2 = c.ins(InstData::Select { cond, args: [x, z] }, ty);
+            return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [rb, s2] });
+        }
+        if let Some(x) = other(c, rb, ra)
+            && let Some(z) = c.konst(ty, 0)
+        {
+            let s2 = c.ins(InstData::Select { cond, args: [z, x] }, ty);
+            return Act::Rewrite(InstData::Binary { op: BinaryOp::Iadd, args: [ra, s2] });
+        }
+    }
     Act::Keep
 }
 
