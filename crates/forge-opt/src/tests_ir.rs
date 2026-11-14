@@ -5337,3 +5337,34 @@ block0:
     assert_not(&t, "swizzle");
     check_runs(src, &m, &[("f", vec![])]);
 }
+
+/// With unwinding, a `noreturn` callee (a panic) can still hand control
+/// back to this function's cleanup code: what it may write or keep counts.
+#[test]
+fn fnattr_noreturn_calls_count_when_they_may_unwind() {
+    let body = r#"
+decl @panic(i64) import cold noreturn
+func @p(i64, i64) -> i64 local noinline {
+block0(v0: i64, v1: i64):
+  v3 = load.i64 v0
+  brif v3, block1, block2
+block1:
+  call @panic(v0)
+  trap 0
+block2:
+  return v3
+}
+"#;
+    for unwind in [false, true] {
+        let src = if unwind { format!("unwind\n{body}") } else { body.to_string() };
+        let m = parse(&src);
+        assert_eq!(m.decls.unwind, unwind);
+        let t = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
+        let s = t.get(m.decls.func_by_name("p").unwrap()).unwrap();
+        if unwind {
+            assert!(!s.no_write && !s.arg_nocapture(0), "{s:?}");
+        } else {
+            assert!(s.no_write && s.arg_readonly(0), "{s:?}");
+        }
+    }
+}

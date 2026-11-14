@@ -254,7 +254,8 @@ impl AliasInfo {
                         let cx = cx.unwrap();
                         // Nothing of this function runs after a call that
                         // does not return: it keeps no pointer that matters.
-                        let noreturn = cx.decls.func(callee).noreturn;
+                        // (Unless it unwinds: the cleanup code then runs.)
+                        let noreturn = crate::fnattr::ignores_noreturn_call(cx.decls, callee);
                         let s = crate::fnattr::summary_of(cx, callee);
                         if s.is_some_and(|s| s.ret_fresh) && f.num_results(i) == 1 {
                             fresh.push((f.first_result(i), n, b));
