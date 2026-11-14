@@ -47,6 +47,7 @@ pub mod slp;
 pub mod runroll;
 pub mod slotfwd;
 pub mod smallcopy;
+pub mod vecload;
 pub mod fsched;
 pub mod idiom;
 pub mod sroa;

@@ -74,7 +74,8 @@ impl Cx<'_> {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    combine(f, cx.decls)
+    let a = crate::vecload::run(f);
+    combine(f, cx.decls) | a
 }
 
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {

@@ -109,6 +109,45 @@ block0(v0: i64):
 }
 
 #[test]
+fn vector_load_of_a_two_word_copy_is_one_load() {
+    // vld1q_u8(p) arriving as a copy of two words into the vector's slot:
+    // one unaligned 16-byte load, no slot.
+    let src = r#"
+func @mask(i64) -> i32 export {
+  ss0 = slot 16 align 16
+block0(v0: i64):
+  v1 = load.i64 notrap v0+3
+  v2 = load.i64 notrap aligned v0+11
+  v3 = stack_addr ss0
+  store notrap stack v2, v3+8
+  store notrap stack v1, v3
+  v4 = load.v128 notrap stack v3
+  v5 = vconst 0x0, 0x0
+  v6 = vicmp.i8x16 slt v4, v5
+  v7 = vbitmask.i8x16 v6
+  return v7
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[]);
+    let t = text(&m, "mask");
+    assert_not(&t, "slot");
+    assert_not(&t, "store");
+    assert_eq!(count(&t, "load.v128 notrap v0+3"), 1, "{t}");
+    assert_eq!(count(&t, "load"), 1, "{t}");
+    // A write between the word loads and the copy: the words are what the
+    // vector must hold, not the 16 bytes now at `p`.
+    let src = src.replace("  v3 = stack_addr ss0\n", "  v3 = stack_addr ss0\n  store notrap v0, v0+8\n");
+    let m = passes(&src, &["instcombine"]);
+    let t = text(&m, "mask");
+    assert_has(&t, "load.v128 notrap stack v3");
+    assert_eq!(count(&t, "load.v128"), 1, "{t}");
+    // Words that are not adjacent.
+    let src = src.replace("  store notrap v0, v0+8\n", "").replace("v0+11", "v0+12");
+    let m = passes(&src, &["instcombine"]);
+    assert_has(&text(&m, "mask"), "load.v128 notrap stack v3");
+}
+
+#[test]
 fn vector_copy_by_memcpy_is_one_load() {
     // _mm_movemask_epi8(_mm_loadu_si128(p)): the copy into the vector's slot
     // is one 16-byte load (not two 8-byte moves that keep the slot in

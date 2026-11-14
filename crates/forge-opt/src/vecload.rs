@@ -1,0 +1,111 @@
+//! Vector loads of 16 bytes that were copied as two words.
+//!
+//! ```text
+//! a = load.i64 p               v = load.v128 p
+//! b = load.i64 p+8        =>   (the word copy dies when the slot has no
+//! store a, ss                   other reader)
+//! store b, ss+8
+//! v = load.v128 ss
+//! ```
+//! An unaligned vector load (`vld1q_u8`, `_mm_loadu_si128`: a
+//! `read_unaligned`) can reach the backend as a two-word copy into the
+//! vector's slot followed by the load of the slot. Left alone, each load
+//! costs two stores and a 16-byte reload the store buffer cannot forward
+//! (memchr's memmem prefilter does two per step).
+//!
+//! The pattern is matched inside one block: the two stores come right
+//! before the vector load, and nothing writes memory between the word loads
+//! and the stores, so the 16 bytes at `p` are still the ones the words held.
+//! Both targets are little-endian: the word at the lower address is the low
+//! half.
+
+use forge_ir::*;
+
+use crate::util::*;
+
+/// How far back the word loads are looked for.
+const WINDOW: usize = 32;
+
+pub fn run(f: &mut Function) -> bool {
+    if !f.values.iter().any(|v| v.ty == Type::V128) {
+        return false;
+    }
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let mut k = 2;
+        while k < f.blocks[b.index()].insts.len() {
+            if let Some((p, off, flags, at)) = find(f, b, k) {
+                let l = f.blocks[b.index()].insts[k];
+                let (ni, nv) = make1(f, InstData::Load { ty: Type::V128, flags, addr: p, offset: off }, Type::V128);
+                let old = f.first_result(l);
+                f.replace_uses(old, nv);
+                let insts = &mut f.blocks[b.index()].insts;
+                insts.remove(k);
+                insts.insert(at, ni);
+                changed = true;
+            }
+            k += 1;
+        }
+    }
+    if changed {
+        resolve_aliases(f);
+    }
+    changed
+}
+
+/// The vector load at position `k` of `b` reads two words just stored:
+/// returns the address they were loaded from (base, offset), the flags of
+/// the vector load to make and the position to put it at.
+fn find(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags, usize)> {
+    let insts = &f.blocks[b.index()].insts;
+    let InstData::Load { ty: Type::V128, flags, addr, offset } = *f.inst(insts[k]) else { return None };
+    if flags.contains(MemFlags::VOLATILE) {
+        return None;
+    }
+    let addr = f.resolve(addr);
+    let mut halves = [None; 2];
+    for &s in &insts[k - 2..k] {
+        let InstData::Store { flags: sf, value, addr: sa, offset: so } = *f.inst(s) else { return None };
+        if sf.contains(MemFlags::VOLATILE) || f.resolve(sa) != addr {
+            return None;
+        }
+        let v = f.resolve(value);
+        if f.value_type(v) != Type::I64 {
+            return None;
+        }
+        match so as i64 - offset as i64 {
+            0 => halves[0] = Some(v),
+            8 => halves[1] = Some(v),
+            _ => return None,
+        }
+    }
+    let (Some(lo), Some(hi)) = (halves[0], halves[1]) else { return None };
+    let word = |v: Value| -> Option<(Inst, MemFlags, Value, i32)> {
+        let ValueDef::Result(i, 0) = f.value_def(v) else { return None };
+        match *f.inst(i) {
+            InstData::Load { ty: Type::I64, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                Some((i, flags, f.resolve(addr), offset))
+            }
+            _ => None,
+        }
+    };
+    let (il, fl, pl, ol) = word(lo)?;
+    let (ih, fh, ph, oh) = word(hi)?;
+    if pl != ph || oh as i64 != ol as i64 + 8 {
+        return None;
+    }
+    // Both words are loaded in this block, and nothing is written between
+    // the first of them and the stores.
+    let start = (k - 2).saturating_sub(WINDOW);
+    let at = k - 2;
+    let pos_l = insts[start..at].iter().position(|&x| x == il)?;
+    let pos_h = insts[start..at].iter().position(|&x| x == ih)?;
+    let first = start + pos_l.min(pos_h);
+    if insts[first..at].iter().any(|&x| f.inst(x).writes_memory()) {
+        return None;
+    }
+    // Not `aligned`: the words were only known aligned to 8, if that.
+    let keep = MemFlags::NOTRAP.0 | MemFlags::READONLY.0 | MemFlags::SCOPED.0;
+    Some((pl, ol, MemFlags(fl.0 & fh.0 & keep), at))
+}
