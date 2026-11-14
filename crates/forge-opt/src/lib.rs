@@ -36,6 +36,7 @@ pub mod memcpyopt;
 pub mod peel;
 pub mod slp;
 pub mod runroll;
+pub mod slotfwd;
 pub mod sroa;
 pub mod tagsplit;
 pub mod thread;

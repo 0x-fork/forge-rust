@@ -590,9 +590,11 @@ fn emit_body(
     let nb = lc.mblocks.len();
     // Emitted (non-forwarded) blocks in order.
     live.clear();
-    live.extend((0..nb).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
+    let _ = nb;
+    live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
+        ek = edits.partition_point(|e| e.gap < mb.start);
         label_off[mb.id as usize] = em.code.len() as u32;
         em.bound[mb.id as usize] = em.code.len() as u32;
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);

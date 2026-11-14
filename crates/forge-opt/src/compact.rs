@@ -23,6 +23,7 @@ pub fn compact(f: &mut Function) {
         g.layout.push(bmap[b.index()]);
         g.blocks[bmap[b.index()].index()].cold = f.blocks[b.index()].cold;
     }
+    g.emit_order = f.emit_order.iter().filter(|b| bmap[b.index()] != Block::INVALID).map(|b| bmap[b.index()]).collect();
     let mut vmap = vec![Value::INVALID; f.values.len()];
     let mut smap = vec![StackSlot::INVALID; f.slots.len()];
     let mut sigmap = vec![SigRef::INVALID; f.sigs.len()];

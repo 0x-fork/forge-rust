@@ -66,6 +66,8 @@ pub struct LowerCtx {
     // output
     pub insts: Vec<MInst>,
     pub mblocks: Vec<MBlock>,
+    /// Indices into `mblocks` in emission order (entry first).
+    pub emit_seq: Vec<u32>,
     pub params_pool: Vec<VReg>,
     pub args_pool: Vec<VReg>,
     pub jt_targets: Vec<u32>,
@@ -218,6 +220,7 @@ impl<'a> Lower<'a> {
             c.hoisted.resize_with(nb, Vec::new);
         }
         c.order.clear();
+        c.emit_seq.clear();
         c.insts.clear();
         c.mblocks.clear();
         c.params_pool.clear();
@@ -301,7 +304,58 @@ impl<'a> Lower<'a> {
         self.insert_late_consts();
         let c = &mut *self.c;
         pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone);
+        self.plan_emission(entry);
         Ok(())
+    }
+
+    /// Emission order: the function's preferred block order when it has one
+    /// (blocks it misses keep their place at the end); each block's
+    /// auxiliary blocks stay right after it.
+    fn plan_emission(&mut self, entry: Block) {
+        let f = self.f;
+        let c = &mut *self.c;
+        c.emit_seq.clear();
+        if f.emit_order.is_empty() {
+            c.emit_seq.extend(0..c.mblocks.len() as u32);
+            return;
+        }
+        let norder = c.order.len() as u32;
+        let mut seen = vec![false; f.blocks.len()];
+        let mut ord: Vec<Block> = Vec::with_capacity(c.order.len());
+        for &b in f.emit_order.iter().chain(c.order.iter()) {
+            if b.index() < seen.len() && !seen[b.index()] && c.mblock_of[b.index()] != NONE {
+                seen[b.index()] = true;
+                ord.push(b);
+            }
+        }
+        if let Some(k) = ord.iter().position(|&b| b == entry)
+            && k != 0
+        {
+            ord.remove(k);
+            ord.insert(0, entry);
+        }
+        // (The preferred order is already loop-rotated.)
+        // First mblock index of each main block (ids < norder are main blocks).
+        let mut first = vec![NONE; norder as usize];
+        for (li, mb) in c.mblocks.iter().enumerate() {
+            if mb.id < norder {
+                first[mb.id as usize] = li as u32;
+            }
+        }
+        for &b in &ord {
+            let li = first[c.mblock_of[b.index()] as usize];
+            if li == NONE {
+                continue;
+            }
+            c.emit_seq.push(li);
+            let mut k = li as usize + 1;
+            while k < c.mblocks.len() && c.mblocks[k].id >= norder {
+                c.emit_seq.push(k as u32);
+                k += 1;
+            }
+        }
+        debug_assert_eq!(c.emit_seq.len(), c.mblocks.len());
+        debug_assert_eq!(c.emit_seq.first(), Some(&0));
     }
 
     /// Materializes the lowering's own loop-invariant vector constants just

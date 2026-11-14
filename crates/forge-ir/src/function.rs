@@ -69,6 +69,9 @@ pub struct Function {
     /// the function runs, memory accessed through one of them is accessed
     /// through no pointer derived from another.
     pub noalias_args: Vec<u32>,
+    /// Preferred order to emit blocks in (set by block layout; empty means
+    /// `layout`). `layout` stays the order code generation works in.
+    pub emit_order: Vec<Block>,
 }
 
 impl Function {

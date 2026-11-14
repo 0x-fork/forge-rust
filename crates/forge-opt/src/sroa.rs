@@ -20,8 +20,9 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    sroa(f)
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let a = crate::slotfwd::run(f, cx);
+    sroa(f) | a
 }
 
 const MAX_MEMOP_EXPAND: u64 = 128;

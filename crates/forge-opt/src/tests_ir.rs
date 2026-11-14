@@ -2807,3 +2807,66 @@ block7:
     assert_not(&t, "4294967295");
     assert!(t.contains("ushr"), "{t}");
 }
+
+#[test]
+fn single_store_slot_bytes_are_forwarded_past_memcmp() {
+    // A searcher-like slot: the needle (offset 0) goes to memcmp, its
+    // length (offset 8) is written once; the loop reloads the length.
+    use forge_interp::Val;
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 59
+  store notrap aligned v3, v2
+  v4 = iconst.i64 1
+  store notrap aligned v4, v2+8
+  v5 = iconst.i64 0
+  jump block1(v5, v5)
+block1(v6: i64, v7: i64):
+  v8 = icmp ult v6, v1
+  brif v8, block2, block3
+block2:
+  v9 = load.i8 notrap v2+8
+  v10 = uext.i64 v9
+  v11 = iadd v0, v6
+  v12 = call @memcmp(v11, v2, v10)
+  v20 = iconst.i32 0
+  v13 = icmp eq v12, v20
+  v14 = uext.i64 v13
+  v15 = iadd v7, v14
+  v16 = iadd v6, v10
+  jump block1(v16, v15)
+block3:
+  return v7
+}
+"#;
+    let m = passes(src, &["sroa", "instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "memcmp");
+    assert_not(&t, "v2+8");
+    let _ = Val::u64(0);
+}
+
+#[test]
+fn slot_written_through_an_unknown_offset_is_not_forwarded() {
+    let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 1
+  store notrap aligned v2, v1+8
+  v3 = iadd v1, v0
+  v4 = iconst.i8 7
+  store notrap v4, v3
+  v5 = load.i8 notrap v1+8
+  v6 = uext.i64 v5
+  return v6
+}
+"#;
+    let m = passes(src, &["sroa"]);
+    assert_has(&text(&m, "f"), "load.i8");
+}
