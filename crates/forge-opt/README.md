@@ -52,6 +52,11 @@ since (passes are deterministic, so this is exact).
 * Never inlined: `noinline`, variadic, signature mismatch, recursion.
   Skipped unless `alwaysinline`: `cold` or `noreturn` callees, call sites in
   cold blocks (flagged cold, ending in `trap`, or calling cold/noreturn).
+  Cleanup code (the blocks only reached through an unwind edge) takes
+  callees of cost at most 45: out-of-line drop glue takes the address of the
+  local it drops, which keeps the local in memory and lets what it owns
+  escape, so `heap2stack`/`heapfwd` would keep an allocation that the
+  `panic=abort` build removes.
 * Growth cap per caller: max(4 × original, original + 3000), at most 60k
   (`alwaysinline` up to 200k).
 * Cloning remaps values, blocks, stack slots, signatures and switch tables;

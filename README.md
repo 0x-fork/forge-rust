@@ -401,7 +401,9 @@ How it is built:
   may unwind (its `_Unwind_Resume` included) into invokes to the caller's
   pad. `fnattr` infers `nounwind` bottom-up; `cfg_simplify` turns the invoke
   of a call that cannot unwind into a jump, so the pad dies. `dse` keeps
-  stores to caller-visible memory before a call that may unwind. A pass
+  stores to caller-visible memory before a call that may unwind. Calls in
+  cleanup code are inlined when the callee is small (drop glue), so that
+  what a local owns does not escape through its destructor. A pass
   that leaves instructions after an invoking call gets them moved to the
   normal edge before the next pass runs.
 * **aarch64.** The call ends its machine block (its result moves sit in a
@@ -414,14 +416,21 @@ How it is built:
   unwind entry names `rust_eh_personality` and the LSDA.
 
 Cost (syn parsing 11 MB): with `panic=abort` nothing changes (the objects
-are byte-identical to before). With `panic=unwind` Forge is on par with
-LLVM's unwinding build (4.1G cycles each; 18.1G against 18.5G
-instructions) and compiles it with 3.9x less CPU (4.1 s against 15.8 s;
-2.7 s against 5.7 s wall). But it is 1.25x slower than Forge's own
-`panic=abort` build (3.3G cycles), where LLVM loses only 3%: the cleanup
-paths keep allocations and stack slots alive that the abort build
-removes. That is the next thing to recover. The microbenchmarks stay
-within 2% of their abort builds.
+are byte-identical to before). With `panic=unwind` Forge runs 1.29x faster
+than LLVM's unwinding build (3.19G against 4.11G cycles; 13.2G against
+18.5G instructions) and compiles it with 3.9x less CPU (4.1 s against
+15.8 s; 2.7 s against 5.7 s wall). Unwinding costs Forge 2% over its own
+`panic=abort` build (3.14G cycles), LLVM 1%. It used to cost 24%: the
+cleanup paths kept alive the allocations that the abort build removes
+(27.1M `malloc` calls against 15.7M), because a pad dropped its local
+through out-of-line drop glue. Now small drop glue is inlined into cleanup
+code, `heap2stack`/`heapfwd` follow a pointer through an `invoke`, and
+`tagsplit` looks only at the code that runs without a panic; the
+allocation count is the abort build's again. What is left: stack slots
+that only cleanup code uses still cost the frame setup on the path that
+runs, and inlining decisions differ where pads make a callee larger. The
+ten microbenchmarks with unwinding run within 2% of their abort builds
+(geomean 0.99 of LLVM with unwinding).
 
 ## Not supported yet
 
