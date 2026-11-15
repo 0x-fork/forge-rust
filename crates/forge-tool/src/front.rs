@@ -236,6 +236,52 @@ fn proxy(tool: &str) -> PathBuf {
     if p.exists() { p } else { PathBuf::from(tool) }
 }
 
+/// One line printed by `xcrun <args>`, an existing absolute path.
+fn xcrun(args: &[&str]) -> Option<String> {
+    let out = Command::new("/usr/bin/xcrun").args(args).stderr(Stdio::null()).output().ok()?;
+    let line = String::from_utf8(out.stdout).ok()?.trim_end().to_string();
+    (out.status.success() && line.starts_with('/') && !line.contains('\n') && Path::new(&line).exists()).then_some(line)
+}
+
+/// What every link step of the build would ask `xcrun` (see
+/// `wrapper::link_step`): the compiler driver behind `/usr/bin/cc`, when
+/// that is the `cc` rustc would run, and the macOS SDK, when `SDKROOT`
+/// does not name one already. Asked on two threads while cargo starts,
+/// and left in a file next to the session log: cargo is not kept waiting,
+/// and a link step that comes before the answers runs as it always did.
+struct LinkTools(Option<(PathBuf, std::thread::JoinHandle<()>)>);
+
+impl LinkTools {
+    fn find(session: &Path) -> LinkTools {
+        if !cfg!(target_os = "macos") || !Path::new("/usr/bin/xcrun").exists() {
+            return LinkTools(None);
+        }
+        let file = crate::wrapper::link_tools_file(session);
+        let out = file.clone();
+        let handle = std::thread::spawn(move || {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let first_cc = std::env::split_paths(&path).map(|d| d.join("cc")).find(|p| p.is_file());
+            let shim = first_cc.as_deref() == Some(Path::new("/usr/bin/cc"));
+            let cc = std::thread::spawn(move || if shim { xcrun(&["-f", "cc"]) } else { None });
+            let sdk = if std::env::var_os("SDKROOT").is_some() { None } else { xcrun(&["--sdk", "macosx", "--show-sdk-path"]) };
+            let cc = cc.join().ok().flatten();
+            // Written whole, then renamed: a wrapper reads both answers or none.
+            let tmp = out.with_extension("link-tmp");
+            if fs::write(&tmp, format!("{}\n{}\n", cc.unwrap_or_default(), sdk.unwrap_or_default())).is_ok() {
+                let _ = fs::rename(&tmp, &out);
+            }
+        });
+        LinkTools(Some((file, handle)))
+    }
+
+    fn remove(self) {
+        if let Some((file, handle)) = self.0 {
+            let _ = handle.join();
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
 fn rustc_version(rustc: &Path) -> Option<String> {
     // `rustc -vV` costs ~20 ms: remember it per rustc binary.
     let md = fs::metadata(rustc).ok()?;
@@ -441,6 +487,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let session = std::env::temp_dir().join(format!("forge-session-{}-{nanos}", std::process::id()));
+    let link_tools = LinkTools::find(&session);
     let mut cmd = Command::new(&tc.cargo);
     let mut cargo_args = parsed.cargo.clone();
     // Run the toolchain's binaries directly: no rustup proxy in front of
@@ -552,8 +601,6 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     } else {
         cmd.env_remove("__FORGE_THREADS");
     }
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let session = std::env::temp_dir().join(format!("forge-session-{}-{nanos}", std::process::id()));
     match std::env::current_exe() {
         Ok(exe) => {
             if let Some(other) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
@@ -608,6 +655,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
         }
     }
     let _ = fs::remove_file(&session);
+    link_tools.remove();
     if let Some(dir) = temp_target {
         // The store keeps what was compiled.
         let _ = fs::remove_dir_all(dir);

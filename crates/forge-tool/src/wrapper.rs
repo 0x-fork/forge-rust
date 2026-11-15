@@ -634,8 +634,66 @@ fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, det
     }
 }
 
-fn exec_plain(rustc: &str, args: &[String], extra: &[String]) -> i32 {
-    match Command::new(rustc).args(args).args(extra).status() {
+fn command(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>) -> Command {
+    let mut cmd = Command::new(rustc);
+    cmd.args(args).args(extra);
+    if let Some(sdk) = sdkroot {
+        cmd.env("SDKROOT", sdk);
+    }
+    cmd
+}
+
+/// A link step on macOS starts three more processes than the linker:
+/// rustc asks `xcrun` where the SDK is, `/usr/bin/cc` is a shim that asks
+/// the same machinery where the compiler driver is, and a release build
+/// (`-C strip=debuginfo`) runs `strip` on the result: 10 to 20 ms each,
+/// one after the other, in every build script, proc-macro and executable
+/// (three of them on the critical path of a cold build). The front-end
+/// asks `xcrun` both questions once, for the whole build, while cargo
+/// starts ([`link_tools_file`]); here the answers go to rustc:
+/// `-C linker`, the driver itself, and `SDKROOT`, which rustc takes as
+/// the answer to its own question. Same linker, same arguments: the same
+/// output. Returns the value for `SDKROOT`.
+///
+/// The executable's `strip` stays: it also drops from the string table
+/// the names the linker removed from the symbol table. A build script or
+/// a proc-macro is not shipped: its linker is told not to write the debug
+/// notes (`-S`), which is the part of `strip -S` that matters there (they
+/// name object files by their path, and would keep the output out of the
+/// store).
+///
+/// None of this is in the key: it is how the same link is run.
+fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<String>) -> Option<String> {
+    let mac = cfg!(target_os = "macos") && inv.target.as_deref().is_none_or(|t| t.ends_with("-apple-darwin"));
+    if !mac || !inv.is_link() {
+        return None;
+    }
+    let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.iter().any(|t| t == "proc-macro");
+    let strips = args.windows(2).any(|w| w[0] == "-C" && w[1] == "strip=debuginfo") || args.iter().any(|a| a == "-Cstrip=debuginfo");
+    if host_only && strips {
+        extra.push("-Cstrip=none".to_string());
+        extra.push("-Clink-arg=-Wl,-S".to_string());
+    }
+    let answers = fs::read_to_string(link_tools_file(ctx.session.as_deref()?)).ok()?;
+    let mut answers = answers.lines().map(|l| Some(l.to_string()).filter(|l| l.starts_with('/')));
+    let (cc, sdk) = (answers.next().flatten(), answers.next().flatten());
+    // Whoever names a linker, or its flavor, decides.
+    let chosen = args.iter().any(|a| a.starts_with("linker") || a.starts_with("-Clinker"));
+    if let (Some(cc), false) = (cc, chosen) {
+        extra.push(format!("-Clinker={cc}"));
+    }
+    sdk.filter(|_| std::env::var_os("SDKROOT").is_none())
+}
+
+/// Where the front-end leaves what `xcrun` answered: the path of the
+/// compiler driver, then the path of the macOS SDK, one per line (empty:
+/// leave the question to rustc).
+pub fn link_tools_file(session: &Path) -> PathBuf {
+    session.with_extension("link")
+}
+
+fn exec_plain(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>) -> i32 {
+    match command(rustc, args, extra, sdkroot).status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run {rustc}: {e}");
@@ -647,8 +705,8 @@ fn exec_plain(rustc: &str, args: &[String], extra: &[String]) -> i32 {
 /// Runs rustc, passing its output through as it comes; `on_line` sees each
 /// stderr line before cargo does. Returns the exit code (`None`: killed by
 /// a signal), stderr and stdout.
-fn run_rustc(rustc: &str, args: &[String], extra: &[String], mut on_line: impl FnMut(&[u8])) -> io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
-    let mut child = Command::new(rustc).args(args).args(extra).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+fn run_rustc(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>, mut on_line: impl FnMut(&[u8])) -> io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    let mut child = command(rustc, args, extra, sdkroot).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
         let mut all = Vec::new();
@@ -722,6 +780,8 @@ struct Unit<'a> {
     store: &'a Store,
     k1: String,
     complete: bool,
+    /// `SDKROOT` for rustc (see [`link_step`]).
+    sdkroot: Option<&'a str>,
 }
 
 impl Unit<'_> {
@@ -780,7 +840,7 @@ impl Unit<'_> {
                 }
             }
         };
-        let (code, stderr_all, stdout_all) = match run_rustc(rustc, args, extra, on_line) {
+        let (code, stderr_all, stdout_all) = match run_rustc(rustc, args, extra, self.sdkroot, on_line) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("forge: cannot run {rustc}: {e}");
@@ -883,8 +943,8 @@ fn is_sysroot_crate(args: &[String]) -> bool {
 
 pub fn run(args: &[String]) -> i32 {
     let Some((rustc, rargs)) = args.split_first() else { return 2 };
-    let Some(ctx) = Ctx::from_env() else { return exec_plain(rustc, rargs, &[]) };
-    let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[]) };
+    let Some(ctx) = Ctx::from_env() else { return exec_plain(rustc, rargs, &[], None) };
+    let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[], None) };
 
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
@@ -923,15 +983,17 @@ pub fn run(args: &[String]) -> i32 {
     if uses_forge {
         extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
     }
+    let sdkroot = link_step(&ctx, &inv, rargs, &mut extra);
+    let sdkroot = sdkroot.as_deref();
     if ctx.no_store {
-        let Some(marker) = &marker else { return exec_plain(rustc, rargs, &extra) };
-        return match run_rustc(rustc, rargs, &extra, |_| {}) {
+        let Some(marker) = &marker else { return exec_plain(rustc, rargs, &extra, sdkroot) };
+        return match run_rustc(rustc, rargs, &extra, sdkroot, |_| {}) {
             Ok((Some(0), ..)) => 0,
             Ok((code, stderr, _)) => {
                 note_backend_failure(&ctx, &inv, marker, code, &stderr);
                 code.unwrap_or(1)
             }
-            Err(_) => exec_plain(rustc, rargs, &extra),
+            Err(_) => exec_plain(rustc, rargs, &extra, sdkroot),
         };
     }
 
@@ -950,8 +1012,8 @@ pub fn run(args: &[String]) -> i32 {
     if inv.is_link() && !complete {
         why_not = why_not.or(Some("a dependency was not built by forge"));
     }
-    let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra) };
-    let unit = Unit { llvm_only_marker: marker.as_deref(), ctx: &ctx, inv: &inv, paths: &paths, store: &store, k1, complete };
+    let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra, sdkroot) };
+    let unit = Unit { llvm_only_marker: marker.as_deref(), ctx: &ctx, inv: &inv, paths: &paths, store: &store, k1, complete, sdkroot };
     if why_not.is_none() {
         let mut hashes = HashMap::new();
         for (path, m) in store.manifests(&unit.k1) {
@@ -1198,6 +1260,41 @@ mod tests {
         assert_eq!(p.norm_input("/forge-out-dir/x/gen.rs"), "$OUT_DIR/gen.rs");
         assert_eq!(q.resolve_input("$OUT_DIR/gen.rs").unwrap(), Path::new("/b/t/release/build/x/out/gen.rs"));
         assert!(p.to_template("already has $FORGE{OUT} in it").is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn link_steps_use_what_the_front_end_found() {
+        let mut f = Fixture::new("linkstep");
+        let session = f.dir.join("session");
+        f.ctx.session = Some(session.clone());
+        let step = |f: &Fixture, cmdline: &str| {
+            let a = args(cmdline);
+            let mut extra = Vec::new();
+            let sdk = link_step(&f.ctx, &Invocation::parse(&a).unwrap(), &a, &mut extra);
+            (extra.join(" "), sdk)
+        };
+        let lib = f.cmdline();
+        let bin = lib.replace("--crate-type lib", "--crate-type bin") + " -C strip=debuginfo";
+        let script = bin.replace("--crate-name foo", "--crate-name build_script_build");
+        let mac = lib.replace("--crate-type lib", "--crate-type proc-macro") + " -C strip=debuginfo";
+        // Before the front-end has its answers, only what needs none.
+        assert_eq!(step(&f, &bin), (String::new(), None));
+        assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S".to_string(), None));
+        fs::write(link_tools_file(&session), "/tools/cc\n/sdks/MacOSX.sdk\n").unwrap();
+        let sdk = Some("/sdks/MacOSX.sdk".to_string()).filter(|_| std::env::var_os("SDKROOT").is_none());
+        // A library does not link; an executable keeps its `strip`.
+        assert_eq!(step(&f, &lib), (String::new(), None));
+        assert_eq!(step(&f, &bin), ("-Clinker=/tools/cc".to_string(), sdk.clone()));
+        assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
+        assert_eq!(step(&f, &mac), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
+        // The user's linker stays, and so does another target's.
+        assert_eq!(step(&f, &(bin.clone() + " -C linker=/my/ld")), (String::new(), sdk.clone()));
+        assert_eq!(step(&f, &(bin.clone() + " --target aarch64-unknown-linux-gnu")), (String::new(), None));
+        // An answer that is not a path is no answer.
+        fs::write(link_tools_file(&session), "\n/sdks/MacOSX.sdk\n").unwrap();
+        assert_eq!(step(&f, &bin), (String::new(), sdk));
+        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
