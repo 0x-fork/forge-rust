@@ -402,11 +402,16 @@ fn env(nregs: usize) -> RegEnv {
     }
 }
 
+/// Number of random programs: `FORGE_RA_SEEDS`, or `default`.
+fn seeds(default: u64) -> u64 {
+    std::env::var("FORGE_RA_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
 #[test]
 fn random_programs() {
     let mut ra = RegAllocator::new();
     let mut o = RaOutput::default();
-    for seed in 1..5000u64 {
+    for seed in 1..seeds(5000) {
         let nregs = 4 + (seed % 5) as usize;
         let p = gen_prog(seed, nregs);
         let p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
@@ -543,6 +548,70 @@ fn spilled_param_and_argument_share_a_slot() {
     // p and q are both spilled, in one slot: no edge moves them.
     let slot_to_slot = o.edits.iter().filter(|m| matches!((m.from, m.to), (Loc::Stack(_), Loc::Stack(_)))).count();
     assert_eq!(slot_to_slot, 0, "{:?}\n{}", o.edits, ra.dump());
+}
+
+#[test]
+fn value_that_changes_register_at_a_call_is_put_in_one() {
+    // y and z take the two callee-saved registers across the first call.
+    // x starts in a caller-saved one; at the call in B1 it needs a
+    // callee-saved one and z, used last, is evicted back to its
+    // definition. x then has two pieces in two registers, with a move
+    // before the call and one on the edge B0 -> B2 that jumps over it:
+    // its first piece goes to the register of the second, free since z
+    // left it, and nothing moves.
+    //
+    // B0: y = 1; z = 2; call; x = 5; c = 1; brif c, B1, B2
+    // B1: call; jump B3        B2: jump B3
+    // B3: out x; out y; out z; ret
+    let mut f = RaFunc::default();
+    let v: Vec<VReg> = (0..4).map(|_| f.new_vreg(RegClass::Int)).collect();
+    let (y, z, x, c) = (v[0], v[1], v[2], v[3]);
+    let mut insts: Vec<TI> = Vec::new();
+    let caller: PRegSet = PRegSet::EMPTY.with(PReg(0)).with(PReg(1));
+    let mut emit = |f: &mut RaFunc, t: TI| {
+        let s = f.operands.len() as u32;
+        let mut clob = NO_CLOBBER;
+        match &t {
+            TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+            TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
+            TI::Call => clob = f.add_clobber_set(caller),
+            _ => {}
+        }
+        f.add_inst(s, 0, clob);
+        insts.push(t);
+    };
+    // B0
+    f.begin_block();
+    for t in [TI::Const(y, 1), TI::Const(z, 2), TI::Call, TI::Const(x, 5), TI::Const(c, 1), TI::CondBr(c)] {
+        emit(&mut f, t);
+    }
+    f.add_succ(1);
+    f.add_succ(2);
+    // B1
+    f.begin_block();
+    for t in [TI::Call, TI::Jump] {
+        emit(&mut f, t);
+    }
+    f.add_succ(3);
+    // B2
+    f.begin_block();
+    emit(&mut f, TI::Jump);
+    f.add_succ(3);
+    // B3
+    f.begin_block();
+    for t in [TI::Out(x), TI::Out(y), TI::Out(z), TI::Ret] {
+        emit(&mut f, t);
+    }
+    let prog = Prog { f, insts };
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    let e = env(4);
+    ra.run(&prog.f, &e, &mut o).unwrap();
+    let want = run_ref(&prog);
+    assert_eq!(want, vec![5, 1, 2]);
+    assert_eq!(run_alloc(&prog, &o, &e, 1), want);
+    let reg_to_reg = o.edits.iter().filter(|m| matches!((m.from, m.to), (Loc::Reg(_), Loc::Reg(_)))).count();
+    assert_eq!(reg_to_reg, 0, "{:?}\n{}", o.edits, ra.dump());
 }
 
 #[test]
@@ -1026,7 +1095,7 @@ fn random_vector_programs() {
     let mut ra = RegAllocator::new();
     let mut o = RaOutput::default();
     let mut vector_cycle_slots = 0;
-    for seed in 1..4000u64 {
+    for seed in 1..seeds(4000) {
         let nf = 3 + (seed % 6) as usize;
         let p = gen_vec_prog(seed, nf);
         let (e, _, _) = venv(nf);

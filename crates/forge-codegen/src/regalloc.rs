@@ -1759,6 +1759,14 @@ impl RegAllocator {
                 if to == slot {
                     continue;
                 }
+                // Waiting in its slot at the end of every predecessor (each
+                // ends in a jump to here: critical edges are split): one
+                // reload at the start of the block, not one per edge.
+                let (ps, pe) = (self.pred_start[s as usize] as usize, self.pred_start[s as usize + 1] as usize);
+                if pe - ps > 1 && self.preds[ps..pe].iter().all(|&p| self.loc_of(self.child_at(v as u32, 2 * (f.blocks[p as usize].inst_end - 1))) == slot) {
+                    self.raw_edits.push((f.blocks[s as usize].inst_start, 0, slot, to, f.vreg_class[v]));
+                    continue;
+                }
                 for pi in self.pred_start[s as usize]..self.pred_start[s as usize + 1] {
                     let p = self.preds[pi as usize];
                     let pend = 2 * (f.blocks[p as usize].inst_end - 1);
