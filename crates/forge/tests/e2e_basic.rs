@@ -99,11 +99,12 @@ int main() {
     if !dis.is_empty() {
         // The inner loop's test branches back to its body and falls out
         // into the edge's moves and their jump back to the outer header:
-        // with the jump into the inner loop, two `b` in all.
+        // with the jump into the inner loop, at most two `b` in all (one
+        // when the inner loop's test is copied ahead of its entry).
         let lines: Vec<&str> = dis.lines().filter(|l| l.contains('\t')).collect();
         let test = lines.iter().rposition(|l| l.contains("\tb.")).unwrap();
         assert!(lines[test + 1].contains("\tmov\t") && lines[test + 2].contains("\tb\t"), "exit edge after the inner loop:\n{dis}");
-        assert_eq!(dis.matches("\tb\t").count(), 2, "no jump to the exit edge:\n{dis}");
+        assert!(dis.matches("\tb\t").count() <= 2, "no jump to the exit edge:\n{dis}");
     }
 }
 
