@@ -54,10 +54,21 @@ pub(crate) fn enabled() -> bool {
 /// does not ask for LTO: the mode is on for executables, not for test
 /// harnesses (a package can have dozens, each one the whole program
 /// again), and an executable that cannot use it is built without a word.
-/// Only for Darwin targets, where the mode is measured and tested with
-/// every change; elsewhere `FORGE_LTO=1` asks for it.
+/// Only for the targets where the mode is measured and tested
+/// ([`auto_target`]); elsewhere `FORGE_LTO=1` asks for it.
 pub(crate) fn auto() -> bool {
     std::env::var("FORGE_LTO").is_ok_and(|v| v == "auto")
+}
+
+/// The targets `FORGE_LTO=auto` applies to: Darwin, and aarch64 and x86_64
+/// Linux with glibc (ELF needs nothing of its own: an internalized function
+/// is a local symbol, the dependencies' objects stay in their rlibs as
+/// unloaded archive members, and the module's one object carries its own
+/// `.eh_frame` and `.gcc_except_table`). Not Windows (experimental).
+fn auto_target(target: &rustc_target::spec::Target) -> bool {
+    use rustc_target::spec::{Arch, Env, Os};
+    target.is_like_darwin
+        || (matches!(target.os, Os::Linux) && matches!(target.env, Env::Gnu) && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
 }
 
 fn sidecar(rlib: &Path) -> PathBuf {
@@ -79,7 +90,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     if !enabled() || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || tcx.sess.opts.incremental.is_some() {
         return Role::None;
     }
-    if auto() && !tcx.sess.target.is_like_darwin {
+    if auto() && !auto_target(&tcx.sess.target) {
         return Role::None;
     }
     if types == [CrateType::Rlib] {

@@ -50,6 +50,11 @@ use crate::store::{self, Manifest, Method, Output, Store};
 
 pub const HOST_TARGET: &str = "aarch64-apple-darwin";
 
+/// The targets Forge compiles for when `--target` names one: the host, and
+/// aarch64 and x86_64 Linux (cross-compiled: the linker is the one cargo
+/// is configured with for the target, e.g. `scripts/linux/env.sh`).
+pub const FORGE_TARGETS: [&str; 3] = [HOST_TARGET, "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"];
+
 /// What the `forge` front-end decided, passed through the environment.
 #[derive(Clone)]
 pub struct Ctx {
@@ -256,7 +261,7 @@ impl Invocation {
             // and the plugin has neither type.
             && self.crate_name != "compiler_builtins"
             && !self.crate_types.iter().any(|t| t == "proc-macro")
-            && self.target.as_deref().is_none_or(|t| t == HOST_TARGET)
+            && self.target.as_deref().is_none_or(|t| FORGE_TARGETS.contains(&t))
             && self.emit.iter().any(|e| e == "link")
     }
 
@@ -1245,7 +1250,9 @@ mod tests {
         assert!(uw(&base.replace("-C panic=abort", "")), "panic=unwind builds and tests go through Forge");
         assert!(!uw(&base.replace("--crate-type lib", "--crate-type proc-macro")));
         assert!(!forge(&base.replace("--crate-type lib", "--crate-type proc-macro")));
-        assert!(!forge(&format!("{base} --target x86_64-unknown-linux-gnu")));
+        assert!(forge(&format!("{base} --target x86_64-unknown-linux-gnu")));
+        assert!(forge(&format!("{base} --target aarch64-unknown-linux-gnu")));
+        assert!(!forge(&format!("{base} --target wasm32-wasip1")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
         assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
         let _ = fs::remove_dir_all(&f.dir);
