@@ -633,6 +633,8 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
         let self_moves = lc.insts[mb.start as usize..mb.end as usize - 1].iter().all(|mi| match *mi {
             MInst::Mov { rd, rm } => rd == rm,
             MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => rd == rn,
+            // A constant passed as a block argument (compared below).
+            MInst::LoadConst { .. } => true,
             _ => false,
         });
         if !self_moves {
@@ -679,6 +681,15 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
                 let (x, y) = (&edits[a.1 as usize + j], &edits[b.1 as usize + j]);
                 x.from == y.from && x.to == y.to && x.class == y.class
             })
+            && {
+                // Blocks that also set constants: the same instructions,
+                // with the moves at the same places between them.
+                let (ma, mb) = (&lc.mblocks[ec.id_to_index[a.3 as usize] as usize], &lc.mblocks[ec.id_to_index[b.3 as usize] as usize]);
+                let (ia, ib) = (&lc.insts[ma.start as usize..ma.end as usize - 1], &lc.insts[mb.start as usize..mb.end as usize - 1]);
+                let consts = |s: &[MInst]| s.iter().any(|mi| matches!(mi, MInst::LoadConst { .. }));
+                (!consts(ia) && !consts(ib))
+                    || (ia == ib && (0..a.2 as usize).all(|j| edits[a.1 as usize + j].gap - ma.start == edits[b.1 as usize + j].gap - mb.start))
+            }
     };
     let mut merged = false;
     for i in 1..cands.len() {
@@ -811,6 +822,16 @@ fn emit_body(
                 em.last_cmp = None;
                 let e = edits[ek];
                 let vec = e.class == RegClass::Vector;
+                // Two reloads from, or two stores to, neighbouring spill
+                // slots: one ldp / stp.
+                if ek + 1 < edits.len()
+                    && edits[ek + 1].gap == i
+                    && let Some(word) = em.pair_edits(&e, &edits[ek + 1])
+                {
+                    em.put(word);
+                    ek += 2;
+                    continue;
+                }
                 match (e.from, e.to) {
                     (Loc::Reg(a), Loc::Reg(b)) if is_fpr(a) == is_fpr(b) => {
                         if !em.cp_mov(b, a) {
@@ -1201,6 +1222,39 @@ impl Emitter<'_> {
 
     fn spill_off(&self, s: u32) -> i64 {
         (self.frame.spill_base + 8 * s) as i64
+    }
+
+    /// The `ldp` / `stp` that does two consecutive allocator moves at once:
+    /// two reloads into different registers of one bank, or two stores,
+    /// from or to two neighbouring 8-byte spill slots within reach.
+    fn pair_edits(&mut self, a: &forge_codegen::Edit, b: &forge_codegen::Edit) -> Option<u32> {
+        if a.class == RegClass::Vector || b.class == RegClass::Vector {
+            return None;
+        }
+        let (load, ra, s, rb, t) = match (a.from, a.to, b.from, b.to) {
+            (Loc::Stack(s), Loc::Reg(ra), Loc::Stack(t), Loc::Reg(rb)) if ra != rb => (true, ra, s, rb, t),
+            (Loc::Reg(ra), Loc::Stack(s), Loc::Reg(rb), Loc::Stack(t)) => (false, ra, s, rb, t),
+            _ => return None,
+        };
+        if is_fpr(ra) != is_fpr(rb) || ra.0 >= 64 || rb.0 >= 64 {
+            return None;
+        }
+        let (lo, r1, r2) = if s + 1 == t {
+            (s, ra, rb)
+        } else if t + 1 == s {
+            (t, rb, ra)
+        } else {
+            return None;
+        };
+        let off = self.spill_off(lo);
+        if !(0..=504).contains(&off) {
+            return None;
+        }
+        if load {
+            self.cp_def(ra);
+            self.cp_def(rb);
+        }
+        Some(enc_ldp_stp(load, is_fpr(ra), 2, hw(r1), hw(r2), 31, off as i32))
     }
 
     /// Emits an allocator move; `vec` moves a 128-bit vector value.
