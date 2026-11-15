@@ -30,6 +30,15 @@ pub struct CompileOptions {
     /// wrappers by name). For wrappers the caller knows to only forward,
     /// such as the allocator shim of the crate being linked.
     pub import_redirects: Vec<(String, String)>,
+    /// Symbol names of the allocator entry points `alloc(size, align)`,
+    /// `dealloc(ptr, size, align)` and `realloc(ptr, old_size, align,
+    /// new_size)`, when they are known to end in the C allocator the way
+    /// Rust's `System` does on Unix: `malloc(size)` / `realloc(ptr,
+    /// new_size)` when `align <= 16 && align <= size`, `free(ptr)` always.
+    /// Calls where that condition is known (after optimization) call the C
+    /// function directly. A size of zero is not allowed by the entry
+    /// points' contract, so `align == 1` always qualifies.
+    pub system_alloc: Option<[String; 3]>,
 }
 
 impl Default for CompileOptions {
@@ -41,6 +50,7 @@ impl Default for CompileOptions {
             threads: 0,
             function_sections: true,
             import_redirects: Vec::new(),
+            system_alloc: None,
         }
     }
 }
@@ -119,6 +129,9 @@ pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) 
             ir::unwind::split_unwind_edges(body);
         }
     }
+    if let Some(names) = &opts.system_alloc {
+        call_system_allocator(&mut module, names);
+    }
     for (from, to) in &opts.import_redirects {
         module.decls.redirect_import(from, to);
     }
@@ -128,6 +141,64 @@ pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) 
         .map_err(|e| Error(e.to_string()))?;
     stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
     Ok((obj, stats))
+}
+
+/// See [`CompileOptions::system_alloc`].
+fn call_system_allocator(module: &mut ir::Module, names: &[String; 3]) {
+    use ir::{InstData, Linkage, Signature, Type};
+    let ids = [0, 1, 2].map(|k| module.decls.func_by_name(&names[k]).filter(|&id| module.decls.func(id).linkage == Linkage::Import));
+    if ids.iter().all(|i| i.is_none()) {
+        return;
+    }
+    const LIBC: [&str; 3] = ["malloc", "free", "realloc"];
+    let mut libc: [Option<ir::FuncId>; 3] = [None; 3];
+    let decls = &mut module.decls;
+    let mut todo: Vec<(ir::Inst, usize)> = Vec::new();
+    for body in module.bodies.iter_mut().flatten() {
+        todo.clear();
+        for (_, i) in body.layout_insts() {
+            let InstData::Call { callee, args } = *body.inst(i) else { continue };
+            let Some(k) = ids.iter().position(|&x| x == Some(callee)) else { continue };
+            let a = body.list(args);
+            let cst = |v: ir::Value| match body.value_inst_data(body.resolve(v)) {
+                Some(&InstData::Iconst { imm, .. }) => Some(imm as u64),
+                _ => None,
+            };
+            let small = |align: ir::Value, size: ir::Value| {
+                cst(align).is_some_and(|al| al == 1 || (matches!(al, 2 | 4 | 8 | 16) && cst(size).is_some_and(|s| s >= al)))
+            };
+            let ok = match k {
+                0 => a.len() == 2 && body.num_results(i) == 1 && small(a[1], a[0]),
+                1 => a.len() == 3 && body.num_results(i) == 0,
+                _ => a.len() == 4 && body.num_results(i) == 1 && small(a[2], a[3]),
+            };
+            if ok {
+                todo.push((i, k));
+            }
+        }
+        for &(i, k) in &todo {
+            let InstData::Call { callee: old, args } = *body.inst(i) else { unreachable!() };
+            let a = body.list(args);
+            let (vals, n): ([ir::Value; 2], usize) = match k {
+                0 => ([a[0], a[0]], 1),
+                1 => ([a[0], a[0]], 1),
+                _ => ([a[0], a[3]], 2),
+            };
+            let id = *libc[k].get_or_insert_with(|| {
+                let sig = match k {
+                    0 => Signature::new(&[Type::PTR], &[Type::PTR]),
+                    1 => Signature::new(&[Type::PTR], &[]),
+                    _ => Signature::new(&[Type::PTR, Type::PTR], &[Type::PTR]),
+                };
+                let id = decls.declare_func(LIBC[k], sig, Linkage::Import);
+                let nounwind = decls.func(old).nounwind;
+                decls.funcs[id.index()].nounwind |= nounwind;
+                id
+            });
+            let args = body.make_list(&vals[..n]);
+            body.insts[i.index()] = InstData::Call { callee: id, args };
+        }
+    }
 }
 
 /// Runs the optimizer on `module` (exposed for tools and benchmarks).

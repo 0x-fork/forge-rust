@@ -31,6 +31,7 @@ mod stub {
         pub threads: usize,
         pub function_sections: bool,
         pub import_redirects: Vec<(String, String)>,
+        pub system_alloc: Option<[String; 3]>,
     }
 
     pub(crate) fn check_target(_triple: &str) -> Result<(), String> {
