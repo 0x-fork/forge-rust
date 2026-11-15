@@ -771,9 +771,14 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let mut place = vec![1u8; items.len()];
     if !env_flag_frame_order() {
         let mut order: Vec<usize> = (0..items.len()).filter(|&i| items[i].0 > 0).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(items[i].0));
-        // The top window loses the callee-saved pushes and up to 15 bytes of padding.
-        let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - 16 } else { 0 };
+        // Accesses per byte of window taken (8-byte units).
+        order.sort_by_key(|&i| std::cmp::Reverse((items[i].0 as u64 * 64 / align_up(items[i].1.max(8), 8) as u64, items[i].0)));
+        // The top window loses the callee-saved pushes and the padding
+        // that aligns the frame (as estimated from the sizes; alignment
+        // gaps may push the last items out).
+        let est = items.iter().fold(outgoing, |o, it| align_up(o, it.2) + it.1);
+        let pad = align_up(est, 16) - est + if saved.len() % 2 == 1 { 8 } else { 0 };
+        let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - pad as i64 } else { 0 };
         let mut bot_cap: i64 = 128 - outgoing as i64;
         for i in order {
             let sz = align_up(items[i].1, items[i].2) as i64;
