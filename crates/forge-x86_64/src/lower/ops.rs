@@ -281,6 +281,48 @@ impl<'a> Lower<'a> {
             self.fuse(d);
             return self.add_amode(d, args[0], args[1], disp);
         }
+        // `x + y` / `x + (y << k)` only used as the address of loads and
+        // stores of its block: every one of them takes the indexed mode
+        // and the add dies (its operands get one more reader each). Not
+        // with a displacement: `d(b, i, s)` has no one-instruction arm64
+        // translation, unlike `(b, i, s)`.
+        if disp == 0
+            && self.c.other_uses[a.index()] == 0
+            && let Some(d) = self.f.value_inst(a)
+            && self.c.inst_block[d.index()] == self.c.inst_block[user.index()]
+            && !self.c.fused[d.index()]
+            && self.c.hoist_to[d.index()] == NONE
+            && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
+            && self.iconst(args[0]).is_none()
+            && self.iconst(args[1]).is_none()
+        {
+            self.consume(a);
+            let (x, y) = (self.f.resolve(args[0]), self.f.resolve(args[1]));
+            for (b, i) in [(x, y), (y, x)] {
+                if b != i
+                    && self.c.uses[i.index()] == 1
+                    && let Some(di) = self.f.value_inst(i)
+                    && self.c.inst_block[di.index()] == self.c.inst_block[d.index()]
+                    && !self.c.fused[di.index()]
+                    && self.c.hoist_to[di.index()] == NONE
+                    && let InstData::Binary { op: BinaryOp::Ishl, args: sa } = *self.f.inst(di)
+                    && let Some(k) = self.iconst(sa[1])
+                    && (1..=3).contains(&(k & 63))
+                {
+                    let s = self.f.resolve(sa[0]);
+                    self.c.uses[b.index()] += 1;
+                    self.c.uses[s.index()] += 1;
+                    let base = self.reg(b);
+                    let index = self.reg(s);
+                    return AMode::Index { base, index, shift: (k & 63) as u8, disp };
+                }
+            }
+            self.c.uses[x.index()] += 1;
+            self.c.uses[y.index()] += 1;
+            let base = self.reg(x);
+            let index = self.reg(y);
+            return AMode::Index { base, index, shift: 0, disp };
+        }
         let base = self.reg(a);
         AMode::Base { base, disp }
     }
@@ -623,6 +665,39 @@ impl<'a> Lower<'a> {
                             self.emit(MInst::AluImm { op: aop, sz, flags: false, rd, rn, imm });
                         }
                         return Ok(());
+                    }
+                }
+                // x + (p <u q): the carry of `cmp p, q` (`adc x, 0`; for
+                // `>=`, `sbb x, -1`).
+                if op == BinaryOp::Iadd && bits >= 32 {
+                    for (x, y) in [(a, b), (b, a)] {
+                        if let Some(du) = self.fusable(y, inst)
+                            && let InstData::Unary { op: UnaryOp::Uext, arg: c, .. } = *f.inst(du)
+                            && let Some(dc) = self.fusable(c, du)
+                            && let InstData::Icmp { cc, args } = *f.inst(dc)
+                            && self.ty(args[0]).bits() <= 64
+                            && f.resolve(x) != f.resolve(y)
+                        {
+                            let (p, q, lt) = match cc {
+                                IntCC::Ult => (args[0], args[1], true),
+                                IntCC::Ugt => (args[1], args[0], true),
+                                IntCC::Uge => (args[0], args[1], false),
+                                IntCC::Ule => (args[1], args[0], false),
+                                _ => break,
+                            };
+                            // `emit_icmp` would swap a constant to the right.
+                            if self.iconst(p).is_some() {
+                                break;
+                            }
+                            self.fuse(du);
+                            self.fuse(dc);
+                            let rn = self.reg(x);
+                            let got = self.emit_icmp(if lt { IntCC::Ult } else { IntCC::Uge }, p, q, Some(dc), inst);
+                            debug_assert!(got == if lt { Cc::B } else { Cc::Ae });
+                            let (aop, imm) = if lt { (AluOp::Adc, 0) } else { (AluOp::Sbb, -1) };
+                            self.emit(MInst::AluImm { op: aop, sz, flags: false, rd, rn, imm });
+                            return Ok(());
+                        }
                     }
                 }
                 // x + (y << k): lea

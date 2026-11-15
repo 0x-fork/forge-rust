@@ -121,6 +121,9 @@ impl Cc {
 pub enum AluOp {
     Add = 0,
     Or = 1,
+    /// `adc` / `sbb` (immediate forms only): read the carry flag.
+    Adc = 2,
+    Sbb = 3,
     And = 4,
     Sub = 5,
     Xor = 6,
@@ -130,7 +133,7 @@ pub enum AluOp {
 
 impl AluOp {
     pub fn commutes(self) -> bool {
-        !matches!(self, AluOp::Sub)
+        !matches!(self, AluOp::Sub | AluOp::Sbb)
     }
 }
 
@@ -746,7 +749,14 @@ impl MInst {
 
     /// Reads the condition flags set by an earlier instruction.
     pub fn reads_flags(&self) -> bool {
-        matches!(self, MInst::Setcc { .. } | MInst::Cmov { .. } | MInst::FCmov { .. } | MInst::CondBr { .. })
+        matches!(
+            self,
+            MInst::Setcc { .. }
+                | MInst::Cmov { .. }
+                | MInst::FCmov { .. }
+                | MInst::CondBr { .. }
+                | MInst::AluImm { op: AluOp::Adc | AluOp::Sbb, .. }
+        )
     }
 
     /// Leaves the condition flags untouched (so a flag-setting instruction
