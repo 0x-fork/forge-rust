@@ -132,6 +132,9 @@ struct Emitter<'a> {
     /// Offsets of the labels bound so far (NONE otherwise).
     bound: Vec<u32>,
     scratch_busy: bool,
+    /// The flags are dead at the gap whose edits are being emitted: a
+    /// rematerialized zero may be an `xor` (2-3 bytes instead of 5-6).
+    gap_flags_live: bool,
     /// xmm15 holds the scratch value of a parallel move of floats.
     xscratch_busy: bool,
     rsp_bias: i32,
@@ -339,6 +342,7 @@ fn emit_once(
         slot_off,
         bound: vec![NONE; lc.num_mblock_ids as usize],
         scratch_busy: false,
+        gap_flags_live: true,
         xscratch_busy: false,
         rsp_bias: 0,
         num_insts: 0,
@@ -998,11 +1002,20 @@ fn emit_body(
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
             }
+            if ek < edits.len() && edits[ek].gap == i {
+                // Whether instruction `i` or a later one reads the flags
+                // before any changes them (a zero may then not be an `xor`).
+                em.gap_flags_live = lc.insts[i as usize..mb.end as usize]
+                    .iter()
+                    .find(|m| m.reads_flags() || !m.keeps_flags())
+                    .is_some_and(|m| m.reads_flags());
+            }
             while ek < edits.len() && edits[ek].gap == i {
                 let e = edits[ek];
                 em.emit_edit(e.from, e.to, e.class)?;
                 ek += 1;
             }
+            em.gap_flags_live = true;
             let mi = lc.insts[i as usize];
             // Flags are live after `i` if a later instruction of the block
             // reads them before any other one changes them.
@@ -1457,7 +1470,8 @@ impl Emitter<'_> {
         }
     }
 
-    /// Recomputes the rematerializable vreg `v` into `to` (flags untouched).
+    /// Recomputes the rematerializable vreg `v` into `to` (flags untouched
+    /// unless [`Self::gap_flags_live`] is false).
     fn remat(&mut self, v: u32, to: Loc, scratch: PReg) -> R<()> {
         let di = self.remat_def[v as usize];
         if di == NONE {
@@ -1476,7 +1490,11 @@ impl Emitter<'_> {
         match (self.insts[di as usize], to) {
             (MInst::MovImm { sz, value, .. }, Loc::Reg(p)) => {
                 let value = if sz == Sz::L { value & 0xffff_ffff } else { value };
-                self.mov_ri(hw(p), value);
+                if value == 0 && !self.gap_flags_live {
+                    self.grp1_rr(6, Sz::L, hw(p), hw(p));
+                } else {
+                    self.mov_ri(hw(p), value);
+                }
             }
             (MInst::MovImm { sz, value, .. }, Loc::Stack(s)) => {
                 let value = if sz == Sz::L { value & 0xffff_ffff } else { value };
@@ -2535,6 +2553,7 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         slot_off: &[],
         bound: vec![NONE; 4],
         scratch_busy: false,
+        gap_flags_live: true,
         xscratch_busy: false,
         rsp_bias: 0,
         num_insts: 0,
