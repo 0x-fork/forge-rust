@@ -15,8 +15,13 @@
 //!   raised for single-call-site local functions and calls inside loops;
 //!   caller growth is capped, and so are the copies of one callee in one
 //!   caller (`REPEAT_MAX`).
+//! * At O3, a call site estimated to run in at most one call of its
+//!   function out of eight (`rare_blocks`) gets the O2 threshold.
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
+//! * Before the late phase, every call that is left of a callee no larger
+//!   than its call takes the body (`tiny_callees`), and the functions this
+//!   leaves without a reference are removed too.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -220,10 +225,19 @@ fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
 /// SCCs lets the other members be inlined into each other and into the heads
 /// (bottom-up, as for acyclic code). Returns `(scc ids, heads, call graph
 /// without the dropped edges)`.
+///
+/// `single`: local functions with one call site, in another function,
+/// and no other reference. Such a function is inlined at that site and
+/// disappears, so up to `SINGLE` instructions it is not cut for its size:
+/// every cycle through it goes through its caller, and is broken there.
+/// (Larger ones are few, and their bodies would go through the early
+/// phase a second time in the caller: on syn, 15 functions more for 1.2%
+/// of the optimizer's time.)
 fn break_cycles(
     nf: usize,
     succ: Vec<Vec<FuncId>>,
     sizes: &[usize],
+    single: &[bool],
 ) -> (Vec<u32>, BitSet, Vec<Vec<FuncId>>) {
     let mut head = BitSet::new(nf);
     let mut cur = succ;
@@ -234,13 +248,14 @@ fn break_cycles(
     // `TokenStream::drop`) stay inlinable; inlining the big ones into each
     // other costs compile time for little.
     const SMALL: usize = 40;
+    const SINGLE: usize = 250;
     {
         let scc = sccs(nf, &cur);
         let mut count = vec![0u32; nf];
         for &c in &scc {
             count[c as usize] += 1;
         }
-        let big: Vec<bool> = (0..nf).map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL).collect();
+        let big: Vec<bool> = (0..nf).map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL && !(single[f] && sizes[f] <= SINGLE)).collect();
         for f in 0..nf {
             if big[f] {
                 head.insert(f);
@@ -409,7 +424,10 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
             }
         }
     }
-    let (scc, head, succ) = break_cycles(nf, succ, &sizes);
+    let single: Vec<bool> = (0..nf)
+        .map(|g| decls.funcs[g].linkage == Linkage::Local && call_sites[g] == 1 && !addr_taken.contains(g) && !succ[g].contains(&FuncId::new(g)))
+        .collect();
+    let (scc, head, succ) = break_cycles(nf, succ, &sizes, &single);
     // Functions whose summary is not guaranteed final when another one
     // looks at it: cycle heads (cut edges are not dependencies), members
     // of cycles that could not be broken, and address-taken functions (a
@@ -620,25 +638,36 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
             }
         }
     }
-    let mut bodies: Vec<&mut Function> = m.bodies.iter_mut().flatten().collect();
-    let total: usize = bodies.iter().map(|b| b.insts.len()).sum();
+    // Callees no larger than their call (see `tiny_callees`): every call
+    // of one that is left takes its body now, whatever kept the first
+    // round from it.
+    let tiny = if level >= OptLevel::O2 { tiny_callees(m) } else { Vec::new() };
+    let any_tiny = tiny.iter().any(|t| t.is_some());
+    let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
+    let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(bodies.len() / 4 + 1);
     // Every summary is final now.
     let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: None });
     let cx = PassCtx { decls, level, attrs };
+    let finish = |fid: FuncId, f: &mut Function| {
+        if any_tiny && inline_tiny(f, fid, decls, &tiny) {
+            run_passes(TINY_CLEANUP, f, &cx);
+        }
+        if f.opt_cap != 0 {
+            let lv = crate::capped(level, f);
+            run_passes(crate::pipeline_late(lv), f, &PassCtx { level: lv, ..cx });
+        } else {
+            run_passes(late, f, &cx);
+        }
+    };
     if threads <= 1 || total < 20_000 {
-        for b in bodies {
-            if b.opt_cap != 0 {
-                let lv = crate::capped(level, b);
-                run_passes(crate::pipeline_late(lv), b, &PassCtx { level: lv, ..cx });
-            } else {
-                run_passes(late, b, &cx);
-            }
+        for (fid, b) in bodies {
+            finish(fid, b);
         }
     } else {
         // Largest first for load balance; workers pull from a shared index.
-        bodies.sort_by_key(|b| std::cmp::Reverse(b.insts.len()));
-        let slots: Vec<Mutex<Option<&mut Function>>> = bodies.into_iter().map(|b| Mutex::new(Some(b))).collect();
+        bodies.sort_by_key(|(_, b)| std::cmp::Reverse(b.insts.len()));
+        let slots: Vec<Mutex<Option<(FuncId, &mut Function)>>> = bodies.into_iter().map(|b| Mutex::new(Some(b))).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads {
@@ -646,18 +675,148 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(slot) = slots.get(i) else { break };
-                        let f = slot.lock().unwrap().take().unwrap();
-                        if f.opt_cap != 0 {
-                            let lv = crate::capped(level, f);
-                            run_passes(crate::pipeline_late(lv), f, &PassCtx { level: lv, ..cx });
-                        } else {
-                            run_passes(late, f, &cx);
-                        }
+                        let (fid, f) = slot.lock().unwrap().take().unwrap();
+                        finish(fid, f);
                     }
                 });
             }
         });
     }
+    if any_tiny {
+        // The tiny functions whose calls are all gone.
+        remove_dead_functions(m);
+    }
+}
+
+/// Largest body, over the cost of the call it replaces, that
+/// [`inline_tiny`] takes at any number of call sites: the two instructions
+/// a constant result or argument costs (`Token::display`: the address and
+/// length of a string; `Token::peek`: `peek_keyword(cursor, "fn")`).
+const TINY_SLACK: usize = 2;
+/// Largest body it takes when the function disappears with its last
+/// call (a local one here, an exported one in the linker, unless another
+/// crate uses it), and what a function costs besides its body, in
+/// instructions (a symbol with its name, an unwind entry, alignment: 106
+/// bytes each in syn): the call sites together may grow by that much plus
+/// the body.
+const TINY_MAX: usize = 24;
+const TINY_FUNCTION: usize = 24;
+/// Tiny bodies inlined into each other at one call site, at most.
+const TINY_DEPTH: u8 = 4;
+/// What follows [`inline_tiny`] in a function it changed: the blocks it
+/// split are merged again; the late phase does the rest (running
+/// `instcombine cse dce` here as well costs 2% of the optimizer's time on
+/// syn and changes nothing).
+const TINY_CLEANUP: &[&str] = &["cfg_simplify"];
+
+/// The bodies that cost about what a call of them does (a constant, a
+/// field, a forwarded call), by function. The first round leaves calls of
+/// such functions behind: in cold blocks, between members of a recursive
+/// family, and wherever the callee became known only after it (a function
+/// pointer argument of a callee inlined there: the `peek` and `display`
+/// of every token type in `Lookahead1::peek`). Out of line, each one
+/// costs its call sites what its body would, plus a function, a symbol
+/// and an unwind entry.
+fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
+    let nf = m.decls.funcs.len();
+    // Direct call sites; `u32::MAX` for a function whose address is taken
+    // (it stays, whatever happens to its calls).
+    let mut sites = vec![0u32; nf];
+    for b in m.bodies.iter().flatten() {
+        for (_, i) in b.layout_insts() {
+            match b.inst(i) {
+                InstData::Call { callee, .. } => sites[callee.index()] = sites[callee.index()].saturating_add(1),
+                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => sites[g.index()] = u32::MAX,
+                _ => {}
+            }
+        }
+    }
+    for d in &m.decls.datas {
+        for r in &d.relocs {
+            if let Symbol::Func(g) = r.target {
+                sites[g.index()] = u32::MAX;
+            }
+        }
+    }
+    m.bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let b = b.as_ref()?;
+            let d = &m.decls.funcs[i];
+            let entry = b.entry_block()?;
+            if d.inline == InlineHint::Never || b.sig.variadic_from.is_some() || b.sig != d.sig {
+                return None;
+            }
+            // A call of these marks its block as cold.
+            if d.cold || d.noreturn {
+                return None;
+            }
+            // Nothing larger is ever looked at.
+            if b.layout.len() > 4 || b.layout.iter().map(|&x| b.block_insts(x).len()).sum::<usize>() > 2 * TINY_MAX {
+                return None;
+            }
+            if direct_callees(b).any(|g| g.index() == i) {
+                return None;
+            }
+            let call = 2 + b.block_params(entry).len() / 2;
+            let cost = inline_cost(b);
+            let vanishes = sites[i] != u32::MAX;
+            let fits = cost <= call + TINY_SLACK
+                || (vanishes && cost <= TINY_MAX && (cost - call) * sites[i] as usize <= cost + TINY_FUNCTION);
+            fits.then(|| b.clone())
+        })
+        .collect()
+}
+
+/// Inlines every call of a [`tiny_callees`] body in `f`. Returns whether
+/// `f` changed.
+fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Function>]) -> bool {
+    let is_tiny = |g: FuncId| g != fid && tiny.get(g.index()).is_some_and(|t| t.is_some());
+    if !direct_callees(f).any(is_tiny) {
+        return false;
+    }
+    let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
+    let mut work: Vec<(Block, u8)> = f.layout.iter().rev().map(|&b| (b, 0)).collect();
+    let mut count = 0usize;
+    while let Some((b, depth)) = work.pop() {
+        let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| match *f.inst(i) {
+            InstData::Call { callee, .. } if is_tiny(callee) => Some((pos, i, callee)),
+            _ => None,
+        });
+        let Some((pos, call, callee)) = pick else { continue };
+        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, tiny[callee.index()].as_ref().unwrap(), None, Some(decls));
+        work.push((cont, depth));
+        if depth < TINY_DEPTH {
+            work.extend(blocks.iter().rev().map(|&nb| (nb, depth + 1)));
+        }
+        blocks.push(cont);
+        after.entry(b).or_default().extend(blocks);
+        count += 1;
+        if count > 10_000 {
+            break;
+        }
+    }
+    if count == 0 {
+        return false;
+    }
+    // Inlined blocks follow their call site.
+    let mut layout = Vec::with_capacity(f.blocks.len());
+    let mut stack: Vec<Block> = Vec::new();
+    for &b in f.layout.iter() {
+        stack.push(b);
+        while let Some(x) = stack.pop() {
+            layout.push(x);
+            if let Some(list) = after.get(&x) {
+                stack.extend(list.iter().rev().copied());
+            }
+        }
+    }
+    f.layout = layout;
+    if decls.unwind {
+        forge_ir::unwind::split_unwind_edges(f);
+    }
+    true
 }
 
 /// `call_indirect` of `symbol_addr @f` with a matching signature becomes a
@@ -676,6 +835,74 @@ pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
             }
         }
     }
+}
+
+/// A call site that runs in at most one call of its function out of
+/// `1 << RARE_SHIFT` (as [`rare_blocks`] estimates it) takes callees up
+/// to `RARE_THRESHOLD` only, the O2 threshold: what an inlined body saves
+/// there is that much less often, what it costs in size is the same.
+const RARE_SHIFT: u32 = 3;
+const RARE_THRESHOLD: usize = 45;
+
+/// The blocks of `f` that run in at most one call of `f` out of
+/// `1 << RARE_SHIFT`, by a static estimate: every `switch` (a `match` on
+/// an enum, a `?`, an `if let`) divides the calls that reach it evenly
+/// among its targets that are not cold; a block reached several ways
+/// takes the most frequent one; a two-way `brif` (a comparison: bounds,
+/// emptiness, a flag) does not divide. So the estimate only says "rare"
+/// of code behind three enum tests, or behind an arm of a wide `match`:
+/// the tail of a long parser (`parse_stmt` past its third `?`), the arms
+/// of `Item::fmt`. Back edges are ignored (calls inside loops keep their
+/// threshold anyway). Empty when no block is rare.
+fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
+    const ONE: u32 = 1 << 16;
+    let is_switch = |b: Block| matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Switch { .. }));
+    let Some(entry) = f.entry_block() else { return Vec::new() };
+    if !f.layout.iter().any(|&b| is_switch(b)) {
+        return Vec::new();
+    }
+    // Reverse postorder.
+    let n = f.blocks.len();
+    let mut seen = vec![false; n];
+    let mut post: Vec<Block> = Vec::with_capacity(f.layout.len());
+    let mut stack: Vec<(Block, SmallVec<[Block; 2]>, usize)> = vec![(entry, f.successors(entry), 0)];
+    seen[entry.index()] = true;
+    while let Some((b, succs, k)) = stack.last_mut() {
+        if let Some(&s) = succs.get(*k) {
+            *k += 1;
+            if !std::mem::replace(&mut seen[s.index()], true) {
+                stack.push((s, f.successors(s), 0));
+            }
+        } else {
+            post.push(*b);
+            stack.pop();
+        }
+    }
+    let mut order = vec![u32::MAX; n];
+    for (k, &b) in post.iter().rev().enumerate() {
+        order[b.index()] = k as u32;
+    }
+    let mut freq = vec![0u32; n];
+    freq[entry.index()] = ONE;
+    for &b in post.iter().rev() {
+        let unwind = match f.terminator(b).map(|t| f.inst(t)) {
+            Some(InstData::Invoke { unwind, .. }) => Some(unwind.block),
+            _ => None,
+        };
+        let succs = f.successors(b);
+        let mut live: SmallVec<[Block; 4]> = succs.iter().copied().filter(|&s| Some(s) != unwind && !is_cold_block(f, s, decls)).collect();
+        live.sort_unstable();
+        live.dedup();
+        let share = if is_switch(b) { freq[b.index()] / live.len().max(1) as u32 } else { freq[b.index()] };
+        for &s in &live {
+            if order[s.index()] > order[b.index()] {
+                freq[s.index()] = freq[s.index()].max(share);
+            }
+        }
+    }
+    let rare: Vec<bool> = freq.iter().map(|&x| x <= ONE >> RARE_SHIFT).collect();
+    // (Blocks out of the layout have no frequency.)
+    if f.layout.iter().any(|&b| rare[b.index()]) { rare } else { Vec::new() }
 }
 
 fn is_cold_block(f: &Function, b: Block, decls: &ModuleDecls) -> bool {
@@ -1001,6 +1228,9 @@ fn inline_into(
 
     // Cleanup code (see `CLEANUP_THRESHOLD`); the blocks inlined there
     // are cleanup code as well.
+    // Rarely executed blocks (see `rare_blocks`); the blocks inlined there
+    // are as rare.
+    let mut rare: Vec<bool> = if level >= OptLevel::O3 { rare_blocks(f, decls) } else { Vec::new() };
     let mut in_pad: Vec<bool> = if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
     let mut work: Vec<Block> = f.layout.iter().rev().copied().collect();
@@ -1059,6 +1289,12 @@ fn inline_into(
                     continue;
                 }
                 let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, cold && !pad, lvl_depth, nconst, &consts, ponly, false) };
+                if lvl_depth == 0 && rare.get(b.index()).copied().unwrap_or(false) {
+                    let d = decls.func(callee);
+                    let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
+                    let limit = RARE_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
+                    choice = choice.filter(|&(cost, _)| cost <= limit || single || d.inline == InlineHint::Always);
+                }
                 if pad && decls.func(callee).inline != InlineHint::Always {
                     choice = choice.filter(|&(cost, partial)| !partial && cost <= CLEANUP_THRESHOLD);
                 }
@@ -1105,6 +1341,10 @@ fn inline_into(
             depth[nb.index()] = d;
         }
         depth[cont.index()] = d;
+        if !rare.is_empty() {
+            let r = rare[b.index()];
+            rare.resize(f.blocks.len(), r);
+        }
         if !in_pad.is_empty() {
             let p = in_pad[b.index()];
             in_pad.resize(f.blocks.len(), p);

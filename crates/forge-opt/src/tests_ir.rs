@@ -449,6 +449,139 @@ block0(v0: i64):
 }
 
 #[test]
+fn tiny_callees_are_inlined_where_the_first_round_left_them() {
+    // `name` costs less than its call: the call in the cold block (never
+    // looked at by the cost model) takes its body and the function goes.
+    // `wide` is as small but has too many call sites left for its size:
+    // it stays out of line there.
+    let mut src = String::from(
+        r#"
+func @name() -> i64 local {
+block0:
+  v0 = iconst.i64 7
+  return v0
+}
+func @wide(i64) -> i64 local {
+block0(v0: i64):
+  v1 = load.i64 notrap aligned v0
+  v2 = load.i64 notrap aligned v0+8
+  v3 = iadd v1, v2
+  v4 = load.i64 notrap aligned v0+16
+  v5 = iadd v3, v4
+  v6 = load.i64 notrap aligned v0+24
+  v7 = iadd v5, v6
+  v8 = load.i64 notrap aligned v0+32
+  v9 = iadd v7, v8
+  return v9
+}
+func @main(i64) -> i64 export {
+block0(v0: i64):
+  brif v0, block1, block2
+block1:
+  return v0
+block2: cold
+  v1 = call @name()
+  v2 = iadd v1, v0
+  return v2
+}
+"#,
+    );
+    for k in 0..12 {
+        src.push_str(&format!(
+            "func @user{k}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  brif v1, block1, block2\nblock1:\n  return v1\nblock2: cold\n  v2 = call @wide(v0)\n  return v2\n}}\n"
+        ));
+    }
+    let m = opt(&src, OptLevel::O2, &[("main", vec![Val::i64(0)]), ("main", vec![Val::i64(5)])]);
+    let t = text(&m, "main");
+    assert_not(&t, "call");
+    assert_has(&t, "iconst.i64 7");
+    assert_eq!(text(&m, "name"), "<removed>");
+    assert_has(&text(&m, "user3"), "call @wide");
+    assert_ne!(text(&m, "wide"), "<removed>");
+}
+
+#[test]
+fn single_call_site_member_of_a_recursive_cycle_is_inlined() {
+    // `walk -> body -> walk`, all large: `body` is local and called from
+    // one place, so it is not cut out of the cycle for its size (the
+    // cycle is cut at `walk`, its caller): `walk` takes it and it
+    // disappears. `shared` (two call sites) stays out of line.
+    let stores = |src: &mut String| {
+        for k in 0..50 {
+            src.push_str(&format!("  store v1, v0+{}\n", 8 * k));
+        }
+    };
+    let mut src = String::from("func @body(i64, i64) -> i64 local {\nblock0(v0: i64, v1: i64):\n");
+    stores(&mut src);
+    src.push_str("  v2 = iconst.i64 1\n  v3 = isub v1, v2\n  v4 = call @walk(v0, v3)\n  v5 = call @shared(v0, v4)\n  return v5\n}\n");
+    src.push_str("func @shared(i64, i64) -> i64 local {\nblock0(v0: i64, v1: i64):\n");
+    stores(&mut src);
+    src.push_str("  v2 = iconst.i64 2\n  v3 = isub v1, v2\n  v4 = call @walk(v0, v3)\n  return v4\n}\n");
+    src.push_str("func @walk(i64, i64) -> i64 export {\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 3\n  v3 = icmp ult v1, v2\n  brif v3, block2, block1\nblock1:\n");
+    stores(&mut src);
+    src.push_str("  v4 = call @body(v0, v1)\n  v5 = call @shared(v0, v4)\n  return v5\nblock2:\n  return v1\n}\n");
+    let m = opt(&src, OptLevel::O2, &[]);
+    assert_eq!(text(&m, "body"), "<removed>");
+    assert_ne!(text(&m, "shared"), "<removed>");
+    assert_not(&text(&m, "walk"), "call @body");
+}
+
+#[test]
+fn rarely_executed_call_sites_take_small_callees_only() {
+    // `helper` (cost 60) is inlined at O3 where the function starts, not
+    // behind three enum tests (one call of `late` in eight gets there, by
+    // the estimate); `small` is inlined in both places.
+    let mut src = String::from("func @helper(i64, i64) -> i64 local {\nblock0(v0: i64, v1: i64):\n");
+    for k in 0..60 {
+        src.push_str(&format!("  store v1, v0+{}\n", 8 * k));
+    }
+    src.push_str("  return v1\n}\n");
+    src.push_str(
+        r#"func @small(i64, i64) -> i64 local {
+block0(v0: i64, v1: i64):
+  store v1, v0+800
+  store v1, v0+808
+  store v1, v0+816
+  store v1, v0+824
+  store v1, v0+832
+  store v1, v0+840
+  store v1, v0+848
+  store v1, v0+856
+  return v1
+}
+func @early(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = call @helper(v0, v1)
+  v3 = call @small(v0, v2)
+  return v3
+}
+func @late(i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  switch v1, block1 [0: block9]
+block1:
+  switch v2, block2 [0: block9]
+block2:
+  switch v3, block3 [0: block9]
+block3:
+  v4 = call @helper(v0, v1)
+  v5 = call @small(v0, v4)
+  return v5
+block9:
+  return v1
+}
+"#,
+    );
+    let m = opt(&src, OptLevel::O3, &[]);
+    assert_not(&text(&m, "early"), "call");
+    let t = text(&m, "late");
+    assert_has(&t, "call @helper");
+    assert_not(&t, "call @small");
+    // O2 inlines neither `helper` call: its threshold is the rare one.
+    let m = opt(&src, OptLevel::O2, &[]);
+    assert_has(&text(&m, "late"), "call @helper");
+}
+
+#[test]
 fn closure_env_slot_disappears_after_inlining() {
     // let k = 3; v.map(|x| x * k) -- the closure takes a pointer to its env.
     let src = r#"

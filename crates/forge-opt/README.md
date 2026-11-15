@@ -57,11 +57,43 @@ since (passes are deterministic, so this is exact).
   local it drops, which keeps the local in memory and lets what it owns
   escape, so `heap2stack`/`heapfwd` would keep an allocation that the
   `panic=abort` build removes.
+* Rare call sites, at O3: a static estimate gives every block the share
+  of its function's calls that reach it. A `switch` (a `match` on an enum,
+  a `?`, an `if let`) divides evenly among its targets that are not cold,
+  a merge takes its most frequent side, a `brif` does not divide, back
+  edges are ignored. A call outside loops at 1/8 or less (behind three
+  enum tests, or in an arm of a wide `match`) takes callees up to the O2
+  threshold only (45, ×2 `inlinehint`, +4 per constant argument);
+  `alwaysinline`, single-call-site and dropped-result callees are
+  exempt. synbench `__text` −1.5%, realworld −0.9%; cycles −0.16% /
+  +0.23% (median of paired runs), instructions −0.17% / +0.14%; 3.7%
+  less optimizer time on syn. (Dividing at `brif` as well, cutoff 1/4:
+  −3.7% `__text` and +0.65% instructions; a 1/16 cutoff: −1.0%.)
 * Growth cap per caller: max(4 × original, original + 3000), at most 60k
   (`alwaysinline` up to 200k).
 * Cloning remaps values, blocks, stack slots, signatures and switch tables;
   `return` becomes a jump to a continuation block whose params are the call
   results; inlined blocks are laid out right after the call site.
+* Recursive cycles are cut at their members larger than 40 instructions
+  (calls of them from inside the cycle are never inlined), except at a
+  local function of at most 250 instructions with one call site and no
+  other reference: every cycle through it goes through its caller, so it
+  is inlined there like any single-call-site function and disappears
+  (syn's `pat_struct`, `stmt_local`, the `surround` closures of
+  `to_tokens`). The bodies go through the early phase again in their
+  caller: 1.3% more optimizer time on syn.
+* Tiny callees, at O2 and O3, in the late phase's workers: a body that
+  costs at most its call + 2 (a constant, a field, a forwarded call) is
+  inlined at every call left of it, whatever kept the first round away (a
+  cold block, a recursive family, a callee that only became known when a
+  function pointer argument was inlined: `Token::peek` and `Token::display`
+  in syn's `Lookahead1::peek`). A body of cost up to 24 whose address is not
+  taken follows when its call sites together grow by no more than the body
+  plus 24, what a function costs besides its body (symbol, unwind entry).
+  `cold`, `noreturn` and `noinline` callees stay (a call of the first two
+  marks its block as cold). Changed functions rerun `cfg_simplify`; the
+  functions left without a reference are removed. synbench: 176 functions
+  fewer, file −1.5%, for 0.6% more optimizer time.
 * Afterwards `Local` functions with no remaining references (direct calls,
   `symbol_addr`, data relocations) get their body removed (`bodies[id] =
   None`, declaration kept).
