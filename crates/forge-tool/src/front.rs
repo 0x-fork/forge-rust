@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::sha256::{self, Sha256};
 use crate::store::{self, GcOpts, Store, human};
-use crate::wrapper::HOST_TARGET;
+use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
 
 const PLUGIN: &str = "librustc_codegen_forge.dylib";
 
@@ -406,8 +406,8 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBu
     if tc.host() != HOST_TARGET {
         return Err(format!("the Forge backend only targets {HOST_TARGET} (host is {})", tc.host()));
     }
-    if let Some(t) = args.targets.iter().find(|t| *t != HOST_TARGET) {
-        return Err(format!("the Forge backend only targets {HOST_TARGET} (not {t})"));
+    if let Some(t) = args.targets.iter().find(|t| !FORGE_TARGETS.contains(&t.as_str())) {
+        return Err(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", ")));
     }
     let plugin = find_plugin().ok_or_else(|| format!("Forge backend plugin not found (set FORGE_BACKEND=<path to {PLUGIN}> or run `forge setup`)"))?;
     // The plugin links against rustc's internals: it only loads into the

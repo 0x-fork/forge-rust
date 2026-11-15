@@ -81,9 +81,10 @@ The sysroot crates are compiled at -O2: Forge's -O3 made them larger still
 (binaries +5-6%) and no faster.
 **Whole-program mode** (Forge's fat LTO) is what `forge` does for the
 executables of a release profile (`release`, `bench`, and the profiles that
-inherit from them) on Darwin targets; `FORGE_LTO=0`, or `lto = false` in
-the profile, turns it off, and `FORGE_LTO=1` turns it on anywhere (plain
-`cargo` with the plugin, a profile with `lto` set, other targets). Each library writes its crate module
+inherit from them) on Darwin and on Linux (aarch64 and x86_64, glibc);
+`FORGE_LTO=0`, or `lto = false` in the profile, turns it off, and
+`FORGE_LTO=1` turns it on anywhere (plain `cargo` with the plugin, a
+profile with `lto` set, other targets). Each library writes its crate module
 next to its rlib (`lib<name>.forge-lto`, text IR) between the optimizer's
 two phases: inlined into, through the early pipeline, its unreferenced
 local functions gone. The executable links all of them into its own
@@ -616,7 +617,27 @@ scripts/linux/compare.py                        # the 10 benchmarks: output, run
 scripts/linux/compare.py --crate bench/compile/synbench --run-args big.rs
 TARGET=aarch64-unknown-linux-gnu tests/run_unwind.sh   # panic=unwind programs + libtest, same output as LLVM
 . scripts/linux/env.sh                          # then: cargo build/run --target aarch64-unknown-linux-gnu
+scripts/linux/test-lto.sh                       # `forge build --release --target ...`: whole program, panics across crates
 ```
+
+`forge` uses the backend for `--target aarch64-unknown-linux-gnu` and
+`--target x86_64-unknown-linux-gnu` too (after `. scripts/linux/env.sh`,
+which names the container's linker), and whole-program mode is the default
+of its release executables there as on Darwin. ELF needs nothing of its
+own: a function made internal is a local symbol, the dependencies'
+objects stay unloaded in their rlibs, and the module's object carries the
+`.eh_frame` and per-function `.gcc_except_table` sections of the whole
+program. Measured in the containers, `FORGE_LTO=0` → default, same output
+(file size; `.text`+read-only data per `size`):
+
+| | aarch64 Linux | x86_64 Linux |
+|---|---|---|
+| realworld | 2 154 360 → **2 053 872 (−4.7%)**; 1 614 286 → 1 562 930 | 2 431 440 → **2 342 984 (−3.6%)**; 1 977 083 → 1 926 891 |
+| synbench | 1 304 344 → **1 215 256 (−6.8%)**; 981 527 → 961 819 | 1 351 720 → **1 315 872 (−2.7%)**; 1 120 764 → 1 110 084 |
+
+On aarch64 Linux synbench also runs faster (min of 9 interleaved runs:
+902 → 874 ms; LLVM's build 1150 ms, 1 540 608 bytes) and realworld takes
+11.8 → 11.3 ms (LLVM's build 11.8 ms, 2 673 888 bytes).
 
 Measured in the container (Apple M4 Pro, min of 7 interleaved runs, user+sys
 CPU time): the 10 benchmarks run at 0.97x of LLVM's time (geomean, outputs
