@@ -162,7 +162,15 @@ pub(crate) fn write(
 
     // Data contents.
     let mut data_off: Vec<Option<(SectionId, u64)>> = vec![None; decls.datas.len()];
-    for (i, d) in decls.datas.iter().enumerate() {
+    // Constants without relocations (`__TEXT,__const`) go by decreasing
+    // alignment: no padding between a string and the table after it.
+    let mut order: Vec<usize> = (0..decls.datas.len()).collect();
+    order.sort_by_key(|&i| {
+        let d = &decls.datas[i];
+        std::cmp::Reverse(if d.kind == DataKind::ReadOnly && d.relocs.is_empty() { d.align.max(1) } else { u32::MAX })
+    });
+    for i in order {
+        let d = &decls.datas[i];
         if d.linkage == Linkage::Import || dcanon[i] != i as u32 || same_key[i] {
             continue;
         }
