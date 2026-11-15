@@ -387,7 +387,7 @@ Cold `forge build --release --no-store`, 2026-11-15, machine loaded (load
 | `__text` | 919 408 → 929 712 (+1.1%) | 1 092 592 → 1 071 664 (−1.9%) |
 | `__LINKEDIT` | 245 760 → 229 376 | 294 912 → 262 144 |
 | cycles | 2.99–3.03 G → **2.93–2.96 G (−2%)**, instructions −1.5% | 34.1 M → 33.9–34.4 M (noise) |
-| wall time added (the merged module: read 105 / 66 ms, optimized and compiled in parallel) | ~+0.35 s | ~+0.35 s |
+| the executable's rustc (min of 3; dependencies' IR read during mono item collection, the merged module optimized and compiled in parallel) | 0.40 → 0.45 s | 0.23 → 0.40–0.59 s |
 | with `FORGE_BUILD_STD=1` too: file | 1 261 840 (−1.5% vs default) | 1 919 648 (−0.8%) |
 
 Cross-crate inlining makes synbench's syn code larger (+1.5%: functions
