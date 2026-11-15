@@ -12,6 +12,7 @@
 //! * everything else may alias.
 
 use forge_ir::*;
+use smallvec::SmallVec;
 
 use crate::util::iconst_of;
 
@@ -94,6 +95,232 @@ pub fn decompose(f: &Function, addr: Value, off: i64) -> (Base, i64) {
 pub fn loc(f: &Function, addr: Value, off: i64, size: u64) -> Loc {
     let (base, off) = decompose(f, addr, off);
     Loc { base, off, size }
+}
+
+/// Lower-bound address facts: per value, a root it is computed from by
+/// `nonnull`, constant offsets and non-negative offsets (`exact` when only
+/// constants), so that the value is at least `root + off`; and per loop
+/// param, a root it never goes below (an induction pointer that starts at
+/// `root + lo` and only moves up).
+#[derive(Default)]
+struct LowerBounds {
+    walk: Vec<(Value, i64, bool)>,
+    iv: rustc_hash::FxHashMap<Value, (Value, i64)>,
+}
+
+/// Lower bounds of addresses (see [`LowerBounds`]). A non-negative offset
+/// is a "small" integer (a constant below 2^32, a zero-extended 32-bit
+/// value, or a counter that only grows by constants up to 2^16 or by
+/// zero-extended 16-bit values), possibly scaled by a constant up to 128:
+/// such a counter cannot reach 2^56 in any real run, so the scaled offset
+/// never wraps (and a valid address does not wrap around the address
+/// space).
+fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
+    let Some(entry) = f.entry_block() else { return LowerBounds::default() };
+    if !rpo.iter().any(|&b| b != entry && !f.block_params(b).is_empty()) {
+        return LowerBounds::default();
+    }
+    let n = f.values.len();
+    // Incoming edge arguments per block param; params of blocks whose
+    // edges do not map one argument per param are left out.
+    let mut incoming: rustc_hash::FxHashMap<Value, SmallVec<[Value; 2]>> = rustc_hash::FxHashMap::default();
+    let mut bad: rustc_hash::FxHashSet<Block> = rustc_hash::FxHashSet::default();
+    for &b in rpo {
+        let Some(t) = f.terminator(b) else { continue };
+        for e in 0..crate::util::num_edges(f, t) {
+            let bc = crate::util::edge(f, t, e);
+            let ps = f.block_params(bc.block);
+            let args = f.list(bc.args);
+            if args.len() != ps.len() || matches!(f.inst(t), InstData::Invoke { .. }) {
+                bad.insert(bc.block);
+                continue;
+            }
+            for (&p, &a) in ps.iter().zip(args) {
+                incoming.entry(p).or_default().push(f.resolve(a));
+            }
+        }
+    }
+    incoming.retain(|p, _| matches!(f.value_def(*p), ValueDef::Param(b, _) if b != entry && !bad.contains(&b)));
+    if incoming.is_empty() {
+        return LowerBounds::default();
+    }
+    let tiny = |v: Value| match f.value_inst_data(v) {
+        Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => f.value_type(arg).bits() <= 16,
+        _ => iconst_of(f, v).is_some_and(|(_, k)| k <= 1 << 16),
+    };
+    let mut small = vec![false; n];
+    let inst_small = |small: &[bool], i: Inst| -> bool {
+        match *f.inst(i) {
+            InstData::Unary { op: UnaryOp::Uext, arg, .. } => f.value_type(arg).bits() <= 32,
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                let (x, y) = (f.resolve(x), f.resolve(y));
+                (small[x.index()] && tiny(y)) || (tiny(x) && small[y.index()])
+            }
+            _ => iconst_of(f, f.first_result(i)).is_some_and(|(_, k)| k < 1 << 32),
+        }
+    };
+    let recompute = |small: &mut Vec<bool>| {
+        for &b in rpo {
+            for &i in f.block_insts(b) {
+                if f.num_results(i) == 1 {
+                    let r = f.first_result(i);
+                    small[r.index()] = inst_small(small, i);
+                }
+            }
+        }
+    };
+    // Optimistic fixpoint: params start small and only lose it.
+    for p in incoming.keys() {
+        small[p.index()] = f.value_type(*p).is_int();
+    }
+    let mut converged = false;
+    for _ in 0..16 {
+        recompute(&mut small);
+        let mut changed = false;
+        for (p, args) in &incoming {
+            if small[p.index()] && !args.iter().all(|a| small[a.index()]) {
+                small[p.index()] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        for p in incoming.keys() {
+            small[p.index()] = false;
+        }
+        recompute(&mut small);
+    }
+    let nonneg = |v: Value| -> bool {
+        if small[v.index()] {
+            return true;
+        }
+        match f.value_inst_data(v) {
+            Some(&InstData::Binary { op: BinaryOp::Ishl, args: [x, c] }) => small[f.resolve(x).index()] && iconst_of(f, c).is_some_and(|(_, k)| k <= 7),
+            Some(&InstData::Binary { op: BinaryOp::Imul, args: [x, y] }) => {
+                let (x, y) = (f.resolve(x), f.resolve(y));
+                (small[x.index()] && iconst_of(f, y).is_some_and(|(_, k)| k <= 128)) || (small[y.index()] && iconst_of(f, x).is_some_and(|(_, k)| k <= 128))
+            }
+            _ => false,
+        }
+    };
+    let mut walk = vec![(Value::INVALID, 0i64, true); n];
+    let mut defb = vec![Block::INVALID; n];
+    let get = |walk: &[(Value, i64, bool)], v: Value| -> (Value, i64, bool) {
+        let w = walk[v.index()];
+        if w.0.is_valid() { w } else { (v, 0, true) }
+    };
+    for &b in rpo {
+        for &p in f.block_params(b) {
+            defb[p.index()] = b;
+        }
+        for &i in f.block_insts(b) {
+            if f.num_results(i) != 1 {
+                continue;
+            }
+            let r = f.first_result(i);
+            defb[r.index()] = b;
+            if f.value_type(r) != Type::I64 {
+                continue;
+            }
+            let off = |w: (Value, i64, bool), k: Option<i64>| match k {
+                Some(o) => (w.0, o, w.2),
+                None => (r, 0, true),
+            };
+            let w = match *f.inst(i) {
+                InstData::Unary { op: UnaryOp::NonNull, arg, .. } => get(&walk, f.resolve(arg)),
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                    let (x, y) = (f.resolve(x), f.resolve(y));
+                    if let Some((_, k)) = iconst_of(f, y) {
+                        let w = get(&walk, x);
+                        off(w, w.1.checked_add(k as u64 as i64))
+                    } else if let Some((_, k)) = iconst_of(f, x) {
+                        let w = get(&walk, y);
+                        off(w, w.1.checked_add(k as u64 as i64))
+                    } else if nonneg(y) {
+                        let w = get(&walk, x);
+                        (w.0, w.1, false)
+                    } else if nonneg(x) {
+                        let w = get(&walk, y);
+                        (w.0, w.1, false)
+                    } else {
+                        (r, 0, true)
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => match iconst_of(f, y) {
+                    Some((_, k)) => {
+                        let w = get(&walk, f.resolve(x));
+                        off(w, w.1.checked_sub(k as u64 as i64))
+                    }
+                    None => (r, 0, true),
+                },
+                _ => (r, 0, true),
+            };
+            walk[r.index()] = w;
+        }
+    }
+    // Induction pointers: every incoming value is the param itself plus a
+    // non-negative amount, or at least one common root (defined in a block
+    // that strictly dominates the param's) plus a constant, possibly
+    // through a sibling param already known to be such a pointer (rounds,
+    // so that only established facts are used).
+    let mut iv: rustc_hash::FxHashMap<Value, (Value, i64)> = rustc_hash::FxHashMap::default();
+    let mut ana = None;
+    for _ in 0..3 {
+        let mut added = false;
+        for (&p, args) in &incoming {
+            if iv.contains_key(&p) {
+                continue;
+            }
+            let mut root = None;
+            let mut lo = i64::MAX;
+            let mut ok = true;
+            for &a in args {
+                let (mut r, mut o, _) = get(&walk, a);
+                if r == p {
+                    ok &= o >= 0;
+                    continue;
+                }
+                // Through a sibling (a param of the same block): a root
+                // defined outside stays, so that accesses based on it
+                // directly compare exactly.
+                if let Some(&(r2, lo2)) = iv.get(&r).filter(|_| defb[r.index()] == defb[p.index()]) {
+                    match lo2.checked_add(o) {
+                        Some(x) => (r, o) = (r2, x),
+                        None => ok = false,
+                    }
+                }
+                if root.is_some_and(|x| x != r) {
+                    ok = false;
+                }
+                if !ok {
+                    break;
+                }
+                root = Some(r);
+                lo = lo.min(o);
+            }
+            let Some(root) = root else { continue };
+            if !ok {
+                continue;
+            }
+            let (pb, rb) = (defb[p.index()], defb[root.index()]);
+            if !pb.is_valid() || !rb.is_valid() || rb == pb {
+                continue;
+            }
+            let a = ana.get_or_insert_with(|| crate::util::analyses_dom(f));
+            if a.dt().dominates(rb, pb) {
+                iv.insert(p, (root, lo));
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    LowerBounds { walk, iv }
 }
 
 const ROOT_NONE: u32 = u32::MAX; // not computed / not derived
@@ -323,6 +550,9 @@ pub struct AliasInfo {
     /// the walk (0: not seen) and the defining block.
     seq: Vec<(u32, Block)>,
     entry: Block,
+    /// Lower-bound address facts, empty when the function has no loop
+    /// params (see [`lower_bounds`]).
+    lb: LowerBounds,
 }
 
 impl AliasInfo {
@@ -448,7 +678,8 @@ impl AliasInfo {
         let root = noalias_roots(f, rpo);
         let (taint, kept) = if f.noalias_args.is_empty() { (Vec::new(), u32::MAX) } else { noalias_taint(f, rpo, cx) };
         let root_bit = if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
-        AliasInfo { escaped, captured, slot_of, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID) }
+        let lb = lower_bounds(f, rpo);
+        AliasInfo { escaped, captured, slot_of, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID), lb }
     }
 
     /// A base that only this function can access (non-escaping slot).
@@ -475,6 +706,7 @@ impl AliasInfo {
                         && !self.fresh_apart(y, x)
                         && !self.root_apart(x, y)
                         && !self.root_apart(y, x)
+                        && !self.lb_apart(x, a, y, b)
                 } else {
                     a.overlaps(b)
                 }
@@ -484,6 +716,43 @@ impl AliasInfo {
             (Val(v), _) | (_, Val(v)) => self.fresh_of(v).is_none() && self.private_root(v) == 0,
             _ => true,
         }
+    }
+
+    /// `a` (based on `x`) and `b` (based on `y`) are apart by the lower
+    /// bounds of [`lower_bounds`]: over a common root, one access is exact
+    /// and the other one starts at or past its end.
+    fn lb_apart(&self, x: Value, a: &Loc, y: Value, b: &Loc) -> bool {
+        if self.lb.walk.is_empty() || a.size == u64::MAX || b.size == u64::MAX {
+            return false;
+        }
+        let cands = |v: Value| -> SmallVec<[(Value, i64, bool); 3]> {
+            let mut c: SmallVec<[(Value, i64, bool); 3]> = SmallVec::new();
+            c.push((v, 0, true));
+            // (Values made after the analysis have no facts.)
+            let w = self.lb.walk.get(v.index()).copied().unwrap_or((Value::INVALID, 0, true));
+            let (r, o) = if w.0.is_valid() { (w.0, w.1) } else { (v, 0) };
+            if r != v {
+                c.push(w);
+            }
+            if let Some(&(root, lo)) = self.lb.iv.get(&r) {
+                c.push((root, lo.saturating_add(o), false));
+            }
+            c
+        };
+        let (cx, cy) = (cands(x), cands(y));
+        for &(rx, ox, ex) in &cx {
+            for &(ry, oy, ey) in &cy {
+                if rx != ry {
+                    continue;
+                }
+                let a0 = ox as i128 + a.off as i128;
+                let b0 = oy as i128 + b.off as i128;
+                if (ex && b0 >= a0 + a.size as i128) || (ey && a0 >= b0 + b.size as i128) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[inline]

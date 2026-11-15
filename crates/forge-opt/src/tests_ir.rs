@@ -2833,6 +2833,68 @@ fn licm_keeps_pivot_load_without_noalias_or_with_a_call() {
     }
 }
 
+
+/// std's cyclic Lomuto partition shape: the pivot `v[0]`, a counter `v10`
+/// (from 0, `+= is_less`) indexing `v[1..]`, and a pointer `v9` from
+/// `v + 16` up by 16 that writes `v9 - 8`. START / STEP / BASE vary.
+const LOMUTO: &str = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 notrap v0
+  v3 = iconst.i64 3
+  v4 = iconst.i64 START
+  v5 = iadd v0, v4
+  v6 = iconst.i64 0
+  v7 = iconst.i64 BASE
+  v8 = iadd v0, v7
+  jump block1(v5, v6)
+block1(v9: i64, v10: i64):
+  v11 = icmp ult v9, v1
+  brif v11, block2, block3
+block2:
+  v12 = load.i64 notrap v0
+  v13 = load.i64 notrap v9
+  v14 = icmp ult v13, v12
+  v15 = ishl v10, v3
+  v16 = iadd v8, v15
+  v17 = load.i64 v16
+  store v17, v9-8
+  store v13, v16
+  v18 = uext.i64 v14
+  v19 = iadd v10, v18
+  v20 = iconst.i64 STEP
+  v21 = iadd v9, v20
+  jump block1(v21, v19)
+block3:
+  return v10
+}
+"#;
+
+fn lomuto(start: i64, step: i64, base: i64) -> String {
+    let src = LOMUTO.replace("START", &start.to_string()).replace("STEP", &step.to_string()).replace("BASE", &base.to_string());
+    let m = passes(&src, &["licm"]);
+    text(&m, "f")
+}
+
+#[test]
+fn licm_hoists_pivot_load_past_stores_above_it() {
+    // Every store is at or above v0 + 8: the load of v0 leaves the loop.
+    let t = lomuto(16, 16, 8);
+    let body = t.split("block2:").nth(1).unwrap().split("block3:").next().unwrap();
+    assert!(!body.contains("load.i64 notrap v0"), "{t}");
+}
+
+#[test]
+fn licm_keeps_pivot_load_when_a_store_may_reach_it() {
+    // A store at v9 - 8 = v0 + 0 on the first turn, a pointer going down,
+    // or a counter-indexed store from v0 itself.
+    for (start, step, base) in [(8, 16, 8), (16, -16, 8), (16, 16, 0)] {
+        let t = lomuto(start, step, base);
+        let body = t.split("block2:").nth(1).unwrap().split("block3:").next().unwrap();
+        assert!(body.contains("load.i64 notrap v0"), "{start} {step} {base}\n{t}");
+    }
+}
+
 #[test]
 fn reversed_index_bounds_check_is_removed() {
     // for i in 0..n { a[n - 1 - i] }: the check `n - 1 - i < n` follows
