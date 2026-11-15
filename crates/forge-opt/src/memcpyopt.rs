@@ -151,7 +151,7 @@ fn forward(f: &mut Function, cx: &PassCtx) -> bool {
 
 /// See the module docs ("build in place").
 fn build_in_place(f: &mut Function) -> bool {
-    let alias = AliasInfo::compute(f);
+    let (escaped, slots) = AliasInfo::slots(f);
     let ana = crate::util::analyses(f);
     let cfg = &ana.cfg;
     let ns = f.slots.len();
@@ -159,8 +159,8 @@ fn build_in_place(f: &mut Function) -> bool {
     let mut copy_out: Vec<Option<(Block, Inst)>> = vec![None; ns];
     let mut bad = BitSet::new(ns);
     let slot_of = |f: &Function, v: Value| {
-        let s = alias.slot_of.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
-        (s.is_valid() && !alias.escaped.contains(s.index())).then_some(s)
+        let s = slots.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
+        (s.is_valid() && !escaped.contains(s.index())).then_some(s)
     };
     for &b in &f.layout {
         for &i in f.block_insts(b) {

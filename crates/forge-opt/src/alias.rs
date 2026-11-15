@@ -159,12 +159,28 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
             _ => iconst_of(f, f.first_result(i)).is_some_and(|(_, k)| k < 1 << 32),
         }
     };
-    let recompute = |small: &mut Vec<bool>| {
+    // Only an addition depends on other values (hence on the params): the
+    // first walk computes every instruction and lists the additions, in
+    // order, for the walks after it.
+    let mut adds: Vec<Inst> = Vec::new();
+    let mut first = true;
+    let mut recompute = |small: &mut Vec<bool>| {
+        if !first {
+            for &i in &adds {
+                let r = f.first_result(i);
+                small[r.index()] = inst_small(small, i);
+            }
+            return;
+        }
+        first = false;
         for &b in rpo {
             for &i in f.block_insts(b) {
                 if f.num_results(i) == 1 {
                     let r = f.first_result(i);
                     small[r.index()] = inst_small(small, i);
+                    if matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }) {
+                        adds.push(i);
+                    }
                 }
             }
         }
@@ -330,11 +346,12 @@ const ROOT_MIXED: u32 = u32::MAX - 1; // several roots, or a root and something 
 /// arithmetic (`nonnull`, `iadd`/`isub` with a non-pointer operand,
 /// `select` and block params agreeing on one root), as a param index.
 fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
+    // (`root_of` reads a missing entry as `ROOT_NONE`.)
+    if f.noalias_args.is_empty() {
+        return Vec::new();
+    }
     let mut root = vec![ROOT_NONE; f.values.len()];
     let Some(entry) = f.entry_block() else { return root };
-    if f.noalias_args.is_empty() {
-        return root;
-    }
     let params = f.block_params(entry);
     for &i in &f.noalias_args {
         if let Some(&p) = params.get(i as usize) {
@@ -521,6 +538,97 @@ fn noalias_taint(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (V
     (taint, captured)
 }
 
+/// The first walk of [`AliasInfo::compute_with_order_cx`]: the slots whose
+/// address escapes, those of them that may be kept, the slot each value
+/// points into, and the results of allocation calls (with their definition
+/// number and block, unsorted). The escaped slots and the slot of a value
+/// are the same with and without function attributes (`cx`).
+fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (BitSet, BitSet, Vec<StackSlot>, Vec<(Value, u32, Block)>) {
+    let mut escaped = BitSet::new(f.slots.len());
+    let mut captured = BitSet::new(f.slots.len());
+    let mut fresh: Vec<(Value, u32, Block)> = Vec::new();
+    // Definition number of the instruction at hand: one per block, then
+    // one per instruction (the same count as for `seq` below).
+    let mut n = 0u32;
+    let mut slot_of = vec![StackSlot::INVALID; f.values.len()];
+    let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
+        let s = slot_of[f.resolve(v).index()];
+        s.is_valid().then_some(s)
+    };
+    for &b in rpo {
+        n += 1;
+        for &i in f.block_insts(b) {
+            n += 1;
+            let mut esc = |slot_of: &[StackSlot], v: Value| {
+                if let Some(s) = derived(slot_of, v) {
+                    escaped.insert(s.index());
+                    captured.insert(s.index());
+                }
+            };
+            match *f.inst(i) {
+                InstData::Call { callee, args } if cx.is_some() => {
+                    let cx = cx.unwrap();
+                    // Nothing of this function runs after a call that
+                    // does not return: it keeps no pointer that matters.
+                    // (Unless it unwinds: the cleanup code then runs.)
+                    let noreturn = crate::fnattr::ignores_noreturn_call(cx.decls, callee);
+                    let s = crate::fnattr::summary_of(cx, callee);
+                    if s.is_some_and(|s| s.ret_fresh) && f.num_results(i) == 1 {
+                        fresh.push((f.first_result(i), n, b));
+                    }
+                    for (j, &a) in f.list(args).iter().enumerate() {
+                        if let Some(sl) = derived(&slot_of, a) {
+                            escaped.insert(sl.index());
+                            if !noreturn && !s.is_some_and(|s| s.arg_nocapture(j)) {
+                                captured.insert(sl.index());
+                            }
+                        }
+                    }
+                }
+                InstData::StackAddr { slot, .. } => slot_of[f.first_result(i).index()] = slot,
+                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [x, y] } => {
+                    let cx = iconst_of(f, x).is_some();
+                    let cy = iconst_of(f, y).is_some();
+                    match (derived(&slot_of, x), derived(&slot_of, y)) {
+                        (Some(s), None) if cy => slot_of[f.first_result(i).index()] = s,
+                        (None, Some(s)) if cx && matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }) => {
+                            slot_of[f.first_result(i).index()] = s
+                        }
+                        _ => {
+                            esc(&slot_of, x);
+                            esc(&slot_of, y);
+                        }
+                    }
+                }
+                InstData::CallIndirect { sig, callee, args } if cx.is_some() => {
+                    // The ABI alone says what the return slot and
+                    // by-reference values are used for.
+                    let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                    esc(&slot_of, callee);
+                    for (j, &a) in f.list(args).iter().enumerate() {
+                        if let Some(sl) = derived(&slot_of, a) {
+                            escaped.insert(sl.index());
+                            if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                                captured.insert(sl.index());
+                            }
+                        }
+                    }
+                }
+                InstData::Load { .. } | InstData::AtomicLoad { .. } => {}
+                InstData::Store { value, .. } | InstData::AtomicStore { value, .. } => esc(&slot_of, value),
+                InstData::AtomicRmw { value, .. } => esc(&slot_of, value),
+                InstData::AtomicCas { expected, replacement, .. } => {
+                    esc(&slot_of, expected);
+                    esc(&slot_of, replacement);
+                }
+                InstData::MemOp { args, .. } => esc(&slot_of, args[2]),
+                _ => f.for_each_arg(i, |v| esc(&slot_of, v)),
+            }
+        }
+    }
+    (escaped, captured, slot_of, fresh)
+}
+
 /// Per-function alias facts.
 pub struct AliasInfo {
     /// Slots whose address escapes: it is used as something else than the
@@ -561,6 +669,15 @@ impl AliasInfo {
         Self::compute_with_order(f, ana.rpo())
     }
 
+    /// The slots whose address escapes and the slot each value points
+    /// into (`escaped` and `slot_of` of [`Self::compute`], with or without
+    /// function attributes), for a pass that asks nothing else.
+    pub fn slots(f: &Function) -> (BitSet, Vec<StackSlot>) {
+        let ana = crate::util::analyses_rpo(f);
+        let (escaped, _, slot_of, _) = slot_facts(f, ana.rpo(), None);
+        (escaped, slot_of)
+    }
+
     /// [`Self::compute`] with the function attributes of `cx`.
     pub fn compute_cx(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
         let ana = crate::util::analyses_rpo(f);
@@ -574,88 +691,7 @@ impl AliasInfo {
 
     pub fn compute_with_order_cx(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> AliasInfo {
         let cx = cx.filter(|c| c.attrs.is_some());
-        let mut escaped = BitSet::new(f.slots.len());
-        let mut captured = BitSet::new(f.slots.len());
-        let mut fresh: Vec<(Value, u32, Block)> = Vec::new();
-        // Definition number of the instruction at hand: one per block, then
-        // one per instruction (the same count as for `seq` below).
-        let mut n = 0u32;
-        let mut slot_of = vec![StackSlot::INVALID; f.values.len()];
-        let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
-            let s = slot_of[f.resolve(v).index()];
-            s.is_valid().then_some(s)
-        };
-        for &b in rpo {
-            n += 1;
-            for &i in f.block_insts(b) {
-                n += 1;
-                let mut esc = |slot_of: &[StackSlot], v: Value| {
-                    if let Some(s) = derived(slot_of, v) {
-                        escaped.insert(s.index());
-                        captured.insert(s.index());
-                    }
-                };
-                match *f.inst(i) {
-                    InstData::Call { callee, args } if cx.is_some() => {
-                        let cx = cx.unwrap();
-                        // Nothing of this function runs after a call that
-                        // does not return: it keeps no pointer that matters.
-                        // (Unless it unwinds: the cleanup code then runs.)
-                        let noreturn = crate::fnattr::ignores_noreturn_call(cx.decls, callee);
-                        let s = crate::fnattr::summary_of(cx, callee);
-                        if s.is_some_and(|s| s.ret_fresh) && f.num_results(i) == 1 {
-                            fresh.push((f.first_result(i), n, b));
-                        }
-                        for (j, &a) in f.list(args).iter().enumerate() {
-                            if let Some(sl) = derived(&slot_of, a) {
-                                escaped.insert(sl.index());
-                                if !noreturn && !s.is_some_and(|s| s.arg_nocapture(j)) {
-                                    captured.insert(sl.index());
-                                }
-                            }
-                        }
-                    }
-                    InstData::StackAddr { slot, .. } => slot_of[f.first_result(i).index()] = slot,
-                    InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [x, y] } => {
-                        let cx = iconst_of(f, x).is_some();
-                        let cy = iconst_of(f, y).is_some();
-                        match (derived(&slot_of, x), derived(&slot_of, y)) {
-                            (Some(s), None) if cy => slot_of[f.first_result(i).index()] = s,
-                            (None, Some(s)) if cx && matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }) => {
-                                slot_of[f.first_result(i).index()] = s
-                            }
-                            _ => {
-                                esc(&slot_of, x);
-                                esc(&slot_of, y);
-                            }
-                        }
-                    }
-                    InstData::CallIndirect { sig, callee, args } if cx.is_some() => {
-                        // The ABI alone says what the return slot and
-                        // by-reference values are used for.
-                        let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
-                        esc(&slot_of, callee);
-                        for (j, &a) in f.list(args).iter().enumerate() {
-                            if let Some(sl) = derived(&slot_of, a) {
-                                escaped.insert(sl.index());
-                                if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
-                                    captured.insert(sl.index());
-                                }
-                            }
-                        }
-                    }
-                    InstData::Load { .. } | InstData::AtomicLoad { .. } => {}
-                    InstData::Store { value, .. } | InstData::AtomicStore { value, .. } => esc(&slot_of, value),
-                    InstData::AtomicRmw { value, .. } => esc(&slot_of, value),
-                    InstData::AtomicCas { expected, replacement, .. } => {
-                        esc(&slot_of, expected);
-                        esc(&slot_of, replacement);
-                    }
-                    InstData::MemOp { args, .. } => esc(&slot_of, args[2]),
-                    _ => f.for_each_arg(i, |v| esc(&slot_of, v)),
-                }
-            }
-        }
+        let (escaped, captured, slot_of, mut fresh) = slot_facts(f, rpo, cx);
         // Definition numbers, only if they will be asked for.
         let mut seq: Vec<(u32, Block)> = Vec::new();
         if !fresh.is_empty() {
