@@ -185,6 +185,9 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub terminate_pads: Vec<(UnwindTerminateReason, Block)>,
     /// The exception pointer on its way from a landing pad to `resume`.
     pub exc_var: Option<forge_ir::builder::Variable>,
+    /// Packed source location of the statement being translated (debug
+    /// info only).
+    pub cur_loc: u32,
 }
 
 impl<'tcx> LayoutOfHelpers<'tcx> for FunctionCx<'_, '_, 'tcx> {
@@ -589,6 +592,18 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)
     Some((file as u32, loc.line as u32))
 }
 
+/// Gives the instructions created since the last call the location that
+/// was current while they were created, and makes `span` the current one.
+fn set_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, span: Span) {
+    let n = fx.bcx.func.insts.len();
+    let cur = fx.cur_loc;
+    fx.bcx.func.locs.resize(n, cur);
+    fx.cur_loc = match debug_loc(fx.mcx, span) {
+        Some((file, line)) => forge_ir::pack_loc(file, line),
+        None => 0,
+    };
+}
+
 fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, func: FuncId, symbol_name: &str, span: Span) {
     let Some((file, line)) = debug_loc(mcx, span) else { return };
     let name = rustc_middle::ty::print::with_no_trimmed_paths!(mcx.tcx.def_path_str(instance.def_id()));
@@ -628,6 +643,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
             exc_var: None,
+            cur_loc: 0,
         };
         codegen_fn_body(&mut fx, start_block);
         fx.bcx.finalize();
@@ -778,10 +794,20 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
             fx.bcx.trap(1);
             continue;
         }
+        let debug = fx.mcx.module.decls.debug.is_some();
         for stmt in &bb_data.statements {
+            if debug {
+                set_debug_loc(fx, stmt.source_info.span);
+            }
             codegen_stmt(fx, stmt);
         }
+        if debug {
+            set_debug_loc(fx, bb_data.terminator().source_info.span);
+        }
         codegen_terminator(fx, bb, bb_data);
+        if debug {
+            set_debug_loc(fx, rustc_span::DUMMY_SP);
+        }
     }
 }
 

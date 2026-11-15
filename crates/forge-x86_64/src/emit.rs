@@ -252,6 +252,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
     }
     Ok(CompiledFunction {
+        lines: Vec::new(),
         code: std::mem::take(&mut ec.code),
         relocs: ec.relocs.clone(),
         align,

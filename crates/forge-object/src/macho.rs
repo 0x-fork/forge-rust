@@ -430,7 +430,7 @@ pub(crate) fn write(
             .iter()
             .filter_map(|f| {
                 let k = *at.get(&f.func)?;
-                Some(crate::dwarf::DebugRange { sym: dbg_text, addend: func_off[k].0 as i64, size: funcs[k].1.code.len() as u64, func: f, rows: &[] })
+                Some(crate::dwarf::DebugRange { sym: dbg_text, addend: func_off[k].0 as i64, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
             })
             .collect();
         let lo = ranges.iter().map(|r| r.addend).min().unwrap_or(0);
@@ -487,6 +487,7 @@ block0(v0: i64):
         let func = |n: &str| d.func_by_name(n).unwrap();
         let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
         let cf = |words: &[u32], relocs: Vec<Reloc>| CompiledFunction {
+            lines: Vec::new(),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             relocs,
             align: 4,
@@ -575,6 +576,7 @@ block0(v0: i64):
         let ret = |n: &str, nops: usize| {
             let words = std::iter::repeat_n(0xD503_201Fu32, nops).chain([0xD65F_03C0]);
             let cf = CompiledFunction {
+            lines: Vec::new(),
                 code: words.flat_map(|w| w.to_le_bytes()).collect(),
                 relocs: Vec::new(),
                 align: 4,

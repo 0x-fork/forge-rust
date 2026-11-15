@@ -74,7 +74,7 @@ pub(crate) fn emit(
         return Ok(());
     }
     let macho = obj.format() == BinaryFormat::MachO;
-    let mut section = |obj: &mut Object, name: &str| -> SectionId {
+    let section = |obj: &mut Object, name: &str| -> SectionId {
         if macho {
             obj.add_section(b"__DWARF".to_vec(), format!("__debug_{name}").into_bytes(), SectionKind::Debug)
         } else {

@@ -89,6 +89,11 @@ pub struct Function {
     /// optimizer only looks at what that crate could not see: the callees
     /// that became local with one call site.
     pub pre_opt: bool,
+    /// Source location per instruction (indexed by `Inst`, see
+    /// [`pack_loc`](crate::pack_loc); 0 or past the end: none). Empty
+    /// without debug info. Best effort: instructions the optimizer creates
+    /// have none.
+    pub locs: Vec<u32>,
 }
 
 impl Function {
