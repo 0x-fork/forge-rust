@@ -442,6 +442,121 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
     true
 }
 
+/// The values `v` can have, when they are few: a constant, a three-way
+/// comparison (`instcombine::ord3`), or a block parameter that only
+/// receives such values (`depth` levels of parameters). False if unknown.
+fn few_values(f: &Function, v: Value, cfg: &mut Option<forge_ir::analysis::Cfg>, depth: u32, out: &mut Vec<u128>) -> bool {
+    let v = f.resolve(v);
+    let mut add = |out: &mut Vec<u128>, x: u128| {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+    };
+    if let Some((_, c)) = iconst_of(f, v) {
+        add(out, c);
+        return true;
+    }
+    if let Some((_, _, _, vals)) = crate::instcombine::ord3(f, v, 0) {
+        vals.iter().for_each(|&x| add(out, x));
+        return true;
+    }
+    let ValueDef::Param(b, k) = f.value_def(v) else { return false };
+    if depth == 0 || Some(b) == f.entry_block() {
+        return false;
+    }
+    let preds: Vec<Block> = cfg.get_or_insert_with(|| forge_ir::analysis::Cfg::compute(f)).preds(b).to_vec();
+    if preds.is_empty() {
+        return false;
+    }
+    for p in preds {
+        let Some(t) = f.terminator(p) else { return false };
+        let mut args: Vec<Value> = Vec::new();
+        f.for_each_dest(t, |bc| {
+            if bc.block == b {
+                args.push(f.list(bc.args)[k as usize]);
+            }
+        });
+        if args.is_empty() || !args.into_iter().all(|a| few_values(f, a, cfg, depth - 1, out)) {
+            return false;
+        }
+    }
+    out.len() <= 8
+}
+
+/// Tests of an `Ordering` against a constant that the passes after the
+/// last `instcombine` left (a test duplicated into the blocks that compute
+/// the comparison, `a.partial_cmp(&b) == Some(Less)` after inlining):
+/// - of a three-way comparison itself: the compare of its operands
+///   (`a.cmp(&b) == Less` is `a < b`);
+/// - of a block parameter that only receives three-way comparisons and
+///   constants: its outcome, when it is the same for all of them (never
+///   `None`'s tag);
+/// and the `select`s on a condition that became constant.
+fn fold_ordering_tests(f: &mut Function) -> bool {
+    let mut changed = false;
+    let mut cfg = None;
+    let mut vals: Vec<u128> = Vec::new();
+    let mut selects: Vec<(Block, Inst)> = Vec::new();
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        for k in 0..f.block_insts(b).len() {
+            let i = f.block_insts(b)[k];
+            let (cc, t, c) = match *f.inst(i) {
+                InstData::Icmp { cc, args: [x, y] } => {
+                    if let Some((_, c)) = iconst_of(f, f.resolve(y)) {
+                        (cc, x, c)
+                    } else if let Some((_, c)) = iconst_of(f, f.resolve(x)) {
+                        (cc.swap(), y, c)
+                    } else {
+                        continue;
+                    }
+                }
+                InstData::Select { .. } => {
+                    selects.push((b, i));
+                    continue;
+                }
+                _ => continue,
+            };
+            let ty = f.value_type(t);
+            let known = match crate::instcombine::ord_test(f, t, |v| crate::fold::icmp(cc, ty, v, c)) {
+                Some(Err(cmp)) => {
+                    f.insts[i.index()] = cmp;
+                    changed = true;
+                    continue;
+                }
+                Some(Ok(r)) => Some(r),
+                None if matches!(f.value_def(f.resolve(t)), ValueDef::Param(..)) => {
+                    vals.clear();
+                    let test = |v: u128| crate::fold::icmp(cc, ty, v, c);
+                    (few_values(f, t, &mut cfg, 2, &mut vals) && !vals.is_empty() && vals.iter().all(|&v| test(v) == test(vals[0]))).then(|| test(vals[0]))
+                }
+                None => None,
+            };
+            if let Some(r) = known {
+                f.insts[i.index()] = InstData::Iconst { ty: Type::I8, imm: r as i64 };
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return false;
+    }
+    let mut replaced = false;
+    for (b, i) in selects {
+        let InstData::Select { cond, args: [x, y] } = *f.inst(i) else { continue };
+        if let Some((_, c)) = iconst_of(f, f.resolve(cond)) {
+            let r = f.first_result(i);
+            f.replace_uses(r, if c != 0 { x } else { y });
+            f.blocks[b.index()].insts.retain(|&j| j != i);
+            replaced = true;
+        }
+    }
+    if replaced {
+        resolve_aliases(f);
+    }
+    true
+}
+
 /// A `switch` whose cases form at most 3 clusters (runs of consecutive
 /// values with the same destination) becomes a chain of `brif`s: `x == k`
 /// or `(x - lo) ule (hi - lo)` per cluster, then the default. A jump table
@@ -451,8 +566,16 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
 pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     let mut dropped = false;
+    changed |= fold_ordering_tests(f);
     for b in f.layout.clone() {
         let Some(t) = f.terminator(b) else { continue };
+        if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+            && let Some((_, c)) = iconst_of(f, f.resolve(cond))
+        {
+            f.insts[t.index()] = InstData::Jump { dest: if c != 0 { then_dest } else { else_dest } };
+            dropped = true;
+            continue;
+        }
         if cx.decls.unreachable_traps
             && let InstData::Brif { then_dest, else_dest, .. } = *f.inst(t)
         {

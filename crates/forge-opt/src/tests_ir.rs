@@ -906,6 +906,74 @@ block3:
     check_runs(src, &m, &[("f", vec![Val::i64(3), Val::i64(2)]), ("f", vec![Val::i64(2), Val::i64(3)]), ("f", vec![Val::i64(2), Val::i64(2)])]);
 }
 
+/// `a.partial_cmp(&b) == Some(Less)` on pairs, after inlining: the tests
+/// of the `Option<Ordering>` are in a block whose parameter only receives
+/// three-way comparisons (never `None`'s tag, 254), with the constants on
+/// the left as the passes after the last `instcombine` leave them.
+#[test]
+fn tests_of_an_ordering_parameter_fold() {
+    let src = r#"
+func @lt(i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = icmp ugt v0, v1
+  v5 = icmp ult v0, v1
+  v6 = isub v4, v5
+  v7 = icmp ne v0, v1
+  brif v7, block2(v6), block1
+block1:
+  v8 = icmp ugt v2, v3
+  v9 = icmp ult v2, v3
+  v10 = isub v8, v9
+  jump block2(v10)
+block2(v11: i8):
+  v12 = iconst.i8 254
+  v13 = icmp ne v12, v11
+  brif v13, block3, block4
+block3:
+  v14 = iconst.i8 0
+  v15 = icmp sgt v14, v11
+  v16 = uext.i64 v15
+  return v16
+block4:
+  v17 = iconst.i64 7
+  return v17
+}
+func @sel(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp sgt v0, v1
+  v3 = icmp slt v0, v1
+  v4 = isub v2, v3
+  v5 = iconst.i8 254
+  v6 = icmp ne v5, v4
+  v7 = iconst.i8 0
+  v8 = icmp sgt v7, v4
+  v9 = select v6, v8, v7
+  v10 = uext.i64 v9
+  return v10
+}
+"#;
+    let m = passes(src, &["switch_branches", "dce"]);
+    let t = text(&m, "lt");
+    assert_not(&t, "254");
+    assert_not(&t, "block4");
+    let t = text(&m, "sel");
+    assert_not(&t, "select");
+    assert_not(&t, "isub");
+    assert_has(&t, "icmp slt v0, v1");
+    let i = Val::i64;
+    let runs: Vec<(&str, Vec<Val>)> = vec![
+        ("lt", vec![i(1), i(2), i(5), i(5)]),
+        ("lt", vec![i(2), i(1), i(0), i(9)]),
+        ("lt", vec![i(3), i(3), i(1), i(2)]),
+        ("lt", vec![i(3), i(3), i(2), i(1)]),
+        ("lt", vec![i(3), i(3), i(2), i(2)]),
+        ("sel", vec![i(-1), i(2)]),
+        ("sel", vec![i(2), i(-1)]),
+        ("sel", vec![i(2), i(2)]),
+    ];
+    check_runs(src, &m, &runs);
+}
+
 #[test]
 fn dce_removes_dead_loop_carried_values() {
     let src = r#"
