@@ -59,6 +59,7 @@ impl<'a> Lower<'a> {
                 let mem = self.amode(addr, offset as i64, inst);
                 self.emit(MInst::Load { op: load_op(ty), rd, mem });
             }
+            InstData::Store { .. } if self.pair_copy(inst) => {}
             InstData::Store { value, addr, offset, .. } => {
                 let ty = self.ty(value);
                 if ty.is_int()
@@ -241,6 +242,154 @@ impl<'a> Lower<'a> {
     /// Address mode for an access at `addr + offset`:
     /// `[base + index << shift + disp]`, folding constant offsets, stack
     /// slots, and one add with an optionally scaled index.
+    /// 8-byte loads from `[s + o]`, `[s + o + 8]` stored only to `[d + p]`,
+    /// `[d + p + 8]`: one 16-byte `movups` load and store (8 bytes of code
+    /// instead of 16), as a copy of 16 bytes or more is.
+    ///
+    /// * A run of stores ending at `last`, each of a single-use load, all
+    ///   loads before the first store with no memory write since: the
+    ///   loads, then the stores, in pairs where the offsets allow.
+    /// * A copy that alternates (load, store, load, store) where the first
+    ///   store cannot overlap the second load.
+    fn pair_copy(&mut self, last: Inst) -> bool {
+        let f = self.f;
+        let k = self.cur_pos;
+        let insts = f.block_insts(Block(self.cur_block));
+        if k == 0 || insts.get(k) != Some(&last) {
+            return false;
+        }
+        let store = |me: &Self, i: Inst| match *f.inst(i) {
+            InstData::Store { flags, value, addr, offset }
+                if !flags.contains(MemFlags::VOLATILE) && !me.c.fused[i.index()] && me.c.hoist_to[i.index()] == NONE =>
+            {
+                Some((f.resolve(value), f.resolve(addr), offset))
+            }
+            _ => None,
+        };
+        let load = |me: &Self, v: Value| -> Option<(Inst, Value, i32)> {
+            let i = f.value_inst(v)?;
+            match *f.inst(i) {
+                InstData::Load { ty: Type::I64, flags, addr, offset }
+                    if !flags.contains(MemFlags::VOLATILE)
+                        && me.c.uses[v.index()] == 1
+                        && me.c.inst_block[i.index()] == me.cur_block
+                        && !me.c.fused[i.index()]
+                        && me.c.hoist_to[i.index()] == NONE =>
+                {
+                    Some((i, f.resolve(addr), offset))
+                }
+                _ => None,
+            }
+        };
+        let color = |me: &Self, i: Inst| me.c.inst_color[i.index()];
+        let Some((v_last, d, _)) = store(self, last) else { return false };
+        // (store, load, store offset, load offset), last store first.
+        let mut run: SmallVec<[(Inst, Inst, i32, i32); 8]> = SmallVec::new();
+        let mut src = None;
+        let mut j = k + 1;
+        while j > 0 && run.len() < 16 {
+            let si = insts[j - 1];
+            let Some((v, sd, so)) = store(self, si) else { break };
+            let Some((li, ls, lo)) = load(self, v) else { break };
+            if sd != d || *src.get_or_insert(ls) != ls {
+                break;
+            }
+            run.push((si, li, so, lo));
+            j -= 1;
+        }
+        run.reverse();
+        let pairs = |run: &[(Inst, Inst, i32, i32)]| {
+            let mut out: SmallVec<[(usize, bool); 8]> = SmallVec::new();
+            let mut i = 0;
+            while i < run.len() {
+                let pair = i + 1 < run.len()
+                    && run[i].2.checked_add(8) == Some(run[i + 1].2)
+                    && run[i].3.checked_add(8) == Some(run[i + 1].3);
+                out.push((i, pair));
+                i += if pair { 2 } else { 1 };
+            }
+            out
+        };
+        if run.len() >= 2 {
+            // Drop leading stores whose loads follow an earlier one of the run.
+            while run.len() >= 2 && !run.iter().all(|r| color(self, r.1) + 1 == color(self, run[0].0)) {
+                run.remove(0);
+            }
+            let groups = pairs(&run);
+            if run.len() >= 2 && groups.iter().any(|g| g.1) {
+                let (s, n) = (src.unwrap(), run.len());
+                for &(_, li, _, _) in &run {
+                    self.fuse(li);
+                }
+                for &(si, ..) in &run[..n - 1] {
+                    self.c.fused[si.index()] = true;
+                }
+                for _ in 1..n {
+                    self.consume(s);
+                    self.consume(d);
+                }
+                let (so0, lo0) = (run[0].2, run[0].3);
+                let lm = self.amode(s, lo0 as i64, run[0].1);
+                let sm = self.amode(d, so0 as i64, run[0].0);
+                let mut regs: SmallVec<[Reg; 8]> = SmallVec::new();
+                for &(i, pair) in &groups {
+                    let (op, rd) = if pair { (LoadOp::V128, self.new_vec()) } else { (load_op(Type::I64), self.new_int()) };
+                    self.emit(MInst::Load { op, rd, mem: shift_amode(lm, run[i].3 - lo0) });
+                    regs.push(rd);
+                }
+                for (&(i, pair), &rs) in groups.iter().zip(&regs) {
+                    let op = if pair { StoreOp::V128 } else { store_op(Type::I64) };
+                    self.emit(MInst::Store { op, rs, mem: shift_amode(sm, run[i].2 - so0) });
+                }
+                return true;
+            }
+        }
+        // Alternating: load, store `s1`, load (right before `last`), `last`.
+        if k < 2 || f.value_inst(v_last) != Some(insts[k - 1]) {
+            return false;
+        }
+        let s1 = insts[k - 2];
+        let Some((v1, a1, o1)) = store(self, s1) else { return false };
+        let o2 = match *f.inst(last) {
+            InstData::Store { offset, .. } => offset,
+            _ => return false,
+        };
+        if a1 != d || o1.checked_add(8) != Some(o2) {
+            return false;
+        }
+        let (Some((l1, la1, lo1)), Some((l2, la2, lo2))) = (load(self, v1), load(self, v_last)) else { return false };
+        if la1 != la2 || lo1.checked_add(8) != Some(lo2) {
+            return false;
+        }
+        // The second load moves above the first store.
+        if color(self, l1) + 1 != color(self, s1) || color(self, l2) != color(self, s1) {
+            return false;
+        }
+        let disjoint = if la2 == a1 {
+            lo2 as i64 >= o1 as i64 + 8 || lo2 as i64 + 8 <= o1 as i64
+        } else {
+            match (f.value_inst_data(la2), f.value_inst_data(a1)) {
+                (Some(&InstData::StackAddr { slot: x, .. }), Some(&InstData::StackAddr { slot: y, .. })) => x != y,
+                _ => false,
+            }
+        };
+        if !disjoint {
+            return false;
+        }
+        self.fuse(l1);
+        self.fuse(l2);
+        self.c.fused[s1.index()] = true;
+        // The second users of both addresses (the other load, the other store).
+        self.consume(la1);
+        self.consume(a1);
+        let x = self.new_vec();
+        let lm = self.amode(la1, lo1 as i64, l1);
+        self.emit(MInst::Load { op: LoadOp::V128, rd: x, mem: lm });
+        let sm = self.amode(a1, o1 as i64, s1);
+        self.emit(MInst::Store { op: StoreOp::V128, rs: x, mem: sm });
+        true
+    }
+
     pub(super) fn amode(&mut self, addr: Value, offset: i64, user: Inst) -> AMode {
         let mut a = self.f.resolve(addr);
         let mut disp = offset;
@@ -1129,5 +1278,16 @@ impl<'a> Lower<'a> {
         let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: caller_saved(), vararg_xmm: None });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
         Ok(())
+    }
+}
+
+/// `m` moved `d` bytes up.
+fn shift_amode(m: AMode, d: i32) -> AMode {
+    match m {
+        AMode::Base { base, disp } => AMode::Base { base, disp: disp + d },
+        AMode::Index { base, index, shift, disp } => AMode::Index { base, index, shift, disp: disp + d },
+        AMode::Slot { slot, off } => AMode::Slot { slot, off: off + d },
+        AMode::OutArg { off } => AMode::OutArg { off: off + d },
+        AMode::InArg { off } => AMode::InArg { off: off + d },
     }
 }
