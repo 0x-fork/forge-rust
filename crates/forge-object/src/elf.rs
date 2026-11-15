@@ -202,6 +202,25 @@ pub(crate) fn write(
         eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, &fcanon, x86)?;
     }
 
+    if let Some(dbg) = &decls.debug {
+        let mut at: rustc_hash::FxHashMap<forge_ir::FuncId, usize> = Default::default();
+        for (k, (id, _)) in funcs.iter().enumerate() {
+            if fcanon[k] == k as u32 {
+                at.insert(*id, k);
+            }
+        }
+        let ranges: Vec<_> = dbg
+            .funcs
+            .iter()
+            .filter_map(|f| {
+                let k = *at.get(&f.func)?;
+                let sym = syms.funcs[f.func.index()]?;
+                Some(crate::dwarf::DebugRange { sym, addend: 0, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
+            })
+            .collect();
+        crate::dwarf::emit(&mut obj, dbg, &ranges, None)?;
+    }
+
     // Non-executable stack.
     obj.add_section(Vec::new(), b".note.GNU-stack".to_vec(), SectionKind::Other);
 
@@ -645,6 +664,7 @@ block0(v0: i64):
         let r = |offset: u32, kind, target, addend| Reloc { offset, kind, target, addend };
         let ext = RelocTarget::Func(func("ext"));
         let f = CompiledFunction {
+            lines: Vec::new(),
             code: code(&[
                 0x9400_0000, // bl ext
                 0x9000_0000, // adrp x0, msg
@@ -679,7 +699,7 @@ block0(v0: i64):
             num_insts: 12,
             lsda: Vec::new(),
         };
-        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new() };
+        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new(), lines: Vec::new() };
         let funcs = vec![
             (func("f"), f),
             (func("g"), leaf(UnwindInfo::CompactUnwind(0x0200_0000))),
@@ -721,6 +741,7 @@ block0(v0: i64):
         let d = &m.decls;
         let func = |n: &str| d.func_by_name(n).unwrap();
         let cf = |words: &[u32], relocs: Vec<Reloc>| CompiledFunction {
+            lines: Vec::new(),
             code: code(words),
             relocs,
             align: 4,
@@ -837,6 +858,7 @@ block0(v0: i64):
         let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
         let r = |offset: u32, kind, target, addend| Reloc { offset, kind, target, addend };
         let f = CompiledFunction {
+            lines: Vec::new(),
             code: vec![
                 0xE8, 0, 0, 0, 0, // call ext
                 0x48, 0x8D, 0x05, 0, 0, 0, 0, // lea rax, [rip + msg + 2]
@@ -965,6 +987,7 @@ block0(v0: i64):
         let d = &m.decls;
         let func = |n: &str| d.func_by_name(n).unwrap();
         let cf = |lsda: &[u8]| CompiledFunction {
+            lines: Vec::new(),
             code: code(&[0xD65F_03C0]),
             relocs: vec![],
             align: 4,
@@ -1042,6 +1065,7 @@ block0(v0: i64):
         let d = &m.decls;
         let func = |n: &str| d.func_by_name(n).unwrap();
         let cf = |lsda: &[u8]| CompiledFunction {
+            lines: Vec::new(),
             code: vec![0xC3],
             relocs: vec![],
             align: 16,

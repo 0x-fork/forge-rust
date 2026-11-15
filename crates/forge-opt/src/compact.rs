@@ -61,6 +61,9 @@ pub fn compact(f: &mut Function) {
         }
         g.blocks[nbk.index()].insts = list;
     }
+    if !f.locs.is_empty() {
+        g.locs = new_insts.iter().map(|(oi, _)| f.locs.get(oi.index()).copied().unwrap_or(0)).collect();
+    }
     let mv = |v: Value| -> Value {
         let r = vmap[f.resolve(v).index()];
         debug_assert!(r.is_valid(), "compact: dangling value {v}");

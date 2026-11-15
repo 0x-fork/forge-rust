@@ -456,6 +456,7 @@ block0(v0: i64):
         let r = |offset: u32, kind, target, addend| Reloc { offset, kind, target, addend };
         let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
         let f = CompiledFunction {
+            lines: Vec::new(),
             code: words(&[0x9400_0000, 0x9000_0000, 0x9100_0000, 0x9140_0200, 0x9100_0000, 0x1400_0000]),
             relocs: vec![
                 r(0, K::Arm64Call26, RelocTarget::Func(func("ext")), 0),
@@ -470,7 +471,7 @@ block0(v0: i64):
             num_insts: 6,
             lsda: Vec::new(),
         };
-        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new() };
+        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new(), lines: Vec::new() };
         let triple = Triple::parse("aarch64-pc-windows-msvc").unwrap();
         let bytes = write(&triple, d, &[(func("f"), f), (func("g"), g)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();

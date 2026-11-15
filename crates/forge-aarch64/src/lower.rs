@@ -80,6 +80,13 @@ pub struct LowerCtx {
     pub args_pool: Vec<VReg>,
     pub jt_targets: Vec<u32>,
     pub call_infos: Vec<CallInfo>,
+    /// Source location of each call (parallel to `call_infos`; empty
+    /// without debug info), and of the instruction being lowered.
+    pub call_locs: Vec<u32>,
+    /// Source location of the first instruction of each block that has
+    /// one, by block label id (empty without debug info).
+    pub block_locs: Vec<u32>,
+    pub cur_loc: u32,
     pub vreg_class: Vec<RegClass>,
     pub num_mblock_ids: u32,
     pub outgoing_size: u32,
@@ -249,6 +256,9 @@ impl<'a> Lower<'a> {
         c.args_pool.clear();
         c.jt_targets.clear();
         c.call_infos.clear();
+        c.call_locs.clear();
+        c.block_locs.clear();
+        c.cur_loc = 0;
         c.vreg_class.clear();
         c.fresh_const.clear();
         c.outgoing_size = 0;
@@ -906,6 +916,9 @@ impl<'a> Lower<'a> {
                 }
             }
             self.c.cur.clear();
+            if !f.locs.is_empty() {
+                self.c.cur_loc = f.locs.get(inst.index()).copied().unwrap_or(0);
+            }
             if is_term {
                 block_args = self.lower_terminator(inst)?;
             } else {
@@ -954,6 +967,13 @@ impl<'a> Lower<'a> {
         }
         let p1 = self.c.params_pool.len() as u32;
         let id = self.mblock(b);
+        if !f.locs.is_empty() {
+            let loc = f.block_insts(b).iter().map(|i| f.locs.get(i.index()).copied().unwrap_or(0)).find(|&l| l != 0).unwrap_or(0);
+            if self.c.block_locs.len() <= id as usize {
+                self.c.block_locs.resize(id as usize + 1, 0);
+            }
+            self.c.block_locs[id as usize] = loc;
+        }
         self.c.mblocks.push(MBlock { id, start, end, params: (p0, p1), args: block_args });
         // Auxiliary blocks (edge blocks, switch trees).
         for k in 0..self.c.aux.len() {
@@ -1200,6 +1220,10 @@ impl<'a> Lower<'a> {
 
     fn add_info(&mut self, ci: CallInfo) -> u32 {
         self.c.call_infos.push(ci);
+        if !self.f.locs.is_empty() {
+            self.c.call_locs.resize(self.c.call_infos.len(), 0);
+            *self.c.call_locs.last_mut().unwrap() = self.c.cur_loc;
+        }
         (self.c.call_infos.len() - 1) as u32
     }
 

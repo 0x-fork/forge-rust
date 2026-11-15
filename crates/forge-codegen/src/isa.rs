@@ -158,6 +158,9 @@ pub struct CompiledFunction {
     /// call-site table of the function's unwind edges, see [`build_lsda`]);
     /// empty when the function has no landing pads.
     pub lsda: Vec<u8>,
+    /// Line-table rows: `(code offset, packed source location)` by
+    /// increasing offset; empty without debug info.
+    pub lines: Vec<(u32, u32)>,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.

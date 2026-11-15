@@ -806,6 +806,30 @@ runs, and inlining decisions differ where pads make a callee larger. The
 ten microbenchmarks with unwinding run within 2% of their abort builds
 (geomean 0.99 of LLVM with unwinding).
 
+## Debug info
+
+With `-Cdebuginfo` (cargo's dev profile, `debug = "line-tables-only"`)
+Forge writes DWARF 4 line tables: `.debug_line`, and in `.debug_info` a
+compile unit per codegen unit with one subprogram per function (name,
+linkage name, address range, declaration line). Mach-O objects carry them
+in `__DWARF` (the linker's debug map and `dsymutil` do the rest); ELF
+objects in `.debug_*` sections.
+
+* Panic backtraces show file:line of Forge-compiled frames, and
+  `b file.rs:N` resolves in lldb.
+* A row starts at each call and at each block but the entry (aarch64; on
+  x86-64 at each call): a frame has the exact line of its call, and code
+  between two rows has the line of the row before it. A statement from a
+  macro expansion has the line of the macro's use.
+* Locations are per IR instruction (`Function::locs`) and best effort
+  through the optimizer: instructions it creates or inlines have none.
+  The whole-program mode drops debug info.
+* Without `-Cdebuginfo` nothing changes: release binaries are
+  byte-identical. A dev build of `bench/realworld` takes about 6% more
+  CPU with it than with `debug = 0`.
+* `tests/run_debuginfo.sh` checks `dwarfdump --verify`, the backtrace
+  lines and an lldb breakpoint, for DWARF in the objects and in a .dSYM.
+
 ## Not supported yet
 
 * Unwinding on Windows (SEH). Foreign
@@ -822,7 +846,9 @@ ten microbenchmarks with unwinding run within 2% of their abort builds
   atomics) becomes a wrapper function called with the operands in a
   buffer, assembled by the system assembler (`cc -c`) like `global_asm!`
   and naked functions; see `crates/rustc_codegen_forge/src/asm.rs`.
-* f16/f128, debug info, C-variadic function definitions. LTO is Forge's own
+* Debug info beyond line tables (see "Debug info"): no variables, types
+  or inlined-function records.
+* f16/f128, C-variadic function definitions. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
 * Targets other than aarch64-apple-darwin and aarch64-unknown-linux-gnu

@@ -117,6 +117,44 @@ pub struct DataDecl {
     pub relocs: Vec<DataReloc>,
 }
 
+/// Source-level debug information of a module: what the object writer
+/// turns into DWARF line tables.
+#[derive(Clone, Debug, Default)]
+pub struct DebugInfo {
+    pub producer: String,
+    /// Name of the compile unit.
+    pub name: String,
+    /// Directory the file names are relative to.
+    pub comp_dir: String,
+    pub files: Vec<String>,
+    /// Sorted by function.
+    pub funcs: Vec<DebugFunc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DebugFunc {
+    pub func: FuncId,
+    /// Source-level name.
+    pub name: String,
+    pub linkage_name: String,
+    /// Index into [`DebugInfo::files`].
+    pub file: u32,
+    /// Line of the definition (1-based; 0: unknown).
+    pub line: u32,
+}
+
+/// A source location in 32 bits: file index (12 bits) and line (20 bits);
+/// 0 is "no location" (lines are 1-based).
+#[inline]
+pub fn pack_loc(file: u32, line: u32) -> u32 {
+    if file >= 1 << 12 { 0 } else { file << 20 | line.min((1 << 20) - 1) }
+}
+
+#[inline]
+pub fn unpack_loc(loc: u32) -> (u32, u32) {
+    (loc >> 20, loc & ((1 << 20) - 1))
+}
+
 /// Declarations of everything a module can reference. Shared read-only by
 /// all function compilations, so codegen can run on many threads at once.
 #[derive(Clone, Debug, Default)]
@@ -143,6 +181,8 @@ pub struct ModuleDecls {
     /// Rust crate into it): interprocedural passes that only pay off with
     /// most functions local run.
     pub whole_program: bool,
+    /// Source-level debug information (`-Cdebuginfo`); `None` without it.
+    pub debug: Option<Box<DebugInfo>>,
     func_names: FxHashMap<String, FuncId>,
     data_names: FxHashMap<String, DataId>,
 }

@@ -94,6 +94,8 @@ pub struct EmitCtx {
     pool_fix: Vec<(u32, u32)>,
     /// (offset of the call, landing pad label, catch) per unwind edge.
     call_sites: Vec<(u32, u32, bool)>,
+    /// (offset of the call, packed source location): line-table rows.
+    lines: Vec<(u32, u32)>,
     /// `merge_jump_tails`: per code word, 1 = removed, 2 = kept as the
     /// copy others jump into, 3 = not comparable (fixup, relocation).
     word_state: Vec<u8>,
@@ -118,6 +120,8 @@ struct Frame {
 struct Emitter<'a> {
     insts: &'a [MInst],
     infos: &'a [CallInfo],
+    call_locs: &'a [u32],
+    lines: &'a mut Vec<(u32, u32)>,
     remat_def: &'a [u32],
     /// Copy tracking inside a block: `copies[r]` is the register whose value
     /// `r` currently duplicates (NO_COPY if unknown).
@@ -217,12 +221,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         ec.pool.clear();
         ec.pool_fix.clear();
         ec.call_sites.clear();
+        ec.lines.clear();
         ec.label_off.clear();
         ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
         let slot_off = std::mem::take(&mut ec.slot_off);
         let mut em = Emitter {
             insts: &lc.insts,
             infos: &lc.call_infos,
+            call_locs: &lc.call_locs,
+            lines: &mut ec.lines,
             remat_def: &ec.remat_def,
             copies: [NO_COPY; 64],
             removed_moves: 0,
@@ -354,7 +361,20 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                 }
                 lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
             }
+            let mut lines = std::mem::take(&mut ec.lines);
+            if !lines.is_empty() {
+                // Code moved after emission: back in address order.
+                let end = ec.code.len() as u32;
+                lines.retain(|l| l.0 < end);
+                // Of a block's row and a call's at the same place, the
+                // call's (pushed last) stays.
+                lines.sort_by_key(|l| l.0);
+                lines.reverse();
+                lines.dedup_by_key(|l| l.0);
+                lines.reverse();
+            }
             return Ok(CompiledFunction {
+                lines,
                 code: std::mem::take(&mut ec.code),
                 relocs: ec.relocs.clone(),
                 align,
@@ -722,6 +742,9 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
             c.0 = map(c.0);
         }
     }
+    for l in ec.lines.iter_mut() {
+        l.0 = map(l.0);
+    }
     ec.code = out;
     4 * chained
 }
@@ -981,6 +1004,9 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
             if c.0 != NONE {
                 c.0 = shift(c.0);
             }
+        }
+        for l in ec.lines.iter_mut() {
+            l.0 = shift(l.0);
         }
         let mut to = 0;
         for i in 0..state.len() {
@@ -1554,6 +1580,14 @@ fn emit_body(
         }
         label_off[mb.id as usize] = em.code.len() as u32;
         em.bound[mb.id as usize] = em.code.len() as u32;
+        // A line-table row where the block starts (the entry block keeps
+        // the function's line up to its first call: the prologue).
+        if let Some(&loc) = lc.block_locs.get(mb.id as usize)
+            && loc != 0
+            && !em.code.is_empty()
+        {
+            em.lines.push((em.code.len() as u32, loc));
+        }
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         em.copies = [NO_COPY; 64];
         if !(pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id)) {
@@ -1916,6 +1950,17 @@ impl Emitter<'_> {
         self.code.extend_from_slice(&w.to_le_bytes());
         self.num_insts += 1;
     }
+    /// A line-table row at the call being emitted.
+    #[inline]
+    fn line_row(&mut self, info: u32) {
+        if let Some(&loc) = self.call_locs.get(info as usize)
+            && loc != 0
+        {
+            let at = self.pos();
+            self.lines.push((at, loc));
+        }
+    }
+
     #[inline]
     fn pos(&self) -> u32 {
         self.code.len() as u32
@@ -2747,13 +2792,15 @@ impl Emitter<'_> {
                 let o = self.slot_off[slot as usize] as i64 + off;
                 self.sp_addr(h(rd), o);
             }
-            MInst::Call { target, .. } => {
+            MInst::Call { target, info } => {
                 self.last_call = self.pos();
+                self.line_row(info);
                 self.reloc(RelocKind::Arm64Call26, target, 0);
                 self.put(enc_bl(0));
             }
-            MInst::CallInd { rn, .. } => {
+            MInst::CallInd { rn, info } => {
                 self.last_call = self.pos();
+                self.line_row(info);
                 self.put(enc_blr(h(rn)))
             }
             MInst::Invoke { normal, pad, catch, noreturn } => {
