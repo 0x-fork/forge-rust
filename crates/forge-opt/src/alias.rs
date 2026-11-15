@@ -373,6 +373,11 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
     let join = |a: u32, b: u32| if a == ROOT_NONE { b } else if b == ROOT_NONE || a == b { a } else { ROOT_MIXED };
     for _ in 0..8 {
         let mut changed = false;
+        // A round in which no block param changed is the last one that
+        // changes anything: every instruction saw the roots its operands
+        // have now (they are computed before it in this order), and every
+        // edge the arguments it carries now.
+        let mut param_changed = false;
         for &b in rpo {
             for &i in f.block_insts(b) {
                 let r = match *f.inst(i) {
@@ -410,11 +415,12 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
                         }
                         root[pv.index()] = if cur == ROOT_NONE { ra } else { ROOT_MIXED };
                         changed = true;
+                        param_changed = true;
                     }
                 }
             }
         }
-        if !changed {
+        if !changed || !param_changed {
             break;
         }
     }
