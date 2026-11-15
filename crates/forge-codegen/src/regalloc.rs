@@ -348,6 +348,13 @@ pub struct RegAllocator {
     uses: Vec<UsePos>,
     hint_preg: Vec<u8>,
     hint_vreg: Vec<u32>,
+    /// Union-find over vregs joined by a block argument / parameter pair or
+    /// a vreg-to-vreg move: values that cost no move when they share a
+    /// register. Per root: the register asked for by a fixed hint of some
+    /// member, and the register the first allocated member got.
+    copy_class: Vec<u32>,
+    class_pref: Vec<u8>,
+    class_reg: Vec<u8>,
     last_reg: Vec<u8>,
     spill_slot: Vec<u32>,
     remat_flags: Vec<bool>,
@@ -586,6 +593,12 @@ impl RegAllocator {
         self.hint_preg.resize(nv, NO_REG);
         self.hint_vreg.clear();
         self.hint_vreg.resize(nv, NONE);
+        self.copy_class.clear();
+        self.copy_class.extend(0..nv as u32);
+        self.class_pref.clear();
+        self.class_pref.resize(nv, NO_REG);
+        self.class_reg.clear();
+        self.class_reg.resize(nv, NO_REG);
         self.last_reg.clear();
         self.last_reg.resize(nv, NO_REG);
         self.spill_slot.clear();
@@ -647,6 +660,7 @@ impl RegAllocator {
                     let (d, s) = (ops[0].reg, ops[1].reg);
                     match (d.as_vreg(), s.as_vreg()) {
                         (Some(dv), Some(sv)) => {
+                            self.union_copies(dv.0, sv.0);
                             if self.hint_vreg[dv.index()] == NONE {
                                 self.hint_vreg[dv.index()] = sv.0;
                             }
@@ -674,6 +688,7 @@ impl RegAllocator {
             if bl.arg_len > 0 {
                 let s = f.succs[bl.succ_start as usize] as usize;
                 for (&a, &p) in f.block_args(b).iter().zip(f.block_params(s)) {
+                    self.union_copies(a.0, p.0);
                     if self.hint_vreg[p.index()] == NONE {
                         self.hint_vreg[p.index()] = a.0;
                     }
@@ -685,6 +700,13 @@ impl RegAllocator {
         }
         for v in 0..nv {
             self.use_start[v + 1] += self.use_start[v];
+            let h = self.hint_preg[v];
+            if h != NO_REG {
+                let r = self.class_root(v as u32) as usize;
+                if self.class_pref[r] == NO_REG {
+                    self.class_pref[r] = h;
+                }
+            }
         }
         self.uses.clear();
         self.uses.resize(self.use_start[nv] as usize, 0);
@@ -929,6 +951,40 @@ impl RegAllocator {
 
     // --------------------------------------------------------- allocation
 
+    fn class_root(&self, mut v: u32) -> u32 {
+        while self.copy_class[v as usize] != v {
+            v = self.copy_class[v as usize];
+        }
+        v
+    }
+
+    fn union_copies(&mut self, a: u32, b: u32) {
+        let cc = &mut self.copy_class;
+        // Path halving keeps the trees flat.
+        let mut find = |mut v: u32| {
+            while cc[v as usize] != v {
+                let g = cc[cc[v as usize] as usize];
+                cc[v as usize] = g;
+                v = g;
+            }
+            v
+        };
+        let (ra, rb) = (find(a), find(b));
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            cc[hi as usize] = lo;
+        }
+    }
+
+    /// The register the copy class of `vreg` would like: the fixed hint of
+    /// a member, else the register of the first member allocated.
+    #[inline]
+    fn class_hint(&self, vreg: u32) -> Option<PReg> {
+        let r = self.class_root(vreg) as usize;
+        let h = if self.class_pref[r] != NO_REG { self.class_pref[r] } else { self.class_reg[r] };
+        (h != NO_REG).then_some(PReg(h))
+    }
+
     #[inline]
     fn push_unhandled(&mut self, id: u32) {
         let s = self.intervals[id as usize].start();
@@ -970,7 +1026,12 @@ impl RegAllocator {
     fn assign(&mut self, id: u32, reg: PReg, env: &RegEnv) {
         let it = &mut self.intervals[id as usize];
         it.reg = reg.0;
-        self.last_reg[it.vreg as usize] = reg.0;
+        let v = it.vreg;
+        self.last_reg[v as usize] = reg.0;
+        let r = self.class_root(v) as usize;
+        if self.class_reg[r] == NO_REG {
+            self.class_reg[r] = reg.0;
+        }
         if env.callee_saved.contains(reg) {
             self.used_callee.insert(reg);
         }
@@ -1143,6 +1204,13 @@ impl RegAllocator {
         let cur = &self.intervals[id as usize];
         // Whole-interval candidates.
         if let Some(h) = self.hint_for(cur.vreg)
+            && regs.contains(&h)
+            && free_until[h.index()] >= end
+        {
+            self.assign(id, h, env);
+            return true;
+        }
+        if let Some(h) = self.class_hint(cur.vreg)
             && regs.contains(&h)
             && free_until[h.index()] >= end
         {
