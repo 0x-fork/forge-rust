@@ -732,8 +732,14 @@ impl<'a> Lower<'a> {
 
     /// The low 32 bits of `v`'s register hold `v` zero-extended (the upper
     /// 32 may not): also a narrow value the calling convention extends, the
-    /// single result of a call or a parameter marked `zext` (Rust's `bool`).
+    /// single result of a call or a parameter marked `zext` (Rust's `bool`),
+    /// and the `and`, `or`, `xor` of two such values (`!a`, `a | b` on
+    /// `bool`s: a `w` instruction on registers whose bits 8..32 are clear).
     fn known_zext32(&self, v: Value) -> bool {
+        self.known_zext32_at(v, 3)
+    }
+
+    fn known_zext32_at(&self, v: Value, depth: u32) -> bool {
         if self.known_zext(v) {
             return true;
         }
@@ -744,6 +750,11 @@ impl<'a> Lower<'a> {
             ValueDef::Result(i, 0) => match *f.inst(i) {
                 InstData::Call { callee, .. } => f.num_results(i) == 1 && sig_ext(&self.decls.func(callee).sig),
                 InstData::CallIndirect { sig, .. } => f.num_results(i) == 1 && sig_ext(&f.sigs[sig.index()]),
+                // (Neither operand is a `bnot` or a shift, the forms
+                // `lower_logic` folds into `orn`/`eon` or a shifted operand.)
+                InstData::Binary { op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor, args: [x, y] } => {
+                    depth > 0 && self.known_zext32_at(x, depth - 1) && self.known_zext32_at(y, depth - 1)
+                }
                 _ => false,
             },
             ValueDef::Param(b, k) => {

@@ -486,19 +486,34 @@ block2:
   r = iadd x, k
   return r
 }
+func @zx_not_or(i8 zext, i8 zext, i64) -> i64 export {
+block0(a: i8, b: i8, x: i64):
+  o = iconst.i8 1
+  na = bxor a, o
+  e = bor na, b
+  brif e, block1, block2
+block1:
+  return x
+block2:
+  k = iconst.i64 7
+  r = iadd x, k
+  return r
+}
 "#;
     let c = r#"
 #include <stdio.h>
 #include <stdint.h>
 int64_t zx_sub(int32_t, int32_t); int64_t zx_call(int64_t); int64_t zx_param(uint8_t, int64_t);
+int64_t zx_not_or(uint8_t, uint8_t, int64_t);
 uint8_t c_flag(int64_t x) { return x > 5; }
 int main(void) {
-  printf("%lld %lld %lld %lld %lld %lld\n", zx_sub(1, 2), zx_sub(7, 2), zx_call(9), zx_call(1), zx_param(0, 100), zx_param(1, 100));
+  printf("%lld %lld %lld %lld %lld %lld", zx_sub(1, 2), zx_sub(7, 2), zx_call(9), zx_call(1), zx_param(0, 100), zx_param(1, 100));
+  printf(" %lld %lld %lld %lld\n", zx_not_or(0, 0, 100), zx_not_or(1, 0, 100), zx_not_or(1, 1, 100), zx_not_or(0, 1, 100));
   return 0;
 }
 "#;
     for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
-        assert_eq!(common::run_opt("zext", ir, c, opt), "4294967296 6 10 20 100 107\n", "{opt:?}");
+        assert_eq!(common::run_opt("zext", ir, c, opt), "4294967296 6 10 20 100 107 100 107 100 100\n", "{opt:?}");
     }
     let dis = common::disasm_ir(ir);
     for bad in ["tst\t", "uxtb", "uxtw", "mov\tw", "and\tw"] {
