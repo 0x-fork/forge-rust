@@ -354,6 +354,17 @@ rm -rf target && FORGE_NO_PROBE_CACHE=1 $FORGE build --release >/dev/null 2>&1
 check "kept answers: cargo is told what rustc says" "$(sed 's/"rustc_fingerprint":[0-9]*//' target/.rustc_info.json | md5)" "$(sed 's/"rustc_fingerprint":[0-9]*//' $T/info.cached | md5)"
 check "kept answers: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$(./target/release/realworld | md5)"
 
+# Doc tests are compiled by rustdoc, which no RUSTC_WRAPPER sees: it is
+# given the backend, and a `#[should_panic]`-style doc test unwinds.
+cd $W
+printf '/// ```\n/// assert_eq!(util::shout("d"), "d");\n/// ```\n/// ```should_panic\n/// assert_eq!(util::shout("d"), "e");\n/// ```\npub fn documented() {}\n' >> util/src/lib.rs
+log=$($FORGE test -v -p util --doc 2>&1)
+contains "forge test: doc tests pass" "2 passed" "$log"
+contains "forge test: doc tests are compiled by Forge" "-Zcodegen-backend=$FORGE_BACKEND" "$log"
+log=$(RUSTDOCFLAGS="--cfg extra" $FORGE test -v -p util --doc 2>&1)
+contains "forge test: RUSTDOCFLAGS are kept" "--cfg extra -Zcodegen-backend=$FORGE_BACKEND" "$log"
+check "forge test --llvm: doc tests stay on LLVM" 0 "$($FORGE test --llvm -v -p util --doc 2>&1 | grep -c -e '-Zcodegen-backend')"
+
 echo
 [ $fails -eq 0 ] && echo "all forge cargo tests passed" || echo "$fails FAILED"
 exit $fails

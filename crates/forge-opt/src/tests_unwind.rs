@@ -132,6 +132,38 @@ block2: cold
 }
 
 #[test]
+fn a_cleanup_inlined_under_a_catch_stops_the_search() {
+    // hashbrown's `test_catch_panic_clone_from` tests, in release: a panic
+    // under `catch_unwind` aborted with "failed to initiate panic". The
+    // unwinder first searches for a frame that catches, and a call site
+    // whose pad is a cleanup does not count: once `guarded` is inlined
+    // into `outer`, its cleanup's call site is in the frame that catches.
+    let src = format!(
+        r#"{PRELUDE}{THROWER}
+func @outer(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @guarded(v0)
+  invoke block1, catch block2
+block1:
+  return v1
+block2: cold
+  v2 = landingpad
+  call @sink(v2)
+  v3 = iconst.i64 -1
+  return v3
+}}
+"#
+    );
+    let runs: Vec<(&str, Vec<Val>)> = (0..6).map(|x| ("outer", vals(&[x]))).collect();
+    let m = opt_all(&src, &runs);
+    let t = text(&m, "outer");
+    assert!(!t.contains("call @guarded") && !t.contains("call @thrower"), "{t}");
+    // guarded's cleanup is still there, and its call site catches.
+    assert!(t.contains("call @_Unwind_Resume"), "{t}");
+    assert!(t.contains(", catch ") && !t.contains(", unwind "), "{t}");
+}
+
+#[test]
 fn invoke_of_a_function_that_cannot_unwind_is_a_jump() {
     // `quiet` calls nothing that unwinds: its invoke folds and the pad dies,
     // also when it is not inlined.
