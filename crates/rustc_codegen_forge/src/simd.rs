@@ -1775,23 +1775,38 @@ fn codegen_x86_intrinsic_call<'tcx>(
         }
         // Byte shuffle within each 16-byte group:
         // r[i] = idx[i] & 0x80 ? 0 : a[group + (idx[i] & 15)].
+        // A loop over the bytes, not one copy of the body per byte (SSSE3
+        // and AVX2 code is only reached with those features enabled, which
+        // `cpuid` hides; unrolled, they were 7% of an x86-64 regex binary).
         "pshuf.b" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
-            let tbase = px.get_addr(fx);
-            for i in 0..l.count {
-                let k = read_lane(fx, py, &l, i);
-                let k64 = fx.bcx.int_cast(k, Type::PTR, false);
-                let zero = fx.bcx.icmp_imm(IntCC::Ugt, k64, 127);
-                let low = fx.bcx.band_imm(k64, 15);
-                let a = fx.bcx.iadd(tbase, low);
-                let v = fx.bcx.load(Type::I8, MemFlags::NOTRAP, a, (i & !15) as i32);
-                let z = fx.bcx.iconst(Type::I8, 0);
-                let v = fx.bcx.select(zero, z, v);
-                write_lane(fx, d.ptr, &l, i, v);
-            }
+            let (tbase, kbase, dbase) = (px.get_addr(fx), py.get_addr(fx), d.ptr.get_addr(fx));
+            let head = fx.bcx.create_block();
+            let i = fx.bcx.append_block_param(head, Type::PTR);
+            let exit = fx.bcx.create_block();
+            let start = fx.bcx.iconst(Type::PTR, 0);
+            fx.bcx.jump(head, &[start]);
+            fx.bcx.switch_to_block(head);
+            let ka = fx.bcx.iadd(kbase, i);
+            let k = fx.bcx.load(Type::I8, MemFlags::NOTRAP, ka, 0);
+            let k64 = fx.bcx.int_cast(k, Type::PTR, false);
+            let zero = fx.bcx.icmp_imm(IntCC::Ugt, k64, 127);
+            let low = fx.bcx.band_imm(k64, 15);
+            let group = fx.bcx.band_imm(i, !15);
+            let a = fx.bcx.iadd(tbase, group);
+            let a = fx.bcx.iadd(a, low);
+            let v = fx.bcx.load(Type::I8, MemFlags::NOTRAP, a, 0);
+            let z = fx.bcx.iconst(Type::I8, 0);
+            let v = fx.bcx.select(zero, z, v);
+            let da = fx.bcx.iadd(dbase, i);
+            fx.bcx.store(MemFlags::default(), v, da, 0);
+            let next = fx.bcx.iadd_imm(i, 1);
+            let more = fx.bcx.icmp_imm(IntCC::Ult, next, l.count as i64);
+            fx.bcx.brif(more, head, &[next], exit, &[]);
+            fx.bcx.switch_to_block(exit);
             finish_dest(fx, d);
         }
         _ if matches!(feature, "sse" | "sse2") => {
