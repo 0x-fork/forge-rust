@@ -361,6 +361,40 @@ impl<'a> Lower<'a> {
         Some(self.amode(addr, offset as i64, d))
     }
 
+    /// `uext(lo) | (uext(hi) << 32)` of two i32 loads of adjacent words
+    /// (`a | b`, computed by `inst`) with no store since: the address of
+    /// the 64-bit word they make up (forwarding rebuilt an 8-byte copy
+    /// from its two fields; a load is one instruction, the shift and the
+    /// or are two).
+    fn halves_word(&mut self, inst: Inst, a: Value, b: Value) -> Option<AMode> {
+        let f = self.f;
+        let color = self.c.inst_color[inst.index()];
+        let blk = self.c.inst_block[inst.index()];
+        let load32 = |me: &Self, v: Value| -> Option<(Value, i32)> {
+            let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.value_inst_data(f.resolve(v))? else { return None };
+            let d = f.value_inst(f.resolve(arg))?;
+            let InstData::Load { ty: Type::I32, flags, addr, offset } = *f.inst(d) else { return None };
+            (!flags.contains(MemFlags::VOLATILE) && me.c.inst_block[d.index()] == blk && me.c.inst_color[d.index()] == color)
+                .then(|| (f.resolve(addr), offset))
+        };
+        for (lo, hi) in [(a, b), (b, a)] {
+            let Some((p, o)) = load32(self, lo) else { continue };
+            let Some(&InstData::Binary { op: BinaryOp::Ishl, args: sa }) = f.value_inst_data(f.resolve(hi)) else { continue };
+            if self.iconst(sa[1]) != Some(32) {
+                continue;
+            }
+            let Some((p2, o2)) = load32(self, sa[0]) else { continue };
+            if p2 != p || o.checked_add(4) != Some(o2) {
+                continue;
+            }
+            self.consume(a);
+            self.consume(b);
+            self.c.uses[p.index()] += 1;
+            return Some(self.amode(p, o as i64, inst));
+        }
+        None
+    }
+
     // ------------------------------------------------------------- unary
 
     fn lower_unary(&mut self, inst: Inst, op: UnaryOp, ty: Type, arg: Value) -> R<()> {
@@ -630,6 +664,13 @@ impl<'a> Lower<'a> {
                     BinaryOp::Bor => AluOp::Or,
                     _ => AluOp::Xor,
                 };
+                if op == BinaryOp::Bor
+                    && ty == Type::I64
+                    && let Some(mem) = self.halves_word(inst, a, b)
+                {
+                    self.emit(MInst::Load { op: load_op(ty), rd, mem });
+                    return Ok(());
+                }
                 let (mut a, mut b) = (a, b);
                 if aop.commutes() && self.iconst(a).is_some() && self.iconst(b).is_none() {
                     std::mem::swap(&mut a, &mut b);
