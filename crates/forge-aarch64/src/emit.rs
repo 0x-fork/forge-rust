@@ -813,7 +813,7 @@ fn emit_body(
             em.last_cmp = None;
         }
         targets_of(mb, &mut prev_targets);
-        let mut skip_next = false;
+        let mut skip_at = NONE;
         for i in mb.start..mb.end {
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
@@ -847,8 +847,8 @@ fn emit_body(
                 ek += 1;
             }
             let mi = lc.insts[i as usize];
-            if skip_next {
-                skip_next = false;
+            if i == skip_at {
+                skip_at = NONE;
                 continue;
             }
             // A constant whose register is written again before any read
@@ -858,16 +858,16 @@ fn emit_body(
             {
                 continue;
             }
-            // `ldr/str rt, [rn]; add rn, rn, #k`: post-index access.
-            if i + 1 < mb.end
-                && !(ek < edits.len() && edits[ek].gap == i + 1)
-                && let Some(word) = post_index(&mi, &lc.insts[i as usize + 1])
+            // `ldr/str rt, [rn]; ...; add rn, rn, #k`: post-index access,
+            // when the instructions in between leave `rn` alone.
+            if skip_at == NONE
+                && let Some((j, word)) = post_index_at(lc, edits, ek, i, mb.end, em.infos)
             {
                 em.track_flags(&mi);
                 em.cp_after(&mi);
-                em.cp_after(&lc.insts[i as usize + 1]);
+                em.cp_after(&lc.insts[j as usize]);
                 em.put(word);
-                skip_next = true;
+                skip_at = j;
                 continue;
             }
             // A compare identical to the last one, with neither the flags
@@ -947,6 +947,46 @@ fn const_is_dead(lc: &LowerCtx, edits: &[forge_codegen::Edit], i: u32, end: u32,
         }
     }
     false
+}
+
+/// Window searched after a load/store for the increment of its base.
+const POST_INDEX_WINDOW: u32 = 4;
+
+/// The post-index form of the access at `i` and the position `j` of the
+/// increment of its base it absorbs: no edit at the gaps up to `j`, and
+/// the instructions between touch neither the base nor control flow.
+fn post_index_at(lc: &LowerCtx, edits: &[forge_codegen::Edit], ek: usize, i: u32, end: u32, infos: &[CallInfo]) -> Option<(u32, u32)> {
+    let a = &lc.insts[i as usize];
+    let rn = match *a {
+        MInst::Load { mem: AMode::RegOff { rn, off: 0 }, .. } | MInst::Store { mem: AMode::RegOff { rn, off: 0 }, .. } => rn.to_preg(),
+        _ => return None,
+    };
+    let mut k = ek;
+    for j in i + 1..end.min(i + 1 + POST_INDEX_WINDOW) {
+        while k < edits.len() && edits[k].gap < j {
+            k += 1;
+        }
+        if k < edits.len() && edits[k].gap == j {
+            return None;
+        }
+        let b = &lc.insts[j as usize];
+        if let Some(w) = post_index(a, b) {
+            return Some((j, w));
+        }
+        if matches!(
+            b,
+            MInst::Call { .. } | MInst::CallInd { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. }
+        ) {
+            return None;
+        }
+        let mut touches = false;
+        let mut m = *b;
+        m.visit_operands(infos, &mut |x, _| touches |= x.to_preg() == rn);
+        if touches {
+            return None;
+        }
+    }
+    None
 }
 
 /// The post-index form of `a` (a load/store at `[rn]`) followed by `b`
