@@ -541,6 +541,91 @@ block3:
     let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(3), Val::i64(5), Val::i64(7)])]);
 }
 
+/// Every call of the local `@g` passes 3 for its first parameter: its
+/// compare gets the constant; `@h`'s second call passes another value.
+#[test]
+fn ipcp_propagates_a_constant_every_call_passes() {
+    let src = r#"
+func @g(i64, i64) -> i64 local {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 3
+  v3 = icmp eq v0, v2
+  brif v3, block1, block2
+block1:
+  return v1
+block2:
+  return v0
+}
+func @h(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp eq v0, v1
+  brif v2, block1, block2
+block1:
+  return v0
+block2:
+  return v1
+}
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = call @g(v1, v0)
+  v3 = call @g(v1, v2)
+  v4 = call @h(v1)
+  v5 = call @h(v0)
+  v6 = iadd v3, v4
+  v7 = iadd v6, v5
+  return v7
+}
+"#;
+    let mut m = parse(src);
+    assert_eq!(crate::ipcp::propagate_constant_args(&mut m), 1);
+    let g = text(&m, "g");
+    assert!(g.contains("icmp eq v4, v2") || !g.contains("icmp eq v0"), "{g}");
+    assert!(text(&m, "h").contains("icmp eq v0"));
+    let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(5)])]);
+}
+
+/// A vtable entry behind `Option<&dyn T>` (`readonly notrap` where it is
+/// read, after the test) stays in the loop: `None` passes a null vtable.
+/// The cli_errors corpus case crashed in url's `parse_query` with LTO.
+#[test]
+fn licm_keeps_guarded_vtable_loads_in_the_loop() {
+    let src = r#"
+decl @sink(i64) import
+func @f(i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  brif v1, block5, block6
+block5:
+  jump block7(v2)
+block6:
+  jump block7(v3)
+block7(v30: i64):
+  jump block1(v3)
+block1(v4: i64):
+  v5 = icmp ult v4, v0
+  brif v5, block2, block3
+block2:
+  brif v1, block4, block8
+block4:
+  v6 = load.i64 readonly notrap aligned v30+40
+  call @sink(v6)
+  jump block8
+block8:
+  v10 = iconst.i64 1
+  v11 = iadd v4, v10
+  jump block1(v11)
+block3:
+  return
+}
+"#;
+    let m = passes(src, &["licm"]);
+    let t = text(&m, "f");
+    let header = t.find("icmp ult").unwrap();
+    assert!(t.find("load").unwrap() > header, "{t}");
+}
+
 #[test]
 fn licm_does_not_hoist_unsafe_division_or_plain_loads() {
     let src = r#"

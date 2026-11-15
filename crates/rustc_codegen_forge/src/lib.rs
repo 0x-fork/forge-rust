@@ -48,6 +48,7 @@ mod base;
 mod constant;
 mod driver;
 mod intrinsics;
+mod lto;
 mod num;
 mod place;
 mod shims;
@@ -133,6 +134,11 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if let lto::Role::Link(paths) = driver::lto_role(tcx) {
+            if std::env::var_os("FORGE_LTO_ONLY").is_none() {
+                lto::prefetch(&paths);
+            }
+        }
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx))
     }
 

@@ -380,6 +380,7 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
 
     let process = |fid: FuncId| {
         let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
+        let level = crate::capped(level, &body);
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
         let cx = PassCtx { decls, level, attrs };
         devirtualize(&mut body, decls);
@@ -525,6 +526,9 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         }
     }
     remove_dead_functions(m);
+    if level >= OptLevel::O2 && m.decls.whole_program && std::env::var_os("FORGE_NO_IPCP").is_none() {
+        crate::ipcp::propagate_constant_args(m);
+    }
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
     // which settles the recursive families.
@@ -548,7 +552,12 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
     let cx = PassCtx { decls, level, attrs };
     if threads <= 1 || total < 20_000 {
         for b in bodies {
-            run_passes(late, b, &cx);
+            if b.opt_cap != 0 {
+                let lv = crate::capped(level, b);
+                run_passes(crate::pipeline_late(lv), b, &PassCtx { level: lv, ..cx });
+            } else {
+                run_passes(late, b, &cx);
+            }
         }
     } else {
         // Largest first for load balance; workers pull from a shared index.
@@ -562,7 +571,12 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(slot) = slots.get(i) else { break };
                         let f = slot.lock().unwrap().take().unwrap();
-                        run_passes(late, f, &cx);
+                        if f.opt_cap != 0 {
+                            let lv = crate::capped(level, f);
+                            run_passes(crate::pipeline_late(lv), f, &PassCtx { level: lv, ..cx });
+                        } else {
+                            run_passes(late, f, &cx);
+                        }
                     }
                 });
             }

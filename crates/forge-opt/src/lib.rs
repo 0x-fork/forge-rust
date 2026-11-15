@@ -34,6 +34,7 @@ pub mod fnattr;
 pub mod fold;
 pub mod ifconv;
 pub mod inline;
+pub mod ipcp;
 pub mod instcombine;
 pub mod layout;
 pub mod licm;
@@ -440,6 +441,17 @@ pub fn print_timings() {
 
 /// Optimizes a whole module: interprocedural passes (inlining) plus the
 /// per-function pipeline on every defined function (in parallel).
+/// `level`, lowered to the function's own cap ([`Function::opt_cap`]).
+pub(crate) fn capped(level: OptLevel, f: &Function) -> OptLevel {
+    let cap = match f.opt_cap {
+        0 => return level,
+        1 => OptLevel::O1,
+        2 => OptLevel::O2,
+        _ => OptLevel::O3,
+    };
+    level.min(cap)
+}
+
 pub fn optimize_module(module: &mut Module, level: OptLevel) {
     if level == OptLevel::O0 {
         return;

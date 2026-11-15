@@ -67,6 +67,36 @@ pub(crate) struct ForgeModule {
     asm: Vec<(String, String)>,
     /// Symbols the assembly names (`ModuleCx::asm_syms`).
     asm_syms: Vec<String>,
+    /// The whole-program mode's role (see `crate::lto`).
+    lto: crate::lto::Role,
+    /// Functions defined here that only Rust code can reference (a
+    /// superset of `crate_private`): local once every crate is linked.
+    lto_private: Vec<String>,
+    /// The module holds the whole crate (its CGUs are linked, or it has
+    /// only one).
+    whole_crate: bool,
+}
+
+impl ForgeModule {
+    fn new(module: crate::backend::ir::Module, opts: crate::backend::CompileOptions) -> ForgeModule {
+        ForgeModule {
+            module,
+            opts,
+            dump_ir: crate::env_flag("FORGE_DUMP_MODULE"),
+            crate_private: Vec::new(),
+            asm: Vec::new(),
+            asm_syms: Vec::new(),
+            lto: crate::lto::Role::None,
+            lto_private: Vec::new(),
+            whole_crate: false,
+        }
+    }
+}
+
+/// The crate's whole-program role, computed once.
+pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> crate::lto::Role {
+    static ROLE: std::sync::OnceLock<crate::lto::Role> = std::sync::OnceLock::new();
+    ROLE.get_or_init(|| crate::lto::role(tcx)).clone()
 }
 
 /// Whether a function rustc gave `Hidden` visibility can only be referenced
@@ -199,6 +229,8 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let mut mcx = ModuleCx::new(tcx);
     let is_compiler_builtins = tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE);
     let mut private: Vec<String> = Vec::new();
+    let mut lto_private: Vec<String> = Vec::new();
+    let lto = lto_role(tcx);
 
     // Declare all functions of this CGU with their final linkage first so
     // calls between them are direct and local.
@@ -211,12 +243,14 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             }
             let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
             mcx.declare_instance(instance, linkage);
-            if data.linkage == RLinkage::External
-                && data.visibility == Visibility::Hidden
-                && !is_compiler_builtins
-                && crate_private(tcx, instance)
-            {
-                private.push(tcx.symbol_name(instance).name.to_string());
+            if data.linkage == RLinkage::External && !is_compiler_builtins && crate_private(tcx, instance) {
+                let name = tcx.symbol_name(instance).name.to_string();
+                if data.visibility == Visibility::Hidden {
+                    private.push(name.clone());
+                }
+                if !matches!(lto, crate::lto::Role::None) {
+                    lto_private.push(name);
+                }
             }
         }
     }
@@ -248,14 +282,99 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         }
     }
 
-    ForgeModule {
-        asm: std::mem::take(&mut mcx.asm),
-        asm_syms: std::mem::take(&mut mcx.asm_syms),
-        module: mcx.module,
-        opts: compile_options(tcx),
-        dump_ir: crate::env_flag("FORGE_DUMP_MODULE"),
-        crate_private: private,
+    let whole_crate = tcx.collect_and_partition_mono_items(()).codegen_units.len() == 1;
+    let mut m = ForgeModule::new(mcx.module, compile_options(tcx));
+    m.asm = std::mem::take(&mut mcx.asm);
+    m.asm_syms = std::mem::take(&mut mcx.asm_syms);
+    m.crate_private = private;
+    m.lto = lto;
+    m.lto_private = lto_private;
+    m.whole_crate = whole_crate;
+    m
+}
+
+fn level_number(l: crate::backend::OptLevel) -> u8 {
+    match l {
+        crate::backend::OptLevel::O0 => 0,
+        crate::backend::OptLevel::O1 => 1,
+        crate::backend::OptLevel::O2 => 2,
+        crate::backend::OptLevel::O3 => 3,
     }
+}
+
+/// The whole-program step (see `crate::lto`) of a whole-crate module.
+fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
+    use crate::backend::ir::Linkage;
+    // Debugging aid: compile every module from its printed IR.
+    if crate::env_flag("FORGE_IR_ROUNDTRIP") {
+        let text = crate::backend::ir::print::module_to_string(&module.module);
+        module.module = crate::backend::ir::parse::parse_module(&text).map_err(|e| format!("{name}: IR round trip: {e}"))?;
+    }
+    if !module.whole_crate {
+        return Ok(());
+    }
+    let t0 = Instant::now();
+    match &module.lto {
+        crate::lto::Role::None => {}
+        crate::lto::Role::Write(path) => {
+            crate::lto::write(path, &module.module, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level))?;
+            if crate::env_flag("FORGE_TIME") {
+                eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t0.elapsed());
+            }
+        }
+        crate::lto::Role::Link(paths) => {
+            // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
+            // dependencies whose path contains one of these words.
+            let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
+            let paths: Vec<_> = paths.iter().filter(|p| only.as_ref().is_none_or(|o| o.iter().any(|w| p.to_string_lossy().contains(w.as_str())))).cloned().collect();
+            let loaded = crate::lto::take_or_read(&paths)?;
+            let t1 = t0.elapsed();
+            let mut private: std::collections::HashSet<String> = module.lto_private.drain(..).collect();
+            let mut asm_syms: std::collections::HashSet<String> = module.asm_syms.iter().cloned().collect();
+            let own = std::mem::take(&mut module.module);
+            let mut parts = vec![own];
+            let level = level_number(module.opts.opt_level);
+            for mut l in loaded {
+                // Each crate keeps its own level (the Forge-built std is
+                // compiled at O2).
+                if l.level < level {
+                    for b in l.module.bodies.iter_mut().flatten() {
+                        b.opt_cap = l.level;
+                    }
+                }
+                private.extend(l.private);
+                asm_syms.extend(l.asm_syms);
+                parts.push(l.module);
+            }
+            let n = parts.len();
+            let mut m = crate::backend::ir::merge_modules(parts);
+            if !crate::env_flag("FORGE_NO_CONST_MERGE") {
+                crate::backend::ir::merge_identical_consts(&mut m);
+            }
+            let mut internalized = 0;
+            for (i, d) in m.decls.funcs.iter_mut().enumerate() {
+                if !crate::env_flag("FORGE_LTO_NO_INTERNALIZE") && matches!(d.linkage, Linkage::Hidden | Linkage::Export)
+                    && m.bodies.get(i).is_some_and(|b| b.is_some())
+                    && private.contains(&d.name)
+                    && !asm_syms.contains(&d.name)
+                {
+                    d.linkage = Linkage::Local;
+                    internalized += 1;
+                }
+            }
+            m.decls.whole_program = true;
+            module.module = m;
+            module.opts.threads = 0;
+            if crate::env_flag("FORGE_TIME") {
+                eprintln!(
+                    "[forge] {name}: whole program of {n} crates ({} fns, {internalized} made local): read {t1:?}, linked {:?}",
+                    module.module.defined_funcs().count(),
+                    t0.elapsed()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
@@ -313,6 +432,8 @@ fn emit_module(
     kind: ModuleKind,
     name: String,
 ) -> Result<CompiledModule, String> {
+    let mut module = module;
+    whole_program(&mut module, &name)?;
     let t0 = Instant::now();
     if module.dump_ir {
         eprintln!("; ===== module {name} =====\n{}", module.module);
@@ -349,7 +470,7 @@ impl ExtraBackendMethods for ForgeDriver {
     fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, _module_name: &str, methods: &[AllocatorMethod]) -> ForgeModule {
         let mut mcx = ModuleCx::new(tcx);
         crate::shims::codegen_allocator(&mut mcx, methods);
-        ForgeModule { module: mcx.module, opts: compile_options(tcx), dump_ir: crate::env_flag("FORGE_DUMP_MODULE"), crate_private: Vec::new(), asm: Vec::new(), asm_syms: Vec::new() }
+        ForgeModule::new(mcx.module, compile_options(tcx))
     }
 
     fn compile_codegen_unit(
@@ -415,6 +536,8 @@ impl WriteBackendMethods for ForgeDriver {
         let mut dump_ir = false;
         let mut private: std::collections::HashSet<String> = Default::default();
         let mut asm_syms: Vec<String> = Vec::new();
+        let mut lto = crate::lto::Role::None;
+        let mut lto_private: Vec<String> = Vec::new();
         for input in modules {
             let ThinLtoInput::Red { name, buffer: SerializedModule::Local(buf) } = input else {
                 dcx.fatal("rustc_codegen_forge: cached LTO modules are not supported");
@@ -424,6 +547,10 @@ impl WriteBackendMethods for ForgeDriver {
             dump_ir |= m.dump_ir;
             private.extend(m.crate_private);
             asm_syms.extend(m.asm_syms);
+            if !matches!(m.lto, crate::lto::Role::None) {
+                lto = m.lto;
+            }
+            lto_private.extend(m.lto_private);
             parts.push((name, m.module, m.asm));
         }
         // The CGUs arrive in the order their codegen finished: merge them
@@ -457,7 +584,14 @@ impl WriteBackendMethods for ForgeDriver {
         if crate::env_flag("FORGE_TIME") {
             eprintln!("[forge] linked {} CGUs into one module in {:?}", names.len(), t0.elapsed());
         }
-        let merged = ForgeBuffer(std::sync::Mutex::new(Some(ForgeModule { module, opts, dump_ir, crate_private: Vec::new(), asm, asm_syms })));
+        let mut fm = ForgeModule::new(module, opts);
+        fm.dump_ir = dump_ir;
+        fm.asm = asm;
+        fm.asm_syms = asm_syms;
+        fm.lto = lto;
+        fm.lto_private = lto_private;
+        fm.whole_crate = true;
+        let merged = ForgeBuffer(std::sync::Mutex::new(Some(fm)));
         let name = std::ffi::CString::new(names.swap_remove(0)).unwrap();
         let shared = Arc::new(ThinShared { data: (), modules: vec![SerializedModule::Local(merged)], module_names: vec![name] });
         (vec![ThinModule { shared, idx: 0 }], vec![])
