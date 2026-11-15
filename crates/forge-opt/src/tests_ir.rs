@@ -6233,3 +6233,52 @@ block0(v0: i8):
     assert_has(&text(&m, "written"), "stack_addr");
     opt(src, OptLevel::O3, &runs);
 }
+
+#[test]
+fn identical_noreturn_blocks_are_one_block() {
+    let src = r#"
+decl @fail(i64, i64) import cold noreturn
+decl @other(i64, i64) import cold noreturn
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 1
+  v4 = icmp ult v0, v1
+  brif v4, block1, block4
+block1:
+  v5 = icmp ult v2, v1
+  brif v5, block2, block5
+block2:
+  v6 = icmp ult v0, v2
+  brif v6, block3, block6
+block3:
+  v7 = iadd v0, v2
+  brif v7, block7, block8
+block4: cold
+  call @fail(v3, v1)
+  trap 1
+block5: cold
+  v8 = iconst.i64 1
+  call @fail(v8, v1)
+  trap 1
+block6: cold
+  v9 = iconst.i64 2
+  call @fail(v9, v1)
+  trap 1
+block7: cold
+  call @fail(v3, v7)
+  trap 1
+block8: cold
+  call @other(v3, v1)
+  trap 1
+}
+"#;
+    let m = passes(src, &["merge_ends"]);
+    let t = text(&m, "f");
+    // block5 is block4 (the same constant, defined elsewhere: the block
+    // that stays gets its own); a different
+    // constant, value or callee keeps its block.
+    assert_eq!(count(&t, "call @fail"), 3, "{t}");
+    assert_eq!(count(&t, "call @other"), 1, "{t}");
+    assert_not(&t, "v8 = iconst");
+    assert_eq!(count(&t, "iconst.i64 1"), 2, "{t}");
+}

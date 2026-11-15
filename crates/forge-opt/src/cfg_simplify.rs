@@ -339,3 +339,143 @@ pub fn remove_trivial_params(f: &mut Function) -> bool {
     }
     changed
 }
+
+/// The longest block [`merge_ends`] compares.
+const MERGE_ENDS_MAX: usize = 12;
+
+/// Blocks that end a path the same way are one block.
+///
+/// ```text
+/// block7:  v9 = iconst 1; call @handle_error(v9, v4); trap 1
+/// block12: v31 = iconst 1; call @handle_error(v31, v4); trap 1    => block7
+/// ```
+/// A callee inlined at several places brings its failure paths with it
+/// each time: the same `handle_error`, `panic_bounds_check` or
+/// `unwrap_failed` call with the same operands, once per copy (a quarter
+/// of the calls of noreturn functions in regex-automata). A block without
+/// parameters that only holds constants and direct calls and ends in a
+/// `trap` defines nothing that is used elsewhere; when another one has
+/// the same instructions with the same operands (the same value, or the
+/// same constant), every branch to it goes to the first instead.
+pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    // The constant behind an operand, if it is one.
+    fn konst(f: &Function, v: Value) -> Option<InstData> {
+        match f.value_inst_data(v) {
+            Some(d @ (InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. })) => Some(*d),
+            _ => None,
+        }
+    }
+    fn same_value(f: &Function, a: Value, b: Value) -> bool {
+        let (a, b) = (f.resolve(a), f.resolve(b));
+        a == b || konst(f, a).is_some_and(|x| konst(f, b) == Some(x))
+    }
+    // The calls (the constants in between are only their operands).
+    fn calls(f: &Function, b: Block) -> impl Iterator<Item = (FuncId, ValueList)> + '_ {
+        f.block_insts(b).iter().filter_map(move |&i| match *f.inst(i) {
+            InstData::Call { callee, args } => Some((callee, args)),
+            _ => None,
+        })
+    }
+    fn same_block(f: &Function, a: Block, b: Block) -> bool {
+        let same_call = |(c, p): (FuncId, ValueList), (d, q): (FuncId, ValueList)| {
+            let (p, q) = (f.list(p), f.list(q));
+            c == d && p.len() == q.len() && p.iter().zip(q).all(|(&u, &v)| same_value(f, u, v))
+        };
+        f.terminator(a).map(|t| f.inst(t)) == f.terminator(b).map(|t| f.inst(t)) && calls(f, a).zip(calls(f, b)).all(|(x, y)| same_call(x, y))
+    }
+    let mut seen: rustc_hash::FxHashMap<(u32, u32), SmallVec<[Block; 2]>> = Default::default();
+    let mut to: Vec<(Block, Block)> = Vec::new();
+    for &b in &f.layout {
+        let insts = f.block_insts(b);
+        if b == entry || insts.len() < 2 || insts.len() > MERGE_ENDS_MAX || !f.block_params(b).is_empty() {
+            continue;
+        }
+        let Some((&t, body)) = insts.split_last() else { continue };
+        if !matches!(f.inst(t), InstData::Trap { .. }) {
+            continue;
+        }
+        let mut key = 0u32;
+        let mut calls = 0u32;
+        let ok = body.iter().all(|&i| match f.inst(i) {
+            InstData::Call { callee, .. } => {
+                key = key.wrapping_mul(31).wrapping_add(callee.index() as u32);
+                calls += 1;
+                true
+            }
+            InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } => true,
+            _ => false,
+        });
+        if !ok || calls == 0 {
+            continue;
+        }
+        let list = seen.entry((key, calls)).or_default();
+        match list.iter().find(|&&a| same_block(f, a, b)) {
+            Some(&a) => to.push((b, a)),
+            None => list.push(b),
+        }
+    }
+    if to.is_empty() {
+        return false;
+    }
+    let mut map: Vec<Block> = (0..f.blocks.len()).map(Block::new).collect();
+    let mut kept: SmallVec<[Block; 8]> = SmallVec::new();
+    for &(b, a) in &to {
+        map[b.index()] = a;
+        if !kept.contains(&a) {
+            kept.push(a);
+        }
+    }
+    // The constants of a kept block come with it: the one it used may not
+    // be available on the paths that now lead to it.
+    for &a in &kept {
+        let mut own: SmallVec<[(Value, Value); 4]> = SmallVec::new();
+        for k in 0..f.block_insts(a).len() {
+            let i = f.block_insts(a)[k];
+            if let Some(&InstData::Iconst { .. } | &InstData::Fconst { .. } | &InstData::SymbolAddr { .. }) = f.insts.get(i.index()) {
+                let v = f.first_result(i);
+                own.push((v, v));
+            }
+        }
+        let mut k = 0;
+        while k < f.block_insts(a).len() {
+            let i = f.block_insts(a)[k];
+            k += 1;
+            let InstData::Call { callee, args } = *f.inst(i) else { continue };
+            let mut list: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
+            let mut changed = false;
+            for v in list.iter_mut() {
+                let Some(d) = konst(f, *v) else { continue };
+                let new = match own.iter().find(|&&(o, _)| o == *v) {
+                    Some(&(_, n)) => n,
+                    None => {
+                        let ty = f.value_type(*v);
+                        let ni = f.make_inst(d, &[ty]);
+                        let n = f.first_result(ni);
+                        f.blocks[a.index()].insts.insert(0, ni);
+                        k += 1;
+                        own.push((*v, n));
+                        own.push((n, n));
+                        n
+                    }
+                };
+                if new != *v {
+                    *v = new;
+                    changed = true;
+                }
+            }
+            if changed {
+                let args = f.make_list(&list);
+                f.insts[i.index()] = InstData::Call { callee, args };
+            }
+        }
+    }
+    for bi in 0..f.layout.len() {
+        let p = f.layout[bi];
+        if let Some(t) = f.terminator(p) {
+            f.for_each_dest_mut(t, |bc| bc.block = map[bc.block.index()]);
+        }
+    }
+    f.layout.retain(|b| map[b.index()] == *b);
+    true
+}
