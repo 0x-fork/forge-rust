@@ -77,17 +77,31 @@ LLVM's, more than the unwind tables a `panic = "abort"` std saves) and take
 about 3% more cycles (`__rdl_alloc` gets a frame, `memchr`, `fmt::write`).
 The sysroot crates are compiled at -O2: Forge's -O3 made them larger still
 (binaries +5-6%) and no faster.
-`FORGE_LTO=1` (or a profile with `lto` set, under `forge`) is Forge's
-whole-program mode, its fat LTO. Each library writes its unoptimized
-crate module next to its rlib (`lib<name>.forge-lto`, text IR); the
-executable links all of them into its own module, makes local every
-function only Rust code can reach, and optimizes and compiles that one
-module in parallel: inlining, constant propagation of arguments (`ipcp`),
-dead-function removal and identical-code folding cross crates. A crate
-without the file (the prebuilt std) is a boundary; with
-`FORGE_BUILD_STD=1`, std is part of the program too, each crate keeping its
-own optimization level (std at -O2). Opt-in for now; numbers in "Whole
-program" below. See `crates/rustc_codegen_forge/src/lto.rs`.
+**Whole-program mode** (Forge's fat LTO) is what `forge` does for the
+executables of a release profile (`release`, `bench`, and the profiles that
+inherit from them); `FORGE_LTO=0`, or `lto = false` in the profile, turns
+it off, and `FORGE_LTO=1` turns it on anywhere (plain `cargo` with the
+plugin, a profile with `lto` set). Each library writes its crate module
+next to its rlib (`lib<name>.forge-lto`, text IR) between the optimizer's
+two phases: inlined into, through the early pipeline, its unreferenced
+local functions gone. The executable links all of them into its own
+module, makes local every function only Rust code can reach, and
+optimizes and compiles that one module in parallel. The libraries' work is
+not redone: such a body goes straight to the late pipeline, unless a
+callee that became local with one call site moves into it (the functions
+one other crate calls once, which then disappear). The executable's own
+code inlines the libraries' functions as it would its own; constant
+propagation of arguments (`ipcp`), dead-function removal and
+identical-code folding cross crates. `FORGE_LTO_RAW=1` makes the
+libraries write their unoptimized modules instead, and the executable
+optimizes everything from scratch (more cross-crate inlining, larger
+code, nearly twice the work). A crate without the file (the
+prebuilt std) is a boundary; an executable with any other such dependency
+is built without the mode (with a warning when it was asked for by name),
+and so are test harnesses unless it was. With `FORGE_BUILD_STD=1`, std is
+part of the program too, each crate keeping its own optimization level
+(std at -O2). Numbers in "Whole program" below. See
+`crates/rustc_codegen_forge/src/lto.rs`.
 `scripts/forge-sysroot.sh` builds the same std as a sysroot for
 `rustc --sysroot` (`SYSROOT=dir tests/run_unwind.sh`,
 `bench/run.py --sysroot dir`).
@@ -273,7 +287,7 @@ about it:
   leaves Forge's threads idle). syn's 16 CGUs: 12 ms for the first four,
   then 67 ms for the others one by one, become 27 ms (min of 5); its rustc
   goes from 0.94 to 0.91 s (min of 11), same instructions, same rlib.
-* Whole program (`FORGE_LTO=1`): the functions nothing references are not
+* Whole program: the functions nothing references are not
   optimized before they are removed (the executable's rustc: −5.2%
   instructions on realworld, −3.7% on synbench;
   `FORGE_OPT_DEAD_FUNCTIONS=1` for the old behavior), and a library's
@@ -453,32 +467,50 @@ code 16% but costs 4% more instructions. The sort benchmarks would also
 benefit from `noalias` on `&mut` arguments (stores into a scratch buffer
 currently block hoisting loads from the slice).
 
-### Whole program (`FORGE_LTO=1`)
+### Whole program (the default of `forge build --release`)
 
-Cold `forge build --release --no-store`, 2026-11-15, machine loaded (load
-20-30, so wall times are rough); cycles are the min of 9-31 runs:
+Cold `forge build --release` with an empty store, 2026-11-15, minimum of 7
+interleaved runs on a loaded machine (load 27, so wall times are rough);
+cycles and instructions are the minimum of 11-15 interleaved runs:
 
 | | synbench | realworld |
 |---|---:|---:|
-| file, default → `FORGE_LTO=1` | 1 280 944 → 1 283 728 (+0.2%) | 1 935 504 → **1 874 288 (−3.2%)** |
-| `__text` | 919 408 → 929 712 (+1.1%) | 1 092 592 → 1 071 664 (−1.9%) |
-| `__LINKEDIT` | 245 760 → 229 376 | 294 912 → 262 144 |
-| cycles | 2.99–3.03 G → **2.93–2.96 G (−2%)**, instructions −1.5% | 34.1 M → 33.9–34.4 M (noise) |
-| the executable's rustc (min of 3; dependencies' IR read during mono item collection, the merged module optimized and compiled in parallel) | 0.40 → 0.45 s | 0.23 → 0.40–0.59 s |
-| with `FORGE_BUILD_STD=1` too: file | 1 261 840 (−1.5% vs default) | 1 919 648 (−0.8%) |
+| file, `FORGE_LTO=0` → default | 1 162 592 → **1 128 320 (−2.9%)** | 1 802 432 → **1 743 216 (−3.3%)** |
+| `__text` | 830 064 → 815 088 (−1.8%) | 984 304 → 949 104 (−3.6%) |
+| `__LINKEDIT` | 196 608 → 180 224 | 278 528 → 245 760 |
+| cycles | 2.914 G → 2.898 G (−0.6%) | 33.71 M → 33.45 M (−0.7%) |
+| instructions retired | 12.18 G → 12.07 G (−0.9%) | 180.86 M → 180.78 M |
+| cold build, wall (CPU) | 1.97 → 2.12 s (4.6 → 6.0 s) | 2.27 → 2.55 s (13.4 → 14.4 s) |
+| the executable's rustc and link alone (min of 9, load 12-15) | 0.269 → 0.338 s | 0.224 → 0.321 s |
+| `FORGE_LTO_RAW=1`: file, `__text` | 1 147 712, 836 848 | 1 745 696, 959 088 |
+| `FORGE_LTO_RAW=1`: the executable's rustc and link | 0.375 s | 0.405 s |
 
-Cross-crate inlining makes synbench's syn code larger (+1.5%: functions
-of proc_macro2 are now inlinable) and faster; realworld gains from the
-constant arguments (`ipcp`). With std in the program, the binaries are the
-smallest, but std's own code compiled by Forge still costs cycles
-(synbench +1.5–2% instructions over the default, realworld +3%). Things
-that did not pay: removing unreachable functions before optimizing (40%
-of synbench's merged functions; the inliner, seeing fewer callers,
-inlined more: `__text` +2.6%), and a lower inline threshold (95: −9%
-`__text` but +6% cycles). The remaining gap to LLVM's fat LTO
-(`__text` 785 KB on synbench) is mostly Forge inlining more into syn's
-parser than LLVM (syn's own functions: 554 KB vs 408 KB), not what the
-whole-program step can see.
+The libraries used to write their unoptimized modules (`FORGE_LTO_RAW=1`
+still does), and the executable optimized the whole program from scratch:
+1.25 s of CPU in the backend for synbench's merged module, 1.40 s for
+realworld's, and a `__text` 0.8% larger than without the mode on synbench
+(proc_macro2's functions inlined into syn). With the libraries' optimized
+bodies the same step takes 0.78 and 0.89 s (what is left is the late
+pipeline and code generation of every function that survives, which the
+libraries also did for their own objects, 0.2 s to parse 13 MB of IR, and
+the callers that took a single-use callee), and the code is smaller than
+both. Judging the calls of such a body again in the executable does not
+work: every copy of a call the library's inliner made takes the callee, and
+syn's code grew by a quarter (`__text` 931 KB against 745 KB for the merged
+module) before the rule became "only the callee that is now local with one
+call site". Allowing the other crates' callees up to a cost of 20 or 45
+instructions still gave +4.5% and +11.5% on synbench's module.
+
+With std in the program (`FORGE_BUILD_STD=1`), the binaries are smaller
+still, but std's own code compiled by Forge costs cycles (synbench
++1.5–2% instructions, realworld +3%, measured with the unoptimized
+modules). Other things that did not pay, with the unoptimized modules:
+removing unreachable functions before optimizing (40% of synbench's merged
+functions; the inliner, seeing fewer callers, inlined more: `__text`
++2.6%), and a lower inline threshold (95: −9% `__text` but +6% cycles).
+The remaining gap to LLVM's fat LTO is mostly Forge inlining more into
+syn's parser than LLVM (syn's own functions: 554 KB vs 408 KB), not what
+the whole-program step can see.
 
 ## Reproduce
 
@@ -690,6 +722,7 @@ ten microbenchmarks with unwinding run within 2% of their abort builds
   buffer, assembled by the system assembler (`cc -c`) like `global_asm!`
   and naked functions; see `crates/rustc_codegen_forge/src/asm.rs`.
 * f16/f128, debug info, C-variadic function definitions. LTO is Forge's own
-  whole-program mode (`FORGE_LTO=1`), opt-in.
+  whole-program mode (the default of `forge` for release executables,
+  `FORGE_LTO=1` elsewhere).
 * Targets other than aarch64-apple-darwin and aarch64-unknown-linux-gnu
   (aarch64-pc-windows-msvc is experimental); other targets are refused.

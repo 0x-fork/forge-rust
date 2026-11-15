@@ -1,17 +1,23 @@
-//! Whole-program mode (`FORGE_LTO=1`), Forge's equivalent of fat LTO.
+//! Whole-program mode (`FORGE_LTO=1`; `forge` sets `FORGE_LTO=auto` for
+//! release profiles), Forge's equivalent of fat LTO.
 //!
-//! * A library (`rlib`) writes its unoptimized crate module, after its CGUs
-//!   are linked, next to the rlib (`lib<name>.forge-lto`), with the names
-//!   of the functions only Rust code can reference.
+//! * A library (`rlib`) writes its crate module next to the rlib
+//!   (`lib<name>.forge-lto`), with the names of the functions only Rust code
+//!   can reference: the module as it is between the optimizer's two phases
+//!   (inlined into, through the early pipeline, each body marked
+//!   `pre_opt`), so that the executable does not redo that work. With
+//!   `FORGE_LTO_RAW=1`, the module before the optimizer ran.
 //! * An executable loads the modules of all its Rust dependencies, links
 //!   them with its own into one module, makes local every function that
 //!   only Rust code references (not the entry point, `#[no_mangle]`, std's
 //!   internal symbols, what assembly names), then optimizes and compiles
-//!   that module with Forge's per-function parallelism. Inlining, constant
-//!   propagation, dead-function removal and identical-code folding then
-//!   cross crates. The dependencies' own objects stay in their rlibs: the
-//!   linker only loads an archive member for an undefined symbol, and the
-//!   module defines everything they did.
+//!   that module with Forge's per-function parallelism. Its own code
+//!   inlines the libraries' functions; a library's body only takes a callee
+//!   that became local with one call site; constant propagation,
+//!   dead-function removal and identical-code folding cross crates. The
+//!   dependencies' own objects stay in their rlibs: the linker only loads
+//!   an archive member for an undefined symbol, and the module defines
+//!   everything they did.
 //!
 //! Crates without such a file (the prebuilt std, LLVM-compiled crates) are
 //! boundaries. A boundary that is not from the sysroot could reference a
@@ -44,6 +50,14 @@ pub(crate) fn enabled() -> bool {
     crate::env_flag("FORGE_LTO")
 }
 
+/// `FORGE_LTO=auto`, what `forge` sets for a release build whose profile
+/// does not ask for LTO: the mode is on for executables, not for test
+/// harnesses (a package can have dozens, each one the whole program
+/// again), and an executable that cannot use it is built without a word.
+fn auto() -> bool {
+    std::env::var("FORGE_LTO").is_ok_and(|v| v == "auto")
+}
+
 fn sidecar(rlib: &Path) -> PathBuf {
     rlib.with_extension("forge-lto")
 }
@@ -74,7 +88,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
             _ => Role::None,
         };
     }
-    if types != [CrateType::Executable] {
+    if types != [CrateType::Executable] || (auto() && tcx.sess.opts.test) {
         return Role::None;
     }
     use rustc_middle::middle::dependency_format::Linkage;
@@ -101,6 +115,9 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
 }
 
 fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
+    if auto() {
+        return Role::None;
+    }
     tcx.sess.dcx().warn(format!("FORGE_LTO: {why}: building without the whole-program step"));
     Role::None
 }

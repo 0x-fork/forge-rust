@@ -175,6 +175,38 @@ pub fn profile_setting(manifest: &str, profile: &str, key: &str) -> Option<Strin
     None
 }
 
+/// Whether a profile is `release`, `bench`, or inherits from one of them
+/// (per the workspace manifest): the profiles cargo optimizes by default.
+pub fn profile_is_release(manifest: &str, profile: &str) -> bool {
+    let mut name = profile.to_string();
+    for _ in 0..8 {
+        match name.as_str() {
+            "release" | "bench" => return true,
+            "dev" | "test" => return false,
+            _ => {}
+        }
+        // `inherits` only: `profile_setting` would follow it itself.
+        let section = format!("profile.{name}");
+        let mut here = false;
+        let mut parent = None;
+        for line in manifest.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                here = header.trim().replace(['"', '\'', ' '], "") == section;
+            } else if let Some((k, v)) = line.split_once('=') {
+                if here && k.trim() == "inherits" {
+                    parent = Some(v.trim().trim_matches(['"', '\'']).to_string());
+                }
+            }
+        }
+        match parent {
+            Some(p) => name = p,
+            None => return false,
+        }
+    }
+    false
+}
+
 /// Does a cargo configuration file that applies here (`.cargo/config.toml`
 /// of this directory and its parents, and of `CARGO_HOME`) contain one of
 /// `needles`?
@@ -564,10 +596,23 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             let lto = std::env::var(format!("{prefix}_LTO")).ok().or_else(|| manifest.as_deref().and_then(|m| profile_setting(m, &parsed.profile, "lto")));
             // The profile's LTO becomes Forge's whole-program mode
             // (`FORGE_LTO=1`): rustc itself is told nothing, and the
-            // executable links its dependencies' Forge IR. `FORGE_LTO` set
-            // by the user decides either way.
-            if lto.as_deref().is_some_and(|v| !matches!(v, "false" | "off")) && std::env::var_os("FORGE_LTO").is_none() {
-                cmd.env("FORGE_LTO", "1");
+            // executable links its dependencies' Forge IR. A release
+            // profile that does not mention LTO gets the mode too
+            // (`FORGE_LTO=auto`: not for test harnesses, and without a
+            // warning when a dependency has no IR); one that sets
+            // `lto = false` or "off" does not. `FORGE_LTO` set by the user
+            // decides either way (`FORGE_LTO=0`: off).
+            if std::env::var_os("FORGE_LTO").is_none() {
+                match lto.as_deref() {
+                    Some("false" | "off") => {}
+                    Some(_) => {
+                        cmd.env("FORGE_LTO", "1");
+                    }
+                    None if profile_is_release(manifest.as_deref().unwrap_or(""), &parsed.profile) => {
+                        cmd.env("FORGE_LTO", "auto");
+                    }
+                    None => {}
+                }
             }
             // `false` is cargo's default: no `-C lto` flag, the same
             // command lines (and store keys) as a profile that does not
@@ -915,6 +960,10 @@ mod tests {
         assert_eq!(profile_setting(manifest, "ci", "opt-level").as_deref(), Some("3"));
         assert_eq!(profile_setting("[profile.release]\nlto = true\n[profile.x]\ninherits = \"release\"\n", "x", "lto").as_deref(), Some("true"));
         assert_eq!(profile_setting(manifest, "ci", "lto"), None);
+        // Whole-program mode by default: the release profiles.
+        assert!(profile_is_release(manifest, "release") && profile_is_release(manifest, "ci") && profile_is_release("", "bench"));
+        assert!(!profile_is_release(manifest, "dev") && !profile_is_release(manifest, "fast") && !profile_is_release("", "test"));
+        assert!(!profile_is_release(manifest, "unknown"));
     }
 
     #[test]
