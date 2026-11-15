@@ -9,7 +9,7 @@ use object::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::fold::{ANON_DATA_PREFIX, fold_identical};
+use crate::fold::{ANON_DATA_PREFIX, content_keys, fold_identical};
 use crate::{ObjectError, ObjectOptions};
 
 fn scope_of(l: Linkage) -> (SymbolScope, bool) {
@@ -97,11 +97,25 @@ pub(crate) fn write(
         }
         func_sym.push(sym);
     }
-    // Data symbols.
+    // Data symbols. An anonymous constant with a content key is a weak
+    // private-extern definition named after the key: the linker keeps one
+    // copy of those of all the objects it links, and the `l` prefix
+    // (linker-private) keeps the name out of the linked symbol table.
+    let keys = if opts.fold_identical && std::env::var_os("FORGE_NO_CONST_MERGE").is_none() {
+        content_keys(decls, &dcanon)
+    } else {
+        vec![None; decls.datas.len()]
+    };
+    let mut by_key: FxHashMap<u128, usize> = FxHashMap::default();
+    // Not folded, but has the key of an earlier constant.
+    let mut same_key = vec![false; decls.datas.len()];
     let mut data_sym: Vec<SymbolId> = Vec::with_capacity(decls.datas.len());
     for (i, d) in decls.datas.iter().enumerate() {
-        if dcanon[i] != i as u32 {
-            let sym = data_sym[dcanon[i] as usize];
+        let folded = dcanon[i] != i as u32;
+        let first = if folded { Some(dcanon[i] as usize) } else { keys[i].and_then(|k| by_key.get(&k).copied()) };
+        if let Some(first) = first {
+            same_key[i] = !folded;
+            let sym = data_sym[first];
             names.insert(&d.name, sym);
             data_sym.push(sym);
             continue;
@@ -118,7 +132,13 @@ pub(crate) fn write(
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
-        if d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX) {
+        if let Some(k) = keys[i] {
+            by_key.insert(k, i);
+            let s = obj.symbol_mut(sym);
+            s.name = format!("l_forge.c.{k:032x}").into_bytes();
+            s.scope = SymbolScope::Linkage;
+            s.weak = true;
+        } else if d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX) {
             obj.symbol_mut(sym).name.insert(0, b'l');
         }
         names.insert(&d.name, sym);
@@ -143,7 +163,7 @@ pub(crate) fn write(
     // Data contents.
     let mut data_off: Vec<Option<(SectionId, u64)>> = vec![None; decls.datas.len()];
     for (i, d) in decls.datas.iter().enumerate() {
-        if d.linkage == Linkage::Import || dcanon[i] != i as u32 {
+        if d.linkage == Linkage::Import || dcanon[i] != i as u32 || same_key[i] {
             continue;
         }
         let align = d.align.max(1) as u64;
@@ -465,8 +485,15 @@ block0(v0: i64):
         assert_eq!(addr("_c"), addr("_d"));
         assert!(addr("_d").is_some());
         assert_ne!(addr("_w"), addr("_c"));
-        // Anonymous constants are linker-private.
-        assert!(addr("l___forge_alloc.0").is_some() && addr("l___forge_alloc.1").is_none());
+        // Anonymous constants are linker-private, weak, and named after
+        // their contents: "hi" and "ho".
+        let keyed: Vec<_> = obj.symbols().filter(|s| s.name().is_ok_and(|n| n.starts_with("l_forge.c."))).collect();
+        assert_eq!(keyed.len(), 2);
+        assert!(keyed.iter().all(|s| s.is_weak() && s.is_global()));
+        assert_ne!(keyed[0].name(), keyed[1].name());
         assert!(addr("_named").is_some());
+        // Without folding they keep their own names.
+        let addr = |n: &str| plain.symbols().find(|s| s.name() == Ok(n)).map(|s| s.address());
+        assert!(addr("l___forge_alloc.0").is_some() && addr("l___forge_alloc.1").is_some());
     }
 }

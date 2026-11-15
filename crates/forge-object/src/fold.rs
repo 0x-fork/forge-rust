@@ -129,3 +129,91 @@ pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunc
     }
     (fcanon, dcanon)
 }
+
+/// Whether `d` is an anonymous constant allocation (see [`ANON_DATA_PREFIX`]).
+fn is_anon_const(d: &forge_ir::DataDecl) -> bool {
+    d.linkage == Linkage::Local && d.kind == DataKind::ReadOnly && !d.bytes.is_empty() && d.name.starts_with(ANON_DATA_PREFIX)
+}
+
+/// Content keys of the anonymous constant allocations: two allocations
+/// with the same key have the same contents in every object file of a
+/// link, so the linker may keep one of them (a crate's copies of the
+/// source paths, panic messages and `Location`s of the generic code it
+/// instantiates are the same as the other crates').
+///
+/// The key hashes the alignment, the bytes and the relocations; a
+/// relocation target is named by its key when it is an anonymous constant
+/// and by its symbol name otherwise. An allocation that refers to a local
+/// symbol has no key (the name means something else in another object),
+/// nor does one on a reference cycle.
+pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u128>> {
+    use std::hash::Hasher;
+    #[derive(Clone, Copy)]
+    enum State {
+        New,
+        Busy,
+        Done(Option<u128>),
+    }
+    fn key(decls: &ModuleDecls, dcanon: &[u32], state: &mut [State], i: usize, depth: u32) -> Option<u128> {
+        match state[i] {
+            State::Done(k) => return k,
+            State::Busy => return None,
+            State::New => {}
+        }
+        state[i] = State::Busy;
+        let k = (|| {
+            let d = &decls.datas[i];
+            if !is_anon_const(d) || depth > 100 {
+                return None;
+            }
+            // Two SipHash values of the same input under different
+            // prefixes: a 128-bit key.
+            let mut h = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
+            h[1].write_u8(0x5a);
+            let mut feed = |bytes: &[u8]| {
+                for h in &mut h {
+                    h.write_usize(bytes.len());
+                    h.write(bytes);
+                }
+            };
+            feed(&d.align.to_le_bytes());
+            feed(&d.bytes);
+            feed(&(d.relocs.len() as u64).to_le_bytes());
+            for r in &d.relocs {
+                feed(&r.offset.to_le_bytes());
+                feed(&r.addend.to_le_bytes());
+                match r.target {
+                    IrSymbol::Func(f) => {
+                        let f = decls.func(f);
+                        if f.linkage == Linkage::Local {
+                            return None;
+                        }
+                        feed(b"f");
+                        feed(f.name.as_bytes());
+                    }
+                    IrSymbol::Data(t) => {
+                        let t = dcanon[t.index()] as usize;
+                        let td = &decls.datas[t];
+                        if is_anon_const(td) {
+                            let k = key(decls, dcanon, state, t, depth + 1)?;
+                            feed(b"c");
+                            feed(&k.to_le_bytes());
+                        } else if td.linkage == Linkage::Local {
+                            return None;
+                        } else {
+                            feed(b"d");
+                            feed(td.name.as_bytes());
+                        }
+                    }
+                }
+            }
+            Some(((h[0].finish() as u128) << 64) | h[1].finish() as u128)
+        })();
+        state[i] = State::Done(k);
+        k
+    }
+    let mut state = vec![State::New; decls.datas.len()];
+    (0..decls.datas.len())
+        .map(|i| if dcanon[i] == i as u32 { key(decls, dcanon, &mut state, i, 0) } else { None })
+        .collect()
+}
