@@ -249,7 +249,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         let mut num_insts = em.num_insts;
         ec.slot_off = slot_off;
         r?;
-        num_insts -= merge_jump_tails(ec);
+        num_insts -= merge_jump_tails(ec, long);
         // Resolve fixups.
         let mut ok = true;
         let mut widen: Vec<u32> = Vec::new();
@@ -399,7 +399,7 @@ fn position_independent(w: u32) -> bool {
 /// runs the same instructions, the jump among them. Labels inside the
 /// removed code move to the copy; when nothing else reaches the `b`, it
 /// goes too. Returns the number of instructions removed.
-fn merge_jump_tails(ec: &mut EmitCtx) -> u32 {
+fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
     const MAX_TAIL: u32 = 16;
     let word = |code: &[u8], at: u32| u32::from_le_bytes(code[at as usize..at as usize + 4].try_into().unwrap());
     let mut state = std::mem::take(&mut ec.word_state);
@@ -523,9 +523,416 @@ fn merge_jump_tails(ec: &mut EmitCtx) -> u32 {
         }
         removed += remove_code(ec, &merges, &state);
     }
+    if !long {
+        removed += chain_runs(ec, &mut state);
+    }
+    if !long {
+        removed += fuse_ccmp(ec, &mut merges, &mut state);
+    }
+    removed += fuse_pre_index(ec, &mut merges, &mut state);
     ec.word_state = state;
     ec.merges = merges;
     removed / 4
+}
+
+/// Block placement on the emitted code. A *run* is the code from one
+/// instruction nothing falls into (it follows a `b`, `br`, `ret`, `brk` or
+/// a jump table) up to the next: wherever it stands, it is entered by
+/// branches only. A run some `b` at the end of another run goes to is
+/// placed right after that run, and the `b` is removed:
+///
+/// ```text
+///         cbz x0, 1f                 cbz x0, 1f
+///         ...                        ...
+///         b 2f                   2:  ldr x0, [x19]
+///     1:  ...                        ...
+///         ret                        ret
+///     2:  ldr x0, [x19]          1:  ...
+///         ...                        ret
+///         ret
+/// ```
+/// The first run stays first, and so does a run holding a jump table or
+/// one of its targets (a table reaches them by short forward offsets); a
+/// run only moves to a jump within `MAX_DIST` of it.
+/// Not with long branches (a conditional branch then hops over the `b`
+/// after it). Returns the number of bytes removed.
+fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
+    const START: u8 = 1;
+    const TABLE: u8 = 2;
+    const FIXED: u8 = 4;
+    const MOVED: u8 = 8;
+    const GONE_W: u8 = 16;
+    /// A run moves at most this far (bytes): hot code stays where the
+    /// block order put it, away from the cold blocks at the end (without
+    /// the limit realworld runs 0.8% more cycles; with 2048, 0.3%).
+    const MAX_DIST: i64 = 128;
+    let len = ec.code.len();
+    let n = len / 4;
+    // (Every `tbz` stays in reach: 32 KB.)
+    if len % 4 != 0 || len >= 1 << 15 {
+        return 0;
+    }
+    let word = |code: &[u8], i: usize| u32::from_le_bytes(code[4 * i..4 * i + 4].try_into().unwrap());
+    let uncond = |w: u32| w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000;
+    let dest = |label_off: &[u32], forward: &[u32], f: &Fixup| match f.kind {
+        FixKind::Gone => NONE,
+        FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
+        _ => label_off[forward[f.label as usize] as usize],
+    };
+    // Some `b` goes to an instruction that follows an unconditional one?
+    let any = ec.fixups.iter().any(|f| {
+        matches!(f.kind, FixKind::B26 | FixKind::B26At) && {
+            let t = dest(&ec.label_off, &ec.forward, f) as usize;
+            t >= 4 && t < len && t % 4 == 0 && uncond(word(&ec.code, t / 4 - 1))
+        }
+    });
+    if !any {
+        return 0;
+    }
+    state.clear();
+    state.resize(n, 0);
+    let is_jt = |k: FixKind| matches!(k, FixKind::Jt32 { .. } | FixKind::Jt8 { .. } | FixKind::Jt16 { .. });
+    for f in ec.fixups.iter() {
+        if is_jt(f.kind) {
+            state[f.at as usize / 4] |= TABLE;
+        }
+    }
+    // Run starts (word indices), in order.
+    let mut starts: Vec<u32> = Vec::new();
+    let mut ended = true;
+    for i in 0..n {
+        if state[i] & TABLE != 0 {
+            ended = true;
+            continue;
+        }
+        if ended {
+            state[i] |= START;
+            starts.push(i as u32);
+        }
+        ended = uncond(word(&ec.code, i));
+    }
+    let nr = starts.len();
+    let run_of = |starts: &[u32], i: usize| starts.partition_point(|&s| s as usize <= i) - 1;
+    for f in ec.fixups.iter() {
+        if is_jt(f.kind) {
+            // The table's run and its targets' runs stay.
+            state[starts[run_of(&starts, f.at as usize / 4)] as usize] |= FIXED;
+            let t = dest(&ec.label_off, &ec.forward, f) as usize;
+            if t < len {
+                state[starts[run_of(&starts, t / 4)] as usize] |= FIXED;
+            }
+        }
+    }
+    // Chains: `succ[k]` is the run placed after run `k`; `parent` (union
+    // find) keeps them free of cycles.
+    let mut parent: Vec<u32> = (0..nr as u32).collect();
+    let mut succ: Vec<u32> = vec![NONE; nr];
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+    let mut chained = 0u32;
+    for i in 0..ec.fixups.len() {
+        let f = ec.fixups[i];
+        if !matches!(f.kind, FixKind::B26 | FixKind::B26At) {
+            continue;
+        }
+        let a = f.at as usize / 4;
+        let t = dest(&ec.label_off, &ec.forward, &f) as usize;
+        if word(&ec.code, a) & 0xfc00_0000 != 0x1400_0000 || t >= len || t % 4 != 0 {
+            continue;
+        }
+        let ti = t / 4;
+        if ti == 0 || state[ti] & START == 0 || state[ti] & (FIXED | MOVED) != 0 {
+            continue;
+        }
+        if (t as i64 - f.at as i64).abs() > MAX_DIST {
+            continue;
+        }
+        let (k, r) = (run_of(&starts, a), run_of(&starts, ti));
+        let k_end = if k + 1 < nr { starts[k + 1] as usize } else { n };
+        if a + 1 != k_end || succ[k] != NONE {
+            continue;
+        }
+        let (pk, pr) = (find(&mut parent, k as u32), find(&mut parent, r as u32));
+        if pk == pr {
+            continue;
+        }
+        parent[pr as usize] = pk;
+        succ[k] = r as u32;
+        state[ti] |= MOVED;
+        state[a] |= GONE_W;
+        ec.fixups[i].kind = FixKind::Gone;
+        chained += 1;
+    }
+    if chained == 0 {
+        return 0;
+    }
+    // The new code, and where each old word went (a removed `b`: where the
+    // run it went to now starts).
+    let mut newpos: Vec<u32> = vec![0; n + 1];
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    for h in 0..nr {
+        if state[starts[h] as usize] & MOVED != 0 {
+            continue;
+        }
+        let mut r = h;
+        loop {
+            let (s, e) = (starts[r] as usize, if r + 1 < nr { starts[r + 1] as usize } else { n });
+            for i in s..e {
+                newpos[i] = out.len() as u32;
+                if state[i] & GONE_W == 0 {
+                    out.extend_from_slice(&ec.code[4 * i..4 * i + 4]);
+                }
+            }
+            if succ[r] == NONE {
+                break;
+            }
+            r = succ[r] as usize;
+        }
+    }
+    newpos[n] = out.len() as u32;
+    debug_assert_eq!(out.len() as u32, len as u32 - 4 * chained);
+    let map = |p: u32| newpos[p as usize / 4] + p % 4;
+    for l in ec.label_off.iter_mut() {
+        if *l != NONE {
+            *l = map(*l);
+        }
+    }
+    for f in ec.fixups.iter_mut() {
+        match &mut f.kind {
+            FixKind::Gone => continue,
+            FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label = map(f.label),
+            FixKind::Jt32 { base } | FixKind::Jt8 { base, .. } | FixKind::Jt16 { base, .. } => *base = map(*base),
+            _ => {}
+        }
+        f.at = map(f.at);
+    }
+    for r in ec.relocs.iter_mut() {
+        r.offset = map(r.offset);
+    }
+    for f in ec.pool_fix.iter_mut() {
+        f.0 = map(f.0);
+    }
+    for c in ec.call_sites.iter_mut() {
+        if c.0 != NONE {
+            c.0 = map(c.0);
+        }
+    }
+    ec.code = out;
+    4 * chained
+}
+
+/// Two conditional branches around a compare of registers (or of a
+/// register and a constant below 32), where both go to one block or the
+/// first one skips the second: the compare is conditional, and the first
+/// branch goes.
+///
+/// ```text
+///     b.eq L                         ccmp x1, x2, #0, ne   (lo if eq)
+///     cmp x1, x2              =>     b.lo L
+///     b.lo L
+///
+///     b.eq 1f                        ccmp x1, #5, #2, ne   (hs if eq)
+///     cmp x1, #5              =>     b.lo L
+///     b.lo L                     1:
+/// 1:
+/// ```
+/// The blocks the branches go to have two predecessors or are entered
+/// with the flags of the second compare, as before: no code relies on the
+/// flags of the first compare there. Nothing else leads to the compare or
+/// to the second branch. Returns the number of bytes removed.
+fn fuse_ccmp(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &mut Vec<u8>) -> u32 {
+    // NZCV that makes each condition true (its inverse: false).
+    const TRUE: [u32; 14] = [4, 0, 2, 0, 8, 0, 1, 0, 2, 0, 0, 8, 0, 4];
+    let word = |code: &[u8], at: u32| u32::from_le_bytes(code[at as usize..at as usize + 4].try_into().unwrap());
+    merges.clear();
+    let mut ready = false;
+    let mut fix_at: Vec<u32> = Vec::new();
+    for i in 0..ec.fixups.len() {
+        let j = ec.fixups[i];
+        if !matches!(j.kind, FixKind::B19) || j.at < 8 {
+            continue;
+        }
+        let cat = j.at - 8;
+        let (wc, wj) = (word(&ec.code, cat), word(&ec.code, j.at));
+        let (c1, c2) = (wc & 15, wj & 15);
+        if wc & 0xff00_0010 != 0x5400_0000 || wj & 0xff00_0010 != 0x5400_0000 || c1 >= 14 || c2 >= 14 {
+            continue;
+        }
+        // cmp / cmn of two registers, or of a register and a constant < 32.
+        let w = word(&ec.code, cat + 4);
+        let (sf, rn) = (w & 0x8000_0000, w & 0x3e0);
+        let cc = if w & 0x7fe0_fc1f == 0x6b00_001f {
+            0x7a40_0000 | sf | (w & 0x1f_0000) | rn
+        } else if w & 0x7fe0_fc1f == 0x2b00_001f {
+            0x3a40_0000 | sf | (w & 0x1f_0000) | rn
+        } else if (w & 0x7fc0_001f == 0x7100_001f || w & 0x7fc0_001f == 0x3100_001f) && (w >> 10) & 0xfff < 32 && rn != 0x3e0 {
+            (if w & 0x4000_0000 != 0 { 0x7a40_0800 } else { 0x3a40_0800 }) | sf | ((w >> 10) & 0x1f) << 16 | rn
+        } else {
+            continue;
+        };
+        if !ready {
+            // 3: carries a fixup or a relocation, 4: something leads here.
+            ready = true;
+            state.clear();
+            state.resize(ec.code.len() / 4, 0);
+            fix_at.resize(ec.code.len() / 4, NONE);
+            for (q, f) in ec.fixups.iter().enumerate() {
+                if matches!(f.kind, FixKind::B19) {
+                    fix_at[f.at as usize / 4] = q as u32;
+                }
+            }
+            for f in ec.fixups.iter() {
+                if matches!(f.kind, FixKind::Gone) {
+                    continue;
+                }
+                state[f.at as usize / 4] |= 3;
+                let t = match f.kind {
+                    FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
+                    _ => ec.label_off[ec.forward[f.label as usize] as usize],
+                };
+                if t != NONE && (t as usize) < ec.code.len() {
+                    state[t as usize / 4] |= 4;
+                }
+            }
+            for r in ec.relocs.iter() {
+                state[r.offset as usize / 4] |= 3;
+            }
+            for &(_, pad, _) in ec.call_sites.iter() {
+                let t = ec.label_off[ec.forward[pad as usize] as usize];
+                if t != NONE && (t as usize) < ec.code.len() {
+                    state[t as usize / 4] |= 4;
+                }
+            }
+        }
+        let ci = fix_at[cat as usize / 4];
+        if ci == NONE || !matches!(ec.fixups[ci as usize].kind, FixKind::B19) {
+            continue;
+        }
+        let c = ec.fixups[ci as usize];
+        let (tc, tj) = (ec.label_off[ec.forward[c.label as usize] as usize], ec.label_off[ec.forward[j.label as usize] as usize]);
+        if tc == NONE || tj == NONE {
+            continue;
+        }
+        let nzcv = if tc == tj {
+            TRUE[c2 as usize]
+        } else if tc == j.at + 4 {
+            TRUE[(c2 ^ 1) as usize]
+        } else {
+            continue;
+        };
+        if state[c.at as usize / 4 + 1] != 0 || state[j.at as usize / 4] & 4 != 0 {
+            continue;
+        }
+        let new = cc | (c1 ^ 1) << 12 | nzcv;
+        ec.code[c.at as usize + 4..c.at as usize + 8].copy_from_slice(&new.to_le_bytes());
+        ec.fixups[ci as usize].kind = FixKind::Gone;
+        merges.push((c.at, c.at + 4, c.at, c.at));
+    }
+    if merges.is_empty() {
+        return 0;
+    }
+    // (By position: the fixups are no longer in the order of the code.)
+    merges.sort_unstable();
+    for s in state.iter_mut() {
+        *s = 0;
+    }
+    for m in merges.iter() {
+        state[m.0 as usize / 4] = 1;
+    }
+    remove_code(ec, merges, state)
+}
+
+/// Pre-index accesses on the emitted code, for the pairs that only stand
+/// next to each other now (the increment is the tail of a block, shared by
+/// `merge_jump_tails`, that falls into the access):
+///
+/// ```text
+///     add x9, x9, #32
+///     ldr w11, [x9]          =>    ldr w11, [x9, #32]!
+/// ```
+/// when no branch, table or landing pad leads to the access itself.
+/// Returns the number of bytes removed.
+fn fuse_pre_index(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &mut Vec<u8>) -> u32 {
+    let word = |code: &[u8], at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+    merges.clear();
+    let mut ready = false;
+    let mut at = 0;
+    while at + 8 <= ec.code.len() {
+        let a = word(&ec.code, at);
+        at += 4;
+        // add / sub xN, xN, #k (64-bit, unshifted, no flags)
+        if a & 0xbfc0_0000 != 0x9100_0000 {
+            continue;
+        }
+        let (rn, k) = (a & 31, (a >> 10 & 0xfff) as i32);
+        let k = if a & 0x4000_0000 == 0 { k } else { -k };
+        if a >> 5 & 31 != rn || rn == 31 || k == 0 || !(-256..256).contains(&k) {
+            continue;
+        }
+        // ldr / str rt, [xN] (unsigned offset 0), not a prefetch; an
+        // integer rt is another register.
+        let b = word(&ec.code, at);
+        let fpr = b & 0x0400_0000 != 0;
+        if b & 0x3b00_0000 != 0x3900_0000
+            || b >> 10 & 0xfff != 0
+            || b >> 5 & 31 != rn
+            || (!fpr && (b & 31 == rn || b & 0xffc0_0000 == 0xf980_0000))
+        {
+            continue;
+        }
+        if !ready {
+            // 3: carries a fixup or a relocation (its immediate is not
+            // final), 4: something leads here, 7: both.
+            ready = true;
+            state.clear();
+            state.resize(ec.code.len() / 4, 0);
+            for f in ec.fixups.iter() {
+                if matches!(f.kind, FixKind::Gone) {
+                    continue;
+                }
+                state[f.at as usize / 4] |= 3;
+                let t = match f.kind {
+                    FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
+                    _ => ec.label_off[ec.forward[f.label as usize] as usize],
+                };
+                if t != NONE && (t as usize) < ec.code.len() {
+                    state[t as usize / 4] |= 4;
+                }
+            }
+            for r in ec.relocs.iter() {
+                state[r.offset as usize / 4] |= 3;
+            }
+            for &(_, pad, _) in ec.call_sites.iter() {
+                let t = ec.label_off[ec.forward[pad as usize] as usize];
+                if t != NONE && (t as usize) < ec.code.len() {
+                    state[t as usize / 4] |= 4;
+                }
+            }
+        }
+        if state[at / 4 - 1] & 3 != 0 || state[at / 4] != 0 {
+            continue;
+        }
+        let w = enc_ldst_simm9(b & !0x003f_fc00, 0, 0, k) | 0xc00;
+        ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        let p = at as u32 - 4;
+        merges.push((p, p + 4, p, p));
+        at += 4;
+    }
+    if merges.is_empty() {
+        return 0;
+    }
+    for s in state.iter_mut() {
+        *s = 0;
+    }
+    for m in merges.iter() {
+        state[m.0 as usize / 4] = 1;
+    }
+    remove_code(ec, merges, state)
 }
 
 /// Removes the code of `merges` (by position: start and end of the removed
@@ -1204,6 +1611,7 @@ fn emit_body(
                 && let Some((j, word)) = post_index_at(lc, edits, ek, i, mb.end, em.infos)
             {
                 em.track_flags(&mi);
+                em.track_flags(&lc.insts[j as usize]);
                 em.cp_after(&mi);
                 em.cp_after(&lc.insts[j as usize]);
                 em.put(word);

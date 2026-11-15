@@ -50,7 +50,9 @@ int main() {
 
 /// The moves of an inner loop's exit edge that goes back to the outer loop's
 /// header are emitted out of line: the inner loop's test falls through into
-/// its body instead of jumping over them every iteration.
+/// its body instead of jumping over them every iteration. Nothing falls
+/// into them, so they then stand right after the jump to them (the inner
+/// loop's exit), which is gone.
 #[test]
 fn inner_loop_exit_edge_to_the_outer_header_is_out_of_line() {
     require_cc!();
@@ -94,9 +96,14 @@ int main() {
     std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
     let dis = common::disasm(&obj);
     // (No disassembler: nothing to check.)
-    if let Some(last) = dis.lines().rev().find(|l| l.contains('\t')) {
-        // The function ends with the edge's moves and its jump back.
-        assert!(last.contains("\tb\t"), "exit edge should be emitted last:\n{dis}");
+    if !dis.is_empty() {
+        // The inner loop's test branches back to its body and falls out
+        // into the edge's moves and their jump back to the outer header:
+        // with the jump into the inner loop, two `b` in all.
+        let lines: Vec<&str> = dis.lines().filter(|l| l.contains('\t')).collect();
+        let test = lines.iter().rposition(|l| l.contains("\tb.")).unwrap();
+        assert!(lines[test + 1].contains("\tmov\t") && lines[test + 2].contains("\tb\t"), "exit edge after the inner loop:\n{dis}");
+        assert_eq!(dis.matches("\tb\t").count(), 2, "no jump to the exit edge:\n{dis}");
     }
 }
 

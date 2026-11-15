@@ -343,7 +343,7 @@ impl<'a> Lower<'a> {
         self.insert_late_consts();
         let c = &mut *self.c;
         reuse_consts(&mut c.insts, &mut c.mblocks, &mut c.args_pool, &c.call_infos, &c.fresh_const, &mut c.pair_gone);
-        pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone);
+        pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class);
         self.plan_emission(entry);
         Ok(())
     }
@@ -1884,7 +1884,7 @@ fn reuse_consts(
 /// off one base into `ldp` (`stp`), like LLVM's load/store optimizer. A load
 /// moves up to its partner past instructions that do not write memory, a
 /// store moves down to its partner past instructions that do not touch it.
-fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<bool>) {
+fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<bool>, vreg_class: &mut Vec<RegClass>) {
     const WINDOW: usize = 12;
     gone.clear();
     gone.resize(insts.len(), false);
@@ -1958,6 +1958,54 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
                 }
                 _ => {}
             }
+        }
+    }
+    // Four or more `stp xzr, xzr` in a row over adjacent memory: 32 bytes
+    // per `stp q` of one zeroed vector register.
+    let zero_pair = |m: &MInst| match *m {
+        MInst::StorePair { op: StoreOp::X64, rt1, rt2, mem: AMode::RegOff { rn, off } } if rt1 == zr() && rt2 == zr() => Some((rn, off)),
+        _ => None,
+    };
+    for mb in mblocks.iter() {
+        let (s, e) = (mb.start as usize, mb.end as usize);
+        let mut i = s;
+        while i < e {
+            let first = if gone[i] { None } else { zero_pair(&insts[i]) };
+            let Some((rn, off0)) = first.filter(|&(_, off)| off % 16 == 0) else {
+                i += 1;
+                continue;
+            };
+            let mut run: SmallVec<[usize; 16]> = SmallVec::new();
+            run.push(i);
+            let mut j = i + 1;
+            while j < e {
+                if !gone[j] {
+                    if zero_pair(&insts[j]) != Some((rn, off0 + 16 * run.len() as i64)) {
+                        break;
+                    }
+                    run.push(j);
+                }
+                j += 1;
+            }
+            let n = run.len();
+            if n >= 4 {
+                let z = Reg::vreg(VReg(vreg_class.len() as u32));
+                vreg_class.push(RegClass::Vector);
+                insts[run[0]] = MInst::VecLoadConst { rd: z, bits: [0, 0] };
+                for k in 0..n / 2 {
+                    insts[run[1 + k]] = MInst::StorePair { op: StoreOp::Q128, rt1: z, rt2: z, mem: AMode::RegOff { rn, off: off0 + 32 * k as i64 } };
+                }
+                let mut used = 1 + n / 2;
+                if n % 2 == 1 {
+                    insts[run[used]] = MInst::StorePair { op: StoreOp::X64, rt1: zr(), rt2: zr(), mem: AMode::RegOff { rn, off: off0 + 16 * (n as i64 - 1) } };
+                    used += 1;
+                }
+                for &q in &run[used..] {
+                    gone[q] = true;
+                }
+                any = true;
+            }
+            i = j;
         }
     }
     if !any {

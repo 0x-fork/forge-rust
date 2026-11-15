@@ -1076,3 +1076,266 @@ int main(void) { printf("%lld %lld %lld %lld\n", mid(4, 1), mid(3, 1), huge(1, 2
     // huge(1,2): 1<2 -> 3; huge(2,1): 3 + 2*299999 = 600001
     assert_eq!(common::run("longbr", &ir, c), "5 36001 3 600001\n");
 }
+
+/// `add x0, x0, #32` falling into `ldr w, [x0]` (the increment is the tail
+/// the loop's latch shares with the entry) is one pre-index load; an access
+/// some branch leads to keeps its increment apart.
+#[test]
+fn increment_falling_into_an_access_is_pre_index() {
+    require_cc!();
+    let ir = r#"
+func @skip(i64, i64) -> i64 export {
+block0(p: i64, end: i64):
+  v0 = iconst.i64 32
+  v1 = iadd p, v0
+  jump block1(v1)
+block1(q: i64):
+  v2 = load.i32 q
+  v3 = iconst.i32 5
+  v4 = icmp eq v2, v3
+  brif v4, block2, block3
+block2:
+  v5 = icmp eq q, end
+  brif v5, block3, block4
+block4:
+  v6 = iconst.i64 32
+  v7 = iadd q, v6
+  jump block1(v7)
+block3:
+  return q
+}
+
+func @fill(i64, i64, i64) -> i64 export {
+block0(p: i64, n: i64, x: i64):
+  jump block1(p, n)
+block1(q: i64, i: i64):
+  v0 = iconst.i64 16
+  v1 = iadd q, v0
+  store.i64 x, v1
+  v2 = iconst.i64 1
+  v3 = isub i, v2
+  brif v3, block1(v1, v3), block2
+block2:
+  return v1
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+struct e { uint32_t tag; uint32_t pad[7]; };
+struct e *skip(struct e *, struct e *);
+uint64_t *fill(uint64_t *, uint64_t, uint64_t);
+int main(void) {
+    struct e es[8] = {{1}, {5}, {5}, {5}, {7}, {5}, {5}, {5}};
+    uint64_t w[9] = {0};
+    uint64_t *r = fill(w, 4, 9);
+    printf("%ld %ld %ld ", (long)(skip(es, es + 7) - es), (long)(skip(es + 4, es + 7) - es), (long)(skip(es + 4, es + 6) - es));
+    printf("%ld %llu %llu %llu %llu %llu\n", (long)(r - w), w[0], w[1], w[2], w[8], w[7]);
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("preidx", ir, c, opt), "4 7 6 8 0 0 9 9 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(dis.contains("[x0, #0x20]!"), "the load is pre-index:\n{dis}");
+        assert!(dis.contains("#0x10]!"), "the store is pre-index:\n{dis}");
+    }
+}
+
+/// Code nothing falls into stands after a jump to it, and the jump is
+/// gone: here the join `block3` follows `block2` (whose `b` to it went),
+/// not the return of `block4` after which it is laid out.
+#[test]
+fn a_run_follows_a_jump_to_it() {
+    require_cc!();
+    let ir = r#"
+decl @ext(i64) -> i64 import
+
+func @chain(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, p: i64):
+  brif a, block1, block2
+block2:
+  v2 = call @ext(p)
+  jump block3(v2)
+block1:
+  brif b, block4, block3(a)
+block4:
+  v1 = iconst.i64 7
+  return v1
+block3(x: i64):
+  v3 = load.i64 p
+  v4 = iadd v3, x
+  v5 = call @ext(v4)
+  v6 = iadd v5, x
+  return v6
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t chain(int64_t, int64_t, int64_t *);
+int64_t ext(int64_t x) { return x > 1000 ? 5 : x * 2; }
+int main(void) {
+    int64_t m = 100;
+    printf("%lld %lld %lld\n", chain(1, 1, &m), chain(3, 0, &m), chain(0, 0, &m));
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("chain", ir, c, opt), "7 209 215\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("\tb\t").count(), 0, "no jump to the join:\n{dis}");
+    }
+}
+
+/// 64 bytes or more of zeroes (a `memset`, or eight and more adjacent
+/// zero words) are stored 32 at a time, from one zeroed vector register.
+#[test]
+fn zeroes_are_stored_as_vector_pairs() {
+    require_cc!();
+    let ir = r#"
+func @zero100(i64) export {
+block0(p: i64):
+  v1 = iconst.i8 0
+  v2 = iconst.i64 100
+  memset p, v1, v2
+  return
+}
+
+func @zero9(i64) export {
+block0(p: i64):
+  v1 = iconst.i64 0
+  store.i64 v1, p+16
+  store.i64 v1, p+24
+  store.i64 v1, p+32
+  store.i64 v1, p+40
+  store.i64 v1, p+48
+  store.i64 v1, p+56
+  store.i64 v1, p+64
+  store.i64 v1, p+72
+  store.i64 v1, p+80
+  return
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+void zero100(unsigned char *);
+void zero9(unsigned char *);
+static void show(const unsigned char *b, int n) {
+    int first = -1, last = -1, holes = 0;
+    for (int i = 0; i < n; i++) {
+        if (b[i] == 0) { if (first < 0) first = i; last = i; }
+    }
+    for (int i = first; i <= last; i++) holes += b[i] != 0;
+    printf("%d %d %d ", first, last, holes);
+}
+int main(void) {
+    unsigned char a[128], b[128];
+    memset(a, 0xaa, sizeof a);
+    memset(b, 0xbb, sizeof b);
+    zero100(a + 8);
+    zero9(b);
+    show(a, 128);
+    show(b, 128);
+    printf("\n");
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("zeroes", ir, c, opt), "8 107 0 16 87 0 \n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("movi").count(), 2, "a zeroed register per function:\n{dis}");
+        // 100 bytes: three pairs and an overlapping 16 bytes; nine words:
+        // two pairs and one word.
+        assert_eq!(dis.matches("stp\tq").count(), 5, "32 bytes per store:\n{dis}");
+        assert_eq!(dis.matches("xzr").count(), 1, "the ninth word:\n{dis}");
+    }
+}
+
+/// `a == b || c < d` and `a != b && c >= d` as branches to one block (or
+/// the first one over the second): the second compare is a `ccmp`, and one
+/// conditional branch is left; a third test chains another `ccmp`.
+#[test]
+fn compare_chains_are_conditional_compares() {
+    require_cc!();
+    let ir = r#"
+func @either(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64):
+  v1 = icmp eq a, b
+  brif v1, block2, block1
+block1:
+  v2 = icmp ult c, d
+  brif v2, block2, block3
+block3:
+  v3 = iconst.i64 0
+  return v3
+block2:
+  v4 = iconst.i64 1
+  return v4
+}
+
+func @both(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64):
+  v1 = icmp eq a, b
+  brif v1, block2, block1
+block1:
+  v2 = icmp ult c, d
+  brif v2, block2, block3
+block2:
+  v4 = iconst.i64 10
+  return v4
+block3:
+  v3 = iconst.i64 20
+  return v3
+}
+
+func @any3(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64):
+  v1 = icmp slt a, b
+  brif v1, block2, block1
+block1:
+  v2 = iconst.i64 7
+  v3 = icmp eq c, v2
+  brif v3, block2, block4
+block4:
+  v5 = iconst.i64 -3
+  v6 = icmp eq d, v5
+  brif v6, block2, block3
+block3:
+  v7 = iconst.i64 0
+  return v7
+block2:
+  v8 = iconst.i64 1
+  return v8
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t either(int64_t, int64_t, uint64_t, uint64_t);
+int64_t both(int64_t, int64_t, uint64_t, uint64_t);
+int64_t any3(int64_t, int64_t, int64_t, int64_t);
+int main(void) {
+    printf("%lld%lld%lld%lld ", either(1, 1, 5, 2), either(1, 2, 2, 5), either(1, 2, 5, 2), either(3, 3, 1, 9));
+    printf("%lld %lld %lld %lld ", both(1, 1, 5, 2), both(1, 2, 2, 5), both(1, 2, 5, 2), both(1, 2, 5, 5));
+    printf("%lld%lld%lld%lld%lld\n", any3(1, 2, 0, 0), any3(2, 1, 7, 0), any3(2, 1, 0, -3), any3(2, 2, 8, 3), any3(-5, -6, 6, -2));
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("ccmpchain", ir, c, opt), "1101 10 10 20 20 11100\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("ccm").count(), 4, "conditional compares:\n{dis}");
+        assert_eq!(dis.matches("\tb.").count(), 3, "one conditional branch per function:\n{dis}");
+    }
+}
