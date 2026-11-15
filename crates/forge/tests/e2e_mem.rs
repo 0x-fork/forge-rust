@@ -1076,3 +1076,70 @@ int main(void) { printf("%lld %lld %lld %lld\n", mid(4, 1), mid(3, 1), huge(1, 2
     // huge(1,2): 1<2 -> 3; huge(2,1): 3 + 2*299999 = 600001
     assert_eq!(common::run("longbr", &ir, c), "5 36001 3 600001\n");
 }
+
+/// `add x0, x0, #32` falling into `ldr w, [x0]` (the increment is the tail
+/// the loop's latch shares with the entry) is one pre-index load; an access
+/// some branch leads to keeps its increment apart.
+#[test]
+fn increment_falling_into_an_access_is_pre_index() {
+    require_cc!();
+    let ir = r#"
+func @skip(i64, i64) -> i64 export {
+block0(p: i64, end: i64):
+  v0 = iconst.i64 32
+  v1 = iadd p, v0
+  jump block1(v1)
+block1(q: i64):
+  v2 = load.i32 q
+  v3 = iconst.i32 5
+  v4 = icmp eq v2, v3
+  brif v4, block2, block3
+block2:
+  v5 = icmp eq q, end
+  brif v5, block3, block4
+block4:
+  v6 = iconst.i64 32
+  v7 = iadd q, v6
+  jump block1(v7)
+block3:
+  return q
+}
+
+func @fill(i64, i64, i64) -> i64 export {
+block0(p: i64, n: i64, x: i64):
+  jump block1(p, n)
+block1(q: i64, i: i64):
+  v0 = iconst.i64 16
+  v1 = iadd q, v0
+  store.i64 x, v1
+  v2 = iconst.i64 1
+  v3 = isub i, v2
+  brif v3, block1(v1, v3), block2
+block2:
+  return v1
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+struct e { uint32_t tag; uint32_t pad[7]; };
+struct e *skip(struct e *, struct e *);
+uint64_t *fill(uint64_t *, uint64_t, uint64_t);
+int main(void) {
+    struct e es[8] = {{1}, {5}, {5}, {5}, {7}, {5}, {5}, {5}};
+    uint64_t w[9] = {0};
+    uint64_t *r = fill(w, 4, 9);
+    printf("%ld %ld %ld ", (long)(skip(es, es + 7) - es), (long)(skip(es + 4, es + 7) - es), (long)(skip(es + 4, es + 6) - es));
+    printf("%ld %llu %llu %llu %llu %llu\n", (long)(r - w), w[0], w[1], w[2], w[8], w[7]);
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("preidx", ir, c, opt), "4 7 6 8 0 0 9 9 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(dis.contains("[x0, #0x20]!"), "the load is pre-index:\n{dis}");
+        assert!(dis.contains("#0x10]!"), "the store is pre-index:\n{dis}");
+    }
+}

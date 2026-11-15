@@ -523,9 +523,98 @@ fn merge_jump_tails(ec: &mut EmitCtx) -> u32 {
         }
         removed += remove_code(ec, &merges, &state);
     }
+    removed += fuse_pre_index(ec, &mut merges, &mut state);
     ec.word_state = state;
     ec.merges = merges;
     removed / 4
+}
+
+/// Pre-index accesses on the emitted code, for the pairs that only stand
+/// next to each other now (the increment is the tail of a block, shared by
+/// `merge_jump_tails`, that falls into the access):
+///
+/// ```text
+///     add x9, x9, #32
+///     ldr w11, [x9]          =>    ldr w11, [x9, #32]!
+/// ```
+/// when no branch, table or landing pad leads to the access itself.
+/// Returns the number of bytes removed.
+fn fuse_pre_index(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &mut Vec<u8>) -> u32 {
+    let word = |code: &[u8], at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+    merges.clear();
+    let mut ready = false;
+    let mut at = 0;
+    while at + 8 <= ec.code.len() {
+        let a = word(&ec.code, at);
+        at += 4;
+        // add / sub xN, xN, #k (64-bit, unshifted, no flags)
+        if a & 0xbfc0_0000 != 0x9100_0000 {
+            continue;
+        }
+        let (rn, k) = (a & 31, (a >> 10 & 0xfff) as i32);
+        let k = if a & 0x4000_0000 == 0 { k } else { -k };
+        if a >> 5 & 31 != rn || rn == 31 || k == 0 || !(-256..256).contains(&k) {
+            continue;
+        }
+        // ldr / str rt, [xN] (unsigned offset 0), not a prefetch; an
+        // integer rt is another register.
+        let b = word(&ec.code, at);
+        let fpr = b & 0x0400_0000 != 0;
+        if b & 0x3b00_0000 != 0x3900_0000
+            || b >> 10 & 0xfff != 0
+            || b >> 5 & 31 != rn
+            || (!fpr && (b & 31 == rn || b & 0xffc0_0000 == 0xf980_0000))
+        {
+            continue;
+        }
+        if !ready {
+            // 3: carries a fixup or a relocation (its immediate is not
+            // final), 4: something leads here, 7: both.
+            ready = true;
+            state.clear();
+            state.resize(ec.code.len() / 4, 0);
+            for f in ec.fixups.iter() {
+                if matches!(f.kind, FixKind::Gone) {
+                    continue;
+                }
+                state[f.at as usize / 4] |= 3;
+                let t = match f.kind {
+                    FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
+                    _ => ec.label_off[ec.forward[f.label as usize] as usize],
+                };
+                if t != NONE && (t as usize) < ec.code.len() {
+                    state[t as usize / 4] |= 4;
+                }
+            }
+            for r in ec.relocs.iter() {
+                state[r.offset as usize / 4] |= 3;
+            }
+            for &(_, pad, _) in ec.call_sites.iter() {
+                let t = ec.label_off[ec.forward[pad as usize] as usize];
+                if t != NONE && (t as usize) < ec.code.len() {
+                    state[t as usize / 4] |= 4;
+                }
+            }
+        }
+        if state[at / 4 - 1] & 3 != 0 || state[at / 4] != 0 {
+            continue;
+        }
+        let w = enc_ldst_simm9(b & !0x003f_fc00, 0, 0, k) | 0xc00;
+        ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        let p = at as u32 - 4;
+        merges.push((p, p + 4, p, p));
+        at += 4;
+    }
+    if merges.is_empty() {
+        return 0;
+    }
+    for s in state.iter_mut() {
+        *s = 0;
+    }
+    for m in merges.iter() {
+        state[m.0 as usize / 4] = 1;
+    }
+    remove_code(ec, merges, state)
 }
 
 /// Removes the code of `merges` (by position: start and end of the removed
@@ -1197,6 +1286,7 @@ fn emit_body(
                 && let Some((j, word)) = post_index_at(lc, edits, ek, i, mb.end, em.infos)
             {
                 em.track_flags(&mi);
+                em.track_flags(&lc.insts[j as usize]);
                 em.cp_after(&mi);
                 em.cp_after(&lc.insts[j as usize]);
                 em.put(word);
