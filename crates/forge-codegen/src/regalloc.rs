@@ -1770,9 +1770,9 @@ impl RegAllocator {
     /// Moves whole copy classes (see `copy_class`) to one register. A join
     /// whose arguments arrive in two registers keeps a move however one
     /// piece is recolored: the parameter matches one argument, the other
-    /// argument cannot leave its register alone. When the pieces of a class
-    /// do not overlap and one register is free over all of them, they all
-    /// go there if that is fewer moves in all.
+    /// argument cannot leave its register alone. The pieces of a class that
+    /// do not overlap (those overlapping most others stay out) all go to
+    /// one register free over all of them, if that is fewer moves in all.
     fn recolor_classes(&mut self, f: &RaFunc, env: &RegEnv, occ: &mut Vec<Vec<(Range, u32)>>, built: bool) {
         const MAX_CLASS: usize = 16;
         let mut tmp: SmallVec<[(u8, u32); 8]> = SmallVec::new();
@@ -1819,11 +1819,33 @@ impl RegAllocator {
             if before == 0 {
                 continue;
             }
-            // The pieces of one register must not overlap.
-            let overlap = group.iter().enumerate().any(|(i, &a)| {
-                group[i + 1..].iter().any(|&b| next_intersection(&self.intervals[a as usize].ranges, &self.intervals[b as usize].ranges, 0).is_some())
-            });
-            if overlap {
+            // The pieces of one register must not overlap: while some do,
+            // the piece that overlaps most others stays where it is.
+            let all = group;
+            let n = all.len();
+            let mut over = [0u32; MAX_CLASS];
+            let mut any = false;
+            for i in 0..n {
+                for j in i + 1..n {
+                    if next_intersection(&self.intervals[all[i] as usize].ranges, &self.intervals[all[j] as usize].ranges, 0).is_some() {
+                        over[i] |= 1 << j;
+                        over[j] |= 1 << i;
+                        any = true;
+                    }
+                }
+            }
+            let mut moving: u32 = (1 << n) - 1;
+            if any {
+                loop {
+                    let worst = (0..n).filter(|&i| moving & 1 << i != 0).max_by_key(|&i| (over[i] & moving).count_ones()).unwrap();
+                    if over[worst] & moving == 0 {
+                        break;
+                    }
+                    moving &= !(1 << worst);
+                }
+            }
+            let group: SmallVec<[u32; MAX_CLASS]> = (0..n).filter(|&i| moving & 1 << i != 0).map(|i| all[i]).collect();
+            if group.len() < 2 && any {
                 continue;
             }
             let regs = &env.allocatable[bank];
@@ -1859,7 +1881,7 @@ impl RegAllocator {
                 for &g in &group {
                     self.intervals[g as usize].reg = to;
                 }
-                let after: u32 = group.iter().map(|&g| self.move_cost(f, g, &mut tmp)).sum();
+                let after: u32 = all.iter().map(|&g| self.move_cost(f, g, &mut tmp)).sum();
                 if after < before {
                     done = true;
                     break;
