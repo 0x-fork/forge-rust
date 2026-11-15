@@ -806,6 +806,23 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // Three-way comparison, `(x > y) - (x < y)`: one compare, `cset gt`,
+        // and -1 where less (`csinv`).
+        if !is_add && let Some((x, y, cc)) = self.three_way(a, b, inst) {
+            let gt = self.emit_icmp(cc, x, y, None);
+            // The condition of `x < y` on the same flags.
+            let lt = match gt {
+                Cond::Gt => Cond::Lt,
+                Cond::Lt => Cond::Gt,
+                Cond::Hi => Cond::Lo,
+                Cond::Lo => Cond::Hi,
+                c => unreachable!("three-way compare on {c:?}"),
+            };
+            let t = self.new_int();
+            self.cset(t, gt);
+            self.emit(MInst::CSel { op: CselOp::Csinv, sz, cond: lt.invert(), rd, rn: t, rm: zr() });
+            return;
+        }
         // Negation: 0 - x.
         if !is_add && self.iconst(a) == Some(0) {
             self.consume(a);
@@ -869,6 +886,50 @@ impl<'a> Lower<'a> {
         let rn = self.reg(a);
         let rm = self.reg(b);
         self.emit(MInst::AluRRR { op, sz, rd, rn, rm });
+    }
+
+    /// `a - b` at `user` is `(x > y) - (x < y)`, with both compares (each
+    /// possibly zero-extended) only used here: fuses them and returns `x`,
+    /// `y` and the greater-than condition.
+    fn three_way(&mut self, a: Value, b: Value, user: Inst) -> Option<(Value, Value, IntCC)> {
+        let f = self.f;
+        // (the compare, the extension between it and `user`)
+        let peel = |me: &Self, v: Value| -> Option<(Inst, Option<Inst>)> {
+            let d = me.fusable(v, user)?;
+            match *f.inst(d) {
+                InstData::Icmp { .. } => Some((d, None)),
+                InstData::Unary { op: UnaryOp::Uext, arg, .. } => {
+                    let i = me.fusable(arg, d)?;
+                    matches!(f.inst(i), InstData::Icmp { .. }).then_some((i, Some(d)))
+                }
+                _ => None,
+            }
+        };
+        let (ia, ua) = peel(self, a)?;
+        let (ib, ub) = peel(self, b)?;
+        let (InstData::Icmp { cc: ca, args: [x1, y1] }, InstData::Icmp { cc: cb, args: [x2, y2] }) = (*f.inst(ia), *f.inst(ib)) else {
+            return None;
+        };
+        // `y < x` is `x > y`.
+        let (x1, y1, ca) = if matches!(ca, IntCC::Slt | IntCC::Ult) { (y1, x1, ca.swap()) } else { (x1, y1, ca) };
+        let (rx1, ry1, rx2, ry2) = (f.resolve(x1), f.resolve(y1), f.resolve(x2), f.resolve(y2));
+        let cb = if (rx1, ry1) == (rx2, ry2) {
+            cb
+        } else if (rx1, ry1) == (ry2, rx2) {
+            cb.swap()
+        } else {
+            return None;
+        };
+        if !matches!((ca, cb), (IntCC::Sgt, IntCC::Slt) | (IntCC::Ugt, IntCC::Ult)) {
+            return None;
+        }
+        for d in [Some(ia), Some(ib), ua, ub].into_iter().flatten() {
+            self.fuse(d);
+        }
+        // The second compare's operands are not read again.
+        self.consume(x2);
+        self.consume(y2);
+        Some((x1, y1, ca))
     }
 
     fn lower_logic(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {

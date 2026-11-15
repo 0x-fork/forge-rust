@@ -683,3 +683,48 @@ int main(void) {
         assert!(dis.contains("uxtb") || dis.contains("and\tw"), "a wrapping range is tested on 8 bits:\n{dis}");
     }
 }
+
+/// A three-way comparison kept as a value, `(a > b) - (a < b)`, is one
+/// compare, a `cset` and a `csinv`.
+#[test]
+fn three_way_comparison_value() {
+    require_cc!();
+    let ir = r#"
+func @cmp3(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  g = icmp sgt a, b
+  l = icmp slt a, b
+  d = isub g, l
+  r = sext.i64 d
+  return r
+}
+func @ucmp3(i32, i32) -> i64 export {
+block0(a: i32, b: i32):
+  l = icmp ult b, a
+  g = icmp ult a, b
+  le = uext.i32 l
+  ge = uext.i32 g
+  d = isub le, ge
+  r = sext.i64 d
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t cmp3(int64_t, int64_t); int64_t ucmp3(uint32_t, uint32_t);
+int main(void) {
+  printf("%lld %lld %lld %lld ", cmp3(1, 2), cmp3(2, 2), cmp3(3, 2), cmp3(-5, 2));
+  printf("%lld %lld %lld %lld\n", ucmp3(1, 2), ucmp3(2, 2), ucmp3(0xffffffffu, 2), ucmp3(0, 0xffffffffu));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("cmp3", ir, c, opt), "-1 0 1 -1 -1 0 1 -1\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("csinv").count(), 2, "cset + csinv:\n{dis}");
+        assert!(!dis.contains("sub\tw"), "no difference of two csets:\n{dis}");
+    }
+}
