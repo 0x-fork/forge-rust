@@ -298,6 +298,56 @@ fn try_wide_vector_intrinsic<'tcx>(
             let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vbinary(bop, vt.shape, a[h], b[h])).collect();
             store_chunks(fx, ret, &v);
         }
+        "simd_shuffle" => {
+            // Each 16-byte chunk of the result picks its bytes from at most
+            // two 16-byte chunks of the operands: one two-input byte shuffle
+            // (`_mm256_alignr_epi8`, `_mm256_permute2x128_si256`, wide
+            // portable-SIMD swizzles).
+            let chunks = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| {
+                wide_ty(fx, ty).or_else(|| vec_ty(fx, ty).filter(|v| v.bytes == 16).map(|v| (v, 1)))
+            };
+            let (Some((vt, k)), Some((rt, rk))) = (chunks(fx, arg_ty(fx, 0)), chunks(fx, ret_ty)) else { return false };
+            if (k < 2 && rk < 2) || rt.shape != vt.shape || chunks(fx, arg_ty(fx, 1)) != Some((vt, k)) {
+                return false;
+            }
+            let lb = (vt.shape.lane_bits() / 8) as u64;
+            let total = rt.count * rk;
+            let bytes = const_operand_bytes(fx, &args[2].node, total * 4);
+            let mut plan: Vec<([usize; 2], [u8; 16])> = Vec::with_capacity(rk as usize);
+            for h in 0..rk {
+                let mut srcs: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+                let mut idx = [0u8; 16];
+                for i in 0..rt.count {
+                    let lane = (h * rt.count + i) as usize;
+                    let Ok(kk) = read_target_uint(fx.tcx.data_layout.endian, &bytes[lane * 4..lane * 4 + 4]) else {
+                        return false;
+                    };
+                    let kk = kk as u64;
+                    if kk >= 2 * vt.count * k {
+                        return false;
+                    }
+                    let (c, o) = ((kk * lb / 16) as usize, kk * lb % 16);
+                    let sidx = match srcs.iter().position(|&x| x == c) {
+                        Some(p) => p,
+                        None if srcs.len() < 2 => {
+                            srcs.push(c);
+                            srcs.len() - 1
+                        }
+                        None => return false,
+                    };
+                    for b in 0..lb {
+                        idx[(i * lb + b) as usize] = (sidx as u64 * 16 + o + b) as u8;
+                    }
+                }
+                let first = srcs[0];
+                plan.push(([first, srcs.get(1).copied().unwrap_or(first)], idx));
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
+            let all: Vec<Value> = a.into_iter().chain(b).collect();
+            let v: Vec<Value> = plan.iter().map(|&([p, q], idx)| fx.bcx.shuffle(all[p], all[q], idx)).collect();
+            store_chunks(fx, ret, &v);
+        }
         "simd_splat" => {
             let Some((rt, k)) = wide_ty(fx, ret_ty) else { return false };
             let x = op(fx, 0);
