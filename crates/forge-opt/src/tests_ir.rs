@@ -501,6 +501,32 @@ block2: cold
 }
 
 #[test]
+fn single_call_site_member_of_a_recursive_cycle_is_inlined() {
+    // `walk -> body -> walk`, all large: `body` is local and called from
+    // one place, so it is not cut out of the cycle for its size (the
+    // cycle is cut at `walk`, its caller): `walk` takes it and it
+    // disappears. `shared` (two call sites) stays out of line.
+    let stores = |src: &mut String| {
+        for k in 0..50 {
+            src.push_str(&format!("  store v1, v0+{}\n", 8 * k));
+        }
+    };
+    let mut src = String::from("func @body(i64, i64) -> i64 local {\nblock0(v0: i64, v1: i64):\n");
+    stores(&mut src);
+    src.push_str("  v2 = iconst.i64 1\n  v3 = isub v1, v2\n  v4 = call @walk(v0, v3)\n  v5 = call @shared(v0, v4)\n  return v5\n}\n");
+    src.push_str("func @shared(i64, i64) -> i64 local {\nblock0(v0: i64, v1: i64):\n");
+    stores(&mut src);
+    src.push_str("  v2 = iconst.i64 2\n  v3 = isub v1, v2\n  v4 = call @walk(v0, v3)\n  return v4\n}\n");
+    src.push_str("func @walk(i64, i64) -> i64 export {\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 3\n  v3 = icmp ult v1, v2\n  brif v3, block2, block1\nblock1:\n");
+    stores(&mut src);
+    src.push_str("  v4 = call @body(v0, v1)\n  v5 = call @shared(v0, v4)\n  return v5\nblock2:\n  return v1\n}\n");
+    let m = opt(&src, OptLevel::O2, &[]);
+    assert_eq!(text(&m, "body"), "<removed>");
+    assert_ne!(text(&m, "shared"), "<removed>");
+    assert_not(&text(&m, "walk"), "call @body");
+}
+
+#[test]
 fn closure_env_slot_disappears_after_inlining() {
     // let k = 3; v.map(|x| x * k) -- the closure takes a pointer to its env.
     let src = r#"

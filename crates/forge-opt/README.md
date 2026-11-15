@@ -62,6 +62,14 @@ since (passes are deterministic, so this is exact).
 * Cloning remaps values, blocks, stack slots, signatures and switch tables;
   `return` becomes a jump to a continuation block whose params are the call
   results; inlined blocks are laid out right after the call site.
+* Recursive cycles are cut at their members larger than 40 instructions
+  (calls of them from inside the cycle are never inlined), except at a
+  local function of at most 250 instructions with one call site and no
+  other reference: every cycle through it goes through its caller, so it
+  is inlined there like any single-call-site function and disappears
+  (syn's `pat_struct`, `stmt_local`, the `surround` closures of
+  `to_tokens`). The bodies go through the early phase again in their
+  caller: 1.3% more optimizer time on syn.
 * Tiny callees, at O2 and O3, in the late phase's workers: a body that
   costs at most its call + 2 (a constant, a field, a forwarded call) is
   inlined at every call left of it, whatever kept the first round away (a

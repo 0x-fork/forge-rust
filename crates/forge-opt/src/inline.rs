@@ -166,10 +166,19 @@ fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
 /// SCCs lets the other members be inlined into each other and into the heads
 /// (bottom-up, as for acyclic code). Returns `(scc ids, heads, call graph
 /// without the dropped edges)`.
+///
+/// `single`: local functions with one call site, in another function,
+/// and no other reference. Such a function is inlined at that site and
+/// disappears, so up to `SINGLE` instructions it is not cut for its size:
+/// every cycle through it goes through its caller, and is broken there.
+/// (Larger ones are few, and their bodies would go through the early
+/// phase a second time in the caller: on syn, 15 functions more for 1.2%
+/// of the optimizer's time.)
 fn break_cycles(
     nf: usize,
     succ: Vec<Vec<FuncId>>,
     sizes: &[usize],
+    single: &[bool],
 ) -> (Vec<u32>, BitSet, Vec<Vec<FuncId>>) {
     let mut head = BitSet::new(nf);
     let mut cur = succ;
@@ -180,13 +189,14 @@ fn break_cycles(
     // `TokenStream::drop`) stay inlinable; inlining the big ones into each
     // other costs compile time for little.
     const SMALL: usize = 40;
+    const SINGLE: usize = 250;
     {
         let scc = sccs(nf, &cur);
         let mut count = vec![0u32; nf];
         for &c in &scc {
             count[c as usize] += 1;
         }
-        let big: Vec<bool> = (0..nf).map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL).collect();
+        let big: Vec<bool> = (0..nf).map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL && !(single[f] && sizes[f] <= SINGLE)).collect();
         for f in 0..nf {
             if big[f] {
                 head.insert(f);
@@ -340,7 +350,10 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
             }
         }
     }
-    let (scc, head, succ) = break_cycles(nf, succ, &sizes);
+    let single: Vec<bool> = (0..nf)
+        .map(|g| decls.funcs[g].linkage == Linkage::Local && call_sites[g] == 1 && !addr_taken.contains(g) && !succ[g].contains(&FuncId::new(g)))
+        .collect();
+    let (scc, head, succ) = break_cycles(nf, succ, &sizes, &single);
     // Functions whose summary is not guaranteed final when another one
     // looks at it: cycle heads (cut edges are not dependencies), members
     // of cycles that could not be broken, and address-taken functions (a
