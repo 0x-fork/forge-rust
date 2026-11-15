@@ -62,7 +62,9 @@ forge du                          # what ./target really costs on disk
 (store location), `FORGE_HOME` (default `~/.forge`), `FORGE_BACKEND` (path
 of the plugin), `FORGE_THREADS` (`1` turns the parallel frontend off),
 `FORGE_VERBOSE=1` (one line per rustc invocation: hit or miss, and why a unit
-was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key).
+was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
+`FORGE_NO_PROBE_CACHE=1` (cargo's questions to rustc, `-vV` and
+`--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`).
 
 `FORGE_BUILD_STD=1 forge build` (or `run`) also compiles the standard library
 with Forge (`cargo -Zbuild-std`; needs the `rust-src` component), with the
@@ -245,6 +247,14 @@ the path is the same build script, then proc-macro2, quote, syn (front-end
 1.0 s, lowering and backend 0.3 s) and the executable. What `forge` does
 about it:
 
+* In a new target directory cargo first asks rustc four questions, one
+  after the other: `-vV` twice, and `--print=cfg`, `file-names`... for the
+  host and for the target. Four rustc start-ups, 80–90 ms, before anything
+  is compiled. The wrapper keeps the answers in `$FORGE_HOME/cache` (they
+  depend on the compiler, the arguments and the files they name, and the
+  `RUST*` environment; `FORGE_NO_PROBE_CACHE=1` asks rustc every time).
+  A one-file project in a new target directory, with an empty store:
+  0.20 → 0.11 s.
 * A link step on macOS starts three more processes than the linker: rustc
   asks `xcrun` for the SDK, `/usr/bin/cc` is a shim that asks the same
   machinery for the compiler driver, and a release build runs
@@ -269,11 +279,13 @@ about it:
   `FORGE_OPT_DEAD_FUNCTIONS=1` for the old behavior), and a library's
   module is printed on all cores (syn's 13 MB: 26 → 7 ms).
 
-Whole cold builds, before → after, minimum of 9 interleaved runs with a
-load average of 30 (the differences are of the size of the noise there;
-the executables are the same, byte for byte): realworld 1.92 → 1.86 s
-(CPU 11.0 → 10.8 s), with `FORGE_LTO=1` 2.24 → 2.09 s; synbench 1.82 →
-1.81 s (minimum of 15), with `FORGE_LTO=1` 2.06 → 1.88 s.
+Whole cold builds (new target directory, empty store), before → after,
+minimum of 7 interleaved runs with a load average of 10 to 30; the
+executables are the same, byte for byte: realworld 2.05 → 1.83 s (CPU
+12.2 → 12.0 s), with `FORGE_LTO=1` 3.48 → 2.57 s; synbench 1.83 → 1.68 s
+(CPU 4.29 → 4.20 s), with `FORGE_LTO=1` 2.35 → 2.09 s. Without the first
+item (minimum of 9, load 30) the rest was within the noise of that
+machine: realworld 1.92 → 1.86 s, synbench 1.82 → 1.81 s.
 
 Measured and not adopted: more front-end threads (syn alone on the
 machine: 1.04 s with 4 threads, 1.05 s with 8, 1.10 s with 14), and
