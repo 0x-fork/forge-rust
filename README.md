@@ -483,7 +483,7 @@ rough); cycles and instructions are the minimum of 11-15 interleaved runs:
 | functions in the binary (cargo best: 1 264 and 1 587) | 1 481 → 1 318 | 1 867 → 1 585 |
 | cold build, wall (CPU) | 1.64 → 1.82 s (4.3 → 5.3 s) | 2.27 → 2.40 s (11.9 → 12.7 s) |
 | the executable's rustc and link alone (min of 9, load 12-15) | 0.269 → 0.338 s | 0.224 → 0.321 s |
-| `FORGE_LTO_RAW=1`: file, `__text` | 1 147 712, 836 848 | 1 745 696, 959 088 |
+| `FORGE_LTO_RAW=1`: file, `__text` | 1 146 416, 829 744 | 1 744 112, 961 648 |
 | `FORGE_LTO_RAW=1`: the executable's rustc and link | 0.375 s | 0.405 s |
 
 Three programs of the corpus, the same way (plain cargo with the plugin,
@@ -520,7 +520,7 @@ point. `FORGE_IR_ROUNDTRIP_MID=1` checks it: between the two phases every
 body is replaced by its own text read back, in any build. synbench and
 realworld built that way without the whole-program mode (every body of
 every crate) are the same binaries, byte for byte, and so are the objects
-of their whole programs.
+of their whole programs (from optimized and from unoptimized modules).
 
 With std in the program (`FORGE_BUILD_STD=1`), the binaries are smaller
 still, but std's own code compiled by Forge costs cycles (synbench
@@ -529,9 +529,12 @@ modules). Other things that did not pay, with the unoptimized modules:
 removing unreachable functions before optimizing (40% of synbench's merged
 functions; the inliner, seeing fewer callers, inlined more: `__text`
 +2.6%), and a lower inline threshold (95: −9% `__text` but +6% cycles).
-The remaining gap to LLVM's fat LTO is mostly Forge inlining more into
-syn's parser than LLVM (syn's own functions: 554 KB vs 408 KB), not what
-the whole-program step can see.
+The remaining gap to cargo's best (fat LTO, one codegen unit): synbench
+1 127 184 vs 1 079 120 bytes (+4.5%), realworld 1 741 488 vs 1 564 816
+(+11.3%). The binaries now hold about as many functions; what is left is
+the size of the code itself (realworld's `__text`: 948 016 vs 780 528),
+Forge inlining more than LLVM (syn's own functions were 554 KB vs 408 KB),
+not what the whole-program step can see.
 
 ## Reproduce
 
