@@ -12,6 +12,8 @@
 //! * `FORGE_VERIFY=1`       run the IR verifier (always on in debug builds of this crate)
 //! * `FORGE_OPT=0..3`       override the optimization level
 //! * `FORGE_TIME=1`         print per-CGU timings
+//! * `FORGE_NO_ALLOC_REDIRECT=1`   an executable calls the `__rust_alloc` shim, not `__rdl_alloc`
+//! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple targets)
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
