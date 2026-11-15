@@ -251,9 +251,10 @@ about it:
   `rust-objcopy --strip-debug` on the result (CPU of each, min of 30 to 50
   runs: 4 ms, 7 ms, and 13 ms to start plus 7 ms for realworld's 1.9 MB,
   more than an empty process). There are 8 link steps in realworld's
-  build, 3 on its critical path. `forge` asks `xcrun` both questions once, while cargo starts, and
-  the wrapper hands the answers to rustc (`-C linker`, `SDKROOT`); build
-  scripts and proc-macros are linked with `-S` instead of being stripped.
+  build, 3 on its critical path. `forge` asks `xcrun` both questions once,
+  while cargo starts, and the wrapper hands the answers to rustc
+  (`-C linker`, `SDKROOT`); build scripts and proc-macros are linked with
+  `-S` instead of being stripped.
   The executable is linked and stripped as before, byte for byte (the
   strip step compacts its string table: without it, 7.7 KB more).
 * The CGUs of an optimized crate are lowered from MIR all at once on
@@ -278,7 +279,13 @@ front-end and LLVM at -O0.
 `crates/forge/examples/compile_ir` compiles a module dumped by the plugin
 outside rustc (`FORGE_TIME=1` prints the phases): realworld's whole
 program is 8750 functions, 1.35 s of CPU, 160–175 ms of wall time, of
-which the two parallel phases of the optimizer are 80%.
+which the two parallel phases of the optimizer are 80%. Sampled on syn
+(4833 functions, 1.25 s of CPU on 14 threads for 185 ms), the backend's
+CPU goes first to the allocator (about 14% in `malloc`/`free`, most of
+it vectors growing in cse, compact, the inliner and sroa: no single
+site) and to `AliasInfo::compute` (about 11%: cse, dse, memcpyopt,
+heapfwd and licm each compute it again for the same function): what to
+look at next.
 
 The programs print the same output as cargo's builds. Their run time
 (cycles, minimum of 7): `syn` parsing and printing this repository's
