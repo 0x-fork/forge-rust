@@ -379,6 +379,10 @@ pub struct RegAllocator {
     copy_class: Vec<u32>,
     /// The vreg is in a class with other vregs.
     in_class: Vec<bool>,
+    /// The vreg is an operand of a move or reuse-hinted instruction, or a
+    /// block argument or parameter: only then (or when split) can its
+    /// register cost moves, see `affinities`.
+    has_aff: Vec<bool>,
     class_pref: Vec<u8>,
     class_reg: Vec<u8>,
     last_reg: Vec<u8>,
@@ -626,6 +630,8 @@ impl RegAllocator {
         self.copy_class.extend(0..nv as u32);
         self.in_class.clear();
         self.in_class.resize(nv, false);
+        self.has_aff.clear();
+        self.has_aff.resize(nv, false);
         self.class_pref.clear();
         self.class_pref.resize(nv, NO_REG);
         self.class_reg.clear();
@@ -675,6 +681,13 @@ impl RegAllocator {
                                 def(v, 2 * i, b as u32, &mut self.def_pos, &mut self.def_block)?;
                                 self.use_start[v.index() + 1] += 1
                             }
+                        }
+                    }
+                }
+                if f.insts[i as usize].flags & (INST_IS_MOVE | INST_REUSE_HINT) != 0 && ops.len() >= 2 {
+                    for op in &ops[..2] {
+                        if let Some(v) = op.reg.as_vreg() {
+                            self.has_aff[v.index()] = true;
                         }
                     }
                 }
@@ -731,6 +744,10 @@ impl RegAllocator {
         }
         for v in 0..nv {
             self.use_start[v + 1] += self.use_start[v];
+            // A parent always has a smaller index (see `union_copies`):
+            // in index order, every vreg points straight at its root.
+            let p = self.copy_class[v] as usize;
+            self.copy_class[v] = self.copy_class[p];
             let h = self.hint_preg[v];
             if h != NO_REG {
                 let r = self.class_root(v as u32) as usize;
@@ -1187,13 +1204,15 @@ impl RegAllocator {
     /// (for `Vector` intervals including the partial clobbers by calls).
     #[inline]
     fn next_fixed(&self, r: PReg, cur: &Interval, start: u32) -> Option<u32> {
+        // Sorted by start: a list that starts after `cur` ends misses it.
+        let end = cur.end();
         let fx = &self.fixed[r.index()][self.fixed_cursor[r.index()] as usize..];
-        let a = if fx.is_empty() { None } else { next_intersection(fx, &cur.ranges, start) };
+        let a = if fx.first().is_none_or(|x| x.from >= end) { None } else { next_intersection(fx, &cur.ranges, start) };
         if cur.class != RegClass::Vector {
             return a;
         }
         let fv = &self.fixed_vec[r.index()][self.fixed_vec_cursor[r.index()] as usize..];
-        let b = if fv.is_empty() { None } else { next_intersection(fv, &cur.ranges, start) };
+        let b = if fv.first().is_none_or(|x| x.from >= end) { None } else { next_intersection(fv, &cur.ranges, start) };
         match (a, b) {
             (Some(x), Some(y)) => Some(x.min(y)),
             (x, y) => x.or(y),
@@ -1690,6 +1709,10 @@ impl RegAllocator {
                     (it.reg, it.class)
                 };
                 if cur == NO_REG || class == RegClass::Vector {
+                    continue;
+                }
+                let v = self.intervals[id as usize].vreg as usize;
+                if !self.has_aff[v] && !self.in_class[v] && self.child_start[v + 1] - self.child_start[v] < 2 {
                     continue;
                 }
                 self.affinities(f, id, &mut aff);
