@@ -526,6 +526,9 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         }
     }
     remove_dead_functions(m);
+    if level >= OptLevel::O2 && m.decls.whole_program && std::env::var_os("FORGE_NO_IPCP").is_none() {
+        crate::ipcp::propagate_constant_args(m);
+    }
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
     // which settles the recursive families.

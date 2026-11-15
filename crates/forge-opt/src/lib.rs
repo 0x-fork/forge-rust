@@ -34,6 +34,7 @@ pub mod fnattr;
 pub mod fold;
 pub mod ifconv;
 pub mod inline;
+pub mod ipcp;
 pub mod instcombine;
 pub mod layout;
 pub mod licm;

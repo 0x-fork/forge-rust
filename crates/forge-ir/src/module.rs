@@ -139,6 +139,10 @@ pub struct ModuleDecls {
     /// The personality routine of functions with landing pads
     /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
+    /// The module is a whole program (the whole-program mode linked every
+    /// Rust crate into it): interprocedural passes that only pay off with
+    /// most functions local run.
+    pub whole_program: bool,
     func_names: FxHashMap<String, FuncId>,
     data_names: FxHashMap<String, DataId>,
 }

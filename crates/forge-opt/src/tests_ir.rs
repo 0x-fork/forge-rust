@@ -541,6 +541,51 @@ block3:
     let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(3), Val::i64(5), Val::i64(7)])]);
 }
 
+/// Every call of the local `@g` passes 3 for its first parameter: its
+/// compare gets the constant; `@h`'s second call passes another value.
+#[test]
+fn ipcp_propagates_a_constant_every_call_passes() {
+    let src = r#"
+func @g(i64, i64) -> i64 local {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 3
+  v3 = icmp eq v0, v2
+  brif v3, block1, block2
+block1:
+  return v1
+block2:
+  return v0
+}
+func @h(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp eq v0, v1
+  brif v2, block1, block2
+block1:
+  return v0
+block2:
+  return v1
+}
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = call @g(v1, v0)
+  v3 = call @g(v1, v2)
+  v4 = call @h(v1)
+  v5 = call @h(v0)
+  v6 = iadd v3, v4
+  v7 = iadd v6, v5
+  return v7
+}
+"#;
+    let mut m = parse(src);
+    assert_eq!(crate::ipcp::propagate_constant_args(&mut m), 1);
+    let g = text(&m, "g");
+    assert!(g.contains("icmp eq v4, v2") || !g.contains("icmp eq v0"), "{g}");
+    assert!(text(&m, "h").contains("icmp eq v0"));
+    let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(5)])]);
+}
+
 /// A vtable entry behind `Option<&dyn T>` (`readonly notrap` where it is
 /// read, after the test) stays in the loop: `None` passes a null vtable.
 /// The cli_errors corpus case crashed in url's `parse_query` with LTO.

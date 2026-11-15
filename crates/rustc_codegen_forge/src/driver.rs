@@ -362,6 +362,7 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
                     internalized += 1;
                 }
             }
+            m.decls.whole_program = true;
             module.module = m;
             module.opts.threads = 0;
             if crate::env_flag("FORGE_TIME") {
