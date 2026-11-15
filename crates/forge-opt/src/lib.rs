@@ -441,8 +441,6 @@ pub fn print_timings() {
 
 // ------------------------------------------------------------------ entry points
 
-/// Optimizes a whole module: interprocedural passes (inlining) plus the
-/// per-function pipeline on every defined function (in parallel).
 /// `level`, lowered to the function's own cap ([`Function::opt_cap`]).
 pub(crate) fn capped(level: OptLevel, f: &Function) -> OptLevel {
     let cap = match f.opt_cap {
@@ -454,11 +452,19 @@ pub(crate) fn capped(level: OptLevel, f: &Function) -> OptLevel {
     level.min(cap)
 }
 
+/// Optimizes a whole module: interprocedural passes (inlining) plus the
+/// per-function pipeline on every defined function (in parallel).
 pub fn optimize_module(module: &mut Module, level: OptLevel) {
+    optimize_module_hooked(module, level, None)
+}
+
+/// [`optimize_module`], with a look at the module between inlining and the
+/// late pipeline (see [`inline::optimize_module_hooked`]). Not called at O0.
+pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>) {
     if level == OptLevel::O0 {
         return;
     }
-    inline::optimize_module_with_inlining(module, level);
+    inline::optimize_module_hooked(module, level, after_inline);
     if options().time {
         print_timings();
     }

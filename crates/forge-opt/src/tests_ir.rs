@@ -6890,3 +6890,60 @@ block8(v7: i64):
     assert_eq!(count(&t, "call @log"), 1, "{t}");
     assert_eq!(count(&t, "iadd"), 2, "{t}");
 }
+
+/// A function of `2 * n` instructions that nothing folds.
+fn chain(name: &str, n: usize) -> String {
+    let mut s = format!("func @{name}(i64) -> i64 hidden {{\nblock0(v0: i64):\n  v1 = iadd v0, v0\n");
+    for k in 1..=n {
+        s += &format!("  v{} = imul v{}, v{}\n  v{} = iadd v{}, v0\n", 2 * k, 2 * k - 1, 2 * k - 1, 2 * k + 1, 2 * k);
+    }
+    s + &format!("  return v{}\n}}\n", 2 * n + 1)
+}
+
+/// The whole-program mode: a library writes its module between the two
+/// phases; in the executable, such a body takes the callee that became
+/// local with one call site, and no other (each crate judged its calls).
+#[test]
+fn a_pre_optimized_body_only_takes_its_new_single_callee() {
+    let between = |src: &str| {
+        let mut m = parse(src);
+        let mut text = String::new();
+        crate::optimize_module_hooked(&mut m, OptLevel::O2, Some(&mut |m: &Module| text = forge_ir::print::module_to_string(m)));
+        assert!(m.bodies.iter().flatten().all(|b| !b.pre_opt));
+        let back = parse(&text);
+        assert!(back.bodies.iter().flatten().all(|b| b.pre_opt), "{text}");
+        assert_eq!(forge_ir::print::module_to_string(&back), text);
+        back
+    };
+    let lib1 = format!(
+        "decl @shared(i64) -> i64 import\n{}func @api(i64) -> i64 hidden {{\nblock0(v0: i64):\n  v1 = call @single(v0)\n  v2 = call @shared(v1)\n  v3 = call @shared(v2)\n  return v3\n}}\n",
+        chain("single", 30)
+    );
+    let lib2 = chain("shared", 16);
+    let exe = "decl @api(i64) -> i64 import\nfunc @main(i64) -> i64 export {\nblock0(v0: i64):\n  v1 = call @api(v0)\n  return v1\n}\n";
+    let link = |parts: Vec<Module>| {
+        let mut m = forge_ir::merge_modules(parts);
+        for d in m.decls.funcs.iter_mut().filter(|d| d.name != "main") {
+            d.linkage = forge_ir::Linkage::Local;
+        }
+        m.decls.whole_program = true;
+        m
+    };
+    let orig = link(vec![parse(exe), parse(&lib1), parse(&lib2)]);
+    let run = |m: &Module| run_outcome(m, m.decls.func_by_name("main").unwrap(), &[Val::i64(3)], 1_000_000);
+    // Every body from scratch: `shared` is small enough for both calls.
+    let mut raw = orig.clone();
+    optimize_module(&mut raw, OptLevel::O2);
+    check_refines(&run(&orig), &run(&raw)).unwrap();
+    assert_not(&text(&raw, "main"), "call");
+    // The libraries' own work is kept.
+    let mut m = link(vec![parse(exe), between(&lib1), between(&lib2)]);
+    optimize_module(&mut m, OptLevel::O2);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    check_refines(&run(&orig), &run(&m)).unwrap();
+    let t = text(&m, "main");
+    assert_eq!(count(&t, "call @shared"), 2, "{t}");
+    assert_not(&t, "call @single");
+    assert_eq!(text(&m, "api"), "<removed>");
+    assert_eq!(text(&m, "single"), "<removed>");
+}

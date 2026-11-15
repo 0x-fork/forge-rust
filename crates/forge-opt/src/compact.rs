@@ -18,6 +18,8 @@ pub fn compact(f: &mut Function) {
     g.noalias_args = std::mem::take(&mut f.noalias_args);
     g.deref_args = std::mem::take(&mut f.deref_args);
     g.heap_promoted = f.heap_promoted;
+    g.opt_cap = f.opt_cap;
+    g.pre_opt = f.pre_opt;
     let nb = f.blocks.len();
     // The new function's tables are filled to known sizes: allocate once.
     let ninsts: usize = f.layout.iter().map(|&b| f.block_insts(b).len()).sum();

@@ -353,6 +353,15 @@ fn sccs(n: usize, succ: &[Vec<FuncId>]) -> Vec<u32> {
 }
 
 pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
+    optimize_module_hooked(m, level, None)
+}
+
+/// [`optimize_module_with_inlining`]; `after_inline` is given the module
+/// between the two phases: every body inlined into, through the early
+/// pipeline and marked [`Function::pre_opt`], the unreferenced local
+/// functions removed. That is what a library writes for the whole-program
+/// mode: the executable's optimizer does not redo that work.
+pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>) {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
     // Indirect calls of known functions become direct calls before the
@@ -484,8 +493,11 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") && crate::options().prints(&body.name) {
             eprintln!("; after inline\n{}", forge_ir::print::function_to_string(&body, Some(decls)));
         }
-        let _ = inlined;
-        run_passes(crate::pipeline_early(level), &mut body, &cx);
+        // A body its own crate already took this far (`pre_opt`) is
+        // unchanged unless something new was inlined into it.
+        if inlined || !body.pre_opt {
+            run_passes(crate::pipeline_early(level), &mut body, &cx);
+        }
         let t0 = crate::options().time.then(Instant::now);
         let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
         if let Some(t0) = t0 {
@@ -620,6 +632,15 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
         }
     }
     remove_dead_functions(m);
+    if let Some(hook) = after_inline {
+        for b in m.bodies.iter_mut().flatten() {
+            b.pre_opt = true;
+        }
+        hook(m);
+        for b in m.bodies.iter_mut().flatten() {
+            b.pre_opt = false;
+        }
+    }
     if level >= OptLevel::O2 && m.decls.whole_program && std::env::var_os("FORGE_NO_IPCP").is_none() {
         crate::ipcp::propagate_constant_args(m);
     }
@@ -1206,10 +1227,20 @@ fn inline_into(
     level: OptLevel,
 ) -> bool {
     // Quick exit: no call has an inlinable callee.
+    // A body optimized in its own crate (`pre_opt`): its calls were judged
+    // there, and the callees other crates define were judged against
+    // their own callers. Looked at again, each copy of a call that the
+    // crate's inliner made would take the callee (syn's code grew by a
+    // quarter with proc_macro2's functions). What only the whole program
+    // shows is a callee that became local with this one call site: it
+    // moves here.
+    let pre = f.pre_opt;
+    let judged = |g: FuncId| pre && !(decls.func(g).linkage == Linkage::Local && info.call_sites[g.index()] == 1 && !info.addr_taken.contains(g.index()));
     let any = direct_callees(f).any(|g| {
         info.scc[g.index()] != info.scc[fid.index()]
             && !info.head.contains(g.index())
             && done.get(g.index()).is_some_and(|d| d.get().is_some())
+            && !judged(g)
     });
     if !any {
         return false;
@@ -1281,6 +1312,9 @@ fn inline_into(
         let mut pick = None;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let InstData::Call { callee, args } = *f.inst(i) {
+                if judged(callee) {
+                    continue;
+                }
                 let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
                 let consts: SmallVec<[(usize, u128); 2]> =

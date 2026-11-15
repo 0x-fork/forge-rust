@@ -125,7 +125,17 @@ pub fn compile_module(module: ir::Module, opts: &CompileOptions) -> Result<Vec<u
     compile_module_with_stats(module, opts).map(|(o, _)| o)
 }
 
-pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) -> Result<(Vec<u8>, CompileStats), Error> {
+pub fn compile_module_with_stats(module: ir::Module, opts: &CompileOptions) -> Result<(Vec<u8>, CompileStats), Error> {
+    compile_module_hooked(module, opts, None)
+}
+
+/// [`compile_module_with_stats`]; `after_inline` sees the module between
+/// the optimizer's two phases (see `forge_opt::optimize_module_hooked`).
+pub fn compile_module_hooked(
+    mut module: ir::Module,
+    opts: &CompileOptions,
+    after_inline: Option<&mut dyn FnMut(&ir::Module)>,
+) -> Result<(Vec<u8>, CompileStats), Error> {
     let isa = lookup_isa(&opts.triple)?;
     // `FORGE_TIME=1`: the wall time of each phase, to stderr.
     let time = std::env::var_os("FORGE_TIME").is_some_and(|v| !v.is_empty() && v != "0");
@@ -141,7 +151,7 @@ pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) 
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
-    forge_opt::optimize_module(&mut module, opts.opt_level);
+    forge_opt::optimize_module_hooked(&mut module, opts.opt_level, after_inline);
     lap("optimize");
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(format!("after optimization: {e}")))?;

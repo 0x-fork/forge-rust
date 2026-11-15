@@ -84,6 +84,11 @@ pub struct Function {
     /// O3; 0: the module's). The whole-program mode keeps each crate's
     /// level (the Forge-built std is compiled at O2).
     pub opt_cap: u8,
+    /// The body went through inlining and the early pipeline in its own
+    /// crate, which wrote it for the whole-program mode. The executable's
+    /// optimizer only looks at what that crate could not see: the callees
+    /// that became local with one call site.
+    pub pre_opt: bool,
 }
 
 impl Function {

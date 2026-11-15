@@ -528,6 +528,11 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.opt_cap = p.int()? as u8;
             continue;
         }
+        if first == "pre_opt" && cur.is_none() {
+            f.pre_opt = true;
+            f.heap_promoted = p.int()? as u32;
+            continue;
+        }
         if matches!(first.as_str(), "ro_args" | "deref_args" | "noalias_args") && cur.is_none() {
             let mut l = Vec::new();
             while !p.at_eol() {

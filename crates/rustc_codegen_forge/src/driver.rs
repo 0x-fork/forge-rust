@@ -351,6 +351,12 @@ fn level_number(l: crate::backend::OptLevel) -> u8 {
     }
 }
 
+/// Whether a library's module is written for the whole-program mode before
+/// the optimizer runs (see `whole_program`).
+fn lto_raw(module: &ForgeModule) -> bool {
+    matches!(module.opts.opt_level, crate::backend::OptLevel::O0) || crate::env_flag("FORGE_LTO_RAW")
+}
+
 /// The whole-program step (see `crate::lto`) of a whole-crate module.
 fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
     use crate::backend::ir::Linkage;
@@ -365,10 +371,16 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
     let t0 = Instant::now();
     match &module.lto {
         crate::lto::Role::None => {}
+        // Written by `emit_module`, once the module went through inlining
+        // and the early pipeline; as it is here when the optimizer will not
+        // run, or (`FORGE_LTO_RAW=1`) to compare with the executable doing
+        // all of the work.
         crate::lto::Role::Write(path) => {
-            crate::lto::write(path, &module.module, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level))?;
-            if crate::env_flag("FORGE_TIME") {
-                eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t0.elapsed());
+            if lto_raw(module) {
+                crate::lto::write(path, &module.module, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level))?;
+                if crate::env_flag("FORGE_TIME") {
+                    eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t0.elapsed());
+                }
             }
         }
         crate::lto::Role::Link(paths) => {
@@ -489,10 +501,27 @@ fn emit_module(
     }
     let n_funcs = module.module.defined_funcs().count();
     let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
-    let bytes = prof
+    // A library's module for the whole-program mode: what the optimizer
+    // made of it before the late pipeline.
+    let mut written: Option<Result<(), String>> = None;
+    let mut write_lto = |m: &crate::backend::ir::Module| {
+        if let crate::lto::Role::Write(path) = &module.lto {
+            let t = Instant::now();
+            written = Some(crate::lto::write(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level)));
+            if crate::env_flag("FORGE_TIME") {
+                eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
+            }
+        }
+    };
+    let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> =
+        if module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module) { Some(&mut write_lto) } else { None };
+    let (bytes, _) = prof
         .generic_activity_with_arg("forge compile module", &*name)
-        .run(|| crate::backend::compile_module(module.module, &module.opts))
+        .run(|| crate::backend::compile_module_hooked(module.module, &module.opts, hook))
         .map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+    if let Some(w) = written {
+        w?;
+    }
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
     if crate::env_flag("FORGE_TIME") {

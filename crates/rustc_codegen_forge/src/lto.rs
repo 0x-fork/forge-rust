@@ -27,7 +27,7 @@ use rustc_structures::CrateType;
 
 use crate::backend::ir;
 
-const MAGIC: &str = "forge-lto 1";
+const MAGIC: &str = "forge-lto 2";
 
 /// What the whole-program mode asks of a module.
 #[derive(Clone, Debug, Default)]
