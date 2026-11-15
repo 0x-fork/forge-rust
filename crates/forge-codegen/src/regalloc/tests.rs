@@ -1121,3 +1121,71 @@ fn random_vector_programs() {
     // The generator must actually exercise 128-bit cycle breaking.
     assert!(vector_cycle_slots > 10, "only {vector_cycle_slots} programs broke a 128-bit cycle");
 }
+
+#[test]
+fn loop_counter_that_crosses_a_call_stays_in_one_register() {
+    // The counter i is passed around the loop as j = i op n, which lives
+    // across a call (a callee-saved register). i itself crosses no call and
+    // starts out where its initial constant is; but every turn moves j into
+    // it unless i takes j's register: the move then happens once, on the
+    // edge entering the loop.
+    //
+    // B0: n = 9; i0 = 0; jump B1(i0)
+    // B1(i): c = i op n; brif c, B2, B3
+    // B2: j = i op n; call; jump B1(j)
+    // B3: out n; ret
+    let mut f = RaFunc::default();
+    let v: Vec<VReg> = (0..5).map(|_| f.new_vreg(RegClass::Int)).collect();
+    let (n, i0, i, c, j) = (v[0], v[1], v[2], v[3], v[4]);
+    let mut insts: Vec<TI> = Vec::new();
+    let caller: PRegSet = PRegSet::EMPTY.with(PReg(0)).with(PReg(1)).with(PReg(2));
+    let mut emit = |f: &mut RaFunc, t: TI| {
+        let s = f.operands.len() as u32;
+        let mut clob = NO_CLOBBER;
+        match &t {
+            TI::Const(d, _) => f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def)),
+            TI::Op(d, a, b, _) => {
+                f.operands.push(Operand::new(Reg::vreg(*d), OperandKind::Def));
+                f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use));
+                f.operands.push(Operand::new(Reg::vreg(*b), OperandKind::Use));
+            }
+            TI::Out(a) | TI::CondBr(a) => f.operands.push(Operand::new(Reg::vreg(*a), OperandKind::Use)),
+            TI::Call => clob = f.add_clobber_set(caller),
+            _ => {}
+        }
+        f.add_inst(s, 0, clob);
+        insts.push(t);
+    };
+    f.begin_block();
+    for t in [TI::Const(n, 9), TI::Const(i0, 0), TI::Jump] {
+        emit(&mut f, t);
+    }
+    f.add_succ(1);
+    f.add_arg(i0);
+    f.begin_block();
+    f.add_param(i);
+    for t in [TI::Op(c, i, n, 2), TI::CondBr(c)] {
+        emit(&mut f, t);
+    }
+    f.add_succ(2);
+    f.add_succ(3);
+    f.begin_block();
+    for t in [TI::Op(j, i, n, 0), TI::Call, TI::Jump] {
+        emit(&mut f, t);
+    }
+    f.add_succ(1);
+    f.add_arg(j);
+    f.begin_block();
+    for t in [TI::Out(n), TI::Ret] {
+        emit(&mut f, t);
+    }
+    let prog = Prog { f, insts };
+    let mut ra = RegAllocator::new();
+    let mut o = RaOutput::default();
+    let e = env(5);
+    ra.run(&prog.f, &e, &mut o).unwrap();
+    let want = run_ref(&prog);
+    assert_eq!(run_alloc(&prog, &o, &e, 1), want);
+    let in_loop = o.edits.iter().filter(|m| m.gap >= 3 && matches!((m.from, m.to), (Loc::Reg(_), Loc::Reg(_)))).count();
+    assert_eq!(in_loop, 0, "{:?}\n{}", o.edits, ra.dump());
+}
