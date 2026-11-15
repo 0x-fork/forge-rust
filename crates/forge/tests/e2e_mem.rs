@@ -481,6 +481,307 @@ int main(void) {
     assert_eq!(out, want);
 }
 
+/// Jump tables hold byte entries when every target is within 1 KB after
+/// the table, signed halfwords within 128 KB, and words beyond.
+#[test]
+fn jump_table_entry_widths() {
+    require_cc!();
+    // Case 0 runs `n` calls, which sit between the table and later targets.
+    let func = |name: &str, n: usize| {
+        let mut ir = format!(
+            "func @{name}(i64, i64) -> i64 export {{\nblock0(sel: i64, x: i64):\n  switch sel, block9 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]\nblock1:\n  a0 = call @c_bump(x)\n"
+        );
+        for k in 1..n {
+            ir += &format!("  a{k} = call @c_bump(a{})\n", k - 1);
+        }
+        ir += &format!("  return a{}\n", n - 1);
+        for k in 2..=5 {
+            ir += &format!("block{k}:\n  k{k} = iconst.i64 {}\n  r{k} = iadd x, k{k}\n  return r{k}\n", k * 100);
+        }
+        ir += "block9:\n  d = iconst.i64 -1\n  return d\n}\n";
+        ir
+    };
+    let sizes = [("jt_byte", 3, "ldrb\tw17, [x16"), ("jt_half", 400, "ldrsh\tx17, [x16"), ("jt_word", 40000, "ldrsw\tx17, [x16")];
+    let mut ir = String::from("decl @c_bump(i64) -> i64 import\n");
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\nint64_t c_bump(int64_t x) { return x + 1; }\n");
+    let mut body = String::new();
+    let mut want = String::new();
+    for (name, n, _) in sizes {
+        ir += &func(name, n);
+        c += &format!("int64_t {name}(int64_t, int64_t);\n");
+        body += &format!("  for (int64_t s = -1; s < 7; s++) printf(\"%lld \", {name}(s, 7));\n  printf(\"\\n\");\n");
+        want += &format!("-1 {} 207 307 407 507 -1 -1 \n", 7 + n);
+    }
+    c += &format!("int main(void) {{\n{body}  return 0;\n}}\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("jtwidth", &ir, &c, opt), want, "{opt:?}");
+    }
+    for (name, n, load) in sizes {
+        let dis = common::disasm_ir(&format!("decl @c_bump(i64) -> i64 import\n{}", func(name, n)));
+        if !dis.is_empty() {
+            assert!(dis.contains(load), "{name}: expected `{load}` in the table jump");
+        }
+    }
+}
+
+/// The zero case of a compare tree is a `cbz`, not a compare and a branch.
+#[test]
+fn switch_tree_zero_case_is_cbz() {
+    let ir = r#"
+func @tree(i64) -> i64 export {
+block0(v0: i64):
+  switch v0, block3 [0: block1, 100: block2]
+block1:
+  v1 = iconst.i64 10
+  return v1
+block2:
+  v2 = iconst.i64 20
+  return v2
+block3:
+  v3 = iconst.i64 30
+  return v3
+}
+"#;
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(dis.contains("cbz\tx0") && !dis.contains("#0x0"), "case 0 should be a cbz:\n{dis}");
+    }
+}
+
+/// In a frame larger than the reach of `ldp`/`stp` from sp, the slots
+/// accessed in pairs lie in the windows above sp and below x29, and the
+/// address of a slot far from sp comes from x29.
+#[test]
+fn large_frame_pairs_and_addresses() {
+    require_cc!();
+    let ir = r#"
+decl @c_fill(i64) -> i64 import
+func @bigframe(i64, i64) -> i64 export {
+  ss0 = slot 1024 align 8
+  ss1 = slot 528 align 8
+  ss2 = slot 8192 align 8
+  ss3 = slot 16 align 8
+  ss4 = slot 64 align 8
+  ss5 = slot 528 align 8
+block0(a: i64, b: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  p2 = stack_addr ss2
+  p3 = stack_addr ss3
+  p4 = stack_addr ss4
+  p5 = stack_addr ss5
+  store a, p1
+  store b, p1+8
+  store b, p3
+  store a, p3+8
+  store a, p5+64
+  store b, p5+72
+  r0 = call @c_fill(p0)
+  r2 = call @c_fill(p2)
+  r4 = call @c_fill(p4)
+  x = load.i64 p1
+  y = load.i64 p1+8
+  z = load.i64 p3
+  w = load.i64 p3+8
+  k2 = iconst.i64 2
+  k4 = iconst.i64 4
+  k8 = iconst.i64 8
+  y2 = imul y, k2
+  z4 = imul z, k4
+  w8 = imul w, k8
+  s0 = iadd x, y2
+  s1 = iadd s0, z4
+  s2 = iadd s1, w8
+  s3 = iadd s2, r0
+  s4 = iadd s3, r2
+  s5 = iadd s4, r4
+  u = load.i64 p5+64
+  t = load.i64 p5+72
+  k16 = iconst.i64 16
+  k32 = iconst.i64 32
+  u16 = imul u, k16
+  t32 = imul t, k32
+  s6 = iadd s5, u16
+  s7 = iadd s6, t32
+  return s7
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+int64_t bigframe(int64_t, int64_t);
+int64_t c_fill(int64_t p) { memset((void *)p, 0x55, 64); return ((unsigned char *)p)[63] == 0x55; }
+int main(void) { printf("%lld\n", bigframe(3, 5)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("bigframe", ir, c, opt), "268\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        // (`str xzr, [sp]` probes the pages of the frame.)
+        let singles = dis.lines().filter(|l| (l.contains("str\tx") || l.contains("ldr\tx")) && l.contains("[sp") && !l.contains("xzr")).count();
+        assert_eq!(singles, 0, "slot accesses should all be pairs:\n{dis}");
+        assert!(dis.contains(", [x29, #-"), "a pair below x29:\n{dis}");
+        assert!(dis.contains(", x29, #"), "a slot address from x29:\n{dis}");
+    }
+}
+
+/// Two blocks that jump to the same block and end with the same machine
+/// instruction keep one copy of it: the block that falls through.
+#[test]
+fn jump_tails_share_the_fallthrough_copy() {
+    require_cc!();
+    let ir = r#"
+decl @c_side(i64) -> i64 import
+func @xjump(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(a: i64, n: i64):
+  p = stack_addr ss0
+  brif a, block1, block2
+block1:
+  r1 = call @c_side(a)
+  store r1, p
+  jump block3
+block2:
+  r2 = call @c_side(n)
+  store r2, p
+  jump block3
+block3:
+  v = load.i64 p
+  k = iconst.i64 1
+  r = iadd v, k
+  return r
+}
+func @xloop(i64, i64) -> i64 export {
+block0(n: i64, m: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block5
+block2:
+  o = iconst.i64 1
+  b = band i, o
+  brif b, block3, block4
+block3:
+  t3 = iadd acc, m
+  i3 = iadd i, o
+  jump block1(i3, t3)
+block4:
+  t4 = isub acc, i
+  i4 = iadd i, o
+  jump block1(i4, t4)
+block5:
+  return acc
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t xjump(int64_t, int64_t); int64_t xloop(int64_t, int64_t);
+int64_t c_side(int64_t x) { return x * 3 + 1; }
+int main(void) { printf("%lld %lld %lld %lld\n", xjump(5, 7), xjump(0, 7), xloop(10, 100), xloop(0, 5)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("xjump", ir, c, opt), "17 23 480 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        let end = dis.find("xloop>:").unwrap();
+        assert_eq!(dis[..end].matches("str\tx0, [sp").count(), 1, "one store for both arms:\n{dis}");
+    }
+}
+
+/// `fetch_sub` and `fetch_and` of a constant add the negated constant
+/// and clear the inverted one: no `neg` / `mvn` at run time.
+#[test]
+fn atomic_sub_and_of_constants() {
+    require_cc!();
+    let ir = r#"
+func @dec(i64) -> i64 export {
+block0(p: i64):
+  k = iconst.i64 1
+  o = atomic_rmw.i64 sub seqcst p, k
+  return o
+}
+func @mask8(i64) -> i64 export {
+block0(p: i64):
+  k = iconst.i8 15
+  o = atomic_rmw.i8 and seqcst p, k
+  r = uext.i64 o
+  return r
+}
+func @dec32(i64) -> i64 export {
+block0(p: i64):
+  k = iconst.i32 3
+  o = atomic_rmw.i32 sub seqcst p, k
+  r = uext.i64 o
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t dec(int64_t *); int64_t mask8(uint8_t *); int64_t dec32(uint32_t *);
+int main(void) {
+  int64_t x = 10; uint8_t b = 0xab; uint32_t w = 2;
+  int64_t a = dec(&x), m = mask8(&b), d = dec32(&w);
+  printf("%lld %lld %lld %u %lld %u\n", a, x, m, b, d, w);
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("atomk", ir, c, opt), "10 9 171 11 2 4294967295\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    assert!(!dis.contains("neg\t") && !dis.contains("mvn\t"), "constants are negated at compile time:\n{dis}");
+}
+
+/// A conditional branch over a `b` to the instruction right after it
+/// (the block that stood between them, a second trap block, is not
+/// emitted) is the opposite branch to where the `b` goes.
+#[test]
+fn branch_over_a_jump_is_the_opposite_branch() {
+    require_cc!();
+    let ir = r#"
+func @inv(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64):
+  brif b, block1, block5
+block5:
+  trap 1
+block1:
+  brif c, block6, block7
+block6:
+  brif a, block3, block4
+block2:
+  trap 1
+block3:
+  v1 = iconst.i64 10
+  return v1
+block4:
+  v2 = iconst.i64 20
+  return v2
+block7:
+  brif a, block2, block4
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t inv(int64_t, int64_t, int64_t);
+int main(void) { printf("%lld %lld %lld\n", inv(1, 1, 1), inv(0, 1, 1), inv(0, 1, 0)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("brinv", ir, c, opt), "10 20 20\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("brk").count(), 1, "one trap:\n{dis}");
+        assert!(dis.matches("\tb\t").count() <= 1, "no branch over a jump:\n{dis}");
+    }
+}
+
 #[test]
 fn atomics() {
     require_cc!();

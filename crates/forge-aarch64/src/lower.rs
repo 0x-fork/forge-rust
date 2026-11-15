@@ -713,8 +713,57 @@ impl<'a> Lower<'a> {
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     ty.bits() <= 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some())
                 }
+                // A logical shift right by a constant is `ubfx w` (`lsr w`),
+                // by a register `lsr w` for 32 bits.
+                InstData::Binary { op: BinaryOp::Ushr, args } => match self.iconst(args[1]) {
+                    Some(k) => ty.bits() <= 32 && k & (ty.bits() as u64 - 1) != 0,
+                    None => ty.bits() == 32,
+                },
+                // 32-bit arithmetic is a `w` instruction, which clears the
+                // upper half of its register.
+                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor, .. } => {
+                    ty.bits() == 32
+                }
                 _ => false,
             },
+            _ => false,
+        }
+    }
+
+    /// The low 32 bits of `v`'s register hold `v` zero-extended (the upper
+    /// 32 may not): also a narrow value the calling convention extends, the
+    /// single result of a call or a parameter marked `zext` (Rust's `bool`),
+    /// and the `and`, `or`, `xor` of two such values (`!a`, `a | b` on
+    /// `bool`s: a `w` instruction on registers whose bits 8..32 are clear).
+    fn known_zext32(&self, v: Value) -> bool {
+        self.known_zext32_at(v, 3)
+    }
+
+    fn known_zext32_at(&self, v: Value, depth: u32) -> bool {
+        if self.known_zext(v) {
+            return true;
+        }
+        let f = self.f;
+        let v = f.resolve(v);
+        let sig_ext = |sig: &forge_ir::Signature| sig.returns.len() == 1 && sig.returns[0].ext == ArgExt::Zext;
+        match f.value_def(v) {
+            ValueDef::Result(i, 0) => match *f.inst(i) {
+                InstData::Call { callee, .. } => f.num_results(i) == 1 && sig_ext(&self.decls.func(callee).sig),
+                InstData::CallIndirect { sig, .. } => f.num_results(i) == 1 && sig_ext(&f.sigs[sig.index()]),
+                // (Neither operand is a `bnot` or a shift, the forms
+                // `lower_logic` folds into `orn`/`eon` or a shifted operand.)
+                InstData::Binary { op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor, args: [x, y] } => {
+                    depth > 0 && self.known_zext32_at(x, depth - 1) && self.known_zext32_at(y, depth - 1)
+                }
+                _ => false,
+            },
+            ValueDef::Param(b, k) => {
+                let k = k as usize;
+                Some(b) == f.entry_block()
+                    && f.sig.params.len() == f.block_params(b).len()
+                    && f.sig.params[k].ext == ArgExt::Zext
+                    && f.sig.params[k].ty == self.ty(v)
+            }
             _ => false,
         }
     }
@@ -722,7 +771,7 @@ impl<'a> Lower<'a> {
     /// `v` (an int of <= 32 bits) extended to 32 bits in a register.
     fn ext32(&mut self, v: Value, signed: bool) -> Reg {
         let ty = self.ty(v);
-        if ty.bits() >= 32 || (!signed && self.known_zext(v)) {
+        if ty.bits() >= 32 || (!signed && self.known_zext32(v)) {
             return self.reg(v);
         }
         if let Some(c) = self.iconst(v) {
@@ -1222,7 +1271,7 @@ impl<'a> Lower<'a> {
         match ty.bits() {
             64 => CondBrKind::NotZero(self.reg(v), Size::X),
             32 => CondBrKind::NotZero(self.reg(v), Size::W),
-            _ if self.known_zext(v) => CondBrKind::NotZero(self.reg(v), Size::W),
+            _ if self.known_zext32(v) => CondBrKind::NotZero(self.reg(v), Size::W),
             bits => {
                 let r = self.reg(v);
                 let mask = logical_imm((1u64 << bits) - 1, 32).unwrap();
@@ -1239,6 +1288,13 @@ impl<'a> Lower<'a> {
         if self.iconst(a).is_some() && self.iconst(b).is_none() {
             std::mem::swap(&mut a, &mut b);
             cc = cc.swap();
+        }
+        // Above the largest signed value (the overflow check of a reference
+        // count, `n > isize::MAX`): the sign bit is set.
+        if bits >= 32 && matches!(cc, IntCC::Ugt | IntCC::Ule) && self.iconst(b) == Some((1u64 << (bits - 1)) - 1) {
+            self.consume(b);
+            let r = self.reg(a);
+            return CondBrKind::TestBit(r, (bits - 1) as u8, cc == IntCC::Ugt);
         }
         if let Some(0) = self.iconst(b) {
             if bits >= 32 {
@@ -1288,7 +1344,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 self.consume(b);
-                if self.known_zext(a) {
+                if self.known_zext32(a) {
                     let r = self.reg(a);
                     return if cc == IntCC::Eq { CondBrKind::Zero(r, Size::W) } else { CondBrKind::NotZero(r, Size::W) };
                 }
@@ -1314,6 +1370,13 @@ impl<'a> Lower<'a> {
         let signed = cc.is_signed();
         if bits >= 32 {
             let sz = size_of(ty);
+            // Above the largest signed value: negative.
+            if matches!(cc, IntCC::Ugt | IntCC::Ule) && self.iconst(b) == Some((1u64 << (bits - 1)) - 1) {
+                self.consume(b);
+                let rn = self.reg(a);
+                self.emit(MInst::AluRRImm12 { op: AluOp::Subs, sz, rd: zr(), rn, imm: 0, lsl12: false });
+                return if cc == IntCC::Ugt { Cond::Lt } else { Cond::Ge };
+            }
             let rn = self.reg(a);
             if let Some(c) = self.iconst(b) {
                 let cv = if bits == 32 { (c as u32 as i32) as i64 } else { c as i64 };
@@ -1342,8 +1405,26 @@ impl<'a> Lower<'a> {
             return int_cond(cc);
         }
         // Narrow: extend the first operand, use an extended-register or
-        // immediate compare for the second.
-        let ra = self.ext32(a, signed);
+        // immediate compare for the second. A signed compare of a byte or
+        // halfword just loaded loads it sign-extended (ldrsb / ldrsh). (The
+        // compare may itself be emitted later, at the branch that uses it:
+        // nothing may write memory from the load to the end of the block.)
+        let ra = if self.is_range_check(cc, a, b) {
+            self.reg(a)
+        } else if signed
+            && let Some(u) = user
+            && let Some(d) = self.fusable(a, u)
+            && let InstData::Load { ty: lty @ (Type::I8 | Type::I16), addr, offset, .. } = *self.f.inst(d)
+            && self.f.block_insts(Block::new(self.cur_block as usize)).last().is_some_and(|&t| self.c.inst_color[t.index()] == self.c.inst_color[d.index()])
+        {
+            self.fuse(d);
+            let mem = self.amode(addr, offset as i64, lty.bytes(), d);
+            let rd = self.new_int();
+            self.emit(MInst::Load { op: if lty == Type::I8 { LoadOp::S8W } else { LoadOp::S16W }, rd, mem });
+            rd
+        } else {
+            self.ext32(a, signed)
+        };
         if let Some(c) = self.iconst(b) {
             let cv = if signed { sext_bits(c, bits) } else { c as i64 };
             if let Some((imm, lsl12)) = imm12(cv as u64) {
@@ -1366,6 +1447,41 @@ impl<'a> Lower<'a> {
         };
         self.emit(MInst::AluRRRExt { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: ra, rm: rb, ext, amt: 0 });
         int_cond(cc)
+    }
+
+    /// `(x - m) cc k` on bytes or halfwords, the test of `m <= x < m + K`:
+    /// when `x` is zero-extended in its register and the range does not
+    /// wrap (`m + K <= 2^bits`), the 32-bit difference `sub w, w, #m`
+    /// leaves compares below `K` like the narrow one does (it is huge where
+    /// the narrow one wraps to `2^bits - m` or more), so it needs no
+    /// extension.
+    fn is_range_check(&self, cc: IntCC, a: Value, b: Value) -> bool {
+        let f = self.f;
+        let bits = self.ty(a).bits();
+        let Some(k) = self.iconst(b) else { return false };
+        let bound = match cc {
+            IntCC::Ult | IntCC::Uge => k,
+            IntCC::Ule | IntCC::Ugt => k + 1,
+            _ => return false,
+        };
+        let ValueDef::Result(d, 0) = f.value_def(f.resolve(a)) else { return false };
+        // As `lower_addsub` reads them: `x - m` is a sub of a positive or an
+        // add of a negative constant.
+        let (x, m) = match *f.inst(d) {
+            InstData::Binary { op: BinaryOp::Isub, args: [x, c] } => match self.iconst(c) {
+                Some(c) if sext_bits(c, bits) > 0 => (x, sext_bits(c, bits) as u64),
+                _ => return false,
+            },
+            InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } => {
+                let (x, c) = if self.iconst(p).is_some() && self.iconst(q).is_none() { (q, p) } else { (p, q) };
+                match self.iconst(c) {
+                    Some(c) if sext_bits(c, bits) < 0 => (x, sext_bits(c, bits).unsigned_abs()),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        bits < 32 && m < 4096 && m + bound <= 1 << bits && self.known_zext32(x)
     }
 
     fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Cond {
@@ -1450,13 +1566,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let _ = inst;
-        let sel = self.ext64(arg, false);
         let n = cases.len() as u64;
         let min = cases[0].0;
         let max = cases[cases.len() - 1].0;
         let range = max.wrapping_sub(min).wrapping_add(1);
         if n >= 4 && range != 0 && range <= 3 * n && range <= 1 << 16 {
             // Dense: bounds check + jump table.
+            let sel = self.ext64(arg, false);
             let idx = if min == 0 {
                 sel
             } else {
@@ -1494,8 +1610,15 @@ impl<'a> Lower<'a> {
             // created? Order does not matter for correctness.
             self.push_aux(jt_id, (0, 0));
             self.c.cur = main_cur;
+        } else if self.ty(arg).bits() <= 32 && cases.iter().all(|c| c.0 <= u32::MAX as u64) {
+            // The tests of a selector of at most 32 bits are `w` compares:
+            // it only has to be extended to 32 bits, which a 32-bit value
+            // and a narrow one the calling convention extends already are.
+            let sel = self.ext32(arg, false);
+            self.switch_tree(sel, Size::W, &cases, default);
         } else {
-            self.switch_tree(sel, &cases, default);
+            let sel = self.ext64(arg, false);
+            self.switch_tree(sel, Size::X, &cases, default);
         }
         self.c.cases = cases;
         Ok(())
@@ -1512,7 +1635,7 @@ impl<'a> Lower<'a> {
 
     /// Emits a binary/linear compare tree for `cases`; the first test goes
     /// into the current (main) block, the others into auxiliary blocks.
-    fn switch_tree(&mut self, sel: Reg, cases: &[(u64, BlockCall)], default: BlockCall) {
+    fn switch_tree(&mut self, sel: Reg, sz: Size, cases: &[(u64, BlockCall)], default: BlockCall) {
         let mut nodes: Vec<(u32, u64, Cond, u32, u32)> = Vec::new();
         // With more than one leaf chain, several blocks fall back to default.
         let force = cases.len() > 3;
@@ -1520,16 +1643,26 @@ impl<'a> Lower<'a> {
         self.tree_nodes(cases, default, force, NONE, &mut nodes, &mut ndef);
         for (id, val, cond, t, e) in nodes {
             if id == NONE {
-                self.cmp_imm(sel, val, Size::X);
-                self.emit(MInst::CondBr { kind: CondBrKind::Cond(cond), taken: t, not_taken: e });
+                let kind = self.switch_test(sel, sz, val, cond);
+                self.emit(MInst::CondBr { kind, taken: t, not_taken: e });
             } else {
                 let saved = std::mem::take(&mut self.c.cur);
-                self.cmp_imm(sel, val, Size::X);
-                self.emit(MInst::CondBr { kind: CondBrKind::Cond(cond), taken: t, not_taken: e });
+                let kind = self.switch_test(sel, sz, val, cond);
+                self.emit(MInst::CondBr { kind, taken: t, not_taken: e });
                 self.push_aux(id, (0, 0));
                 self.c.cur = saved;
             }
         }
+    }
+
+    /// The test `sel cond val` of a switch tree node: `cbz` for case 0,
+    /// else a compare and the condition.
+    fn switch_test(&mut self, sel: Reg, sz: Size, val: u64, cond: Cond) -> CondBrKind {
+        if val == 0 && cond == Cond::Eq {
+            return CondBrKind::Zero(sel, sz);
+        }
+        self.cmp_imm(sel, val, sz);
+        CondBrKind::Cond(cond)
     }
 
     fn tree_nodes(

@@ -973,6 +973,140 @@ block4(v3: i64):
     assert_not(&t, "brif");
 }
 
+/// A test duplicated into a predecessor that passes a constant compares
+/// two constants (through the `trunc` of the test): the branch is a jump.
+#[test]
+fn cfg_simplify_folds_a_compare_of_constants() {
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 4294967295
+  v2 = trunc.i32 v1
+  v3 = iconst.i32 4294967295
+  v4 = icmp ne v2, v3
+  brif v4, block1, block2
+block1:
+  v5 = iconst.i64 9
+  v6 = imul v0, v5
+  return v6
+block2:
+  v7 = iconst.i64 3
+  v8 = iconst.i64 5
+  v9 = icmp ult v7, v8
+  brif v9, block3, block1
+block3:
+  v10 = iconst.i64 1
+  v11 = iadd v0, v10
+  return v11
+}
+"#;
+    let m = passes(src, &["cfg_simplify", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "brif");
+    assert_not(&t, "imul");
+    assert_has(&t, "iadd");
+    check_runs(src, &m, &[("f", vec![Val::i64(41)])]);
+}
+
+/// `match a.cmp(&b)` left as a switch of fewer than four cases: its
+/// branches compare `a` and `b`, not the three-way value.
+#[test]
+fn switch_on_a_three_way_comparison_compares_the_operands() {
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp ugt v0, v1
+  v3 = icmp ult v0, v1
+  v4 = isub v2, v3
+  switch v4, block3 [1: block1, 255: block2]
+block1:
+  v5 = iconst.i64 10
+  return v5
+block2:
+  v6 = iconst.i64 20
+  return v6
+block3:
+  v7 = iconst.i64 30
+  return v7
+}
+"#;
+    let m = passes(src, &["switch_branches", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "switch");
+    assert_not(&t, "isub");
+    assert_has(&t, "icmp ugt v0, v1");
+    assert_has(&t, "icmp ult v0, v1");
+    check_runs(src, &m, &[("f", vec![Val::i64(3), Val::i64(2)]), ("f", vec![Val::i64(2), Val::i64(3)]), ("f", vec![Val::i64(2), Val::i64(2)])]);
+}
+
+/// `a.partial_cmp(&b) == Some(Less)` on pairs, after inlining: the tests
+/// of the `Option<Ordering>` are in a block whose parameter only receives
+/// three-way comparisons (never `None`'s tag, 254), with the constants on
+/// the left as the passes after the last `instcombine` leave them.
+#[test]
+fn tests_of_an_ordering_parameter_fold() {
+    let src = r#"
+func @lt(i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = icmp ugt v0, v1
+  v5 = icmp ult v0, v1
+  v6 = isub v4, v5
+  v7 = icmp ne v0, v1
+  brif v7, block2(v6), block1
+block1:
+  v8 = icmp ugt v2, v3
+  v9 = icmp ult v2, v3
+  v10 = isub v8, v9
+  jump block2(v10)
+block2(v11: i8):
+  v12 = iconst.i8 254
+  v13 = icmp ne v12, v11
+  brif v13, block3, block4
+block3:
+  v14 = iconst.i8 0
+  v15 = icmp sgt v14, v11
+  v16 = uext.i64 v15
+  return v16
+block4:
+  v17 = iconst.i64 7
+  return v17
+}
+func @sel(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp sgt v0, v1
+  v3 = icmp slt v0, v1
+  v4 = isub v2, v3
+  v5 = iconst.i8 254
+  v6 = icmp ne v5, v4
+  v7 = iconst.i8 0
+  v8 = icmp sgt v7, v4
+  v9 = select v6, v8, v7
+  v10 = uext.i64 v9
+  return v10
+}
+"#;
+    let m = passes(src, &["switch_branches", "dce"]);
+    let t = text(&m, "lt");
+    assert_not(&t, "254");
+    assert_not(&t, "block4");
+    let t = text(&m, "sel");
+    assert_not(&t, "select");
+    assert_not(&t, "isub");
+    assert_has(&t, "icmp slt v0, v1");
+    let i = Val::i64;
+    let runs: Vec<(&str, Vec<Val>)> = vec![
+        ("lt", vec![i(1), i(2), i(5), i(5)]),
+        ("lt", vec![i(2), i(1), i(0), i(9)]),
+        ("lt", vec![i(3), i(3), i(1), i(2)]),
+        ("lt", vec![i(3), i(3), i(2), i(1)]),
+        ("lt", vec![i(3), i(3), i(2), i(2)]),
+        ("sel", vec![i(-1), i(2)]),
+        ("sel", vec![i(2), i(-1)]),
+        ("sel", vec![i(2), i(2)]),
+    ];
+    check_runs(src, &m, &runs);
+}
+
 #[test]
 fn dce_removes_dead_loop_carried_values() {
     let src = r#"

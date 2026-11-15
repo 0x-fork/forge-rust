@@ -445,3 +445,347 @@ int main(void) {
         assert!(!body(f).contains("\tb\t"), "{f} must keep a normal call:\n{}", body(f));
     }
 }
+
+/// Values whose register already holds them zero-extended are not
+/// extended again: a 32-bit sum or difference (a `w` instruction clears
+/// the upper half), and a narrow call result or parameter marked `zext`
+/// (extended to 32 bits by the callee or the caller).
+#[test]
+fn known_zero_extensions() {
+    require_cc!();
+    let ir = r#"
+decl @c_flag(i64) -> i8 zext import
+func @zx_sub(i32, i32) -> i64 export {
+block0(a: i32, b: i32):
+  d = isub a, b
+  e = uext.i64 d
+  k = iconst.i64 1
+  r = iadd e, k
+  return r
+}
+func @zx_call(i64) -> i64 export {
+block0(x: i64):
+  f = call @c_flag(x)
+  brif f, block1, block2
+block1:
+  v1 = iconst.i64 10
+  return v1
+block2:
+  v2 = iconst.i64 20
+  return v2
+}
+func @zx_param(i8 zext, i64) -> i64 export {
+block0(f: i8, x: i64):
+  z = iconst.i8 0
+  c = icmp eq f, z
+  brif c, block1, block2
+block1:
+  return x
+block2:
+  k = iconst.i64 7
+  r = iadd x, k
+  return r
+}
+func @zx_not_or(i8 zext, i8 zext, i64) -> i64 export {
+block0(a: i8, b: i8, x: i64):
+  o = iconst.i8 1
+  na = bxor a, o
+  e = bor na, b
+  brif e, block1, block2
+block1:
+  return x
+block2:
+  k = iconst.i64 7
+  r = iadd x, k
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t zx_sub(int32_t, int32_t); int64_t zx_call(int64_t); int64_t zx_param(uint8_t, int64_t);
+int64_t zx_not_or(uint8_t, uint8_t, int64_t);
+uint8_t c_flag(int64_t x) { return x > 5; }
+int main(void) {
+  printf("%lld %lld %lld %lld %lld %lld", zx_sub(1, 2), zx_sub(7, 2), zx_call(9), zx_call(1), zx_param(0, 100), zx_param(1, 100));
+  printf(" %lld %lld %lld %lld\n", zx_not_or(0, 0, 100), zx_not_or(1, 0, 100), zx_not_or(1, 1, 100), zx_not_or(0, 1, 100));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("zext", ir, c, opt), "4294967296 6 10 20 100 107 100 107 100 100\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    for bad in ["tst\t", "uxtb", "uxtw", "mov\tw", "and\tw"] {
+        assert!(!dis.contains(bad), "`{bad}`: an extension of a value already extended:\n{dis}");
+    }
+}
+
+/// A signed compare of a byte or halfword just loaded loads it
+/// sign-extended (`ldrsb`/`ldrsh`), unless memory is written in between.
+#[test]
+fn signed_compare_of_a_loaded_byte() {
+    require_cc!();
+    let ir = r#"
+func @cont_byte(i64) -> i64 export {
+block0(p: i64):
+  b = load.i8 p
+  k = iconst.i8 192
+  c = icmp slt b, k
+  brif c, block1, block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2:
+  v2 = iconst.i64 2
+  return v2
+}
+func @neg_half(i64) -> i64 export {
+block0(p: i64):
+  h = load.i16 p+2
+  k = iconst.i16 65236
+  c = icmp sge h, k
+  brif c, block1, block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2:
+  v2 = iconst.i64 2
+  return v2
+}
+func @stored_between(i64) -> i64 export {
+block0(p: i64):
+  b = load.i8 p
+  z = iconst.i8 0
+  k = iconst.i8 192
+  c = icmp slt b, k
+  store z, p
+  brif c, block1, block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2:
+  v2 = iconst.i64 2
+  return v2
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t cont_byte(int8_t *); int64_t neg_half(int16_t *); int64_t stored_between(int8_t *);
+int main(void) {
+  int8_t b[] = { -100, 5, -64, -65, 127 };
+  for (int i = 0; i < 5; i++) printf("%lld ", cont_byte(&b[i]));
+  int16_t h[] = { 0, -300, 0, -301, 0, 7 };
+  for (int i = 0; i < 6; i += 2) printf("%lld ", neg_half(&h[i]));
+  int8_t s[] = { -100, 5 };
+  printf("%lld %lld %d %d\n", stored_between(&s[0]), stored_between(&s[1]), s[0], s[1]);
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("ldrsb", ir, c, opt), "1 2 2 1 2 1 2 1 1 2 0 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(dis.contains("ldrsb\t") && dis.contains("ldrsh\t"), "sign-extending loads:\n{dis}");
+        assert_eq!(dis.matches("sxtb").count(), 1, "only the load before the store is extended apart:\n{dis}");
+    }
+}
+
+/// Narrow values that need no extension before a compare: the difference
+/// of a range check that does not wrap, a shift right by a constant, and
+/// the selector of a compare tree (tested with `w` compares) that the
+/// calling convention extends.
+#[test]
+fn narrow_compares_without_extension() {
+    require_cc!();
+    let two = "block1:\n  v1 = iconst.i64 1\n  return v1\nblock2:\n  v2 = iconst.i64 0\n  return v2\n}\n";
+    let ir = format!(
+        r#"
+decl @c_kind(i64) -> i8 zext import
+func @is_digit(i64) -> i64 export {{
+block0(p: i64):
+  b = load.i8 p
+  k48 = iconst.i8 48
+  d = isub b, k48
+  k10 = iconst.i8 10
+  c = icmp ult d, k10
+  brif c, block1, block2
+{two}
+func @not_upper(i64) -> i64 export {{
+block0(p: i64):
+  b = load.i8 p
+  km = iconst.i8 191
+  d = iadd b, km
+  k25 = iconst.i8 25
+  c = icmp ugt d, k25
+  brif c, block1, block2
+{two}
+func @hi_nibble(i64) -> i64 export {{
+block0(p: i64):
+  b = load.i8 p
+  k4 = iconst.i8 4
+  h = ushr b, k4
+  k3 = iconst.i8 3
+  c = icmp eq h, k3
+  brif c, block1, block2
+{two}
+func @sw_call(i64) -> i64 export {{
+block0(x: i64):
+  k = call @c_kind(x)
+  switch k, block3 [0: block1, 7: block2]
+block1:
+  v1 = iconst.i64 10
+  return v1
+block2:
+  v2 = iconst.i64 20
+  return v2
+block3:
+  v3 = iconst.i64 30
+  return v3
+}}
+func @sw_word(i32) -> i64 export {{
+block0(x: i32):
+  switch x, block3 [0: block1, 4294967295: block2]
+block1:
+  v1 = iconst.i64 10
+  return v1
+block2:
+  v2 = iconst.i64 20
+  return v2
+block3:
+  v3 = iconst.i64 30
+  return v3
+}}
+"#
+    );
+    // A range that wraps around 2^8 keeps its extension.
+    let wrap = format!(
+        "func @wrap_range(i64) -> i64 export {{\nblock0(p: i64):\n  b = load.i8 p\n  k250 = iconst.i8 250\n  d = isub b, k250\n  k10 = iconst.i8 10\n  c = icmp ult d, k10\n  brif c, block1, block2\n{two}"
+    );
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t is_digit(uint8_t *); int64_t not_upper(uint8_t *); int64_t hi_nibble(uint8_t *); int64_t wrap_range(uint8_t *);
+int64_t sw_call(int64_t); int64_t sw_word(int64_t);
+uint8_t c_kind(int64_t x) { return (uint8_t)x; }
+int main(void) {
+  uint8_t b[] = { '5', '/', ':', 0, 255, '0', '9', 'A', 'Z', '@', '[', 0x30, 0x3f, 0x40, 3, 250, 5, 249 };
+  for (int i = 0; i < 7; i++) printf("%lld", is_digit(&b[i]));
+  printf(" ");
+  for (int i = 3; i < 11; i++) printf("%lld", not_upper(&b[i]));
+  printf(" ");
+  for (int i = 11; i < 14; i++) printf("%lld", hi_nibble(&b[i]));
+  printf(" ");
+  for (int i = 14; i < 18; i++) printf("%lld", wrap_range(&b[i]));
+  printf(" %lld %lld %lld %lld", sw_call(0), sw_call(7), sw_call(8), sw_call(256));
+  printf(" %lld %lld %lld %lld\n", sw_word(0), sw_word(-1), sw_word(5), sw_word(0x7fffffff00000000ll));
+  return 0;
+}
+"#;
+    let all = format!("{ir}{wrap}");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("narrowcmp", &all, c, opt), "1000011 11110011 110 1100 10 20 30 10 10 20 30 10\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(&ir);
+    for bad in ["uxtb", "and\tw", "tst\t", "cmp\tx", "cbz\tx"] {
+        assert!(!dis.contains(bad), "`{bad}`: an extension that is not needed:\n{dis}");
+    }
+    assert!(!dis.lines().any(|l| l.contains("mov\tw") && !l.contains('#')), "a 32-bit selector is not extended:\n{dis}");
+    let dis = common::disasm_ir(&format!("{wrap}"));
+    if !dis.is_empty() {
+        assert!(dis.contains("uxtb") || dis.contains("and\tw"), "a wrapping range is tested on 8 bits:\n{dis}");
+    }
+}
+
+/// A three-way comparison kept as a value, `(a > b) - (a < b)`, is one
+/// compare, a `cset` and a `csinv`.
+#[test]
+fn three_way_comparison_value() {
+    require_cc!();
+    let ir = r#"
+func @cmp3(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  g = icmp sgt a, b
+  l = icmp slt a, b
+  d = isub g, l
+  r = sext.i64 d
+  return r
+}
+func @ucmp3(i32, i32) -> i64 export {
+block0(a: i32, b: i32):
+  l = icmp ult b, a
+  g = icmp ult a, b
+  le = uext.i32 l
+  ge = uext.i32 g
+  d = isub le, ge
+  r = sext.i64 d
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t cmp3(int64_t, int64_t); int64_t ucmp3(uint32_t, uint32_t);
+int main(void) {
+  printf("%lld %lld %lld %lld ", cmp3(1, 2), cmp3(2, 2), cmp3(3, 2), cmp3(-5, 2));
+  printf("%lld %lld %lld %lld\n", ucmp3(1, 2), ucmp3(2, 2), ucmp3(0xffffffffu, 2), ucmp3(0, 0xffffffffu));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("cmp3", ir, c, opt), "-1 0 1 -1 -1 0 1 -1\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("csinv").count(), 2, "cset + csinv:\n{dis}");
+        assert!(!dis.contains("sub\tw"), "no difference of two csets:\n{dis}");
+    }
+}
+
+/// `x > isize::MAX` (unsigned) tests the sign bit: `tbnz`, or a compare
+/// with zero for the value.
+#[test]
+fn above_signed_max_is_the_sign_bit() {
+    require_cc!();
+    let ir = r#"
+func @neg_br(i64) -> i64 export {
+block0(x: i64):
+  k = iconst.i64 9223372036854775807
+  c = icmp ugt x, k
+  brif c, block1, block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2:
+  v2 = iconst.i64 0
+  return v2
+}
+func @nonneg_val(i32) -> i64 export {
+block0(x: i32):
+  k = iconst.i32 2147483647
+  c = icmp uge k, x
+  r = uext.i64 c
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t neg_br(int64_t); int64_t nonneg_val(int32_t);
+int main(void) {
+  printf("%lld %lld %lld %lld ", neg_br(-1), neg_br(5), neg_br(INT64_MIN), neg_br(INT64_MAX));
+  printf("%lld %lld %lld %lld\n", nonneg_val(-1), nonneg_val(5), nonneg_val(INT32_MAX), nonneg_val(INT32_MIN));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("signbit", ir, c, opt), "1 0 1 0 0 1 1 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(dis.contains("#63") || dis.contains("#0x3f"), "a test of bit 63:\n{dis}");
+        assert!(!dis.contains("0x7fff"), "no constant to compare with:\n{dis}");
+    }
+}
