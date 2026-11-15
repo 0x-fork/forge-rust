@@ -409,11 +409,29 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
     // The functions nothing references any more (in a whole program, most
     // of what the libraries define for other programs) are not optimized:
     // `remove_dead_functions` drops them after the first phase whatever
-    // they have become. They still count in the call graph (the number of
-    // call sites of a callee decides how it is inlined), so the other
-    // functions come out the same; `FORGE_OPT_DEAD_FUNCTIONS=1` optimizes
-    // them as before, to check that.
+    // they have become. `FORGE_OPT_DEAD_FUNCTIONS=1` optimizes them as
+    // before; outside a whole program they still count in the call graph
+    // (the number of call sites of a callee decides how it is inlined), so
+    // the other functions come out the same either way.
     let unreferenced = if std::env::var_os("FORGE_OPT_DEAD_FUNCTIONS").is_some() { BitSet::new(nf) } else { unreferenced_given(m, refs) };
+    // In a whole program, their calls do not count either: a function
+    // whose other callers are all among them has one call site, moves
+    // into its caller and disappears (realworld's merged module: `__text`
+    // -0.2%). Elsewhere few functions are unreferenced from the start, and
+    // the output stays what it was.
+    if m.decls.whole_program {
+        for id in 0..nf {
+            if !unreferenced.contains(id) {
+                continue;
+            }
+            let Some(f) = m.bodies[id].as_ref() else { continue };
+            for (_, i) in f.layout_insts() {
+                if let InstData::Call { callee, .. } = f.inst(i) {
+                    call_sites[callee.index()] -= 1;
+                }
+            }
+        }
+    }
     let decls = &m.decls;
     let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_ref().map_or(0, |b| b.layout.iter().map(|&x| b.block_insts(x).len()).sum())).collect();
     let family = sccs(nf, &succ);

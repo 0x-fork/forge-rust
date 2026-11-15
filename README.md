@@ -469,18 +469,19 @@ currently block hoisting loads from the slice).
 
 ### Whole program (the default of `forge build --release`)
 
-Cold `forge build --release` with an empty store, 2026-11-15, minimum of 7
-interleaved runs on a loaded machine (load 27, so wall times are rough);
-cycles and instructions are the minimum of 11-15 interleaved runs:
+Cold `forge build --release` with an empty store, 2026-11-15, minimum of 9
+interleaved runs on a loaded machine (load 18 to 30, so wall times are
+rough); cycles and instructions are the minimum of 11-15 interleaved runs:
 
 | | synbench | realworld |
 |---|---:|---:|
-| file, `FORGE_LTO=0` → default | 1 162 592 → **1 128 320 (−2.9%)** | 1 802 432 → **1 743 216 (−3.3%)** |
-| `__text` | 830 064 → 815 088 (−1.8%) | 984 304 → 949 104 (−3.6%) |
+| file, `FORGE_LTO=0` → default | 1 162 592 → **1 127 184 (−3.0%)** | 1 802 432 → **1 741 488 (−3.4%)** |
+| `__text` | 830 064 → 812 656 (−2.1%) | 984 304 → 948 016 (−3.7%) |
 | `__LINKEDIT` | 196 608 → 180 224 | 278 528 → 245 760 |
-| cycles | 2.914 G → 2.898 G (−0.6%) | 33.71 M → 33.45 M (−0.7%) |
+| cycles | 2.923 G → 2.893 G (−1.0%) | 33.18 M → 33.13 M |
 | instructions retired | 12.18 G → 12.07 G (−0.9%) | 180.86 M → 180.78 M |
-| cold build, wall (CPU) | 1.97 → 2.12 s (4.6 → 6.0 s) | 2.27 → 2.55 s (13.4 → 14.4 s) |
+| functions in the binary (cargo best: 1 264 and 1 587) | 1 481 → 1 318 | 1 867 → 1 585 |
+| cold build, wall (CPU) | 1.64 → 1.82 s (4.3 → 5.3 s) | 2.27 → 2.40 s (11.9 → 12.7 s) |
 | the executable's rustc and link alone (min of 9, load 12-15) | 0.269 → 0.338 s | 0.224 → 0.321 s |
 | `FORGE_LTO_RAW=1`: file, `__text` | 1 147 712, 836 848 | 1 745 696, 959 088 |
 | `FORGE_LTO_RAW=1`: the executable's rustc and link | 0.375 s | 0.405 s |
@@ -499,7 +500,12 @@ work: every copy of a call the library's inliner made takes the callee, and
 syn's code grew by a quarter (`__text` 931 KB against 745 KB for the merged
 module) before the rule became "only the callee that is now local with one
 call site". Allowing the other crates' callees up to a cost of 20 or 45
-instructions still gave +4.5% and +11.5% on synbench's module.
+instructions still gave +4.5% and +11.5% on synbench's module. The calls
+made by functions the program does not reach are not counted (they were,
+so that removing those functions changed nothing else): a function whose
+other callers are all unreachable also moves into its caller (`__text`
+−0.3% on synbench, −0.1% on realworld; a higher or lower limit than 1000
+instructions for such a callee gains nothing).
 
 With std in the program (`FORGE_BUILD_STD=1`), the binaries are smaller
 still, but std's own code compiled by Forge costs cycles (synbench

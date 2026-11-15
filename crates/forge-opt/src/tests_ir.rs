@@ -6947,3 +6947,32 @@ fn a_pre_optimized_body_only_takes_its_new_single_callee() {
     assert_eq!(text(&m, "api"), "<removed>");
     assert_eq!(text(&m, "single"), "<removed>");
 }
+
+/// In a whole program, the calls of functions nothing reaches do not count:
+/// the callee has one call site, moves into its caller and disappears.
+#[test]
+fn a_whole_program_ignores_the_calls_of_unreachable_functions() {
+    let src = format!(
+        "{}func @dead(i64) -> i64 hidden {{\nblock0(v0: i64):\n  v1 = call @big(v0)\n  return v1\n}}\n\
+         func @main(i64) -> i64 export {{\nblock0(v0: i64):\n  v1 = call @big(v0)\n  return v1\n}}\n",
+        chain("big", 30)
+    );
+    let orig = parse(&src);
+    let run = |m: &Module| run_outcome(m, m.decls.func_by_name("main").unwrap(), &[Val::i64(3)], 1_000_000);
+    // A library: `dead` and `big` may be called from elsewhere.
+    let mut lib = orig.clone();
+    optimize_module(&mut lib, OptLevel::O2);
+    assert_has(&text(&lib, "main"), "call @big");
+    // The program: only `main` is.
+    let mut m = orig.clone();
+    for d in m.decls.funcs.iter_mut().filter(|d| d.name != "main") {
+        d.linkage = forge_ir::Linkage::Local;
+    }
+    m.decls.whole_program = true;
+    optimize_module(&mut m, OptLevel::O2);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    check_refines(&run(&orig), &run(&m)).unwrap();
+    assert_not(&text(&m, "main"), "call");
+    assert_eq!(text(&m, "big"), "<removed>");
+    assert_eq!(text(&m, "dead"), "<removed>");
+}
