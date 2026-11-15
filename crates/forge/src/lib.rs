@@ -127,10 +127,22 @@ pub fn compile_module(module: ir::Module, opts: &CompileOptions) -> Result<Vec<u
 
 pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) -> Result<(Vec<u8>, CompileStats), Error> {
     let isa = lookup_isa(&opts.triple)?;
+    // `FORGE_TIME=1`: the wall time of each phase, to stderr.
+    let time = std::env::var_os("FORGE_TIME").is_some_and(|v| !v.is_empty() && v != "0");
+    let mut clock = std::time::Instant::now();
+    let mut phases: Vec<(&str, std::time::Duration)> = Vec::new();
+    let mut lap = |name: &'static str| {
+        if time {
+            let now = std::time::Instant::now();
+            phases.push((name, now - clock));
+            clock = now;
+        }
+    };
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
     forge_opt::optimize_module(&mut module, opts.opt_level);
+    lap("optimize");
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(format!("after optimization: {e}")))?;
     }
@@ -145,11 +157,21 @@ pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) 
     for (from, to) in &opts.import_redirects {
         module.decls.redirect_import(from, to);
     }
+    lap("prepare");
     let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
+    lap("codegen");
     let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: opts.opt_level != OptLevel::O0 };
     let obj = forge_object::write_object(isa.triple(), &module.decls, &funcs, &object_opts)
         .map_err(|e| Error(e.to_string()))?;
+    lap("object");
     stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
+    if time {
+        drop(funcs);
+        drop(module);
+        lap("free");
+        let text: Vec<String> = phases.iter().map(|(n, d)| format!("{n} {:.1}", d.as_secs_f64() * 1e3)).collect();
+        eprintln!("[forge] phases (ms): {}", text.join(", "));
+    }
     Ok((obj, stats))
 }
 
