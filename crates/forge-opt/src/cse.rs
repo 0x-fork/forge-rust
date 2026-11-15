@@ -385,6 +385,9 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                             changed |= merge_loads(f, cx, alias, &cfg, &dt, b, p, pmem, &mut mem, &clobbers, &mut clean);
                         }
                     }
+                    if npreds[b.index()] >= 2 && let Some(alias) = &alias {
+                        changed |= header_loads(f, cx, alias, &cfg, &dt, b, &mut mem);
+                    }
                 }
             }
             let (c, r) = process_block(f, cx, b, &mut st, alias.as_deref(), &mut mem, &mut out, replaced);
@@ -691,6 +694,101 @@ fn merge_loads(
         }
         push_fact(mem, MemFact { loc: m.loc, val: pv, readonly: false });
         added += 1;
+        changed = true;
+    }
+    changed
+}
+
+/// Loads at the start of a loop header `b` of a location that every latch
+/// leaves with a value it knows (it stores or loads it last), while nothing
+/// is known of it on the way in: `while r.index < len { .. r.index += 1 }`
+/// with `r` behind a pointer. A new block param carries the value around
+/// the loop, and the predecessors outside the loop, which only jump to
+/// `b`, load the location at their end: one load on entry instead of one
+/// per turn right behind the store (and a header that is only a compare,
+/// which rotation then copies).
+fn header_loads(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, cfg: &forge_ir::analysis::Cfg, dt: &DomTree, b: Block, mem: &mut Vec<MemFact>) -> bool {
+    let preds = cfg.preds(b);
+    if preds.len() < 2 || preds.len() > 4 || preds.iter().any(|&p| !dt.is_reachable(p)) || !preds.iter().any(|&p| dt.dominates(b, p)) {
+        return false;
+    }
+    // What the start of `b` loads before anything that may write memory
+    // or may not return, through an address made outside of `b`.
+    let mut wanted: SmallVec<[(Loc, MemFlags, Type); 2]> = SmallVec::new();
+    for &i in f.block_insts(b) {
+        match *f.inst(i) {
+            InstData::Load { ty, flags, addr, offset } => {
+                let (base, off) = decompose(f, addr, offset as i64);
+                let Base::Val(v) = base else { continue };
+                let outside = match f.value_def(v) {
+                    ValueDef::Param(pb, _) => pb != b,
+                    ValueDef::Result(di, _) => !f.block_insts(b).contains(&di),
+                    _ => false,
+                };
+                let l = Loc { base, off, size: ty.bytes() as u64 };
+                if !outside
+                    || flags.contains(MemFlags::VOLATILE)
+                    || i32::try_from(off).is_err()
+                    || mem.iter().any(|k| k.loc == l)
+                    || wanted.iter().any(|w| w.0 == l)
+                {
+                    continue;
+                }
+                if wanted.len() == 2 {
+                    break;
+                }
+                wanted.push((l, flags, ty));
+            }
+            ref d if d.is_pure() => {}
+            _ => break,
+        }
+    }
+    if wanted.is_empty() {
+        return false;
+    }
+    // (facts at the end of the predecessor, it is a latch, it only jumps).
+    let mut pms: SmallVec<[(PredMem, bool, bool); 4]> = SmallVec::new();
+    let mut edges: SmallVec<[(usize, Inst, usize); 6]> = SmallVec::new();
+    for &p in preds {
+        if pms.iter().any(|x| x.0.block == p) {
+            continue;
+        }
+        let Some(t) = f.terminator(p) else { return false };
+        if !matches!(*f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }) {
+            return false;
+        }
+        for e in 0..num_edges(f, t) {
+            if edge(f, t, e).block == b {
+                edges.push((pms.len(), t, e));
+            }
+        }
+        pms.push((PredMem::scan(f, cx, alias, p, false), dt.dominates(b, p), matches!(*f.inst(t), InstData::Jump { .. })));
+    }
+    let mut changed = false;
+    let mut vals: SmallVec<[Option<Value>; 4]> = SmallVec::new();
+    for &(l, flags, ty) in &wanted {
+        vals.clear();
+        vals.extend(pms.iter().map(|(pm, ..)| pm.facts.iter().find(|fa| fa.loc == l && f.value_type(fa.val) == ty).map(|fa| f.resolve(fa.val))));
+        // Every latch knows the value; the way in knows it too, or can
+        // load it for `b` alone.
+        if pms.iter().zip(&vals).any(|(&(_, latch, jumps), v)| v.is_none() && (latch || !jumps)) {
+            continue;
+        }
+        let Base::Val(addr) = l.base else { unreachable!() };
+        let pv = f.append_block_param(b, ty);
+        for (k, (pm, ..)) in pms.iter().enumerate() {
+            if vals[k].is_some() {
+                continue;
+            }
+            let (li, lv) = make1(f, InstData::Load { ty, flags, addr, offset: l.off as i32 }, ty);
+            let insts = &mut f.blocks[pm.block.index()].insts;
+            insts.insert(insts.len() - 1, li);
+            vals[k] = Some(lv);
+        }
+        for &(pi, t, e) in &edges {
+            append_edge_args(f, t, e, &[vals[pi].unwrap()]);
+        }
+        push_fact(mem, MemFact { loc: l, val: pv, readonly: false });
         changed = true;
     }
     changed

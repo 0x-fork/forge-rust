@@ -902,6 +902,12 @@ impl<'a> Lower<'a> {
                 if let Some(d) = self.fusable(y, inst)
                     && let InstData::Unary { op: eop @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } = *self.f.inst(d)
                 {
+                    // A zero-extension that is its operand's register
+                    // (see `alias`) costs nothing: the plain `add` is one
+                    // cycle shorter than the extending one.
+                    if self.c.alias[self.f.resolve(y).index()] != NONE {
+                        continue;
+                    }
                     let fb = self.ty(arg).bits();
                     let ext = match (eop, fb) {
                         (UnaryOp::Uext, 8) => ExtOp::Uxtb,
@@ -981,6 +987,22 @@ impl<'a> Lower<'a> {
                 && let Some(bits) = logical_imm(c, sz.bits())
             {
                 self.consume(y);
+                // A mask within the low word of a zero-extended word is
+                // the `w` instruction on the word: no extension to make.
+                if op == BinaryOp::Band
+                    && ty == Type::I64
+                    && c <= u32::MAX as u64
+                    && let Some(d) = self.fusable(x, inst)
+                    && let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(d)
+                    && self.ty(arg) == Type::I32
+                    && self.c.alias[self.f.resolve(x).index()] == NONE
+                    && let Some(bits) = logical_imm(c, 32)
+                {
+                    self.fuse(d);
+                    let rn = self.reg(arg);
+                    self.emit(MInst::AluRRImmLogic { op: aop, sz: Size::W, rd, rn, bits });
+                    return;
+                }
                 let rn = self.reg(x);
                 self.emit(MInst::AluRRImmLogic { op: aop, sz, rd, rn, bits });
                 return;

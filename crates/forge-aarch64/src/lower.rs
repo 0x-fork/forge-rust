@@ -1360,14 +1360,29 @@ impl<'a> Lower<'a> {
 
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>) -> Cond {
-        let ty = self.ty(a);
-        let bits = ty.bits();
+        let mut ty = self.ty(a);
         let (mut a, mut b, mut cc) = (a, b, cc);
         if self.iconst(a).is_some() && self.iconst(b).is_none() {
             std::mem::swap(&mut a, &mut b);
             cc = cc.swap();
         }
         let signed = cc.is_signed();
+        // An unsigned compare of a zero-extended word with a constant that
+        // fits the word compares the word: no extension to make
+        // (`sid as usize > MAX`).
+        if ty == Type::I64
+            && !signed
+            && self.iconst(b).is_some_and(|k| k <= u32::MAX as u64)
+            && let Some(u) = user
+            && let Some(d) = self.fusable(a, u)
+            && let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(d)
+            && self.ty(arg) == Type::I32
+        {
+            self.fuse(d);
+            a = arg;
+            ty = Type::I32;
+        }
+        let bits = ty.bits();
         if bits >= 32 {
             let sz = size_of(ty);
             // Above the largest signed value: negative.
@@ -1391,6 +1406,23 @@ impl<'a> Lower<'a> {
                     self.consume(b);
                     self.emit(MInst::AluRRImm12 { op: AluOp::Adds, sz, rd: zr(), rn, imm, lsl12 });
                     return int_cond(cc);
+                }
+                // Against a power of two (or one less) that `cmp` cannot
+                // encode: a test of the bits above it, with no constant
+                // to make.
+                let full = if bits == 32 { 0xffff_ffff } else { u64::MAX };
+                let c = c & full;
+                let above = match cc {
+                    IntCC::Ugt | IntCC::Ule if c != full && (c + 1).is_power_of_two() => Some(!c & full),
+                    IntCC::Uge | IntCC::Ult if c.is_power_of_two() => Some(!(c - 1) & full),
+                    _ => None,
+                };
+                if let Some(m) = above
+                    && let Some(mask) = logical_imm(m, bits)
+                {
+                    self.consume(b);
+                    self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd: zr(), rn, bits: mask });
+                    return if matches!(cc, IntCC::Ugt | IntCC::Uge) { Cond::Ne } else { Cond::Eq };
                 }
             }
             // Shifted / extended second operand.
