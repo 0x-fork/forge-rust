@@ -50,7 +50,7 @@ pub(crate) fn write(
     obj.set_macho_build_version(bv);
 
     let text = obj.section_id(StandardSection::Text);
-    let mut names: FxHashMap<&str, SymbolId> = FxHashMap::default();
+    let mut names: FxHashMap<&str, SymbolId> = FxHashMap::with_capacity_and_hasher(decls.funcs.len() + decls.datas.len(), Default::default());
 
     // Function symbols.
     let mut defined = vec![false; decls.funcs.len()];

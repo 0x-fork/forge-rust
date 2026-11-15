@@ -93,6 +93,55 @@ impl ForgeModule {
     }
 }
 
+/// The CGUs lowered by [`lower_ahead`], until rustc asks for them.
+static LOWERED: std::sync::Mutex<Option<std::collections::HashMap<Symbol, ForgeModule>>> = std::sync::Mutex::new(None);
+
+/// Lowers every CGU of an optimized crate on rustc's thread pool, before
+/// rustc's own scheduler starts.
+///
+/// That scheduler lowers one CGU per thread of the parallel front-end at
+/// once (4 under `forge`) and the others one after the other on the main
+/// thread, to feed LLVM's workers as they become free. Forge's workers
+/// have nothing to do until the last CGU is lowered: the CGUs of an
+/// optimized crate are linked into one module first (`crate_wide_opt`).
+/// So the 12 CGUs lowered one by one, of 16, were only waited for. The
+/// modules do not depend on the order they are lowered in (the first
+/// ones were lowered in parallel already), and they are linked in name
+/// order.
+///
+/// Not for incremental builds (a CGU is a task of the dependency graph
+/// there), nor unoptimized ones (each CGU is compiled as soon as it is
+/// lowered); `FORGE_NO_LOWER_AHEAD=1` turns it off.
+pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
+    use rustc_data_structures::sync::{IntoDynSyncSend, par_map};
+    use rustc_session::config::JobsMode;
+    let JobsMode::Parallel(threads) = tcx.sess.opts.jobs.frontend else { return };
+    if crate::env_flag("FORGE_NO_LOWER_AHEAD")
+        || tcx.sess.opts.optimize == OptLevel::No
+        || !crate_wide_opt(tcx.sess.opts.incremental.is_some())
+        || tcx.dep_graph.is_fully_enabled()
+        || tcx.sess.opts.unstable_opts.no_codegen
+        || !tcx.sess.opts.output_types.should_codegen()
+    {
+        return;
+    }
+    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+    // rustc lowers that many in parallel itself.
+    if cgus.len() <= threads.get() {
+        return;
+    }
+    let t0 = Instant::now();
+    // Largest first: the pool's threads take them in this order.
+    let mut order: Vec<_> = cgus.iter().collect();
+    order.sort_by_key(|cgu| std::cmp::Reverse(cgu.size_estimate()));
+    let names: Vec<Symbol> = order.iter().map(|cgu| cgu.name()).collect();
+    let lowered: Vec<(Symbol, IntoDynSyncSend<ForgeModule>)> = par_map(names, |name| (name, IntoDynSyncSend(codegen_cgu(tcx, name))));
+    if crate::env_flag("FORGE_TIME") {
+        eprintln!("[forge] lowered {} CGUs ahead in {:?}", lowered.len(), t0.elapsed());
+    }
+    *LOWERED.lock().unwrap() = Some(lowered.into_iter().map(|(name, m)| (name, m.0)).collect());
+}
+
 /// The crate's whole-program role, computed once.
 pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> crate::lto::Role {
     static ROLE: std::sync::OnceLock<crate::lto::Role> = std::sync::OnceLock::new();
@@ -485,7 +534,8 @@ impl ExtraBackendMethods for ForgeDriver {
             dep_node,
             tcx,
             || {
-                let m = codegen_cgu(tcx, cgu_name);
+                let ahead = LOWERED.lock().unwrap().as_mut().and_then(|l| l.remove(&cgu_name));
+                let m = ahead.unwrap_or_else(|| codegen_cgu(tcx, cgu_name));
                 ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), m)
             },
             Some(rustc_middle::dep_graph::hash_result),
@@ -556,8 +606,11 @@ impl WriteBackendMethods for ForgeDriver {
         // The CGUs arrive in the order their codegen finished: merge them
         // in name order, so that the module (function numbering, hence
         // every tie the optimizer breaks by index) does not depend on
-        // thread timing.
+        // thread timing. Nor do the lists of names written next to the
+        // module in the whole-program mode.
         parts.sort_by(|a, b| a.0.cmp(&b.0));
+        lto_private.sort();
+        asm_syms.sort();
         let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
         let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
         let mut module = crate::backend::ir::merge_modules(parts);

@@ -139,6 +139,7 @@ impl CodegenBackend for ForgeCodegenBackend {
                 lto::prefetch(&paths);
             }
         }
+        driver::lower_ahead(tcx);
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx))
     }
 
