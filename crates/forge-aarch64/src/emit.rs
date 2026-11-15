@@ -1103,6 +1103,13 @@ fn emit_body(
         }
     }
     let mut prev_targets: Vec<u32> = Vec::new();
+    // Block id -> index in `mblocks`.
+    let mut index_of = vec![NONE; label_off.len()];
+    for (li, mb) in lc.mblocks.iter().enumerate() {
+        if let Some(x) = index_of.get_mut(mb.id as usize) {
+            *x = li as u32;
+        }
+    }
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         ek = edits.partition_point(|e| e.gap < mb.start);
@@ -1214,6 +1221,36 @@ fn emit_body(
                 em.cp_after(&mi);
                 em.last_cmp = Some(mi);
                 continue;
+            }
+            // A jump to a block that is only a test (a loop entered at
+            // the test below its body), one of whose sides is the next
+            // block: the test is copied here and falls through, instead of
+            // two taken branches to get there.
+            if let MInst::Jump { target } = mi
+                && i + 1 == mb.end
+                && !em.long_branches
+                && let t = forward[target as usize]
+                && t != next
+                && let Some(&ti) = index_of.get(t as usize)
+                && ti != NONE
+            {
+                let tb = &lc.mblocks[ti as usize];
+                let n = tb.end - tb.start;
+                if (n == 1 || (n == 2 && is_compare(&lc.insts[tb.start as usize])))
+                    && let MInst::CondBr { taken, not_taken, .. } = lc.insts[tb.end as usize - 1]
+                    && forward[taken as usize] != forward[not_taken as usize]
+                    && (forward[taken as usize] == next || forward[not_taken as usize] == next)
+                    && {
+                        let k = edits.partition_point(|e| e.gap < tb.start);
+                        !(k < edits.len() && edits[k].gap < tb.end)
+                    }
+                {
+                    for j in tb.start..tb.end {
+                        em.emit_inst(&lc.insts[j as usize], next, forward, &lc.jt_targets)?;
+                    }
+                    em.last_cmp = None;
+                    continue;
+                }
             }
             em.track_flags(&mi);
             // (A copy relation recorded by a 64-bit move never makes a later
