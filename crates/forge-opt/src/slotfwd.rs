@@ -188,3 +188,155 @@ impl Derived {
         }
     }
 }
+
+/// What is known of a slot in [`const_copies`].
+#[derive(Copy, Clone)]
+enum Filled {
+    /// Never written so far.
+    No,
+    /// Written only by copies of the read-only bytes at `data + offset`.
+    By(DataId, i32),
+    Bad,
+}
+
+/// A slot that only holds a copy of constant data is that data:
+///
+/// ```text
+/// memcpy ss, @table, 256        (the only write of ss)
+/// b = load.i8 ss+i         =>   b = load.i8 @table+i
+/// ```
+/// Indexing a `const` array (`const WORD: [bool; 256]`, then `WORD[b]`) is
+/// compiled as a move of the constant into a temporary and a load from
+/// it: 256 bytes copied for one of them, wherever `is_word_byte` is
+/// inlined. When the only uses of the slot's address are loads, copies
+/// *from* it, and copies of the whole slot from the same defined read-only
+/// data, its `stack_addr`s become the address of the data and the copies
+/// go (threading leaves one per path). (A
+/// read that the copy does not dominate reads uninitialized bytes: any
+/// value will do, and the data is as readable as the slot was.)
+pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
+    if f.slots.is_empty() || !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })) {
+        return false;
+    }
+    let ana = crate::util::analyses_rpo(f);
+    let rpo = ana.rpo();
+    // Derived addresses: value -> slot.
+    let mut der: Vec<u32> = vec![u32::MAX; f.values.len()];
+    let mut state = vec![Filled::No; f.slots.len()];
+    let mut addrs: Vec<(Inst, u32)> = Vec::new();
+    let mut loads: Vec<(Inst, u32)> = Vec::new();
+    let mut copies: Vec<(Inst, Block, u32)> = Vec::new();
+    for &b in rpo {
+        for &i in f.block_insts(b) {
+            let d = *f.inst(i);
+            match d {
+                InstData::StackAddr { slot, .. } => {
+                    der[f.first_result(i).index()] = slot.0;
+                    addrs.push((i, slot.0));
+                    continue;
+                }
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                    let (s, t) = (der[f.resolve(x).index()], der[f.resolve(y).index()]);
+                    match (s != u32::MAX, t != u32::MAX) {
+                        (true, false) => der[f.first_result(i).index()] = s,
+                        (false, true) => der[f.first_result(i).index()] = t,
+                        (true, true) => {
+                            state[s as usize] = Filled::Bad;
+                            state[t as usize] = Filled::Bad;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
+                    let s = der[f.resolve(arg).index()];
+                    if s != u32::MAX {
+                        der[f.first_result(i).index()] = s;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let mut uses: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
+            f.for_each_arg(i, |v| uses.push(f.resolve(v)));
+            for (n, &v) in uses.iter().enumerate() {
+                let s = der[v.index()];
+                if s == u32::MAX {
+                    continue;
+                }
+                let ok = match d {
+                    InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE) => {
+                        loads.push((i, s));
+                        true
+                    }
+                    InstData::MemOp { kind: MemOpKind::Copy, args } => {
+                        let [dst, src, len] = args.map(|a| f.resolve(a));
+                        if dst == v {
+                            // The whole slot, from defined read-only data.
+                            let whole = n == 0
+                                && matches!(f.value_inst_data(v), Some(InstData::StackAddr { offset: 0, .. }))
+                                && iconst_of(f, len).is_some_and(|(_, k)| k == f.slots[s as usize].size as u128);
+                            let from = match f.value_inst_data(src) {
+                                Some(&InstData::SymbolAddr { sym: Symbol::Data(g), offset }) if offset >= 0 => cx.decls.datas.get(g.index()).and_then(|dd| {
+                                    let fits = offset as u64 + f.slots[s as usize].size as u64 <= dd.bytes.len() as u64;
+                                    (dd.kind == DataKind::ReadOnly && !matches!(dd.linkage, Linkage::Import | Linkage::Weak) && fits).then_some((g, offset))
+                                }),
+                                _ => None,
+                            };
+                            match (whole, from, state[s as usize]) {
+                                (true, Some(from), Filled::No) => {
+                                    state[s as usize] = Filled::By(from.0, from.1);
+                                    copies.push((i, b, s));
+                                    true
+                                }
+                                (true, Some(from), Filled::By(g, offset)) if from == (g, offset) => {
+                                    copies.push((i, b, s));
+                                    true
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            src == v && len != v
+                        }
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    state[s as usize] = Filled::Bad;
+                }
+            }
+        }
+    }
+    for &(i, s) in &addrs {
+        if let (Filled::By(_, at), &InstData::StackAddr { offset, .. }) = (state[s as usize], f.inst(i)) {
+            if at.checked_add(offset).is_none() {
+                state[s as usize] = Filled::Bad;
+            }
+        }
+    }
+    let mut changed = false;
+    for (i, s) in addrs {
+        let Filled::By(g, at) = state[s as usize] else { continue };
+        let InstData::StackAddr { offset, .. } = *f.inst(i) else { continue };
+        f.insts[i.index()] = InstData::SymbolAddr { sym: Symbol::Data(g), offset: at + offset };
+        changed = true;
+    }
+    if !changed {
+        return false;
+    }
+    for (i, s) in loads {
+        let Filled::By(g, _) = state[s as usize] else { continue };
+        if let InstData::Load { flags, .. } = &mut f.insts[i.index()] {
+            flags.0 &= !MemFlags::STACK.0;
+            if cx.decls.datas[g.index()].align < f.slots[s as usize].align {
+                flags.0 &= !MemFlags::ALIGNED.0;
+            }
+        }
+    }
+    for (i, b, s) in copies {
+        if matches!(state[s as usize], Filled::By(..)) {
+            f.blocks[b.index()].insts.retain(|&x| x != i);
+        }
+    }
+    true
+}

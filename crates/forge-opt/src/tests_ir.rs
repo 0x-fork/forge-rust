@@ -6153,3 +6153,83 @@ block2:
     // Unrelated params stay.
     assert_has(&g, "block1(v4: i64, v5: i64)");
 }
+
+#[test]
+fn slot_holding_a_copy_of_constant_data_is_the_data() {
+    // const WORD: [bool; 8]; fn is_word(b: u8) -> bool { WORD[(b & 7) as usize] }
+    let src = r#"
+data @table local rodata align 1 = "\00\01\01\00\01\00\00\01"
+data @other local rodata align 1 = "\01\01\01\01\01\01\01\01"
+func @is_word(i8) -> i8 export {
+  ss0 = slot 8 align 1
+block0(v0: i8):
+  v1 = symbol_addr @table
+  v2 = stack_addr ss0
+  v3 = iconst.i64 8
+  memcpy v2, v1, v3
+  v4 = uext.i64 v0
+  v5 = iconst.i64 7
+  v6 = band v4, v5
+  v7 = stack_addr ss0
+  v8 = iadd v7, v6
+  v9 = load.i8 notrap v8
+  return v9
+}
+func @two_tables(i8, i8) -> i8 export {
+  ss0 = slot 8 align 1
+block0(v0: i8, v10: i8):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 8
+  brif v10, block1, block2
+block1:
+  v1 = symbol_addr @table
+  memcpy v2, v1, v3
+  jump block3
+block2:
+  v11 = symbol_addr @other
+  memcpy v2, v11, v3
+  jump block3
+block3:
+  v4 = uext.i64 v0
+  v5 = iconst.i64 7
+  v6 = band v4, v5
+  v8 = iadd v2, v6
+  v9 = load.i8 notrap v8
+  return v9
+}
+func @written(i8) -> i8 export {
+  ss0 = slot 8 align 1
+block0(v0: i8):
+  v1 = symbol_addr @table
+  v2 = stack_addr ss0
+  v3 = iconst.i64 8
+  memcpy v2, v1, v3
+  v4 = uext.i64 v0
+  v5 = iconst.i64 7
+  v6 = band v4, v5
+  v8 = iadd v2, v6
+  store notrap v0, v8
+  v9 = load.i8 notrap v2+1
+  return v9
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = vec![
+        ("is_word", vec![Val::i8(1)]),
+        ("is_word", vec![Val::i8(3)]),
+        ("is_word", vec![Val::i8(7)]),
+        ("two_tables", vec![Val::i8(3), Val::i8(0)]),
+        ("two_tables", vec![Val::i8(3), Val::i8(1)]),
+        ("written", vec![Val::i8(1)]),
+        ("written", vec![Val::i8(9)]),
+    ];
+    let m = passes(src, &["sroa", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "is_word");
+    assert_not(&t, "memcpy");
+    assert_not(&t, "stack_addr");
+    assert_has(&t, "symbol_addr @table");
+    // Two different sources, or a store into the copy: the slot stays.
+    assert_has(&text(&m, "two_tables"), "stack_addr");
+    assert_has(&text(&m, "written"), "stack_addr");
+    opt(src, OptLevel::O3, &runs);
+}
