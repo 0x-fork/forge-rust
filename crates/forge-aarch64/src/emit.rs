@@ -48,6 +48,11 @@ enum FixKind {
     B14,
     /// Jump-table entry: `target - base` as a 32-bit word.
     Jt32 { base: u32 },
+    /// Jump-table entry of one byte: `(target - base) / 4`, unsigned.
+    /// `table` names the table (its `start`), to widen it if this fails.
+    Jt8 { base: u32, table: u32 },
+    /// Jump-table entry of two bytes: `(target - base) / 4`, signed.
+    Jt16 { base: u32, table: u32 },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -111,6 +116,9 @@ struct Emitter<'a> {
     frame: &'a Frame,
     slot_off: &'a [u32],
     long_branches: bool,
+    /// Jump tables (by `start`) whose entries are wider than a byte: 1 =
+    /// two bytes, 2 = four.
+    jt_wide: &'a [(u32, u8)],
     num_insts: u32,
     pool: &'a mut Vec<u128>,
     pool_fix: &'a mut Vec<(u32, u32)>,
@@ -187,6 +195,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
     compute_forwarding(lc, ec);
     let mut long = false;
     let mut no_pool = false;
+    // Jump tables that need entries wider than a byte: (start, width level).
+    let mut jt_wide: Vec<(u32, u8)> = Vec::new();
     loop {
         ec.code.clear();
         ec.fixups.clear();
@@ -209,6 +219,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             frame: &frame,
             slot_off: &slot_off,
             long_branches: long,
+            jt_wide: &jt_wide,
             num_insts: 0,
             pool: &mut ec.pool,
             pool_fix: &mut ec.pool_fix,
@@ -227,16 +238,39 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         r?;
         // Resolve fixups.
         let mut ok = true;
+        let mut widen: Vec<u32> = Vec::new();
         for fx in ec.fixups.iter() {
             let target = ec.label_off[ec.forward[fx.label as usize] as usize];
             if target == NONE {
                 return err(format!("unbound label {}", fx.label));
             }
             let at = fx.at as usize;
+            match fx.kind {
+                FixKind::Jt8 { base, table } => {
+                    let d = target as i64 - base as i64;
+                    if d & 3 == 0 && (0..1024).contains(&d) {
+                        ec.code[at] = (d >> 2) as u8;
+                    } else if widen.last() != Some(&table) {
+                        widen.push(table);
+                    }
+                    continue;
+                }
+                FixKind::Jt16 { base, table } => {
+                    let d = target as i64 - base as i64;
+                    if d & 3 == 0 && (-(1 << 17)..1 << 17).contains(&d) {
+                        ec.code[at..at + 2].copy_from_slice(&((d >> 2) as i16).to_le_bytes());
+                    } else if widen.last() != Some(&table) {
+                        widen.push(table);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let word = u32::from_le_bytes(ec.code[at..at + 4].try_into().unwrap());
             let new = match fx.kind {
                 FixKind::B26 | FixKind::B19 | FixKind::B14 => patch_branch(word, target as i64 - fx.at as i64),
                 FixKind::Jt32 { base } => Some((target as i64 - base as i64) as i32 as u32),
+                FixKind::Jt8 { .. } | FixKind::Jt16 { .. } => unreachable!(),
             };
             match new {
                 Some(w) => ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes()),
@@ -245,6 +279,17 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                     break;
                 }
             }
+        }
+        if ok && !widen.is_empty() {
+            // Some table's targets are out of reach of its entries: emit
+            // again with those tables one size up.
+            for t in widen {
+                match jt_wide.iter_mut().find(|e| e.0 == t) {
+                    Some(e) => e.1 += 1,
+                    None => jt_wide.push((t, 1)),
+                }
+            }
+            continue;
         }
         if ok && !ec.pool.is_empty() {
             // Literal pool: 16-byte aligned after the code (never executed:
@@ -1999,16 +2044,43 @@ impl Emitter<'_> {
                 }
             }
             MInst::JumpTable { idx, start, len } => {
+                // The table follows the `br`. Its entries are offsets from
+                // the table to the targets: in instructions, as unsigned
+                // bytes (targets within 1 KB after the table, the usual
+                // case) or signed halfwords, else in bytes as words.
+                let level = self.jt_wide.iter().find(|e| e.0 == start).map_or(0, |e| e.1);
                 self.put(enc_adr(16, 16));
-                self.put(enc_ldst_reg(ldst_base_load(LoadOp::S32), 17, 16, h(idx), 3, true));
-                self.put(enc_alu_rrr(AluOp::Add, Size::X, 16, 16, 17));
+                match level {
+                    0 => {
+                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, h(idx), 3, false));
+                        self.put(enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2));
+                    }
+                    1 => {
+                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::S16X), 17, 16, h(idx), 3, true));
+                        self.put(enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2));
+                    }
+                    _ => {
+                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::S32), 17, 16, h(idx), 3, true));
+                        self.put(enc_alu_rrr(AluOp::Add, Size::X, 16, 16, 17));
+                    }
+                }
                 self.put(enc_br(16));
                 let base = self.pos();
                 for k in start..start + len {
                     let t = forward[jt[k as usize] as usize];
-                    self.fixups.push(Fixup { at: self.pos(), label: t, kind: FixKind::Jt32 { base } });
-                    self.code.extend_from_slice(&0u32.to_le_bytes());
+                    let (kind, size) = match level {
+                        0 => (FixKind::Jt8 { base, table: start }, 1),
+                        1 => (FixKind::Jt16 { base, table: start }, 2),
+                        _ => (FixKind::Jt32 { base }, 4),
+                    };
+                    self.fixups.push(Fixup { at: self.pos(), label: t, kind });
+                    self.code.extend_from_slice(&[0u8; 4][..size]);
                 }
+                while self.code.len() % 4 != 0 {
+                    self.code.push(0);
+                }
+                // Nothing falls through a table.
+                self.dead_end = self.pos();
             }
             MInst::Trap { code, after_noreturn } => {
                 // Nothing after a call that does not return (as LLVM does
