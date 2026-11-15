@@ -323,6 +323,26 @@ fn order_spill_moves(m: &mut [(Loc, Loc, RegClass)]) {
     m.sort_by_key(kind);
 }
 
+/// Removes the ranges of piece `id` from the occupation list of a register.
+fn take(o: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32) {
+    for rg in ranges {
+        let k = o.partition_point(|x| x.0.from < rg.from);
+        if o.get(k) == Some(&(*rg, id)) {
+            o.remove(k);
+        } else if let Some(k) = o.iter().position(|x| *x == (*rg, id)) {
+            o.remove(k);
+        }
+    }
+}
+
+/// Adds the ranges of piece `id` to the occupation list of a register.
+fn put(o: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32) {
+    for rg in ranges {
+        let k = o.partition_point(|x| x.0.from < rg.from);
+        o.insert(k, (*rg, id));
+    }
+}
+
 /// The register allocator. Keep one per thread: all buffers are reused.
 #[derive(Default)]
 pub struct RegAllocator {
@@ -357,6 +377,8 @@ pub struct RegAllocator {
     /// register. Per root: the register asked for by a fixed hint of some
     /// member, and the register the first allocated member got.
     copy_class: Vec<u32>,
+    /// The vreg is in a class with other vregs.
+    in_class: Vec<bool>,
     class_pref: Vec<u8>,
     class_reg: Vec<u8>,
     last_reg: Vec<u8>,
@@ -602,6 +624,8 @@ impl RegAllocator {
         self.hint_vreg.resize(nv, NONE);
         self.copy_class.clear();
         self.copy_class.extend(0..nv as u32);
+        self.in_class.clear();
+        self.in_class.resize(nv, false);
         self.class_pref.clear();
         self.class_pref.resize(nv, NO_REG);
         self.class_reg.clear();
@@ -966,6 +990,8 @@ impl RegAllocator {
     }
 
     fn union_copies(&mut self, a: u32, b: u32) {
+        self.in_class[a as usize] = true;
+        self.in_class[b as usize] = true;
         let cc = &mut self.copy_class;
         // Path halving keeps the trees flat.
         let mut find = |mut v: u32| {
@@ -1656,22 +1682,6 @@ impl RegAllocator {
             }
             Ok(one)
         }
-        fn take(o: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32) {
-            for rg in ranges {
-                let k = o.partition_point(|x| x.0.from < rg.from);
-                if o.get(k) == Some(&(*rg, id)) {
-                    o.remove(k);
-                } else if let Some(k) = o.iter().position(|x| *x == (*rg, id)) {
-                    o.remove(k);
-                }
-            }
-        }
-        fn put(o: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32) {
-            for rg in ranges {
-                let k = o.partition_point(|x| x.0.from < rg.from);
-                o.insert(k, (*rg, id));
-            }
-        }
         for _pass in 0..2 {
             let mut changed = false;
             for id in 0..self.intervals.len() as u32 {
@@ -1693,21 +1703,7 @@ impl RegAllocator {
                 aff.sort_unstable_by_key(|a| Reverse(a.1));
                 if !built {
                     built = true;
-                    if occ.len() < PREG_LIMIT as usize {
-                        occ.resize_with(PREG_LIMIT as usize, Vec::new);
-                    }
-                    for (r, o) in occ.iter_mut().enumerate() {
-                        o.clear();
-                        o.extend(self.fixed[r].iter().map(|&rg| (rg, NONE)));
-                    }
-                    for (i, it) in self.intervals.iter().enumerate() {
-                        if it.reg != NO_REG {
-                            occ[it.reg as usize].extend(it.ranges.iter().map(|&rg| (rg, i as u32)));
-                        }
-                    }
-                    for o in occ.iter_mut() {
-                        o.sort_unstable_by_key(|x| x.0.from);
-                    }
+                    self.build_occ(&mut occ);
                 }
                 for k in 0..aff.len() {
                     let to = aff[k].0;
@@ -1747,7 +1743,138 @@ impl RegAllocator {
                 break;
             }
         }
+        self.recolor_classes(f, env, &mut occ, built);
         self.occ = occ;
+    }
+
+    /// Per register, the ranges where it is taken, by which piece (NONE: a
+    /// fixed range), sorted by start.
+    fn build_occ(&self, occ: &mut Vec<Vec<(Range, u32)>>) {
+        if occ.len() < PREG_LIMIT as usize {
+            occ.resize_with(PREG_LIMIT as usize, Vec::new);
+        }
+        for (r, o) in occ.iter_mut().enumerate() {
+            o.clear();
+            o.extend(self.fixed[r].iter().map(|&rg| (rg, NONE)));
+        }
+        for (i, it) in self.intervals.iter().enumerate() {
+            if it.reg != NO_REG {
+                occ[it.reg as usize].extend(it.ranges.iter().map(|&rg| (rg, i as u32)));
+            }
+        }
+        for o in occ.iter_mut() {
+            o.sort_unstable_by_key(|x| x.0.from);
+        }
+    }
+
+    /// Moves whole copy classes (see `copy_class`) to one register. A join
+    /// whose arguments arrive in two registers keeps a move however one
+    /// piece is recolored: the parameter matches one argument, the other
+    /// argument cannot leave its register alone. When the pieces of a class
+    /// do not overlap and one register is free over all of them, they all
+    /// go there if that is fewer moves in all.
+    fn recolor_classes(&mut self, f: &RaFunc, env: &RegEnv, occ: &mut Vec<Vec<(Range, u32)>>, built: bool) {
+        const MAX_CLASS: usize = 16;
+        let mut tmp: SmallVec<[(u8, u32); 8]> = SmallVec::new();
+        let mut byroot: Vec<(u32, u32)> = Vec::new();
+        for (i, it) in self.intervals.iter().enumerate() {
+            if it.reg != NO_REG && it.class != RegClass::Vector && self.in_class[it.vreg as usize] {
+                byroot.push((self.class_root(it.vreg), i as u32));
+            }
+        }
+        byroot.sort_unstable();
+        let mut built = built;
+        let mut cand: SmallVec<[(u8, u32); 8]> = SmallVec::new();
+        let mut old: SmallVec<[u8; MAX_CLASS]> = SmallVec::new();
+        let mut k = 0;
+        while k < byroot.len() {
+            let mut e = k + 1;
+            while e < byroot.len() && byroot[e].0 == byroot[k].0 {
+                e += 1;
+            }
+            let group: SmallVec<[u32; MAX_CLASS]> = if e - k >= 2 && e - k <= MAX_CLASS { byroot[k..e].iter().map(|x| x.1).collect() } else { SmallVec::new() };
+            k = e;
+            if group.is_empty() {
+                continue;
+            }
+            let (bank, r0) = (self.intervals[group[0] as usize].class.bank(), self.intervals[group[0] as usize].reg);
+            if group.iter().all(|&g| self.intervals[g as usize].reg == r0) || group.iter().any(|&g| self.intervals[g as usize].class.bank() != bank) {
+                continue;
+            }
+            let mut before = 0;
+            cand.clear();
+            for &g in &group {
+                self.affinities(f, g, &mut tmp);
+                let r = self.intervals[g as usize].reg;
+                for &(ar, w) in &tmp {
+                    if ar != r {
+                        before += w;
+                    }
+                    match cand.iter_mut().find(|c| c.0 == ar) {
+                        Some(c) => c.1 += w,
+                        None => cand.push((ar, w)),
+                    }
+                }
+            }
+            if before == 0 {
+                continue;
+            }
+            // The pieces of one register must not overlap.
+            let overlap = group.iter().enumerate().any(|(i, &a)| {
+                group[i + 1..].iter().any(|&b| next_intersection(&self.intervals[a as usize].ranges, &self.intervals[b as usize].ranges, 0).is_some())
+            });
+            if overlap {
+                continue;
+            }
+            let regs = &env.allocatable[bank];
+            cand.retain(|c| regs.contains(&PReg(c.0)));
+            cand.sort_unstable_by_key(|c| Reverse(c.1));
+            cand.truncate(3);
+            if cand.is_empty() {
+                continue;
+            }
+            if !built {
+                built = true;
+                self.build_occ(occ);
+            }
+            old.clear();
+            for &g in &group {
+                let it = &self.intervals[g as usize];
+                old.push(it.reg);
+                take(&mut occ[it.reg as usize], &it.ranges, g);
+            }
+            let mut done = false;
+            for &(to, _) in &cand {
+                let free = group.iter().all(|&g| {
+                    let ranges = &self.intervals[g as usize].ranges;
+                    let o = &occ[to as usize];
+                    ranges.iter().all(|rg| {
+                        let k = o.partition_point(|x| x.0.to <= rg.from);
+                        !(k < o.len() && o[k].0.from < rg.to)
+                    })
+                });
+                if !free {
+                    continue;
+                }
+                for &g in &group {
+                    self.intervals[g as usize].reg = to;
+                }
+                let after: u32 = group.iter().map(|&g| self.move_cost(f, g, &mut tmp)).sum();
+                if after < before {
+                    done = true;
+                    break;
+                }
+            }
+            if !done {
+                for (i, &g) in group.iter().enumerate() {
+                    self.intervals[g as usize].reg = old[i];
+                }
+            }
+            for &g in &group {
+                let it = &self.intervals[g as usize];
+                put(&mut occ[it.reg as usize], &it.ranges, g);
+            }
+        }
     }
 
     /// Renumbers the 8-byte spill slots so that two slots reloaded together
