@@ -445,17 +445,22 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
     // with many store-backs stay in memory.
     let mut store_backs: Vec<usize> = vec![0; an.slots.len()];
     let mut total = 0usize;
+    // Every edge of the function (source, target), listed once for all
+    // the slots with a region.
+    let mut all_edges: Vec<(u32, u32)> = Vec::new();
     for (si, su) in an.slots.iter().enumerate() {
         let Some(m) = &regions[si] else { continue };
         if su.bad || !su.memops.is_empty() || su.accesses.is_empty() {
             continue;
         }
-        let mut edges = 0;
-        for b in 0..f.blocks.len() {
-            if !m.contains(b) {
-                edges += f.successors(Block::new(b)).iter().filter(|s| m.contains(s.index())).count();
+        if all_edges.is_empty() {
+            for b in 0..f.blocks.len() {
+                if let Some(t) = f.terminator(Block::new(b)) {
+                    f.for_each_dest(t, |bc| all_edges.push((b as u32, bc.block.0)));
+                }
             }
         }
+        let edges = all_edges.iter().filter(|&&(s, d)| !m.contains(s as usize) && m.contains(d as usize)).count();
         // An upper bound on the fields: the accesses.
         store_backs[si] = edges * su.accesses.len().min(f.slots[si].size as usize);
         total += store_backs[si];
@@ -530,7 +535,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
     for (slot, base, fields) in &partial {
         let m = regions[slot.index()].as_ref().unwrap();
         for &b in &dt.rpo {
-            if m.contains(b.index()) || !f.successors(b).iter().any(|s| m.contains(s.index())) {
+            if m.contains(b.index()) || !cfg.succs(b).iter().any(|s| m.contains(s.index())) {
                 continue;
             }
             for k in 0..fields.len() {
