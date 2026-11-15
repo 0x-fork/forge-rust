@@ -21,8 +21,9 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let c = crate::slotfwd::const_copies(f, cx);
     let a = crate::slotfwd::run(f, cx);
-    sroa(f) | a
+    sroa(f) | a | c
 }
 
 const MAX_MEMOP_EXPAND: u64 = 128;

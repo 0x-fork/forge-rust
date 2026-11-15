@@ -6153,3 +6153,167 @@ block2:
     // Unrelated params stay.
     assert_has(&g, "block1(v4: i64, v5: i64)");
 }
+
+#[test]
+fn slot_holding_a_copy_of_constant_data_is_the_data() {
+    // const WORD: [bool; 8]; fn is_word(b: u8) -> bool { WORD[(b & 7) as usize] }
+    let src = r#"
+data @table local rodata align 1 = "\00\01\01\00\01\00\00\01"
+data @other local rodata align 1 = "\01\01\01\01\01\01\01\01"
+func @is_word(i8) -> i8 export {
+  ss0 = slot 8 align 1
+block0(v0: i8):
+  v1 = symbol_addr @table
+  v2 = stack_addr ss0
+  v3 = iconst.i64 8
+  memcpy v2, v1, v3
+  v4 = uext.i64 v0
+  v5 = iconst.i64 7
+  v6 = band v4, v5
+  v7 = stack_addr ss0
+  v8 = iadd v7, v6
+  v9 = load.i8 notrap v8
+  return v9
+}
+func @two_tables(i8, i8) -> i8 export {
+  ss0 = slot 8 align 1
+block0(v0: i8, v10: i8):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 8
+  brif v10, block1, block2
+block1:
+  v1 = symbol_addr @table
+  memcpy v2, v1, v3
+  jump block3
+block2:
+  v11 = symbol_addr @other
+  memcpy v2, v11, v3
+  jump block3
+block3:
+  v4 = uext.i64 v0
+  v5 = iconst.i64 7
+  v6 = band v4, v5
+  v8 = iadd v2, v6
+  v9 = load.i8 notrap v8
+  return v9
+}
+func @written(i8) -> i8 export {
+  ss0 = slot 8 align 1
+block0(v0: i8):
+  v1 = symbol_addr @table
+  v2 = stack_addr ss0
+  v3 = iconst.i64 8
+  memcpy v2, v1, v3
+  v4 = uext.i64 v0
+  v5 = iconst.i64 7
+  v6 = band v4, v5
+  v8 = iadd v2, v6
+  store notrap v0, v8
+  v9 = load.i8 notrap v2+1
+  return v9
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> = vec![
+        ("is_word", vec![Val::i8(1)]),
+        ("is_word", vec![Val::i8(3)]),
+        ("is_word", vec![Val::i8(7)]),
+        ("two_tables", vec![Val::i8(3), Val::i8(0)]),
+        ("two_tables", vec![Val::i8(3), Val::i8(1)]),
+        ("written", vec![Val::i8(1)]),
+        ("written", vec![Val::i8(9)]),
+    ];
+    let m = passes(src, &["sroa", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "is_word");
+    assert_not(&t, "memcpy");
+    assert_not(&t, "stack_addr");
+    assert_has(&t, "symbol_addr @table");
+    // Two different sources, or a store into the copy: the slot stays.
+    assert_has(&text(&m, "two_tables"), "stack_addr");
+    assert_has(&text(&m, "written"), "stack_addr");
+    opt(src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn identical_noreturn_blocks_are_one_block() {
+    let src = r#"
+decl @fail(i64, i64) import cold noreturn
+decl @other(i64, i64) import cold noreturn
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 1
+  v4 = icmp ult v0, v1
+  brif v4, block1, block4
+block1:
+  v5 = icmp ult v2, v1
+  brif v5, block2, block5
+block2:
+  v6 = icmp ult v0, v2
+  brif v6, block3, block6
+block3:
+  v7 = iadd v0, v2
+  brif v7, block7, block8
+block4: cold
+  call @fail(v3, v1)
+  trap 1
+block5: cold
+  v8 = iconst.i64 1
+  call @fail(v8, v1)
+  trap 1
+block6: cold
+  v9 = iconst.i64 2
+  call @fail(v9, v1)
+  trap 1
+block7: cold
+  call @fail(v3, v7)
+  trap 1
+block8: cold
+  call @other(v3, v1)
+  trap 1
+}
+"#;
+    let m = passes(src, &["merge_ends"]);
+    let t = text(&m, "f");
+    // block5 is block4 (the same constant, defined elsewhere: the block
+    // that stays gets its own); a different
+    // constant, value or callee keeps its block.
+    assert_eq!(count(&t, "call @fail"), 3, "{t}");
+    assert_eq!(count(&t, "call @other"), 1, "{t}");
+    assert_not(&t, "v8 = iconst");
+    assert_eq!(count(&t, "iconst.i64 1"), 2, "{t}");
+}
+
+#[test]
+fn a_callee_is_inlined_twice_per_caller_unless_small() {
+    // `fill` stores 60 words (cost 60), `tiny` two: four calls of each.
+    let mut src = String::from("func @fill(i64, i64) local {\nblock0(v0: i64, v1: i64):\n");
+    for k in 0..60 {
+        src.push_str(&format!("  store v1, v0+{}\n", 8 * k));
+    }
+    src.push_str("  return\n}\n");
+    src.push_str(
+        r#"func @tiny(i64, i64) local {
+block0(v0: i64, v1: i64):
+  store v1, v0
+  store v1, v0+8
+  return
+}
+func @caller(i64, i64, i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+  call @fill(v0, v4)
+  call @fill(v1, v4)
+  call @fill(v2, v4)
+  call @fill(v3, v4)
+  call @tiny(v0, v4)
+  call @tiny(v1, v4)
+  call @tiny(v2, v4)
+  call @tiny(v3, v4)
+  return
+}
+"#,
+    );
+    let m = opt(&src, OptLevel::O3, &[]);
+    let t = text(&m, "caller");
+    assert_eq!(count(&t, "call @fill"), 2, "{t}");
+    assert_not(&t, "call @tiny");
+}

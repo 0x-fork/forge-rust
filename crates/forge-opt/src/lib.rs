@@ -146,6 +146,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "hoist", run: hoist::run },
     Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
+    Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
 ];
@@ -222,6 +223,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "small_copy",
             "fsched",
             "switch_branches",
+            "merge_ends",
             "layout",
             "compact",
         ],
@@ -268,6 +270,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "small_copy",
             "fsched",
             "switch_branches",
+            "merge_ends",
             "layout",
             "compact",
         ],
