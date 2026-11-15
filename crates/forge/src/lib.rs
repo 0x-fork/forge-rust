@@ -30,15 +30,25 @@ pub struct CompileOptions {
     /// wrappers by name). For wrappers the caller knows to only forward,
     /// such as the allocator shim of the crate being linked.
     pub import_redirects: Vec<(String, String)>,
-    /// Symbol names of the allocator entry points `alloc(size, align)`,
-    /// `dealloc(ptr, size, align)` and `realloc(ptr, old_size, align,
-    /// new_size)`, when they are known to end in the C allocator the way
-    /// Rust's `System` does on Unix: `malloc(size)` / `realloc(ptr,
-    /// new_size)` when `align <= 16 && align <= size`, `free(ptr)` always.
-    /// Calls where that condition is known (after optimization) call the C
-    /// function directly. A size of zero is not allowed by the entry
-    /// points' contract, so `align == 1` always qualifies.
-    pub system_alloc: Option<[String; 3]>,
+    /// The allocator entry points, when they are known to end in the C
+    /// allocator: calls whose alignment is known to be small enough (after
+    /// optimization) call the C function directly.
+    pub system_alloc: Option<SystemAlloc>,
+}
+
+/// Allocator entry points that end in the C allocator the way Rust's
+/// `System` does on Unix: `malloc(size)` / `realloc(ptr, new_size)` when
+/// `align <= 16 && align <= size`, `free(ptr)` always.
+#[derive(Clone, Debug)]
+pub struct SystemAlloc {
+    /// Symbol names of `alloc(size, align)`, `dealloc(ptr, size, align)`
+    /// and `realloc(ptr, old_size, align, new_size)`.
+    pub names: [String; 3],
+    /// The alignment `malloc` gives blocks of every size (16 on Apple
+    /// platforms; 1 when only `align <= size` is known to be enough, and
+    /// then a constant size is needed for alignments above 1: a size of
+    /// zero is not allowed by the entry points' contract).
+    pub malloc_align: u64,
 }
 
 impl Default for CompileOptions {
@@ -129,8 +139,8 @@ pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) 
             ir::unwind::split_unwind_edges(body);
         }
     }
-    if let Some(names) = &opts.system_alloc {
-        call_system_allocator(&mut module, names);
+    if let Some(sa) = &opts.system_alloc {
+        call_system_allocator(&mut module, sa);
     }
     for (from, to) in &opts.import_redirects {
         module.decls.redirect_import(from, to);
@@ -144,8 +154,9 @@ pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) 
 }
 
 /// See [`CompileOptions::system_alloc`].
-fn call_system_allocator(module: &mut ir::Module, names: &[String; 3]) {
+fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
     use ir::{InstData, Linkage, Signature, Type};
+    let (names, malloc_align) = (&sa.names, sa.malloc_align.max(1));
     let ids = [0, 1, 2].map(|k| module.decls.func_by_name(&names[k]).filter(|&id| module.decls.func(id).linkage == Linkage::Import));
     if ids.iter().all(|i| i.is_none()) {
         return;
@@ -165,7 +176,7 @@ fn call_system_allocator(module: &mut ir::Module, names: &[String; 3]) {
                 _ => None,
             };
             let small = |align: ir::Value, size: ir::Value| {
-                cst(align).is_some_and(|al| al == 1 || (matches!(al, 2 | 4 | 8 | 16) && cst(size).is_some_and(|s| s >= al)))
+                cst(align).is_some_and(|al| matches!(al, 1 | 2 | 4 | 8 | 16) && (al <= malloc_align || cst(size).is_some_and(|s| s >= al)))
             };
             let ok = match k {
                 0 => a.len() == 2 && body.num_results(i) == 1 && small(a[1], a[0]),

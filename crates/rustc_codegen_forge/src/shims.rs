@@ -2,7 +2,9 @@
 
 use forge_ir::builder::FunctionBuilder;
 use forge_ir::{Function, Linkage, Signature, Symbol as IrSym, Type, UnaryOp};
-use rustc_ast::expand::allocator::{AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, default_fn_name, global_fn_name};
+use rustc_ast::expand::allocator::{
+    AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, SpecialAllocatorMethod, default_fn_name, global_fn_name,
+};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_middle::ty::{self, Instance};
 use rustc_session::config::EntryFnType;
@@ -93,7 +95,17 @@ pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMeth
         let sig = Signature::new(&params, &returns);
         let wrapper = mangle_internal_symbol(tcx, &global_fn_name(method.name));
         let callee = mangle_internal_symbol(tcx, &default_fn_name(method.name));
-        create_wrapper_function(mcx, sig, &wrapper, &callee);
+        // std's `System` is the C allocator for alignments up to 16: the
+        // shim tests the alignment itself and jumps to `malloc`, `free` or
+        // `realloc`, instead of to `__rdl_*`, which does the same after
+        // one more jump (every allocation of the libraries comes here).
+        let fast = if crate::driver::system_malloc_fast_path(tcx) { method.special } else { None };
+        match fast {
+            Some(SpecialAllocatorMethod::Alloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "malloc", Some(1), &[0]),
+            Some(SpecialAllocatorMethod::Dealloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "free", None, &[0]),
+            Some(SpecialAllocatorMethod::Realloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "realloc", Some(2), &[0, 3]),
+            _ => create_wrapper_function(mcx, sig, &wrapper, &callee),
+        }
     }
     // Marker symbol checked by liballoc.
     let id = mcx.module.declare_func(&mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE), Signature::default(), Linkage::Export);
@@ -109,6 +121,55 @@ pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMeth
     }
     mcx.ssa = ssa;
     mcx.module.define_func(id, func);
+}
+
+/// `wrapper(args)`: `fast(args[fast_args])` when the argument `align` (if
+/// any) is at most 16, `slow(args)` otherwise.
+fn create_fast_wrapper(
+    mcx: &mut ModuleCx<'_>,
+    sig: Signature,
+    wrapper: &str,
+    slow: &str,
+    fast: &str,
+    align: Option<usize>,
+    fast_args: &[usize],
+) {
+    let rets: Vec<Type> = sig.returns.iter().map(|r| r.ty).collect();
+    let fast_params: Vec<Type> = fast_args.iter().map(|&k| sig.params[k].ty).collect();
+    let wrapper_id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
+    let slow_id = mcx.module.declare_func(slow, sig.clone(), Linkage::Import);
+    let fast_id = mcx.module.declare_func(fast, Signature::new(&fast_params, &rets), Linkage::Import);
+    for id in [slow_id, fast_id] {
+        mcx.module.decls.funcs[id.index()].nounwind = true;
+    }
+    let mut func = Function::new(wrapper, sig.clone());
+    let mut ssa = std::mem::take(&mut mcx.ssa);
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut ssa);
+        let block = b.create_block();
+        let args: Vec<_> = sig.params.iter().map(|p| b.append_block_param(block, p.ty)).collect();
+        b.switch_to_block(block);
+        b.seal_block(block);
+        let fargs: Vec<_> = fast_args.iter().map(|&k| args[k]).collect();
+        if let Some(a) = align {
+            let (fb, sb) = (b.create_block(), b.create_block());
+            let small = b.icmp_imm(forge_ir::IntCC::Ule, args[a], 16);
+            b.brif(small, fb, &[], sb, &[]);
+            b.switch_to_block(sb);
+            b.seal_block(sb);
+            let call = b.call(slow_id, &args, &rets);
+            let results: Vec<_> = b.func.inst_results(call).collect();
+            b.ret(&results);
+            b.switch_to_block(fb);
+            b.seal_block(fb);
+        }
+        let call = b.call(fast_id, &fargs, &rets);
+        let results: Vec<_> = b.func.inst_results(call).collect();
+        b.ret(&results);
+        b.finalize();
+    }
+    mcx.ssa = ssa;
+    mcx.module.define_func(wrapper_id, func);
 }
 
 fn create_wrapper_function(mcx: &mut ModuleCx<'_>, sig: Signature, wrapper: &str, callee: &str) {

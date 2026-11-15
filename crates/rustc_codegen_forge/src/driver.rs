@@ -132,21 +132,30 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
     }
 }
 
+/// Does std's `System` allocator end in `malloc`/`free`/`realloc` for
+/// alignments up to 16 on this target (`library/std/src/sys/alloc/unix.rs`)?
+/// Only enabled where it is tested: 64-bit Apple targets, whose `malloc`
+/// aligns every block to 16 bytes (`malloc(3)`), whatever its size.
+pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
+    let t = &tcx.sess.target;
+    t.is_like_darwin && t.pointer_width == 64 && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
+}
+
 /// The names of `__rust_alloc`, `__rust_dealloc` and `__rust_realloc` when
-/// they end in std's `System` allocator (see `allocator_redirects`) on a
-/// target where that is `malloc`/`free`/`realloc` for alignments up to 16
-/// (`library/std/src/sys/alloc/unix.rs`; only enabled where it is tested:
-/// 64-bit Apple targets). The fast path is then called directly, as LTO
+/// they end in std's `System` allocator (see `allocator_redirects`) and
+/// that has a `malloc` fast path: it is then called directly, as LTO
 /// inlines `__rdl_alloc` into its callers.
-fn system_alloc(tcx: TyCtxt<'_>) -> Option<[String; 3]> {
+fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
     use rustc_ast::expand::allocator::global_fn_name;
     use rustc_span::sym;
     use rustc_symbol_mangling::mangle_internal_symbol;
-    let t = &tcx.sess.target;
-    if !t.is_like_darwin || t.pointer_width != 64 || crate::env_flag("FORGE_NO_ALLOC_FAST_PATH") || allocator_redirects(tcx).is_empty() {
+    if !system_malloc_fast_path(tcx) || allocator_redirects(tcx).is_empty() {
         return None;
     }
-    Some([sym::alloc, sym::dealloc, sym::realloc].map(|m| mangle_internal_symbol(tcx, &global_fn_name(m))))
+    Some(crate::backend::SystemAlloc {
+        names: [sym::alloc, sym::dealloc, sym::realloc].map(|m| mangle_internal_symbol(tcx, &global_fn_name(m))),
+        malloc_align: 16,
+    })
 }
 
 /// With the default allocator, the shim this crate is linked with defines

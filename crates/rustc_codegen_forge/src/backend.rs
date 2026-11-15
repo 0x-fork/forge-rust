@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, OptLevel, compile_module, ir};
+pub(crate) use forge::{CompileOptions, OptLevel, SystemAlloc, compile_module, ir};
 
 /// Whether Forge has a backend for the LLVM-style `triple`.
 #[cfg(feature = "backend")]
@@ -31,7 +31,13 @@ mod stub {
         pub threads: usize,
         pub function_sections: bool,
         pub import_redirects: Vec<(String, String)>,
-        pub system_alloc: Option<[String; 3]>,
+        pub system_alloc: Option<SystemAlloc>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct SystemAlloc {
+        pub names: [String; 3],
+        pub malloc_align: u64,
     }
 
     pub(crate) fn check_target(_triple: &str) -> Result<(), String> {
