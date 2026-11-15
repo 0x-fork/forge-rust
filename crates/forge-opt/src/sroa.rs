@@ -180,34 +180,33 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
 
 /// Blocks reachable from the slot's escape points (where memory semantics
 /// must be kept). `None` if the slot never escapes.
-fn escaped_region(f: &Function, su: &SlotUses) -> Option<BitSet> {
+fn escaped_region(f: &Function, cfg: &Cfg, su: &SlotUses, work: &mut Vec<Block>) -> Option<BitSet> {
     if su.escapes.is_empty() {
         return None;
     }
     let mut m = BitSet::new(f.blocks.len());
-    let mut work: Vec<Block> = Vec::new();
+    work.clear();
     for &b in &su.escapes {
         if m.insert(b.index()) {
             work.push(b);
         }
     }
     while let Some(b) = work.pop() {
-        if let Some(t) = f.terminator(b) {
-            f.for_each_dest(t, |bc| {
-                if m.insert(bc.block.index()) {
-                    work.push(bc.block);
-                }
-            });
+        for &s in cfg.succs(b) {
+            if m.insert(s.index()) {
+                work.push(s);
+            }
         }
     }
     Some(m)
 }
 
 /// Restricts each slot to the accesses outside its escaped region.
-fn restrict(f: &Function, an: &mut Analysis) -> Vec<Option<BitSet>> {
+fn restrict(f: &Function, cfg: &Cfg, an: &mut Analysis) -> Vec<Option<BitSet>> {
     let mut regions = Vec::with_capacity(an.slots.len());
+    let mut work: Vec<Block> = Vec::new();
     for su in an.slots.iter_mut() {
-        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, su) };
+        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, cfg, su, &mut work) };
         if let Some(m) = &r {
             su.accesses.retain(|a| !m.contains(a.block.index()));
             su.memops.retain(|&(_, b)| !m.contains(b.index()));
@@ -226,7 +225,7 @@ pub fn sroa(f: &mut Function) -> bool {
     let cfg = &ana.cfg;
     let rpo = ana.rpo();
     let mut an = analyze(f, rpo);
-    let mut regions = restrict(f, &mut an);
+    let mut regions = restrict(f, cfg, &mut an);
     if an.slots.iter().all(|s| s.bad || (s.accesses.is_empty() && s.memops.is_empty())) {
         return removed;
     }
@@ -235,7 +234,7 @@ pub fn sroa(f: &mut Function) -> bool {
         if expand_memops(f, &an) {
             changed = true;
             an = analyze(f, rpo);
-            regions = restrict(f, &mut an);
+            regions = restrict(f, cfg, &mut an);
         }
     }
     changed |= promote(f, &an, &cfg, &regions);
