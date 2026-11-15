@@ -1241,3 +1241,58 @@ int main(void) {
         assert_eq!(dis.matches("\tb\t").count(), 0, "no jump:\n{dis}");
     }
 }
+
+/// The last word of a copy of `n` bytes is read at `[src, n - 8]` and
+/// written at `[dst, n - 8]`: one `sub` for the two accesses, where
+/// `add; ldur` and `add; stur` took two.
+#[test]
+fn accesses_at_the_same_distance_from_an_index_share_it() {
+    require_cc!();
+    let ir = r#"
+func @copy8to16(i64, i64, i64) export {
+block0(dst: i64, src: i64, n: i64):
+  v1 = load.i64 src
+  v2 = iadd src, n
+  v3 = load.i64 v2-8
+  store.i64 v1, dst
+  v4 = iadd dst, n
+  store.i64 v3, v4-8
+  return
+}
+
+func @last(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  v1 = iadd p, n
+  v2 = load.i8 v1-1
+  v3 = uext.i64 v2
+  return v3
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+void copy8to16(char *, const char *, uint64_t);
+uint64_t last(const char *, uint64_t);
+int main(void) {
+    const char *s = "abcdefghijklmnopqrstuvwxyz";
+    for (uint64_t n = 8; n <= 16; n += 4) {
+        char d[32];
+        memset(d, '.', sizeof d);
+        d[20] = 0;
+        copy8to16(d, s, n);
+        printf("%s ", d);
+    }
+    printf("%c%c\n", (int)last(s, 1), (int)last(s, 26));
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("idxshare", ir, c, opt), "abcdefgh............ abcdefghijkl........ abcdefghijklmnop.... az\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("\tsub\t").count(), 2, "one index per function:\n{dis}");
+        assert!(!dis.contains("\tadd\t") && !dis.contains("ldur\t") && !dis.contains("stur\t"), "indexed accesses:\n{dis}");
+    }
+}

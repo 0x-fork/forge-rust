@@ -413,6 +413,25 @@ impl<'a> Lower<'a> {
                         let rm = self.reg(args[1]);
                         return AMode::RegReg { rn, rm, scaled: false };
                     }
+                    // `[a + n - k]` is `[a, n - k]`: two instructions like
+                    // `add; ldur`, but the accesses of a block that end at
+                    // the same distance from `n` share `n - k` (the last
+                    // words of a copy of `n` bytes: its load and its store).
+                    if (-4095..0).contains(&offset) {
+                        let (x, y) = (self.f.resolve(args[0]), self.f.resolve(args[1]));
+                        let found = self.c.idx_tmps.iter().find(|e| e.1 == offset && (e.0 == y.0 || e.0 == x.0)).copied();
+                        let (base, t) = match found {
+                            Some((v, _, t)) => (if v == y.0 { x } else { y }, t),
+                            None => {
+                                let t = self.new_int();
+                                self.c.idx_tmps.push((y.0, offset, t));
+                                (x, t)
+                            }
+                        };
+                        self.fuse(d);
+                        let rn = self.reg(base);
+                        return AMode::RegReg { rn, rm: t, scaled: false };
+                    }
                 }
                 _ => {}
             }

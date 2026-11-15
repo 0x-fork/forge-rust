@@ -104,6 +104,9 @@ pub struct LowerCtx {
     aux_insts: Vec<MInst>,
     cases: Vec<(u64, BlockCall)>,
     stack: Vec<Block>,
+    /// Indexes `n - k` of the current block's `[base, n - k]` accesses
+    /// (see `amode`): value `n`, offset `-k`, the register of `n - k`.
+    idx_tmps: Vec<(u32, i64, Reg)>,
 }
 
 struct AuxBlock {
@@ -886,6 +889,7 @@ impl<'a> Lower<'a> {
         self.c.rev.clear();
         self.c.aux.clear();
         self.c.aux_insts.clear();
+        self.c.idx_tmps.clear();
         let mut block_args = (self.c.args_pool.len() as u32, self.c.args_pool.len() as u32);
         let insts = f.block_insts(b);
         for (k, &inst) in insts.iter().enumerate().rev() {
@@ -930,6 +934,25 @@ impl<'a> Lower<'a> {
                 self.c.rev.extend(cur.iter().rev());
                 self.c.cur = cur;
             }
+        }
+        // The indexes of `[base, n - k]` accesses: each `n - k` is computed
+        // once, before the first access that uses it.
+        for q in 0..self.c.idx_tmps.len() {
+            let (n, off, t) = self.c.idx_tmps[q];
+            let infos = &self.c.call_infos;
+            let first = self.c.rev.iter().rposition(|mi| {
+                let mut m = *mi;
+                let mut hit = false;
+                m.visit_operands(infos, &mut |r, _| hit |= *r == t);
+                hit
+            });
+            let Some(first) = first else { continue };
+            self.c.cur.clear();
+            let rn = self.reg(Value(n));
+            self.emit(MInst::AluRRImm12 { op: AluOp::Sub, sz: Size::X, rd: t, rn, imm: (-off) as u16, lsl12: false });
+            let cur = std::mem::take(&mut self.c.cur);
+            self.c.rev.splice(first + 1..first + 1, cur.iter().rev().copied());
+            self.c.cur = cur;
         }
         if is_entry {
             self.c.cur.clear();
