@@ -175,16 +175,31 @@ impl<'a> Lower<'a> {
                     }
                     AtomicRmwOp::Xchg => (AtomicOp::Swp, self.reg(value)),
                     AtomicRmwOp::Add => (AtomicOp::Add, self.reg(value)),
+                    // (Subtracting or masking with a constant, `fetch_sub(1)`
+                    // of a reference count: the constant is negated or
+                    // inverted here.)
                     AtomicRmwOp::Sub => {
-                        let v = self.reg(value);
-                        let t = self.new_int();
-                        self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd: t, rn: zr(), rm: v });
+                        let t = if let Some(c) = self.iconst(value) {
+                            self.consume(value);
+                            self.load_const(sz, if sz == Size::W { c.wrapping_neg() & 0xffff_ffff } else { c.wrapping_neg() })
+                        } else {
+                            let v = self.reg(value);
+                            let t = self.new_int();
+                            self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd: t, rn: zr(), rm: v });
+                            t
+                        };
                         (AtomicOp::Add, t)
                     }
                     AtomicRmwOp::And => {
-                        let v = self.reg(value);
-                        let t = self.new_int();
-                        self.emit(MInst::AluRRR { op: AluOp::Orn, sz, rd: t, rn: zr(), rm: v });
+                        let t = if let Some(c) = self.iconst(value) {
+                            self.consume(value);
+                            self.load_const(sz, if sz == Size::W { !c & 0xffff_ffff } else { !c })
+                        } else {
+                            let v = self.reg(value);
+                            let t = self.new_int();
+                            self.emit(MInst::AluRRR { op: AluOp::Orn, sz, rd: t, rn: zr(), rm: v });
+                            t
+                        };
                         (AtomicOp::Clr, t)
                     }
                     AtomicRmwOp::Or => (AtomicOp::Set, self.reg(value)),

@@ -536,6 +536,51 @@ int main(void) { printf("%lld %lld %lld %lld\n", xjump(5, 7), xjump(0, 7), xloop
     }
 }
 
+/// `fetch_sub` and `fetch_and` of a constant add the negated constant
+/// and clear the inverted one: no `neg` / `mvn` at run time.
+#[test]
+fn atomic_sub_and_of_constants() {
+    require_cc!();
+    let ir = r#"
+func @dec(i64) -> i64 export {
+block0(p: i64):
+  k = iconst.i64 1
+  o = atomic_rmw.i64 sub seqcst p, k
+  return o
+}
+func @mask8(i64) -> i64 export {
+block0(p: i64):
+  k = iconst.i8 15
+  o = atomic_rmw.i8 and seqcst p, k
+  r = uext.i64 o
+  return r
+}
+func @dec32(i64) -> i64 export {
+block0(p: i64):
+  k = iconst.i32 3
+  o = atomic_rmw.i32 sub seqcst p, k
+  r = uext.i64 o
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t dec(int64_t *); int64_t mask8(uint8_t *); int64_t dec32(uint32_t *);
+int main(void) {
+  int64_t x = 10; uint8_t b = 0xab; uint32_t w = 2;
+  int64_t a = dec(&x), m = mask8(&b), d = dec32(&w);
+  printf("%lld %lld %lld %u %lld %u\n", a, x, m, b, d, w);
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("atomk", ir, c, opt), "10 9 171 11 2 4294967295\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    assert!(!dis.contains("neg\t") && !dis.contains("mvn\t"), "constants are negated at compile time:\n{dis}");
+}
+
 #[test]
 fn atomics() {
     require_cc!();
