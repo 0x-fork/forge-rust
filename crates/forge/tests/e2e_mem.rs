@@ -1296,3 +1296,71 @@ int main(void) {
         assert!(!dis.contains("\tadd\t") && !dis.contains("ldur\t") && !dis.contains("stur\t"), "indexed accesses:\n{dis}");
     }
 }
+
+/// 64 bytes or more of zeroes (a `memset`, or eight and more adjacent
+/// zero words) are stored 32 at a time, from one zeroed vector register.
+#[test]
+fn zeroes_are_stored_as_vector_pairs() {
+    require_cc!();
+    let ir = r#"
+func @zero100(i64) export {
+block0(p: i64):
+  v1 = iconst.i8 0
+  v2 = iconst.i64 100
+  memset p, v1, v2
+  return
+}
+
+func @zero9(i64) export {
+block0(p: i64):
+  v1 = iconst.i64 0
+  store.i64 v1, p+16
+  store.i64 v1, p+24
+  store.i64 v1, p+32
+  store.i64 v1, p+40
+  store.i64 v1, p+48
+  store.i64 v1, p+56
+  store.i64 v1, p+64
+  store.i64 v1, p+72
+  store.i64 v1, p+80
+  return
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+void zero100(unsigned char *);
+void zero9(unsigned char *);
+static void show(const unsigned char *b, int n) {
+    int first = -1, last = -1, holes = 0;
+    for (int i = 0; i < n; i++) {
+        if (b[i] == 0) { if (first < 0) first = i; last = i; }
+    }
+    for (int i = first; i <= last; i++) holes += b[i] != 0;
+    printf("%d %d %d ", first, last, holes);
+}
+int main(void) {
+    unsigned char a[128], b[128];
+    memset(a, 0xaa, sizeof a);
+    memset(b, 0xbb, sizeof b);
+    zero100(a + 8);
+    zero9(b);
+    show(a, 128);
+    show(b, 128);
+    printf("\n");
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("zeroes", ir, c, opt), "8 107 0 16 87 0 \n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("movi").count(), 2, "a zeroed register per function:\n{dis}");
+        // 100 bytes: three pairs and an overlapping 16 bytes; nine words:
+        // two pairs and one word.
+        assert_eq!(dis.matches("stp\tq").count(), 5, "32 bytes per store:\n{dis}");
+        assert_eq!(dis.matches("xzr").count(), 1, "the ninth word:\n{dis}");
+    }
+}

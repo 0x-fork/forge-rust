@@ -1564,6 +1564,28 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             let d = self.reg(dst);
+            if kind == MemOpKind::Set && n >= 64 && self.iconst(src).is_some_and(|b| b & 0xff == 0) {
+                // Zeroes: 32 bytes per `stp q` of one zeroed vector register
+                // (16 per `stp xzr, xzr`); the tail is one or two
+                // overlapping 16-byte stores.
+                self.consume(src);
+                let z = self.new_vreg(RegClass::Vector);
+                self.emit(MInst::VecLoadConst { rd: z, bits: [0, 0] });
+                let n = n as i64;
+                let mut off = 0i64;
+                while n - off >= 32 {
+                    self.emit(MInst::StorePair { op: StoreOp::Q128, rt1: z, rt2: z, mem: AMode::RegOff { rn: d, off } });
+                    off += 32;
+                }
+                let rem = n - off;
+                if rem > 16 {
+                    self.emit(MInst::Store { op: StoreOp::Q128, rt: z, mem: AMode::RegOff { rn: d, off } });
+                }
+                if rem > 0 {
+                    self.emit(MInst::Store { op: StoreOp::Q128, rt: z, mem: AMode::RegOff { rn: d, off: n - 16 } });
+                }
+                return Ok(());
+            }
             if kind == MemOpKind::Copy && n >= 32 {
                 // 32 bytes per load/store pair of vector registers (16 with
                 // x16/x17); the tail is one or two overlapping 16-byte copies.
