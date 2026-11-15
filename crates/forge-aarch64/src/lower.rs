@@ -1364,8 +1364,24 @@ impl<'a> Lower<'a> {
             return int_cond(cc);
         }
         // Narrow: extend the first operand, use an extended-register or
-        // immediate compare for the second.
-        let ra = self.ext32(a, signed);
+        // immediate compare for the second. A signed compare of a byte or
+        // halfword just loaded loads it sign-extended (ldrsb / ldrsh). (The
+        // compare may itself be emitted later, at the branch that uses it:
+        // nothing may write memory from the load to the end of the block.)
+        let ra = if signed
+            && let Some(u) = user
+            && let Some(d) = self.fusable(a, u)
+            && let InstData::Load { ty: lty @ (Type::I8 | Type::I16), addr, offset, .. } = *self.f.inst(d)
+            && self.f.block_insts(Block::new(self.cur_block as usize)).last().is_some_and(|&t| self.c.inst_color[t.index()] == self.c.inst_color[d.index()])
+        {
+            self.fuse(d);
+            let mem = self.amode(addr, offset as i64, lty.bytes(), d);
+            let rd = self.new_int();
+            self.emit(MInst::Load { op: if lty == Type::I8 { LoadOp::S8W } else { LoadOp::S16W }, rd, mem });
+            rd
+        } else {
+            self.ext32(a, signed)
+        };
         if let Some(c) = self.iconst(b) {
             let cv = if signed { sext_bits(c, bits) } else { c as i64 };
             if let Some((imm, lsl12)) = imm12(cv as u64) {

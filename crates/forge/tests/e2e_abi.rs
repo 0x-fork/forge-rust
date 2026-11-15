@@ -505,3 +505,75 @@ int main(void) {
         assert!(!dis.contains(bad), "`{bad}`: an extension of a value already extended:\n{dis}");
     }
 }
+
+/// A signed compare of a byte or halfword just loaded loads it
+/// sign-extended (`ldrsb`/`ldrsh`), unless memory is written in between.
+#[test]
+fn signed_compare_of_a_loaded_byte() {
+    require_cc!();
+    let ir = r#"
+func @cont_byte(i64) -> i64 export {
+block0(p: i64):
+  b = load.i8 p
+  k = iconst.i8 192
+  c = icmp slt b, k
+  brif c, block1, block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2:
+  v2 = iconst.i64 2
+  return v2
+}
+func @neg_half(i64) -> i64 export {
+block0(p: i64):
+  h = load.i16 p+2
+  k = iconst.i16 65236
+  c = icmp sge h, k
+  brif c, block1, block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2:
+  v2 = iconst.i64 2
+  return v2
+}
+func @stored_between(i64) -> i64 export {
+block0(p: i64):
+  b = load.i8 p
+  z = iconst.i8 0
+  k = iconst.i8 192
+  c = icmp slt b, k
+  store z, p
+  brif c, block1, block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2:
+  v2 = iconst.i64 2
+  return v2
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t cont_byte(int8_t *); int64_t neg_half(int16_t *); int64_t stored_between(int8_t *);
+int main(void) {
+  int8_t b[] = { -100, 5, -64, -65, 127 };
+  for (int i = 0; i < 5; i++) printf("%lld ", cont_byte(&b[i]));
+  int16_t h[] = { 0, -300, 0, -301, 0, 7 };
+  for (int i = 0; i < 6; i += 2) printf("%lld ", neg_half(&h[i]));
+  int8_t s[] = { -100, 5 };
+  printf("%lld %lld %d %d\n", stored_between(&s[0]), stored_between(&s[1]), s[0], s[1]);
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("ldrsb", ir, c, opt), "1 2 2 1 2 1 2 1 1 2 0 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(dis.contains("ldrsb\t") && dis.contains("ldrsh\t"), "sign-extending loads:\n{dis}");
+        assert_eq!(dis.matches("sxtb").count(), 1, "only the load before the store is extended apart:\n{dis}");
+    }
+}
