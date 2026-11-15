@@ -79,13 +79,46 @@ pub fn escape_bytes(bytes: &[u8]) -> String {
     s
 }
 
-/// Prints a whole module.
+/// Prints a whole module. The functions of a large module are printed on
+/// several threads (the text is the same).
 pub fn module_to_string(m: &Module) -> String {
     let mut out = String::new();
     write_decls(&mut out, &m.decls, |id| m.body(id).is_some()).unwrap();
-    for (id, f) in m.defined_funcs() {
-        out.push('\n');
-        write_function(&mut out, f, Some(&m.decls), Some(id)).unwrap();
+    let funcs: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
+    let print = |funcs: &[(FuncId, &Function)], out: &mut String| {
+        for &(id, f) in funcs {
+            out.push('\n');
+            write_function(out, f, Some(&m.decls), Some(id)).unwrap();
+        }
+    };
+    // Groups of consecutive functions, taken by the threads in turn; a
+    // group's text goes where the group is.
+    const GROUP: usize = 32;
+    let insts: usize = funcs.iter().map(|(_, f)| f.insts.len()).sum();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(funcs.len() / (2 * GROUP));
+    if threads <= 1 || insts < 50_000 {
+        print(&funcs, &mut out);
+        return out;
+    }
+    let groups: Vec<&[(FuncId, &Function)]> = funcs.chunks(GROUP).collect();
+    let texts: Vec<std::sync::OnceLock<String>> = groups.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(group) = groups.get(g) else { break };
+                    let mut text = String::new();
+                    print(group, &mut text);
+                    let _ = texts[g].set(text);
+                }
+            });
+        }
+    });
+    out.reserve(texts.iter().map(|t| t.get().map_or(0, |t| t.len())).sum());
+    for t in &texts {
+        out.push_str(t.get().expect("a group was not printed"));
     }
     out
 }
