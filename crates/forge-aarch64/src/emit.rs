@@ -552,7 +552,8 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
 ///         ret
 /// ```
 /// The first run stays first, and so does a run holding a jump table or
-/// one of its targets (a table reaches them by short forward offsets).
+/// one of its targets (a table reaches them by short forward offsets); a
+/// run only moves to a jump within `MAX_DIST` of it.
 /// Not with long branches (a conditional branch then hops over the `b`
 /// after it). Returns the number of bytes removed.
 fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
@@ -561,6 +562,10 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     const FIXED: u8 = 4;
     const MOVED: u8 = 8;
     const GONE_W: u8 = 16;
+    /// A run moves at most this far (bytes): hot code stays where the
+    /// block order put it, away from the cold blocks at the end (without
+    /// the limit realworld runs 0.8% more cycles; with 2048, 0.3%).
+    const MAX_DIST: i64 = 128;
     let len = ec.code.len();
     let n = len / 4;
     // (Every `tbz` stays in reach: 32 KB.)
@@ -642,6 +647,9 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         }
         let ti = t / 4;
         if ti == 0 || state[ti] & START == 0 || state[ti] & (FIXED | MOVED) != 0 {
+            continue;
+        }
+        if (t as i64 - f.at as i64).abs() > MAX_DIST {
             continue;
         }
         let (k, r) = (run_of(&starts, a), run_of(&starts, ti));
