@@ -1210,8 +1210,10 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
             InstData::Switch { arg, .. } => arg,
             _ => continue,
         };
-        // Not a loop header, no self-successor.
-        if cfg.preds(b).iter().any(|&p| dt.dominates(b, p)) || cfg.succs(b).contains(&b) {
+        // Not a loop header, no self-successor. (A predecessor that an
+        // earlier round left unreachable is no back edge: `dominates` says
+        // yes for every unreachable block.)
+        if cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p)) || cfg.succs(b).contains(&b) {
             continue;
         }
         let mut threads: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
