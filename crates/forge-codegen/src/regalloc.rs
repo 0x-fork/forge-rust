@@ -374,8 +374,8 @@ pub struct RegAllocator {
     hint_vreg: Vec<u32>,
     /// Union-find over vregs joined by a block argument / parameter pair or
     /// a vreg-to-vreg move: values that cost no move when they share a
-    /// register. Per root: the register asked for by a fixed hint of some
-    /// member, and the register the first allocated member got.
+    /// register. Per root: the register the first allocated member got, and
+    /// the register asked for by a fixed hint of some member.
     copy_class: Vec<u32>,
     /// The vreg is in a class with other vregs.
     in_class: Vec<bool>,
@@ -1026,12 +1026,15 @@ impl RegAllocator {
         }
     }
 
-    /// The register the copy class of `vreg` would like: the fixed hint of
-    /// a member, else the register of the first member allocated.
+    /// The register the copy class of `vreg` would like: the register of
+    /// the first member allocated, else the fixed hint of a member. (A
+    /// fixed hint first would pull the whole class towards, say, the
+    /// register of one call result, away from where its other members
+    /// already are.)
     #[inline]
     fn class_hint(&self, vreg: u32) -> Option<PReg> {
         let r = self.class_root(vreg) as usize;
-        let h = if self.class_pref[r] != NO_REG { self.class_pref[r] } else { self.class_reg[r] };
+        let h = if self.class_reg[r] != NO_REG { self.class_reg[r] } else { self.class_pref[r] };
         (h != NO_REG).then_some(PReg(h))
     }
 
