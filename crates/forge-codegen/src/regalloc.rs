@@ -2175,6 +2175,176 @@ impl RegAllocator {
         }
     }
 
+    /// A block parameter that starts in a register where no instruction
+    /// reads it for a while, while some argument arrives in the slot they
+    /// share, is loaded on that edge only to sit there: around a loop,
+    /// once per turn (a result carried to the exit, with a cold call in
+    /// the loop that sent it to memory). It waits in the slot instead, up
+    /// to the block of the first instruction that reads it, when the
+    /// reloads this brings (where it is in a register afterwards, and
+    /// where it is passed on to a parameter that is not in the slot) are
+    /// fewer and no more weighted by loop depth, or weigh half as much at
+    /// most. The edges then store what they had in a register, as they
+    /// did, and the shared slot costs nothing.
+    fn params_wait_in_slot(&mut self, f: &RaFunc) {
+        let nv = f.vreg_class.len();
+        for v in 0..nv {
+            let slot = self.spill_slot[v];
+            let (s, e) = (self.child_start[v] as usize, self.child_start[v + 1] as usize);
+            if slot == NONE || e - s < 2 {
+                continue;
+            }
+            let dp = self.def_pos[v];
+            let db = self.def_block[v] as usize;
+            if dp != 2 * f.blocks[db].inst_start {
+                continue;
+            }
+            let Some(k) = f.block_params(db).iter().position(|p| p.index() == v) else { continue };
+            let first = self.child_at(v as u32, dp);
+            let it = &self.intervals[first as usize];
+            if it.reg == NO_REG || it.start() != dp {
+                continue;
+            }
+            let here = Loc::Stack(slot);
+            // (count, weight) of the reloads that go and of those that come.
+            let (mut gone, mut new) = ((0u32, 0u32), (0u32, 0u32));
+            let mut ok = true;
+            for &p in &self.preds[self.pred_start[db] as usize..self.pred_start[db + 1] as usize] {
+                let pb = &f.blocks[p as usize];
+                let Some(&a) = f.block_args(p as usize).get(k) else {
+                    ok = false;
+                    break;
+                };
+                if pb.succ_len != 1 || self.child_start[a.index()] == self.child_start[a.index() + 1] {
+                    ok = false;
+                    break;
+                }
+                if self.loc_of(self.child_at(a.0, 2 * (pb.inst_end - 1))) == here {
+                    gone = (gone.0 + 1, gone.1 + self.block_weight[p as usize]);
+                }
+            }
+            if !ok || gone.0 == 0 {
+                continue;
+            }
+            // The instructions that read it are in one block: it is in its
+            // register from the start of that block to the last of them
+            // (`r..r2`), and waits in the slot before and after.
+            let end = it.end();
+            let mut reads = it.uses.iter().filter(|&&u| u & 1 != 0).map(|&u| u >> 1);
+            let (r, r2) = match reads.next() {
+                Some(u0) => {
+                    let ub = self.inst_block[(u0 / 2) as usize];
+                    let mut last = u0;
+                    let mut one = true;
+                    for u in reads {
+                        one &= self.inst_block[(u / 2) as usize] == ub;
+                        last = u;
+                    }
+                    if !one {
+                        continue;
+                    }
+                    (self.block_start[ub as usize], ((last | 1) + 1).min(end))
+                }
+                None => (end, end),
+            };
+            if r <= dp {
+                continue;
+            }
+            let waits = |pos: u32| it.covers(pos) && !(r <= pos && pos < r2);
+            // A reload in a block the parameter's block cannot be reached
+            // from runs once, on the way out (whatever the linear order
+            // makes of the cold blocks laid out after it).
+            let mut seen: Vec<bool> = Vec::new();
+            let mut work: Vec<u32> = Vec::new();
+            let mut weight_at = |b: usize, w: u32| -> u32 {
+                seen.clear();
+                seen.resize(f.blocks.len(), false);
+                work.clear();
+                work.push(b as u32);
+                seen[b] = true;
+                while let Some(x) = work.pop() {
+                    if x as usize == db {
+                        return w;
+                    }
+                    for &sx in f.block_succs(x as usize) {
+                        if !std::mem::replace(&mut seen[sx as usize], true) {
+                            work.push(sx);
+                        }
+                    }
+                }
+                1
+            };
+            // The next piece, when it goes on in a register inside a block.
+            if r2 < end || r == end {
+                if let Some(&nx) = self.child_order[s..e].iter().find(|&&c| self.intervals[c as usize].start() >= end) {
+                    let n = &self.intervals[nx as usize];
+                    let nb = self.inst_block[(n.start() / 2) as usize];
+                    if n.start() == end && n.reg != NO_REG && self.block_start[nb as usize] != n.start() {
+                        new = (new.0 + 1, new.1 + weight_at(nb as usize, self.block_weight[nb as usize]));
+                    }
+                }
+            }
+            // Blocks entered from where it waits with the value in a register.
+            for &sb in &self.livein[self.livein_start[v] as usize..self.livein_start[v + 1] as usize] {
+                let ss = self.block_start[sb as usize];
+                let in_reg = if it.covers(ss) { r <= ss && ss < r2 } else { self.intervals[self.child_at(v as u32, ss) as usize].reg != NO_REG };
+                if !in_reg {
+                    continue;
+                }
+                for &p in &self.preds[self.pred_start[sb as usize] as usize..self.pred_start[sb as usize + 1] as usize] {
+                    if waits(2 * (f.blocks[p as usize].inst_end - 1)) {
+                        let w = self.block_weight[if f.blocks[p as usize].succ_len == 1 { p as usize } else { sb as usize }];
+                        new = (new.0 + 1, new.1 + weight_at(sb as usize, w));
+                    }
+                }
+            }
+            // Parameters it is passed on to from there.
+            for &u in it.uses.iter().filter(|&&u| u & 1 == 0 && waits(u >> 1)) {
+                let b = self.inst_block[(u >> 2) as usize] as usize;
+                let bl = &f.blocks[b];
+                if bl.arg_len == 0 {
+                    continue;
+                }
+                let sb = f.succs[bl.succ_start as usize] as usize;
+                let ss = 2 * f.blocks[sb].inst_start;
+                for (&a, &par) in f.block_args(b).iter().zip(f.block_params(sb)) {
+                    if a.index() != v || self.child_start[par.index()] == self.child_start[par.index() + 1] {
+                        continue;
+                    }
+                    if self.loc_of(self.child_at(par.0, ss)) != here {
+                        new = (new.0 + 1, new.1 + weight_at(sb, self.block_weight[b]));
+                    }
+                }
+            }
+            let fewer = (new.0 < gone.0 && new.1 <= gone.1) || (new.0 == gone.0 && new.1 < gone.1);
+            if !fewer && new.1 * 2 > gone.1 {
+                continue;
+            }
+            let reg = it.reg;
+            let mut regroup = false;
+            if r2 < end && r2 > dp {
+                let t = self.split(first, r2);
+                if t != NONE {
+                    self.intervals[t as usize].spilled = true;
+                    regroup = true;
+                }
+            }
+            if r < r2 {
+                let t = self.split(first, r);
+                if t != NONE {
+                    self.intervals[t as usize].reg = reg;
+                    regroup = true;
+                }
+            }
+            let it = &mut self.intervals[first as usize];
+            it.reg = NO_REG;
+            it.spilled = true;
+            if regroup {
+                self.group_pieces(nv);
+            }
+        }
+    }
+
     /// Sends a spilled value back to its slot between two uses that are
     /// far apart. Linear scan leaves a reloaded value in its register for
     /// as long as nothing evicts it; in the linear order, the blocks
@@ -2420,6 +2590,7 @@ impl RegAllocator {
         self.group_pieces(nv);
         self.recolor(f, env);
         self.share_slots(f);
+        self.params_wait_in_slot(f);
         if self.trim_reloads(f) {
             self.group_pieces(nv);
         }
