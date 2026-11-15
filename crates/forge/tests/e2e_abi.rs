@@ -577,3 +577,109 @@ int main(void) {
         assert_eq!(dis.matches("sxtb").count(), 1, "only the load before the store is extended apart:\n{dis}");
     }
 }
+
+/// Narrow values that need no extension before a compare: the difference
+/// of a range check that does not wrap, a shift right by a constant, and
+/// the selector of a compare tree (tested with `w` compares) that the
+/// calling convention extends.
+#[test]
+fn narrow_compares_without_extension() {
+    require_cc!();
+    let two = "block1:\n  v1 = iconst.i64 1\n  return v1\nblock2:\n  v2 = iconst.i64 0\n  return v2\n}\n";
+    let ir = format!(
+        r#"
+decl @c_kind(i64) -> i8 zext import
+func @is_digit(i64) -> i64 export {{
+block0(p: i64):
+  b = load.i8 p
+  k48 = iconst.i8 48
+  d = isub b, k48
+  k10 = iconst.i8 10
+  c = icmp ult d, k10
+  brif c, block1, block2
+{two}
+func @not_upper(i64) -> i64 export {{
+block0(p: i64):
+  b = load.i8 p
+  km = iconst.i8 191
+  d = iadd b, km
+  k25 = iconst.i8 25
+  c = icmp ugt d, k25
+  brif c, block1, block2
+{two}
+func @hi_nibble(i64) -> i64 export {{
+block0(p: i64):
+  b = load.i8 p
+  k4 = iconst.i8 4
+  h = ushr b, k4
+  k3 = iconst.i8 3
+  c = icmp eq h, k3
+  brif c, block1, block2
+{two}
+func @sw_call(i64) -> i64 export {{
+block0(x: i64):
+  k = call @c_kind(x)
+  switch k, block3 [0: block1, 7: block2]
+block1:
+  v1 = iconst.i64 10
+  return v1
+block2:
+  v2 = iconst.i64 20
+  return v2
+block3:
+  v3 = iconst.i64 30
+  return v3
+}}
+func @sw_word(i32) -> i64 export {{
+block0(x: i32):
+  switch x, block3 [0: block1, 4294967295: block2]
+block1:
+  v1 = iconst.i64 10
+  return v1
+block2:
+  v2 = iconst.i64 20
+  return v2
+block3:
+  v3 = iconst.i64 30
+  return v3
+}}
+"#
+    );
+    // A range that wraps around 2^8 keeps its extension.
+    let wrap = format!(
+        "func @wrap_range(i64) -> i64 export {{\nblock0(p: i64):\n  b = load.i8 p\n  k250 = iconst.i8 250\n  d = isub b, k250\n  k10 = iconst.i8 10\n  c = icmp ult d, k10\n  brif c, block1, block2\n{two}"
+    );
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t is_digit(uint8_t *); int64_t not_upper(uint8_t *); int64_t hi_nibble(uint8_t *); int64_t wrap_range(uint8_t *);
+int64_t sw_call(int64_t); int64_t sw_word(int64_t);
+uint8_t c_kind(int64_t x) { return (uint8_t)x; }
+int main(void) {
+  uint8_t b[] = { '5', '/', ':', 0, 255, '0', '9', 'A', 'Z', '@', '[', 0x30, 0x3f, 0x40, 3, 250, 5, 249 };
+  for (int i = 0; i < 7; i++) printf("%lld", is_digit(&b[i]));
+  printf(" ");
+  for (int i = 3; i < 11; i++) printf("%lld", not_upper(&b[i]));
+  printf(" ");
+  for (int i = 11; i < 14; i++) printf("%lld", hi_nibble(&b[i]));
+  printf(" ");
+  for (int i = 14; i < 18; i++) printf("%lld", wrap_range(&b[i]));
+  printf(" %lld %lld %lld %lld", sw_call(0), sw_call(7), sw_call(8), sw_call(256));
+  printf(" %lld %lld %lld %lld\n", sw_word(0), sw_word(-1), sw_word(5), sw_word(0x7fffffff00000000ll));
+  return 0;
+}
+"#;
+    let all = format!("{ir}{wrap}");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("narrowcmp", &all, c, opt), "1000011 11110011 110 1100 10 20 30 10 10 20 30 10\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(&ir);
+    for bad in ["uxtb", "and\tw", "tst\t", "cmp\tx", "cbz\tx"] {
+        assert!(!dis.contains(bad), "`{bad}`: an extension that is not needed:\n{dis}");
+    }
+    assert!(!dis.lines().any(|l| l.contains("mov\tw") && !l.contains('#')), "a 32-bit selector is not extended:\n{dis}");
+    let dis = common::disasm_ir(&format!("{wrap}"));
+    if !dis.is_empty() {
+        assert!(dis.contains("uxtb") || dis.contains("and\tw"), "a wrapping range is tested on 8 bits:\n{dis}");
+    }
+}

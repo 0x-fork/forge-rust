@@ -713,6 +713,12 @@ impl<'a> Lower<'a> {
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     ty.bits() <= 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some())
                 }
+                // A logical shift right by a constant is `ubfx w` (`lsr w`),
+                // by a register `lsr w` for 32 bits.
+                InstData::Binary { op: BinaryOp::Ushr, args } => match self.iconst(args[1]) {
+                    Some(k) => ty.bits() <= 32 && k & (ty.bits() as u64 - 1) != 0,
+                    None => ty.bits() == 32,
+                },
                 // 32-bit arithmetic is a `w` instruction, which clears the
                 // upper half of its register.
                 InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor, .. } => {
@@ -1378,7 +1384,9 @@ impl<'a> Lower<'a> {
         // halfword just loaded loads it sign-extended (ldrsb / ldrsh). (The
         // compare may itself be emitted later, at the branch that uses it:
         // nothing may write memory from the load to the end of the block.)
-        let ra = if signed
+        let ra = if self.is_range_check(cc, a, b) {
+            self.reg(a)
+        } else if signed
             && let Some(u) = user
             && let Some(d) = self.fusable(a, u)
             && let InstData::Load { ty: lty @ (Type::I8 | Type::I16), addr, offset, .. } = *self.f.inst(d)
@@ -1414,6 +1422,41 @@ impl<'a> Lower<'a> {
         };
         self.emit(MInst::AluRRRExt { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: ra, rm: rb, ext, amt: 0 });
         int_cond(cc)
+    }
+
+    /// `(x - m) cc k` on bytes or halfwords, the test of `m <= x < m + K`:
+    /// when `x` is zero-extended in its register and the range does not
+    /// wrap (`m + K <= 2^bits`), the 32-bit difference `sub w, w, #m`
+    /// leaves compares below `K` like the narrow one does (it is huge where
+    /// the narrow one wraps to `2^bits - m` or more), so it needs no
+    /// extension.
+    fn is_range_check(&self, cc: IntCC, a: Value, b: Value) -> bool {
+        let f = self.f;
+        let bits = self.ty(a).bits();
+        let Some(k) = self.iconst(b) else { return false };
+        let bound = match cc {
+            IntCC::Ult | IntCC::Uge => k,
+            IntCC::Ule | IntCC::Ugt => k + 1,
+            _ => return false,
+        };
+        let ValueDef::Result(d, 0) = f.value_def(f.resolve(a)) else { return false };
+        // As `lower_addsub` reads them: `x - m` is a sub of a positive or an
+        // add of a negative constant.
+        let (x, m) = match *f.inst(d) {
+            InstData::Binary { op: BinaryOp::Isub, args: [x, c] } => match self.iconst(c) {
+                Some(c) if sext_bits(c, bits) > 0 => (x, sext_bits(c, bits) as u64),
+                _ => return false,
+            },
+            InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } => {
+                let (x, c) = if self.iconst(p).is_some() && self.iconst(q).is_none() { (q, p) } else { (p, q) };
+                match self.iconst(c) {
+                    Some(c) if sext_bits(c, bits) < 0 => (x, sext_bits(c, bits).unsigned_abs()),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        bits < 32 && m < 4096 && m + bound <= 1 << bits && self.known_zext32(x)
     }
 
     fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Cond {
@@ -1498,13 +1541,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let _ = inst;
-        let sel = self.ext64(arg, false);
         let n = cases.len() as u64;
         let min = cases[0].0;
         let max = cases[cases.len() - 1].0;
         let range = max.wrapping_sub(min).wrapping_add(1);
         if n >= 4 && range != 0 && range <= 3 * n && range <= 1 << 16 {
             // Dense: bounds check + jump table.
+            let sel = self.ext64(arg, false);
             let idx = if min == 0 {
                 sel
             } else {
@@ -1542,8 +1585,15 @@ impl<'a> Lower<'a> {
             // created? Order does not matter for correctness.
             self.push_aux(jt_id, (0, 0));
             self.c.cur = main_cur;
+        } else if self.ty(arg).bits() <= 32 && cases.iter().all(|c| c.0 <= u32::MAX as u64) {
+            // The tests of a selector of at most 32 bits are `w` compares:
+            // it only has to be extended to 32 bits, which a 32-bit value
+            // and a narrow one the calling convention extends already are.
+            let sel = self.ext32(arg, false);
+            self.switch_tree(sel, Size::W, &cases, default);
         } else {
-            self.switch_tree(sel, &cases, default);
+            let sel = self.ext64(arg, false);
+            self.switch_tree(sel, Size::X, &cases, default);
         }
         self.c.cases = cases;
         Ok(())
@@ -1560,7 +1610,7 @@ impl<'a> Lower<'a> {
 
     /// Emits a binary/linear compare tree for `cases`; the first test goes
     /// into the current (main) block, the others into auxiliary blocks.
-    fn switch_tree(&mut self, sel: Reg, cases: &[(u64, BlockCall)], default: BlockCall) {
+    fn switch_tree(&mut self, sel: Reg, sz: Size, cases: &[(u64, BlockCall)], default: BlockCall) {
         let mut nodes: Vec<(u32, u64, Cond, u32, u32)> = Vec::new();
         // With more than one leaf chain, several blocks fall back to default.
         let force = cases.len() > 3;
@@ -1568,11 +1618,11 @@ impl<'a> Lower<'a> {
         self.tree_nodes(cases, default, force, NONE, &mut nodes, &mut ndef);
         for (id, val, cond, t, e) in nodes {
             if id == NONE {
-                let kind = self.switch_test(sel, val, cond);
+                let kind = self.switch_test(sel, sz, val, cond);
                 self.emit(MInst::CondBr { kind, taken: t, not_taken: e });
             } else {
                 let saved = std::mem::take(&mut self.c.cur);
-                let kind = self.switch_test(sel, val, cond);
+                let kind = self.switch_test(sel, sz, val, cond);
                 self.emit(MInst::CondBr { kind, taken: t, not_taken: e });
                 self.push_aux(id, (0, 0));
                 self.c.cur = saved;
@@ -1582,11 +1632,11 @@ impl<'a> Lower<'a> {
 
     /// The test `sel cond val` of a switch tree node: `cbz` for case 0,
     /// else a compare and the condition.
-    fn switch_test(&mut self, sel: Reg, val: u64, cond: Cond) -> CondBrKind {
+    fn switch_test(&mut self, sel: Reg, sz: Size, val: u64, cond: Cond) -> CondBrKind {
         if val == 0 && cond == Cond::Eq {
-            return CondBrKind::Zero(sel, Size::X);
+            return CondBrKind::Zero(sel, sz);
         }
-        self.cmp_imm(sel, val, Size::X);
+        self.cmp_imm(sel, val, sz);
         CondBrKind::Cond(cond)
     }
 
