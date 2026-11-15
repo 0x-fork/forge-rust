@@ -64,6 +64,21 @@ of the plugin), `FORGE_THREADS` (`1` turns the parallel frontend off),
 `FORGE_VERBOSE=1` (one line per rustc invocation: hit or miss, and why a unit
 was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key).
 
+`FORGE_BUILD_STD=1 forge build` (or `run`) also compiles the standard library
+with Forge (`cargo -Zbuild-std`; needs the `rust-src` component), with the
+profile of the build. The store keeps it like any dependency: it is built
+once per toolchain, target and set of flags (about 8 s), and the binary goes
+to `target/<triple>/<profile>`. It is opt-in because it does not pay yet:
+measured on synbench and realworld, the binaries are 2.3% larger (Forge's
+code for std's cold paths, the backtrace symbolizer above all, is 1.4x
+LLVM's, more than the unwind tables a `panic = "abort"` std saves) and take
+about 3% more cycles (`__rdl_alloc` gets a frame, `memchr`, `fmt::write`).
+The sysroot crates are compiled at -O2: Forge's -O3 made them larger still
+(binaries +5-6%) and no faster.
+`scripts/forge-sysroot.sh` builds the same std as a sysroot for
+`rustc --sysroot` (`SYSROOT=dir tests/run_unwind.sh`,
+`bench/run.py --sysroot dir`).
+
 | cargo command | what `forge` does |
 |---|---|
 | `build`, `run`, `rustc`, `install` | Forge backend + store + parallel frontend |

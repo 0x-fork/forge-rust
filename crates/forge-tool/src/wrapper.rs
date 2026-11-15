@@ -251,6 +251,10 @@ impl Invocation {
     pub fn uses_forge(&self, ctx: &Ctx) -> bool {
         ctx.backend.is_some()
             && (self.panic_abort || ctx.unwind)
+            // With `-Zbuild-std`: its build script enables the `f16` and
+            // `f128` routines from the cfgs of rustc's default backend,
+            // and the plugin has neither type.
+            && self.crate_name != "compiler_builtins"
             && !self.crate_types.iter().any(|t| t == "proc-macro")
             && self.target.as_deref().is_none_or(|t| t == HOST_TARGET)
             && self.emit.iter().any(|e| e == "link")
@@ -871,6 +875,12 @@ impl Unit<'_> {
 
 /// Entry point: `args` is `<rustc> <rustc args...>`, as cargo runs a
 /// `RUSTC_WRAPPER`. Returns the exit code.
+/// A crate of the standard library's build (`cargo -Zbuild-std` passes
+/// `-Z force-unstable-if-unmarked` to those, and to nothing else).
+fn is_sysroot_crate(args: &[String]) -> bool {
+    args.windows(2).any(|w| w[0] == "-Z" && w[1] == "force-unstable-if-unmarked") || args.iter().any(|a| a == "-Zforce-unstable-if-unmarked")
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some((rustc, rargs)) = args.split_first() else { return 2 };
     let Some(ctx) = Ctx::from_env() else { return exec_plain(rustc, rargs, &[]) };
@@ -900,6 +910,14 @@ pub fn run(args: &[String]) -> i32 {
     // name: the same proc-macro is then byte-identical in every project.
     if inv.crate_types.iter().any(|t| t == "proc-macro") && cfg!(target_os = "macos") && !ctx.no_store {
         extra.push(format!("-Clink-arg=-Wl,-install_name,@rpath/lib{}.dylib", inv.output_stem()));
+    }
+    // The standard library (`-Zbuild-std`; cargo marks its crates) at -O2
+    // when Forge compiles it: what stays in its objects is mostly cold
+    // (the backtrace symbolizer), and Forge's -O3 inlining makes that 7%
+    // more text for the whole binary and 1.5% more cycles than its -O2
+    // (synbench and realworld). Generic code is compiled by its users.
+    if uses_forge && is_sysroot_crate(rargs) && rargs.windows(2).any(|w| w[0] == "-C" && w[1] == "opt-level=3") {
+        extra.push("-Copt-level=2".to_string());
     }
     let hashed_extra = extra.clone();
     if uses_forge {

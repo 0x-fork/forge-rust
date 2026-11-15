@@ -26,6 +26,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 const MAX_MEMOP_EXPAND: u64 = 128;
+/// Field stores on the edges entering escaped regions (accesses x edges,
+/// over the slots promoted outside their escaped region) a function may
+/// have, in all and per instruction, before the slots that need more than
+/// `MAX_SLOT_STORE_BACKS` stay in memory.
+const MAX_STORE_BACKS: usize = 4096;
+const MAX_STORE_BACKS_PER_INST: usize = 16;
+const MAX_SLOT_STORE_BACKS: usize = 32;
 
 #[derive(Copy, Clone, Debug)]
 struct Access {
@@ -429,11 +436,39 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
     let mut written: Vec<u128> = Vec::new();
     // Slots promoted only outside their escaped region: (slot, first var, fields).
     let mut partial: Vec<(StackSlot, u32, Vec<Field>)> = Vec::new();
+    // Every edge into a slot's escaped region stores every field back, and
+    // keeps the fields alive up to it. Slots that the cleanup code of a
+    // function with thousands of unwinding calls drops have thousands of
+    // such edges each (`proc_macro::quote::quote` with unwinding: 32 per
+    // instruction, 6 MB of code and 50 s in the register allocator; the
+    // parsers of `syn` reach 6): past a budget for the function, the slots
+    // with many store-backs stay in memory.
+    let mut store_backs: Vec<usize> = vec![0; an.slots.len()];
+    let mut total = 0usize;
+    for (si, su) in an.slots.iter().enumerate() {
+        let Some(m) = &regions[si] else { continue };
+        if su.bad || !su.memops.is_empty() || su.accesses.is_empty() {
+            continue;
+        }
+        let mut edges = 0;
+        for b in 0..f.blocks.len() {
+            if !m.contains(b) {
+                edges += f.successors(Block::new(b)).iter().filter(|s| m.contains(s.index())).count();
+            }
+        }
+        // An upper bound on the fields: the accesses.
+        store_backs[si] = edges * su.accesses.len().min(f.slots[si].size as usize);
+        total += store_backs[si];
+    }
+    let over_budget = total > MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST * f.insts.len());
     for (si, su) in an.slots.iter().enumerate() {
         if su.bad || !su.memops.is_empty() || su.accesses.is_empty() {
             continue;
         }
         let Some((fields, map)) = partition(&su.accesses) else { continue };
+        if regions[si].is_some() && over_budget && store_backs[si] > MAX_SLOT_STORE_BACKS {
+            continue;
+        }
         let base = var_ty.len() as u32;
         var_ty.extend(fields.iter().map(|fl| fl.ty));
         if regions[si].is_some() {

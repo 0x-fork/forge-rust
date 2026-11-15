@@ -265,15 +265,27 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let p = ptr.load_scalar(fx);
             let layout = fx.layout_of(generic_args.type_at(0));
             let ty = atomic_ty(fx, layout, source_info);
-            let v = fx.bcx.atomic_load(ty, AtomicOrdering::SeqCst, p);
+            let v = if ty == Type::I128 {
+                let out = wide_slot(fx);
+                wide_atomic_call(fx, "__atomic_load", &[p, out]);
+                fx.bcx.load(Type::I128, MemFlags::NOTRAP, out, 0)
+            } else {
+                fx.bcx.atomic_load(ty, AtomicOrdering::SeqCst, p)
+            };
             ret.write_cvalue(fx, CValue::by_val(v, layout));
         }
         sym::atomic_store => {
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
-            atomic_ty(fx, val.layout(), source_info);
+            let ty = atomic_ty(fx, val.layout(), source_info);
             let v = val.load_scalar(fx);
-            fx.bcx.atomic_store(AtomicOrdering::SeqCst, v, p);
+            if ty == Type::I128 {
+                let src = wide_slot(fx);
+                fx.bcx.store(MemFlags::NOTRAP, v, src, 0);
+                wide_atomic_call(fx, "__atomic_store", &[p, src]);
+            } else {
+                fx.bcx.atomic_store(AtomicOrdering::SeqCst, v, p);
+            }
         }
         sym::atomic_xchg
         | sym::atomic_xadd
@@ -289,8 +301,14 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
             let layout = val.layout();
-            atomic_ty(fx, layout, source_info);
+            let ty = atomic_ty(fx, layout, source_info);
             let v = val.load_scalar(fx);
+            if ty == Type::I128 {
+                let old = wide_atomic_rmw(fx, intrinsic, p, v);
+                ret.write_cvalue(fx, CValue::by_val(old, layout));
+                finish(fx, target);
+                return Ok(());
+            }
             let op = match intrinsic {
                 sym::atomic_xchg => AtomicRmwOp::Xchg,
                 sym::atomic_xadd => AtomicRmwOp::Add,
@@ -310,10 +328,18 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         sym::atomic_cxchg | sym::atomic_cxchgweak => {
             args!(fx, args => (ptr, test_old, new));
             let p = ptr.load_scalar(fx);
-            atomic_ty(fx, new.layout(), source_info);
+            let ty = atomic_ty(fx, new.layout(), source_info);
             let t = test_old.load_scalar(fx);
             let n = new.load_scalar(fx);
-            let old = fx.bcx.atomic_cas(AtomicOrdering::SeqCst, p, t, n);
+            let old = if ty == Type::I128 {
+                let (exp, new) = (wide_slot(fx), wide_slot(fx));
+                fx.bcx.store(MemFlags::NOTRAP, t, exp, 0);
+                fx.bcx.store(MemFlags::NOTRAP, n, new, 0);
+                wide_atomic_cas(fx, p, exp, new);
+                fx.bcx.load(Type::I128, MemFlags::NOTRAP, exp, 0)
+            } else {
+                fx.bcx.atomic_cas(AtomicOrdering::SeqCst, p, t, n)
+            };
             let eq = fx.bcx.icmp(IntCC::Eq, old, t);
             ret.write_cvalue(fx, CValue::by_val_pair(old, eq, ret.layout()));
         }
@@ -390,6 +416,13 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             // Optimization barrier: round-trip through a volatile stack slot.
             let layout = a.layout();
             if layout.is_zst() {
+                // Still a barrier (LLVM's is an empty `asm!`): a volatile
+                // store. `black_box(())` after a call keeps that call out
+                // of tail position, which std relies on for the frame of
+                // `__rust_end_short_backtrace` (no frame, no backtrace).
+                let slot = fx.create_stack_slot(1, 1).get_addr(fx);
+                let zero = fx.bcx.iconst(Type::I8, 0);
+                fx.bcx.store(MemFlags::VOLATILE, zero, slot, 0);
                 ret.write_cvalue(fx, a);
             } else {
                 let tmp = CPlace::new_stack_slot(fx, layout);
@@ -500,13 +533,87 @@ fn atomic_ty<'tcx>(
     match layout.backend_repr {
         BackendRepr::Scalar(s) => {
             let t = fx.scalar_ty(s);
-            if t == Type::I128 || t.is_float() {
-                fx.tcx.dcx().span_fatal(source_info.span, "128-bit and float atomics are not supported by rustc_codegen_forge");
+            if t.is_float() {
+                fx.tcx.dcx().span_fatal(source_info.span, "float atomics are not supported by rustc_codegen_forge");
             }
             t
         }
         _ => fx.tcx.dcx().span_fatal(source_info.span, "unsupported atomic type"),
     }
+}
+
+// 128-bit atomics go through the generic `__atomic_*` entry points of the
+// platform's compiler runtime (libcompiler_rt in libSystem, libatomic or
+// compiler-rt elsewhere): `core` instantiates them for `AtomicU128`'s
+// `Debug`, so `-Zbuild-std` needs them, and almost no program runs them.
+
+/// A stack slot for one 128-bit value; returns its address.
+fn wide_slot(fx: &mut FunctionCx<'_, '_, '_>) -> Value {
+    fx.create_stack_slot(16, 16).get_addr(fx)
+}
+
+/// `name(16, ptrs.., seq_cst)`.
+fn wide_atomic_call(fx: &mut FunctionCx<'_, '_, '_>, name: &str, ptrs: &[Value]) {
+    let mut tys = vec![Type::I32];
+    let mut vals = vec![fx.bcx.iconst(Type::I32, 16)];
+    for &p in ptrs {
+        tys.push(Type::PTR);
+        vals.push(p);
+    }
+    tys.push(Type::I32);
+    vals.push(fx.bcx.iconst(Type::I32, 5));
+    fx.lib_call(name, &tys, &[], &vals);
+}
+
+/// `*p == *expected ? (*p = *new, true) : (*expected = *p, false)`.
+fn wide_atomic_cas(fx: &mut FunctionCx<'_, '_, '_>, p: Value, expected: Value, new: Value) -> Value {
+    let size = fx.bcx.iconst(Type::I32, 16);
+    let order = fx.bcx.iconst(Type::I32, 5);
+    let tys = [Type::I32, Type::PTR, Type::PTR, Type::PTR, Type::I32, Type::I32];
+    fx.lib_call("__atomic_compare_exchange", &tys, &[Type::I32], &[size, p, expected, new, order, order])[0]
+}
+
+/// Read-modify-write of a 128-bit value: exchange, or a compare-exchange loop.
+fn wide_atomic_rmw(fx: &mut FunctionCx<'_, '_, '_>, intrinsic: rustc_span::Symbol, p: Value, v: Value) -> Value {
+    let (old_slot, new_slot) = (wide_slot(fx), wide_slot(fx));
+    if intrinsic == sym::atomic_xchg {
+        fx.bcx.store(MemFlags::NOTRAP, v, new_slot, 0);
+        wide_atomic_call(fx, "__atomic_exchange", &[p, new_slot, old_slot]);
+        return fx.bcx.load(Type::I128, MemFlags::NOTRAP, old_slot, 0);
+    }
+    wide_atomic_call(fx, "__atomic_load", &[p, old_slot]);
+    let (retry, done) = (fx.bcx.create_block(), fx.bcx.create_block());
+    fx.bcx.jump(retry, &[]);
+    fx.bcx.switch_to_block(retry);
+    let old = fx.bcx.load(Type::I128, MemFlags::NOTRAP, old_slot, 0);
+    let pick = |fx: &mut FunctionCx<'_, '_, '_>, cc: IntCC| {
+        let c = fx.bcx.icmp(cc, old, v);
+        fx.bcx.select(c, old, v)
+    };
+    let new = match intrinsic {
+        sym::atomic_xadd => fx.bcx.binary(BinaryOp::Iadd, old, v),
+        sym::atomic_xsub => fx.bcx.binary(BinaryOp::Isub, old, v),
+        sym::atomic_and => fx.bcx.binary(BinaryOp::Band, old, v),
+        sym::atomic_or => fx.bcx.binary(BinaryOp::Bor, old, v),
+        sym::atomic_xor => fx.bcx.binary(BinaryOp::Bxor, old, v),
+        sym::atomic_nand => {
+            let a = fx.bcx.binary(BinaryOp::Band, old, v);
+            let ones = fx.iconst_bits(Type::I128, u128::MAX);
+            fx.bcx.binary(BinaryOp::Bxor, a, ones)
+        }
+        sym::atomic_max => pick(fx, IntCC::Sgt),
+        sym::atomic_min => pick(fx, IntCC::Slt),
+        sym::atomic_umax => pick(fx, IntCC::Ugt),
+        _ => pick(fx, IntCC::Ult),
+    };
+    fx.bcx.store(MemFlags::NOTRAP, new, new_slot, 0);
+    let ok = wide_atomic_cas(fx, p, old_slot, new_slot);
+    let ok = fx.bcx.icmp_imm(IntCC::Ne, ok, 0);
+    fx.bcx.brif(ok, done, &[], retry, &[]);
+    fx.bcx.seal_block(retry);
+    fx.bcx.seal_block(done);
+    fx.bcx.switch_to_block(done);
+    fx.bcx.load(Type::I128, MemFlags::NOTRAP, old_slot, 0)
 }
 
 /// Float intrinsics; returns `None` if `name` isn't one of them.
