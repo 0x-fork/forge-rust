@@ -94,6 +94,21 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if allocs.is_empty() {
         return false;
     }
+    // The filter of the loop below, before the uses are indexed: most
+    // functions have no `memcpy` of an allocation's size.
+    let mut lens = rustc_hash::FxHashSet::default();
+    for (_, i) in f.layout_insts() {
+        if let InstData::MemOp { kind: MemOpKind::Copy, args: [_, _, n] } = *f.inst(i) {
+            lens.insert(f.resolve(n));
+        }
+    }
+    let sized = |&(_, ai): &(Block, Inst)| match *f.inst(ai) {
+        InstData::Call { args, .. } => f.list(args).first().is_some_and(|&size| lens.contains(&f.resolve(size))),
+        _ => false,
+    };
+    if !allocs.iter().any(sized) {
+        return false;
+    }
     let mut ix = index(f);
     let mut changed = false;
     for (ab, ai) in allocs {

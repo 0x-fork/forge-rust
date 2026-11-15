@@ -392,6 +392,14 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
     let mut clean_at = [u32::MAX; 40];
     let disabled = &options().disabled;
     let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(options().vectorize);
+    // Alias facts are shared between steps of this pipeline only.
+    struct Sharing;
+    impl Drop for Sharing {
+        fn drop(&mut self) {
+            alias::share(false);
+        }
+    }
+    let _sharing = Sharing;
     for n in names {
         if !vectorize && VECTORIZERS.contains(n) {
             continue;
@@ -404,10 +412,17 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
             clean_at[idx] = epoch;
             continue;
         }
+        alias::share(alias::SHARING.contains(n));
+        let made = (func.values.len(), func.insts.len());
         if run_pass_at(idx, func, cx) {
             epoch += 1;
+            alias::share(false);
         } else {
             clean_at[idx] = epoch;
+            // (Instructions made and left unused are no reported change.)
+            if made != (func.values.len(), func.insts.len()) {
+                alias::share(false);
+            }
         }
     }
 }

@@ -18,7 +18,7 @@ use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let merged = merge_half_stores(f);
-    dse(f, cx) | merged
+    dse(f, cx, !merged) | merged
 }
 
 /// `store lane0(v), p; store lane1(v), p+8` (64-bit lanes) is `store v, p`:
@@ -74,11 +74,14 @@ fn merge_half_stores(f: &mut Function) -> bool {
     changed
 }
 
-pub fn dse(f: &mut Function, cx: &PassCtx) -> bool {
+/// `untouched`: the pass has not changed the function so far.
+fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     if f.layout.is_empty() || !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Store { .. } | InstData::MemOp { .. })) {
         return false;
     }
-    let alias = AliasInfo::compute_cx(f, cx);
+    let ana = crate::util::analyses_rpo(f);
+    let alias = AliasInfo::shared(f, ana.rpo(), cx, untouched);
+    drop(ana);
     let nslots = f.slots.len();
     let local_slot = |l: &Loc| match l.base {
         Base::Slot(s) if !alias.escaped.contains(s.index()) => Some(s),

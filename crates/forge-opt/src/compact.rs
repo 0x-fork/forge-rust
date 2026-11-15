@@ -40,21 +40,26 @@ pub fn compact(f: &mut Function) {
     let mut sigmap = vec![SigRef::INVALID; f.sigs.len()];
     // Values: params and results in layout order.
     let mut new_insts: Vec<(Inst, Inst)> = Vec::with_capacity(ninsts);
-    for &b in &f.layout {
-        let nbk = bmap[b.index()];
-        g.blocks[nbk.index()].insts.reserve_exact(f.block_insts(b).len());
+    for k in 0..f.layout.len() {
+        let b = f.layout[k];
+        let nbk = g.layout[k];
         for &p in f.block_params(b) {
             vmap[p.index()] = g.append_block_param(nbk, f.value_type(p));
         }
-        for &i in f.block_insts(b) {
+        // The block's list goes over to the new function, renumbered in
+        // place (nothing below reads the old one).
+        let mut list = std::mem::take(&mut f.blocks[b.index()].insts);
+        for slot in list.iter_mut() {
+            let i = *slot;
             let tys: smallvec::SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
             let ni = g.make_inst(f.insts[i.index()], &tys);
             for (k, r) in f.inst_results(i).enumerate() {
                 vmap[r.index()] = g.result(ni, k);
             }
-            g.append_inst(nbk, ni);
+            *slot = ni;
             new_insts.push((i, ni));
         }
+        g.blocks[nbk.index()].insts = list;
     }
     let mv = |v: Value| -> Value {
         let r = vmap[f.resolve(v).index()];

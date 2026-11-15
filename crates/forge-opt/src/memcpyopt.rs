@@ -28,7 +28,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Building in place first: forwarding would turn reads of the final
     // destination into reads of the temporary and keep it alive.
     let mut changed = build_in_place(f);
-    changed |= forward(f, cx);
+    changed |= forward(f, cx, !changed);
     changed
 }
 
@@ -47,11 +47,12 @@ fn const_len(f: &Function, v: Value) -> Option<u64> {
     iconst_of(f, v).map(|(_, k)| k as u64).filter(|&n| n > 0 && n < (1 << 30))
 }
 
-fn forward(f: &mut Function, cx: &PassCtx) -> bool {
+/// `untouched`: the pass has not changed the function so far.
+fn forward(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     let ana = crate::util::analyses_rpo(f);
     let cfg = &ana.cfg;
     let rpo = ana.rpo();
-    let alias = AliasInfo::compute_with_order_cx(f, rpo, Some(cx));
+    let alias = AliasInfo::shared(f, rpo, cx, untouched);
     let mut end_facts: Vec<Option<Vec<Fact>>> = vec![None; f.blocks.len()];
     let mut changed = false;
     for &b in rpo {
@@ -151,7 +152,7 @@ fn forward(f: &mut Function, cx: &PassCtx) -> bool {
 
 /// See the module docs ("build in place").
 fn build_in_place(f: &mut Function) -> bool {
-    let alias = AliasInfo::compute(f);
+    let (escaped, slots) = AliasInfo::slots(f);
     let ana = crate::util::analyses(f);
     let cfg = &ana.cfg;
     let ns = f.slots.len();
@@ -159,8 +160,8 @@ fn build_in_place(f: &mut Function) -> bool {
     let mut copy_out: Vec<Option<(Block, Inst)>> = vec![None; ns];
     let mut bad = BitSet::new(ns);
     let slot_of = |f: &Function, v: Value| {
-        let s = alias.slot_of.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
-        (s.is_valid() && !alias.escaped.contains(s.index())).then_some(s)
+        let s = slots.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
+        (s.is_valid() && !escaped.contains(s.index())).then_some(s)
     };
     for &b in &f.layout {
         for &i in f.block_insts(b) {

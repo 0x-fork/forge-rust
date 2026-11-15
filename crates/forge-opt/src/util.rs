@@ -293,7 +293,8 @@ pub fn use_counts(f: &Function) -> Vec<u32> {
 pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let mut seen = BitSet::new(f.blocks.len());
-    let mut stack = vec![entry];
+    let mut stack = Vec::with_capacity(f.layout.len().min(32));
+    stack.push(entry);
     seen.insert(entry.index());
     while let Some(b) = stack.pop() {
         if let Some(t) = f.terminator(b) {
@@ -321,6 +322,9 @@ pub struct Analyses {
     rpo: OnceCell<Vec<Block>>,
     dt: OnceCell<DomTree>,
     li: OnceCell<LoopInfo>,
+    /// The dominator tree of the graph these analyses replaced in the
+    /// cache, for its vectors.
+    old_dt: std::cell::Cell<Option<DomTree>>,
 }
 
 impl Analyses {
@@ -390,13 +394,20 @@ pub fn analyses(f: &Function) -> Rc<Analyses> {
                 return a.clone();
             }
         }
+        // The analyses of the graph as it was are computed again in their
+        // own vectors, if no pass still holds them.
+        let (old_cfg, old_dt) = match c.take().map(Rc::try_unwrap) {
+            Some(Ok(old)) => (old.cfg, old.dt.into_inner().or(old.old_dt.into_inner())),
+            _ => (Cfg::default(), None),
+        };
         let a = Rc::new(Analyses {
             nblocks: f.blocks.len(),
             entry: f.entry_block(),
-            cfg: Cfg::compute(f),
+            cfg: Cfg::compute_in(f, old_cfg),
             rpo: OnceCell::new(),
             dt: OnceCell::new(),
             li: OnceCell::new(),
+            old_dt: std::cell::Cell::new(old_dt),
         });
         *c = Some(a.clone());
         a
@@ -416,7 +427,7 @@ pub fn analyses_rpo(f: &Function) -> Rc<Analyses> {
 /// [`analyses`] with the dominator tree.
 pub fn analyses_dom(f: &Function) -> Rc<Analyses> {
     let a = analyses(f);
-    a.dt.get_or_init(|| DomTree::compute(f, &a.cfg));
+    a.dt.get_or_init(|| DomTree::compute_in(f, &a.cfg, a.old_dt.take().unwrap_or_default()));
     a
 }
 

@@ -71,11 +71,6 @@ fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::a
             }
         }
     }
-    let carried = if early_exit && loop_values_used_outside(f, &l.blocks, &in_loop) {
-        exit_values(f, cfg, dt, &l.blocks, &in_loop)?
-    } else {
-        Vec::new()
-    };
     let t = f.terminator(h)?;
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return None };
     let (tin, ein) = (in_loop.contains(then_dest.block.index()), in_loop.contains(else_dest.block.index()));
@@ -221,6 +216,13 @@ fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::a
             x = x.wrapping_add(step);
         }
     }
+    // Last: this walks the whole function, and most loops were turned
+    // down above.
+    let carried = if early_exit && loop_values_used_outside(f, &l.blocks, &in_loop) {
+        exit_values(f, cfg, dt, &l.blocks, &in_loop)?
+    } else {
+        Vec::new()
+    };
     Some(Plan { header: h, blocks: l.blocks.clone(), trips, exit_edge, carried })
 }
 

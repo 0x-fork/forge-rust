@@ -227,7 +227,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     let has_loads = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. }));
-    let alias = if has_loads { Some(AliasInfo::compute_with_order_cx(f, &dt.rpo, Some(cx))) } else { None };
+    let alias = if has_loads { Some(AliasInfo::shared(f, &dt.rpo, cx, !removed)) } else { None };
     let nblocks = f.blocks.len();
     // Incoming edge counts.
     let mut npreds = vec![0u32; nblocks];
@@ -288,7 +288,9 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         child: usize,
         mem_out: Vec<MemFact>,
     }
-    let mut stack: Vec<Frame> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::with_capacity(dt.rpo.len().min(16));
+    // Fact lists of the blocks that are done, to be filled again.
+    let mut spare: Vec<Vec<MemFact>> = Vec::new();
     let mut out: Vec<Inst> = Vec::new();
     let mut clean = vec![CLEAN_UNKNOWN; if has_loads { nblocks } else { 0 }];
     let mut clean_local = vec![CLEAN_UNKNOWN; if has_loads && !clobbers_local.is_empty() { nblocks } else { 0 }];
@@ -297,7 +299,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let mut pending: Option<(Block, Option<usize>)> = Some((entry, None));
     loop {
         if let Some((b, parent)) = pending.take() {
-            let mut mem: Vec<MemFact> = Vec::new();
+            let mut mem: Vec<MemFact> = spare.pop().unwrap_or_default();
             if let Some(pi) = parent {
                 let p = stack[pi].block;
                 // Facts from the dominating branch.
@@ -385,7 +387,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                 }
             }
-            let (c, r) = process_block(f, cx, b, &mut st, alias.as_ref(), &mut mem, &mut out, replaced);
+            let (c, r) = process_block(f, cx, b, &mut st, alias.as_deref(), &mut mem, &mut out, replaced);
             changed |= c;
             replaced |= r;
             stack.push(Frame { block: b, child: 0, mem_out: mem });
@@ -398,7 +400,12 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             pending = Some((c, Some(stack.len() - 1)));
             continue;
         }
-        stack.pop();
+        if let Some(mut done) = stack.pop().map(|fr| fr.mem_out)
+            && done.capacity() != 0
+        {
+            done.clear();
+            spare.push(done);
+        }
     }
     // Every use was visited after its definition (dominator pre-order) and
     // resolved, so no aliased operands remain.
@@ -916,6 +923,16 @@ fn process_block(
             normalize(&mut key);
             if key != d {
                 f.insts[inst.index()] = key;
+                // Which operand of a sum an address is taken to be based
+                // on depends on their order unless exactly one is a
+                // constant, and this is no reported change: the facts
+                // computed for this pass may not be those of the function
+                // it leaves.
+                if let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = key
+                    && iconst_of(f, x).is_some() == iconst_of(f, y).is_some()
+                {
+                    crate::alias::forget_shared();
+                }
             }
             match st.pure.get(&key) {
                 Some(&(prev, pb)) if st.dt.dominates(pb, b) => {

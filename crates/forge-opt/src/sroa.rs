@@ -52,7 +52,7 @@ struct SlotUses {
     /// (the "escaped region") keeps using memory; the rest is promoted and
     /// the values are stored back on edges entering the escaped region.
     escapes: SmallVec<[Block; 2]>,
-    accesses: Vec<Access>,
+    accesses: SmallVec<[Access; 4]>,
     memops: Vec<(Inst, Block)>,
 }
 
@@ -180,34 +180,33 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
 
 /// Blocks reachable from the slot's escape points (where memory semantics
 /// must be kept). `None` if the slot never escapes.
-fn escaped_region(f: &Function, su: &SlotUses) -> Option<BitSet> {
+fn escaped_region(f: &Function, cfg: &Cfg, su: &SlotUses, work: &mut Vec<Block>) -> Option<BitSet> {
     if su.escapes.is_empty() {
         return None;
     }
     let mut m = BitSet::new(f.blocks.len());
-    let mut work: Vec<Block> = Vec::new();
+    work.clear();
     for &b in &su.escapes {
         if m.insert(b.index()) {
             work.push(b);
         }
     }
     while let Some(b) = work.pop() {
-        if let Some(t) = f.terminator(b) {
-            f.for_each_dest(t, |bc| {
-                if m.insert(bc.block.index()) {
-                    work.push(bc.block);
-                }
-            });
+        for &s in cfg.succs(b) {
+            if m.insert(s.index()) {
+                work.push(s);
+            }
         }
     }
     Some(m)
 }
 
 /// Restricts each slot to the accesses outside its escaped region.
-fn restrict(f: &Function, an: &mut Analysis) -> Vec<Option<BitSet>> {
+fn restrict(f: &Function, cfg: &Cfg, an: &mut Analysis) -> Vec<Option<BitSet>> {
     let mut regions = Vec::with_capacity(an.slots.len());
+    let mut work: Vec<Block> = Vec::new();
     for su in an.slots.iter_mut() {
-        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, su) };
+        let r = if su.bad || (su.accesses.is_empty() && su.memops.is_empty()) { None } else { escaped_region(f, cfg, su, &mut work) };
         if let Some(m) = &r {
             su.accesses.retain(|a| !m.contains(a.block.index()));
             su.memops.retain(|&(_, b)| !m.contains(b.index()));
@@ -226,7 +225,7 @@ pub fn sroa(f: &mut Function) -> bool {
     let cfg = &ana.cfg;
     let rpo = ana.rpo();
     let mut an = analyze(f, rpo);
-    let mut regions = restrict(f, &mut an);
+    let mut regions = restrict(f, cfg, &mut an);
     if an.slots.iter().all(|s| s.bad || (s.accesses.is_empty() && s.memops.is_empty())) {
         return removed;
     }
@@ -235,7 +234,7 @@ pub fn sroa(f: &mut Function) -> bool {
         if expand_memops(f, &an) {
             changed = true;
             an = analyze(f, rpo);
-            regions = restrict(f, &mut an);
+            regions = restrict(f, cfg, &mut an);
         }
     }
     changed |= promote(f, &an, &cfg, &regions);
@@ -446,17 +445,22 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
     // with many store-backs stay in memory.
     let mut store_backs: Vec<usize> = vec![0; an.slots.len()];
     let mut total = 0usize;
+    // Every edge of the function (source, target), listed once for all
+    // the slots with a region.
+    let mut all_edges: Vec<(u32, u32)> = Vec::new();
     for (si, su) in an.slots.iter().enumerate() {
         let Some(m) = &regions[si] else { continue };
         if su.bad || !su.memops.is_empty() || su.accesses.is_empty() {
             continue;
         }
-        let mut edges = 0;
-        for b in 0..f.blocks.len() {
-            if !m.contains(b) {
-                edges += f.successors(Block::new(b)).iter().filter(|s| m.contains(s.index())).count();
+        if all_edges.is_empty() {
+            for b in 0..f.blocks.len() {
+                if let Some(t) = f.terminator(Block::new(b)) {
+                    f.for_each_dest(t, |bc| all_edges.push((b as u32, bc.block.0)));
+                }
             }
         }
+        let edges = all_edges.iter().filter(|&&(s, d)| !m.contains(s as usize) && m.contains(d as usize)).count();
         // An upper bound on the fields: the accesses.
         store_backs[si] = edges * su.accesses.len().min(f.slots[si].size as usize);
         total += store_backs[si];
@@ -501,8 +505,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
     let nb = f.blocks.len();
 
     // Per-var def blocks and upward-exposed use blocks.
-    let mut def_blocks: Vec<Vec<Block>> = vec![Vec::new(); nvars];
-    let mut ue_blocks: Vec<Vec<Block>> = vec![Vec::new(); nvars];
+    let mut def_blocks: Vec<SmallVec<[Block; 4]>> = vec![SmallVec::new(); nvars];
+    let mut ue_blocks: Vec<SmallVec<[Block; 4]>> = vec![SmallVec::new(); nvars];
     let mut def_stamp = vec![u32::MAX; nvars];
     let mut use_stamp = vec![u32::MAX; nvars];
     for &b in &dt.rpo {
@@ -531,7 +535,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
     for (slot, base, fields) in &partial {
         let m = regions[slot.index()].as_ref().unwrap();
         for &b in &dt.rpo {
-            if m.contains(b.index()) || !f.successors(b).iter().any(|s| m.contains(s.index())) {
+            if m.contains(b.index()) || !cfg.succs(b).iter().any(|s| m.contains(s.index())) {
                 continue;
             }
             for k in 0..fields.len() {
