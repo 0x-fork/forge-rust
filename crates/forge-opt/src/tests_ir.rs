@@ -541,6 +541,46 @@ block3:
     let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(3), Val::i64(5), Val::i64(7)])]);
 }
 
+/// A vtable entry behind `Option<&dyn T>` (`readonly notrap` where it is
+/// read, after the test) stays in the loop: `None` passes a null vtable.
+/// The cli_errors corpus case crashed in url's `parse_query` with LTO.
+#[test]
+fn licm_keeps_guarded_vtable_loads_in_the_loop() {
+    let src = r#"
+decl @sink(i64) import
+func @f(i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  brif v1, block5, block6
+block5:
+  jump block7(v2)
+block6:
+  jump block7(v3)
+block7(v30: i64):
+  jump block1(v3)
+block1(v4: i64):
+  v5 = icmp ult v4, v0
+  brif v5, block2, block3
+block2:
+  brif v1, block4, block8
+block4:
+  v6 = load.i64 readonly notrap aligned v30+40
+  call @sink(v6)
+  jump block8
+block8:
+  v10 = iconst.i64 1
+  v11 = iadd v4, v10
+  jump block1(v11)
+block3:
+  return
+}
+"#;
+    let m = passes(src, &["licm"]);
+    let t = text(&m, "f");
+    let header = t.find("icmp ult").unwrap();
+    assert!(t.find("load").unwrap() > header, "{t}");
+}
+
 #[test]
 fn licm_does_not_hoist_unsafe_division_or_plain_loads() {
     let src = r#"

@@ -305,6 +305,11 @@ fn level_number(l: crate::backend::OptLevel) -> u8 {
 /// The whole-program step (see `crate::lto`) of a whole-crate module.
 fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
     use crate::backend::ir::Linkage;
+    // Debugging aid: compile every module from its printed IR.
+    if crate::env_flag("FORGE_IR_ROUNDTRIP") {
+        let text = crate::backend::ir::print::module_to_string(&module.module);
+        module.module = crate::backend::ir::parse::parse_module(&text).map_err(|e| format!("{name}: IR round trip: {e}"))?;
+    }
     if !module.whole_crate {
         return Ok(());
     }
@@ -318,7 +323,11 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
             }
         }
         crate::lto::Role::Link(paths) => {
-            let loaded = crate::lto::read_all(paths)?;
+            // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
+            // dependencies whose path contains one of these words.
+            let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
+            let paths: Vec<_> = paths.iter().filter(|p| only.as_ref().is_none_or(|o| o.iter().any(|w| p.to_string_lossy().contains(w.as_str())))).cloned().collect();
+            let loaded = crate::lto::read_all(&paths)?;
             let t1 = t0.elapsed();
             let mut private: std::collections::HashSet<String> = module.lto_private.drain(..).collect();
             let mut asm_syms: std::collections::HashSet<String> = module.asm_syms.iter().cloned().collect();
@@ -344,7 +353,7 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
             }
             let mut internalized = 0;
             for (i, d) in m.decls.funcs.iter_mut().enumerate() {
-                if matches!(d.linkage, Linkage::Hidden | Linkage::Export)
+                if !crate::env_flag("FORGE_LTO_NO_INTERNALIZE") && matches!(d.linkage, Linkage::Hidden | Linkage::Export)
                     && m.bodies.get(i).is_some_and(|b| b.is_some())
                     && private.contains(&d.name)
                     && !asm_syms.contains(&d.name)
