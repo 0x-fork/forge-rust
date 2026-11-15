@@ -447,7 +447,7 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
 /// receives such values (`depth` levels of parameters). False if unknown.
 fn few_values(f: &Function, v: Value, cfg: &mut Option<forge_ir::analysis::Cfg>, depth: u32, out: &mut Vec<u128>) -> bool {
     let v = f.resolve(v);
-    let mut add = |out: &mut Vec<u128>, x: u128| {
+    let add = |out: &mut Vec<u128>, x: u128| {
         if !out.contains(&x) {
             out.push(x);
         }

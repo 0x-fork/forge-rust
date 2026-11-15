@@ -581,6 +581,50 @@ int main(void) {
     assert!(!dis.contains("neg\t") && !dis.contains("mvn\t"), "constants are negated at compile time:\n{dis}");
 }
 
+/// A conditional branch over a `b` to the instruction right after it
+/// (the block that stood between them, a second trap block, is not
+/// emitted) is the opposite branch to where the `b` goes.
+#[test]
+fn branch_over_a_jump_is_the_opposite_branch() {
+    require_cc!();
+    let ir = r#"
+func @inv(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64):
+  brif b, block1, block5
+block5:
+  trap 1
+block1:
+  brif c, block6, block7
+block6:
+  brif a, block3, block4
+block2:
+  trap 1
+block3:
+  v1 = iconst.i64 10
+  return v1
+block4:
+  v2 = iconst.i64 20
+  return v2
+block7:
+  brif a, block2, block4
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t inv(int64_t, int64_t, int64_t);
+int main(void) { printf("%lld %lld %lld\n", inv(1, 1, 1), inv(0, 1, 1), inv(0, 1, 0)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("brinv", ir, c, opt), "10 20 20\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("brk").count(), 1, "one trap:\n{dis}");
+        assert!(dis.matches("\tb\t").count() <= 1, "no branch over a jump:\n{dis}");
+    }
+}
+
 #[test]
 fn atomics() {
     require_cc!();

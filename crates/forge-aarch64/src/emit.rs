@@ -55,6 +55,9 @@ enum FixKind {
     Jt16 { base: u32, table: u32 },
     /// `b` to the code offset in `label` (see `merge_jump_tails`).
     B26At,
+    /// Conditional branches to the code offset in `label`.
+    B19At,
+    B14At,
     /// The instruction is gone.
     Gone,
 }
@@ -253,7 +256,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         for fx in ec.fixups.iter() {
             let target = match fx.kind {
                 FixKind::Gone => continue,
-                FixKind::B26At => fx.label,
+                FixKind::B26At | FixKind::B19At | FixKind::B14At => fx.label,
                 _ => ec.label_off[ec.forward[fx.label as usize] as usize],
             };
             if target == NONE {
@@ -283,7 +286,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             }
             let word = u32::from_le_bytes(ec.code[at..at + 4].try_into().unwrap());
             let new = match fx.kind {
-                FixKind::B26 | FixKind::B26At | FixKind::B19 | FixKind::B14 => patch_branch(word, target as i64 - fx.at as i64),
+                FixKind::B26 | FixKind::B26At | FixKind::B19 | FixKind::B14 | FixKind::B19At | FixKind::B14At => {
+                    patch_branch(word, target as i64 - fx.at as i64)
+                }
                 FixKind::Jt32 { base } => Some((target as i64 - base as i64) as i32 as u32),
                 FixKind::Jt8 { .. } | FixKind::Jt16 { .. } | FixKind::Gone => unreachable!(),
             };
@@ -472,6 +477,62 @@ fn merge_jump_tails(ec: &mut EmitCtx) -> u32 {
             merges.push((start, a, a, t));
         }
     }
+    let mut removed = remove_code(ec, &merges, &state);
+    // A conditional branch over a `b`, to the instruction after it (the
+    // block between them went away: a shared trap or epilogue, a tail
+    // removed above): the opposite branch to where the `b` goes.
+    //     b.eq 1f; b L; 1:    =>    b.ne L
+    merges.clear();
+    for i in 1..ec.fixups.len() {
+        let (c, j) = (ec.fixups[i - 1], ec.fixups[i]);
+        if !matches!(c.kind, FixKind::B19 | FixKind::B14) || c.at + 4 != j.at {
+            continue;
+        }
+        let dest = match j.kind {
+            FixKind::B26 => ec.label_off[ec.forward[j.label as usize] as usize],
+            FixKind::B26At => j.label,
+            _ => continue,
+        };
+        if word(&ec.code, j.at) & 0xfc00_0000 != 0x1400_0000
+            || ec.label_off[ec.forward[c.label as usize] as usize] != j.at + 4
+            || dest == NONE
+            || ec.label_off.iter().any(|&l| l == j.at)
+        {
+            continue;
+        }
+        // (`tbz` reaches 32 KB.)
+        if matches!(c.kind, FixKind::B14) && (dest as i64 - c.at as i64).abs() >= 1 << 14 {
+            continue;
+        }
+        let w = word(&ec.code, c.at);
+        // `b.cond`: the condition's low bit; `cbz`/`tbz`: the op bit.
+        let w = if w & 0xff00_0010 == 0x5400_0000 { w ^ 1 } else { w ^ (1 << 24) };
+        ec.code[c.at as usize..c.at as usize + 4].copy_from_slice(&w.to_le_bytes());
+        ec.fixups[i - 1].label = j.label;
+        if matches!(j.kind, FixKind::B26At) {
+            ec.fixups[i - 1].kind = if matches!(c.kind, FixKind::B14) { FixKind::B14At } else { FixKind::B19At };
+        }
+        ec.fixups[i].kind = FixKind::Gone;
+        merges.push((j.at, j.at + 4, j.at, j.at));
+    }
+    if !merges.is_empty() {
+        state.clear();
+        state.resize(ec.code.len() / 4, 0);
+        for m in merges.iter() {
+            state[m.0 as usize / 4] = 1;
+        }
+        removed += remove_code(ec, &merges, &state);
+    }
+    ec.word_state = state;
+    ec.merges = merges;
+    removed / 4
+}
+
+/// Removes the code of `merges` (by position: start and end of the removed
+/// words, end of the tail whose labels move, end of its copy), the words
+/// `state` marks 1, and moves every recorded position. Returns the number
+/// of bytes removed.
+fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) -> u32 {
     let mut removed = 0;
     if !merges.is_empty() {
         // Bytes removed before each merge.
@@ -497,7 +558,7 @@ fn merge_jump_tails(ec: &mut EmitCtx) -> u32 {
         for f in ec.fixups.iter_mut() {
             match &mut f.kind {
                 FixKind::Gone => continue,
-                FixKind::B26At => f.label = target(f.label),
+                FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label = target(f.label),
                 FixKind::Jt32 { base } | FixKind::Jt8 { base, .. } | FixKind::Jt16 { base, .. } => *base = shift(*base),
                 _ => {}
             }
@@ -525,9 +586,7 @@ fn merge_jump_tails(ec: &mut EmitCtx) -> u32 {
         }
         ec.code.truncate(4 * to);
     }
-    ec.word_state = state;
-    ec.merges = merges;
-    removed / 4
+    removed
 }
 
 /// Side-effect-free instructions whose only effect is their register def.
