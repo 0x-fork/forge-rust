@@ -316,6 +316,21 @@ impl<'a> Lower<'a> {
 
         self.plan_constant_hoisting();
 
+        // A zero-extension of a value whose register already holds it
+        // zero-extended is that register (no copy for the allocator to
+        // coalesce, or not: the byte just loaded is often still live).
+        for k in 0..self.c.order.len() {
+            let b = self.c.order[k];
+            for &inst in self.f.block_insts(b) {
+                if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(inst)
+                    && self.known_zext(arg)
+                {
+                    let r = self.f.first_result(inst);
+                    self.c.alias[r.index()] = self.f.resolve(arg).0;
+                }
+            }
+        }
+
         // Lower blocks.
         for k in 0..self.c.order.len() {
             let b = self.c.order[k];

@@ -412,7 +412,7 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let res = f.first_result(inst);
         let aty = self.ty(arg);
-        if op == UnaryOp::Trunc || op == UnaryOp::NonNull {
+        if op == UnaryOp::Trunc || op == UnaryOp::NonNull || self.c.alias[res.index()] != NONE {
             return Ok(()); // register alias, see `alias`
         }
         if forge_codegen::legalize::is_v128_split(f, inst) {
