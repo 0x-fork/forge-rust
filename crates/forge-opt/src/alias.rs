@@ -148,69 +148,76 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
         Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => f.value_type(arg).bits() <= 16,
         _ => iconst_of(f, v).is_some_and(|(_, k)| k <= 1 << 16),
     };
-    let mut small = vec![false; n];
-    let inst_small = |small: &[bool], i: Inst| -> bool {
-        match *f.inst(i) {
-            InstData::Unary { op: UnaryOp::Uext, arg, .. } => f.value_type(arg).bits() <= 32,
-            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
-                let (x, y) = (f.resolve(x), f.resolve(y));
-                (small[x.index()] && tiny(y)) || (tiny(x) && small[y.index()])
+    // Which values are small: only a sum of two non-constants asks, and
+    // most functions have none, so the fixpoint runs when the first one
+    // does.
+    let compute_small = || -> Vec<bool> {
+        let mut small = vec![false; n];
+        let inst_small = |small: &[bool], i: Inst| -> bool {
+            match *f.inst(i) {
+                InstData::Unary { op: UnaryOp::Uext, arg, .. } => f.value_type(arg).bits() <= 32,
+                InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                    let (x, y) = (f.resolve(x), f.resolve(y));
+                    (small[x.index()] && tiny(y)) || (tiny(x) && small[y.index()])
+                }
+                _ => iconst_of(f, f.first_result(i)).is_some_and(|(_, k)| k < 1 << 32),
             }
-            _ => iconst_of(f, f.first_result(i)).is_some_and(|(_, k)| k < 1 << 32),
-        }
-    };
-    // Only an addition depends on other values (hence on the params): the
-    // first walk computes every instruction and lists the additions, in
-    // order, for the walks after it.
-    let mut adds: Vec<Inst> = Vec::new();
-    let mut first = true;
-    let mut recompute = |small: &mut Vec<bool>| {
-        if !first {
-            for &i in &adds {
-                let r = f.first_result(i);
-                small[r.index()] = inst_small(small, i);
-            }
-            return;
-        }
-        first = false;
-        for &b in rpo {
-            for &i in f.block_insts(b) {
-                if f.num_results(i) == 1 {
+        };
+        // Only an addition depends on other values (hence on the params): the
+        // first walk computes every instruction and lists the additions, in
+        // order, for the walks after it.
+        let mut adds: Vec<Inst> = Vec::new();
+        let mut first = true;
+        let mut recompute = |small: &mut Vec<bool>| {
+            if !first {
+                for &i in &adds {
                     let r = f.first_result(i);
                     small[r.index()] = inst_small(small, i);
-                    if matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }) {
-                        adds.push(i);
+                }
+                return;
+            }
+            first = false;
+            for &b in rpo {
+                for &i in f.block_insts(b) {
+                    if f.num_results(i) == 1 {
+                        let r = f.first_result(i);
+                        small[r.index()] = inst_small(small, i);
+                        if matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }) {
+                            adds.push(i);
+                        }
                     }
                 }
             }
+        };
+        // Optimistic fixpoint: params start small and only lose it.
+        for p in incoming.keys() {
+            small[p.index()] = f.value_type(*p).is_int();
         }
-    };
-    // Optimistic fixpoint: params start small and only lose it.
-    for p in incoming.keys() {
-        small[p.index()] = f.value_type(*p).is_int();
-    }
-    let mut converged = false;
-    for _ in 0..16 {
-        recompute(&mut small);
-        let mut changed = false;
-        for (p, args) in &incoming {
-            if small[p.index()] && !args.iter().all(|a| small[a.index()]) {
-                small[p.index()] = false;
-                changed = true;
+        let mut converged = false;
+        for _ in 0..16 {
+            recompute(&mut small);
+            let mut changed = false;
+            for (p, args) in &incoming {
+                if small[p.index()] && !args.iter().all(|a| small[a.index()]) {
+                    small[p.index()] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
             }
         }
-        if !changed {
-            converged = true;
-            break;
+        if !converged {
+            for p in incoming.keys() {
+                small[p.index()] = false;
+            }
+            recompute(&mut small);
         }
-    }
-    if !converged {
-        for p in incoming.keys() {
-            small[p.index()] = false;
-        }
-        recompute(&mut small);
-    }
-    let nonneg = |v: Value| -> bool {
+        small
+    };
+    let mut small: Option<Vec<bool>> = None;
+    let nonneg = |small: &[bool], v: Value| -> bool {
         if small[v.index()] {
             return true;
         }
@@ -256,14 +263,17 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
                     } else if let Some((_, k)) = iconst_of(f, x) {
                         let w = get(&walk, y);
                         off(w, w.1.checked_add(k as u64 as i64))
-                    } else if nonneg(y) {
-                        let w = get(&walk, x);
-                        (w.0, w.1, false)
-                    } else if nonneg(x) {
-                        let w = get(&walk, y);
-                        (w.0, w.1, false)
                     } else {
-                        (r, 0, true)
+                        let small = small.get_or_insert_with(&compute_small);
+                        if nonneg(small, y) {
+                            let w = get(&walk, x);
+                            (w.0, w.1, false)
+                        } else if nonneg(small, x) {
+                            let w = get(&walk, y);
+                            (w.0, w.1, false)
+                        } else {
+                            (r, 0, true)
+                        }
                     }
                 }
                 InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => match iconst_of(f, y) {
