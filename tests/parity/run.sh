@@ -20,14 +20,11 @@
 # Exits 1 if any outcome differs.
 #
 # Tests that fail with cargo too (trybuild UI tests against a newer nightly)
-# count as SAME. Known differences, 2026-11-15:
+# count as SAME. Known difference, 2026-11-15:
 #   memchr dev      memmem::tests::{forward,qc_fwd_matches_naive}: the crate's
 #                   test profile (opt-level 3 with debug assertions) makes
 #                   `Finder::new(b"ab").find(&[b'#'; 17])` return Some(0);
 #                   also with FORGE_OPT=0, so in lowering or object emission
-#   hashbrown release  *::test_catch_panic_clone_from*: "failed to initiate
-#                   panic, error 5": the unwinder cannot cross the frame that
-#                   calls panic_fmt; FORGE_OPT=1 passes, FORGE_OPT=2 does not
 
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)

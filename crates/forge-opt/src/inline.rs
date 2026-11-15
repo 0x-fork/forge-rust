@@ -1651,6 +1651,16 @@ fn inline_call_ex(
         while k < blocks.len() {
             let nb = blocks[k];
             k += 1;
+            // The unwinder looks for a handler before it runs any cleanup:
+            // under a catching call, the body's own cleanups (which end by
+            // resuming, to that pad) must stop the search themselves, or it
+            // walks past the frame that catches.
+            if catch
+                && let Some(&last) = f.blocks[nb.index()].insts.last()
+                && let InstData::Invoke { catch: inner, .. } = &mut f.insts[last.index()]
+            {
+                *inner = true;
+            }
             let own = f.invoking_call(nb);
             let insts = &f.blocks[nb.index()].insts;
             let pos = insts.iter().position(|&i| {
