@@ -307,23 +307,25 @@ heapfwd and licm each compute it again for the same function).
 
 Both were then cut, with the same objects, byte for byte (syn,
 realworld's 11 crates, and the two executables). Instructions retired by
-`compile_ir` for three compilations, before → after: syn 34.63 → 31.49 G
-(−9.1%), regex_automata 20.76 → 19.00 G (−8.5%), regex_syntax 13.31 →
-12.21 G (−8.2%); the backend's CPU for one compilation (minimum of 6
-interleaved runs): syn 1103 → 1010 ms, regex_automata 679 → 628 ms. The
-whole rustc of syn retires 27.75 → 26.61 G instructions (−4.1%),
-regex_automata's 16.59 → 15.93 G (−4.0%), regex_syntax's 13.35 → 12.96 G
-(−2.9%). A cold `forge build --release` (minimum of 9 interleaved runs,
-on a machine under a load of 60 to 240, so only the CPU means something,
-and one commit before the last): realworld 12.80 → 12.30 s of CPU,
-synbench 5.44 → 5.26 s. What changed:
+`compile_ir` for three compilations, before → after: syn 34.61 → 31.31 G
+(−9.6%), regex_automata 20.73 → 18.87 G (−9.0%), regex_syntax 13.30 →
+12.13 G (−8.8%); the backend's CPU for one compilation (minimum of 6
+interleaved runs): syn 1119 → 1041 ms, regex_automata 688 → 635 ms. The
+whole rustc of syn retires 27.75 → 26.56 G instructions (−4.3%),
+regex_automata's 16.55 → 15.88 G (−4.0%), regex_syntax's 13.33 → 12.90 G
+(−3.2%). The CPU time of a whole cold `forge build --release` could not
+be resolved on a machine under a load of 60 to 270: two series of
+interleaved runs gave realworld 12.80 → 12.30 s and 13.99 → 14.12 s,
+synbench 5.44 → 5.26 s and 5.22 → 5.37 s. What changed:
 
-* alias analysis (−3.7%): cse, memcpyopt and dse hand one `AliasInfo` on
+* alias analysis (−4.2%): cse, memcpyopt and dse hand one `AliasInfo` on
   while the function is as it was (see `crates/forge-opt/README.md`);
   memcpyopt's build-in-place step only computes which slots escape; no
-  root table without `noalias` params; the small-integer fixpoint of the
-  lower bounds runs only for a sum of two non-constants, and after its
-  first walk only over the additions;
+  root table without `noalias` params, a root fixpoint that stops after
+  a round that changed no block param, and no recheck of the edges when
+  no param has a root; the small-integer fixpoint of the lower bounds
+  runs only for a sum of two non-constants, and after its first walk
+  only over the additions;
 * allocations (−3.3%): slot accesses, def/use block lists and fact lists
   inline or reused (slotfwd, sroa, cse), compact reuses each block's
   instruction list, the inliner reserves the callee's size at once, and
@@ -339,7 +341,8 @@ synbench 5.44 → 5.26 s. What changed:
 Measured and not kept (no fewer instructions): one output buffer per
 pass in cse and sroa instead of swapping block lists, the reachability
 walk of `cfg_simplify` skipped after a round without change, or run on
-the cached successor lists, and later rounds of the `noalias` root
+the cached successor lists, one map lookup instead of two per pure
+instruction in cse (−0.1%), and later rounds of the `noalias` root
 fixpoint restricted to the instructions that carry a root (+0.4%). The
 register allocator has no hot spot (its samples spread over 50 lines);
 what is left is the passes re-deriving the CFG from the terminators
