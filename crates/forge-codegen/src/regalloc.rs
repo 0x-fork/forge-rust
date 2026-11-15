@@ -300,6 +300,29 @@ fn next_intersection(a: &[Range], b: &[Range], from: u32) -> Option<u32> {
     None
 }
 
+/// Puts the stores into spill slots first and the reloads last, each in
+/// slot order: neighbouring slots end up next to each other, where an ISA
+/// with pair instructions does two moves at once. The moves were one
+/// parallel move: a store reads a register that no earlier move wrote, a
+/// reload writes one that no later move reads. Only a slot that is both
+/// read and written here fixes an order, and then nothing is changed.
+fn order_spill_moves(m: &mut [(Loc, Loc, RegClass)]) {
+    let kind = |x: &(Loc, Loc, RegClass)| match (x.0, x.1) {
+        _ if x.2 == RegClass::Vector => (1, 0),
+        (Loc::Reg(_), Loc::Stack(s)) => (0, s),
+        (Loc::Stack(s), Loc::Reg(_)) => (2, s),
+        _ => (1, 0),
+    };
+    if m.iter().filter(|x| kind(x).0 != 1).count() < 2 {
+        return;
+    }
+    let reads_written = m.iter().any(|a| matches!(a.0, Loc::Stack(_)) && m.iter().any(|b| b.1 == a.0));
+    if reads_written {
+        return;
+    }
+    m.sort_by_key(kind);
+}
+
 /// The register allocator. Keep one per thread: all buffers are reused.
 #[derive(Default)]
 pub struct RegAllocator {
@@ -1649,6 +1672,113 @@ impl RegAllocator {
         self.occ = occ;
     }
 
+    /// Renumbers the 8-byte spill slots so that two slots reloaded together
+    /// (or stored together) are neighbours, which `order_spill_moves` then
+    /// puts side by side: one `ldp` / `stp` where the ISA has them. Slots
+    /// are numbered as values happen to be spilled; which ones are read
+    /// together is only known here. The reloads of each gap are taken two
+    /// by two in slot order, the stores likewise; the pairs wanted most
+    /// often get two neighbouring units. 16-byte slots stay where they are.
+    fn pair_slots(&mut self) {
+        let n = self.num_slots as usize;
+        if n < 3 {
+            return;
+        }
+        let mut want: Vec<(u32, u32)> = Vec::new();
+        let mut wide: SmallVec<[u32; 4]> = SmallVec::new();
+        let mut group: SmallVec<[(u8, u32); 16]> = SmallVec::new();
+        let mut k = 0;
+        while k < self.raw_edits.len() {
+            let (gap, phase) = (self.raw_edits[k].0, self.raw_edits[k].1);
+            group.clear();
+            while k < self.raw_edits.len() && self.raw_edits[k].0 == gap && self.raw_edits[k].1 == phase {
+                let (_, _, from, to, class) = self.raw_edits[k];
+                k += 1;
+                if class == RegClass::Vector {
+                    for l in [from, to] {
+                        if let Loc::Stack(s) = l {
+                            wide.push(s);
+                        }
+                    }
+                    continue;
+                }
+                match (from, to) {
+                    (Loc::Stack(s), Loc::Reg(_)) => group.push((class.bank() as u8, s)),
+                    (Loc::Reg(_), Loc::Stack(s)) => group.push((2 + class.bank() as u8, s)),
+                    _ => {}
+                }
+            }
+            if group.len() < 2 {
+                continue;
+            }
+            group.sort_unstable();
+            group.dedup();
+            let mut i = 0;
+            while i + 1 < group.len() {
+                if group[i].0 == group[i + 1].0 {
+                    want.push((group[i].1, group[i + 1].1));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if want.iter().all(|&(a, b)| a + 1 == b) {
+            return;
+        }
+        // Most wanted first.
+        want.sort_unstable();
+        let mut counted: Vec<(u32, u32, u32)> = Vec::new();
+        for &(a, b) in &want {
+            match counted.last_mut() {
+                Some(c) if c.1 == a && c.2 == b => c.0 += 1,
+                _ => counted.push((1, a, b)),
+            }
+        }
+        counted.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.cmp(y)));
+        let mut mate = vec![NONE; n];
+        for &(_, a, b) in &counted {
+            if mate[a as usize] == NONE && mate[b as usize] == NONE {
+                mate[a as usize] = b;
+                mate[b as usize] = a;
+            }
+        }
+        // The units that are not part of a 16-byte slot, in order, are
+        // given to the 8-byte slots: each with its mate right after it.
+        let mut new = vec![NONE; n];
+        for &s in &wide {
+            for u in [s, s + 1] {
+                if (u as usize) < n {
+                    new[u as usize] = u;
+                }
+            }
+        }
+        let cells: Vec<u32> = (0..n as u32).filter(|&u| new[u as usize] == NONE).collect();
+        let mut next = 0;
+        for a in 0..n {
+            if new[a] != NONE {
+                continue;
+            }
+            new[a] = cells[next];
+            next += 1;
+            let b = mate[a];
+            if b != NONE && new[b as usize] == NONE {
+                new[b as usize] = cells[next];
+                next += 1;
+            }
+        }
+        for e in &mut self.raw_edits {
+            if e.4 == RegClass::Vector {
+                continue;
+            }
+            for l in [&mut e.2, &mut e.3] {
+                if let Loc::Stack(s) = l {
+                    *s = new[*s as usize];
+                }
+            }
+        }
+    }
+
     fn resolve(&mut self, f: &RaFunc, env: &RegEnv, out: &mut RaOutput) -> Result<(), String> {
         let nv = f.vreg_class.len();
         // Group pieces per vreg, sorted by start.
@@ -1859,6 +1989,7 @@ impl RegAllocator {
 
         // Sequentialize per (gap, phase).
         self.raw_edits.sort_by_key(|e| (e.0, e.1));
+        self.pair_slots();
         let mut k = 0;
         while k < self.raw_edits.len() {
             let (gap, phase) = (self.raw_edits[k].0, self.raw_edits[k].1);
@@ -1874,6 +2005,7 @@ impl RegAllocator {
             }
             self.pm_out.clear();
             sequentialize(&self.pm_in, &mut self.pm_work, &mut self.pm_out);
+            order_spill_moves(&mut self.pm_out);
             for k in 0..self.pm_out.len() {
                 let (mut from, mut to, class) = self.pm_out[k];
                 if class == RegClass::Vector && (from == Loc::Scratch || to == Loc::Scratch) {
