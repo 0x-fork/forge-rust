@@ -6608,7 +6608,9 @@ block2:
 "#;
     let m = passes(src, &["coiv", "instcombine", "cse", "dce"]);
     let (f, g) = (text(&m, "f"), text(&m, "g"));
-    assert_has(&f, "block1(v8: i64)");
+    // (The second param is the word at `v0`, which `cse` carries around
+    // the loop: read once on entry, then the value the loop stores there.)
+    assert_has(&f, "block1(v8: i64, v17: i64)");
     assert_eq!(count(&f, "load.i64"), 2, "{f}");
     // Unrelated params stay.
     assert_has(&g, "block1(v4: i64, v5: i64)");

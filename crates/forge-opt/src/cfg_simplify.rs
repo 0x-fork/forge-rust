@@ -297,7 +297,8 @@ fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
 }
 
 /// Removes block params whose incoming values are all identical (ignoring
-/// the param itself). Iterates to a fixpoint (bounded).
+/// the param itself), and params that duplicate another param of their
+/// block. Iterates to a fixpoint (bounded).
 pub fn remove_trivial_params(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     // Nothing to look at without a block param outside the entry.
@@ -338,6 +339,30 @@ pub fn remove_trivial_params(f: &mut Function) -> bool {
                     if let Some(s) = same {
                         f.replace_uses(p, s);
                         keep[pi] = false;
+                    }
+                }
+            }
+            // Two params fed the same value on every edge are one (a slot
+            // promoted next to the param that already carried its contents).
+            if params.len() >= 2 && params.len() <= 32 {
+                for j in 1..params.len() {
+                    if !keep[j] {
+                        continue;
+                    }
+                    for i in 0..j {
+                        if !keep[i] {
+                            continue;
+                        }
+                        let same = inc.iter().all(|&(t, e)| {
+                            let l = f.list(edge(f, t, e as usize).args);
+                            let (x, y) = (f.resolve(l[i]), f.resolve(l[j]));
+                            x == y || (x == params[i] && y == params[j])
+                        });
+                        if same && f.value_type(params[i]) == f.value_type(params[j]) {
+                            f.replace_uses(params[j], params[i]);
+                            keep[j] = false;
+                            break;
+                        }
                     }
                 }
             }
