@@ -332,6 +332,37 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBu
     Ok(plugin)
 }
 
+/// `FORGE_BUILD_STD=1`: the cargo arguments that also build the standard
+/// library (`-Zbuild-std`) with the profile of the build, so that Forge
+/// compiles it too. The store shares it like any dependency: one build per
+/// toolchain, target and set of flags, whatever the project.
+///
+/// Opt-in: measured on synbench and realworld, a Forge-built std makes the
+/// binary larger and slower than the toolchain's LLVM-built one today.
+fn build_std_args(parsed: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, String> {
+    if !matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r")) {
+        return Err("only for `build` and `run`".into());
+    }
+    if parsed.cargo.iter().any(|a| a.starts_with("-Zbuild-std") || a == "build-std") {
+        return Ok(parsed.cargo.clone());
+    }
+    let sysroot = tc.rustc.parent().and_then(Path::parent).unwrap_or(Path::new(""));
+    if !sysroot.join("lib/rustlib/src/rust/library/std/Cargo.toml").exists() {
+        return Err("the toolchain has no `rust-src` component (`rustup component add rust-src`)".into());
+    }
+    let mut extra = vec!["-Zbuild-std=std,panic_unwind,panic_abort".to_string()];
+    if parsed.targets.is_empty() {
+        // `-Zbuild-std` needs an explicit target: the binary goes to
+        // `target/<triple>/<profile>` instead of `target/<profile>`.
+        extra.push(format!("--target={}", tc.host()));
+    }
+    // After the subcommand, before the program's own arguments.
+    let mut args = parsed.cargo.clone();
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args.splice(end..end, extra);
+    Ok(args)
+}
+
 fn summarize(session: &Path) -> Option<String> {
     let text = fs::read_to_string(session).ok()?;
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored, mut copied) = (0u64, 0u64, 0u64, 0u64, 0u64, false);
@@ -411,7 +442,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
         }
     };
     let mut cmd = Command::new(&tc.cargo);
-    cmd.args(&parsed.cargo);
+    let mut cargo_args = parsed.cargo.clone();
     // Run the toolchain's binaries directly: no rustup proxy in front of
     // each of the hundreds of rustc processes.
     let bin = tc.rustc.parent().unwrap_or(Path::new(""));
@@ -491,6 +522,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             }
             let hash = fs::read(&plugin).map(|d| sha256::hex_of(&d)).unwrap_or_default();
             cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", format!("forge:{hash}"));
+            if !capture && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
+                match build_std_args(parsed, &tc) {
+                    Ok(args) => cargo_args = args,
+                    Err(why) => note(&format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
+                }
+            }
         }
         Err(why) => {
             if !why.is_empty() {
@@ -499,6 +536,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID");
         }
     }
+    cmd.args(&cargo_args);
     // rustc's parallel frontend (nightly). Measured on cold release builds:
     // 19-26% less wall time for 13-24% more CPU with 4 threads; 8 threads
     // buy nothing more on the bigger project. rustc takes the extra threads
@@ -778,6 +816,27 @@ mod tests {
         for plain in ["fmt", "metadata", "add", "tree", "update", "nextest", "clean", "new", "publish-something"] {
             assert_eq!(kind_of(plain), Kind::Plain, "{plain}");
         }
+    }
+
+    #[test]
+    fn build_std_adds_the_flag_and_a_target() {
+        let tc = Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: "host: aarch64-apple-darwin\n".into() };
+        // No rust-src in that toolchain.
+        assert!(build_std_args(&parse("build --release"), &tc).is_err());
+        let dir = std::env::temp_dir().join(format!("forge-build-std-{}", std::process::id()));
+        let lib = dir.join("lib/rustlib/src/rust/library/std");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("Cargo.toml"), "").unwrap();
+        let tc = Toolchain { cargo: dir.join("bin/cargo"), rustc: dir.join("bin/rustc"), ..tc };
+        let args = |s: &str| build_std_args(&parse(s), &tc).map(|a| a.join(" "));
+        assert_eq!(args("build --release").unwrap(), "build --release -Zbuild-std=std,panic_unwind,panic_abort --target=aarch64-apple-darwin");
+        assert_eq!(
+            args("run --target aarch64-apple-darwin -- --flag x").unwrap(),
+            "run --target aarch64-apple-darwin -Zbuild-std=std,panic_unwind,panic_abort -- --flag x"
+        );
+        assert_eq!(args("build -Zbuild-std=core --target x").unwrap(), "build -Zbuild-std=core --target x");
+        assert!(args("test").is_err() && args("install --path .").is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

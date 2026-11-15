@@ -8,6 +8,7 @@
 #   FORGE_VERIFY_EACH_PASS=1 tests/run_unwind.sh
 #   TARGET=aarch64-unknown-linux-gnu tests/run_unwind.sh   # links and runs in the container (scripts/linux)
 #   TARGET=x86_64-apple-darwin tests/run_unwind.sh         # runs under Rosetta 2
+#   SYSROOT=dir tests/run_unwind.sh     # Forge's builds link the std of scripts/forge-sysroot.sh
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
 OUT=${OUT:-$ROOT/bench/out/unwind}
@@ -64,7 +65,7 @@ for name in $names; do
             fail=1
             continue
         fi
-        if ! $RUSTC -Zcodegen-backend="$PLUGIN" -Copt-level=$o $flags "$src" -o "$OUT/$name.forge$o" 2>"$OUT/$name.forge$o.err"; then
+        if ! $RUSTC ${SYSROOT:+--sysroot "$SYSROOT"} -Zcodegen-backend="$PLUGIN" -Copt-level=$o $flags "$src" -o "$OUT/$name.forge$o" 2>"$OUT/$name.forge$o.err"; then
             echo "$name O$o: Forge build FAILED"
             grep -m3 -A2 'panicked at\|^error\|forge-opt:' "$OUT/$name.forge$o.err" | cut -c1-1500
             fail=1

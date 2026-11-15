@@ -35,10 +35,12 @@ def run(cmd, env=None, timeout=600):
     return p, (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)
 
 
-def compile_one(src, out, opt, plugin=None):
+def compile_one(src, out, opt, plugin=None, sysroot=None):
     cmd = RUSTC + [f"-Copt-level={opt}", "-Cpanic=abort", "-Cdebuginfo=0", str(src), "-o", str(out)]
     if plugin:
         cmd.insert(2, f"-Zcodegen-backend={plugin}")
+        if sysroot:
+            cmd[3:3] = ["--sysroot", sysroot]
     p, dt = run(cmd)
     if p.returncode != 0:
         return None, dt, (p.stderr or p.stdout)[-3000:]
@@ -64,6 +66,7 @@ def main():
     ap.add_argument("--plugin", default=str(ROOT / "target-plugin/release/librustc_codegen_forge.dylib"))
     ap.add_argument("--json", default="")
     ap.add_argument("--dir", default=str(PROGRAMS), help="directory of single-file programs")
+    ap.add_argument("--sysroot", default="", help="std for Forge's builds (scripts/forge-sysroot.sh)")
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -76,7 +79,7 @@ def main():
         if not llvm_bin:
             print(f"{name}: LLVM compile failed\n{err}", file=sys.stderr)
             continue
-        forge_bin, forge_ct, ferr = compile_one(src, OUT / f"{name}.forge", args.opt, args.plugin)
+        forge_bin, forge_ct, ferr = compile_one(src, OUT / f"{name}.forge", args.opt, args.plugin, args.sysroot)
         llvm_rt, llvm_out = best_run(llvm_bin, args.runs)
         row = {"name": name, "llvm_compile": llvm_ct, "llvm_run": llvm_rt, "forge_compile": forge_ct}
         if not forge_bin:

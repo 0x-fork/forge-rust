@@ -251,6 +251,10 @@ impl Invocation {
     pub fn uses_forge(&self, ctx: &Ctx) -> bool {
         ctx.backend.is_some()
             && (self.panic_abort || ctx.unwind)
+            // With `-Zbuild-std`: its build script enables the `f16` and
+            // `f128` routines from the cfgs of rustc's default backend,
+            // and the plugin has neither type.
+            && self.crate_name != "compiler_builtins"
             && !self.crate_types.iter().any(|t| t == "proc-macro")
             && self.target.as_deref().is_none_or(|t| t == HOST_TARGET)
             && self.emit.iter().any(|e| e == "link")

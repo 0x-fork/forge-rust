@@ -283,6 +283,20 @@ log=$($FORGE build --profile lto 2>&1)
 contains "a profile with LTO is built without it" "has no LTO" "$log"
 check "a profile with LTO: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$(./target/lto/realworld | md5)"
 
+# FORGE_BUILD_STD=1: std is compiled by Forge too (cargo -Zbuild-std), once
+# for the projects that share a profile.
+HOST=$($HOME/.cargo/bin/rustc +nightly -vV | sed -n 's/^host: //p')
+if [ -f "$($HOME/.cargo/bin/rustc +nightly --print sysroot)/lib/rustlib/src/rust/library/std/Cargo.toml" ]; then
+  cd $T/one && log=$(FORGE_BUILD_STD=1 $FORGE build --release 2>&1); check "FORGE_BUILD_STD: the build succeeds" 0 $?
+  contains "FORGE_BUILD_STD: std is compiled" "Compiling std " "$log"
+  check "FORGE_BUILD_STD: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$(./target/$HOST/release/realworld | md5)"
+  cd $T/two && log=$(FORGE_BUILD_STD=1 $FORGE build --release 2>&1)
+  check "FORGE_BUILD_STD: the second project takes std from the store" 1 "$(compiled "$log")"
+  check "FORGE_BUILD_STD: second project, same output" "$($T/ref2/release/realworld | md5)" "$(./target/$HOST/release/realworld | md5)"
+else
+  echo "note  no rust-src component: FORGE_BUILD_STD is not tested"
+fi
+
 echo
 [ $fails -eq 0 ] && echo "all forge cargo tests passed" || echo "$fails FAILED"
 exit $fails
