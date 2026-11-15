@@ -224,6 +224,26 @@ pub fn cargo_config_mentions(needles: &[&str]) -> bool {
     false
 }
 
+/// `CARGO_ENCODED_RUSTDOCFLAGS` that makes rustdoc compile the doc tests
+/// with the backend `plugin`, keeping the flags the user gave (`encoded`:
+/// that variable, `plain`: `RUSTDOCFLAGS`, which it replaces). None when
+/// the flags come from a cargo config, which a variable would override.
+fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, plugin: &str) -> Option<String> {
+    let mut flags: Vec<&str> = match (encoded, plain) {
+        (Some(e), _) => e.split('\x1f').collect(),
+        (None, Some(p)) => p.split_whitespace().collect(),
+        (None, None) if in_config => return None,
+        (None, None) => Vec::new(),
+    };
+    if flags.iter().any(|f| f.starts_with("-Zcodegen-backend") || *f == "codegen-backend" || f.starts_with("codegen-backend=")) {
+        // The user chose a backend for the doc tests.
+        return Some(flags.join("\x1f"));
+    }
+    let backend = format!("-Zcodegen-backend={plugin}");
+    flags.push(&backend);
+    Some(flags.join("\x1f"))
+}
+
 /// The manifest that holds the profiles: the outermost `Cargo.toml` with a
 /// `[workspace]` above the starting directory, or the nearest one.
 fn workspace_manifest(start: &Path) -> Option<String> {
@@ -631,6 +651,17 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             }
             let hash = fs::read(&plugin).map(|d| sha256::hex_of(&d)).unwrap_or_default();
             cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", format!("forge:{hash}"));
+            // Doc tests: rustdoc compiles them itself, without the wrapper.
+            if kind == Kind::Tests {
+                let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+                let in_config = cargo_config_mentions(&["rustdocflags"]);
+                match doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy()) {
+                    Some(flags) => {
+                        cmd.env("CARGO_ENCODED_RUSTDOCFLAGS", flags);
+                    }
+                    None => note("rustdocflags are set in a cargo config: doc tests are compiled with LLVM"),
+                }
+            }
             if !capture && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
                 match build_std_args(parsed, &tc) {
                     Ok(args) => cargo_args = args,
@@ -886,6 +917,19 @@ mod tests {
 
     fn parse(s: &str) -> CargoArgs {
         parse_cargo_args(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn doc_tests_get_the_backend() {
+        // Doc tests are compiled by rustdoc, which the wrapper never sees.
+        assert_eq!(doctest_flags(None, None, false, "/p/lib f.dylib").as_deref(), Some("-Zcodegen-backend=/p/lib f.dylib"));
+        // The user's flags stay, in either form; the encoded one wins, as in cargo.
+        assert_eq!(doctest_flags(None, Some("--cfg docsrs  -Dwarnings"), true, "/p").as_deref(), Some("--cfg\x1fdocsrs\x1f-Dwarnings\x1f-Zcodegen-backend=/p"));
+        assert_eq!(doctest_flags(Some("--cfg\x1fa b"), Some("-Dwarnings"), false, "/p").as_deref(), Some("--cfg\x1fa b\x1f-Zcodegen-backend=/p"));
+        // A backend the user chose is not replaced.
+        assert_eq!(doctest_flags(None, Some("-Zcodegen-backend=cranelift"), false, "/p").as_deref(), Some("-Zcodegen-backend=cranelift"));
+        // Flags from a cargo config would be lost behind a variable.
+        assert_eq!(doctest_flags(None, None, true, "/p"), None);
     }
 
     #[test]
