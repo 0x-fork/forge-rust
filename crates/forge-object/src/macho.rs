@@ -101,7 +101,7 @@ pub(crate) fn write(
     // private-extern definition named after the key: the linker keeps one
     // copy of those of all the objects it links, and the `l` prefix
     // (linker-private) keeps the name out of the linked symbol table.
-    let keys = if opts.fold_identical && std::env::var_os("FORGE_NO_CONST_MERGE").is_none() {
+    let keys = if opts.fold_identical && std::env::var_os("FORGE_NO_CONST_KEYS").is_none() {
         content_keys(decls, &dcanon)
     } else {
         vec![None; decls.datas.len()]

@@ -30,7 +30,7 @@ inside the compiler). Debug knobs: `FORGE_DUMP_IR=1` (+ `FORGE_DUMP_FILTER`),
 (limits `FORGE_PRINT_AFTER`), `FORGE_NO_CRATE_OPT=1` (optimize each CGU
 alone), `FORGE_NO_TAIL_CALLS=1`, `FORGE_INLINE_THRESHOLD=<n>`,
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
-object writer), `FORGE_NO_CONST_MERGE=1` (Mach-O: a crate's anonymous
+object writer), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
 identical ones of other crates), `FORGE_NO_ALLOC_REDIRECT=1` (an executable's allocations go
 through the `__rust_alloc` shim again instead of straight to `__rdl_alloc`),
