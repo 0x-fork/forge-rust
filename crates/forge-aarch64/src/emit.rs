@@ -53,6 +53,10 @@ enum FixKind {
     Jt8 { base: u32, table: u32 },
     /// Jump-table entry of two bytes: `(target - base) / 4`, signed.
     Jt16 { base: u32, table: u32 },
+    /// `b` to the code offset in `label` (see `merge_jump_tails`).
+    B26At,
+    /// The instruction is gone.
+    Gone,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -87,6 +91,12 @@ pub struct EmitCtx {
     pool_fix: Vec<(u32, u32)>,
     /// (offset of the call, landing pad label, catch) per unwind edge.
     call_sites: Vec<(u32, u32, bool)>,
+    /// `merge_jump_tails`: per code word, 1 = removed, 2 = kept as the
+    /// copy others jump into, 3 = not comparable (fixup, relocation).
+    word_state: Vec<u8>,
+    /// `merge_jump_tails`: (start, end of the removed words, end of the
+    /// tail, end of its copy), by position.
+    merges: Vec<(u32, u32, u32, u32)>,
 }
 
 struct Frame {
@@ -233,14 +243,19 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             call_sites: &mut ec.call_sites,
         };
         let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
-        let num_insts = em.num_insts;
+        let mut num_insts = em.num_insts;
         ec.slot_off = slot_off;
         r?;
+        num_insts -= merge_jump_tails(ec);
         // Resolve fixups.
         let mut ok = true;
         let mut widen: Vec<u32> = Vec::new();
         for fx in ec.fixups.iter() {
-            let target = ec.label_off[ec.forward[fx.label as usize] as usize];
+            let target = match fx.kind {
+                FixKind::Gone => continue,
+                FixKind::B26At => fx.label,
+                _ => ec.label_off[ec.forward[fx.label as usize] as usize],
+            };
             if target == NONE {
                 return err(format!("unbound label {}", fx.label));
             }
@@ -268,9 +283,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             }
             let word = u32::from_le_bytes(ec.code[at..at + 4].try_into().unwrap());
             let new = match fx.kind {
-                FixKind::B26 | FixKind::B19 | FixKind::B14 => patch_branch(word, target as i64 - fx.at as i64),
+                FixKind::B26 | FixKind::B26At | FixKind::B19 | FixKind::B14 => patch_branch(word, target as i64 - fx.at as i64),
                 FixKind::Jt32 { base } => Some((target as i64 - base as i64) as i32 as u32),
-                FixKind::Jt8 { .. } | FixKind::Jt16 { .. } => unreachable!(),
+                FixKind::Jt8 { .. } | FixKind::Jt16 { .. } | FixKind::Gone => unreachable!(),
             };
             match new {
                 Some(w) => ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes()),
@@ -348,6 +363,171 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         }
         long = true;
     }
+}
+
+/// An instruction that does the same wherever it stands: no branch, no
+/// PC-relative address, no trap (and no data word).
+fn position_independent(w: u32) -> bool {
+    !(w & 0x7c00_0000 == 0x1400_0000 // b, bl
+        || w & 0xff00_0010 == 0x5400_0000 // b.cond
+        || w & 0x7e00_0000 == 0x3400_0000 // cbz, cbnz
+        || w & 0x7e00_0000 == 0x3600_0000 // tbz, tbnz
+        || w & 0x1f00_0000 == 0x1000_0000 // adr, adrp
+        || w & 0x3b00_0000 == 0x1800_0000 // ldr (literal)
+        || w & 0xfe00_0000 == 0xd600_0000 // br, blr, ret
+        || w & 0xff00_0000 == 0xd400_0000 // brk, svc
+        || w >> 16 == 0) // udf
+}
+
+/// Cross-jumping on the emitted code, for what the optimizer's tail
+/// merging cannot see (instructions that are the same only once registers
+/// are assigned, the allocator's moves, single instructions):
+///
+/// ```text
+///         add x9, x9, #32            add x9, x9, #32      <- 2:
+///     1:  ...                    1:  ...
+///         add x9, x9, #32            b 2b
+///         b 1b
+/// ```
+/// The instructions before a `b` that repeat the ones falling through
+/// into its target are removed, and the `b` goes to that copy: the path
+/// runs the same instructions, the jump among them. Labels inside the
+/// removed code move to the copy; when nothing else reaches the `b`, it
+/// goes too. Returns the number of instructions removed.
+fn merge_jump_tails(ec: &mut EmitCtx) -> u32 {
+    const MAX_TAIL: u32 = 16;
+    let word = |code: &[u8], at: u32| u32::from_le_bytes(code[at as usize..at as usize + 4].try_into().unwrap());
+    let mut state = std::mem::take(&mut ec.word_state);
+    let mut merges = std::mem::take(&mut ec.merges);
+    merges.clear();
+    let mut ready = false;
+    for i in 0..ec.fixups.len() {
+        let fx = ec.fixups[i];
+        let a = fx.at;
+        let t = match fx.kind {
+            FixKind::B26 => ec.label_off[ec.forward[fx.label as usize] as usize],
+            FixKind::B26At => fx.label,
+            _ => continue,
+        };
+        if word(&ec.code, a) & 0xfc00_0000 != 0x1400_0000 {
+            continue;
+        }
+        if t == NONE || t == a || a < 4 || t < 4 || word(&ec.code, a - 4) != word(&ec.code, t - 4) {
+            continue;
+        }
+        if !ready {
+            ready = true;
+            state.clear();
+            state.resize(ec.code.len() / 4, 0);
+            for f in ec.fixups.iter() {
+                state[f.at as usize / 4] = 3;
+            }
+            for r in ec.relocs.iter() {
+                state[r.offset as usize / 4] = 3;
+            }
+            for &(at, _) in ec.pool_fix.iter() {
+                state[at as usize / 4] = 3;
+            }
+            for &(at, _, _) in ec.call_sites.iter() {
+                if at != NONE {
+                    state[at as usize / 4] = 3;
+                }
+            }
+        }
+        let mut k = 0;
+        while k < MAX_TAIL {
+            let d = 4 * (k + 1);
+            // The tail and its copy stay apart (and the `b` out of the copy).
+            if a < d || t < d || (if t > a { t - a <= d } else { a - t < d }) {
+                break;
+            }
+            let (xa, ya) = (a - d, t - d);
+            let w = word(&ec.code, xa);
+            if w != word(&ec.code, ya) || !position_independent(w) || state[xa as usize / 4] != 0 || !matches!(state[ya as usize / 4], 0 | 2) {
+                break;
+            }
+            k += 1;
+        }
+        if k == 0 {
+            continue;
+        }
+        let start = a - 4 * k;
+        for j in 1..=k {
+            state[(a - 4 * j) as usize / 4] = 1;
+            state[(t - 4 * j) as usize / 4] = 2;
+        }
+        // Nothing falls into the tail and no block starts at the `b`:
+        // only the labels of the tail led to it.
+        let closed = start >= 4 && {
+            let w = word(&ec.code, start - 4);
+            w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
+        };
+        if closed && !ec.label_off.iter().any(|&l| l == a) {
+            state[a as usize / 4] = 1;
+            ec.fixups[i].kind = FixKind::Gone;
+            merges.push((start, a + 4, a, t));
+        } else {
+            ec.fixups[i].kind = FixKind::B26At;
+            ec.fixups[i].label = t - 4 * k;
+            merges.push((start, a, a, t));
+        }
+    }
+    let mut removed = 0;
+    if !merges.is_empty() {
+        // Bytes removed before each merge.
+        let mut before: Vec<u32> = Vec::with_capacity(merges.len() + 1);
+        for m in merges.iter() {
+            before.push(removed);
+            removed += m.1 - m.0;
+        }
+        before.push(removed);
+        // New offset of a position that stays.
+        let shift = |p: u32| p - before[merges.partition_point(|m| m.1 <= p)];
+        // New offset of a branch target: inside a removed tail, the same
+        // place in the copy.
+        let target = |p: u32| match merges.get(merges.partition_point(|m| m.1 <= p)) {
+            Some(m) if m.0 <= p && p < m.2 => shift(m.3 - (m.2 - p)),
+            _ => shift(p),
+        };
+        for l in ec.label_off.iter_mut() {
+            if *l != NONE {
+                *l = target(*l);
+            }
+        }
+        for f in ec.fixups.iter_mut() {
+            match &mut f.kind {
+                FixKind::Gone => continue,
+                FixKind::B26At => f.label = target(f.label),
+                FixKind::Jt32 { base } | FixKind::Jt8 { base, .. } | FixKind::Jt16 { base, .. } => *base = shift(*base),
+                _ => {}
+            }
+            f.at = shift(f.at);
+        }
+        for r in ec.relocs.iter_mut() {
+            r.offset = shift(r.offset);
+        }
+        for f in ec.pool_fix.iter_mut() {
+            f.0 = shift(f.0);
+        }
+        for c in ec.call_sites.iter_mut() {
+            if c.0 != NONE {
+                c.0 = shift(c.0);
+            }
+        }
+        let mut to = 0;
+        for i in 0..state.len() {
+            if state[i] != 1 {
+                if to != i {
+                    ec.code.copy_within(4 * i..4 * i + 4, 4 * to);
+                }
+                to += 1;
+            }
+        }
+        ec.code.truncate(4 * to);
+    }
+    ec.word_state = state;
+    ec.merges = merges;
+    removed / 4
 }
 
 /// Side-effect-free instructions whose only effect is their register def.
@@ -2088,8 +2268,7 @@ impl Emitter<'_> {
                 let fr = self.frame;
                 let len = if fr.needs_frame { 2 + fr.pairs.len() as u32 + (fr.locals > 0 || fr.realign > 0) as u32 } else { 1 };
                 if self.epilogue_at != NONE && len >= SHARED_EPILOGUE_MIN {
-                    let off = self.epilogue_at as i64 - self.pos() as i64;
-                    self.put(enc_b(off));
+                    self.branch(enc_b(0), self.epilogue_at, FixKind::B26At);
                 } else {
                     if self.epilogue_at == NONE {
                         self.epilogue_at = self.pos();

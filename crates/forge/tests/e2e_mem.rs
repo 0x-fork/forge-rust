@@ -470,6 +470,72 @@ int main(void) { printf("%lld\n", bigframe(3, 5)); return 0; }
     }
 }
 
+/// Two blocks that jump to the same block and end with the same machine
+/// instruction keep one copy of it: the block that falls through.
+#[test]
+fn jump_tails_share_the_fallthrough_copy() {
+    require_cc!();
+    let ir = r#"
+decl @c_side(i64) -> i64 import
+func @xjump(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(a: i64, n: i64):
+  p = stack_addr ss0
+  brif a, block1, block2
+block1:
+  r1 = call @c_side(a)
+  store r1, p
+  jump block3
+block2:
+  r2 = call @c_side(n)
+  store r2, p
+  jump block3
+block3:
+  v = load.i64 p
+  k = iconst.i64 1
+  r = iadd v, k
+  return r
+}
+func @xloop(i64, i64) -> i64 export {
+block0(n: i64, m: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block5
+block2:
+  o = iconst.i64 1
+  b = band i, o
+  brif b, block3, block4
+block3:
+  t3 = iadd acc, m
+  i3 = iadd i, o
+  jump block1(i3, t3)
+block4:
+  t4 = isub acc, i
+  i4 = iadd i, o
+  jump block1(i4, t4)
+block5:
+  return acc
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t xjump(int64_t, int64_t); int64_t xloop(int64_t, int64_t);
+int64_t c_side(int64_t x) { return x * 3 + 1; }
+int main(void) { printf("%lld %lld %lld %lld\n", xjump(5, 7), xjump(0, 7), xloop(10, 100), xloop(0, 5)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("xjump", ir, c, opt), "17 23 480 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        let end = dis.find("xloop>:").unwrap();
+        assert_eq!(dis[..end].matches("str\tx0, [sp").count(), 1, "one store for both arms:\n{dis}");
+    }
+}
+
 #[test]
 fn atomics() {
     require_cc!();
