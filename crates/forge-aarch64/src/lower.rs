@@ -1510,16 +1510,26 @@ impl<'a> Lower<'a> {
         self.tree_nodes(cases, default, force, NONE, &mut nodes, &mut ndef);
         for (id, val, cond, t, e) in nodes {
             if id == NONE {
-                self.cmp_imm(sel, val, Size::X);
-                self.emit(MInst::CondBr { kind: CondBrKind::Cond(cond), taken: t, not_taken: e });
+                let kind = self.switch_test(sel, val, cond);
+                self.emit(MInst::CondBr { kind, taken: t, not_taken: e });
             } else {
                 let saved = std::mem::take(&mut self.c.cur);
-                self.cmp_imm(sel, val, Size::X);
-                self.emit(MInst::CondBr { kind: CondBrKind::Cond(cond), taken: t, not_taken: e });
+                let kind = self.switch_test(sel, val, cond);
+                self.emit(MInst::CondBr { kind, taken: t, not_taken: e });
                 self.push_aux(id, (0, 0));
                 self.c.cur = saved;
             }
         }
+    }
+
+    /// The test `sel cond val` of a switch tree node: `cbz` for case 0,
+    /// else a compare and the condition.
+    fn switch_test(&mut self, sel: Reg, val: u64, cond: Cond) -> CondBrKind {
+        if val == 0 && cond == Cond::Eq {
+            return CondBrKind::Zero(sel, Size::X);
+        }
+        self.cmp_imm(sel, val, Size::X);
+        CondBrKind::Cond(cond)
     }
 
     fn tree_nodes(

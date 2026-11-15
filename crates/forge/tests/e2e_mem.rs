@@ -324,6 +324,30 @@ int main(void) {
     assert_eq!(out, want);
 }
 
+/// The zero case of a compare tree is a `cbz`, not a compare and a branch.
+#[test]
+fn switch_tree_zero_case_is_cbz() {
+    let ir = r#"
+func @tree(i64) -> i64 export {
+block0(v0: i64):
+  switch v0, block3 [0: block1, 100: block2]
+block1:
+  v1 = iconst.i64 10
+  return v1
+block2:
+  v2 = iconst.i64 20
+  return v2
+block3:
+  v3 = iconst.i64 30
+  return v3
+}
+"#;
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(dis.contains("cbz\tx0") && !dis.contains("#0x0"), "case 0 should be a cbz:\n{dis}");
+    }
+}
+
 #[test]
 fn atomics() {
     require_cc!();
