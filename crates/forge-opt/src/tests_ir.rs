@@ -755,6 +755,41 @@ block4(v3: i64):
     assert_not(&t, "brif");
 }
 
+/// A test duplicated into a predecessor that passes a constant compares
+/// two constants (through the `trunc` of the test): the branch is a jump.
+#[test]
+fn cfg_simplify_folds_a_compare_of_constants() {
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 4294967295
+  v2 = trunc.i32 v1
+  v3 = iconst.i32 4294967295
+  v4 = icmp ne v2, v3
+  brif v4, block1, block2
+block1:
+  v5 = iconst.i64 9
+  v6 = imul v0, v5
+  return v6
+block2:
+  v7 = iconst.i64 3
+  v8 = iconst.i64 5
+  v9 = icmp ult v7, v8
+  brif v9, block3, block1
+block3:
+  v10 = iconst.i64 1
+  v11 = iadd v0, v10
+  return v11
+}
+"#;
+    let m = passes(src, &["cfg_simplify", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "brif");
+    assert_not(&t, "imul");
+    assert_has(&t, "iadd");
+    check_runs(src, &m, &[("f", vec![Val::i64(41)])]);
+}
+
 #[test]
 fn dce_removes_dead_loop_carried_values() {
     let src = r#"

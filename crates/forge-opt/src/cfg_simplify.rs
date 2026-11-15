@@ -70,6 +70,20 @@ fn same_args(f: &Function, a: &BlockCall, b: &BlockCall) -> bool {
     }
 }
 
+/// The outcome of a comparison of two constants, one of them possibly
+/// truncated: what duplicating a block's test into a predecessor that
+/// passes a constant leaves, after the last `instcombine`.
+fn const_icmp(f: &Function, v: Value) -> Option<bool> {
+    let int = |v: Value| match *f.value_inst_data(v)? {
+        InstData::Unary { op: UnaryOp::Trunc, ty, arg } => iconst_of(f, arg).map(|(_, c)| (ty, mask(ty, c))),
+        _ => iconst_of(f, v),
+    };
+    let &InstData::Icmp { cc, args } = f.value_inst_data(v)? else { return None };
+    let (ty, a) = int(args[0])?;
+    let (_, b) = int(args[1])?;
+    Some(crate::fold::icmp(cc, ty, a, b))
+}
+
 /// Folds terminators whose outcome is known.
 pub fn fold_branches(f: &mut Function) -> bool {
     let mut changed = false;
@@ -83,8 +97,8 @@ pub fn fold_branches(f: &mut Function) -> bool {
                 changed = true;
             }
             InstData::Brif { cond, then_dest, else_dest } => {
-                if let Some((ty, c)) = iconst_of(f, cond) {
-                    let dest = if mask(ty, c) != 0 { then_dest } else { else_dest };
+                if let Some(taken) = iconst_of(f, cond).map(|(ty, c)| mask(ty, c) != 0).or_else(|| const_icmp(f, cond)) {
+                    let dest = if taken { then_dest } else { else_dest };
                     f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
                 } else if same_args(f, &then_dest, &else_dest) {
