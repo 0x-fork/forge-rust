@@ -703,8 +703,40 @@ impl<'a> Lower<'a> {
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     ty.bits() <= 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some())
                 }
+                // 32-bit arithmetic is a `w` instruction, which clears the
+                // upper half of its register.
+                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor, .. } => {
+                    ty.bits() == 32
+                }
                 _ => false,
             },
+            _ => false,
+        }
+    }
+
+    /// The low 32 bits of `v`'s register hold `v` zero-extended (the upper
+    /// 32 may not): also a narrow value the calling convention extends, the
+    /// single result of a call or a parameter marked `zext` (Rust's `bool`).
+    fn known_zext32(&self, v: Value) -> bool {
+        if self.known_zext(v) {
+            return true;
+        }
+        let f = self.f;
+        let v = f.resolve(v);
+        let sig_ext = |sig: &forge_ir::Signature| sig.returns.len() == 1 && sig.returns[0].ext == ArgExt::Zext;
+        match f.value_def(v) {
+            ValueDef::Result(i, 0) => match *f.inst(i) {
+                InstData::Call { callee, .. } => f.num_results(i) == 1 && sig_ext(&self.decls.func(callee).sig),
+                InstData::CallIndirect { sig, .. } => f.num_results(i) == 1 && sig_ext(&f.sigs[sig.index()]),
+                _ => false,
+            },
+            ValueDef::Param(b, k) => {
+                let k = k as usize;
+                Some(b) == f.entry_block()
+                    && f.sig.params.len() == f.block_params(b).len()
+                    && f.sig.params[k].ext == ArgExt::Zext
+                    && f.sig.params[k].ty == self.ty(v)
+            }
             _ => false,
         }
     }
@@ -712,7 +744,7 @@ impl<'a> Lower<'a> {
     /// `v` (an int of <= 32 bits) extended to 32 bits in a register.
     fn ext32(&mut self, v: Value, signed: bool) -> Reg {
         let ty = self.ty(v);
-        if ty.bits() >= 32 || (!signed && self.known_zext(v)) {
+        if ty.bits() >= 32 || (!signed && self.known_zext32(v)) {
             return self.reg(v);
         }
         if let Some(c) = self.iconst(v) {
@@ -1212,7 +1244,7 @@ impl<'a> Lower<'a> {
         match ty.bits() {
             64 => CondBrKind::NotZero(self.reg(v), Size::X),
             32 => CondBrKind::NotZero(self.reg(v), Size::W),
-            _ if self.known_zext(v) => CondBrKind::NotZero(self.reg(v), Size::W),
+            _ if self.known_zext32(v) => CondBrKind::NotZero(self.reg(v), Size::W),
             bits => {
                 let r = self.reg(v);
                 let mask = logical_imm((1u64 << bits) - 1, 32).unwrap();
@@ -1278,7 +1310,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 self.consume(b);
-                if self.known_zext(a) {
+                if self.known_zext32(a) {
                     let r = self.reg(a);
                     return if cc == IntCC::Eq { CondBrKind::Zero(r, Size::W) } else { CondBrKind::NotZero(r, Size::W) };
                 }
