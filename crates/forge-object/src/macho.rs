@@ -135,7 +135,11 @@ pub(crate) fn write(
         if let Some(k) = keys[i] {
             by_key.insert(k, i);
             let s = obj.symbol_mut(sym);
-            s.name = format!("l_forge.c.{k:032x}").into_bytes();
+            s.name.clear();
+            s.name.extend_from_slice(b"l_forge.c.");
+            // 22 digits of 6 bits: the object's string table is sorted.
+            const DIGITS: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+            s.name.extend((0..22).map(|n| DIGITS[(k >> (6 * n)) as usize & 63]));
             s.scope = SymbolScope::Linkage;
             s.weak = true;
         } else if d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX) {
