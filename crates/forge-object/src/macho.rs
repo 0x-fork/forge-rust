@@ -9,7 +9,7 @@ use object::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::fold::{ANON_DATA_PREFIX, fold_identical};
+use crate::fold::{ANON_DATA_PREFIX, content_keys, fold_identical};
 use crate::{ObjectError, ObjectOptions};
 
 fn scope_of(l: Linkage) -> (SymbolScope, bool) {
@@ -97,11 +97,25 @@ pub(crate) fn write(
         }
         func_sym.push(sym);
     }
-    // Data symbols.
+    // Data symbols. An anonymous constant with a content key is a weak
+    // private-extern definition named after the key: the linker keeps one
+    // copy of those of all the objects it links, and the `l` prefix
+    // (linker-private) keeps the name out of the linked symbol table.
+    let keys = if opts.fold_identical && std::env::var_os("FORGE_NO_CONST_KEYS").is_none() {
+        content_keys(decls, &dcanon)
+    } else {
+        vec![None; decls.datas.len()]
+    };
+    let mut by_key: FxHashMap<u128, usize> = FxHashMap::default();
+    // Not folded, but has the key of an earlier constant.
+    let mut same_key = vec![false; decls.datas.len()];
     let mut data_sym: Vec<SymbolId> = Vec::with_capacity(decls.datas.len());
     for (i, d) in decls.datas.iter().enumerate() {
-        if dcanon[i] != i as u32 {
-            let sym = data_sym[dcanon[i] as usize];
+        let folded = dcanon[i] != i as u32;
+        let first = if folded { Some(dcanon[i] as usize) } else { keys[i].and_then(|k| by_key.get(&k).copied()) };
+        if let Some(first) = first {
+            same_key[i] = !folded;
+            let sym = data_sym[first];
             names.insert(&d.name, sym);
             data_sym.push(sym);
             continue;
@@ -118,7 +132,17 @@ pub(crate) fn write(
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
-        if d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX) {
+        if let Some(k) = keys[i] {
+            by_key.insert(k, i);
+            let s = obj.symbol_mut(sym);
+            s.name.clear();
+            s.name.extend_from_slice(b"l_forge.c.");
+            // 22 digits of 6 bits: the object's string table is sorted.
+            const DIGITS: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+            s.name.extend((0..22).map(|n| DIGITS[(k >> (6 * n)) as usize & 63]));
+            s.scope = SymbolScope::Linkage;
+            s.weak = true;
+        } else if d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX) {
             obj.symbol_mut(sym).name.insert(0, b'l');
         }
         names.insert(&d.name, sym);
@@ -142,8 +166,24 @@ pub(crate) fn write(
 
     // Data contents.
     let mut data_off: Vec<Option<(SectionId, u64)>> = vec![None; decls.datas.len()];
-    for (i, d) in decls.datas.iter().enumerate() {
-        if d.linkage == Linkage::Import || dcanon[i] != i as u32 {
+    // Constants without relocations (`__TEXT,__const`) go by decreasing
+    // alignment: no padding between a string and the table after it.
+    let mut order: Vec<usize> = (0..decls.datas.len()).collect();
+    order.sort_by_key(|&i| {
+        let d = &decls.datas[i];
+        std::cmp::Reverse(if d.kind == DataKind::ReadOnly && d.relocs.is_empty() { d.align.max(1) } else { u32::MAX })
+    });
+    // Each alignment has a `__TEXT,__const` section of its own (the
+    // linker concatenates the sections of that name, in this order). The
+    // linker keeps an atom at its address modulo the alignment of its
+    // section: with one section, of alignment 16 as soon as one constant
+    // needs it, each run of strings the linker removed (dead, or merged
+    // with another object's copy) left up to 15 bytes of padding before
+    // the next string.
+    let mut const_secs: Vec<(u64, SectionId)> = Vec::new();
+    for i in order {
+        let d = &decls.datas[i];
+        if d.linkage == Linkage::Import || dcanon[i] != i as u32 || same_key[i] {
             continue;
         }
         let align = d.align.max(1) as u64;
@@ -156,7 +196,18 @@ pub(crate) fn write(
             DataKind::ThreadLocal if all_zero => StandardSection::UninitializedTls,
             DataKind::ThreadLocal => StandardSection::Tls,
         };
-        let sec_id = obj.section_id(sec);
+        let sec_id = if sec == StandardSection::ReadOnlyData {
+            match const_secs.iter().find(|s| s.0 == align) {
+                Some(s) => s.1,
+                None => {
+                    let id = obj.add_section(b"__TEXT".to_vec(), b"__const".to_vec(), SectionKind::ReadOnlyData);
+                    const_secs.push((align, id));
+                    id
+                }
+            }
+        } else {
+            obj.section_id(sec)
+        };
         let off = if matches!(sec, StandardSection::UninitializedData | StandardSection::UninitializedTls) {
             obj.add_symbol_bss(data_sym[i], sec_id, d.bytes.len() as u64, align)
         } else {
@@ -465,8 +516,100 @@ block0(v0: i64):
         assert_eq!(addr("_c"), addr("_d"));
         assert!(addr("_d").is_some());
         assert_ne!(addr("_w"), addr("_c"));
-        // Anonymous constants are linker-private.
-        assert!(addr("l___forge_alloc.0").is_some() && addr("l___forge_alloc.1").is_none());
+        // Anonymous constants are linker-private, weak, and named after
+        // their contents: "hi" and "ho".
+        let keyed: Vec<_> = obj.symbols().filter(|s| s.name().is_ok_and(|n| n.starts_with("l_forge.c."))).collect();
+        assert_eq!(keyed.len(), 2);
+        assert!(keyed.iter().all(|s| s.is_weak() && s.is_global()));
+        assert_ne!(keyed[0].name(), keyed[1].name());
         assert!(addr("_named").is_some());
+        // Without folding they keep their own names.
+        let addr = |n: &str| plain.symbols().find(|s| s.name() == Ok(n)).map(|s| s.address());
+        assert!(addr("l___forge_alloc.0").is_some() && addr("l___forge_alloc.1").is_some());
+    }
+
+    // The names of the constants of a module with a path string, a
+    // `Location`-like record that points to it, and two tables of one
+    // function pointer: a local function, then a hidden one.
+    fn constant_names(path: &str) -> Vec<String> {
+        let ir = format!(
+            r#"
+data @__forge_alloc.0 local rodata align 1 = "{path}"
+data @__forge_alloc.1 local rodata align 8 = "\00\00\00\00\00\00\00\00\04\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.0
+data @__forge_alloc.2 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @private
+data @__forge_alloc.3 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @shared
+func @private(i64) -> i64 local {{
+block0(v0: i64):
+  return v0
+}}
+func @shared(i64) -> i64 hidden {{
+block0(v0: i64):
+  return v0
+}}
+"#
+        );
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        let d = &m.decls;
+        // Different code: identical functions are folded, and their tables.
+        let ret = |n: &str, nops: usize| {
+            let words = std::iter::repeat_n(0xD503_201Fu32, nops).chain([0xD65F_03C0]);
+            let cf = CompiledFunction {
+                code: words.flat_map(|w| w.to_le_bytes()).collect(),
+                relocs: Vec::new(),
+                align: 4,
+                unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+                num_insts: nops as u32 + 1,
+                lsda: Vec::new(),
+            };
+            (d.func_by_name(n).unwrap(), cf)
+        };
+        let funcs = vec![ret("private", 0), ret("shared", 1)];
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        // The string (`__TEXT,__const`), then the others (`__DATA,__const`).
+        let in_data = |s: &object::Symbol<'_, '_>| {
+            let section = obj.section_by_index(s.section_index().unwrap()).unwrap();
+            section.segment_name().unwrap() == Some("__DATA")
+        };
+        let mut syms: Vec<(bool, u64, String)> = obj
+            .symbols()
+            .filter(|s| s.name().is_ok_and(|n| n.starts_with("l_")))
+            .map(|s| (in_data(&s), s.address(), s.name().unwrap().to_string()))
+            .collect();
+        syms.sort();
+        syms.into_iter().map(|(_, _, n)| n).collect()
+    }
+
+    #[test]
+    fn one_const_section_per_alignment() {
+        let ir = r#"
+data @s local rodata align 1 = "abc"
+data @t local rodata align 8 = "\01\00\00\00\00\00\00\00"
+data @u local rodata align 1 = "de"
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let consts: Vec<(u64, u64)> =
+            obj.sections().filter(|s| s.name() == Ok("__const")).map(|s| (s.align(), s.size())).collect();
+        assert_eq!(consts, [(8, 8), (1, 5)]);
+    }
+
+    #[test]
+    fn constants_named_after_contents() {
+        let a = constant_names("a.rs");
+        assert_eq!(a, constant_names("a.rs"));
+        let b = constant_names("b.rs");
+        assert_eq!(a.len(), 4);
+        // The string, and the record that points to it.
+        assert!(a[0].starts_with("l_forge.c.") && a[1].starts_with("l_forge.c."));
+        assert!(a[0] != b[0] && a[1] != b[1] && a[0] != a[1]);
+        // A local function is another one in another object.
+        assert_eq!(a[2], "l___forge_alloc.2");
+        // A hidden one is the same everywhere.
+        assert!(a[3].starts_with("l_forge.c."));
+        assert_eq!(a[3], b[3]);
     }
 }
