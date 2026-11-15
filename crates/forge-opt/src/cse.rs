@@ -227,7 +227,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     let has_loads = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. }));
-    let alias = if has_loads { Some(AliasInfo::compute_with_order_cx(f, &dt.rpo, Some(cx))) } else { None };
+    let alias = if has_loads { Some(AliasInfo::shared(f, &dt.rpo, cx, !removed)) } else { None };
     let nblocks = f.blocks.len();
     // Incoming edge counts.
     let mut npreds = vec![0u32; nblocks];
@@ -385,7 +385,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                 }
             }
-            let (c, r) = process_block(f, cx, b, &mut st, alias.as_ref(), &mut mem, &mut out, replaced);
+            let (c, r) = process_block(f, cx, b, &mut st, alias.as_deref(), &mut mem, &mut out, replaced);
             changed |= c;
             replaced |= r;
             stack.push(Frame { block: b, child: 0, mem_out: mem });
@@ -916,6 +916,16 @@ fn process_block(
             normalize(&mut key);
             if key != d {
                 f.insts[inst.index()] = key;
+                // Which operand of a sum an address is taken to be based
+                // on depends on their order unless exactly one is a
+                // constant, and this is no reported change: the facts
+                // computed for this pass may not be those of the function
+                // it leaves.
+                if let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = key
+                    && iconst_of(f, x).is_some() == iconst_of(f, y).is_some()
+                {
+                    crate::alias::forget_shared();
+                }
             }
             match st.pure.get(&key) {
                 Some(&(prev, pb)) if st.dt.dominates(pb, b) => {

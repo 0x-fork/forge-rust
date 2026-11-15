@@ -102,7 +102,7 @@ pub fn loc(f: &Function, addr: Value, off: i64, size: u64) -> Loc {
 /// constants), so that the value is at least `root + off`; and per loop
 /// param, a root it never goes below (an induction pointer that starts at
 /// `root + lo` and only moves up).
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct LowerBounds {
     walk: Vec<(Value, i64, bool)>,
     iv: rustc_hash::FxHashMap<Value, (Value, i64)>,
@@ -630,6 +630,7 @@ fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (BitS
 }
 
 /// Per-function alias facts.
+#[derive(PartialEq)]
 pub struct AliasInfo {
     /// Slots whose address escapes: it is used as something else than the
     /// address of a load/store/memop of this function.
@@ -663,7 +664,77 @@ pub struct AliasInfo {
     lb: LowerBounds,
 }
 
+thread_local! {
+    /// The facts (with function attributes) of the function the pipeline
+    /// is running on this thread, while they hold: `None` unless one of
+    /// the [`SHARING`] passes is running as a step of [`crate::run_passes`]
+    /// (or has just run and reported no change), `Some(None)` when none
+    /// of them has computed the facts since the function last changed.
+    static SHARED: std::cell::RefCell<Option<Option<std::rc::Rc<AliasInfo>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The passes that leave the function as it was when they report no change
+/// (as far as the facts can tell: `cse` says when it does not, see
+/// [`forget_shared`]), so that the facts one of them computed still hold
+/// for the next one ([`AliasInfo::shared`]). They run in a row in the
+/// pipelines.
+pub(crate) const SHARING: &[&str] = &["cse", "memcpyopt", "dse"];
+
+/// [`crate::run_passes`] says what its next step is, and when a step has
+/// changed the function (`false`): the facts are kept from one [`SHARING`]
+/// step to the next one only. A pass that another pass runs on its own
+/// (`run_pass`) is no such step, and shares nothing.
+pub(crate) fn share(on: bool) {
+    SHARED.with(|c| {
+        let mut c = c.borrow_mut();
+        if !on {
+            *c = None;
+        } else if c.is_none() {
+            *c = Some(None);
+        }
+    });
+}
+
+/// Forgets the shared facts: for a [`SHARING`] pass that changes the
+/// function in a way it does not report, and that the facts depend on.
+pub(crate) fn forget_shared() {
+    SHARED.with(|c| {
+        if let Some(slot) = &mut *c.borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
 impl AliasInfo {
+    /// [`Self::compute_with_order_cx`] with the attributes of `cx`, for one
+    /// of the [`SHARING`] passes: the facts the pass before it computed, if
+    /// the function has not changed since. `untouched` says that the
+    /// calling pass has not changed the function yet either.
+    /// (`FORGE_VERIFY_EACH_PASS=1` checks that what is handed out is what a
+    /// fresh computation returns.)
+    pub fn shared(f: &Function, rpo: &[Block], cx: &crate::PassCtx, untouched: bool) -> std::rc::Rc<AliasInfo> {
+        SHARED.with(|c| {
+            let mut c = c.borrow_mut();
+            if !untouched {
+                if let Some(slot) = &mut *c {
+                    *slot = None;
+                }
+                return std::rc::Rc::new(Self::compute_with_order_cx(f, rpo, Some(cx)));
+            }
+            if let Some(Some(a)) = &*c {
+                if crate::options().verify_each {
+                    assert!(**a == Self::compute_with_order_cx(f, rpo, Some(cx)), "forge-opt: stale shared alias facts of {}", f.name);
+                }
+                return a.clone();
+            }
+            let a = std::rc::Rc::new(Self::compute_with_order_cx(f, rpo, Some(cx)));
+            if let Some(slot) = &mut *c {
+                *slot = Some(a.clone());
+            }
+            a
+        })
+    }
+
     pub fn compute(f: &Function) -> AliasInfo {
         let ana = crate::util::analyses_rpo(f);
         Self::compute_with_order(f, ana.rpo())
