@@ -94,7 +94,7 @@ impl ForgeModule {
 }
 
 /// The crate's whole-program role, computed once.
-fn lto_role(tcx: TyCtxt<'_>) -> crate::lto::Role {
+pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> crate::lto::Role {
     static ROLE: std::sync::OnceLock<crate::lto::Role> = std::sync::OnceLock::new();
     ROLE.get_or_init(|| crate::lto::role(tcx)).clone()
 }
@@ -327,7 +327,7 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
             let paths: Vec<_> = paths.iter().filter(|p| only.as_ref().is_none_or(|o| o.iter().any(|w| p.to_string_lossy().contains(w.as_str())))).cloned().collect();
-            let loaded = crate::lto::read_all(&paths)?;
+            let loaded = crate::lto::take_or_read(&paths)?;
             let t1 = t0.elapsed();
             let mut private: std::collections::HashSet<String> = module.lto_private.drain(..).collect();
             let mut asm_syms: std::collections::HashSet<String> = module.asm_syms.iter().cloned().collect();

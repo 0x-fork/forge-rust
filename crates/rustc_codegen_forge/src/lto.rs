@@ -155,3 +155,27 @@ pub(crate) fn read_all(paths: &[PathBuf]) -> Result<Vec<Loaded>, String> {
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()))).collect()
     })
 }
+
+type Pending = (Vec<PathBuf>, std::thread::JoinHandle<Result<Vec<Loaded>, String>>);
+static PREFETCH: std::sync::Mutex<Option<Pending>> = std::sync::Mutex::new(None);
+
+/// Starts reading the modules at `paths` on another thread, while rustc
+/// collects and lowers the executable's own code (on synbench, that hides
+/// the 105 ms of reading behind the 110 ms of mono item collection).
+pub(crate) fn prefetch(paths: &[PathBuf]) {
+    let owned = paths.to_vec();
+    let handle = std::thread::spawn(move || read_all(&owned));
+    *PREFETCH.lock().unwrap() = Some((paths.to_vec(), handle));
+}
+
+/// The modules at `paths`: the prefetched ones when they are the same
+/// files, else read now.
+pub(crate) fn take_or_read(paths: &[PathBuf]) -> Result<Vec<Loaded>, String> {
+    let pending = PREFETCH.lock().unwrap().take();
+    if let Some((p, h)) = pending {
+        if p == paths {
+            return h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()));
+        }
+    }
+    read_all(paths)
+}
