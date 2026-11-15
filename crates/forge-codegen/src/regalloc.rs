@@ -22,7 +22,7 @@
 //!   possible (move hints first, caller-saved before callee-saved);
 //!   otherwise the interval is split where the register stops being free.
 //!   When no register is free, the interval whose next use is farthest away
-//!   is split and spilled. Every use gets a register; spilled pieces are
+//!   (around a loop: on its next turn) is split and spilled. Every use gets a register; spilled pieces are
 //!   reloaded by moves before their next use.
 //!   A piece whose next use is in a loop that begins after the place where
 //!   it lost its register starts at the header of the outermost such loop,
@@ -39,6 +39,10 @@
 //!   parameter defined in a register is stored on the edges that do not
 //!   already have it in the slot instead of at the block start (a value
 //!   that waits in memory around a loop costs no store per turn).
+//!   Before that, a value with a slot is sent back to it where its
+//!   register only costs reloads: between two uses far apart in the linear
+//!   order, when the blocks in between are entered from places where it
+//!   is in the slot, and after its last use (see `trim_reloads`).
 //! * **Vector values** ([`RegClass::Vector`]): allocated in the float bank
 //!   together with `Float` values, but the [`RegEnv::partially_saved`]
 //!   registers count as clobbered by every call for them (e.g. AArch64
@@ -359,6 +363,9 @@ pub struct RegAllocator {
     loop_end: Vec<u32>,
     loop_inner: Vec<u32>,
     loop_parent: Vec<u32>,
+    /// Per block in a loop: where the nearest jump back to the header of
+    /// its innermost loop ends, at or after the block (or NONE).
+    back_pos: Vec<u32>,
     block_start: Vec<u32>,
     /// Per block: how much a move there costs, 4 to the power of the loop
     /// depth (at most 4^4): a move that runs every turn of a loop counts
@@ -523,6 +530,24 @@ impl RegAllocator {
             }
             self.loop_inner[b as usize] = stack.last().copied().unwrap_or(NONE);
             self.block_weight[b as usize] = 1 << (2 * stack.len().min(4));
+        }
+        // The nearest back edge after each block. Going backwards, the
+        // back edge seen last is the nearest one (kept per header, in
+        // `stack`, which is empty here and as long as the blocks).
+        stack.clear();
+        stack.resize(nb, NONE);
+        self.back_pos.clear();
+        self.back_pos.resize(nb, NONE);
+        for b in (0..nb).rev() {
+            for &s in f.block_succs(b) {
+                if s as usize <= b {
+                    stack[s as usize] = 2 * f.blocks[b].inst_end;
+                }
+            }
+            let h = self.loop_inner[b];
+            if h != NONE {
+                self.back_pos[b] = stack[h as usize];
+            }
         }
         stack.clear();
         self.worklist = stack;
@@ -1322,6 +1347,41 @@ impl RegAllocator {
         true
     }
 
+    /// The next use of piece `it` that needs a register, at or after
+    /// `start`, as the program runs: a value that lives around a loop that
+    /// `start` is in, and is used in it before `start`, is used again on
+    /// the next turn, however far its next use in the linear order is
+    /// (after the loop, or never). Such a use counts as lying past the
+    /// nearest jump back to the loop's header (for an enclosing loop: past
+    /// its end) by its distance from the header. Without this the value
+    /// that a loop reads on every turn is the first one evicted in it, and
+    /// every back edge reloads it.
+    fn next_use_around(&self, it: &Interval, start: u32) -> u32 {
+        let u = it.next_reg_use(start).unwrap_or(u32::MAX);
+        let b = self.inst_block[(start / 2) as usize] as usize;
+        let mut h = self.loop_inner[b];
+        let mut back = if h != NONE { self.back_pos[b] } else { NONE };
+        while h != NONE {
+            let hs = self.block_start[h as usize];
+            let he = if back != NONE { back } else { self.block_start.get(self.loop_end[h as usize] as usize + 1).copied().unwrap_or(2 * self.inst_block.len() as u32) };
+            back = NONE;
+            if u < he {
+                break;
+            }
+            if it.covers(hs) {
+                let us = &self.uses[self.use_start[it.vreg as usize] as usize..self.use_start[it.vreg as usize + 1] as usize];
+                let k = us.partition_point(|&x| (x >> 1) < hs);
+                if let Some(&x) = us[k..].iter().find(|&&x| x & 1 != 0)
+                    && (x >> 1) < start
+                {
+                    return u.min(he.saturating_add((x >> 1) - hs));
+                }
+            }
+            h = self.loop_parent[h as usize];
+        }
+        u
+    }
+
     fn alloc_blocked(&mut self, id: u32, regs: &[PReg], env: &RegEnv) -> Result<(), String> {
         let mut use_pos = [u32::MAX; PREG_LIMIT as usize];
         let mut block_pos = [u32::MAX; PREG_LIMIT as usize];
@@ -1334,7 +1394,7 @@ impl RegAllocator {
             for &a in self.active.iter().chain(self.inactive.iter()) {
                 let it = &self.intervals[a as usize];
                 if next_intersection(&it.ranges, &cur.ranges, start).is_some() {
-                    let u = it.next_reg_use(start).unwrap_or(u32::MAX);
+                    let u = self.next_use_around(it, start);
                     let r = it.reg as usize;
                     use_pos[r] = use_pos[r].min(u);
                 }
@@ -2057,9 +2117,8 @@ impl RegAllocator {
         }
     }
 
-    fn resolve(&mut self, f: &RaFunc, env: &RegEnv, out: &mut RaOutput) -> Result<(), String> {
-        let nv = f.vreg_class.len();
-        // Group pieces per vreg, sorted by start.
+    /// Groups the pieces per vreg, sorted by start.
+    fn group_pieces(&mut self, nv: usize) {
         self.child_start.clear();
         self.child_start.resize(nv + 1, 0);
         for it in &self.intervals {
@@ -2088,7 +2147,256 @@ impl RegAllocator {
                 self.child_order[s..e].sort_unstable_by_key(|&c| ints[c as usize].start());
             }
         }
+    }
+
+    /// Sends a spilled value back to its slot between two uses that are
+    /// far apart. Linear scan leaves a reloaded value in its register for
+    /// as long as nothing evicts it; in the linear order, the blocks
+    /// between this use and the next one are often entered from blocks
+    /// laid out before the reload, where the value still waits in its
+    /// slot, and every such edge then reloads it (the joins of the error
+    /// paths of a long function, each with a handful of values to reload).
+    /// The slot holds the value wherever it is live (it is stored once, at
+    /// the definition): a piece cut after one use and resumed for the next
+    /// costs one reload there. The cut is made when that is fewer reloads
+    /// in all, and no more of them weighted by loop depth. (The two uses
+    /// may be in two pieces, in one register or two: all that lies between
+    /// them goes to the slot.)
+    ///
+    /// The piece resumes at the start of the block of the next use, where
+    /// the values resumed together are reloaded together (in pairs, where
+    /// the ISA has them).
+    fn trim_reloads(&mut self, f: &RaFunc) -> bool {
+        const MAX_TRIES: u32 = 40;
+        let nv = f.vreg_class.len();
+        // (vreg, cut, where it resumes), in order.
+        let mut cuts: Vec<(u32, u32, u32)> = Vec::new();
+        for v in 0..nv {
+            let (s, e) = (self.child_start[v] as usize, self.child_start[v + 1] as usize);
+            let (ls, le) = (self.livein_start[v] as usize, self.livein_start[v + 1] as usize);
+            if e - s < 2 || ls == le || !self.child_order[s..e].iter().any(|&c| self.intervals[c as usize].reg == NO_REG) {
+                continue;
+            }
+            let first = cuts.len();
+            let mut tries = 0;
+            // The last use, in this piece or in the pieces before it that
+            // are in registers too; where these pieces end, and where
+            // they start if that is after a piece in the slot.
+            let mut prev = NONE;
+            let (mut run_start, mut run_end, mut slot_before) = (NONE, 0, false);
+            'pieces: for ki in s..=e {
+                let c = if ki < e { self.child_order[ki] } else { NONE };
+                if c == NONE || self.intervals[c as usize].reg == NO_REG {
+                    // What is left in a register after the last use (or
+                    // without any use) only carries the value to where it
+                    // is in a register again.
+                    let cut = if prev != NONE { (prev | 1) + 1 } else { run_start };
+                    if cut < run_end {
+                        let li = &self.livein[ls..le];
+                        let k = li.partition_point(|&b| self.block_start[b as usize] < cut);
+                        let k2 = k + li[k..].partition_point(|&b| self.block_start[b as usize] < run_end);
+                        if k < k2 && tries < MAX_TRIES {
+                            tries += 1;
+                            if self.cut_saves_reloads(f, v as u32, cut, run_end, true, &li[k..k2], &cuts[first..]) {
+                                cuts.push((v as u32, cut, run_end));
+                            }
+                        }
+                    }
+                    (prev, run_start, run_end, slot_before) = (NONE, NONE, 0, true);
+                    continue;
+                }
+                if run_end == 0 && slot_before {
+                    run_start = self.intervals[c as usize].start();
+                }
+                run_end = self.intervals[c as usize].end();
+                for ui in 0..self.intervals[c as usize].uses.len() {
+                    let u = self.intervals[c as usize].uses[ui];
+                    let (p, pos) = (std::mem::replace(&mut prev, u >> 1), u >> 1);
+                    if p == NONE || u & 1 == 0 {
+                        continue;
+                    }
+                    let (cut, ru) = ((p | 1) + 1, pos & !1);
+                    if cut >= ru {
+                        continue;
+                    }
+                    // It resumes at the start of the block of the use; for
+                    // a use in a loop that begins after the cut, at the
+                    // header (the edges entering the loop then reload it,
+                    // not every turn).
+                    let ub = self.block_start[self.inst_block[(ru / 2) as usize] as usize];
+                    let hs = self.reload_pos(cut, ru).0;
+                    let r = if hs != ru {
+                        hs
+                    } else if ub > cut {
+                        ub
+                    } else {
+                        ru
+                    };
+                    // The blocks the value is live into that start between
+                    // the cut and there.
+                    let li = &self.livein[ls..le];
+                    let k = li.partition_point(|&b| self.block_start[b as usize] < cut);
+                    let k2 = k + li[k..].partition_point(|&b| self.block_start[b as usize] < r);
+                    if k == k2 {
+                        continue;
+                    }
+                    tries += 1;
+                    if tries > MAX_TRIES {
+                        break 'pieces;
+                    }
+                    if self.cut_saves_reloads(f, v as u32, cut, r, false, &li[k..k2], &cuts[first..]) {
+                        cuts.push((v as u32, cut, r));
+                    }
+                }
+            }
+        }
+        // The pieces in registers of the vreg being cut.
+        let mut list: SmallVec<[u32; 8]> = SmallVec::new();
+        let mut cur = NONE;
+        for ci in 0..cuts.len() {
+            let (v, cut, r) = cuts[ci];
+            if v != cur {
+                cur = v;
+                list.clear();
+                let kids = &self.child_order[self.child_start[v as usize] as usize..self.child_start[v as usize + 1] as usize];
+                list.extend(kids.iter().copied().filter(|&c| self.intervals[c as usize].reg != NO_REG));
+            }
+            let mut i = 0;
+            while i < list.len() {
+                let mut x = list[i];
+                i += 1;
+                let (st, en, reg) = {
+                    let it = &self.intervals[x as usize];
+                    (it.start(), it.end(), it.reg)
+                };
+                if en <= cut || st >= r || reg == NO_REG {
+                    continue;
+                }
+                if st < cut {
+                    x = self.split(x, cut);
+                }
+                if self.intervals[x as usize].end() > r {
+                    let t = self.split(x, r);
+                    self.intervals[t as usize].reg = reg;
+                    list.push(t);
+                }
+                self.intervals[x as usize].reg = NO_REG;
+                self.intervals[x as usize].spilled = true;
+            }
+        }
+        !cuts.is_empty()
+    }
+
+    /// Is a value that is in a register at the start of block `s` and in
+    /// its slot at the end of the predecessors that `in_slot` says
+    /// reloaded once, at the start of the block, and not on the edges? It
+    /// is when it waits in its slot on every edge, and also at the header
+    /// of a loop when it does on all of two or more back edges: the edges
+    /// entering the loop then load what they had in a register, once.
+    fn reloads_at_start(&self, s: u32, in_slot: impl Fn(u32) -> bool) -> bool {
+        let preds = &self.preds[self.pred_start[s as usize] as usize..self.pred_start[s as usize + 1] as usize];
+        if preds.len() < 2 {
+            return false;
+        }
+        let header = self.loop_end[s as usize] != NONE;
+        let (mut all, mut back) = (true, 0);
+        for &p in preds {
+            let sl = in_slot(p);
+            all &= sl;
+            if p >= s {
+                if sl {
+                    back += 1;
+                } else if !header {
+                    return false;
+                } else {
+                    back = u32::MAX / 2;
+                }
+            } else if !sl && !header {
+                return false;
+            }
+        }
+        all || (header && back >= 2 && back < u32::MAX / 2)
+    }
+
+    /// Would `v`, waiting in the slot over `[cut, r)` and reloaded at `r`,
+    /// cost fewer reloads than it does now (`holes`: the cuts already
+    /// decided for `v`)? `gap` are the blocks that `v` is live into and
+    /// that start in `[cut, r)`: it is in a register all the way there.
+    /// The edges into them reload nothing any more; the edges that leave
+    /// them for a block where `v` is in a register now do.
+    /// (`tail`: nothing follows in a register, and nothing is reloaded at
+    /// `r`.)
+    fn cut_saves_reloads(&self, f: &RaFunc, v: u32, cut: u32, r: u32, tail: bool, gap: &[u32], holes: &[(u32, u32, u32)]) -> bool {
+        let in_slot = |pos: u32| -> bool {
+            if cut <= pos && pos < r {
+                return false;
+            }
+            self.intervals[self.child_at(v, pos) as usize].reg == NO_REG || holes.iter().any(|h| h.1 <= pos && pos < h.2)
+        };
+        let edge_weight = |p: u32, sb: u32| self.block_weight[if f.blocks[p as usize].succ_len == 1 { p as usize } else { sb as usize }];
+        // The reloads on the edges into `sb`, where `v` is in a register,
+        // with the piece cut or not: (count, weight).
+        let reloads_into = |sb: u32, is_cut: bool| -> (u32, u32) {
+            let slot_at_end = |p: u32| {
+                let pend = 2 * (f.blocks[p as usize].inst_end - 1);
+                in_slot(pend) || (is_cut && cut <= pend && pend < r)
+            };
+            if self.reloads_at_start(sb, slot_at_end) {
+                return (1, self.block_weight[sb as usize]);
+            }
+            let mut n = (0u32, 0u32);
+            for &p in &self.preds[self.pred_start[sb as usize] as usize..self.pred_start[sb as usize + 1] as usize] {
+                if slot_at_end(p) {
+                    n = (n.0 + 1, n.1 + edge_weight(p, sb));
+                }
+            }
+            n
+        };
+        // (count, weight) of the reloads that go and of those that come.
+        let (mut gone, mut new) = ((0u32, 0u32), (0u32, 0u32));
+        let rb = if tail { NONE } else { self.inst_block[(r / 2) as usize] };
+        let at_block_start = !tail && self.block_start[rb as usize] == r;
+        if tail {
+            // Nothing to reload at the end.
+        } else if at_block_start {
+            gone = reloads_into(rb, false);
+            new = reloads_into(rb, true);
+        } else {
+            new = (1, self.block_weight[rb as usize]);
+        }
+        for &sb in gap {
+            let n = reloads_into(sb, false);
+            gone = (gone.0 + n.0, gone.1 + n.1);
+        }
+        if gone.0 == 0 {
+            return false;
+        }
+        let live = &self.livein[self.livein_start[v as usize] as usize..self.livein_start[v as usize + 1] as usize];
+        let cb = self.inst_block[(cut / 2) as usize];
+        for &p in std::iter::once(&cb).chain(gap.iter().filter(|&&b| b != cb)) {
+            let pend = 2 * (f.blocks[p as usize].inst_end - 1);
+            if pend >= r || !self.intervals[self.child_at(v, pend) as usize].covers(pend) {
+                continue;
+            }
+            for &sb in f.block_succs(p as usize) {
+                let ss = self.block_start[sb as usize];
+                if (cut <= ss && ss < r) || (at_block_start && sb == rb) || live.binary_search(&sb).is_err() || in_slot(ss) {
+                    continue;
+                }
+                new = (new.0 + 1, new.1 + edge_weight(p, sb));
+            }
+        }
+        (new.0 < gone.0 && new.1 <= gone.1) || (new.0 == gone.0 && new.1 < gone.1)
+    }
+
+    fn resolve(&mut self, f: &RaFunc, env: &RegEnv, out: &mut RaOutput) -> Result<(), String> {
+        let nv = f.vreg_class.len();
+        self.group_pieces(nv);
         self.recolor(f, env);
+        self.share_slots(f);
+        if self.trim_reloads(f) {
+            self.group_pieces(nv);
+        }
         for it in &self.intervals {
             if it.reg != NO_REG {
                 out.used.insert(PReg(it.reg));
@@ -2096,7 +2404,6 @@ impl RegAllocator {
                 return Err(format!("internal: piece of %{} left unallocated", it.vreg));
             }
         }
-        self.share_slots(f);
 
         // 1. Operand allocations.
         out.allocs.resize(f.operands.len(), PReg(0));
@@ -2168,10 +2475,10 @@ impl RegAllocator {
                     continue;
                 }
                 // Waiting in its slot at the end of every predecessor (each
-                // ends in a jump to here: critical edges are split): one
-                // reload at the start of the block, not one per edge.
-                let (ps, pe) = (self.pred_start[s as usize] as usize, self.pred_start[s as usize + 1] as usize);
-                if pe - ps > 1 && self.preds[ps..pe].iter().all(|&p| self.loc_of(self.child_at(v as u32, 2 * (f.blocks[p as usize].inst_end - 1))) == slot) {
+                // ends in a jump to here: critical edges are split), or of
+                // the back edges of a loop: one reload at the start of the
+                // block, not one per edge.
+                if self.reloads_at_start(s, |p| self.loc_of(self.child_at(v as u32, 2 * (f.blocks[p as usize].inst_end - 1))) == slot) {
                     self.raw_edits.push((f.blocks[s as usize].inst_start, 0, slot, to, f.vreg_class[v]));
                     continue;
                 }
