@@ -110,6 +110,8 @@ pub struct Lower<'a> {
     pub darwin: bool,
     /// IR block being lowered (index).
     pub cur_block: u32,
+    /// Position in that block of the instruction being lowered.
+    pub cur_pos: usize,
 }
 
 type R<T> = Result<T, CodegenError>;
@@ -752,6 +754,7 @@ impl<'a> Lower<'a> {
                 }
             }
             self.c.cur.clear();
+            self.cur_pos = k;
             if is_term {
                 block_args = self.lower_terminator(inst)?;
             } else {

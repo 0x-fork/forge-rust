@@ -15,6 +15,7 @@
 //! * `FORGE_NO_ALLOC_REDIRECT=1`   an executable calls the `__rust_alloc` shim, not `__rdl_alloc`
 //! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple targets)
 //! * `FORGE_EXPORT_RUST_SYMBOLS=1`  Mach-O executables keep exporting mangled Rust names
+//! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -47,6 +48,7 @@ mod base;
 mod constant;
 mod driver;
 mod intrinsics;
+mod lto;
 mod num;
 mod place;
 mod shims;
@@ -132,6 +134,11 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if let lto::Role::Link(paths) = driver::lto_role(tcx) {
+            if std::env::var_os("FORGE_LTO_ONLY").is_none() {
+                lto::prefetch(&paths);
+            }
+        }
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx))
     }
 
@@ -158,6 +165,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         outputs: &OutputFilenames,
     ) {
         hide_rust_symbols_of_executable(sess, &mut crate_info);
+        let strip_list = strip_except_table_labels(sess, &mut crate_info, outputs);
         rustc_codegen_ssa::back::link::link_binary(
             sess,
             &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
@@ -167,7 +175,49 @@ impl CodegenBackend for ForgeCodegenBackend {
             outputs,
             self.name(),
         );
+        if let Some(p) = strip_list {
+            let _ = std::fs::remove_file(p);
+        }
     }
+}
+
+/// The LLVM-built objects (std's) name every LSDA with a local
+/// `GCC_except_tableN` label, and ld copies each into the executable's
+/// symbol table: about 36 bytes of `__LINKEDIT` per table, naming no code
+/// (backtraces only use function names). The linker is given a strip list
+/// for them (`-non_global_symbols_strip_list`, wildcard patterns). Forge's
+/// own tables are linker-private already. Executables on Mach-O only, and
+/// not when the user passes strip options; `FORGE_KEEP_LOCAL_LABELS=1`
+/// keeps them. Returns the list file, to remove after the link.
+fn strip_except_table_labels(
+    sess: &Session,
+    crate_info: &mut CrateInfo,
+    outputs: &OutputFilenames,
+) -> Option<std::path::PathBuf> {
+    use rustc_structures::{CrateType, NativeLibKind};
+    if !sess.target.is_like_darwin
+        || crate_info.crate_types.is_empty()
+        || crate_info.crate_types.iter().any(|&t| t != CrateType::Executable)
+        || env_flag("FORGE_KEEP_LOCAL_LABELS")
+        || sess.opts.cg.link_args.iter().any(|a| a.contains("strip_list"))
+    {
+        return None;
+    }
+    let path = outputs.with_extension("forge-strip-list");
+    // `-Wl,` splits at commas.
+    if path.to_str().is_none_or(|p| p.contains(',')) || std::fs::write(&path, "GCC_except_table*\n").is_err() {
+        return None;
+    }
+    for arg in ["-non_global_symbols_strip_list", path.to_str().unwrap()] {
+        crate_info.used_libraries.push(rustc_codegen_ssa::NativeLib {
+            kind: NativeLibKind::LinkArg,
+            name: Symbol::intern(arg),
+            cfg: None,
+            verbatim: false,
+            dll_imports: Vec::new(),
+        });
+    }
+    Some(path)
 }
 
 /// A Mach-O executable exports every external symbol it defines: each

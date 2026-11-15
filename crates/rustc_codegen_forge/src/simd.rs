@@ -168,6 +168,13 @@ fn vector_simd_enabled() -> bool {
     *ON.get_or_init(|| !crate::env_flag("FORGE_NO_VECTOR_SIMD"))
 }
 
+/// `FORGE_NO_WIDE_SIMD=1` keeps lane-by-lane emulation for vectors of more
+/// than 16 bytes (for A/B checks).
+fn wide_vector_simd_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::env_flag("FORGE_NO_WIDE_SIMD"))
+}
+
 /// `FORGE_SIMD_LOG=1` reports every SIMD intrinsic call that is emulated lane
 /// by lane (to find the ones worth a vector lowering).
 fn log_emulated<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, name: &str, args: &[Spanned<Operand<'tcx>>]) {
@@ -178,6 +185,204 @@ fn log_emulated<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, name: &str, args: &[Spanned
         );
         eprintln!("forge: emulated SIMD intrinsic {name}({})", tys.join(", "));
     }
+}
+
+/// A SIMD type of several times 16 bytes (AVX2, AVX-512 and wide portable
+/// vectors, up to 64 chunks) whose 16-byte chunks each map onto a `v128`:
+/// the type of a chunk and the number of chunks.
+fn wide_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<(VecTy, u64)> {
+    if !ty.is_simd() {
+        return None;
+    }
+    let (count, lane_ty) = ty.simd_size_and_type(fx.tcx);
+    if !matches!(lane_ty.kind(), ty::Int(_) | ty::Uint(_) | ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
+        return None;
+    }
+    let lane = fx.layout_of(lane_ty);
+    let bytes = fx.layout_of(ty).size.bytes();
+    if bytes < 32 || bytes > 1024 || bytes % 16 != 0 || count * lane.size.bytes() != bytes {
+        return None;
+    }
+    let BackendRepr::Scalar(s) = lane.backend_repr else { return None };
+    let shape = VecShape::from_lane(fx.scalar_ty(s))?;
+    let chunks = bytes / 16;
+    Some((VecTy { shape, count: count / chunks, bytes: 16, signed: is_signed(lane_ty) }, chunks))
+}
+
+/// The 16-byte chunks of a wide vector, each as a `v128`.
+fn load_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, chunks: u64) -> Vec<Value> {
+    let p = mem(fx, v);
+    (0..chunks).map(|h| p.offset_i64(fx, 16 * h as i64).load(fx, Type::V128, MemFlags::default())).collect()
+}
+
+fn store_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, vals: &[Value]) {
+    let d = dest(fx, ret);
+    for (h, &v) in vals.iter().enumerate() {
+        d.ptr.offset_i64(fx, 16 * h as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
+}
+
+/// Lane-wise operations on vectors of several 16-byte chunks: one `v128` operation
+/// per 16-byte chunk instead of scalar code per lane (a compare of 32 bytes
+/// is two `pcmpeqb`, not 32 compares and stores). Every chunk of the
+/// operands is loaded before the result is stored. Returns false (having
+/// emitted nothing) for anything else.
+fn try_wide_vector_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    n: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
+    let ret_ty = ret.layout().ty;
+    let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    match n {
+        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+            let (Some((vt, k)), Some((rt, rk))) = (wide_ty(fx, arg_ty(fx, 0)), wide_ty(fx, ret_ty)) else { return false };
+            if rk != k || rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
+                return false;
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
+            let mut m = Vec::with_capacity(k as usize);
+            for h in 0..k as usize {
+                m.push(if vt.shape.is_float() {
+                    let cc = match n {
+                        "simd_eq" => FloatCC::Eq,
+                        "simd_ne" => FloatCC::Ne,
+                        "simd_lt" => FloatCC::Lt,
+                        "simd_le" => FloatCC::Le,
+                        "simd_gt" => FloatCC::Gt,
+                        _ => FloatCC::Ge,
+                    };
+                    fx.bcx.vfcmp(cc, vt.shape, a[h], b[h])
+                } else {
+                    let cc = match (n, vt.signed) {
+                        ("simd_eq", _) => IntCC::Eq,
+                        ("simd_ne", _) => IntCC::Ne,
+                        ("simd_lt", true) => IntCC::Slt,
+                        ("simd_lt", false) => IntCC::Ult,
+                        ("simd_le", true) => IntCC::Sle,
+                        ("simd_le", false) => IntCC::Ule,
+                        ("simd_gt", true) => IntCC::Sgt,
+                        ("simd_gt", false) => IntCC::Ugt,
+                        (_, true) => IntCC::Sge,
+                        (_, false) => IntCC::Uge,
+                    };
+                    fx.bcx.vicmp(cc, vt.shape, a[h], b[h])
+                });
+            }
+            store_chunks(fx, ret, &m);
+        }
+        "simd_add" | "simd_sub" | "simd_and" | "simd_or" | "simd_xor" | "simd_shl" | "simd_shr" => {
+            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            if wide_ty(fx, arg_ty(fx, 1)) != Some((vt, k)) || wide_ty(fx, ret_ty) != Some((vt, k)) {
+                return false;
+            }
+            let bop = match (n, vt.shape.is_float()) {
+                ("simd_add", true) => BinaryOp::Fadd,
+                ("simd_sub", true) => BinaryOp::Fsub,
+                ("simd_add", false) => BinaryOp::Iadd,
+                ("simd_sub", false) => BinaryOp::Isub,
+                ("simd_and", false) => BinaryOp::Band,
+                ("simd_or", false) => BinaryOp::Bor,
+                ("simd_xor", false) => BinaryOp::Bxor,
+                ("simd_shl", false) => BinaryOp::Ishl,
+                ("simd_shr", false) if vt.signed => BinaryOp::Sshr,
+                ("simd_shr", false) => BinaryOp::Ushr,
+                _ => return false,
+            };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
+            let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vbinary(bop, vt.shape, a[h], b[h])).collect();
+            store_chunks(fx, ret, &v);
+        }
+        "simd_shuffle" => {
+            // Each 16-byte chunk of the result picks its bytes from at most
+            // two 16-byte chunks of the operands: one two-input byte shuffle
+            // (`_mm256_alignr_epi8`, `_mm256_permute2x128_si256`, wide
+            // portable-SIMD swizzles).
+            let chunks = |fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>| {
+                wide_ty(fx, ty).or_else(|| vec_ty(fx, ty).filter(|v| v.bytes == 16).map(|v| (v, 1)))
+            };
+            let (Some((vt, k)), Some((rt, rk))) = (chunks(fx, arg_ty(fx, 0)), chunks(fx, ret_ty)) else { return false };
+            if (k < 2 && rk < 2) || rt.shape != vt.shape || chunks(fx, arg_ty(fx, 1)) != Some((vt, k)) {
+                return false;
+            }
+            let lb = (vt.shape.lane_bits() / 8) as u64;
+            let total = rt.count * rk;
+            let bytes = const_operand_bytes(fx, &args[2].node, total * 4);
+            let mut plan: Vec<([usize; 2], [u8; 16])> = Vec::with_capacity(rk as usize);
+            for h in 0..rk {
+                let mut srcs: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+                let mut idx = [0u8; 16];
+                for i in 0..rt.count {
+                    let lane = (h * rt.count + i) as usize;
+                    let Ok(kk) = read_target_uint(fx.tcx.data_layout.endian, &bytes[lane * 4..lane * 4 + 4]) else {
+                        return false;
+                    };
+                    let kk = kk as u64;
+                    if kk >= 2 * vt.count * k {
+                        return false;
+                    }
+                    let (c, o) = ((kk * lb / 16) as usize, kk * lb % 16);
+                    let sidx = match srcs.iter().position(|&x| x == c) {
+                        Some(p) => p,
+                        None if srcs.len() < 2 => {
+                            srcs.push(c);
+                            srcs.len() - 1
+                        }
+                        None => return false,
+                    };
+                    for b in 0..lb {
+                        idx[(i * lb + b) as usize] = (sidx as u64 * 16 + o + b) as u8;
+                    }
+                }
+                let first = srcs[0];
+                plan.push(([first, srcs.get(1).copied().unwrap_or(first)], idx));
+            }
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
+            let all: Vec<Value> = a.into_iter().chain(b).collect();
+            let v: Vec<Value> = plan.iter().map(|&([p, q], idx)| fx.bcx.shuffle(all[p], all[q], idx)).collect();
+            store_chunks(fx, ret, &v);
+        }
+        "simd_splat" => {
+            let Some((rt, k)) = wide_ty(fx, ret_ty) else { return false };
+            let x = op(fx, 0);
+            let e = x.load_scalar(fx);
+            let v = fx.bcx.splat(rt.shape, e);
+            store_chunks(fx, ret, &vec![v; k as usize]);
+        }
+        "simd_bitmask" => {
+            // The chunks' masks, each above the one before.
+            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
+            let rty = fx.scalar_ty(s);
+            if !rty.is_int() || (rty.bits() as u64) < vt.count * k {
+                return false;
+            }
+            let x = op(fx, 0);
+            let v = load_chunks(fx, x, k);
+            let mut acc = None;
+            for h in 0..k {
+                let m = fx.bcx.vbitmask(vt.shape, v[h as usize]);
+                let mut m = fx.bcx.int_cast(m, rty, false);
+                if h > 0 {
+                    let sh = fx.bcx.iconst(rty, (h * vt.count) as i64);
+                    m = fx.bcx.ishl(m, sh);
+                }
+                acc = Some(match acc {
+                    None => m,
+                    Some(a) => fx.bcx.bor(a, m),
+                });
+            }
+            ret.write_cvalue(fx, CValue::by_val(acc.unwrap(), ret.layout()));
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Lowers `name` with vector instructions when the types allow it. Returns
@@ -193,6 +398,9 @@ fn try_vector_intrinsic<'tcx>(
     }
     if args.is_empty() {
         return false;
+    }
+    if wide_vector_simd_enabled() && try_wide_vector_intrinsic(fx, n, args, ret) {
+        return true;
     }
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
     let ret_ty = ret.layout().ty;
@@ -1617,23 +1825,38 @@ fn codegen_x86_intrinsic_call<'tcx>(
         }
         // Byte shuffle within each 16-byte group:
         // r[i] = idx[i] & 0x80 ? 0 : a[group + (idx[i] & 15)].
+        // A loop over the bytes, not one copy of the body per byte (SSSE3
+        // and AVX2 code is only reached with those features enabled, which
+        // `cpuid` hides; unrolled, they were 7% of an x86-64 regex binary).
         "pshuf.b" => {
             let (x, y) = (op(fx, 0), op(fx, 1));
             let l = lanes(fx, x.layout().ty);
             let (px, py) = (mem(fx, x), mem(fx, y));
             let d = dest(fx, ret);
-            let tbase = px.get_addr(fx);
-            for i in 0..l.count {
-                let k = read_lane(fx, py, &l, i);
-                let k64 = fx.bcx.int_cast(k, Type::PTR, false);
-                let zero = fx.bcx.icmp_imm(IntCC::Ugt, k64, 127);
-                let low = fx.bcx.band_imm(k64, 15);
-                let a = fx.bcx.iadd(tbase, low);
-                let v = fx.bcx.load(Type::I8, MemFlags::NOTRAP, a, (i & !15) as i32);
-                let z = fx.bcx.iconst(Type::I8, 0);
-                let v = fx.bcx.select(zero, z, v);
-                write_lane(fx, d.ptr, &l, i, v);
-            }
+            let (tbase, kbase, dbase) = (px.get_addr(fx), py.get_addr(fx), d.ptr.get_addr(fx));
+            let head = fx.bcx.create_block();
+            let i = fx.bcx.append_block_param(head, Type::PTR);
+            let exit = fx.bcx.create_block();
+            let start = fx.bcx.iconst(Type::PTR, 0);
+            fx.bcx.jump(head, &[start]);
+            fx.bcx.switch_to_block(head);
+            let ka = fx.bcx.iadd(kbase, i);
+            let k = fx.bcx.load(Type::I8, MemFlags::NOTRAP, ka, 0);
+            let k64 = fx.bcx.int_cast(k, Type::PTR, false);
+            let zero = fx.bcx.icmp_imm(IntCC::Ugt, k64, 127);
+            let low = fx.bcx.band_imm(k64, 15);
+            let group = fx.bcx.band_imm(i, !15);
+            let a = fx.bcx.iadd(tbase, group);
+            let a = fx.bcx.iadd(a, low);
+            let v = fx.bcx.load(Type::I8, MemFlags::NOTRAP, a, 0);
+            let z = fx.bcx.iconst(Type::I8, 0);
+            let v = fx.bcx.select(zero, z, v);
+            let da = fx.bcx.iadd(dbase, i);
+            fx.bcx.store(MemFlags::default(), v, da, 0);
+            let next = fx.bcx.iadd_imm(i, 1);
+            let more = fx.bcx.icmp_imm(IntCC::Ult, next, l.count as i64);
+            fx.bcx.brif(more, head, &[next], exit, &[]);
+            fx.bcx.switch_to_block(exit);
             finish_dest(fx, d);
         }
         _ if matches!(feature, "sse" | "sse2") => {
