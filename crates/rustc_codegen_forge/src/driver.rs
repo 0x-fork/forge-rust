@@ -606,8 +606,11 @@ impl WriteBackendMethods for ForgeDriver {
         // The CGUs arrive in the order their codegen finished: merge them
         // in name order, so that the module (function numbering, hence
         // every tie the optimizer breaks by index) does not depend on
-        // thread timing.
+        // thread timing. Nor do the lists of names written next to the
+        // module in the whole-program mode.
         parts.sort_by(|a, b| a.0.cmp(&b.0));
+        lto_private.sort();
+        asm_syms.sort();
         let asm: Vec<(String, String)> = parts.iter_mut().flat_map(|p| std::mem::take(&mut p.2)).collect();
         let (mut names, parts): (Vec<_>, Vec<_>) = parts.into_iter().map(|p| (p.0, p.1)).unzip();
         let mut module = crate::backend::ir::merge_modules(parts);
