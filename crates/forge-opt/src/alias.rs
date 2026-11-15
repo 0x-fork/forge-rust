@@ -371,6 +371,9 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
     // A value is "plain" (no root) unless it is computed from a root; plain
     // values never change, so only rooted ones need the fixpoint.
     let join = |a: u32, b: u32| if a == ROOT_NONE { b } else if b == ROOT_NONE || a == b { a } else { ROOT_MIXED };
+    // Whether some edge carries to a param that has a root (the recheck
+    // below has nothing to do otherwise).
+    let mut rooted = false;
     for _ in 0..8 {
         let mut changed = false;
         // A round in which no block param changed is the last one that
@@ -410,6 +413,7 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
                         let pv = f.block_params(bc.block)[k];
                         let ra = root[f.resolve(a).index()];
                         let cur = root[pv.index()];
+                        rooted |= (cur & ra) != ROOT_NONE;
                         if cur == ROOT_MIXED || ra == cur {
                             continue;
                         }
@@ -423,6 +427,9 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
         if !changed || !param_changed {
             break;
         }
+    }
+    if !rooted {
+        return root;
     }
     // A param that some edge feeds with a plain value is not rooted: the
     // join above treats "plain" as "unknown yet"; recheck every edge.
