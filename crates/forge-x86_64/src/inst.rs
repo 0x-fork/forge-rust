@@ -531,12 +531,15 @@ pub enum MInst {
     /// Ends a block right after its call: the call returns to `normal`
     /// (a block holding the result moves) or unwinds to the landing pad
     /// `pad`. Emitted as a jump to `normal`; records the call site.
-    Invoke { normal: u32, pad: u32, catch: bool },
+    /// `noreturn`: the call never returns (the normal edge is dead).
+    Invoke { normal: u32, pad: u32, catch: bool, noreturn: bool },
     CondBr { cc: Cc, taken: u32, not_taken: u32 },
     /// Indirect jump through an inline table; `idx` is in range, zero
     /// extended, and dead afterwards (the instruction overwrites it).
     JumpTable { idx: Reg, start: u32, len: u32 },
-    Trap { code: u16 },
+    /// `after_noreturn`: the instruction before it is a call that never
+    /// returns; no code is emitted when that call is what precedes it.
+    Trap { code: u16, after_noreturn: bool },
     /// Inline memcpy/memmove/memset of `len` constant bytes. For `Set`,
     /// `src` holds the byte replicated to 64 bits.
     MemInline { kind: MemKind, dst: Reg, src: Reg, len: u32 },

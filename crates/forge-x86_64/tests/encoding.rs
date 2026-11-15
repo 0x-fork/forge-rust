@@ -1145,8 +1145,8 @@ fn cases() -> Vec<Case> {
     t.c(MInst::CallInd { rn: r10, info: 0 }, "call r10");
     t.c(MInst::CallInd { rn: rbx, info: 0 }, "call rbx");
     t.c(MInst::CallInd { rn: r13, info: 0 }, "call r13");
-    t.c(MInst::Trap { code: 0 }, "ud2");
-    t.c(MInst::Trap { code: 7 }, "ud2");
+    t.c(MInst::Trap { code: 0, after_noreturn: false }, "ud2");
+    t.c(MInst::Trap { code: 7, after_noreturn: false }, "ud2");
 
     // ------------------------------------------------- FMinMax / FToInt
     // Ordered: combine op(b, a) and op(a, b) so that -0 < +0 either way;
