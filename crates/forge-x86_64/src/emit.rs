@@ -54,6 +54,11 @@ struct Fixup {
     label: u32,
     /// Jump-table entry: `target - base`; branches use `target - (at + 4)`.
     jt_base: u32,
+    /// Ordinal of the branch among the function's branches to labels
+    /// (NONE: a jump-table entry, or a backward branch).
+    ord: u32,
+    /// The field is a rel8: `target - (at + 1)`.
+    short: bool,
 }
 
 /// Per-thread emission scratch.
@@ -76,6 +81,9 @@ pub struct EmitCtx {
     live_blocks: Vec<usize>,
     pool: Vec<u128>,
     pool_fix: Vec<(u32, u32)>,
+    /// Per branch ordinal: the forward branch reaches its target with a
+    /// rel8 (found by a first emission with rel32 everywhere).
+    short_br: Vec<bool>,
 }
 
 struct Frame {
@@ -112,6 +120,10 @@ struct Emitter<'a> {
     /// (offset of the call, its length, landing pad label, catch) per
     /// unwind edge.
     call_sites: Vec<(u32, u32, u32, bool)>,
+    /// Forward branches to emit with a rel8, by ordinal (empty: none).
+    short_br: &'a [bool],
+    /// Ordinal of the next branch to a label.
+    br_ord: u32,
     /// Offset of the first block that only traps, or NONE.
     trap_at: u32,
     /// Offset and length of the first epilogue emitted (`ret` included),
@@ -174,52 +186,13 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     }
     let frame = layout_frame(lc, ec, f);
     compute_forwarding(lc, ec);
-    ec.code.clear();
-    ec.fixups.clear();
-    ec.relocs.clear();
-    ec.pool.clear();
-    ec.pool_fix.clear();
-    ec.label_off.clear();
-    ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
     let slot_off = std::mem::take(&mut ec.slot_off);
-    let mut em = Emitter {
-        insts: &lc.insts,
-        infos: &lc.call_infos,
-        remat_def: &ec.remat_def,
-        code: &mut ec.code,
-        fixups: &mut ec.fixups,
-        relocs: &mut ec.relocs,
-        pool: &mut ec.pool,
-        pool_fix: &mut ec.pool_fix,
-        frame: &frame,
-        slot_off: &slot_off,
-        bound: vec![NONE; lc.num_mblock_ids as usize],
-        scratch_busy: false,
-        xscratch_busy: false,
-        rsp_bias: 0,
-        num_insts: 0,
-        darwin,
-        last_call: (NONE, 0),
-        call_sites: Vec::new(),
-        trap_at: NONE,
-        epilogue_at: NONE,
-        epilogue_len: 0,
-        dead_end: NONE,
-    };
-    let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
-    let num_insts = em.num_insts;
-    let call_sites = std::mem::take(&mut em.call_sites);
+    let mut short_br = std::mem::take(&mut ec.short_br);
+    short_br.clear();
+    let r = emit_relaxed(lc, ec, &frame, &slot_off, &mut short_br, darwin);
     ec.slot_off = slot_off;
-    r?;
-    for fx in ec.fixups.iter() {
-        let target = ec.label_off[ec.forward[fx.label as usize] as usize];
-        if target == NONE {
-            return err(format!("unbound label {}", fx.label));
-        }
-        let at = fx.at as usize;
-        let v = if fx.jt_base != NONE { target as i64 - fx.jt_base as i64 } else { target as i64 - (at as i64 + 4) };
-        ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
-    }
+    ec.short_br = short_br;
+    let (num_insts, call_sites) = r?;
     let mut align = 16;
     if !ec.pool.is_empty() {
         // Literal pool: 16-byte aligned after the code (never executed).
@@ -261,6 +234,98 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         num_insts,
         lsda,
     })
+}
+
+/// Emits the function and resolves its branches. Branch relaxation: the
+/// code is emitted with a rel32 in every forward branch; when some of them
+/// reach their target with a rel8, it is emitted again with those short
+/// (code only shrinks, so they still reach; if one does not, or the
+/// branches do not line up, a last emission has them all long again).
+fn emit_relaxed(
+    lc: &LowerCtx,
+    ec: &mut EmitCtx,
+    frame: &Frame,
+    slot_off: &[u32],
+    short_br: &mut Vec<bool>,
+    darwin: bool,
+) -> R<(u32, Vec<(u32, u32, u32, bool)>)> {
+    let mut pass = 0;
+    loop {
+        ec.code.clear();
+        ec.fixups.clear();
+        ec.relocs.clear();
+        ec.pool.clear();
+        ec.pool_fix.clear();
+        ec.label_off.clear();
+        ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
+        let mut em = Emitter {
+            insts: &lc.insts,
+            infos: &lc.call_infos,
+            remat_def: &ec.remat_def,
+            code: &mut ec.code,
+            fixups: &mut ec.fixups,
+            relocs: &mut ec.relocs,
+            pool: &mut ec.pool,
+            pool_fix: &mut ec.pool_fix,
+            frame,
+            slot_off,
+            bound: vec![NONE; lc.num_mblock_ids as usize],
+            scratch_busy: false,
+            xscratch_busy: false,
+            rsp_bias: 0,
+            num_insts: 0,
+            darwin,
+            last_call: (NONE, 0),
+            call_sites: Vec::new(),
+            short_br: &short_br[..],
+            br_ord: 0,
+            trap_at: NONE,
+            epilogue_at: NONE,
+            epilogue_len: 0,
+            dead_end: NONE,
+        };
+        emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks)?;
+        let num_insts = em.num_insts;
+        let call_sites = std::mem::take(&mut em.call_sites);
+        let num_branches = em.br_ord as usize;
+        if pass == 0 {
+            short_br.resize(num_branches, false);
+        }
+        let mut fits = pass != 1 || num_branches == short_br.len();
+        let mut shorter = false;
+        for fx in ec.fixups.iter() {
+            let target = ec.label_off[ec.forward[fx.label as usize] as usize];
+            if target == NONE {
+                return err(format!("unbound label {}", fx.label));
+            }
+            let at = fx.at as usize;
+            if fx.short {
+                let v = target as i64 - (at as i64 + 1);
+                fits &= (0..=127).contains(&v);
+                ec.code[at] = v as u8;
+                continue;
+            }
+            let v = if fx.jt_base != NONE { target as i64 - fx.jt_base as i64 } else { target as i64 - (at as i64 + 4) };
+            ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
+            if pass == 0 && fx.ord != NONE && (0..=127).contains(&v) {
+                short_br[fx.ord as usize] = true;
+                shorter = true;
+            }
+        }
+        match pass {
+            0 if shorter && !relax_disabled() => pass = 1,
+            1 if !fits => {
+                short_br.clear();
+                pass = 2;
+            }
+            _ => return Ok((num_insts, call_sites)),
+        }
+    }
+}
+
+fn relax_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("FORGE_NO_RELAX").is_some())
 }
 
 /// Side-effect-free instructions whose only effect is their register def.
@@ -1242,14 +1307,31 @@ impl Emitter<'_> {
         self.b(amt);
     }
 
-    fn branch32(&mut self, label: u32) {
+    fn branch32(&mut self, label: u32, ord: u32) {
         let at = self.pos();
         enc::imm32(self.code, 0);
-        self.fixups.push(Fixup { at, label, jt_base: NONE });
+        self.fixups.push(Fixup { at, label, jt_base: NONE, ord, short: false });
     }
-    /// Jump to a block label (short when it is bound and near).
+    /// The ordinal of the branch being emitted (NONE when it is a
+    /// backward one), and whether it is a forward branch to emit short.
+    fn branch_ord(&mut self, bound: u32) -> (u32, bool) {
+        let ord = self.br_ord;
+        self.br_ord += 1;
+        if bound != NONE {
+            return (NONE, false);
+        }
+        (ord, self.short_br.get(ord as usize).copied().unwrap_or(false))
+    }
+    fn branch8(&mut self, label: u32, ord: u32) {
+        let at = self.pos();
+        self.b(0);
+        self.fixups.push(Fixup { at, label, jt_base: NONE, ord, short: true });
+    }
+    /// Jump to a block label (short when it is bound and near, or when the
+    /// first emission found it near).
     fn jmp_label(&mut self, label: u32, forward: &[u32]) {
         let t = self.bound[forward[label as usize] as usize];
+        let (ord, short) = self.branch_ord(t);
         if t != NONE {
             let d = t as i64 - (self.pos() as i64 + 2);
             if d >= -128 {
@@ -1259,8 +1341,13 @@ impl Emitter<'_> {
                 return;
             }
         }
-        self.b(0xE9);
-        self.branch32(label);
+        if short {
+            self.b(0xEB);
+            self.branch8(label, ord);
+        } else {
+            self.b(0xE9);
+            self.branch32(label, ord);
+        }
         self.dead_end = self.pos();
     }
     fn jcc_label(&mut self, cc: Cc, label: u32, forward: &[u32]) {
@@ -1279,6 +1366,7 @@ impl Emitter<'_> {
             _ => {}
         }
         let t = self.bound[forward[label as usize] as usize];
+        let (ord, short) = self.branch_ord(t);
         if t != NONE {
             let d = t as i64 - (self.pos() as i64 + 2);
             if d >= -128 {
@@ -1287,9 +1375,14 @@ impl Emitter<'_> {
                 return;
             }
         }
-        self.b(0x0F);
-        self.b(0x80 + cc.enc());
-        self.branch32(label);
+        if short {
+            self.b(0x70 + cc.enc());
+            self.branch8(label, ord);
+        } else {
+            self.b(0x0F);
+            self.b(0x80 + cc.enc());
+            self.branch32(label, ord);
+        }
     }
 
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
@@ -1928,7 +2021,7 @@ impl Emitter<'_> {
                 for k in start..start + len {
                     let at = self.pos();
                     enc::imm32(self.code, 0);
-                    self.fixups.push(Fixup { at, label: jt[k as usize], jt_base: base });
+                    self.fixups.push(Fixup { at, label: jt[k as usize], jt_base: base, ord: NONE, short: false });
                 }
                 self.dead_end = self.pos();
             }
@@ -2178,6 +2271,8 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         darwin: true,
         last_call: (NONE, 0),
         call_sites: Vec::new(),
+        short_br: &[],
+        br_ord: 0,
         trap_at: NONE,
         epilogue_at: NONE,
         epilogue_len: 0,
