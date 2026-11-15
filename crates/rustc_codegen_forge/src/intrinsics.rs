@@ -416,6 +416,13 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             // Optimization barrier: round-trip through a volatile stack slot.
             let layout = a.layout();
             if layout.is_zst() {
+                // Still a barrier (LLVM's is an empty `asm!`): a volatile
+                // store. `black_box(())` after a call keeps that call out
+                // of tail position, which std relies on for the frame of
+                // `__rust_end_short_backtrace` (no frame, no backtrace).
+                let slot = fx.create_stack_slot(1, 1).get_addr(fx);
+                let zero = fx.bcx.iconst(Type::I8, 0);
+                fx.bcx.store(MemFlags::VOLATILE, zero, slot, 0);
                 ret.write_cvalue(fx, a);
             } else {
                 let tmp = CPlace::new_stack_slot(fx, layout);
