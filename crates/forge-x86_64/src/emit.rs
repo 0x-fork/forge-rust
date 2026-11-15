@@ -1732,7 +1732,19 @@ impl Emitter<'_> {
                     if d != n {
                         self.mov_rr(sz, d, n);
                     }
-                    self.alu_ri(op, sz, d, imm);
+                    let step = match (op, imm) {
+                        (AluOp::Add, 1) | (AluOp::Sub, -1) => Some(0),
+                        (AluOp::Add, -1) | (AluOp::Sub, 1) => Some(1),
+                        _ => None,
+                    };
+                    match step {
+                        // `inc` / `dec` (one byte shorter): they leave the
+                        // carry flag alone, and no one reads it.
+                        Some(ext) if !flags && matches!(sz, Sz::L | Sz::Q) => {
+                            enc::rr(self.code, 0, sz == Sz::Q, 0xFF, ext, d, 0)
+                        }
+                        _ => self.alu_ri(op, sz, d, imm),
+                    }
                 }
             }
             MInst::AluMem { op, sz, rd, rn, mem } => {

@@ -380,7 +380,9 @@ fn cases() -> Vec<Case> {
     let alui = |op, sz, flags, rd, rn, imm| MInst::AluImm { op, sz, flags, rd, rn, imm };
     t.c(alui(Add, Q, false, rcx, rcx, 8), "add rcx, 8");
     t.c(alui(Add, Q, false, rcx, rcx, 1000), "add rcx, 1000");
-    t.c(alui(Add, L, false, r8, r8, -1), "add r8d, -1");
+    t.c(alui(Add, L, false, r8, r8, -1), "dec r8d");
+    t.c(alui(Add, Q, false, r13, r13, 1), "inc r13");
+    t.c(alui(Sub, Q, false, rax, rax, -1), "inc rax");
     t.c(alui(Add, L, false, rdx, rdx, 127), "add edx, 127");
     t.c(alui(Add, L, false, rdx, rdx, 128), "add edx, 128");
     t.c(alui(Add, Q, false, r12, r12, -129), "add r12, -129");
@@ -401,7 +403,7 @@ fn cases() -> Vec<Case> {
     t.c(alui(Add, B, true, r14, r14, 1), "add r14b, 1");
     t.c(alui(Sub, Q, false, rbx, rbx, 128), "sub rbx, 128");
     t.c(alui(Sub, Q, false, rbx, rbx, -128), "sub rbx, -128");
-    t.c(alui(Sub, L, false, r9, rdi, 1), "mov r9d, edi; sub r9d, 1");
+    t.c(alui(Sub, L, false, r9, rdi, 1), "mov r9d, edi; dec r9d");
     t.c(alui(Sub, Q, true, rdx, rsi, 0x10000), "mov rdx, rsi; sub rdx, 0x10000");
     t.c(alui(Sub, W, true, rdx, rdx, 300), "sub dx, 300");
     t.c(alui(Sub, B, true, r8, r8, 1), "sub r8b, 1");
