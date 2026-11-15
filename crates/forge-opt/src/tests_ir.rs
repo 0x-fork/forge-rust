@@ -6389,3 +6389,44 @@ block2: cold
     assert_eq!(count(&t, "call @fail"), 1, "{t}");
     assert_eq!(count(&t, "call @log"), 2, "{t}");
 }
+
+#[test]
+fn a_lone_call_is_a_tail_but_a_lone_add_is_not() {
+    // Three paths end with the same call and the same jump: one call
+    // stays. Two others end with the same add: both stay (the extra jump
+    // would cost as much as the copy).
+    let src = r#"
+decl @log(i64) import
+func @h(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp ult v0, v1
+  brif v2, block1, block5
+block1:
+  v3 = icmp eq v0, v1
+  brif v3, block2, block3
+block2:
+  call @log(v0)
+  jump block4
+block3:
+  call @log(v0)
+  jump block4
+block4:
+  return v0
+block5:
+  v4 = icmp eq v1, v1
+  brif v4, block6, block7
+block6:
+  v5 = iadd v0, v1
+  jump block8(v5)
+block7:
+  v6 = iadd v0, v1
+  jump block8(v6)
+block8(v7: i64):
+  return v7
+}
+"#;
+    let m = passes(src, &["merge_tails"]);
+    let t = text(&m, "h");
+    assert_eq!(count(&t, "call @log"), 1, "{t}");
+    assert_eq!(count(&t, "iadd"), 2, "{t}");
+}

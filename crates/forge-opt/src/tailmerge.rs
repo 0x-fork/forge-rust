@@ -281,8 +281,8 @@ fn round(f: &mut Function) -> bool {
             InstData::Brif { then_dest, else_dest, .. } if then_dest.block != b && else_dest.block != b => (2, then_dest.block.0, else_dest.block.0),
             _ => continue,
         };
-        // A tail needs at least two instructions before the terminator.
-        if f.block_insts(b).iter().filter(|&&i| !is_konst(f.inst(i))).count() < 3 {
+        // A tail needs an instruction before the terminator.
+        if f.block_insts(b).iter().filter(|&&i| !is_konst(f.inst(i))).count() < 2 {
             continue;
         }
         let g = groups.entry(key).or_default();
@@ -326,7 +326,7 @@ fn round(f: &mut Function) -> bool {
             let mut lead_tail: Vec<Inst> = Vec::new();
             for &b in avail.iter().take(MAX_CANDS) {
                 walk(f, leader, b, &ext, &mut pair);
-                if pair.len() >= 3 {
+                if pair.len() >= 2 {
                     if pair.len() > lead_tail.len() {
                         lead_tail = pair.iter().map(|p| p.0).collect();
                     }
@@ -345,7 +345,12 @@ fn round(f: &mut Function) -> bool {
                 }
                 let mut len = lens[n - 1].0;
                 let tails: Vec<&[Inst]> = std::iter::once(&lead_tail[..]).chain(lens[..n].iter().map(|l| &l.2[..])).collect();
-                while len >= 3 {
+                while len >= 2 {
+                    // A one-instruction tail only when it is a call (an extra
+                    // jump next to it costs little).
+                    if len == 2 && !f.inst(tails[0][1]).is_call() {
+                        break;
+                    }
                     if let Some(srcs) = classify(f, &tails, len) {
                         let tuples = param_tuples(f, &tails, len, &srcs);
                         if tuples.len() <= MAX_PARAMS {
@@ -362,7 +367,15 @@ fn round(f: &mut Function) -> bool {
                             }
                             let members = (n + 1) as isize;
                             let moves = tuples.iter().filter(|tu| tu.iter().any(|&v| konst(f, v).is_none())).count() as isize;
-                            let body = (len - 1) as isize;
+                            // Machine instructions, roughly: a call also sets its arguments.
+                            let body: isize = tails[0][1..len]
+                                .iter()
+                                .map(|&i| match f.inst(i) {
+                                    InstData::Call { args, .. } => 2 + args.len as isize / 2,
+                                    InstData::CallIndirect { args, .. } => 3 + args.len as isize / 2,
+                                    _ => 1,
+                                })
+                                .sum();
                             let saved = (members - 1) * body - consts.len() as isize - members * moves;
                             if saved >= MIN_SAVED && best.as_ref().is_none_or(|b| saved > b.0) {
                                 best = Some((saved, n, len, srcs, tuples));
