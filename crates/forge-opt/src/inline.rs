@@ -287,46 +287,53 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
     // call graph is built, so that they are edges of it: the scheduler then
     // finishes the callee first. (Done per function at its turn, such a
     // call was inlined or not depending on which thread was faster.)
-    for b in m.bodies.iter_mut().flatten() {
-        devirtualize(b, &m.decls);
-    }
-    // The functions nothing references any more (in a whole program, most
-    // of what the libraries define for other programs) are not optimized:
-    // `remove_dead_functions` drops them after the first phase whatever
-    // they have become. They still count in the call graph below (the
-    // number of call sites of a callee decides how it is inlined), so the
-    // other functions come out the same; `FORGE_OPT_DEAD_FUNCTIONS=1`
-    // optimizes them as before, to check that.
-    let unreferenced = if std::env::var_os("FORGE_OPT_DEAD_FUNCTIONS").is_some() { BitSet::new(nf) } else { unreferenced_functions(m) };
-    let decls = &m.decls;
-
-    // Call graph.
+    // The call graph, built in the same walk over the bodies (one walk:
+    // this part runs on one thread).
     let mut succ: Vec<Vec<FuncId>> = vec![Vec::new(); nf];
     let mut call_sites = vec![0u32; nf];
     let mut addr_taken = BitSet::new(nf);
-    for (id, f) in m.bodies.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (i, b))) {
+    // References to each function, as `unreferenced_functions` counts them.
+    let mut refs = vec![0u32; nf];
+    for id in 0..nf {
+        match m.bodies[id].as_mut() {
+            Some(f) => devirtualize(f, &m.decls),
+            None => continue,
+        }
+        let f = m.bodies[id].as_ref().unwrap();
         for (_, i) in f.layout_insts() {
             match f.inst(i) {
                 InstData::Call { callee, .. } => {
                     call_sites[callee.index()] += 1;
+                    refs[callee.index()] += 1;
                     if m.bodies[callee.index()].is_some() && !succ[id].contains(callee) {
                         succ[id].push(*callee);
                     }
                 }
                 InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
                     addr_taken.insert(g.index());
+                    refs[g.index()] += 1;
                 }
                 _ => {}
             }
         }
     }
-    for d in &decls.datas {
+    for d in &m.decls.datas {
         for r in &d.relocs {
             if let Symbol::Func(g) = r.target {
                 addr_taken.insert(g.index());
+                refs[g.index()] += 1;
             }
         }
     }
+    // The functions nothing references any more (in a whole program, most
+    // of what the libraries define for other programs) are not optimized:
+    // `remove_dead_functions` drops them after the first phase whatever
+    // they have become. They still count in the call graph (the number of
+    // call sites of a callee decides how it is inlined), so the other
+    // functions come out the same; `FORGE_OPT_DEAD_FUNCTIONS=1` optimizes
+    // them as before, to check that.
+    let unreferenced = if std::env::var_os("FORGE_OPT_DEAD_FUNCTIONS").is_some() { BitSet::new(nf) } else { unreferenced_given(m, refs) };
+    let decls = &m.decls;
     let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_ref().map_or(0, |b| b.layout.iter().map(|&x| b.block_insts(x).len()).sum())).collect();
     let family = sccs(nf, &succ);
     let mut family_size = vec![0u32; nf];
@@ -386,6 +393,7 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
     let todo: Vec<FuncId> = (0..nf).filter(|&i| m.bodies[i].is_some() && !unreferenced.contains(i)).map(FuncId::new).collect();
     let total_size: usize = m.bodies.iter().flatten().map(|b| b.insts.len()).sum();
 
+    free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
     let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
 
@@ -1366,8 +1374,7 @@ fn refs_of(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
 /// member did not already (indirectly) lead to: [`remove_dead_functions`]
 /// removes the whole set later, whatever the bodies have become.
 fn unreferenced_functions(m: &Module) -> BitSet {
-    let nf = m.decls.funcs.len();
-    let mut refs = vec![0u32; nf];
+    let mut refs = vec![0u32; m.decls.funcs.len()];
     for b in m.bodies.iter().flatten() {
         for g in refs_of(b) {
             refs[g.index()] += 1;
@@ -1380,6 +1387,13 @@ fn unreferenced_functions(m: &Module) -> BitSet {
             }
         }
     }
+    unreferenced_given(m, refs)
+}
+
+/// [`unreferenced_functions`], given the number of references to each
+/// function (from the bodies and from the data).
+fn unreferenced_given(m: &Module, mut refs: Vec<u32>) -> BitSet {
+    let nf = m.decls.funcs.len();
     let removable = |i: usize| m.decls.funcs[i].linkage == Linkage::Local && m.bodies.get(i).is_some_and(|b| b.is_some());
     let mut dead = BitSet::new(nf);
     let mut work: Vec<usize> = (0..nf).filter(|&i| refs[i] == 0 && removable(i)).collect();
@@ -1401,9 +1415,16 @@ fn unreferenced_functions(m: &Module) -> BitSet {
 /// Removes the bodies of local functions that are no longer referenced.
 pub fn remove_dead_functions(m: &mut Module) {
     let dead = unreferenced_functions(m);
-    for (i, b) in m.bodies.iter_mut().enumerate() {
-        if dead.contains(i) {
-            *b = None;
-        }
+    free_later((0..m.bodies.len()).filter(|&i| dead.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
+}
+
+/// Drops `bodies`; many of them on another thread (freeing the thousands
+/// of functions a whole program does not use takes milliseconds, and the
+/// thread that removes them is the one everything else waits for).
+fn free_later(bodies: Vec<Function>) {
+    if bodies.len() < 256 {
+        return;
     }
+    // If the thread cannot be started, the closure is dropped here.
+    let _ = std::thread::Builder::new().spawn(move || drop(bodies));
 }
