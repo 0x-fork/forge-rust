@@ -902,6 +902,12 @@ impl<'a> Lower<'a> {
                 if let Some(d) = self.fusable(y, inst)
                     && let InstData::Unary { op: eop @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } = *self.f.inst(d)
                 {
+                    // A zero-extension that is its operand's register
+                    // (see `alias`) costs nothing: the plain `add` is one
+                    // cycle shorter than the extending one.
+                    if self.c.alias[self.f.resolve(y).index()] != NONE {
+                        continue;
+                    }
                     let fb = self.ty(arg).bits();
                     let ext = match (eop, fb) {
                         (UnaryOp::Uext, 8) => ExtOp::Uxtb,
