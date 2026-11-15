@@ -15,6 +15,8 @@
 //!   raised for single-call-site local functions and calls inside loops;
 //!   caller growth is capped, and so are the copies of one callee in one
 //!   caller (`REPEAT_MAX`).
+//! * At O3, a call site estimated to run in at most one call of its
+//!   function out of eight (`rare_blocks`) gets the O2 threshold.
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
 //! * Before the late phase, every call that is left of a callee no larger
@@ -750,6 +752,74 @@ pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
     }
 }
 
+/// A call site that runs in at most one call of its function out of
+/// `1 << RARE_SHIFT` (as [`rare_blocks`] estimates it) takes callees up
+/// to `RARE_THRESHOLD` only, the O2 threshold: what an inlined body saves
+/// there is that much less often, what it costs in size is the same.
+const RARE_SHIFT: u32 = 3;
+const RARE_THRESHOLD: usize = 45;
+
+/// The blocks of `f` that run in at most one call of `f` out of
+/// `1 << RARE_SHIFT`, by a static estimate: every `switch` (a `match` on
+/// an enum, a `?`, an `if let`) divides the calls that reach it evenly
+/// among its targets that are not cold; a block reached several ways
+/// takes the most frequent one; a two-way `brif` (a comparison: bounds,
+/// emptiness, a flag) does not divide. So the estimate only says "rare"
+/// of code behind three enum tests, or behind an arm of a wide `match`:
+/// the tail of a long parser (`parse_stmt` past its third `?`), the arms
+/// of `Item::fmt`. Back edges are ignored (calls inside loops keep their
+/// threshold anyway). Empty when no block is rare.
+fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
+    const ONE: u32 = 1 << 16;
+    let is_switch = |b: Block| matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Switch { .. }));
+    let Some(entry) = f.entry_block() else { return Vec::new() };
+    if !f.layout.iter().any(|&b| is_switch(b)) {
+        return Vec::new();
+    }
+    // Reverse postorder.
+    let n = f.blocks.len();
+    let mut seen = vec![false; n];
+    let mut post: Vec<Block> = Vec::with_capacity(f.layout.len());
+    let mut stack: Vec<(Block, SmallVec<[Block; 2]>, usize)> = vec![(entry, f.successors(entry), 0)];
+    seen[entry.index()] = true;
+    while let Some((b, succs, k)) = stack.last_mut() {
+        if let Some(&s) = succs.get(*k) {
+            *k += 1;
+            if !std::mem::replace(&mut seen[s.index()], true) {
+                stack.push((s, f.successors(s), 0));
+            }
+        } else {
+            post.push(*b);
+            stack.pop();
+        }
+    }
+    let mut order = vec![u32::MAX; n];
+    for (k, &b) in post.iter().rev().enumerate() {
+        order[b.index()] = k as u32;
+    }
+    let mut freq = vec![0u32; n];
+    freq[entry.index()] = ONE;
+    for &b in post.iter().rev() {
+        let unwind = match f.terminator(b).map(|t| f.inst(t)) {
+            Some(InstData::Invoke { unwind, .. }) => Some(unwind.block),
+            _ => None,
+        };
+        let succs = f.successors(b);
+        let mut live: SmallVec<[Block; 4]> = succs.iter().copied().filter(|&s| Some(s) != unwind && !is_cold_block(f, s, decls)).collect();
+        live.sort_unstable();
+        live.dedup();
+        let share = if is_switch(b) { freq[b.index()] / live.len().max(1) as u32 } else { freq[b.index()] };
+        for &s in &live {
+            if order[s.index()] > order[b.index()] {
+                freq[s.index()] = freq[s.index()].max(share);
+            }
+        }
+    }
+    let rare: Vec<bool> = freq.iter().map(|&x| x <= ONE >> RARE_SHIFT).collect();
+    // (Blocks out of the layout have no frequency.)
+    if f.layout.iter().any(|&b| rare[b.index()]) { rare } else { Vec::new() }
+}
+
 fn is_cold_block(f: &Function, b: Block, decls: &ModuleDecls) -> bool {
     if f.blocks[b.index()].cold {
         return true;
@@ -1061,6 +1131,9 @@ fn inline_into(
 
     // Cleanup code (see `CLEANUP_THRESHOLD`); the blocks inlined there
     // are cleanup code as well.
+    // Rarely executed blocks (see `rare_blocks`); the blocks inlined there
+    // are as rare.
+    let mut rare: Vec<bool> = if level >= OptLevel::O3 { rare_blocks(f, decls) } else { Vec::new() };
     let mut in_pad: Vec<bool> = if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
     let mut work: Vec<Block> = f.layout.iter().rev().copied().collect();
@@ -1109,6 +1182,12 @@ fn inline_into(
                 let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
                 let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, cold && !pad, lvl_depth, nconst, false) };
+                if lvl_depth == 0 && rare.get(b.index()).copied().unwrap_or(false) {
+                    let d = decls.func(callee);
+                    let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
+                    let limit = RARE_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
+                    choice = choice.filter(|&(cost, _)| cost <= limit || single || d.inline == InlineHint::Always);
+                }
                 if pad && decls.func(callee).inline != InlineHint::Always {
                     choice = choice.filter(|&(cost, partial)| !partial && cost <= CLEANUP_THRESHOLD);
                 }
@@ -1155,6 +1234,10 @@ fn inline_into(
             depth[nb.index()] = d;
         }
         depth[cont.index()] = d;
+        if !rare.is_empty() {
+            let r = rare[b.index()];
+            rare.resize(f.blocks.len(), r);
+        }
         if !in_pad.is_empty() {
             let p = in_pad[b.index()];
             in_pad.resize(f.blocks.len(), p);

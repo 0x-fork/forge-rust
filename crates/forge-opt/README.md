@@ -57,6 +57,18 @@ since (passes are deterministic, so this is exact).
   local it drops, which keeps the local in memory and lets what it owns
   escape, so `heap2stack`/`heapfwd` would keep an allocation that the
   `panic=abort` build removes.
+* Rare call sites, at O3: a static estimate gives every block the share
+  of its function's calls that reach it. A `switch` (a `match` on an enum,
+  a `?`, an `if let`) divides evenly among its targets that are not cold,
+  a merge takes its most frequent side, a `brif` does not divide, back
+  edges are ignored. A call outside loops at 1/8 or less (behind three
+  enum tests, or in an arm of a wide `match`) takes callees up to the O2
+  threshold only (45, ×2 `inlinehint`, +4 per constant argument);
+  `alwaysinline`, single-call-site and dropped-result callees are
+  exempt. synbench `__text` −1.5%, realworld −0.9%; cycles −0.16% /
+  +0.23% (median of paired runs), instructions −0.17% / +0.14%; 3.7%
+  less optimizer time on syn. (Dividing at `brif` as well, cutoff 1/4:
+  −3.7% `__text` and +0.65% instructions; a 1/16 cutoff: −1.0%.)
 * Growth cap per caller: max(4 × original, original + 3000), at most 60k
   (`alwaysinline` up to 200k).
 * Cloning remaps values, blocks, stack slots, signatures and switch tables;

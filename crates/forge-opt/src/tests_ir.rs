@@ -527,6 +527,61 @@ fn single_call_site_member_of_a_recursive_cycle_is_inlined() {
 }
 
 #[test]
+fn rarely_executed_call_sites_take_small_callees_only() {
+    // `helper` (cost 60) is inlined at O3 where the function starts, not
+    // behind three enum tests (one call of `late` in eight gets there, by
+    // the estimate); `small` is inlined in both places.
+    let mut src = String::from("func @helper(i64, i64) -> i64 local {\nblock0(v0: i64, v1: i64):\n");
+    for k in 0..60 {
+        src.push_str(&format!("  store v1, v0+{}\n", 8 * k));
+    }
+    src.push_str("  return v1\n}\n");
+    src.push_str(
+        r#"func @small(i64, i64) -> i64 local {
+block0(v0: i64, v1: i64):
+  store v1, v0+800
+  store v1, v0+808
+  store v1, v0+816
+  store v1, v0+824
+  store v1, v0+832
+  store v1, v0+840
+  store v1, v0+848
+  store v1, v0+856
+  return v1
+}
+func @early(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = call @helper(v0, v1)
+  v3 = call @small(v0, v2)
+  return v3
+}
+func @late(i64, i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  switch v1, block1 [0: block9]
+block1:
+  switch v2, block2 [0: block9]
+block2:
+  switch v3, block3 [0: block9]
+block3:
+  v4 = call @helper(v0, v1)
+  v5 = call @small(v0, v4)
+  return v5
+block9:
+  return v1
+}
+"#,
+    );
+    let m = opt(&src, OptLevel::O3, &[]);
+    assert_not(&text(&m, "early"), "call");
+    let t = text(&m, "late");
+    assert_has(&t, "call @helper");
+    assert_not(&t, "call @small");
+    // O2 inlines neither `helper` call: its threshold is the rare one.
+    let m = opt(&src, OptLevel::O2, &[]);
+    assert_has(&text(&m, "late"), "call @helper");
+}
+
+#[test]
 fn closure_env_slot_disappears_after_inlining() {
     // let k = 3; v.map(|x| x * k) -- the closure takes a pointer to its env.
     let src = r#"
