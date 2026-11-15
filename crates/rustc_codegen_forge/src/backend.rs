@@ -30,6 +30,7 @@ mod stub {
         pub verify: bool,
         pub threads: usize,
         pub function_sections: bool,
+        pub import_redirects: Vec<(String, String)>,
     }
 
     pub(crate) fn check_target(_triple: &str) -> Result<(), String> {

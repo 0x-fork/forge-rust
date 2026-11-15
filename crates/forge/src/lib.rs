@@ -25,6 +25,11 @@ pub struct CompileOptions {
     /// Mach-O every object uses `MH_SUBSECTIONS_VIA_SYMBOLS`, which gives
     /// the same effect, so this flag is currently a no-op there.
     pub function_sections: bool,
+    /// `(wrapper, target)` symbol names: calls of the imported `wrapper`
+    /// go straight to `target` (after optimization, which knows the
+    /// wrappers by name). For wrappers the caller knows to only forward,
+    /// such as the allocator shim of the crate being linked.
+    pub import_redirects: Vec<(String, String)>,
 }
 
 impl Default for CompileOptions {
@@ -35,6 +40,7 @@ impl Default for CompileOptions {
             verify: false,
             threads: 0,
             function_sections: true,
+            import_redirects: Vec::new(),
         }
     }
 }
@@ -112,6 +118,9 @@ pub fn compile_module_with_stats(mut module: ir::Module, opts: &CompileOptions) 
         for body in module.bodies.iter_mut().flatten() {
             ir::unwind::split_unwind_edges(body);
         }
+    }
+    for (from, to) in &opts.import_redirects {
+        module.decls.redirect_import(from, to);
     }
     let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
     let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: opts.opt_level != OptLevel::O0 };

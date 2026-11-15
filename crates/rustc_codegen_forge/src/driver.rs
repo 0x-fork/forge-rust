@@ -127,7 +127,28 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         // rustc already runs one worker per CGU; keep per-module work on this thread.
         threads: 1,
         function_sections: tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections),
+        import_redirects: allocator_redirects(tcx),
     }
+}
+
+/// With the default allocator, the shim this crate is linked with defines
+/// `__rust_alloc` and friends as jumps to std's `__rdl_alloc`...: the
+/// crate's own calls go there directly (what LTO makes of the shim), one
+/// taken branch less per allocation and per free. Only known where the
+/// shim is generated (an executable); libraries keep calling the shim.
+fn allocator_redirects(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
+    use rustc_ast::expand::allocator::{ALLOCATOR_METHODS, AllocatorKind, default_fn_name, global_fn_name};
+    use rustc_symbol_mangling::mangle_internal_symbol;
+    if crate::env_flag("FORGE_NO_ALLOC_REDIRECT")
+        || tcx.allocator_kind(()) != Some(AllocatorKind::Default)
+        || tcx.crate_types().iter().any(|t| *t != rustc_structures::CrateType::Executable)
+    {
+        return Vec::new();
+    }
+    ALLOCATOR_METHODS
+        .iter()
+        .map(|m| (mangle_internal_symbol(tcx, &global_fn_name(m.name)), mangle_internal_symbol(tcx, &default_fn_name(m.name))))
+        .collect()
 }
 
 pub(crate) fn linkage_for(linkage: RLinkage, visibility: Visibility, is_compiler_builtins: bool) -> crate::backend::ir::Linkage {

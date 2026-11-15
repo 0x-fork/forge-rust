@@ -280,6 +280,17 @@ impl Module {
 }
 
 impl ModuleDecls {
+    /// Makes the imported function `from` name the symbol `to` instead
+    /// (a wrapper known to only forward to `to`). Nothing happens when
+    /// `from` is not an import of this module or `to` is already declared.
+    pub fn redirect_import(&mut self, from: &str, to: &str) -> bool {
+        let Some(id) = self.func_by_name(from) else { return false };
+        if self.funcs[id.index()].linkage != Linkage::Import || self.func_names.contains_key(to) {
+            return false;
+        }
+        self.rename_func(id, to.to_string());
+        true
+    }
     /// Renames a declaration (references are by id, so they stay valid).
     fn rename_func(&mut self, id: FuncId, name: String) {
         let old = std::mem::replace(&mut self.funcs[id.index()].name, name.clone());
