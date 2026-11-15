@@ -78,6 +78,8 @@ enum FixKind {
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
+    /// (offset of a call, packed source location): line-table rows.
+    lines: Vec<(u32, u32)>,
     pub ra: RaFunc,
     pub ra_out: RaOutput,
     pub regalloc: RegAllocator,
@@ -121,6 +123,8 @@ struct Frame {
 struct Emitter<'a> {
     insts: &'a [MInst],
     infos: &'a [CallInfo],
+    call_locs: &'a [u32],
+    lines: &'a mut Vec<(u32, u32)>,
     remat_def: &'a [u32],
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
@@ -252,7 +256,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
     }
     Ok(CompiledFunction {
-        lines: Vec::new(),
+        lines: std::mem::take(&mut ec.lines),
         code: std::mem::take(&mut ec.code),
         relocs: ec.relocs.clone(),
         align,
@@ -328,11 +332,14 @@ fn emit_once(
     ec.relocs.clear();
     ec.pool.clear();
     ec.pool_fix.clear();
+    ec.lines.clear();
     ec.label_off.clear();
     ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
     let mut em = Emitter {
         insts: &lc.insts,
         infos: &lc.call_infos,
+        call_locs: &lc.call_locs,
+        lines: &mut ec.lines,
         remat_def: &ec.remat_def,
         code: &mut ec.code,
         fixups: &mut ec.fixups,
@@ -450,6 +457,9 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     }
     for c in call_sites.iter_mut() {
         map(&mut c.0);
+    }
+    for l in ec.lines.iter_mut() {
+        map(&mut l.0);
     }
     // In place: the bytes only move down.
     let code = &mut ec.code;
@@ -1079,6 +1089,16 @@ impl Emitter<'_> {
     /// The instruction emitted last never continues to the next one.
     fn no_fallthrough(&self) -> bool {
         self.dead_end == self.code.len() as u32
+    }
+
+    /// A line-table row at the call being emitted.
+    fn line_row(&mut self, info: u32) {
+        if let Some(&loc) = self.call_locs.get(info as usize)
+            && loc != 0
+        {
+            let at = self.pos();
+            self.lines.push((at, loc));
+        }
     }
 
     fn pos(&self) -> u32 {
@@ -2250,6 +2270,7 @@ impl Emitter<'_> {
                     self.mov_ri(0, n as u64);
                 }
                 let start = self.pos();
+                self.line_row(info);
                 self.b(0xE8);
                 let at = self.code.len();
                 enc::imm32(self.code, 0);
@@ -2287,6 +2308,7 @@ impl Emitter<'_> {
                     self.mov_ri(0, n as u64);
                 }
                 let start = self.pos();
+                self.line_row(info);
                 enc::rr(self.code, 0, false, 0xFF, 2, r, 0);
                 self.last_call = (start, self.pos() - start);
             }
@@ -2595,9 +2617,12 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
     let frame = Frame { needs_frame: false, saved: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
     let infos = [CallInfo::default()];
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut lines = Vec::new();
     let mut em = Emitter {
         insts: std::slice::from_ref(mi),
         infos: &infos,
+        call_locs: &[],
+        lines: &mut lines,
         remat_def: &[],
         code: &mut code,
         fixups: &mut fixups,
