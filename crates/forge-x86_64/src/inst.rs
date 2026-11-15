@@ -121,6 +121,9 @@ impl Cc {
 pub enum AluOp {
     Add = 0,
     Or = 1,
+    /// `adc` / `sbb` (immediate forms only): read the carry flag.
+    Adc = 2,
+    Sbb = 3,
     And = 4,
     Sub = 5,
     Xor = 6,
@@ -130,7 +133,7 @@ pub enum AluOp {
 
 impl AluOp {
     pub fn commutes(self) -> bool {
-        !matches!(self, AluOp::Sub)
+        !matches!(self, AluOp::Sub | AluOp::Sbb)
     }
 }
 
@@ -255,6 +258,8 @@ pub mod sse {
     pub const ADDSD: SseOp = d(0x0F58);
     pub const ADDPS: SseOp = n(0x0F58);
     pub const ADDPD: SseOp = p(0x0F58);
+    /// SSE3: `[d0 + d1, s0 + s1]`.
+    pub const HADDPD: SseOp = p(0x0F7C);
     pub const MULSS: SseOp = s(0x0F59);
     pub const MULSD: SseOp = d(0x0F59);
     pub const MULPS: SseOp = n(0x0F59);
@@ -744,7 +749,14 @@ impl MInst {
 
     /// Reads the condition flags set by an earlier instruction.
     pub fn reads_flags(&self) -> bool {
-        matches!(self, MInst::Setcc { .. } | MInst::Cmov { .. } | MInst::FCmov { .. } | MInst::CondBr { .. })
+        matches!(
+            self,
+            MInst::Setcc { .. }
+                | MInst::Cmov { .. }
+                | MInst::FCmov { .. }
+                | MInst::CondBr { .. }
+                | MInst::AluImm { op: AluOp::Adc | AluOp::Sbb, .. }
+        )
     }
 
     /// Leaves the condition flags untouched (so a flag-setting instruction

@@ -91,6 +91,163 @@ int main(void) {
     assert_eq!(out, "1\n88 7788 55667788 1122334455667788 0 3.14159 1122334455667788\n");
 }
 
+/// Lowerings shared by the sort kernels: `x + (a <u b)` as a carry add,
+/// an address used by a load and a store, two selects on one compare, and
+/// an 8-byte word rebuilt from two adjacent 4-byte loads.
+#[test]
+fn carries_shared_flags_and_addresses() {
+    require_cc!();
+    let ir = r#"
+func @carry(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = icmp ult v1, v2
+  v4 = uext.i64 v3
+  v5 = iadd v0, v4
+  v6 = icmp uge v1, v2
+  v7 = uext.i64 v6
+  v8 = iadd v7, v5
+  v9 = icmp ugt v1, v2
+  v10 = uext.i64 v9
+  v11 = iadd v8, v10
+  v12 = icmp ule v1, v2
+  v13 = uext.i64 v12
+  v14 = iadd v11, v13
+  v15 = iconst.i64 7
+  v16 = icmp ult v15, v1
+  v17 = uext.i64 v16
+  v18 = iadd v14, v17
+  v19 = icmp ult v1, v15
+  v20 = uext.i64 v19
+  v21 = iadd v18, v20
+  v22 = trunc.i32 v1
+  v23 = trunc.i32 v2
+  v24 = trunc.i32 v21
+  v25 = icmp ult v22, v23
+  v26 = uext.i32 v25
+  v27 = iadd v24, v26
+  v28 = uext.i64 v27
+  return v28
+}
+func @count(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3, v3)
+block1(v4: i64, v5: i64):
+  v6 = icmp ult v4, v1
+  brif v6, block2, block3
+block2:
+  v7 = iconst.i64 3
+  v8 = ishl v4, v7
+  v9 = iadd v0, v8
+  v10 = load.i64 v9
+  v11 = icmp uge v2, v10
+  v12 = ishl v5, v7
+  v13 = iadd v0, v12
+  v14 = load.i64 v13
+  store v14, v9
+  store v10, v13
+  v15 = uext.i64 v11
+  v16 = iadd v5, v15
+  v17 = iconst.i64 1
+  v18 = iadd v4, v17
+  jump block1(v18, v16)
+block3:
+  return v5
+}
+func @swapidx(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 3
+  v4 = ishl v1, v3
+  v5 = iadd v0, v4
+  v6 = load.i64 v5
+  store v2, v5
+  v7 = iadd v0, v1
+  v8 = load.i8 v7
+  v9 = uext.i64 v8
+  v10 = trunc.i8 v2
+  store v10, v7
+  v11 = load.i8 v7
+  v12 = uext.i64 v11
+  v13 = iadd v6, v9
+  v14 = iadd v13, v12
+  return v14
+}
+func @minmax(i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = icmp ult v1, v2
+  v4 = select v3, v1, v2
+  v5 = select v3, v2, v1
+  store v4, v0
+  store v5, v0+8
+  return
+}
+func @halves(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.i32 v0
+  v3 = load.i32 v0+4
+  v4 = uext.i64 v2
+  v5 = uext.i64 v3
+  v6 = iconst.i64 32
+  v7 = ishl v5, v6
+  v8 = bor v4, v7
+  store v8, v1
+  v9 = iconst.i64 -1
+  store v9, v0
+  v10 = bor v7, v4
+  v11 = load.i64 v0
+  v12 = bxor v10, v11
+  return v12
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+uint64_t carry(uint64_t, uint64_t, uint64_t);
+uint64_t count(uint64_t *, uint64_t, uint64_t);
+uint64_t swapidx(uint8_t *, uint64_t, uint64_t);
+void minmax(uint64_t *, uint64_t, uint64_t);
+uint64_t halves(uint64_t *, uint64_t *);
+static uint64_t want_carry(uint64_t x, uint64_t a, uint64_t b) {
+  uint64_t r = x + (a < b) + (a >= b) + (a > b) + (a <= b) + (7 < a) + (a < 7);
+  return (uint32_t)((uint32_t)r + ((uint32_t)a < (uint32_t)b));
+}
+int main(void) {
+  uint64_t v[] = {0, 1, 6, 7, 8, 0x7fffffffffffffffull, 0x8000000000000000ull, 0xffffffffffffffffull, 0x100000000ull, 0xfffffffful};
+  int ok = 1;
+  for (int i = 0; i < 10; i++)
+    for (int j = 0; j < 10; j++)
+      ok &= carry(v[(i + j) % 10] * 3, v[i], v[j]) == want_carry(v[(i + j) % 10] * 3, v[i], v[j]);
+  /* partition: elements <= pivot move to the front, their count returned */
+  uint64_t a[9] = {5, 9, 1, 7, 3, 8, 2, 6, 4};
+  uint64_t n = count(a, 9, 4);
+  int front = 1;
+  for (uint64_t i = 0; i < 9; i++) front &= (i < n) == (a[i] <= 4);
+  uint64_t sum = 0;
+  for (int i = 0; i < 9; i++) sum += a[i];
+  uint8_t buf[64];
+  for (int i = 0; i < 64; i++) buf[i] = (uint8_t)(i + 1);
+  uint64_t old; memcpy(&old, buf + 24, 8);
+  uint64_t got = swapidx(buf, 3, 0x1122334455667788ull);
+  /* the 8-byte store at buf+24 precedes the byte accesses at buf+3 */
+  uint64_t now; memcpy(&now, buf + 24, 8);
+  uint64_t mm[2];
+  minmax(mm, 9, 4);
+  uint64_t m2[2];
+  minmax(m2, 4, 9);
+  uint64_t src = 0x0123456789abcdefull, dst = 0;
+  uint64_t h = halves(&src, &dst);
+  printf("%d %llu %d %llu %d %llx %x %llu %llu %llu %llu %llx %llx %llx\n", ok, (unsigned long long)n, front, (unsigned long long)sum,
+         got == old + 4 + 0x88, (unsigned long long)now, buf[3], (unsigned long long)mm[0], (unsigned long long)mm[1],
+         (unsigned long long)m2[0], (unsigned long long)m2[1], (unsigned long long)dst, (unsigned long long)src, (unsigned long long)h);
+  return 0;
+}
+"#;
+    let want = "1 4 1 45 1 1122334455667788 88 4 9 4 9 123456789abcdef ffffffffffffffff fedcba9876543210\n";
+    assert_eq!(common::run("carryaddr", ir, c), want);
+    assert_eq!(common::run_opt("carryaddr2", ir, c, forge::OptLevel::O2), want);
+}
+
 #[test]
 fn memops_inline_and_libcall() {
     require_cc!();

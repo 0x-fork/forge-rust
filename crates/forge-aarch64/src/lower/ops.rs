@@ -732,6 +732,28 @@ impl<'a> Lower<'a> {
             | BinaryOp::Fdiv
             | BinaryOp::Fmin
             | BinaryOp::Fmax => {
+                // x * lane 1 of a vector: fmul by element, reading the lane
+                // in place (no `mov d, v[1]`, even when the lane has other
+                // users: the extract dies when all of them fold).
+                if op == BinaryOp::Fmul && ty == Type::F64 {
+                    for (x, s) in [(a, b), (b, a)] {
+                        let s = f.resolve(s);
+                        if let Some(d) = f.value_inst(s)
+                            && let InstData::ExtractLane { shape: VecShape::F64x2, lane: 1, arg: w } = *f.inst(d)
+                            && self.c.inst_block[d.index()] == self.c.inst_block[inst.index()]
+                            && !self.c.fused[d.index()]
+                            && f.resolve(x) != s
+                        {
+                            self.consume(s);
+                            let w = f.resolve(w);
+                            self.c.uses[w.index()] += 1;
+                            let rm = self.reg(w);
+                            let rn = self.reg(x);
+                            self.emit(MInst::VecFmulElem { rd, rn, rm, lane: 1, scalar: true });
+                            return Ok(());
+                        }
+                    }
+                }
                 let fop = match op {
                     BinaryOp::Fadd => FpuOp2::Add,
                     BinaryOp::Fsub => FpuOp2::Sub,

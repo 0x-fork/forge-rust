@@ -27,6 +27,20 @@ impl<'a> Lower<'a> {
                 self.extract_lane(shape, lane, rd, rn);
             }
             InstData::InsertLane { shape, lane, args } => {
+                // Both lanes of an f64x2 from scalars: lane 0 is its
+                // scalar's register (the insert replaces the other lane).
+                if shape == VecShape::F64x2
+                    && lane == 1
+                    && let Some(d) = self.fusable(args[0], inst)
+                    && let InstData::Splat { shape: VecShape::F64x2, arg } = *f.inst(d)
+                    && self.ty(arg) == Type::F64
+                {
+                    self.fuse(d);
+                    let rn = self.reg(arg);
+                    let rm = self.reg(args[1]);
+                    self.emit(MInst::VAlu { op: sse::MOVLHPS, comm: false, rd, rn, rm });
+                    return Ok(());
+                }
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
                 self.insert_lane(shape, lane, rd, rn, rm);
@@ -58,6 +72,27 @@ impl<'a> Lower<'a> {
                         self.emit(MInst::VShiftImm { op: grp, ext, rd, rn, amt: k });
                         return Ok(());
                     }
+                }
+                // zip1(x, y) + zip2(x, y) = [x0 + x1, y0 + y1]: haddpd.
+                if op == BinaryOp::Fadd
+                    && shape == VecShape::F64x2
+                    && let (Some(d1), Some(d2)) = (self.fusable(args[0], inst), self.fusable(args[1], inst))
+                    && d1 != d2
+                    && let (InstData::Shuffle { args: [x, y], idx: i1 }, InstData::Shuffle { args: [x2, y2], idx: i2 }) = (*f.inst(d1), *f.inst(d2))
+                    && f.resolve(x) == f.resolve(x2)
+                    && f.resolve(y) == f.resolve(y2)
+                    && f.resolve(x) != f.resolve(y)
+                    && i1.iter().enumerate().all(|(k, &i)| i as usize == if k < 8 { k } else { 8 + k })
+                    && i2.iter().enumerate().all(|(k, &i)| i as usize == if k < 8 { 8 + k } else { 16 + k })
+                {
+                    self.fuse(d1);
+                    self.fuse(d2);
+                    let rn = self.reg(x);
+                    let rm = self.reg(y);
+                    self.consume(x2);
+                    self.consume(y2);
+                    self.emit(MInst::VAlu { op: sse::HADDPD, comm: false, rd, rn, rm });
+                    return Ok(());
                 }
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
@@ -94,6 +129,25 @@ impl<'a> Lower<'a> {
                 let same = f.resolve(args[0]) == f.resolve(args[1]);
                 let a = self.reg(args[0]);
                 let b = self.reg(args[1]);
+                // Whole 64-bit lanes: unpack (one lane of each source, low
+                // or high of both) or a dword shuffle of one source.
+                if (0..16).all(|i| idx[i] == idx[i & 8] + (i as u8 & 7)) && idx[0] % 8 == 0 && idx[8] % 8 == 0 {
+                    let l = |i: usize| if same { (idx[i] / 8) & 1 } else { idx[i] / 8 };
+                    let (l0, l1) = (l(0), l(8));
+                    if l0 / 2 == l1 / 2 {
+                        let rn = if l0 / 2 == 0 { a } else { b };
+                        let (h0, h1) = (l0 & 1, l1 & 1);
+                        let imm = (2 * h0) | ((2 * h0 + 1) << 2) | ((2 * h1) << 4) | ((2 * h1 + 1) << 6);
+                        self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm });
+                        return Ok(());
+                    }
+                    if l0 & 1 == l1 & 1 {
+                        let op = if l0 & 1 == 0 { sse::PUNPCKLQDQ } else { sse::PUNPCKHQDQ };
+                        let (rn, rm) = if l0 < 2 { (a, b) } else { (b, a) };
+                        self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+                        return Ok(());
+                    }
+                }
                 let mut ma = [0x80u8; 16];
                 let mut mb = [0x80u8; 16];
                 for i in 0..16 {

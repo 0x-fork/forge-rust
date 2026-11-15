@@ -22,6 +22,57 @@ pub fn sext(ty: Type, bits: u128) -> i128 {
     ((bits << s) as i128) >> s
 }
 
+/// NaNs of x86 (SSE) arithmetic instead of AArch64's, for programs checked
+/// against x86_64 code. The two differ in what an operation makes of NaNs:
+/// * an invalid operation (`0/0`, `inf - inf`, `inf * 0`, `sqrt(-1)`)
+///   gives the default NaN with the sign bit clear on AArch64 and set on
+///   x86 ("real indefinite");
+/// * of two NaN operands AArch64 returns a signaling one first, x86 always
+///   the first operand (quieted either way).
+/// The sign and payload of such a NaN are observable (`fcopysign`,
+/// `bitcast`, vector lanes read as integers). Process-wide: a test binary
+/// checks one target.
+static X86_NANS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_x86_nans(on: bool) {
+    X86_NANS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn x86_nans() -> bool {
+    X86_NANS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The result `r` of an arithmetic operation on `x` (and `y`) under the
+/// x86 rules above.
+#[inline]
+fn x86_nan32(r: f32, x: f32, y: Option<f32>) -> f32 {
+    const QUIET: u32 = 0x0040_0000;
+    if !r.is_nan() {
+        r
+    } else if x.is_nan() {
+        f32::from_bits(x.to_bits() | QUIET)
+    } else if let Some(y) = y.filter(|y| y.is_nan()) {
+        f32::from_bits(y.to_bits() | QUIET)
+    } else {
+        f32::from_bits(0xFFC0_0000)
+    }
+}
+
+#[inline]
+fn x86_nan64(r: f64, x: f64, y: Option<f64>) -> f64 {
+    const QUIET: u64 = 0x0008_0000_0000_0000;
+    if !r.is_nan() {
+        r
+    } else if x.is_nan() {
+        f64::from_bits(x.to_bits() | QUIET)
+    } else if let Some(y) = y.filter(|y| y.is_nan()) {
+        f64::from_bits(y.to_bits() | QUIET)
+    } else {
+        f64::from_bits(0xFFF8_0000_0000_0000)
+    }
+}
+
 #[inline]
 fn f32_of(bits: u128) -> f32 {
     f32::from_bits(bits as u32)
@@ -88,6 +139,15 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> u128 {
         Trunc => mask(to, x),
         NonNull => mask(to, x),
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => {
+            if op == Sqrt && x86_nans() {
+                return if from == Type::F32 {
+                    let a = f32_of(x);
+                    of_f32(x86_nan32(a.sqrt(), a, None))
+                } else {
+                    let a = f64_of(x);
+                    of_f64(x86_nan64(a.sqrt(), a, None))
+                };
+            }
             if from == Type::F32 {
                 let a = f32_of(x);
                 of_f32(match op {
@@ -230,6 +290,27 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
             }
         }
         Swizzle => unreachable!("swizzle is not lane-wise"),
+        Fadd | Fsub | Fmul | Fdiv if x86_nans() => {
+            if ty == Type::F32 {
+                let (x, y) = (f32_of(a), f32_of(b));
+                let r = match op {
+                    Fadd => x + y,
+                    Fsub => x - y,
+                    Fmul => x * y,
+                    _ => x / y,
+                };
+                of_f32(x86_nan32(r, x, Some(y)))
+            } else {
+                let (x, y) = (f64_of(a), f64_of(b));
+                let r = match op {
+                    Fadd => x + y,
+                    Fsub => x - y,
+                    Fmul => x * y,
+                    _ => x / y,
+                };
+                of_f64(x86_nan64(r, x, Some(y)))
+            }
+        }
         Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign => {
             if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
@@ -471,5 +552,27 @@ pub fn const_bits(d: &InstData) -> Option<u128> {
         InstData::Fconst { ty, bits } => Some(if ty == Type::F32 { bits as u32 as u128 } else { bits as u128 }),
         InstData::Vconst { bits } => Some(bits[0] as u128 | (bits[1] as u128) << 64),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod nan_tests {
+    use super::*;
+
+    #[test]
+    fn x86_nans() {
+        let inf = f64::INFINITY;
+        // Invalid operations: the default NaN, sign set.
+        assert_eq!(x86_nan64(inf / inf, inf, Some(inf)).to_bits(), 0xfff8_0000_0000_0000);
+        assert_eq!(x86_nan64((-1.0f64).sqrt(), -1.0, None).to_bits(), 0xfff8_0000_0000_0000);
+        assert_eq!(x86_nan32(0.0f32 / 0.0, 0.0, Some(0.0)).to_bits(), 0xffc0_0000);
+        // NaN operands: the first one, quieted.
+        let (q, s) = (f64::from_bits(0x7ff8_0000_0000_0001), f64::from_bits(0xfff0_0000_0000_0002));
+        assert_eq!(x86_nan64(q + s, q, Some(s)).to_bits(), q.to_bits());
+        assert_eq!(x86_nan64(s + q, s, Some(q)).to_bits(), 0xfff8_0000_0000_0002);
+        assert_eq!(x86_nan64(1.0 + s, 1.0, Some(s)).to_bits(), 0xfff8_0000_0000_0002);
+        // Anything else is left alone.
+        assert_eq!(x86_nan64(1.0 + 2.0, 1.0, Some(2.0)), 3.0);
+        assert_eq!(x86_nan32(1.0 / 0.0, 1.0, Some(0.0)), f32::INFINITY);
     }
 }

@@ -510,8 +510,15 @@ pub(crate) fn gen_slp_block(seed: u64) -> String {
         body.push(format!("{v} = {} {ret}, {}", if ty.is_int() { "bxor" } else { "fsub" }, results[lanes - 1]));
         ret = v;
     }
+    slp_program(ty, &body, &ret)
+}
+
+/// `kern(p, a, b, x) -> T` with the given body and its driver (128 words
+/// of pseudo-random lanes behind `p`, `a` and `b`).
+fn slp_program(ty: Type, body: &[String], ret: &str) -> String {
+    let esz = ty.bytes() as usize;
     let mut src = format!("decl @malloc(i64) -> i64 import\n\nfunc @kern(i64, i64, i64, {ty}) -> {ty} local {{\nblock0(v0: i64, v1: i64, v2: i64, v3: {ty}):\n");
-    for s in &body {
+    for s in body {
         writeln!(src, "  {s}").unwrap();
     }
     writeln!(src, "  return {ret}\n}}").unwrap();
@@ -736,6 +743,94 @@ fn fuzz_slp_kernels() {
     assert!(p * 6 > n, "only {p} of {n} SLP programs packed");
 }
 
+/// Straight-line f64 kernel with several division / square-root chains
+/// (isomorphic most of the time), each result used by scalar code before
+/// the next chain starts; some chains read a horizontal sum, some depend
+/// on the previous result.
+pub(crate) fn gen_slp_pairs(seed: u64) -> String {
+    let mut g = Gen { rng: Rng::new(seed ^ 0x7a1e), out: String::new(), next: 10 };
+    let ty = Type::F64;
+    let shape = g.rng.next_u64();
+    let depth = 1 + g.rng.below(3) as u32;
+    let n = 2 + g.rng.below(5) as usize;
+    let root = g.rng.below(4);
+    let hsum = g.rng.chance(1, 2);
+    let mut body: Vec<String> = Vec::new();
+    let mut acc = "v3".to_string();
+    let mut prev: Option<String> = None;
+    for k in 0..n {
+        let mut out = Vec::new();
+        let odd = g.rng.chance(1, 10);
+        let mut e = slp_expr(&mut g, ty, shape, k, depth, odd, &mut out);
+        if hsum {
+            let (v, q, h, s) = (g.v(), g.v(), g.v(), g.v());
+            out.push(format!("{v} = load.v128 v1+{}", 8 * k));
+            out.push(format!("{q} = vfmul.f64x2 {v}, {v}"));
+            out.push(format!("{h} = vreduce_fadd.f64x2 {q}"));
+            out.push(format!("{s} = fadd {h}, {e}"));
+            e = s;
+        }
+        if let Some(p) = prev.as_ref().filter(|_| g.rng.chance(1, 12)) {
+            let s = g.v();
+            out.push(format!("{s} = fmul {e}, {p}"));
+            e = s;
+        }
+        let r = g.v();
+        let c = g.v();
+        match root {
+            0 => {
+                out.push(format!("{c} = fconst.f64 {:#x}", 0.01f64.to_bits()));
+                out.push(format!("{r} = fdiv {c}, {e}"));
+            }
+            1 => out.push(format!("{r} = fdiv {e}, v3")),
+            2 => out.push(format!("{r} = sqrt.f64 {e}")),
+            _ => {
+                let q = g.v();
+                out.push(format!("{q} = sqrt.f64 {e}"));
+                out.push(format!("{c} = fmul {e}, {q}"));
+                out.push(format!("{r} = fdiv v3, {c}"));
+            }
+        }
+        // Scalar users of the result (and sometimes of the operand).
+        let a = g.v();
+        out.push(format!("{a} = fadd {acc}, {r}"));
+        acc = a;
+        if g.rng.chance(1, 3) {
+            out.push(format!("store {r}, v0+{}", 8 * k));
+        }
+        if g.rng.chance(1, 4) {
+            let a = g.v();
+            out.push(format!("{a} = fmul {acc}, {e}"));
+            acc = a;
+        }
+        if g.rng.chance(1, 10) {
+            out.push(format!("store v3, v2+{}", 8 * g.rng.below(4)));
+        }
+        prev = Some(r);
+        body.extend(out);
+    }
+    slp_program(ty, &body, &acc)
+}
+
+pub(crate) fn fuzz_slp_pairs(seeds: std::ops::Range<u64>) -> (usize, usize) {
+    let mut packed = 0;
+    let n = (seeds.end - seeds.start) as usize;
+    for seed in seeds {
+        let src = gen_slp_pairs(seed);
+        if check_program(seed, &src, &["slp_pairs", "dce"], &slp_cases(seed)) {
+            packed += 1;
+        }
+        check_program(seed, &src, &["slp", "dce", "slp_pairs", "dce"], &slp_cases(seed));
+    }
+    (packed, n)
+}
+
+#[test]
+fn fuzz_slp_pair_kernels() {
+    let (p, n) = fuzz_slp_pairs(0..400);
+    assert!(p * 5 > n, "only {p} of {n} division-pair programs packed");
+}
+
 #[test]
 #[ignore]
 fn fuzz_slp_long() {
@@ -743,4 +838,6 @@ fn fuzz_slp_long() {
     let start: u64 = std::env::var("FORGE_FUZZ_START").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let (p, n) = fuzz_slp(start..start + n);
     eprintln!("packed {p} of {n} SLP programs");
+    let (p, n) = fuzz_slp_pairs(start..start + n as u64);
+    eprintln!("packed {p} of {n} division-pair programs");
 }

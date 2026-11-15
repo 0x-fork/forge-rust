@@ -46,6 +46,9 @@ pub struct LowerCtx {
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
+    /// Uses other than as the address, without offset, of a load / store
+    /// of the defining block (saturating).
+    other_uses: Vec<u8>,
     alias: Vec<u32>,
     // per inst
     fused: Vec<bool>,
@@ -207,6 +210,8 @@ impl<'a> Lower<'a> {
         c.vreg_of.resize(nv, NONE);
         c.uses.clear();
         c.uses.resize(nv, 0);
+        c.other_uses.clear();
+        c.other_uses.resize(nv, 0);
         c.alias.clear();
         c.alias.resize(nv, NONE);
         c.fused.clear();
@@ -292,7 +297,17 @@ impl<'a> Lower<'a> {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
-                f.for_each_arg(inst, |v| c.uses[f.resolve(v).index()] += 1);
+                f.for_each_arg(inst, |v| {
+                    let v = f.resolve(v).index();
+                    c.uses[v] += 1;
+                    c.other_uses[v] = c.other_uses[v].saturating_add(1);
+                });
+                if let InstData::Load { addr, offset: 0, .. } | InstData::Store { addr, offset: 0, .. } = *d {
+                    let a = f.resolve(addr);
+                    if f.value_inst(a).is_some_and(|di| c.inst_block[di.index()] == b.0) {
+                        c.other_uses[a.index()] -= 1;
+                    }
+                }
                 if let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } = *d {
                     let r = f.first_result(inst);
                     c.alias[r.index()] = f.resolve(arg).0;

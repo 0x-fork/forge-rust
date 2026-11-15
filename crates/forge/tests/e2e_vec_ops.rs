@@ -492,6 +492,19 @@ fn composite_cases() -> Vec<Case> {
         vcase("e = extractlane.i32x4 a, 1\n  s = splat.i32x4 e\n  r = vfmul.f64x2 s, b", Some(VecShape::F64x2)),
         vcase("e = extractlane.i64x2 a, 0\n  s = splat.i64x2 e\n  r = vfmul.f64x2 b, s", Some(VecShape::F64x2)),
         vcase("e = vreduce_iadd.i32x4 a\n  s = splat.i32x4 e\n  m = vfmul.f64x2 s, b\n  r = vfadd.f64x2 m, c", Some(VecShape::F64x2)),
+        // pairwise add of two vectors: zip1 + zip2 (one `faddp.2d`); with
+        // one source the lanes are just swapped around
+        vcase("x = shuffle a, b, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]\n  y = shuffle a, b, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]\n  r = vfadd.f64x2 x, y", Some(VecShape::F64x2)),
+        vcase("m = vfmul.f64x2 a, a\n  n = vfmul.f64x2 b, c\n  x = shuffle m, n, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]\n  y = shuffle m, n, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]\n  r = vfadd.f64x2 y, x", Some(VecShape::F64x2)),
+        vcase("x = shuffle a, a, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]\n  y = shuffle a, a, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]\n  r = vfadd.f64x2 x, y", Some(VecShape::F64x2)),
+        // scalar multiply by lane 1 of a vector (by element), the lane
+        // having other users or not
+        scase("e = extractlane.f64x2 a, 1\n  p = extractlane.f64x2 b, 0\n  q = extractlane.f64x2 c, 0\n  m = fmul p, e\n  n = fmul e, q\n  r = fadd m, n", Type::F64),
+        scase("e = extractlane.f64x2 a, 1\n  p = extractlane.f64x2 b, 0\n  q = extractlane.f64x2 c, 1\n  m = fmul p, e\n  n = fmul e, q\n  s = fadd m, n\n  r = fsub s, e", Type::F64),
+        scase("e = extractlane.f64x2 a, 1\n  m = fmul e, e\n  f = extractlane.f64x2 b, 1\n  r = fmul m, f", Type::F64),
+        // both lanes from scalars: the splat of lane 0 folds into the insert
+        vcase("p0 = extractlane.f64x2 a, 0\n  p = fmul p0, p0\n  s = splat.f64x2 p\n  q0 = extractlane.f64x2 b, 1\n  q = fadd q0, q0\n  r = insertlane.f64x2 s, q, 1", Some(VecShape::F64x2)),
+        vcase("p0 = extractlane.f64x2 a, 0\n  p = fmul p0, p0\n  s = splat.f64x2 p\n  q0 = extractlane.f64x2 b, 1\n  q = fadd q0, p\n  i = insertlane.f64x2 s, q, 1\n  t = splat.f64x2 q\n  u = vfmul.f64x2 i, t\n  w = splat.f64x2 p\n  r = vfsub.f64x2 u, w", Some(VecShape::F64x2)),
         // shuffles of computed values
         vcase("x = viadd.i8x16 a, b\n  y = vbxor.i8x16 a, c\n  r = shuffle x, y, [0, 17, 2, 19, 4, 21, 6, 23, 8, 25, 10, 27, 12, 29, 14, 31]", None),
         // variable shifts feeding compares

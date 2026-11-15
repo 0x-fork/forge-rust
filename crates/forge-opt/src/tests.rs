@@ -137,3 +137,33 @@ fn fuzz_long() {
     fuzz_passes(start..start + n, &seqs);
     fuzz_levels(start..start + n);
 }
+
+/// The constant folder leaves the NaNs that depend on the target to run
+/// time: an invalid operation's (sign clear on AArch64, set on x86) and the
+/// choice between two different NaN operands.
+#[test]
+fn fold_leaves_target_nans() {
+    use crate::fold;
+    use forge_ir::{BinaryOp, Type, UnaryOp};
+    let b64 = |x: f64| x.to_bits() as u128;
+    let b32 = |x: f32| x.to_bits() as u128;
+    let (inf, nan1, nan2) = (b64(f64::INFINITY), 0x7ff8_0000_0000_0001u128, 0xfff8_0000_0000_0002u128);
+    assert_eq!(fold::binary(BinaryOp::Fdiv, Type::F64, inf, inf), None);
+    assert_eq!(fold::binary(BinaryOp::Fsub, Type::F64, inf, inf), None);
+    assert_eq!(fold::binary(BinaryOp::Fmul, Type::F32, b32(f32::INFINITY), b32(0.0)), None);
+    assert_eq!(fold::binary(BinaryOp::Fadd, Type::F64, inf, b64(f64::NEG_INFINITY)), None);
+    assert_eq!(fold::binary(BinaryOp::Fdiv, Type::F32, b32(0.0), b32(0.0)), None);
+    assert_eq!(fold::binary(BinaryOp::Fadd, Type::F64, nan1, nan2), None);
+    assert_eq!(fold::unary(UnaryOp::Sqrt, Type::F64, Type::F64, b64(-1.0)), None);
+    assert_eq!(fold::unary(UnaryOp::Sqrt, Type::F32, Type::F32, b32(-4.0)), None);
+    // Everything else still folds: ordinary results, infinities, and a NaN
+    // that an operand brought.
+    assert_eq!(fold::binary(BinaryOp::Fadd, Type::F64, b64(1.0), b64(2.0)), Some(b64(3.0)));
+    assert_eq!(fold::binary(BinaryOp::Fdiv, Type::F64, b64(1.0), b64(0.0)), Some(inf));
+    assert_eq!(fold::binary(BinaryOp::Fmul, Type::F64, nan1, b64(2.0)), Some(nan1));
+    assert_eq!(fold::binary(BinaryOp::Fsub, Type::F64, b64(2.0), nan2), Some(nan2));
+    assert_eq!(fold::binary(BinaryOp::Fadd, Type::F64, nan1, nan1), Some(nan1));
+    assert_eq!(fold::unary(UnaryOp::Sqrt, Type::F64, Type::F64, b64(4.0)), Some(b64(2.0)));
+    assert_eq!(fold::unary(UnaryOp::Sqrt, Type::F64, Type::F64, nan2), Some(nan2));
+    assert_eq!(fold::binary(BinaryOp::Fcopysign, Type::F64, inf, nan2), Some(b64(f64::NEG_INFINITY)));
+}

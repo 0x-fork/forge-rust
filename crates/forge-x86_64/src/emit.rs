@@ -575,6 +575,43 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
             }
         });
     }
+    // A comparison equal to the previous one of its block, with only
+    // flag-preserving instructions between that leave its operands alone
+    // (two selects on one condition: `cmp; cmov; cmp; cmov`).
+    for mb in lc.mblocks.iter() {
+        let mut cur: Option<MInst> = None;
+        for i in mb.start as usize..mb.end as usize {
+            if dead[i] {
+                continue;
+            }
+            let mut mi = lc.insts[i];
+            match mi {
+                MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::Test { .. } | MInst::TestImm { .. } => {
+                    if cur == Some(mi) {
+                        dead[i] = true;
+                        any = true;
+                    } else {
+                        cur = Some(mi);
+                    }
+                }
+                _ if !mi.keeps_flags() => cur = None,
+                _ => {
+                    if let Some(c) = cur {
+                        let (a, b) = match c {
+                            MInst::Cmp { rn, rm, .. } | MInst::Test { rn, rm, .. } => (rn, rm),
+                            MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } => (rn, rn),
+                            _ => unreachable!(),
+                        };
+                        let mut hit = false;
+                        mi.visit_operands(&infos, &mut |r, k| hit |= k != OperandKind::Use && (*r == a || *r == b));
+                        if hit {
+                            cur = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
     lc.call_infos = infos;
     if !any {
         return;

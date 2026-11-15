@@ -323,6 +323,21 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VecInsElem { size, rd, rn, rm, dst: lane, src: l2 });
             return;
         }
+        // Both lanes of an f64x2 from scalars: lane 0 is its scalar's
+        // register (no dup; the insert replaces the other lane).
+        if shape == VecShape::F64x2
+            && lane == 1
+            && let Some(d) = self.fusable(v, inst)
+            && let InstData::Splat { shape: VecShape::F64x2, arg } = *self.f.inst(d)
+            && self.scalar_const_bits(arg).is_none()
+            && self.ty(arg) == Type::F64
+        {
+            self.fuse(d);
+            let rn = self.reg(arg);
+            let rm = self.reg(x);
+            self.emit(MInst::VecInsElem { size, rd, rn, rm, dst: 1, src: 0 });
+            return;
+        }
         let rn = self.reg(v);
         if shape.is_float() {
             let rm = self.reg(x);
@@ -401,6 +416,26 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // zip1(x, y) + zip2(x, y) = [x0 + x1, y0 + y1]: pairwise add.
+        if op == Fadd && shape == VecShape::F64x2
+            && let (Some(d1), Some(d2)) = (self.fusable(a, inst), self.fusable(b, inst))
+            && d1 != d2
+            && let (InstData::Shuffle { args: [x, y], idx: i1 }, InstData::Shuffle { args: [x2, y2], idx: i2 }) = (*self.f.inst(d1), *self.f.inst(d2))
+            && self.f.resolve(x) == self.f.resolve(x2)
+            && self.f.resolve(y) == self.f.resolve(y2)
+            && self.f.resolve(x) != self.f.resolve(y)
+            && i1.iter().enumerate().all(|(k, &i)| i as usize == if k < 8 { k } else { 8 + k })
+            && i2.iter().enumerate().all(|(k, &i)| i as usize == if k < 8 { 8 + k } else { 16 + k })
+        {
+            self.fuse(d1);
+            self.fuse(d2);
+            let rn = self.reg(x);
+            let rm = self.reg(y);
+            self.consume(x2);
+            self.consume(y2);
+            self.emit(MInst::VecRRR { op: VecOp3::Faddp, size, rd, rn, rm });
+            return Ok(());
+        }
         // x * splat(s): fmul by element (one uop, no dup). Only a splat of
         // an f64: the lanes of any other splat (`splat.i32x4`, whose scalar
         // lives in a general register) are not the multiplier.
@@ -420,7 +455,7 @@ impl<'a> Lower<'a> {
                     _ => (self.reg(arg), 0),
                 };
                 let rn = self.reg(x);
-                self.emit(MInst::VecFmulElem { rd, rn, rm, lane });
+                self.emit(MInst::VecFmulElem { rd, rn, rm, lane, scalar: false });
                 return Ok(());
             }
         }

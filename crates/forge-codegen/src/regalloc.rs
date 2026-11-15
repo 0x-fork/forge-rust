@@ -1472,6 +1472,26 @@ impl RegAllocator {
         Ok(())
     }
 
+    /// `p` (at most `limit`), or the end of the outermost loop around it
+    /// that ends at or before `limit`.
+    #[inline]
+    fn after_loops(&self, p: u32, limit: u32) -> u32 {
+        let p = p.min(limit);
+        let Some(&b) = self.inst_block.get((p / 2) as usize) else { return p };
+        let mut q = p;
+        let mut h = self.loop_inner[b as usize];
+        while h != NONE {
+            let e = self.loop_end[h as usize] as usize + 1;
+            let end = self.block_start.get(e).copied().unwrap_or(u32::MAX);
+            if end > limit {
+                break;
+            }
+            q = q.max(end);
+            h = self.loop_parent[h as usize];
+        }
+        q
+    }
+
     /// Splits `id` at `pos` (rounded down to a gap); the part after the split
     /// lives on the stack until its next register use, from where it is
     /// re-queued for allocation.
@@ -1484,7 +1504,13 @@ impl RegAllocator {
         let p = {
             let it = &self.intervals[id as usize];
             match it.uses.iter().rev().filter(|&&u| u & 1 != 0).map(|&u| u >> 1).find(|&u| u < pe) {
-                Some(u) => ((u + 2) & !1).min(pe),
+                // Not inside a loop that ends before `pos`: the blocks of
+                // that loop after the use (its header, when the body is
+                // laid out first) would find the value in its slot, and
+                // every turn would reload it for the use (a loop-carried
+                // value would also go through the slot on every turn). The
+                // register is this interval's up to `pos` either way.
+                Some(u) => self.after_loops((u + 2) & !1, pe),
                 None => it.start(),
             }
         };
