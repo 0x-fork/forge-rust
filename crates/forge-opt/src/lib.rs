@@ -52,6 +52,7 @@ pub mod fsched;
 pub mod idiom;
 pub mod sroa;
 pub mod tagsplit;
+pub mod tailmerge;
 pub mod thread;
 pub mod unroll;
 pub mod util;
@@ -147,6 +148,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
+    Pass { name: "merge_tails", run: tailmerge::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
 ];
@@ -224,6 +226,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "fsched",
             "switch_branches",
             "merge_ends",
+            "merge_tails",
             "layout",
             "compact",
         ],
@@ -271,6 +274,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "fsched",
             "switch_branches",
             "merge_ends",
+            "merge_tails",
             "layout",
             "compact",
         ],

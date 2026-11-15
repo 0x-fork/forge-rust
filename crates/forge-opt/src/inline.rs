@@ -1254,7 +1254,7 @@ fn inline_call_ex(
 
 /// Remaps the inline (non-list) operands. Exhaustive on purpose: a new
 /// instruction kind must decide here how its operands are remapped.
-fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
+pub(crate) fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
     match d {
         InstData::Unary { arg, .. }
         | InstData::Splat { arg, .. }

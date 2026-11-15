@@ -6317,3 +6317,46 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
     assert_eq!(count(&t, "call @fill"), 2, "{t}");
     assert_not(&t, "call @tiny");
 }
+
+#[test]
+fn blocks_ending_the_same_way_share_their_tail() {
+    // Two arms that differ only in a constant: the common suffix moves to
+    // one block, the constant becomes its parameter.
+    let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(v1: i64):
+  v0 = stack_addr ss0
+  v2 = iconst.i64 3
+  v12 = icmp ult v1, v2
+  brif v12, block1, block2
+block1:
+  v3 = iconst.i64 7
+  v4 = iadd v1, v3
+  store v4, v0+8
+  v5 = imul v4, v4
+  store v5, v0+16
+  store v4, v0+24
+  jump block3(v5)
+block2:
+  v6 = iconst.i64 9
+  v7 = iadd v1, v6
+  store v7, v0+8
+  v8 = imul v7, v7
+  store v8, v0+16
+  store v7, v0+24
+  jump block3(v8)
+block3(v9: i64):
+  v10 = load.i64 v0+8
+  v11 = iadd v9, v10
+  return v11
+}
+"#;
+    let m = passes(src, &["merge_tails"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "imul"), 1, "{t}");
+    assert_eq!(count(&t, "store"), 3, "{t}");
+    assert_has(&t, "iconst.i64 7");
+    assert_has(&t, "iconst.i64 9");
+    check_runs(src, &m, &[("f", vec![Val::i64(1)]), ("f", vec![Val::i64(5)])]);
+}
