@@ -645,7 +645,33 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
     if cands.len() < 2 {
         return;
     }
-    cands.sort_unstable_by_key(|c| (c.0, c.2));
+    // A block that falls through into its target (the next block emitted)
+    // is the one kept: on that path the moves then cost no branch, where
+    // forwarding it to a copy elsewhere would add two.
+    let falls: smallvec::SmallVec<[bool; 16]> = {
+        let seq = &lc.emit_seq;
+        let mut pos = vec![NONE; n];
+        for (p, &li) in seq.iter().enumerate() {
+            pos[lc.mblocks[li as usize].id as usize] = p as u32;
+        }
+        cands
+            .iter()
+            .map(|c| {
+                let p = pos[c.3 as usize] as usize;
+                if p >= seq.len() {
+                    return false;
+                }
+                seq[p + 1..]
+                    .iter()
+                    .map(|&li| lc.mblocks[li as usize].id)
+                    .find(|&id| ec.forward[id as usize] == id)
+                    .is_some_and(|id| id == c.0)
+            })
+            .collect()
+    };
+    let mut idx: smallvec::SmallVec<[u32; 16]> = (0..cands.len() as u32).collect();
+    idx.sort_unstable_by_key(|&i| (cands[i as usize].0, cands[i as usize].2, !falls[i as usize], i));
+    let cands: smallvec::SmallVec<[(u32, u32, u32, u32); 16]> = idx.iter().map(|&i| cands[i as usize]).collect();
     let same = |a: &(u32, u32, u32, u32), b: &(u32, u32, u32, u32)| {
         a.0 == b.0
             && a.2 == b.2
