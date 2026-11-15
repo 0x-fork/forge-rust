@@ -277,6 +277,17 @@ log=$($FORGE install --path . --root $T/inst2 2>&1)
 case "$log" in *Compiling*|*"Updating crates.io"*) echo "FAIL  forge install after a build compiled or resolved again: $log"; fails=$((fails + 1)) ;; *) echo "ok    forge install after a build: no compilation, no index update" ;; esac
 check "forge install: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$($T/inst2/bin/realworld | md5)"
 
+# Release executables are linked as whole programs by default (the
+# libraries carry their Forge IR, also when they come from the store);
+# FORGE_LTO=0 turns that off.
+if [ "$(uname -s)" = Darwin ]; then
+  check "release build: the libraries carry Forge IR" yes "$(find target -name 'libregex-*.forge-lto' | grep -q . && echo yes)"
+  log=$(FORGE_LTO=0 CARGO_TARGET_DIR=$T/nolto $FORGE build --release 2>&1)
+  check "FORGE_LTO=0: no Forge IR" "" "$(find $T/nolto -name '*.forge-lto' | head -1)"
+  check "FORGE_LTO=0: same output" "$($T/ref2/release/realworld | md5)" "$($T/nolto/release/realworld | md5)"
+  check "the whole program is the smaller binary" yes "$([ "$(wc -c < target/release/realworld)" -lt "$(wc -c < $T/nolto/release/realworld)" ] && echo yes)"
+fi
+
 # A profile that asks for LTO: Forge's whole-program mode (FORGE_LTO=1), the
 # libraries carry their Forge IR.
 printf '\n[profile.lto]\ninherits = "release"\nlto = true\n' >> Cargo.toml

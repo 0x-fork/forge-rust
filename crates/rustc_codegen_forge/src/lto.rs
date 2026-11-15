@@ -54,7 +54,9 @@ pub(crate) fn enabled() -> bool {
 /// does not ask for LTO: the mode is on for executables, not for test
 /// harnesses (a package can have dozens, each one the whole program
 /// again), and an executable that cannot use it is built without a word.
-fn auto() -> bool {
+/// Only for Darwin targets, where the mode is measured and tested with
+/// every change; elsewhere `FORGE_LTO=1` asks for it.
+pub(crate) fn auto() -> bool {
     std::env::var("FORGE_LTO").is_ok_and(|v| v == "auto")
 }
 
@@ -75,6 +77,9 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         }
     }
     if !enabled() || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || tcx.sess.opts.incremental.is_some() {
+        return Role::None;
+    }
+    if auto() && !tcx.sess.target.is_like_darwin {
         return Role::None;
     }
     if types == [CrateType::Rlib] {

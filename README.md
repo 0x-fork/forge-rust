@@ -79,9 +79,9 @@ The sysroot crates are compiled at -O2: Forge's -O3 made them larger still
 (binaries +5-6%) and no faster.
 **Whole-program mode** (Forge's fat LTO) is what `forge` does for the
 executables of a release profile (`release`, `bench`, and the profiles that
-inherit from them); `FORGE_LTO=0`, or `lto = false` in the profile, turns
-it off, and `FORGE_LTO=1` turns it on anywhere (plain `cargo` with the
-plugin, a profile with `lto` set). Each library writes its crate module
+inherit from them) on Darwin targets; `FORGE_LTO=0`, or `lto = false` in
+the profile, turns it off, and `FORGE_LTO=1` turns it on anywhere (plain
+`cargo` with the plugin, a profile with `lto` set, other targets). Each library writes its crate module
 next to its rlib (`lib<name>.forge-lto`, text IR) between the optimizer's
 two phases: inlined into, through the early pipeline, its unreferenced
 local functions gone. The executable links all of them into its own

@@ -388,7 +388,20 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
             let paths: Vec<_> = paths.iter().filter(|p| only.as_ref().is_none_or(|o| o.iter().any(|w| p.to_string_lossy().contains(w.as_str())))).cloned().collect();
-            let loaded = crate::lto::take_or_read(&paths)?;
+            // A module this plugin cannot read (written by another version,
+            // into a target directory cargo considers up to date): when the
+            // mode was not asked for by name, the executable is linked the
+            // usual way, from the objects the rlibs always carry.
+            let loaded = match crate::lto::take_or_read(&paths) {
+                Ok(loaded) => loaded,
+                Err(e) if crate::lto::auto() => {
+                    if crate::env_flag("FORGE_TIME") {
+                        eprintln!("[forge] {name}: no whole-program step: {e}");
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             let t1 = t0.elapsed();
             let mut private: std::collections::HashSet<String> = module.lto_private.drain(..).collect();
             let mut asm_syms: std::collections::HashSet<String> = module.asm_syms.iter().cloned().collect();
