@@ -342,7 +342,7 @@ pub fn tracked_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<Str
     // The front-end's own settings (FORGE_THREADS reaches the key as the
     // flag it becomes).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE"];
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE"];
     vars.filter(|(k, _)| (EXACT.contains(&k.as_str()) || PREFIX.iter().any(|p| k.starts_with(p))) && !NOT.contains(&k.as_str())).collect()
 }
 
@@ -941,9 +941,123 @@ fn is_sysroot_crate(args: &[String]) -> bool {
     args.windows(2).any(|w| w[0] == "-Z" && w[1] == "force-unstable-if-unmarked") || args.iter().any(|a| a == "-Zforce-unstable-if-unmarked")
 }
 
+/// Is standard input the null device (nothing to read)?
+fn stdin_is_null() -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    match (fs::metadata("/dev/fd/0"), fs::metadata("/dev/null")) {
+        (Ok(a), Ok(b)) => a.file_type().is_char_device() && a.rdev() == b.rdev(),
+        _ => false,
+    }
+}
+
+/// The key of a question to rustc ([`probe`]), or `None` if `args` is not
+/// one whose answer only depends on what the key holds.
+fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = (String, String)>) -> Option<String> {
+    let version = args.len() == 1 && args[0] == "-vV";
+    // `rustc - --crate-name ___ --print=file-names --print=cfg ...
+    // [--target T] [RUSTFLAGS]`: the crate is the (empty) standard input.
+    let mut target_info = args.first().is_some_and(|a| a == "-") && args.iter().any(|a| a.starts_with("--print"));
+    let mut i = 1;
+    while target_info && i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        let two = matches!(a, "--crate-name" | "--crate-type" | "--target" | "--cfg" | "--check-cfg" | "-C" | "-Z" | "--print");
+        let one = ["--print=", "--crate-type=", "--target=", "--cfg=", "--check-cfg=", "-C", "-Z", "-W", "-A"].iter().any(|p| a.starts_with(p));
+        if two && i < args.len() {
+            i += 1;
+        } else if !one {
+            target_info = false;
+        }
+    }
+    // `-C target-cpu=native` asks about this machine, and the answers may
+    // be on a disk that several machines share.
+    if !(version || target_info) || args.iter().any(|a| a.contains("native")) {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.field("forge-probe-v1");
+    h.field(&ctx.rustc_id);
+    h.field(rustc);
+    h.field(fs::metadata(rustc).ok().map(|md| stamp(&md)).unwrap_or_default());
+    for a in args {
+        h.field(a);
+        // A target specification, a codegen backend: files named by an
+        // argument are part of the question.
+        for file in mentioned_files(a) {
+            h.field(file_stamp(&file));
+        }
+    }
+    // What rustc itself reads from the environment (`RUSTC_BOOTSTRAP`,
+    // ...). Target specifications found through `RUST_TARGET_PATH` are
+    // files no argument names.
+    let env: BTreeMap<String, String> = env.filter(|(k, _)| k.starts_with("RUST")).collect();
+    if env.contains_key("RUST_TARGET_PATH") {
+        return None;
+    }
+    for (k, v) in &env {
+        h.field(k);
+        h.field(v);
+    }
+    Some(h.hex())
+}
+
+/// In a new target directory, before it compiles anything, cargo asks
+/// rustc four questions, one after the other: its version (`-vV`, twice)
+/// and what the host and the target are like (`--print=cfg` and others):
+/// 80 ms of rustc start-ups at the head of every cold build. The answers
+/// only depend on the compiler, the arguments and a few environment
+/// variables: they are kept next to the front-end's own copy of
+/// `rustc -vV` (`$FORGE_HOME/cache`, not the store: they are facts about
+/// the toolchain, not build products), and given from there.
+/// `FORGE_NO_PROBE_CACHE=1` asks rustc every time.
+/// Returns the exit code if this was such a question.
+fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
+    if std::env::var_os("FORGE_NO_PROBE_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    let key = probe_key(ctx, rustc, args, std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))))?;
+    // The crate of a `--print` question is standard input: only the empty
+    // one is known.
+    if args[0] == "-" && !stdin_is_null() {
+        return None;
+    }
+    let dir = store::forge_home().join("cache");
+    let file = dir.join(format!("probe-{}", &key[..32]));
+    // The answer: the length of standard output on the first line, then
+    // standard output, then standard error.
+    let split = |data: &[u8]| -> Option<(usize, usize)> {
+        let nl = data.iter().position(|&b| b == b'\n')?;
+        let n: usize = std::str::from_utf8(&data[..nl]).ok()?.parse().ok()?;
+        (nl + 1 + n <= data.len()).then_some((nl + 1, nl + 1 + n))
+    };
+    if let Ok(data) = fs::read(&file) {
+        if let Some((start, end)) = split(&data) {
+            let _ = io::stdout().write_all(&data[start..end]);
+            let _ = io::stderr().write_all(&data[end..]);
+            return Some(0);
+        }
+    }
+    let out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
+    if out.status.success() {
+        let mut data = format!("{}\n", out.stdout.len()).into_bytes();
+        data.extend_from_slice(&out.stdout);
+        data.extend_from_slice(&out.stderr);
+        let tmp = dir.join(format!("probe-{}.tmp{}", &key[..32], std::process::id()));
+        if fs::create_dir_all(&dir).is_ok() && fs::write(&tmp, data).is_ok() {
+            let _ = fs::rename(&tmp, &file);
+        }
+    }
+    let _ = io::stdout().write_all(&out.stdout);
+    let _ = io::stderr().write_all(&out.stderr);
+    Some(out.status.code().unwrap_or(1))
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some((rustc, rargs)) = args.split_first() else { return 2 };
     let Some(ctx) = Ctx::from_env() else { return exec_plain(rustc, rargs, &[], None) };
+    if let Some(code) = probe(&ctx, rustc, rargs) {
+        return code;
+    }
     let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[], None) };
 
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
@@ -1191,6 +1305,40 @@ mod tests {
         fs::create_dir_all(out.parent().unwrap().join("run")).unwrap();
         fs::write(out.parent().unwrap().join("run/stdout"), "cargo:rustc-env=SECRET=1\n").unwrap();
         differs("what the build script told cargo", f.key_of(&base));
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn probes_are_cargos_questions_and_nothing_else() {
+        let f = Fixture::new("probe");
+        let key = |cmdline: &str, env: &[(&str, &str)]| {
+            probe_key(&f.ctx, "/toolchain/bin/rustc", &args(cmdline), env.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+        };
+        let info = "- --crate-name ___ --print=file-names --target aarch64-apple-darwin --crate-type bin --crate-type rlib \
+                    --print=sysroot --print=split-debuginfo --print=crate-name --print=cfg -Wwarnings";
+        let version = key("-vV", &[]).expect("the version is a probe");
+        let host = key(&info.replace(" --target aarch64-apple-darwin", ""), &[]).expect("the host's cfg is a probe");
+        let target = key(info, &[]).expect("the target's cfg is a probe");
+        assert!(version != host && host != target);
+        // Flags from RUSTFLAGS are part of the question; so is what rustc
+        // reads from the environment, and nothing else of it.
+        assert_ne!(key(&format!("{info} -C target-feature=+neon"), &[]).unwrap(), target);
+        assert_ne!(key(info, &[("RUSTC_BOOTSTRAP", "1")]).unwrap(), target);
+        assert_eq!(key(info, &[("HOME", "/somewhere"), ("CARGO_PKG_NAME", "x")]).unwrap(), target);
+        // Another compiler has other answers.
+        let mut other = f.ctx.clone();
+        other.rustc_id = "rustc 2.0".into();
+        assert_ne!(probe_key(&other, "/toolchain/bin/rustc", &args(info), std::iter::empty()).unwrap(), target);
+        assert_ne!(probe_key(&f.ctx, "/other/bin/rustc", &args(info), std::iter::empty()).unwrap(), target);
+        // Not probes: a compilation, a question about a source file, an
+        // option this does not know, this machine's CPU.
+        assert!(key(&f.cmdline(), &[]).is_none());
+        assert!(key("src/lib.rs --crate-name foo --print=file-names", &[]).is_none());
+        assert!(key("--version", &[]).is_none());
+        assert!(key("-vV --sysroot /x", &[]).is_none());
+        assert!(key(&format!("{info} --sysroot /x"), &[]).is_none());
+        assert!(key(&format!("{info} -C target-cpu=native"), &[]).is_none());
+        assert!(key(info, &[("RUST_TARGET_PATH", "/specs")]).is_none());
         let _ = fs::remove_dir_all(&f.dir);
     }
 
