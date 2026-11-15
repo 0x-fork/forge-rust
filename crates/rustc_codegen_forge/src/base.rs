@@ -598,6 +598,9 @@ fn set_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, span: Span) {
     let n = fx.bcx.func.insts.len();
     let cur = fx.cur_loc;
     fx.bcx.func.locs.resize(n, cur);
+    // A statement from a macro expansion is at the macro's use (what
+    // `#[collapse_debuginfo]` asks for, as with the LLVM backend).
+    let span = if span.is_dummy() { span } else { rustc_span::hygiene::walk_chain_collapsed(span, fx.mir.span) };
     fx.cur_loc = match debug_loc(fx.mcx, span) {
         Some((file, line)) => forge_ir::pack_loc(file, line),
         None => 0,

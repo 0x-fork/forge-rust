@@ -366,8 +366,12 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                 // Code moved after emission: back in address order.
                 let end = ec.code.len() as u32;
                 lines.retain(|l| l.0 < end);
-                lines.sort_unstable();
+                // Of a block's row and a call's at the same place, the
+                // call's (pushed last) stays.
+                lines.sort_by_key(|l| l.0);
+                lines.reverse();
                 lines.dedup_by_key(|l| l.0);
+                lines.reverse();
             }
             return Ok(CompiledFunction {
                 lines,
@@ -1576,6 +1580,14 @@ fn emit_body(
         }
         label_off[mb.id as usize] = em.code.len() as u32;
         em.bound[mb.id as usize] = em.code.len() as u32;
+        // A line-table row where the block starts (the entry block keeps
+        // the function's line up to its first call: the prologue).
+        if let Some(&loc) = lc.block_locs.get(mb.id as usize)
+            && loc != 0
+            && !em.code.is_empty()
+        {
+            em.lines.push((em.code.len() as u32, loc));
+        }
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         em.copies = [NO_COPY; 64];
         if !(pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id)) {
