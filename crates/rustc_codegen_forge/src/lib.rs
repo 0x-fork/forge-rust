@@ -15,7 +15,7 @@
 //! * `FORGE_NO_ALLOC_REDIRECT=1`   an executable calls the `__rust_alloc` shim, not `__rdl_alloc`
 //! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple targets)
 //! * `FORGE_EXPORT_RUST_SYMBOLS=1`  Mach-O executables keep exporting mangled Rust names
-//! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels
+//! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels and the aliases of folded functions
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -166,7 +166,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         outputs: &OutputFilenames,
     ) {
         hide_rust_symbols_of_executable(sess, &mut crate_info);
-        let strip_list = strip_except_table_labels(sess, &mut crate_info, outputs);
+        let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
         rustc_codegen_ssa::back::link::link_binary(
             sess,
             &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
@@ -182,17 +182,26 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 }
 
-/// The LLVM-built objects (std's) name every LSDA with a local
-/// `GCC_except_tableN` label, and ld copies each into the executable's
-/// symbol table: about 36 bytes of `__LINKEDIT` per table, naming no code
-/// (backtraces only use function names). The linker is given a strip list
-/// for them (`-non_global_symbols_strip_list`, wildcard patterns). Forge's
-/// own tables are linker-private already. Executables on Mach-O only, and
-/// not when the user passes strip options; `FORGE_KEEP_LOCAL_LABELS=1`
-/// keeps them. Returns the list file, to remove after the link.
-fn strip_except_table_labels(
+/// Symbols the symbol table of an executable does not need; the linker is
+/// given a strip list for them (`-non_global_symbols_strip_list`, names
+/// and wildcard patterns):
+///
+/// * The LLVM-built objects (std's) name every LSDA with a local
+///   `GCC_except_tableN` label, and ld copies each into the executable's
+///   symbol table: about 36 bytes of `__LINKEDIT` per table, naming no
+///   code (backtraces only use function names). Forge's own tables are
+///   linker-private already.
+/// * A function folded into an identical one keeps its name as an alias
+///   when other objects can reference it: a second name for one address,
+///   about 120 bytes each ([`folded_aliases`]).
+///
+/// Executables on Mach-O only, and not when the user passes strip options;
+/// `FORGE_KEEP_LOCAL_LABELS=1` keeps them. Returns the list file, to
+/// remove after the link.
+fn strip_local_labels(
     sess: &Session,
     crate_info: &mut CrateInfo,
+    compiled_modules: &CompiledModules,
     outputs: &OutputFilenames,
 ) -> Option<std::path::PathBuf> {
     use rustc_structures::{CrateType, NativeLibKind};
@@ -205,8 +214,13 @@ fn strip_except_table_labels(
         return None;
     }
     let path = outputs.with_extension("forge-strip-list");
+    let mut list = b"GCC_except_table*\n".to_vec();
+    for name in folded_aliases(crate_info, compiled_modules) {
+        list.extend_from_slice(&name);
+        list.push(b'\n');
+    }
     // `-Wl,` splits at commas.
-    if path.to_str().is_none_or(|p| p.contains(',')) || std::fs::write(&path, "GCC_except_table*\n").is_err() {
+    if path.to_str().is_none_or(|p| p.contains(',')) || std::fs::write(&path, list).is_err() {
         return None;
     }
     for arg in ["-non_global_symbols_strip_list", path.to_str().unwrap()] {
@@ -219,6 +233,70 @@ fn strip_except_table_labels(
         });
     }
     Some(path)
+}
+
+/// The names identical code folding left as aliases in the objects of this
+/// link (the crate's own and its dependencies', std's included: LLVM
+/// merges functions too): text symbols other objects can reference, at the
+/// address of an earlier symbol of their object. Reading the symbol tables
+/// takes 1 to 2 ms (`FORGE_TIME=1` prints it). A backtrace names that address once whichever
+/// name the table has. A name that is also a local function of some object
+/// (a private copy of the same item) is kept: the list goes by name.
+fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) -> Vec<Vec<u8>> {
+    use object::read::archive::ArchiveFile;
+    use object::{Object as _, ObjectSymbol as _, SymbolKind};
+    use rustc_data_structures::fx::FxHashSet as Set;
+    fn scan(data: &[u8], aliases: &mut Vec<Vec<u8>>, locals: &mut Set<Vec<u8>>) {
+        let Ok(file) = object::File::parse(data) else { return };
+        let mut seen: Set<(Option<object::SectionIndex>, u64)> = Set::default();
+        for s in file.symbols() {
+            if !s.is_definition() || s.kind() != SymbolKind::Text {
+                continue;
+            }
+            let Ok(name) = s.name_bytes() else { continue };
+            // Linker-private and assembler-local names are not in the
+            // linked table: they keep no address named.
+            if name.is_empty() || name[0] == b'l' || name[0] == b'L' {
+                continue;
+            }
+            let first = seen.insert((s.section_index(), s.address()));
+            if s.is_local() {
+                locals.insert(name.to_vec());
+            } else if !first && !name.iter().any(|c| b"*?[\\\n".contains(c)) {
+                aliases.push(name.to_vec());
+            }
+        }
+    }
+    let map = |p: &std::path::Path| {
+        let file = std::fs::File::open(p).ok()?;
+        // The file is an input of this link: nothing writes to it now.
+        unsafe { rustc_data_structures::memmap::Mmap::map(file) }.ok()
+    };
+    let start = std::time::Instant::now();
+    let mut aliases = Vec::new();
+    let mut locals = Set::default();
+    for m in &compiled_modules.modules {
+        if let Some(data) = m.object.as_deref().and_then(map) {
+            scan(&data, &mut aliases, &mut locals);
+        }
+    }
+    for &cnum in &crate_info.used_crates {
+        let Some(rlib) = crate_info.used_crate_source.get(&cnum).and_then(|s| s.rlib.as_ref()) else { continue };
+        let Some(data) = map(rlib) else { continue };
+        let Ok(archive) = ArchiveFile::parse(&*data) else { continue };
+        for member in archive.members().flatten() {
+            if member.name().ends_with(b".o")
+                && let Ok(obj) = member.data(&*data)
+            {
+                scan(obj, &mut aliases, &mut locals);
+            }
+        }
+    }
+    aliases.retain(|n| !locals.contains(n));
+    if env_flag("FORGE_TIME") {
+        eprintln!("forge: {} folded aliases found in {:?}", aliases.len(), start.elapsed());
+    }
+    aliases
 }
 
 /// A Mach-O executable exports every external symbol it defines: each
