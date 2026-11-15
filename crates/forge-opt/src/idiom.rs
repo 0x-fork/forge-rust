@@ -472,7 +472,10 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
             }
         }
         let data = f.switches[table.index()].clone();
-        if data.cases.len() < 4 {
+        // (A switch of fewer cases is a compare tree in the backend, as
+        // good as branches, unless it tests a three-way comparison: its
+        // branches then compare the operands.)
+        if data.cases.len() < 4 && crate::instcombine::ord3(f, arg, 0).is_none() {
             continue;
         }
         let ty = f.value_type(arg);
@@ -497,7 +500,14 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
         let ins_pos = |f: &Function, blk: Block| f.block_insts(blk).len() - usize::from(blk == b);
         for (k, &(lo, hi, dest)) in clusters.iter().enumerate() {
             let mut new: Vec<Inst> = Vec::new();
-            let cond = if lo == hi {
+            // A test of a three-way comparison (`match a.cmp(&b)`) is a
+            // compare of its operands; no `instcombine` runs after this.
+            let ord = crate::instcombine::ord_test(f, arg, |v| (lo as u128..=hi as u128).contains(&v));
+            let cond = if let Some(Err(cmp)) = ord {
+                let (qi, qv) = make1(f, cmp, Type::I8);
+                new.push(qi);
+                qv
+            } else if lo == hi {
                 let (ci, cv) = make_const(f, ty, lo as u128).unwrap();
                 new.push(ci);
                 let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [arg, cv] }, Type::I8);

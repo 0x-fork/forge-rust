@@ -1478,8 +1478,14 @@ fn const128(f: &Function, v: Value, depth: u32) -> Option<u128> {
 /// `icmp cc t, k` for a three-way comparison `t` (see [`ord3`]): a
 /// constant, or the compare of its operands.
 fn ord_cmp(f: &Function, t: Value, cc: IntCC, k: u128, ty: Type) -> Option<Result<bool, InstData>> {
+    ord_test(f, t, |v| fold::icmp(cc, ty, v, k))
+}
+
+/// A test `p` of the value of a three-way comparison `t` (see [`ord3`]):
+/// a constant, or the compare of its operands.
+pub(crate) fn ord_test(f: &Function, t: Value, p: impl Fn(u128) -> bool) -> Option<Result<bool, InstData>> {
     let (x, y, signed, vals) = ord3(f, t, 0)?;
-    let r = vals.map(|v| fold::icmp(cc, ty, v, k));
+    let r = vals.map(p);
     let s = signed;
     let new_cc = match r {
         [a, b, d] if a == b && b == d => return Some(Ok(a)),

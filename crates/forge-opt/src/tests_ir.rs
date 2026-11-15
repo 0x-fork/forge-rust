@@ -875,6 +875,37 @@ block3:
     check_runs(src, &m, &[("f", vec![Val::i64(41)])]);
 }
 
+/// `match a.cmp(&b)` left as a switch of fewer than four cases: its
+/// branches compare `a` and `b`, not the three-way value.
+#[test]
+fn switch_on_a_three_way_comparison_compares_the_operands() {
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp ugt v0, v1
+  v3 = icmp ult v0, v1
+  v4 = isub v2, v3
+  switch v4, block3 [1: block1, 255: block2]
+block1:
+  v5 = iconst.i64 10
+  return v5
+block2:
+  v6 = iconst.i64 20
+  return v6
+block3:
+  v7 = iconst.i64 30
+  return v7
+}
+"#;
+    let m = passes(src, &["switch_branches", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "switch");
+    assert_not(&t, "isub");
+    assert_has(&t, "icmp ugt v0, v1");
+    assert_has(&t, "icmp ult v0, v1");
+    check_runs(src, &m, &[("f", vec![Val::i64(3), Val::i64(2)]), ("f", vec![Val::i64(2), Val::i64(3)]), ("f", vec![Val::i64(2), Val::i64(2)])]);
+}
+
 #[test]
 fn dce_removes_dead_loop_carried_values() {
     let src = r#"
