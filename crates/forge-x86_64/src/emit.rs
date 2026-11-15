@@ -52,13 +52,27 @@ struct Fixup {
     /// Offset of the rel32 field.
     at: u32,
     label: u32,
+    /// Target offset when `label` is NONE (the shared epilogue).
+    target: u32,
     /// Jump-table entry: `target - base`; branches use `target - (at + 4)`.
     jt_base: u32,
     /// Ordinal of the branch among the function's branches to labels
-    /// (NONE: a jump-table entry, or a backward branch).
+    /// (NONE: a jump-table entry, a backward branch, a jump to the
+    /// epilogue).
     ord: u32,
-    /// The field is a rel8: `target - (at + 1)`.
-    short: bool,
+    kind: FixKind,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FixKind {
+    /// A rel32 that stays one (a jump-table entry).
+    Rel32,
+    /// `E9 rel32`: becomes `EB rel8` when the target is near.
+    Jmp32,
+    /// `0F 8x rel32`: becomes `7x rel8` when the target is near.
+    Jcc32,
+    /// A rel8: `target - (at + 1)`.
+    Rel8,
 }
 
 /// Per-thread emission scratch.
@@ -81,8 +95,15 @@ pub struct EmitCtx {
     live_blocks: Vec<usize>,
     pool: Vec<u128>,
     pool_fix: Vec<(u32, u32)>,
-    /// Per branch ordinal: the forward branch reaches its target with a
-    /// rel8 (found by a first emission with rel32 everywhere).
+    /// Branch relaxation scratch: `(start, end, target, fixup)` of every
+    /// rel32 branch, which of them become short, the ends of those and
+    /// the bytes removed up to each.
+    rx_cands: Vec<(u32, u32, u32, u32)>,
+    rx_short: Vec<bool>,
+    rx_ends: Vec<u32>,
+    rx_cum: Vec<u32>,
+    /// `FORGE_RELAX_VERIFY`: per branch ordinal, the forward branch is
+    /// short (the function is emitted again that way and compared).
     short_br: Vec<bool>,
 }
 
@@ -120,7 +141,8 @@ struct Emitter<'a> {
     /// (offset of the call, its length, landing pad label, catch) per
     /// unwind edge.
     call_sites: Vec<(u32, u32, u32, bool)>,
-    /// Forward branches to emit with a rel8, by ordinal (empty: none).
+    /// Forward branches to emit with a rel8, by ordinal (empty: none;
+    /// only for `FORGE_RELAX_VERIFY`).
     short_br: &'a [bool],
     /// Ordinal of the next branch to a label.
     br_ord: u32,
@@ -135,10 +157,10 @@ struct Emitter<'a> {
     dead_end: u32,
 }
 
-/// A return after the first one jumps to the first epilogue when that
-/// saves at least this many bytes. Shorter epilogues are repeated at every
-/// return (a jump saves little, and costs a taken branch).
-const SHARED_EPILOGUE_SAVES: u32 = 4;
+/// Shortest epilogue (bytes, `ret` included) kept in one copy: the returns
+/// after the first jump to it (2 or 5 bytes). Shorter ones are repeated at
+/// every return (a jump saves little, and costs a taken branch).
+const SHARED_EPILOGUE_MIN: u32 = 8;
 
 type R<T> = Result<T, CodegenError>;
 
@@ -236,11 +258,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     })
 }
 
-/// Emits the function and resolves its branches. Branch relaxation: the
-/// code is emitted with a rel32 in every forward branch; when some of them
-/// reach their target with a rel8, it is emitted again with those short
-/// (code only shrinks, so they still reach; if one does not, or the
-/// branches do not line up, a last emission has them all long again).
+/// Emits the function, relaxes its branches and resolves them.
 fn emit_relaxed(
     lc: &LowerCtx,
     ec: &mut EmitCtx,
@@ -249,83 +267,229 @@ fn emit_relaxed(
     short_br: &mut Vec<bool>,
     darwin: bool,
 ) -> R<(u32, Vec<(u32, u32, u32, bool)>)> {
-    let mut pass = 0;
-    loop {
-        ec.code.clear();
-        ec.fixups.clear();
-        ec.relocs.clear();
-        ec.pool.clear();
-        ec.pool_fix.clear();
-        ec.label_off.clear();
-        ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
-        let mut em = Emitter {
-            insts: &lc.insts,
-            infos: &lc.call_infos,
-            remat_def: &ec.remat_def,
-            code: &mut ec.code,
-            fixups: &mut ec.fixups,
-            relocs: &mut ec.relocs,
-            pool: &mut ec.pool,
-            pool_fix: &mut ec.pool_fix,
-            frame,
-            slot_off,
-            bound: vec![NONE; lc.num_mblock_ids as usize],
-            scratch_busy: false,
-            xscratch_busy: false,
-            rsp_bias: 0,
-            num_insts: 0,
-            darwin,
-            last_call: (NONE, 0),
-            call_sites: Vec::new(),
-            short_br: &short_br[..],
-            br_ord: 0,
-            trap_at: NONE,
-            epilogue_at: NONE,
-            epilogue_len: 0,
-            dead_end: NONE,
-        };
-        emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks)?;
-        let num_insts = em.num_insts;
-        let call_sites = std::mem::take(&mut em.call_sites);
-        let num_branches = em.br_ord as usize;
-        if pass == 0 {
-            short_br.resize(num_branches, false);
-        }
-        let mut fits = pass != 1 || num_branches == short_br.len();
-        let mut shorter = false;
+    let (num_insts, mut call_sites, num_branches) = emit_once(lc, ec, frame, slot_off, &[], darwin)?;
+    if !relax_env().0 {
+        relax(ec, &mut call_sites);
+    }
+    resolve(ec)?;
+    if relax_env().1 {
+        // The same function emitted with the same branches short must be
+        // the same bytes.
+        let code = ec.code.clone();
+        let labels = ec.label_off.clone();
+        let relocs: Vec<u32> = ec.relocs.iter().map(|r| r.offset).collect();
+        short_br.clear();
+        short_br.resize(num_branches as usize, false);
         for fx in ec.fixups.iter() {
-            let target = ec.label_off[ec.forward[fx.label as usize] as usize];
-            if target == NONE {
-                return err(format!("unbound label {}", fx.label));
-            }
-            let at = fx.at as usize;
-            if fx.short {
-                let v = target as i64 - (at as i64 + 1);
-                fits &= (0..=127).contains(&v);
-                ec.code[at] = v as u8;
-                continue;
-            }
-            let v = if fx.jt_base != NONE { target as i64 - fx.jt_base as i64 } else { target as i64 - (at as i64 + 4) };
-            ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
-            if pass == 0 && fx.ord != NONE && (0..=127).contains(&v) {
+            if fx.ord != NONE && fx.kind == FixKind::Rel8 {
                 short_br[fx.ord as usize] = true;
-                shorter = true;
             }
         }
-        match pass {
-            0 if shorter && !relax_disabled() => pass = 1,
-            1 if !fits => {
-                short_br.clear();
-                pass = 2;
-            }
-            _ => return Ok((num_insts, call_sites)),
+        let again = emit_once(lc, ec, frame, slot_off, short_br, darwin)?;
+        resolve(ec)?;
+        let same = code == ec.code
+            && labels == ec.label_off
+            && relocs.iter().copied().eq(ec.relocs.iter().map(|r| r.offset))
+            && call_sites == again.1
+            && again.2 == num_branches;
+        if !same {
+            return err(format!(
+                "branch relaxation: compacted code ({} bytes) differs from the code emitted short ({} bytes)",
+                code.len(),
+                ec.code.len()
+            ));
         }
     }
+    Ok((num_insts, call_sites))
 }
 
-fn relax_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FORGE_NO_RELAX").is_some())
+/// (`FORGE_NO_RELAX`, `FORGE_RELAX_VERIFY`).
+fn relax_env() -> (bool, bool) {
+    static ENV: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| (std::env::var_os("FORGE_NO_RELAX").is_some(), std::env::var_os("FORGE_RELAX_VERIFY").is_some()))
+}
+
+/// One emission of the body: `(instructions, call sites, branches to labels)`.
+fn emit_once(
+    lc: &LowerCtx,
+    ec: &mut EmitCtx,
+    frame: &Frame,
+    slot_off: &[u32],
+    short_br: &[bool],
+    darwin: bool,
+) -> R<(u32, Vec<(u32, u32, u32, bool)>, u32)> {
+    ec.code.clear();
+    ec.fixups.clear();
+    ec.relocs.clear();
+    ec.pool.clear();
+    ec.pool_fix.clear();
+    ec.label_off.clear();
+    ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
+    let mut em = Emitter {
+        insts: &lc.insts,
+        infos: &lc.call_infos,
+        remat_def: &ec.remat_def,
+        code: &mut ec.code,
+        fixups: &mut ec.fixups,
+        relocs: &mut ec.relocs,
+        pool: &mut ec.pool,
+        pool_fix: &mut ec.pool_fix,
+        frame,
+        slot_off,
+        bound: vec![NONE; lc.num_mblock_ids as usize],
+        scratch_busy: false,
+        xscratch_busy: false,
+        rsp_bias: 0,
+        num_insts: 0,
+        darwin,
+        last_call: (NONE, 0),
+        call_sites: Vec::new(),
+        short_br,
+        br_ord: 0,
+        trap_at: NONE,
+        epilogue_at: NONE,
+        epilogue_len: 0,
+        dead_end: NONE,
+    };
+    emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks)?;
+    Ok((em.num_insts, std::mem::take(&mut em.call_sites), em.br_ord))
+}
+
+/// Branch relaxation. Every jump to a label or to the epilogue was emitted
+/// with a rel32 unless it was a backward one within rel8 reach. Those whose
+/// target is within rel8 reach once the others are short become short (to a
+/// fixed point: shortening only brings targets closer), and the code is
+/// compacted: every recorded offset moves down by the bytes removed before
+/// it. (Jumps inside one instruction's code never span a branch.)
+fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
+    let cands = &mut ec.rx_cands;
+    cands.clear();
+    for (k, fx) in ec.fixups.iter().enumerate() {
+        let start = match fx.kind {
+            FixKind::Jmp32 => fx.at - 1,
+            FixKind::Jcc32 => fx.at - 2,
+            _ => continue,
+        };
+        let target = if fx.label != NONE { ec.label_off[ec.forward[fx.label as usize] as usize] } else { fx.target };
+        if target != NONE {
+            cands.push((start, fx.at + 4, target, k as u32));
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+    let (short, ends, cum) = (&mut ec.rx_short, &mut ec.rx_ends, &mut ec.rx_cum);
+    short.clear();
+    short.resize(cands.len(), false);
+    ends.clear();
+    cum.clear();
+    // Bytes removed before offset `x`: those of the short branches that
+    // end at or before it.
+    fn removed(ends: &[u32], cum: &[u32], x: u32) -> u32 {
+        let k = ends.partition_point(|&e| e <= x);
+        if k == 0 { 0 } else { cum[k - 1] }
+    }
+    loop {
+        let mut changed = false;
+        for (i, &(start, end, target, _)) in cands.iter().enumerate() {
+            if short[i] {
+                continue;
+            }
+            let t = (target - removed(ends, cum, target)) as i64;
+            let before = removed(ends, cum, start);
+            // Forward: from the end of the long form (the target moves
+            // down with it). Backward: from the end of the short form.
+            let from = if target >= end { end - before } else { start - before + 2 };
+            if (-128..=127).contains(&(t - from as i64)) {
+                short[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        ends.clear();
+        cum.clear();
+        let mut total = 0;
+        for (i, &(start, end, ..)) in cands.iter().enumerate() {
+            if short[i] {
+                total += end - start - 2;
+                ends.push(end);
+                cum.push(total);
+            }
+        }
+    }
+    if ends.is_empty() {
+        return;
+    }
+    let (ends, cum) = (&ends[..], &cum[..]);
+    let map = |x: &mut u32| {
+        if *x != NONE {
+            *x -= removed(ends, cum, *x);
+        }
+    };
+    for fx in ec.fixups.iter_mut() {
+        map(&mut fx.at);
+        map(&mut fx.target);
+        map(&mut fx.jt_base);
+    }
+    for l in ec.label_off.iter_mut() {
+        map(l);
+    }
+    for r in ec.relocs.iter_mut() {
+        map(&mut r.offset);
+    }
+    for f in ec.pool_fix.iter_mut() {
+        map(&mut f.0);
+    }
+    for c in call_sites.iter_mut() {
+        map(&mut c.0);
+    }
+    // In place: the bytes only move down.
+    let code = &mut ec.code;
+    let (mut w, mut prev) = (0usize, 0usize);
+    for (i, &(start, end, _, k)) in cands.iter().enumerate() {
+        if !short[i] {
+            continue;
+        }
+        let start = start as usize;
+        let fx = &mut ec.fixups[k as usize];
+        // `E9` -> `EB`; `0F 8x` -> `7x`.
+        let opcode = if fx.kind == FixKind::Jmp32 { 0xEB } else { code[start + 1] - 0x10 };
+        code.copy_within(prev..start, w);
+        w += start - prev;
+        code[w] = opcode;
+        code[w + 1] = 0;
+        fx.at = w as u32 + 1;
+        fx.kind = FixKind::Rel8;
+        w += 2;
+        prev = end as usize;
+    }
+    code.copy_within(prev.., w);
+    w += code.len() - prev;
+    code.truncate(w);
+}
+
+/// Writes the displacement of every branch and jump-table entry.
+fn resolve(ec: &mut EmitCtx) -> R<()> {
+    for fx in ec.fixups.iter() {
+        let target = if fx.label != NONE { ec.label_off[ec.forward[fx.label as usize] as usize] } else { fx.target };
+        if target == NONE {
+            return err(format!("unbound label {}", fx.label));
+        }
+        let at = fx.at as usize;
+        if fx.kind == FixKind::Rel8 {
+            let v = target as i64 - (at as i64 + 1);
+            if !(-128..=127).contains(&v) {
+                return err("internal: short branch out of reach");
+            }
+            ec.code[at] = v as u8;
+            continue;
+        }
+        let v = if fx.jt_base != NONE { target as i64 - fx.jt_base as i64 } else { target as i64 - (at as i64 + 4) };
+        ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
+    }
+    Ok(())
 }
 
 /// Side-effect-free instructions whose only effect is their register def.
@@ -1307,10 +1471,16 @@ impl Emitter<'_> {
         self.b(amt);
     }
 
-    fn branch32(&mut self, label: u32, ord: u32) {
+    /// The displacement field of a branch to `label` (or to the offset
+    /// `target`), resolved once the code is laid out.
+    fn branch_field(&mut self, label: u32, target: u32, ord: u32, kind: FixKind) {
         let at = self.pos();
-        enc::imm32(self.code, 0);
-        self.fixups.push(Fixup { at, label, jt_base: NONE, ord, short: false });
+        if kind == FixKind::Rel8 {
+            self.b(0);
+        } else {
+            enc::imm32(self.code, 0);
+        }
+        self.fixups.push(Fixup { at, label, target, jt_base: NONE, ord, kind });
     }
     /// The ordinal of the branch being emitted (NONE when it is a
     /// backward one), and whether it is a forward branch to emit short.
@@ -1322,33 +1492,25 @@ impl Emitter<'_> {
         }
         (ord, self.short_br.get(ord as usize).copied().unwrap_or(false))
     }
-    fn branch8(&mut self, label: u32, ord: u32) {
-        let at = self.pos();
-        self.b(0);
-        self.fixups.push(Fixup { at, label, jt_base: NONE, ord, short: true });
+    /// `jmp` to a label, or to the offset `target` when `label` is NONE:
+    /// short when the target is bound and near (relaxation makes the
+    /// others short when they can be).
+    fn jmp_to(&mut self, label: u32, target: u32, t: u32, ord: u32, short: bool) {
+        let near = t != NONE && t as i64 - (self.pos() as i64 + 2) >= -128;
+        if near || short {
+            self.b(0xEB);
+            self.branch_field(label, target, ord, FixKind::Rel8);
+        } else {
+            self.b(0xE9);
+            self.branch_field(label, target, ord, FixKind::Jmp32);
+        }
+        self.dead_end = self.pos();
     }
-    /// Jump to a block label (short when it is bound and near, or when the
-    /// first emission found it near).
+    /// Jump to a block label.
     fn jmp_label(&mut self, label: u32, forward: &[u32]) {
         let t = self.bound[forward[label as usize] as usize];
         let (ord, short) = self.branch_ord(t);
-        if t != NONE {
-            let d = t as i64 - (self.pos() as i64 + 2);
-            if d >= -128 {
-                self.b(0xEB);
-                self.b(d as u8);
-                self.dead_end = self.pos();
-                return;
-            }
-        }
-        if short {
-            self.b(0xEB);
-            self.branch8(label, ord);
-        } else {
-            self.b(0xE9);
-            self.branch32(label, ord);
-        }
-        self.dead_end = self.pos();
+        self.jmp_to(label, NONE, t, ord, short);
     }
     fn jcc_label(&mut self, cc: Cc, label: u32, forward: &[u32]) {
         match cc {
@@ -1358,30 +1520,28 @@ impl Emitter<'_> {
                 return;
             }
             Cc::FEq => {
-                let over = self.jcc8(Cc::Ne);
+                // `jne over; jnp label; over:`. The jump over spans a
+                // branch that relaxation may shorten: its target is an
+                // offset, resolved with the others.
+                self.b(0x70 + Cc::Ne.enc());
+                let over = self.fixups.len();
+                self.branch_field(NONE, NONE, NONE, FixKind::Rel8);
                 self.jcc_label(Cc::Np, label, forward);
-                self.bind8(over);
+                self.fixups[over].target = self.pos();
                 return;
             }
             _ => {}
         }
         let t = self.bound[forward[label as usize] as usize];
         let (ord, short) = self.branch_ord(t);
-        if t != NONE {
-            let d = t as i64 - (self.pos() as i64 + 2);
-            if d >= -128 {
-                self.b(0x70 + cc.enc());
-                self.b(d as u8);
-                return;
-            }
-        }
-        if short {
+        let near = t != NONE && t as i64 - (self.pos() as i64 + 2) >= -128;
+        if near || short {
             self.b(0x70 + cc.enc());
-            self.branch8(label, ord);
+            self.branch_field(label, NONE, ord, FixKind::Rel8);
         } else {
             self.b(0x0F);
             self.b(0x80 + cc.enc());
-            self.branch32(label, ord);
+            self.branch_field(label, NONE, ord, FixKind::Jcc32);
         }
     }
 
@@ -1943,17 +2103,10 @@ impl Emitter<'_> {
             MInst::Ret { .. } => {
                 // One copy of a long epilogue: the returns after the first
                 // jump to it.
-                let start = self.pos();
-                let d = self.epilogue_at as i64 - (start as i64 + 2);
-                if self.epilogue_at != NONE && self.epilogue_len >= if d >= -128 { 2 } else { 5 } + SHARED_EPILOGUE_SAVES {
-                    if d >= -128 {
-                        self.b(0xEB);
-                        self.b(d as u8);
-                    } else {
-                        self.b(0xE9);
-                        enc::imm32(self.code, (d - 3) as i32);
-                    }
+                if self.epilogue_at != NONE && self.epilogue_len >= SHARED_EPILOGUE_MIN {
+                    self.jmp_to(NONE, self.epilogue_at, self.epilogue_at, NONE, false);
                 } else {
+                    let start = self.pos();
                     self.epilogue();
                     self.b(0xC3);
                     if self.epilogue_at == NONE {
@@ -2021,7 +2174,7 @@ impl Emitter<'_> {
                 for k in start..start + len {
                     let at = self.pos();
                     enc::imm32(self.code, 0);
-                    self.fixups.push(Fixup { at, label: jt[k as usize], jt_base: base, ord: NONE, short: false });
+                    self.fixups.push(Fixup { at, label: jt[k as usize], target: NONE, jt_base: base, ord: NONE, kind: FixKind::Rel32 });
                 }
                 self.dead_end = self.pos();
             }
