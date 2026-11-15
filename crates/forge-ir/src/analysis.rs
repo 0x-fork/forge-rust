@@ -23,12 +23,22 @@ pub struct Cfg {
 
 impl Cfg {
     pub fn compute(f: &Function) -> Cfg {
+        Self::compute_in(f, Cfg::default())
+    }
+
+    /// [`Cfg::compute`] in the vectors of `old` (a graph that is no longer
+    /// needed): an analysis cache recomputes one after every change.
+    pub fn compute_in(f: &Function, old: Cfg) -> Cfg {
         let n = f.blocks.len();
-        let mut succ_range = vec![(0u32, 0u32); n];
-        let mut succ_data: Vec<Block> = Vec::with_capacity(f.layout.len() * 2);
+        let Cfg { mut succ_range, mut succ_data, mut pred_start, mut pred_data } = old;
+        succ_range.clear();
+        succ_range.resize(n, (0u32, 0u32));
+        succ_data.clear();
+        succ_data.reserve(f.layout.len() * 2);
         // Counts at `s + 2`, so that after the prefix sum `pred_start[s + 1]`
         // is the fill cursor of `s` and ends up as the start of `s + 1`.
-        let mut pred_start = vec![0u32; n + 2];
+        pred_start.clear();
+        pred_start.resize(n + 2, 0u32);
         for &b in &f.layout {
             if succ_range[b.index()].1 != 0 {
                 continue;
@@ -48,7 +58,8 @@ impl Cfg {
         for i in 1..n + 2 {
             pred_start[i] += pred_start[i - 1];
         }
-        let mut pred_data = vec![Block::INVALID; succ_data.len()];
+        pred_data.clear();
+        pred_data.resize(succ_data.len(), Block::INVALID);
         // Same order as the successor lists were built in: layout order.
         let mut done = 0usize;
         for &b in &f.layout {
@@ -133,9 +144,15 @@ impl std::ops::Index<usize> for BlockLists {
 
 /// Reverse post-order of the blocks reachable from the entry.
 pub fn reverse_postorder(f: &Function, cfg: &Cfg) -> Vec<Block> {
-    let Some(entry) = f.entry_block() else { return Vec::new() };
+    reverse_postorder_in(f, cfg, Vec::new())
+}
+
+/// [`reverse_postorder`] in the vector `post` (its contents are dropped).
+pub fn reverse_postorder_in(f: &Function, cfg: &Cfg, mut post: Vec<Block>) -> Vec<Block> {
+    post.clear();
+    let Some(entry) = f.entry_block() else { return post };
     let mut visited = BitSet::new(f.blocks.len());
-    let mut post = Vec::with_capacity(f.layout.len());
+    post.reserve(f.layout.len());
     // Iterative DFS: (block, next successor index)
     let mut stack: Vec<(Block, usize)> = Vec::with_capacity(f.layout.len().min(32));
     stack.push((entry, 0));
@@ -174,22 +191,31 @@ pub struct DomTree {
 
 impl DomTree {
     pub fn compute(f: &Function, cfg: &Cfg) -> DomTree {
+        Self::compute_in(f, cfg, DomTree::default())
+    }
+
+    /// [`DomTree::compute`] in the vectors of `old` (a tree that is no
+    /// longer needed).
+    pub fn compute_in(f: &Function, cfg: &Cfg, old: DomTree) -> DomTree {
         let n = f.blocks.len();
-        let rpo = reverse_postorder(f, cfg);
-        let mut rpo_index = vec![u32::MAX; n];
+        let DomTree { mut idom, mut rpo_index, rpo, children: BlockLists { mut start, mut data }, mut pre, mut post } = old;
+        let rpo = reverse_postorder_in(f, cfg, rpo);
+        rpo_index.clear();
+        rpo_index.resize(n, u32::MAX);
         for (i, &b) in rpo.iter().enumerate() {
             rpo_index[b.index()] = i as u32;
         }
-        let mut idom = vec![Block::INVALID; n];
+        idom.clear();
+        idom.resize(n, Block::INVALID);
+        pre.clear();
+        pre.resize(n, 0u32);
+        post.clear();
+        post.resize(n, 0u32);
         if rpo.is_empty() {
-            return DomTree {
-                idom,
-                rpo_index,
-                rpo,
-                children: BlockLists { start: vec![0; n + 1], data: Vec::new() },
-                pre: vec![0; n],
-                post: vec![0; n],
-            };
+            start.clear();
+            start.resize(n + 1, 0u32);
+            data.clear();
+            return DomTree { idom, rpo_index, rpo, children: BlockLists { start, data }, pre, post };
         }
         let entry = rpo[0];
         // The fixpoint runs on RPO numbers (`doms[i]` is the RPO number of
@@ -241,14 +267,16 @@ impl DomTree {
             idom[b.index()] = rpo[doms[i] as usize];
         }
         // Counting sort by parent, keeping RPO within each list (see `Cfg`).
-        let mut start = vec![0u32; n + 2];
+        start.clear();
+        start.resize(n + 2, 0u32);
         for &b in &rpo[1..] {
             start[idom[b.index()].index() + 2] += 1;
         }
         for i in 1..n + 2 {
             start[i] += start[i - 1];
         }
-        let mut data = vec![Block::INVALID; rpo.len() - 1];
+        data.clear();
+        data.resize(rpo.len() - 1, Block::INVALID);
         for &b in &rpo[1..] {
             let at = &mut start[idom[b.index()].index() + 1];
             data[*at as usize] = b;
@@ -257,8 +285,6 @@ impl DomTree {
         start.pop();
         let children = BlockLists { start, data };
         // DFS numbering.
-        let mut pre = vec![0u32; n];
-        let mut post = vec![0u32; n];
         let mut counter = 0u32;
         let mut stack: Vec<(Block, usize)> = Vec::with_capacity(rpo.len().min(32));
         stack.push((entry, 0));
