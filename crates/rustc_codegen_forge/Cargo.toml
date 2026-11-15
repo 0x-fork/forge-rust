@@ -13,6 +13,7 @@ forge = { workspace = true, optional = true }
 forge-ir.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
+object = { workspace = true, features = ["read_core", "archive"] }
 
 [package.metadata.rust-analyzer]
 rustc_private = true
