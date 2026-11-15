@@ -217,6 +217,17 @@ used for 30 days (or the least recently used ones above `--max-size`) and
 then the files no unit refers to. A missing or truncated file is a miss,
 never an error.
 
+The whole-program step of a release executable has its own entry there
+(`lto/<key of the dependencies' IR>/<key of the rest>.o`): the object of
+the whole program, under what the step read: the bytes of every
+dependency's IR, the executable's own IR, the options, rustc and the
+plugin. The executable of a project copied elsewhere is a unit the store
+does not have (its key holds the project's path) and rustc runs for it,
+but the optimizer and the code generator do not: the copy of
+bench/realworld costs 0.61 s of CPU instead of 1.63 s (bench/compile/synbench:
+0.41 s instead of 1.28 s; 0.39 s and 0.33 s of wall time). A change in any
+dependency is a new key. `forge store gc` drops these objects by age.
+
 ### Numbers
 
 `bench/forge_cargo.py`, Apple M4 Pro (14 cores), `/usr/bin/time -p`, minimum

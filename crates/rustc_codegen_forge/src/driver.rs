@@ -550,14 +550,16 @@ fn emit_module(
     let mut module = module;
     let cache = whole_program_cache(&module, &name);
     if let Some((object, _)) = &cache {
-        if let Ok(bytes) = std::fs::read(object) {
-            // Its age is what `forge gc` goes by.
+        let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
+        // A copy is a clone where the filesystem has them (APFS): no data
+        // is read or written. The store only holds whole files (`cache_put`).
+        let _ = std::fs::remove_file(&tmp_file);
+        if let Ok(len) = std::fs::copy(object, &tmp_file) {
+            // Its age is what `forge store gc` goes by.
             let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
-            let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
-            std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
             if crate::env_flag("FORGE_TIME") {
-                eprintln!("[forge] cgu {name}: whole program from the store, {} bytes", bytes.len());
+                eprintln!("[forge] cgu {name}: whole program from the store, {len} bytes");
             }
             return Ok(CompiledModule {
                 name,
@@ -605,7 +607,7 @@ fn emit_module(
     // Only a whole program: without one (`whole_program` gave up on a
     // module it could not read) the object is the crate's alone.
     if let (Some((object, hint)), true) = (&cache, is_whole_program) {
-        crate::lto::cache_put(object, hint, &bytes);
+        crate::lto::cache_put(object, hint, &tmp_file);
     }
     if crate::env_flag("FORGE_TIME") {
         eprintln!("[forge] cgu {name}: {n_funcs} fns, {} bytes, backend {:?}", bytes.len(), t0.elapsed());

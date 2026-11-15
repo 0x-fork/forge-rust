@@ -354,15 +354,16 @@ pub(crate) fn cache_paths(deps_key: &str, own_key: &str, hint: &str) -> Option<(
     Some((dir.join(format!("{own_key}.o")), dir.join(format!("hint-{hint}"))))
 }
 
-/// Keeps `bytes` at `object` (written whole, then renamed), and leaves the
-/// hint. Errors are not errors of the build.
-pub(crate) fn cache_put(object: &Path, hint: &Path, bytes: &[u8]) {
+/// Keeps the file `from` at `object` (copied whole, a clone where the
+/// filesystem has them, then renamed), and leaves the hint. Errors are not
+/// errors of the build.
+pub(crate) fn cache_put(object: &Path, hint: &Path, from: &Path) {
     let Some(dir) = object.parent() else { return };
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
     let tmp = object.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, object).is_ok() {
+    if std::fs::copy(from, &tmp).is_ok() && std::fs::rename(&tmp, object).is_ok() {
         let _ = std::fs::write(hint, b"");
     } else {
         let _ = std::fs::remove_file(&tmp);
