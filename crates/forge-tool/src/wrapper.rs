@@ -646,7 +646,7 @@ fn command(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>
 /// A link step on macOS starts three more processes than the linker:
 /// rustc asks `xcrun` where the SDK is, `/usr/bin/cc` is a shim that asks
 /// the same machinery where the compiler driver is, and a release build
-/// (`-C strip=debuginfo`) runs `strip` on the result: 10 to 20 ms each,
+/// (`-C strip=debuginfo`) runs `rust-objcopy` on the result: 5 to 20 ms each,
 /// one after the other, in every build script, proc-macro and executable
 /// (three of them on the critical path of a cold build). The front-end
 /// asks `xcrun` both questions once, for the whole build, while cargo
@@ -658,7 +658,7 @@ fn command(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>
 /// The executable's `strip` stays: it also drops from the string table
 /// the names the linker removed from the symbol table. A build script or
 /// a proc-macro is not shipped: its linker is told not to write the debug
-/// notes (`-S`), which is the part of `strip -S` that matters there (they
+/// notes (`-S`), which is the part of stripping that matters there (they
 /// name object files by their path, and would keep the output out of the
 /// store).
 ///

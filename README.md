@@ -247,13 +247,15 @@ about it:
 
 * A link step on macOS starts three more processes than the linker: rustc
   asks `xcrun` for the SDK, `/usr/bin/cc` is a shim that asks the same
-  machinery for the compiler driver, and a release build runs `strip`
-  (CPU of each, min of 50 runs: 4 ms, 7 ms and 10–15 ms more than an empty
-  process). There are 8 link steps in realworld's build, 3 on its critical
-  path. `forge` asks `xcrun` both questions once, while cargo starts, and
+  machinery for the compiler driver, and a release build runs
+  `rust-objcopy --strip-debug` on the result (CPU of each, min of 30 to 50
+  runs: 4 ms, 7 ms, and 13 ms to start plus 7 ms for realworld's 1.9 MB,
+  more than an empty process). There are 8 link steps in realworld's
+  build, 3 on its critical path. `forge` asks `xcrun` both questions once, while cargo starts, and
   the wrapper hands the answers to rustc (`-C linker`, `SDKROOT`); build
   scripts and proc-macros are linked with `-S` instead of being stripped.
-  The executable is linked and stripped as before, byte for byte.
+  The executable is linked and stripped as before, byte for byte (the
+  strip step compacts its string table: without it, 7.7 KB more).
 * The CGUs of an optimized crate are lowered from MIR all at once on
   rustc's thread pool (`FORGE_NO_LOWER_AHEAD=1`: rustc's scheduler lowers
   4 at once, then the others one by one, which is right for LLVM and
