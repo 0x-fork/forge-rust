@@ -317,6 +317,9 @@ loop-carried value pairs, pairwise sums). Both are on at O2/O3 and cost
 and `core::arch` NEON intrinsics lower to NEON instructions instead of
 lane-by-lane emulation (`FORGE_NO_VECTOR_SIMD=1` restores the emulation);
 that is what makes `hashmap` (hashbrown's NEON groups) faster than LLVM.
+Vectors of several 16-byte chunks (AVX2 code, wide portable SIMD) run
+compares, bitmasks, bitwise operations, add/sub, shifts and splats as one
+128-bit operation per chunk (`FORGE_NO_WIDE_SIMD=1` emulates them).
 
 ### Runtime on real crates (-O3)
 
@@ -433,7 +436,7 @@ scripts/linux/compare.py                        # the 10 benchmarks
 scripts/linux/compare.py --crate bench/compile/synbench --run-args big.rs
 ```
 
-Checked this way: the IR end-to-end tests, `tests/rust` (11 programs; the
+Checked this way: the IR end-to-end tests, `tests/rust` (13 programs; the
 NEON one does not build for x86-64) and the 10 benchmarks give LLVM's
 output; `syn` too, compiling with 3.3x less CPU and running 1.10x faster
 than LLVM's build under emulation. The benchmarks take 1.10x LLVM's time
