@@ -931,7 +931,14 @@ impl<'a> Lower<'a> {
                 Ok(none)
             }
             InstData::Trap { code } => {
-                self.emit(MInst::Trap { code: code.0 });
+                // `call @panic; trap`: the trap only marks the end of the
+                // block.
+                let insts = f.block_insts(Block::new(self.cur_block as usize));
+                let after_noreturn = self.decls.no_trap_after_noreturn
+                    && code.0 < forge_ir::TRAP_BRK_IMM
+                    && insts.len() >= 2
+                    && matches!(*f.inst(insts[insts.len() - 2]), InstData::Call { callee, .. } if self.decls.func(callee).noreturn);
+                self.emit(MInst::Trap { code: code.0, after_noreturn });
                 Ok(none)
             }
             InstData::Invoke { normal, unwind, catch } => {
@@ -974,7 +981,9 @@ impl<'a> Lower<'a> {
                 self.push_aux(id, (a0, a1));
                 self.c.cur = saved;
                 self.c.invoke_call = Some(call);
-                self.emit(MInst::Invoke { normal: id, pad, catch });
+                let noreturn = self.decls.no_trap_after_noreturn
+                    && matches!(*f.inst(call), InstData::Call { callee, .. } if self.decls.func(callee).noreturn);
+                self.emit(MInst::Invoke { normal: id, pad, catch, noreturn });
                 Ok(none)
             }
             _ => Err(CodegenError::Invalid("block does not end in a terminator".into())),

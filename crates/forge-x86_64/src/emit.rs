@@ -112,6 +112,11 @@ struct Emitter<'a> {
     /// (offset of the call, its length, landing pad label, catch) per
     /// unwind edge.
     call_sites: Vec<(u32, u32, u32, bool)>,
+    /// Offset of the first block that only traps, or NONE.
+    trap_at: u32,
+    /// Code offset that nothing falls through to: the end of a `jmp`,
+    /// `ret`, `ud2`, jump table or call that does not return.
+    dead_end: u32,
 }
 
 type R<T> = Result<T, CodegenError>;
@@ -187,6 +192,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         darwin,
         last_call: (NONE, 0),
         call_sites: Vec::new(),
+        trap_at: NONE,
+        dead_end: NONE,
     };
     let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
     let num_insts = em.num_insts;
@@ -541,6 +548,20 @@ fn emit_body(
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let mut ek = edits.partition_point(|e| e.gap < mb.start);
+        // A block that only traps: one per function. Later ones are the
+        // first one, when nothing falls through to them.
+        if mb.end - mb.start == 1
+            && matches!(lc.insts[mb.start as usize], MInst::Trap { code, .. } if code < forge_ir::TRAP_BRK_IMM)
+            && !(ek < edits.len() && edits[ek].gap <= mb.start)
+        {
+            if em.trap_at == NONE {
+                em.trap_at = em.code.len() as u32;
+            } else if em.no_fallthrough() {
+                label_off[mb.id as usize] = em.trap_at;
+                em.bound[mb.id as usize] = em.trap_at;
+                continue;
+            }
+        }
         label_off[mb.id as usize] = em.code.len() as u32;
         em.bound[mb.id as usize] = em.code.len() as u32;
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
@@ -572,6 +593,11 @@ impl Emitter<'_> {
     // ------------------------------------------------------- primitives
 
     #[inline]
+    /// The instruction emitted last never continues to the next one.
+    fn no_fallthrough(&self) -> bool {
+        self.dead_end == self.code.len() as u32
+    }
+
     fn pos(&self) -> u32 {
         self.code.len() as u32
     }
@@ -1148,11 +1174,13 @@ impl Emitter<'_> {
             if d >= -128 {
                 self.b(0xEB);
                 self.b(d as u8);
+                self.dead_end = self.pos();
                 return;
             }
         }
         self.b(0xE9);
         self.branch32(label);
+        self.dead_end = self.pos();
     }
     fn jcc_label(&mut self, cc: Cc, label: u32, forward: &[u32]) {
         match cc {
@@ -1741,6 +1769,7 @@ impl Emitter<'_> {
             MInst::Ret { .. } => {
                 self.epilogue();
                 self.b(0xC3);
+                self.dead_end = self.pos();
             }
             MInst::TailCall { target, .. } => {
                 self.epilogue();
@@ -1748,6 +1777,7 @@ impl Emitter<'_> {
                 let at = self.code.len();
                 enc::imm32(self.code, 0);
                 self.reloc(at, RelocKind::X86CallPc32, target, 0);
+                self.dead_end = self.pos();
             }
             MInst::Jump { target } => {
                 if forward[target as usize] != next {
@@ -1756,10 +1786,15 @@ impl Emitter<'_> {
                     self.num_insts -= 1;
                 }
             }
-            MInst::Invoke { normal, pad, catch } => {
+            MInst::Invoke { normal, pad, catch, noreturn } => {
                 self.call_sites.push((self.last_call.0, self.last_call.1, pad, catch));
+                let after_call = self.last_call.0 != NONE && self.last_call.0 + self.last_call.1 == self.pos();
                 self.last_call = (NONE, 0);
-                if forward[normal as usize] != next {
+                if noreturn && after_call {
+                    // The normal edge is never taken.
+                    self.dead_end = self.pos();
+                    self.num_insts -= 1;
+                } else if forward[normal as usize] != next {
                     self.jmp_label(normal, forward);
                 } else {
                     self.num_insts -= 1;
@@ -1796,10 +1831,18 @@ impl Emitter<'_> {
                     enc::imm32(self.code, 0);
                     self.fixups.push(Fixup { at, label: jt[k as usize], jt_base: base });
                 }
+                self.dead_end = self.pos();
             }
-            MInst::Trap { .. } => {
-                self.b(0x0F);
-                self.b(0x0B);
+            MInst::Trap { after_noreturn, .. } => {
+                // Nothing after a call that does not return (as LLVM does
+                // for Rust): one instruction per panic site.
+                if !(after_noreturn && self.last_call.0 != NONE && self.last_call.0 + self.last_call.1 == self.pos()) {
+                    self.b(0x0F);
+                    self.b(0x0B);
+                } else {
+                    self.num_insts -= 1;
+                }
+                self.dead_end = self.pos();
             }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
         }
@@ -2036,6 +2079,8 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         darwin: true,
         last_call: (NONE, 0),
         call_sites: Vec::new(),
+        trap_at: NONE,
+        dead_end: NONE,
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
     Ok(code)
