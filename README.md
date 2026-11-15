@@ -265,10 +265,14 @@ about it:
   `FORGE_OPT_DEAD_FUNCTIONS=1` for the old behavior), and a library's
   module is printed on all cores (syn's 13 MB: 26 → 7 ms).
 
-Not on the list because they did not pay: more front-end threads (syn
-alone on the machine: 1.04 s with 4 threads, 1.05 s with 8, 1.10 s with
-14), and anything in the wrapper (per unit: 4 ms to start, 3–8 ms to hash
-and store 0.4–4.6 MB of outputs at 2 GB/s).
+Measured and not adopted: more front-end threads (syn alone on the
+machine: 1.04 s with 4 threads, 1.05 s with 8, 1.10 s with 14), and
+lowering the CGUs of an unoptimized crate ahead too (syn in a dev build:
+0.81 s either way; there each CGU is compiled as soon as it is lowered).
+Left as it is: the wrapper, which costs each unit the start of one more
+process (3–4 ms) and 3–8 ms after rustc to hash and store 0.4–4.6 MB of
+outputs (2 GB/s); and the proc-macro chain itself, which is rustc's
+front-end and LLVM at -O0.
 `crates/forge/examples/compile_ir` compiles a module dumped by the plugin
 outside rustc (`FORGE_TIME=1` prints the phases): realworld's whole
 program is 8750 functions, 1.35 s of CPU, 160–175 ms of wall time, of

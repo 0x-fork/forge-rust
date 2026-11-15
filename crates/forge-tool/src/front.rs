@@ -249,7 +249,7 @@ fn xcrun(args: &[&str]) -> Option<String> {
 /// does not name one already. Asked on two threads while cargo starts,
 /// and left in a file next to the session log: cargo is not kept waiting,
 /// and a link step that comes before the answers runs as it always did.
-struct LinkTools(Option<(PathBuf, std::thread::JoinHandle<()>)>);
+struct LinkTools(Option<(PathBuf, std::sync::Arc<std::sync::Mutex<bool>>)>);
 
 impl LinkTools {
     fn find(session: &Path) -> LinkTools {
@@ -258,26 +258,37 @@ impl LinkTools {
         }
         let file = crate::wrapper::link_tools_file(session);
         let out = file.clone();
-        let handle = std::thread::spawn(move || {
+        // Set once the build is over: the answers are not wanted any more.
+        let over = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let build_over = over.clone();
+        std::thread::spawn(move || {
             let path = std::env::var_os("PATH").unwrap_or_default();
             let first_cc = std::env::split_paths(&path).map(|d| d.join("cc")).find(|p| p.is_file());
             let shim = first_cc.as_deref() == Some(Path::new("/usr/bin/cc"));
             let cc = std::thread::spawn(move || if shim { xcrun(&["-f", "cc"]) } else { None });
             let sdk = if std::env::var_os("SDKROOT").is_some() { None } else { xcrun(&["--sdk", "macosx", "--show-sdk-path"]) };
             let cc = cc.join().ok().flatten();
+            let Ok(over) = build_over.lock() else { return };
+            if *over {
+                return;
+            }
             // Written whole, then renamed: a wrapper reads both answers or none.
             let tmp = out.with_extension("link-tmp");
             if fs::write(&tmp, format!("{}\n{}\n", cc.unwrap_or_default(), sdk.unwrap_or_default())).is_ok() {
                 let _ = fs::rename(&tmp, &out);
             }
         });
-        LinkTools(Some((file, handle)))
+        LinkTools(Some((file, over)))
     }
 
+    /// The build is over. Does not wait for `xcrun` (a build with nothing
+    /// to do is over before it answers).
     fn remove(self) {
-        if let Some((file, handle)) = self.0 {
-            let _ = handle.join();
-            let _ = fs::remove_file(file);
+        if let Some((file, over)) = self.0 {
+            if let Ok(mut over) = over.lock() {
+                *over = true;
+                let _ = fs::remove_file(file);
+            }
         }
     }
 }
