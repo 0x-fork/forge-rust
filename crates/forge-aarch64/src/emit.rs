@@ -633,6 +633,8 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
         let self_moves = lc.insts[mb.start as usize..mb.end as usize - 1].iter().all(|mi| match *mi {
             MInst::Mov { rd, rm } => rd == rm,
             MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => rd == rn,
+            // A constant passed as a block argument (compared below).
+            MInst::LoadConst { .. } => true,
             _ => false,
         });
         if !self_moves {
@@ -653,6 +655,15 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
                 let (x, y) = (&edits[a.1 as usize + j], &edits[b.1 as usize + j]);
                 x.from == y.from && x.to == y.to && x.class == y.class
             })
+            && {
+                // Blocks that also set constants: the same instructions,
+                // with the moves at the same places between them.
+                let (ma, mb) = (&lc.mblocks[ec.id_to_index[a.3 as usize] as usize], &lc.mblocks[ec.id_to_index[b.3 as usize] as usize]);
+                let (ia, ib) = (&lc.insts[ma.start as usize..ma.end as usize - 1], &lc.insts[mb.start as usize..mb.end as usize - 1]);
+                let consts = |s: &[MInst]| s.iter().any(|mi| matches!(mi, MInst::LoadConst { .. }));
+                (!consts(ia) && !consts(ib))
+                    || (ia == ib && (0..a.2 as usize).all(|j| edits[a.1 as usize + j].gap - ma.start == edits[b.1 as usize + j].gap - mb.start))
+            }
     };
     let mut merged = false;
     for i in 1..cands.len() {
