@@ -114,7 +114,8 @@ struct Frame {
     /// Bytes below the callee-saved area.
     locals: u32,
     realign: u32,
-    spill_base: u32,
+    /// Offset of each 8-byte spill unit above the final rsp.
+    spill_off: Vec<u32>,
 }
 
 struct Emitter<'a> {
@@ -680,22 +681,132 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     Ok(())
 }
 
+/// The stack slot an instruction addresses, if any.
+fn slot_of(mi: &MInst) -> Option<u32> {
+    match *mi {
+        MInst::AluMem { mem, .. }
+        | MInst::CmpMemImm { mem, .. }
+        | MInst::CmpMem { mem, .. }
+        | MInst::Lea { mem, .. }
+        | MInst::Load { mem, .. }
+        | MInst::Store { mem, .. }
+        | MInst::StoreImm { mem, .. }
+        | MInst::VAluMem { mem, .. }
+        | MInst::LockCmpxchg { mem, .. }
+        | MInst::LockXadd { mem, .. }
+        | MInst::Xchg { mem, .. }
+        | MInst::AtomicRmwLoop { mem, .. } => match mem {
+            AMode::Slot { slot, .. } => Some(slot),
+            _ => None,
+        },
+        MInst::StackAddr { slot, .. } => Some(slot),
+        _ => None,
+    }
+}
+
+/// Frame layout, from the final rsp up: outgoing arguments, the spill
+/// units and the stack slots, the callee-saved registers. An access is a
+/// 4-byte `[rbp + disp8]` within 128 bytes below rbp, a 5-byte
+/// `[rsp + disp8]` within 128 bytes above rsp, and 7 or 8 bytes elsewhere:
+/// the spill groups and slots accessed most go into those two windows (the
+/// one below rbp first), the others between them in their order.
 fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let used = ec.ra_out.used;
     let saved: Vec<PReg> = CALLEE_SAVED.iter().copied().filter(|&p| used.contains(p)).collect();
     let outgoing = align_up(lc.outgoing_size, 16);
-    let spill_base = outgoing;
-    let mut off = outgoing + 8 * ec.ra_out.num_spill_slots;
-    let mut max_align = 16;
+    let nunits = ec.ra_out.num_spill_slots as usize;
+    // Spill units: accesses, and whether unit s+1 goes with unit s (both
+    // halves of a vector).
+    let mut ucount = vec![0u32; nunits];
+    let mut tied = vec![false; nunits];
+    for e in &ec.ra_out.edits {
+        for l in [e.from, e.to] {
+            if let Loc::Stack(s) = l {
+                let s = s as usize;
+                if s < nunits {
+                    ucount[s] += 1;
+                    if e.class == RegClass::Vector && s + 1 < nunits {
+                        tied[s] = true;
+                    }
+                }
+            }
+        }
+    }
+    let slots: Vec<(u32, u32)> = f.slots.iter().map(|s| (s.size, s.align)).chain(lc.extra_slots.iter().copied()).collect();
+    let mut scount = vec![0u32; slots.len()];
+    for mi in &lc.insts {
+        if let Some(sl) = slot_of(mi) {
+            if let Some(c) = scount.get_mut(sl as usize) {
+                *c += 1;
+            }
+        }
+    }
+    // Items: (accesses, size, align, spill group start or slot).
+    enum It {
+        Spill(usize, usize),
+        Slot(usize),
+    }
+    let mut items: Vec<(u32, u32, u32, It)> = Vec::new();
+    let mut u = 0;
+    while u < nunits {
+        let start = u;
+        let mut c = ucount[u];
+        while tied[u] && u + 1 < nunits {
+            u += 1;
+            c += ucount[u];
+        }
+        u += 1;
+        items.push((c, 8 * (u - start) as u32, 8, It::Spill(start, u)));
+    }
+    for (i, &(size, align)) in slots.iter().enumerate() {
+        items.push((scount[i], size, align.max(1), It::Slot(i)));
+    }
+    let max_align = slots.iter().map(|s| s.1.max(1)).fold(16, u32::max);
+    let realign = if max_align > 16 { max_align } else { 0 };
+    // 0: bottom window, 1: middle, 2: top window.
+    let mut place = vec![1u8; items.len()];
+    if !env_flag_frame_order() {
+        let mut order: Vec<usize> = (0..items.len()).filter(|&i| items[i].0 > 0).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(items[i].0));
+        // The top window loses the callee-saved pushes and up to 15 bytes of padding.
+        let mut top_cap: i64 = if realign == 0 { 128 - 8 * saved.len() as i64 - 16 } else { 0 };
+        let mut bot_cap: i64 = 128 - outgoing as i64;
+        for i in order {
+            let sz = align_up(items[i].1, items[i].2) as i64;
+            if sz <= top_cap {
+                top_cap -= sz;
+                place[i] = 2;
+            } else if sz <= bot_cap {
+                bot_cap -= sz;
+                place[i] = 0;
+            }
+        }
+    }
+    let mut seq: Vec<usize> = Vec::with_capacity(items.len());
+    let mut bottom: Vec<usize> = (0..items.len()).filter(|&i| place[i] == 0).collect();
+    bottom.sort_by_key(|&i| std::cmp::Reverse(items[i].0));
+    seq.extend(bottom);
+    seq.extend((0..items.len()).filter(|&i| place[i] == 1));
+    let mut top: Vec<usize> = (0..items.len()).filter(|&i| place[i] == 2).collect();
+    top.sort_by_key(|&i| items[i].0);
+    seq.extend(top);
+    let mut spill_off = vec![0u32; nunits];
     ec.slot_off.clear();
-    for (size, align) in f.slots.iter().map(|s| (s.size, s.align)).chain(lc.extra_slots.iter().copied()) {
-        let a = align.max(1);
-        max_align = max_align.max(a);
-        off = align_up(off, a);
-        ec.slot_off.push(off);
+    ec.slot_off.resize(slots.len(), 0);
+    let mut off = outgoing;
+    for i in seq {
+        let (_, size, align, ref it) = items[i];
+        off = align_up(off, align);
+        match *it {
+            It::Spill(a, b) => {
+                for (k, s) in (a..b).enumerate() {
+                    spill_off[s] = off + 8 * k as u32;
+                }
+            }
+            It::Slot(sl) => ec.slot_off[sl] = off,
+        }
         off += size;
     }
-    let realign = if max_align > 16 { max_align } else { 0 };
     let needs_frame = lc.has_calls || off > 0 || !saved.is_empty();
     // After `push rbp` the stack is 16-byte aligned; keep it so below the
     // callee-saved pushes.
@@ -703,7 +814,13 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     if needs_frame && saved.len() % 2 == 1 {
         locals += 8;
     }
-    Frame { needs_frame, saved, locals, realign, spill_base }
+    Frame { needs_frame, saved, locals, realign, spill_off }
+}
+
+/// `FORGE_X86_FRAME_ORDER=1` keeps spill units and slots in their order (for A/B checks).
+fn env_flag_frame_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_X86_FRAME_ORDER").is_some_and(|v| v == "1"))
 }
 
 /// Mach-O compact unwind encoding (x86-64).
@@ -1165,7 +1282,7 @@ impl Emitter<'_> {
         Mem::base(RSPH, off as i32 + self.rsp_bias)
     }
     fn spill(&self, s: u32) -> Mem {
-        self.sp_mem(self.frame.spill_base as i64 + 8 * s as i64)
+        self.sp_mem(self.frame.spill_off[s as usize] as i64)
     }
     fn amode(&self, m: AMode) -> Mem {
         match m {
@@ -2402,7 +2519,7 @@ impl Emitter<'_> {
 /// literal-pool constants get zero displacements). For encoding tests.
 /// `flags_live`: the condition flags are read after the instruction.
 pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError> {
-    let frame = Frame { needs_frame: false, saved: Vec::new(), locals: 0, realign: 0, spill_base: 0 };
+    let frame = Frame { needs_frame: false, saved: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
     let infos = [CallInfo::default()];
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut em = Emitter {
