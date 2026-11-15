@@ -298,6 +298,16 @@ else
   echo "note  no rust-src component: FORGE_BUILD_STD is not tested"
 fi
 
+# cargo's questions to rustc (`-vV`, `--print=cfg`...) are answered from
+# $FORGE_HOME/cache: a new target directory gets the same answers, and the
+# same binary, as one that asks rustc.
+cd $T/one
+check "rustc's answers to cargo are kept" yes "$(ls $FORGE_HOME/cache | grep -c '^probe-' | awk '{print ($1 >= 3) ? "yes" : "no"}')"
+rm -rf target && $FORGE build --release >/dev/null 2>&1 && cp target/.rustc_info.json $T/info.cached
+rm -rf target && FORGE_NO_PROBE_CACHE=1 $FORGE build --release >/dev/null 2>&1
+check "kept answers: cargo is told what rustc says" "$(sed 's/"rustc_fingerprint":[0-9]*//' target/.rustc_info.json | md5)" "$(sed 's/"rustc_fingerprint":[0-9]*//' $T/info.cached | md5)"
+check "kept answers: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$(./target/release/realworld | md5)"
+
 echo
 [ $fails -eq 0 ] && echo "all forge cargo tests passed" || echo "$fails FAILED"
 exit $fails

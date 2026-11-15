@@ -49,7 +49,10 @@ pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunc
     for _ in 0..8 {
         let mut changed = false;
         {
-            let mut seen: FxHashMap<(&[u8], Vec<forge_codegen::Reloc>, UnwindInfo, &[u8], u32), u32> = FxHashMap::default();
+            // Sized for every function: a table that grows hashes the code
+            // of all its keys again, each time.
+            let mut seen: FxHashMap<(&[u8], Vec<forge_codegen::Reloc>, UnwindInfo, &[u8], u32), u32> =
+                FxHashMap::with_capacity_and_hasher(funcs.len(), Default::default());
             for (k, (_, cf)) in funcs.iter().enumerate() {
                 if !f_ok[k] || fcanon[k] != k as u32 {
                     continue;
@@ -81,7 +84,8 @@ pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunc
             }
         }
         {
-            let mut seen: FxHashMap<(&[u8], Vec<forge_ir::DataReloc>, u32), u32> = FxHashMap::default();
+            let mut seen: FxHashMap<(&[u8], Vec<forge_ir::DataReloc>, u32), u32> =
+                FxHashMap::with_capacity_and_hasher(decls.datas.len(), Default::default());
             for (i, d) in decls.datas.iter().enumerate() {
                 if !d_ok[i] || dcanon[i] != i as u32 {
                     continue;

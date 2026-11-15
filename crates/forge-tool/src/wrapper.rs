@@ -342,7 +342,7 @@ pub fn tracked_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<Str
     // The front-end's own settings (FORGE_THREADS reaches the key as the
     // flag it becomes).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE"];
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE"];
     vars.filter(|(k, _)| (EXACT.contains(&k.as_str()) || PREFIX.iter().any(|p| k.starts_with(p))) && !NOT.contains(&k.as_str())).collect()
 }
 
@@ -634,8 +634,66 @@ fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, det
     }
 }
 
-fn exec_plain(rustc: &str, args: &[String], extra: &[String]) -> i32 {
-    match Command::new(rustc).args(args).args(extra).status() {
+fn command(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>) -> Command {
+    let mut cmd = Command::new(rustc);
+    cmd.args(args).args(extra);
+    if let Some(sdk) = sdkroot {
+        cmd.env("SDKROOT", sdk);
+    }
+    cmd
+}
+
+/// A link step on macOS starts three more processes than the linker:
+/// rustc asks `xcrun` where the SDK is, `/usr/bin/cc` is a shim that asks
+/// the same machinery where the compiler driver is, and a release build
+/// (`-C strip=debuginfo`) runs `rust-objcopy` on the result: 5 to 20 ms each,
+/// one after the other, in every build script, proc-macro and executable
+/// (three of them on the critical path of a cold build). The front-end
+/// asks `xcrun` both questions once, for the whole build, while cargo
+/// starts ([`link_tools_file`]); here the answers go to rustc:
+/// `-C linker`, the driver itself, and `SDKROOT`, which rustc takes as
+/// the answer to its own question. Same linker, same arguments: the same
+/// output. Returns the value for `SDKROOT`.
+///
+/// The executable's `strip` stays: it also drops from the string table
+/// the names the linker removed from the symbol table. A build script or
+/// a proc-macro is not shipped: its linker is told not to write the debug
+/// notes (`-S`), which is the part of stripping that matters there (they
+/// name object files by their path, and would keep the output out of the
+/// store).
+///
+/// None of this is in the key: it is how the same link is run.
+fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<String>) -> Option<String> {
+    let mac = cfg!(target_os = "macos") && inv.target.as_deref().is_none_or(|t| t.ends_with("-apple-darwin"));
+    if !mac || !inv.is_link() {
+        return None;
+    }
+    let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.iter().any(|t| t == "proc-macro");
+    let strips = args.windows(2).any(|w| w[0] == "-C" && w[1] == "strip=debuginfo") || args.iter().any(|a| a == "-Cstrip=debuginfo");
+    if host_only && strips {
+        extra.push("-Cstrip=none".to_string());
+        extra.push("-Clink-arg=-Wl,-S".to_string());
+    }
+    let answers = fs::read_to_string(link_tools_file(ctx.session.as_deref()?)).ok()?;
+    let mut answers = answers.lines().map(|l| Some(l.to_string()).filter(|l| l.starts_with('/')));
+    let (cc, sdk) = (answers.next().flatten(), answers.next().flatten());
+    // Whoever names a linker, or its flavor, decides.
+    let chosen = args.iter().any(|a| a.starts_with("linker") || a.starts_with("-Clinker"));
+    if let (Some(cc), false) = (cc, chosen) {
+        extra.push(format!("-Clinker={cc}"));
+    }
+    sdk.filter(|_| std::env::var_os("SDKROOT").is_none())
+}
+
+/// Where the front-end leaves what `xcrun` answered: the path of the
+/// compiler driver, then the path of the macOS SDK, one per line (empty:
+/// leave the question to rustc).
+pub fn link_tools_file(session: &Path) -> PathBuf {
+    session.with_extension("link")
+}
+
+fn exec_plain(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>) -> i32 {
+    match command(rustc, args, extra, sdkroot).status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("forge: cannot run {rustc}: {e}");
@@ -647,8 +705,8 @@ fn exec_plain(rustc: &str, args: &[String], extra: &[String]) -> i32 {
 /// Runs rustc, passing its output through as it comes; `on_line` sees each
 /// stderr line before cargo does. Returns the exit code (`None`: killed by
 /// a signal), stderr and stdout.
-fn run_rustc(rustc: &str, args: &[String], extra: &[String], mut on_line: impl FnMut(&[u8])) -> io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
-    let mut child = Command::new(rustc).args(args).args(extra).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+fn run_rustc(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>, mut on_line: impl FnMut(&[u8])) -> io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    let mut child = command(rustc, args, extra, sdkroot).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut child_out = child.stdout.take().unwrap();
     let out_thread = std::thread::spawn(move || {
         let mut all = Vec::new();
@@ -722,6 +780,8 @@ struct Unit<'a> {
     store: &'a Store,
     k1: String,
     complete: bool,
+    /// `SDKROOT` for rustc (see [`link_step`]).
+    sdkroot: Option<&'a str>,
 }
 
 impl Unit<'_> {
@@ -780,7 +840,7 @@ impl Unit<'_> {
                 }
             }
         };
-        let (code, stderr_all, stdout_all) = match run_rustc(rustc, args, extra, on_line) {
+        let (code, stderr_all, stdout_all) = match run_rustc(rustc, args, extra, self.sdkroot, on_line) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("forge: cannot run {rustc}: {e}");
@@ -881,10 +941,124 @@ fn is_sysroot_crate(args: &[String]) -> bool {
     args.windows(2).any(|w| w[0] == "-Z" && w[1] == "force-unstable-if-unmarked") || args.iter().any(|a| a == "-Zforce-unstable-if-unmarked")
 }
 
+/// Is standard input the null device (nothing to read)?
+fn stdin_is_null() -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    match (fs::metadata("/dev/fd/0"), fs::metadata("/dev/null")) {
+        (Ok(a), Ok(b)) => a.file_type().is_char_device() && a.rdev() == b.rdev(),
+        _ => false,
+    }
+}
+
+/// The key of a question to rustc ([`probe`]), or `None` if `args` is not
+/// one whose answer only depends on what the key holds.
+fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = (String, String)>) -> Option<String> {
+    let version = args.len() == 1 && args[0] == "-vV";
+    // `rustc - --crate-name ___ --print=file-names --print=cfg ...
+    // [--target T] [RUSTFLAGS]`: the crate is the (empty) standard input.
+    let mut target_info = args.first().is_some_and(|a| a == "-") && args.iter().any(|a| a.starts_with("--print"));
+    let mut i = 1;
+    while target_info && i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        let two = matches!(a, "--crate-name" | "--crate-type" | "--target" | "--cfg" | "--check-cfg" | "-C" | "-Z" | "--print");
+        let one = ["--print=", "--crate-type=", "--target=", "--cfg=", "--check-cfg=", "-C", "-Z", "-W", "-A"].iter().any(|p| a.starts_with(p));
+        if two && i < args.len() {
+            i += 1;
+        } else if !one {
+            target_info = false;
+        }
+    }
+    // `-C target-cpu=native` asks about this machine, and the answers may
+    // be on a disk that several machines share.
+    if !(version || target_info) || args.iter().any(|a| a.contains("native")) {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.field("forge-probe-v1");
+    h.field(&ctx.rustc_id);
+    h.field(rustc);
+    h.field(fs::metadata(rustc).ok().map(|md| stamp(&md)).unwrap_or_default());
+    for a in args {
+        h.field(a);
+        // A target specification, a codegen backend: files named by an
+        // argument are part of the question.
+        for file in mentioned_files(a) {
+            h.field(file_stamp(&file));
+        }
+    }
+    // What rustc itself reads from the environment (`RUSTC_BOOTSTRAP`,
+    // ...). Target specifications found through `RUST_TARGET_PATH` are
+    // files no argument names.
+    let env: BTreeMap<String, String> = env.filter(|(k, _)| k.starts_with("RUST")).collect();
+    if env.contains_key("RUST_TARGET_PATH") {
+        return None;
+    }
+    for (k, v) in &env {
+        h.field(k);
+        h.field(v);
+    }
+    Some(h.hex())
+}
+
+/// In a new target directory, before it compiles anything, cargo asks
+/// rustc four questions, one after the other: its version (`-vV`, twice)
+/// and what the host and the target are like (`--print=cfg` and others):
+/// 80 ms of rustc start-ups at the head of every cold build. The answers
+/// only depend on the compiler, the arguments and a few environment
+/// variables: they are kept next to the front-end's own copy of
+/// `rustc -vV` (`$FORGE_HOME/cache`, not the store: they are facts about
+/// the toolchain, not build products), and given from there.
+/// `FORGE_NO_PROBE_CACHE=1` asks rustc every time.
+/// Returns the exit code if this was such a question.
+fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
+    if std::env::var_os("FORGE_NO_PROBE_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    let key = probe_key(ctx, rustc, args, std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))))?;
+    // The crate of a `--print` question is standard input: only the empty
+    // one is known.
+    if args[0] == "-" && !stdin_is_null() {
+        return None;
+    }
+    let dir = store::forge_home().join("cache");
+    let file = dir.join(format!("probe-{}", &key[..32]));
+    // The answer: the length of standard output on the first line, then
+    // standard output, then standard error.
+    let split = |data: &[u8]| -> Option<(usize, usize)> {
+        let nl = data.iter().position(|&b| b == b'\n')?;
+        let n: usize = std::str::from_utf8(&data[..nl]).ok()?.parse().ok()?;
+        (nl + 1 + n <= data.len()).then_some((nl + 1, nl + 1 + n))
+    };
+    if let Ok(data) = fs::read(&file) {
+        if let Some((start, end)) = split(&data) {
+            let _ = io::stdout().write_all(&data[start..end]);
+            let _ = io::stderr().write_all(&data[end..]);
+            return Some(0);
+        }
+    }
+    let out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
+    if out.status.success() {
+        let mut data = format!("{}\n", out.stdout.len()).into_bytes();
+        data.extend_from_slice(&out.stdout);
+        data.extend_from_slice(&out.stderr);
+        let tmp = dir.join(format!("probe-{}.tmp{}", &key[..32], std::process::id()));
+        if fs::create_dir_all(&dir).is_ok() && fs::write(&tmp, data).is_ok() {
+            let _ = fs::rename(&tmp, &file);
+        }
+    }
+    let _ = io::stdout().write_all(&out.stdout);
+    let _ = io::stderr().write_all(&out.stderr);
+    Some(out.status.code().unwrap_or(1))
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some((rustc, rargs)) = args.split_first() else { return 2 };
-    let Some(ctx) = Ctx::from_env() else { return exec_plain(rustc, rargs, &[]) };
-    let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[]) };
+    let Some(ctx) = Ctx::from_env() else { return exec_plain(rustc, rargs, &[], None) };
+    if let Some(code) = probe(&ctx, rustc, rargs) {
+        return code;
+    }
+    let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[], None) };
 
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
@@ -923,15 +1097,17 @@ pub fn run(args: &[String]) -> i32 {
     if uses_forge {
         extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
     }
+    let sdkroot = link_step(&ctx, &inv, rargs, &mut extra);
+    let sdkroot = sdkroot.as_deref();
     if ctx.no_store {
-        let Some(marker) = &marker else { return exec_plain(rustc, rargs, &extra) };
-        return match run_rustc(rustc, rargs, &extra, |_| {}) {
+        let Some(marker) = &marker else { return exec_plain(rustc, rargs, &extra, sdkroot) };
+        return match run_rustc(rustc, rargs, &extra, sdkroot, |_| {}) {
             Ok((Some(0), ..)) => 0,
             Ok((code, stderr, _)) => {
                 note_backend_failure(&ctx, &inv, marker, code, &stderr);
                 code.unwrap_or(1)
             }
-            Err(_) => exec_plain(rustc, rargs, &extra),
+            Err(_) => exec_plain(rustc, rargs, &extra, sdkroot),
         };
     }
 
@@ -950,8 +1126,8 @@ pub fn run(args: &[String]) -> i32 {
     if inv.is_link() && !complete {
         why_not = why_not.or(Some("a dependency was not built by forge"));
     }
-    let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra) };
-    let unit = Unit { llvm_only_marker: marker.as_deref(), ctx: &ctx, inv: &inv, paths: &paths, store: &store, k1, complete };
+    let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra, sdkroot) };
+    let unit = Unit { llvm_only_marker: marker.as_deref(), ctx: &ctx, inv: &inv, paths: &paths, store: &store, k1, complete, sdkroot };
     if why_not.is_none() {
         let mut hashes = HashMap::new();
         for (path, m) in store.manifests(&unit.k1) {
@@ -1133,6 +1309,40 @@ mod tests {
     }
 
     #[test]
+    fn probes_are_cargos_questions_and_nothing_else() {
+        let f = Fixture::new("probe");
+        let key = |cmdline: &str, env: &[(&str, &str)]| {
+            probe_key(&f.ctx, "/toolchain/bin/rustc", &args(cmdline), env.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+        };
+        let info = "- --crate-name ___ --print=file-names --target aarch64-apple-darwin --crate-type bin --crate-type rlib \
+                    --print=sysroot --print=split-debuginfo --print=crate-name --print=cfg -Wwarnings";
+        let version = key("-vV", &[]).expect("the version is a probe");
+        let host = key(&info.replace(" --target aarch64-apple-darwin", ""), &[]).expect("the host's cfg is a probe");
+        let target = key(info, &[]).expect("the target's cfg is a probe");
+        assert!(version != host && host != target);
+        // Flags from RUSTFLAGS are part of the question; so is what rustc
+        // reads from the environment, and nothing else of it.
+        assert_ne!(key(&format!("{info} -C target-feature=+neon"), &[]).unwrap(), target);
+        assert_ne!(key(info, &[("RUSTC_BOOTSTRAP", "1")]).unwrap(), target);
+        assert_eq!(key(info, &[("HOME", "/somewhere"), ("CARGO_PKG_NAME", "x")]).unwrap(), target);
+        // Another compiler has other answers.
+        let mut other = f.ctx.clone();
+        other.rustc_id = "rustc 2.0".into();
+        assert_ne!(probe_key(&other, "/toolchain/bin/rustc", &args(info), std::iter::empty()).unwrap(), target);
+        assert_ne!(probe_key(&f.ctx, "/other/bin/rustc", &args(info), std::iter::empty()).unwrap(), target);
+        // Not probes: a compilation, a question about a source file, an
+        // option this does not know, this machine's CPU.
+        assert!(key(&f.cmdline(), &[]).is_none());
+        assert!(key("src/lib.rs --crate-name foo --print=file-names", &[]).is_none());
+        assert!(key("--version", &[]).is_none());
+        assert!(key("-vV --sysroot /x", &[]).is_none());
+        assert!(key(&format!("{info} --sysroot /x"), &[]).is_none());
+        assert!(key(&format!("{info} -C target-cpu=native"), &[]).is_none());
+        assert!(key(info, &[("RUST_TARGET_PATH", "/specs")]).is_none());
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
     fn key_ignores_where_the_project_lives() {
         let a = Fixture::new("reloc-a");
         let b = Fixture::new("reloc-b");
@@ -1198,6 +1408,41 @@ mod tests {
         assert_eq!(p.norm_input("/forge-out-dir/x/gen.rs"), "$OUT_DIR/gen.rs");
         assert_eq!(q.resolve_input("$OUT_DIR/gen.rs").unwrap(), Path::new("/b/t/release/build/x/out/gen.rs"));
         assert!(p.to_template("already has $FORGE{OUT} in it").is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn link_steps_use_what_the_front_end_found() {
+        let mut f = Fixture::new("linkstep");
+        let session = f.dir.join("session");
+        f.ctx.session = Some(session.clone());
+        let step = |f: &Fixture, cmdline: &str| {
+            let a = args(cmdline);
+            let mut extra = Vec::new();
+            let sdk = link_step(&f.ctx, &Invocation::parse(&a).unwrap(), &a, &mut extra);
+            (extra.join(" "), sdk)
+        };
+        let lib = f.cmdline();
+        let bin = lib.replace("--crate-type lib", "--crate-type bin") + " -C strip=debuginfo";
+        let script = bin.replace("--crate-name foo", "--crate-name build_script_build");
+        let mac = lib.replace("--crate-type lib", "--crate-type proc-macro") + " -C strip=debuginfo";
+        // Before the front-end has its answers, only what needs none.
+        assert_eq!(step(&f, &bin), (String::new(), None));
+        assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S".to_string(), None));
+        fs::write(link_tools_file(&session), "/tools/cc\n/sdks/MacOSX.sdk\n").unwrap();
+        let sdk = Some("/sdks/MacOSX.sdk".to_string()).filter(|_| std::env::var_os("SDKROOT").is_none());
+        // A library does not link; an executable keeps its `strip`.
+        assert_eq!(step(&f, &lib), (String::new(), None));
+        assert_eq!(step(&f, &bin), ("-Clinker=/tools/cc".to_string(), sdk.clone()));
+        assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
+        assert_eq!(step(&f, &mac), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
+        // The user's linker stays, and so does another target's.
+        assert_eq!(step(&f, &(bin.clone() + " -C linker=/my/ld")), (String::new(), sdk.clone()));
+        assert_eq!(step(&f, &(bin.clone() + " --target aarch64-unknown-linux-gnu")), (String::new(), None));
+        // An answer that is not a path is no answer.
+        fs::write(link_tools_file(&session), "\n/sdks/MacOSX.sdk\n").unwrap();
+        assert_eq!(step(&f, &bin), (String::new(), sdk));
+        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
