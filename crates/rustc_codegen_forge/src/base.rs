@@ -389,7 +389,14 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     }
 
     pub fn create_stack_slot(&mut self, size: u32, align: u32) -> Pointer {
-        if align <= 16 {
+        // x86-64 (not Windows) realigns the frame for slots aligned above
+        // 16 bytes (`and rsp, -align`), so such a slot is an ordinary slot:
+        // AVX2 code's 32-byte vectors are addressed directly, not through a
+        // pointer computed, spilled and reloaded for each.
+        let realigned_frame = self.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+            && !self.tcx.sess.target.is_like_windows
+            && align <= 4096;
+        if align <= 16 || realigned_frame {
             let ss = self.bcx.func.create_stack_slot(size.max(1), align);
             Pointer::stack_slot(ss)
         } else {

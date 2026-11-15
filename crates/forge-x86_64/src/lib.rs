@@ -98,7 +98,7 @@ impl TargetIsa for X64Isa {
         let func = legal.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
-            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0 };
+            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, self.darwin)
         })();
