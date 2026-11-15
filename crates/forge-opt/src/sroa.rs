@@ -501,8 +501,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
     let nb = f.blocks.len();
 
     // Per-var def blocks and upward-exposed use blocks.
-    let mut def_blocks: Vec<Vec<Block>> = vec![Vec::new(); nvars];
-    let mut ue_blocks: Vec<Vec<Block>> = vec![Vec::new(); nvars];
+    let mut def_blocks: Vec<SmallVec<[Block; 4]>> = vec![SmallVec::new(); nvars];
+    let mut ue_blocks: Vec<SmallVec<[Block; 4]>> = vec![SmallVec::new(); nvars];
     let mut def_stamp = vec![u32::MAX; nvars];
     let mut use_stamp = vec![u32::MAX; nvars];
     for &b in &dt.rpo {

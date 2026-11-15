@@ -293,7 +293,8 @@ pub fn use_counts(f: &Function) -> Vec<u32> {
 pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let mut seen = BitSet::new(f.blocks.len());
-    let mut stack = vec![entry];
+    let mut stack = Vec::with_capacity(f.layout.len().min(32));
+    stack.push(entry);
     seen.insert(entry.index());
     while let Some(b) = stack.pop() {
         if let Some(t) = f.terminator(b) {

@@ -288,7 +288,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         child: usize,
         mem_out: Vec<MemFact>,
     }
-    let mut stack: Vec<Frame> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::with_capacity(dt.rpo.len().min(16));
     let mut out: Vec<Inst> = Vec::new();
     let mut clean = vec![CLEAN_UNKNOWN; if has_loads { nblocks } else { 0 }];
     let mut clean_local = vec![CLEAN_UNKNOWN; if has_loads && !clobbers_local.is_empty() { nblocks } else { 0 }];

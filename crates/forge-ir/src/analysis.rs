@@ -260,7 +260,8 @@ impl DomTree {
         let mut pre = vec![0u32; n];
         let mut post = vec![0u32; n];
         let mut counter = 0u32;
-        let mut stack: Vec<(Block, usize)> = vec![(entry, 0)];
+        let mut stack: Vec<(Block, usize)> = Vec::with_capacity(rpo.len().min(32));
+        stack.push((entry, 0));
         pre[entry.index()] = counter;
         counter += 1;
         while let Some(&mut (b, ref mut i)) = stack.last_mut() {

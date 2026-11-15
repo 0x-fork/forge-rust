@@ -22,10 +22,10 @@ use crate::util::*;
 #[derive(Default, Clone)]
 struct Slot {
     bad: bool,
-    /// (store, offset, size)
-    stores: Vec<(Inst, i64, i64)>,
+    /// (store, offset, size); nothing is recorded once the slot is bad.
+    stores: smallvec::SmallVec<[(Inst, i64, i64); 4]>,
     /// (load, offset, size)
-    loads: Vec<(Inst, i64, i64)>,
+    loads: smallvec::SmallVec<[(Inst, i64, i64); 4]>,
 }
 
 fn is_mem_read_call(decls: &ModuleDecls, callee: FuncId) -> bool {
@@ -85,6 +85,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             for v in uses {
                 let Some((s, o)) = der.get(v) else { continue };
                 let sl = &mut slots[s as usize];
+                if sl.bad {
+                    continue;
+                }
                 match d {
                     InstData::Load { ty, flags, offset, .. } if !flags.contains(MemFlags::VOLATILE) => {
                         if let Some(o) = o {
