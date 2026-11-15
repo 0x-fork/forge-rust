@@ -160,6 +160,90 @@ fn is_bool(f: &Function, v: Value) -> bool {
         || (f.value_type(v) == Type::I8 && umax_of(f, v, 0) <= 1)
 }
 
+/// The bits of `v` that may be set.
+fn possible_bits(f: &Function, v: Value, depth: u32) -> u128 {
+    let ty = f.value_type(v);
+    let full = mask(ty, u128::MAX);
+    if !ty.is_int() {
+        return u128::MAX;
+    }
+    if depth > 4 {
+        return full;
+    }
+    let from_umax = |f: &Function| {
+        let um = umax_of(f, v, depth);
+        if um == 0 { 0 } else { (u128::MAX >> um.leading_zeros()) & full }
+    };
+    let Some(d) = f.value_inst_data(v) else { return full };
+    match *d {
+        InstData::Iconst { .. } => iconst_of(f, v).unwrap().1,
+        InstData::Binary { op, args: [a, b] } => match op {
+            BinaryOp::Band => possible_bits(f, a, depth + 1) & possible_bits(f, b, depth + 1),
+            BinaryOp::Bor | BinaryOp::Bxor => possible_bits(f, a, depth + 1) | possible_bits(f, b, depth + 1),
+            BinaryOp::Ishl => match iconst_of(f, b) {
+                Some((_, s)) if s < ty.bits() as u128 => (possible_bits(f, a, depth + 1) << s) & full,
+                _ => full,
+            },
+            BinaryOp::Ushr => match iconst_of(f, b) {
+                Some((_, s)) if s < ty.bits() as u128 => possible_bits(f, a, depth + 1) >> s,
+                _ => from_umax(f),
+            },
+            _ => from_umax(f),
+        },
+        _ => from_umax(f),
+    }
+}
+
+/// What can stand for a value where only some of its bits are read.
+enum Demanded {
+    /// Nothing simpler than the value itself.
+    Same,
+    Val(Value),
+    Const(u128),
+}
+
+/// A value or constant that agrees with `v` on the bits of `want`, found
+/// by leaving out the `or`, `xor` and `and` operands that cannot change
+/// those bits.
+fn demanded(f: &Function, v: Value, want: u128, depth: u32) -> Demanded {
+    let v = f.resolve(v);
+    if let Some((_, k)) = iconst_of(f, v) {
+        return Demanded::Const(k);
+    }
+    if !f.value_type(v).is_int() || depth > 6 {
+        return Demanded::Same;
+    }
+    if possible_bits(f, v, 0) & want == 0 {
+        return Demanded::Const(0);
+    }
+    let through = |x: Value| match demanded(f, x, want, depth + 1) {
+        Demanded::Same => Demanded::Val(f.resolve(x)),
+        d => d,
+    };
+    match f.value_inst_data(v) {
+        Some(&InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor, args: [x, y] }) => {
+            if possible_bits(f, x, 0) & want == 0 {
+                through(y)
+            } else if possible_bits(f, y, 0) & want == 0 {
+                through(x)
+            } else {
+                Demanded::Same
+            }
+        }
+        Some(&InstData::Binary { op: BinaryOp::Band, args: [x, y] }) => {
+            let keeps = |m: Value| iconst_of(f, m).is_some_and(|(_, k)| k & want == want);
+            if keeps(y) {
+                through(x)
+            } else if keeps(x) {
+                through(y)
+            } else {
+                Demanded::Same
+            }
+        }
+        _ => Demanded::Same,
+    }
+}
+
 /// An upper bound on the unsigned value of `v`.
 pub fn umax_of(f: &Function, v: Value, depth: u32) -> u128 {
     umax_upto(f, v, depth, 4)
@@ -1030,6 +1114,18 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if possible_bits & !k == 0 {
                 // `a` only has bits inside the mask.
                 return Act::Replace(a);
+            }
+            // Only the bits of the mask are read: what `a` ors in or masks
+            // off elsewhere is skipped (a 32-bit field put into a word
+            // piece by piece, then taken out again).
+            match demanded(c.f, a, k, 0) {
+                Demanded::Val(x) if c.ty(x) == ty => return Act::Rewrite(InstData::Binary { op, args: [x, b] }),
+                Demanded::Const(v) => {
+                    if let Some(v) = c.konst(ty, v & k) {
+                        return Act::Replace(v);
+                    }
+                }
+                _ => {}
             }
             reassoc_bitop(c, op, a, k, da)
         }
