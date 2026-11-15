@@ -1182,6 +1182,15 @@ impl RegAllocator {
         if cur.next_reg_use(start).is_none_or(|u| u >= eff) {
             return false;
         }
+        // A split inside a loop that `cur` already lives at the entry of
+        // (a loop-carried or invariant value losing its register, typically
+        // at a call clobber) moves it on every turn: evict instead.
+        if eff < end {
+            let h = self.loop_inner[self.inst_block[(eff / 2) as usize] as usize];
+            if h != NONE && cur.covers(self.block_start[h as usize]) {
+                return false;
+            }
+        }
         self.assign(id, best, env);
         let child = self.split(id, eff);
         if child != NONE {
