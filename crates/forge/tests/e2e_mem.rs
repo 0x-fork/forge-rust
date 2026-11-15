@@ -1143,3 +1143,51 @@ int main(void) {
         assert!(dis.contains("#0x10]!"), "the store is pre-index:\n{dis}");
     }
 }
+
+/// Code nothing falls into stands after a jump to it, and the jump is
+/// gone: here the join `block3` follows `block2` (whose `b` to it went),
+/// not the return of `block4` after which it is laid out.
+#[test]
+fn a_run_follows_a_jump_to_it() {
+    require_cc!();
+    let ir = r#"
+decl @ext(i64) -> i64 import
+
+func @chain(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, p: i64):
+  brif a, block1, block2
+block2:
+  v2 = call @ext(p)
+  jump block3(v2)
+block1:
+  brif b, block4, block3(a)
+block4:
+  v1 = iconst.i64 7
+  return v1
+block3(x: i64):
+  v3 = load.i64 p
+  v4 = iadd v3, x
+  v5 = call @ext(v4)
+  v6 = iadd v5, x
+  return v6
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t chain(int64_t, int64_t, int64_t *);
+int64_t ext(int64_t x) { return x > 1000 ? 5 : x * 2; }
+int main(void) {
+    int64_t m = 100;
+    printf("%lld %lld %lld\n", chain(1, 1, &m), chain(3, 0, &m), chain(0, 0, &m));
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("chain", ir, c, opt), "7 209 215\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("\tb\t").count(), 0, "no jump to the join:\n{dis}");
+    }
+}

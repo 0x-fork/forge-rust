@@ -249,7 +249,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         let mut num_insts = em.num_insts;
         ec.slot_off = slot_off;
         r?;
-        num_insts -= merge_jump_tails(ec);
+        num_insts -= merge_jump_tails(ec, long);
         // Resolve fixups.
         let mut ok = true;
         let mut widen: Vec<u32> = Vec::new();
@@ -399,7 +399,7 @@ fn position_independent(w: u32) -> bool {
 /// runs the same instructions, the jump among them. Labels inside the
 /// removed code move to the copy; when nothing else reaches the `b`, it
 /// goes too. Returns the number of instructions removed.
-fn merge_jump_tails(ec: &mut EmitCtx) -> u32 {
+fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
     const MAX_TAIL: u32 = 16;
     let word = |code: &[u8], at: u32| u32::from_le_bytes(code[at as usize..at as usize + 4].try_into().unwrap());
     let mut state = std::mem::take(&mut ec.word_state);
@@ -523,10 +523,196 @@ fn merge_jump_tails(ec: &mut EmitCtx) -> u32 {
         }
         removed += remove_code(ec, &merges, &state);
     }
+    if !long {
+        removed += chain_runs(ec, &mut state);
+    }
     removed += fuse_pre_index(ec, &mut merges, &mut state);
     ec.word_state = state;
     ec.merges = merges;
     removed / 4
+}
+
+/// Block placement on the emitted code. A *run* is the code from one
+/// instruction nothing falls into (it follows a `b`, `br`, `ret`, `brk` or
+/// a jump table) up to the next: wherever it stands, it is entered by
+/// branches only. A run some `b` at the end of another run goes to is
+/// placed right after that run, and the `b` is removed:
+///
+/// ```text
+///         cbz x0, 1f                 cbz x0, 1f
+///         ...                        ...
+///         b 2f                   2:  ldr x0, [x19]
+///     1:  ...                        ...
+///         ret                        ret
+///     2:  ldr x0, [x19]          1:  ...
+///         ...                        ret
+///         ret
+/// ```
+/// The first run stays first, and so does a run holding a jump table or
+/// one of its targets (a table reaches them by short forward offsets).
+/// Not with long branches (a conditional branch then hops over the `b`
+/// after it). Returns the number of bytes removed.
+fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
+    const START: u8 = 1;
+    const TABLE: u8 = 2;
+    const FIXED: u8 = 4;
+    const MOVED: u8 = 8;
+    const GONE_W: u8 = 16;
+    let len = ec.code.len();
+    let n = len / 4;
+    // (Every `tbz` stays in reach: 32 KB.)
+    if len % 4 != 0 || len >= 1 << 15 {
+        return 0;
+    }
+    let word = |code: &[u8], i: usize| u32::from_le_bytes(code[4 * i..4 * i + 4].try_into().unwrap());
+    let uncond = |w: u32| w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000;
+    let dest = |label_off: &[u32], forward: &[u32], f: &Fixup| match f.kind {
+        FixKind::Gone => NONE,
+        FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
+        _ => label_off[forward[f.label as usize] as usize],
+    };
+    // Some `b` goes to an instruction that follows an unconditional one?
+    let any = ec.fixups.iter().any(|f| {
+        matches!(f.kind, FixKind::B26 | FixKind::B26At) && {
+            let t = dest(&ec.label_off, &ec.forward, f) as usize;
+            t >= 4 && t < len && t % 4 == 0 && uncond(word(&ec.code, t / 4 - 1))
+        }
+    });
+    if !any {
+        return 0;
+    }
+    state.clear();
+    state.resize(n, 0);
+    let is_jt = |k: FixKind| matches!(k, FixKind::Jt32 { .. } | FixKind::Jt8 { .. } | FixKind::Jt16 { .. });
+    for f in ec.fixups.iter() {
+        if is_jt(f.kind) {
+            state[f.at as usize / 4] |= TABLE;
+        }
+    }
+    // Run starts (word indices), in order.
+    let mut starts: Vec<u32> = Vec::new();
+    let mut ended = true;
+    for i in 0..n {
+        if state[i] & TABLE != 0 {
+            ended = true;
+            continue;
+        }
+        if ended {
+            state[i] |= START;
+            starts.push(i as u32);
+        }
+        ended = uncond(word(&ec.code, i));
+    }
+    let nr = starts.len();
+    let run_of = |starts: &[u32], i: usize| starts.partition_point(|&s| s as usize <= i) - 1;
+    for f in ec.fixups.iter() {
+        if is_jt(f.kind) {
+            // The table's run and its targets' runs stay.
+            state[starts[run_of(&starts, f.at as usize / 4)] as usize] |= FIXED;
+            let t = dest(&ec.label_off, &ec.forward, f) as usize;
+            if t < len {
+                state[starts[run_of(&starts, t / 4)] as usize] |= FIXED;
+            }
+        }
+    }
+    // Chains: `succ[k]` is the run placed after run `k`; `parent` (union
+    // find) keeps them free of cycles.
+    let mut parent: Vec<u32> = (0..nr as u32).collect();
+    let mut succ: Vec<u32> = vec![NONE; nr];
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+    let mut chained = 0u32;
+    for i in 0..ec.fixups.len() {
+        let f = ec.fixups[i];
+        if !matches!(f.kind, FixKind::B26 | FixKind::B26At) {
+            continue;
+        }
+        let a = f.at as usize / 4;
+        let t = dest(&ec.label_off, &ec.forward, &f) as usize;
+        if word(&ec.code, a) & 0xfc00_0000 != 0x1400_0000 || t >= len || t % 4 != 0 {
+            continue;
+        }
+        let ti = t / 4;
+        if ti == 0 || state[ti] & START == 0 || state[ti] & (FIXED | MOVED) != 0 {
+            continue;
+        }
+        let (k, r) = (run_of(&starts, a), run_of(&starts, ti));
+        let k_end = if k + 1 < nr { starts[k + 1] as usize } else { n };
+        if a + 1 != k_end || succ[k] != NONE {
+            continue;
+        }
+        let (pk, pr) = (find(&mut parent, k as u32), find(&mut parent, r as u32));
+        if pk == pr {
+            continue;
+        }
+        parent[pr as usize] = pk;
+        succ[k] = r as u32;
+        state[ti] |= MOVED;
+        state[a] |= GONE_W;
+        ec.fixups[i].kind = FixKind::Gone;
+        chained += 1;
+    }
+    if chained == 0 {
+        return 0;
+    }
+    // The new code, and where each old word went (a removed `b`: where the
+    // run it went to now starts).
+    let mut newpos: Vec<u32> = vec![0; n + 1];
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    for h in 0..nr {
+        if state[starts[h] as usize] & MOVED != 0 {
+            continue;
+        }
+        let mut r = h;
+        loop {
+            let (s, e) = (starts[r] as usize, if r + 1 < nr { starts[r + 1] as usize } else { n });
+            for i in s..e {
+                newpos[i] = out.len() as u32;
+                if state[i] & GONE_W == 0 {
+                    out.extend_from_slice(&ec.code[4 * i..4 * i + 4]);
+                }
+            }
+            if succ[r] == NONE {
+                break;
+            }
+            r = succ[r] as usize;
+        }
+    }
+    newpos[n] = out.len() as u32;
+    debug_assert_eq!(out.len() as u32, len as u32 - 4 * chained);
+    let map = |p: u32| newpos[p as usize / 4] + p % 4;
+    for l in ec.label_off.iter_mut() {
+        if *l != NONE {
+            *l = map(*l);
+        }
+    }
+    for f in ec.fixups.iter_mut() {
+        match &mut f.kind {
+            FixKind::Gone => continue,
+            FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label = map(f.label),
+            FixKind::Jt32 { base } | FixKind::Jt8 { base, .. } | FixKind::Jt16 { base, .. } => *base = map(*base),
+            _ => {}
+        }
+        f.at = map(f.at);
+    }
+    for r in ec.relocs.iter_mut() {
+        r.offset = map(r.offset);
+    }
+    for f in ec.pool_fix.iter_mut() {
+        f.0 = map(f.0);
+    }
+    for c in ec.call_sites.iter_mut() {
+        if c.0 != NONE {
+            c.0 = map(c.0);
+        }
+    }
+    ec.code = out;
+    4 * chained
 }
 
 /// Pre-index accesses on the emitted code, for the pairs that only stand
