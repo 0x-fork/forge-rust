@@ -1127,6 +1127,20 @@ pub fn run(args: &[String]) -> i32 {
         why_not = why_not.or(Some("a dependency was not built by forge"));
     }
     let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra, sdkroot) };
+    // The whole-program step of an executable keeps its result in the
+    // store, under what it read (the plugin's `lto` module): the key of
+    // this unit holds the project's path, that one does not.
+    if uses_forge && inv.is_link() {
+        let mut h = Sha256::new();
+        h.field("forge-lto-cache-v1");
+        h.field(&ctx.rustc_id);
+        h.field(&ctx.backend_id);
+        // SAFETY: the wrapper has one thread.
+        unsafe {
+            std::env::set_var("__FORGE_LTO_CACHE", store.lto_dir());
+            std::env::set_var("__FORGE_LTO_CACHE_ID", h.hex());
+        }
+    }
     let unit = Unit { llvm_only_marker: marker.as_deref(), ctx: &ctx, inv: &inv, paths: &paths, store: &store, k1, complete, sdkroot };
     if why_not.is_none() {
         let mut hashes = HashMap::new();

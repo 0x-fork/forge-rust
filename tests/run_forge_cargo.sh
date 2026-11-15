@@ -266,10 +266,16 @@ cd $W
 for p in one two; do
   mkdir -p $T/$p && cp -R $ROOT/bench/realworld/Cargo.toml $ROOT/bench/realworld/src $T/$p/
 done
+wholes() { find $FORGE_HOME/store/v1/lto -name '*.o' 2>/dev/null | wc -l | tr -d ' '; }
 cd $T/one && log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
+wholes1=$(wholes)
 cp $T/one/Cargo.lock $T/two/
 cd $T/two && log=$($FORGE build --release 2>&1)
 check "second project: only its own crate is compiled" 1 "$(compiled "$log")"
+if [ "$(uname -s)" = Darwin ]; then
+  check "first project: its whole program went to the store" yes "$([ "$wholes1" -ge 1 ] && echo yes)"
+  check "second project: its whole program is the one in the store" "$wholes1" "$(wholes)"
+fi
 check "second project: same output" "$($T/one/target/release/realworld | md5)" "$($T/two/target/release/realworld | md5)"
 ( cd $T/one && $CARGO build -q --release --target-dir $T/ref2 )
 check "realworld: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$($T/two/target/release/realworld | md5)"
@@ -286,6 +292,35 @@ if [ "$(uname -s)" = Darwin ]; then
   check "FORGE_LTO=0: no Forge IR" "" "$(find $T/nolto -name '*.forge-lto' | head -1)"
   check "FORGE_LTO=0: same output" "$($T/ref2/release/realworld | md5)" "$($T/nolto/release/realworld | md5)"
   check "the whole program is the smaller binary" yes "$([ "$(wc -c < target/release/realworld)" -lt "$(wc -c < $T/nolto/release/realworld)" ] && echo yes)"
+fi
+
+# The whole-program step keeps its result in the store under what it read
+# (the executable's IR and every dependency's): a copy of the project takes
+# it from there, a change in a dependency that leaves the executable's own
+# code as it was does not.
+if [ "$(uname -s)" = Darwin ]; then
+  mkdir -p $T/wp/app/src $T/wp/dep/src
+  printf '[workspace]\nmembers = ["app", "dep"]\nresolver = "2"\n' > $T/wp/Cargo.toml
+  printf '[package]\nname = "wpapp"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nwpdep = { path = "../dep" }\n' > $T/wp/app/Cargo.toml
+  printf '[package]\nname = "wpdep"\nversion = "0.1.0"\nedition = "2021"\n' > $T/wp/dep/Cargo.toml
+  echo 'fn main() { println!("{}", wpdep::answer()); }' > $T/wp/app/src/main.rs
+  echo '#[inline(never)] pub fn answer() -> u32 { 41 }' > $T/wp/dep/src/lib.rs
+  cp -R $T/wp $T/wp2
+  cd $T/wp && log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
+  n=$(wholes)
+  check "whole program: built" 41 "$(./target/release/wpapp)"
+  cd $T/wp2 && log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
+  check "whole program: a copy of the project takes it from the store" "$n" "$(wholes)"
+  check "whole program: the copy's output" 41 "$(./target/release/wpapp)"
+  echo '#[inline(never)] pub fn answer() -> u32 { 42 }' > dep/src/lib.rs
+  log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
+  check "whole program: a changed dependency makes a new one" "$((n + 1))" "$(wholes)"
+  check "whole program: ... with the dependency's new code" 42 "$(./target/release/wpapp)"
+  echo '#[inline(never)] pub fn answer() -> u32 { 41 }' > dep/src/lib.rs
+  log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
+  check "whole program: the dependency changed back, nothing new" "$((n + 1))" "$(wholes)"
+  check "whole program: ... and the old code again" 41 "$(./target/release/wpapp)"
+  cd $T/two
 fi
 
 # A profile that asks for LTO: Forge's whole-program mode (FORGE_LTO=1), the

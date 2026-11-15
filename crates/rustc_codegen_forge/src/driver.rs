@@ -357,6 +357,47 @@ fn lto_raw(module: &ForgeModule) -> bool {
     matches!(module.opts.opt_level, crate::backend::OptLevel::O0) || crate::env_flag("FORGE_LTO_RAW")
 }
 
+/// Where the store keeps the object of this module's whole-program step
+/// (see `crate::lto`), and the hint to leave with it: for an executable
+/// about to link its dependencies' modules, in a build that has a cache.
+/// The key is everything the step reads: the dependencies' modules (their
+/// bytes), this module as the sidecars print one, the names the step makes
+/// local or keeps, the assembly, the options, and the identity of rustc
+/// and of the plugin (`__FORGE_LTO_CACHE_ID`).
+fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, PathBuf)> {
+    let crate::lto::Role::Link(paths) = &module.lto else { return None };
+    if !module.whole_crate || module.dump_ir {
+        return None;
+    }
+    crate::lto::cache_root()?;
+    let t = Instant::now();
+    let deps = crate::lto::deps_key(paths)?;
+    let mut k = crate::lto::Key::new();
+    k.field(b"forge-whole-program 1");
+    k.field(std::env::var_os("__FORGE_LTO_CACHE_ID")?.as_encoded_bytes());
+    k.field(std::env::var_os("FORGE_LTO").unwrap_or_default().as_encoded_bytes());
+    k.field(name.as_bytes());
+    let o = &module.opts;
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc)).as_bytes());
+    for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
+        k.field(&(list.len() as u64).to_le_bytes());
+        for n in list {
+            k.field(n.as_bytes());
+        }
+    }
+    k.field(&(module.asm.len() as u64).to_le_bytes());
+    for (sym, text) in &module.asm {
+        k.field(sym.as_bytes());
+        k.field(text.as_bytes());
+    }
+    k.field(crate::backend::ir::print::module_to_string(&module.module).as_bytes());
+    let found = crate::lto::cache_paths(&deps, &k.hex(), crate::lto::hint());
+    if crate::env_flag("FORGE_TIME") {
+        eprintln!("[forge] {name}: whole-program key in {:?}", t.elapsed());
+    }
+    found
+}
+
 /// The whole-program step (see `crate::lto`) of a whole-crate module.
 fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
     use crate::backend::ir::Linkage;
@@ -507,12 +548,36 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let mut module = module;
+    let cache = whole_program_cache(&module, &name);
+    if let Some((object, _)) = &cache {
+        if let Ok(bytes) = std::fs::read(object) {
+            // Its age is what `forge gc` goes by.
+            let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
+            let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
+            std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
+            if crate::env_flag("FORGE_TIME") {
+                eprintln!("[forge] cgu {name}: whole program from the store, {} bytes", bytes.len());
+            }
+            return Ok(CompiledModule {
+                name,
+                kind,
+                object: Some(tmp_file),
+                global_asm_object: asm_object,
+                dwarf_object: None,
+                bytecode: None,
+                assembly: None,
+                llvm_ir: None,
+            });
+        }
+    }
     whole_program(&mut module, &name)?;
     let t0 = Instant::now();
     if module.dump_ir {
         eprintln!("; ===== module {name} =====\n{}", module.module);
     }
     let n_funcs = module.module.defined_funcs().count();
+    let is_whole_program = module.module.decls.whole_program;
     let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
     // A library's module for the whole-program mode: what the optimizer
     // made of it before the late pipeline.
@@ -537,6 +602,11 @@ fn emit_module(
     }
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
+    // Only a whole program: without one (`whole_program` gave up on a
+    // module it could not read) the object is the crate's alone.
+    if let (Some((object, hint)), true) = (&cache, is_whole_program) {
+        crate::lto::cache_put(object, hint, &bytes);
+    }
     if crate::env_flag("FORGE_TIME") {
         eprintln!("[forge] cgu {name}: {n_funcs} fns, {} bytes, backend {:?}", bytes.len(), t0.elapsed());
     }

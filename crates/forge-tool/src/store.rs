@@ -252,6 +252,12 @@ impl Store {
         Ok(Store { root })
     }
 
+    /// Where the Forge plugin keeps the objects of whole programs, by the
+    /// key of what the step read (the wrapper tells it; see `gc`).
+    pub fn lto_dir(&self) -> PathBuf {
+        self.root.join("lto")
+    }
+
     fn tmp_path(&self) -> PathBuf {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         self.root.join("tmp").join(format!("{}-{n}", std::process::id()))
@@ -489,6 +495,19 @@ impl Store {
             if old || opts.all {
                 let _ = fs::remove_file(&tmp);
             }
+        }
+        // Whole-program objects: by age (a hit renews it), like the units.
+        for dir in read_dir_paths(&self.lto_dir()) {
+            for path in read_dir_paths(&dir) {
+                let age = fs::metadata(&path).and_then(|m| m.modified()).map_or(Duration::ZERO, |t| now.duration_since(t).unwrap_or(Duration::ZERO));
+                if opts.all || opts.older_than.is_some_and(|limit| age >= limit) {
+                    let len = fs::metadata(&path).map_or(0, |m| m.len());
+                    if fs::remove_file(&path).is_ok() {
+                        report.bytes_freed += len;
+                    }
+                }
+            }
+            let _ = fs::remove_dir(&dir);
         }
         if opts.all {
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));

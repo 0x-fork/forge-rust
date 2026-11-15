@@ -178,26 +178,193 @@ pub(crate) fn read_all(paths: &[PathBuf]) -> Result<Vec<Loaded>, String> {
     })
 }
 
-type Pending = (Vec<PathBuf>, std::thread::JoinHandle<Result<Vec<Loaded>, String>>);
-static PREFETCH: std::sync::Mutex<Option<Pending>> = std::sync::Mutex::new(None);
+/// What the prefetch thread found.
+struct Fetched {
+    /// The key of the dependencies' modules, when the build has a cache.
+    deps_key: Option<String>,
+    /// The modules; `None` when the cache is expected to have the result
+    /// (see [`prefetch`]) and nothing was read.
+    loaded: Option<Result<Vec<Loaded>, String>>,
+}
+
+enum Fetch {
+    Running(std::thread::JoinHandle<Fetched>),
+    Done(Fetched),
+}
+
+impl Fetch {
+    fn wait(self) -> Fetched {
+        match self {
+            Fetch::Running(h) => h.join().unwrap_or_else(|_| Fetched { deps_key: None, loaded: Some(Err("reading a Forge LTO module panicked".into())) }),
+            Fetch::Done(f) => f,
+        }
+    }
+}
+
+/// What identifies the executable's source to [`prefetch`]: rustc's hash
+/// of the crate.
+static HINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub(crate) fn hint() -> &'static str {
+    HINT.get().map_or("none", |h| h.as_str())
+}
+
+static PREFETCH: std::sync::Mutex<Option<(Vec<PathBuf>, Fetch)>> = std::sync::Mutex::new(None);
 
 /// Starts reading the modules at `paths` on another thread, while rustc
 /// collects and lowers the executable's own code (on synbench, that hides
 /// the 105 ms of reading behind the 110 ms of mono item collection).
-pub(crate) fn prefetch(paths: &[PathBuf]) {
+/// With a cache ([`cache_root`]) the thread first hashes the files, and
+/// does not parse them when a build of the same dependencies and of the
+/// same source (`hint`) left its result there.
+pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
+    let _ = HINT.set(hint.clone());
     let owned = paths.to_vec();
-    let handle = std::thread::spawn(move || read_all(&owned));
-    *PREFETCH.lock().unwrap() = Some((paths.to_vec(), handle));
+    let handle = std::thread::spawn(move || {
+        let deps_key = cache_root().and_then(|_| deps_key_of(&owned));
+        if let (Some(root), Some(k)) = (cache_root(), &deps_key) {
+            if root.join(k).join(format!("hint-{hint}")).exists() {
+                return Fetched { deps_key, loaded: None };
+            }
+        }
+        Fetched { deps_key, loaded: Some(read_all(&owned)) }
+    });
+    *PREFETCH.lock().unwrap() = Some((paths.to_vec(), Fetch::Running(handle)));
 }
 
 /// The modules at `paths`: the prefetched ones when they are the same
 /// files, else read now.
 pub(crate) fn take_or_read(paths: &[PathBuf]) -> Result<Vec<Loaded>, String> {
     let pending = PREFETCH.lock().unwrap().take();
-    if let Some((p, h)) = pending {
+    if let Some((p, f)) = pending {
         if p == paths {
-            return h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()));
+            if let Some(loaded) = f.wait().loaded {
+                return loaded;
+            }
         }
     }
     read_all(paths)
+}
+
+// ---- the cache of the whole-program step ----
+//
+// The step's result (the object of the whole program) only depends on the
+// executable's own module, the dependencies' modules, the options and the
+// compiler. `forge` gives the plugin a directory of its store
+// (`__FORGE_LTO_CACHE`) and the identity of rustc and of the plugin
+// (`__FORGE_LTO_CACHE_ID`); the object is kept there as
+// `<key of the dependencies' modules>/<key of the rest>.o`. A second
+// project with the same program, or a project built again in a new target
+// directory, takes the object from there: rustc still runs for the
+// executable (its key in the store holds the project's path), but the
+// optimizer and the code generator do not.
+
+/// The cache directory, when this build has one. A knob of the plugin this
+/// list does not know (a debugging aid, a pass switch) turns the cache off:
+/// what it changes or prints is not in the key.
+pub(crate) fn cache_root() -> Option<PathBuf> {
+    const KNOWN: &[&str] = &[
+        "FORGE_LTO", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC",
+        "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD",
+    ];
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::var_os("__FORGE_LTO_CACHE").filter(|d| !d.is_empty())?;
+        std::env::var_os("__FORGE_LTO_CACHE_ID")?;
+        if std::env::vars_os().any(|(k, _)| k.to_str().is_none_or(|k| k.starts_with("FORGE_") && !KNOWN.contains(&k))) {
+            return None;
+        }
+        Some(PathBuf::from(dir))
+    })
+    .clone()
+}
+
+/// A 128-bit hash (two SipHash passes with different prefixes), in hex.
+pub(crate) struct Key(std::hash::DefaultHasher, std::hash::DefaultHasher);
+
+impl Key {
+    pub(crate) fn new() -> Key {
+        use std::hash::Hasher;
+        let (a, mut b) = (std::hash::DefaultHasher::new(), std::hash::DefaultHasher::new());
+        b.write(b"forge-lto-cache second half");
+        Key(a, b)
+    }
+
+    /// Adds one field, with its length: fields do not run into each other.
+    pub(crate) fn field(&mut self, data: &[u8]) {
+        use std::hash::Hasher;
+        for h in [&mut self.0, &mut self.1] {
+            h.write_u64(data.len() as u64);
+            h.write(data);
+        }
+    }
+
+    pub(crate) fn hex(&self) -> String {
+        use std::hash::Hasher;
+        format!("{:016x}{:016x}", self.0.finish(), self.1.finish())
+    }
+}
+
+/// The key of the modules at `paths`: their contents, in this order (the
+/// order they are linked in). `None` if one cannot be read.
+fn deps_key_of(paths: &[PathBuf]) -> Option<String> {
+    let hashes: Vec<Option<String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = paths
+            .iter()
+            .map(|p| {
+                s.spawn(move || {
+                    let mut k = Key::new();
+                    k.field(&std::fs::read(p).ok()?);
+                    Some(k.hex())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    let mut k = Key::new();
+    k.field(MAGIC.as_bytes());
+    for h in hashes {
+        k.field(h?.as_bytes());
+    }
+    Some(k.hex())
+}
+
+/// The key of the modules at `paths` (from the prefetch thread when it
+/// hashed these files), when the build has a cache.
+pub(crate) fn deps_key(paths: &[PathBuf]) -> Option<String> {
+    cache_root()?;
+    let mut slot = PREFETCH.lock().unwrap();
+    if let Some((p, f)) = slot.take() {
+        if p == paths {
+            let fetched = f.wait();
+            let key = fetched.deps_key.clone();
+            *slot = Some((p, Fetch::Done(fetched)));
+            return key.or_else(|| deps_key_of(paths));
+        }
+        *slot = Some((p, f));
+    }
+    drop(slot);
+    deps_key_of(paths)
+}
+
+/// Where the object for these keys is kept, and the file that tells the
+/// next build of the same source (`hint`) that it is there.
+pub(crate) fn cache_paths(deps_key: &str, own_key: &str, hint: &str) -> Option<(PathBuf, PathBuf)> {
+    let dir = cache_root()?.join(deps_key);
+    Some((dir.join(format!("{own_key}.o")), dir.join(format!("hint-{hint}"))))
+}
+
+/// Keeps `bytes` at `object` (written whole, then renamed), and leaves the
+/// hint. Errors are not errors of the build.
+pub(crate) fn cache_put(object: &Path, hint: &Path, bytes: &[u8]) {
+    let Some(dir) = object.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = object.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, object).is_ok() {
+        let _ = std::fs::write(hint, b"");
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

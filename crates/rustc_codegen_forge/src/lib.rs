@@ -136,7 +136,13 @@ impl CodegenBackend for ForgeCodegenBackend {
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
         if let lto::Role::Link(paths) = driver::lto_role(tcx) {
             if std::env::var_os("FORGE_LTO_ONLY").is_none() {
-                lto::prefetch(&paths);
+                // The crate's source, as rustc hashed it while reading: all
+                // the cache needs to guess that nothing changed.
+                let mut hint = lto::Key::new();
+                for f in tcx.sess.source_map().files().iter().filter(|f| f.cnum == rustc_hir::def_id::LOCAL_CRATE) {
+                    hint.field(format!("{:?}", f.src_hash).as_bytes());
+                }
+                lto::prefetch(&paths, hint.hex());
             }
         }
         driver::lower_ahead(tcx);
