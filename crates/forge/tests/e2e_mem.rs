@@ -391,6 +391,85 @@ block3:
     }
 }
 
+/// In a frame larger than the reach of `ldp`/`stp` from sp, the slots
+/// accessed in pairs lie in the windows above sp and below x29, and the
+/// address of a slot far from sp comes from x29.
+#[test]
+fn large_frame_pairs_and_addresses() {
+    require_cc!();
+    let ir = r#"
+decl @c_fill(i64) -> i64 import
+func @bigframe(i64, i64) -> i64 export {
+  ss0 = slot 1024 align 8
+  ss1 = slot 528 align 8
+  ss2 = slot 8192 align 8
+  ss3 = slot 16 align 8
+  ss4 = slot 64 align 8
+  ss5 = slot 528 align 8
+block0(a: i64, b: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  p2 = stack_addr ss2
+  p3 = stack_addr ss3
+  p4 = stack_addr ss4
+  p5 = stack_addr ss5
+  store a, p1
+  store b, p1+8
+  store b, p3
+  store a, p3+8
+  store a, p5+64
+  store b, p5+72
+  r0 = call @c_fill(p0)
+  r2 = call @c_fill(p2)
+  r4 = call @c_fill(p4)
+  x = load.i64 p1
+  y = load.i64 p1+8
+  z = load.i64 p3
+  w = load.i64 p3+8
+  k2 = iconst.i64 2
+  k4 = iconst.i64 4
+  k8 = iconst.i64 8
+  y2 = imul y, k2
+  z4 = imul z, k4
+  w8 = imul w, k8
+  s0 = iadd x, y2
+  s1 = iadd s0, z4
+  s2 = iadd s1, w8
+  s3 = iadd s2, r0
+  s4 = iadd s3, r2
+  s5 = iadd s4, r4
+  u = load.i64 p5+64
+  t = load.i64 p5+72
+  k16 = iconst.i64 16
+  k32 = iconst.i64 32
+  u16 = imul u, k16
+  t32 = imul t, k32
+  s6 = iadd s5, u16
+  s7 = iadd s6, t32
+  return s7
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+int64_t bigframe(int64_t, int64_t);
+int64_t c_fill(int64_t p) { memset((void *)p, 0x55, 64); return ((unsigned char *)p)[63] == 0x55; }
+int main(void) { printf("%lld\n", bigframe(3, 5)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("bigframe", ir, c, opt), "268\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        // (`str xzr, [sp]` probes the pages of the frame.)
+        let singles = dis.lines().filter(|l| (l.contains("str\tx") || l.contains("ldr\tx")) && l.contains("[sp") && !l.contains("xzr")).count();
+        assert_eq!(singles, 0, "slot accesses should all be pairs:\n{dis}");
+        assert!(dis.contains(", [x29, #-"), "a pair below x29:\n{dis}");
+        assert!(dis.contains(", x29, #"), "a slot address from x29:\n{dis}");
+    }
+}
+
 #[test]
 fn atomics() {
     require_cc!();

@@ -569,6 +569,9 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     Ok(())
 }
 
+/// Bytes above sp within reach of an `ldp`/`stp` of 8-byte registers.
+const PAIR_REACH: u32 = 512;
+
 fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let used = ec.ra_out.used;
     let mut pairs = Vec::new();
@@ -589,12 +592,58 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let mut off = outgoing + 8 * ec.ra_out.num_spill_slots;
     let mut max_align = 16;
     ec.slot_off.clear();
+    let slots_at = off;
     for s in &f.slots {
         let a = s.align.max(1);
         max_align = max_align.max(a);
         off = align_up(off, a);
         ec.slot_off.push(off);
         off += s.size;
+    }
+    if off > PAIR_REACH && f.slots.len() > 1 {
+        // `ldp`/`stp` reach 504 bytes above sp (a pair further away is two
+        // accesses): the slots with most pair accesses per byte go lowest.
+        let weight = &mut ec.scratch_u32;
+        weight.clear();
+        weight.resize(f.slots.len(), 0);
+        for mi in &lc.insts {
+            if let MInst::LoadPair { mem: AMode::Slot { slot, off }, .. } | MInst::StorePair { mem: AMode::Slot { slot, off }, .. } = *mi
+                && (0..PAIR_REACH as i64).contains(&off)
+            {
+                weight[slot as usize] += 1;
+            }
+        }
+        if weight.iter().any(|&w| w != 0) {
+            let mut hot: Vec<u32> = (0..f.slots.len() as u32).filter(|&i| weight[i as usize] != 0).collect();
+            hot.sort_by_key(|&i| {
+                let window = f.slots[i as usize].size.clamp(8, PAIR_REACH) as u64;
+                std::cmp::Reverse(weight[i as usize] as u64 * 1024 / window)
+            });
+            off = slots_at;
+            let mut place = |i: u32, off: &mut u32| {
+                let s = &f.slots[i as usize];
+                *off = align_up(*off, s.align.max(1));
+                ec.slot_off[i as usize] = *off;
+                *off += s.size;
+            };
+            // The densest fill the window above sp; the next ones go to
+            // the top of the frame, the densest nearest x29 (a pair also
+            // reaches 512 bytes below it); the slots without pair
+            // accesses lie in between, in their order.
+            let mut k = 0;
+            while k < hot.len() && off < PAIR_REACH {
+                place(hot[k], &mut off);
+                k += 1;
+            }
+            for i in 0..f.slots.len() as u32 {
+                if weight[i as usize] == 0 {
+                    place(i, &mut off);
+                }
+            }
+            for &i in hot[k..].iter().rev() {
+                place(i, &mut off);
+            }
+        }
     }
     let locals = align_up(off, 16);
     let realign = if max_align > 16 && !f.slots.is_empty() { max_align } else { 0 };
@@ -1332,14 +1381,20 @@ impl Emitter<'_> {
             return None;
         };
         let off = self.spill_off(lo);
-        if !(0..=504).contains(&off) {
-            return None;
-        }
+        // From sp, or from x29 for a slot at the top of a large frame.
+        let (base, off) = if (0..=504).contains(&off) {
+            (31, off)
+        } else {
+            match self.fp_dist(off) {
+                Some(d) if d <= 512 => (29, -d),
+                _ => return None,
+            }
+        };
         if load {
             self.cp_def(ra);
             self.cp_def(rb);
         }
-        Some(enc_ldp_stp(load, is_fpr(ra), 2, hw(r1), hw(r2), 31, off as i32))
+        Some(enc_ldp_stp(load, is_fpr(ra), 2, hw(r1), hw(r2), base, off as i32))
     }
 
     /// Emits an allocator move; `vec` moves a 128-bit vector value.
@@ -1441,10 +1496,10 @@ impl Emitter<'_> {
             MInst::StackAddr { slot, off, .. } => {
                 let o = self.slot_off[slot as usize] as i64 + off;
                 match to {
-                    Loc::Reg(p) if !is_fpr(p) => self.add_imm(hw(p), 31, o),
-                    Loc::Scratch => self.add_imm(16, 31, o),
+                    Loc::Reg(p) if !is_fpr(p) => self.sp_addr(hw(p), o),
+                    Loc::Scratch => self.sp_addr(16, o),
                     Loc::Stack(s) => {
-                        self.add_imm(17, 31, o);
+                        self.sp_addr(17, o);
                         let off = self.spill_off(s);
                         self.store(StoreOp::X64, 17, 31, off)?;
                     }
@@ -1635,6 +1690,22 @@ impl Emitter<'_> {
             });
             return Ok(());
         }
+        // Out of reach from sp, but within reach below x29.
+        if base == 31
+            && let Some(d) = self.fp_dist(off)
+            && d % size == 0
+            && (1..=64 * size).contains(&d)
+        {
+            let d = -d as i32;
+            self.put(if log2 == 4 {
+                enc_ldp_stp_q(load, r1, r2, 29, d)
+            } else if log2 == 2 {
+                enc_ldp_stp_w(load, r1, r2, 29, d)
+            } else {
+                enc_ldp_stp(load, fp, 2, r1, r2, 29, d)
+            });
+            return Ok(());
+        }
         // A load overwriting the base register goes last.
         if load && r1 == base && !fp {
             self.access(base_word, log2, r2, base, off + size)?;
@@ -1642,6 +1713,26 @@ impl Emitter<'_> {
         } else {
             self.access(base_word, log2, r1, base, off)?;
             self.access(base_word, log2, r2, base, off + size)
+        }
+    }
+
+    /// The distance from `sp + off` up to x29, when the frame fixes it (a
+    /// realigned frame does not).
+    fn fp_dist(&self, off: i64) -> Option<i64> {
+        let fr = self.frame;
+        (fr.needs_frame && fr.realign == 0).then(|| (fr.locals + fr.cs_size) as i64 - off)
+    }
+
+    /// rd = sp + off: from x29 when that takes one instruction and sp two.
+    fn sp_addr(&mut self, rd: u32, off: i64) {
+        if imm12(off as u64).is_none()
+            && let Some(d) = self.fp_dist(off)
+            && d > 0
+            && let Some((i, sh)) = imm12(d as u64)
+        {
+            self.put(enc_alu_imm12(AluOp::Sub, Size::X, rd, 29, i, sh));
+        } else {
+            self.add_imm(rd, 31, off);
         }
     }
 
@@ -1970,7 +2061,7 @@ impl Emitter<'_> {
             }
             MInst::StackAddr { rd, slot, off } => {
                 let o = self.slot_off[slot as usize] as i64 + off;
-                self.add_imm(h(rd), 31, o);
+                self.sp_addr(h(rd), o);
             }
             MInst::Call { target, .. } => {
                 self.last_call = self.pos();
