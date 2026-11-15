@@ -62,6 +62,18 @@ since (passes are deterministic, so this is exact).
 * Cloning remaps values, blocks, stack slots, signatures and switch tables;
   `return` becomes a jump to a continuation block whose params are the call
   results; inlined blocks are laid out right after the call site.
+* Tiny callees, at O2 and O3, in the late phase's workers: a body that
+  costs at most its call + 2 (a constant, a field, a forwarded call) is
+  inlined at every call left of it, whatever kept the first round away (a
+  cold block, a recursive family, a callee that only became known when a
+  function pointer argument was inlined: `Token::peek` and `Token::display`
+  in syn's `Lookahead1::peek`). A body of cost up to 24 whose address is not
+  taken follows when its call sites together grow by no more than the body
+  plus 24, what a function costs besides its body (symbol, unwind entry).
+  `cold`, `noreturn` and `noinline` callees stay (a call of the first two
+  marks its block as cold). Changed functions rerun `cfg_simplify`; the
+  functions left without a reference are removed. synbench: 176 functions
+  fewer, file −1.5%, for 0.6% more optimizer time.
 * Afterwards `Local` functions with no remaining references (direct calls,
   `symbol_addr`, data relocations) get their body removed (`bodies[id] =
   None`, declaration kept).

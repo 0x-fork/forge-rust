@@ -449,6 +449,58 @@ block0(v0: i64):
 }
 
 #[test]
+fn tiny_callees_are_inlined_where_the_first_round_left_them() {
+    // `name` costs less than its call: the call in the cold block (never
+    // looked at by the cost model) takes its body and the function goes.
+    // `wide` is as small but has too many call sites left for its size:
+    // it stays out of line there.
+    let mut src = String::from(
+        r#"
+func @name() -> i64 local {
+block0:
+  v0 = iconst.i64 7
+  return v0
+}
+func @wide(i64) -> i64 local {
+block0(v0: i64):
+  v1 = load.i64 notrap aligned v0
+  v2 = load.i64 notrap aligned v0+8
+  v3 = iadd v1, v2
+  v4 = load.i64 notrap aligned v0+16
+  v5 = iadd v3, v4
+  v6 = load.i64 notrap aligned v0+24
+  v7 = iadd v5, v6
+  v8 = load.i64 notrap aligned v0+32
+  v9 = iadd v7, v8
+  return v9
+}
+func @main(i64) -> i64 export {
+block0(v0: i64):
+  brif v0, block1, block2
+block1:
+  return v0
+block2: cold
+  v1 = call @name()
+  v2 = iadd v1, v0
+  return v2
+}
+"#,
+    );
+    for k in 0..12 {
+        src.push_str(&format!(
+            "func @user{k}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  brif v1, block1, block2\nblock1:\n  return v1\nblock2: cold\n  v2 = call @wide(v0)\n  return v2\n}}\n"
+        ));
+    }
+    let m = opt(&src, OptLevel::O2, &[("main", vec![Val::i64(0)]), ("main", vec![Val::i64(5)])]);
+    let t = text(&m, "main");
+    assert_not(&t, "call");
+    assert_has(&t, "iconst.i64 7");
+    assert_eq!(text(&m, "name"), "<removed>");
+    assert_has(&text(&m, "user3"), "call @wide");
+    assert_ne!(text(&m, "wide"), "<removed>");
+}
+
+#[test]
 fn closure_env_slot_disappears_after_inlining() {
     // let k = 3; v.map(|x| x * k) -- the closure takes a pointer to its env.
     let src = r#"
