@@ -214,20 +214,27 @@ static PREFETCH: std::sync::Mutex<Option<(Vec<PathBuf>, Fetch)>> = std::sync::Mu
 /// Starts reading the modules at `paths` on another thread, while rustc
 /// collects and lowers the executable's own code (on synbench, that hides
 /// the 105 ms of reading behind the 110 ms of mono item collection).
-/// With a cache ([`cache_root`]) the thread first hashes the files, and
-/// does not parse them when a build of the same dependencies and of the
-/// same source (`hint`) left its result there.
+/// With a cache ([`cache_root`]) the thread also hashes the files: while
+/// it parses them, or, when the last build of the same source (`hint`)
+/// left its result in the cache, before, and then it only parses them if
+/// they are not the ones that build read.
 pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
     let _ = HINT.set(hint.clone());
     let owned = paths.to_vec();
     let handle = std::thread::spawn(move || {
-        let deps_key = cache_root().and_then(|_| deps_key_of(&owned));
-        if let (Some(root), Some(k)) = (cache_root(), &deps_key) {
-            if root.join(k).join(format!("hint-{hint}")).exists() {
-                return Fetched { deps_key, loaded: None };
+        let Some(root) = cache_root() else { return Fetched { deps_key: None, loaded: Some(read_all(&owned)) } };
+        match std::fs::read_to_string(hint_path(&root, &hint)) {
+            Ok(expected) => {
+                let deps_key = deps_key_of(&owned);
+                let known = deps_key.as_deref() == Some(expected.trim());
+                Fetched { deps_key, loaded: if known { None } else { Some(read_all(&owned)) } }
             }
+            Err(_) => std::thread::scope(|s| {
+                let key = s.spawn(|| deps_key_of(&owned));
+                let loaded = Some(read_all(&owned));
+                Fetched { deps_key: key.join().ok().flatten(), loaded }
+            }),
         }
-        Fetched { deps_key, loaded: Some(read_all(&owned)) }
     });
     *PREFETCH.lock().unwrap() = Some((paths.to_vec(), Fetch::Running(handle)));
 }
@@ -347,11 +354,28 @@ pub(crate) fn deps_key(paths: &[PathBuf]) -> Option<String> {
     deps_key_of(paths)
 }
 
+fn hint_path(root: &Path, hint: &str) -> PathBuf {
+    root.join("hints").join(hint)
+}
+
 /// Where the object for these keys is kept, and the file that tells the
-/// next build of the same source (`hint`) that it is there.
+/// next build of the same source (`hint`) which dependencies' modules gave
+/// it.
 pub(crate) fn cache_paths(deps_key: &str, own_key: &str, hint: &str) -> Option<(PathBuf, PathBuf)> {
-    let dir = cache_root()?.join(deps_key);
-    Some((dir.join(format!("{own_key}.o")), dir.join(format!("hint-{hint}"))))
+    let root = cache_root()?;
+    Some((root.join(deps_key).join(format!("{own_key}.o")), hint_path(&root, hint)))
+}
+
+/// Leaves the hint for the object at `object`.
+pub(crate) fn cache_note(object: &Path, hint: &Path) {
+    let deps_key = object.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or_default();
+    if std::fs::read_to_string(hint).is_ok_and(|old| old == deps_key) {
+        return;
+    }
+    let tmp = hint.with_extension(format!("tmp{}", std::process::id()));
+    if hint.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&tmp, deps_key).is_ok() {
+        let _ = std::fs::rename(&tmp, hint);
+    }
 }
 
 /// Keeps the file `from` at `object` (copied whole, a clone where the
@@ -364,7 +388,7 @@ pub(crate) fn cache_put(object: &Path, hint: &Path, from: &Path) {
     }
     let tmp = object.with_extension(format!("tmp{}", std::process::id()));
     if std::fs::copy(from, &tmp).is_ok() && std::fs::rename(&tmp, object).is_ok() {
-        let _ = std::fs::write(hint, b"");
+        cache_note(object, hint);
     } else {
         let _ = std::fs::remove_file(&tmp);
     }

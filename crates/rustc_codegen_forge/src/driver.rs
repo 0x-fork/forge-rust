@@ -549,7 +549,7 @@ fn emit_module(
 ) -> Result<CompiledModule, String> {
     let mut module = module;
     let cache = whole_program_cache(&module, &name);
-    if let Some((object, _)) = &cache {
+    if let Some((object, hint)) = &cache {
         let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
         // A copy is a clone where the filesystem has them (APFS): no data
         // is read or written. The store only holds whole files (`cache_put`).
@@ -557,6 +557,7 @@ fn emit_module(
         if let Ok(len) = std::fs::copy(object, &tmp_file) {
             // Its age is what `forge store gc` goes by.
             let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            crate::lto::cache_note(object, hint);
             let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
             if crate::env_flag("FORGE_TIME") {
                 eprintln!("[forge] cgu {name}: whole program from the store, {len} bytes");
