@@ -173,6 +173,14 @@ pub(crate) fn write(
         let d = &decls.datas[i];
         std::cmp::Reverse(if d.kind == DataKind::ReadOnly && d.relocs.is_empty() { d.align.max(1) } else { u32::MAX })
     });
+    // Each alignment has a `__TEXT,__const` section of its own (the
+    // linker concatenates the sections of that name, in this order). The
+    // linker keeps an atom at its address modulo the alignment of its
+    // section: with one section, of alignment 16 as soon as one constant
+    // needs it, each run of strings the linker removed (dead, or merged
+    // with another object's copy) left up to 15 bytes of padding before
+    // the next string.
+    let mut const_secs: Vec<(u64, SectionId)> = Vec::new();
     for i in order {
         let d = &decls.datas[i];
         if d.linkage == Linkage::Import || dcanon[i] != i as u32 || same_key[i] {
@@ -188,7 +196,18 @@ pub(crate) fn write(
             DataKind::ThreadLocal if all_zero => StandardSection::UninitializedTls,
             DataKind::ThreadLocal => StandardSection::Tls,
         };
-        let sec_id = obj.section_id(sec);
+        let sec_id = if sec == StandardSection::ReadOnlyData {
+            match const_secs.iter().find(|s| s.0 == align) {
+                Some(s) => s.1,
+                None => {
+                    let id = obj.add_section(b"__TEXT".to_vec(), b"__const".to_vec(), SectionKind::ReadOnlyData);
+                    const_secs.push((align, id));
+                    id
+                }
+            }
+        } else {
+            obj.section_id(sec)
+        };
         let off = if matches!(sec, StandardSection::UninitializedData | StandardSection::UninitializedTls) {
             obj.add_symbol_bss(data_sym[i], sec_id, d.bytes.len() as u64, align)
         } else {
@@ -560,6 +579,22 @@ block0(v0: i64):
             .collect();
         syms.sort();
         syms.into_iter().map(|(_, _, n)| n).collect()
+    }
+
+    #[test]
+    fn one_const_section_per_alignment() {
+        let ir = r#"
+data @s local rodata align 1 = "abc"
+data @t local rodata align 8 = "\01\00\00\00\00\00\00\00"
+data @u local rodata align 1 = "de"
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let consts: Vec<(u64, u64)> =
+            obj.sections().filter(|s| s.name() == Ok("__const")).map(|s| (s.align(), s.size())).collect();
+        assert_eq!(consts, [(8, 8), (1, 5)]);
     }
 
     #[test]
