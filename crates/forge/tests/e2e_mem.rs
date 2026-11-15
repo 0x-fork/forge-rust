@@ -1191,3 +1191,53 @@ int main(void) {
         assert_eq!(dis.matches("\tb\t").count(), 0, "no jump to the join:\n{dis}");
     }
 }
+
+/// A conditional branch before a jump that has to stay (`block2` is
+/// fallen into by the loop's body): the code the conditional branch goes
+/// to (`block3`, which nothing falls into) follows instead, and the pair is
+/// the opposite branch to where the jump went.
+#[test]
+fn a_run_follows_the_opposite_branch_to_it() {
+    require_cc!();
+    let ir = r#"
+func @inv(i64, i64) -> i64 export {
+block0(a: i64, p: i64):
+  brif a, block3, block2
+block1:
+  v1 = iconst.i64 1
+  v2 = isub v3, v1
+  store.i64 v2, p
+  v4 = load.i64 p+8
+  v5 = iconst.i64 3
+  v6 = iadd v4, v5
+  store.i64 v6, p+8
+  jump block2
+block2:
+  v3 = load.i64 p
+  brif v3, block1, block4
+block4:
+  v7 = load.i64 p+8
+  return v7
+block3:
+  v8 = iconst.i64 77
+  return v8
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t inv(int64_t, int64_t *);
+int main(void) {
+    int64_t m[2] = {5, 100}, z[2] = {0, 9};
+    printf("%lld %lld %lld %lld\n", inv(1, m), inv(0, m), m[0], inv(0, z));
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("chaininv", ir, c, opt), "77 115 0 9\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("\tb\t").count(), 0, "no jump:\n{dis}");
+    }
+}

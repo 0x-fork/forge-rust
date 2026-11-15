@@ -571,9 +571,9 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
         _ => label_off[forward[f.label as usize] as usize],
     };
-    // Some `b` goes to an instruction that follows an unconditional one?
+    // Some branch goes to an instruction that follows an unconditional one?
     let any = ec.fixups.iter().any(|f| {
-        matches!(f.kind, FixKind::B26 | FixKind::B26At) && {
+        !matches!(f.kind, FixKind::Gone | FixKind::Jt32 { .. } | FixKind::Jt8 { .. } | FixKind::Jt16 { .. }) && {
             let t = dest(&ec.label_off, &ec.forward, f) as usize;
             t >= 4 && t < len && t % 4 == 0 && uncond(word(&ec.code, t / 4 - 1))
         }
@@ -654,6 +654,72 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         succ[k] = r as u32;
         state[ti] |= MOVED;
         state[a] |= GONE_W;
+        ec.fixups[i].kind = FixKind::Gone;
+        chained += 1;
+    }
+    // A conditional branch before a `b` that stays: when the run the
+    // conditional one goes to can follow, it becomes the opposite branch
+    // to where the `b` goes.
+    //     b.eq 1f; b L; ...; 1:    =>    b.ne L; 1:
+    // (Not a `b` something leads to: what follows it is no longer L.)
+    const REF: u8 = 32;
+    for f in ec.fixups.iter() {
+        let t = dest(&ec.label_off, &ec.forward, f) as usize;
+        if t < len {
+            state[t / 4] |= REF;
+        }
+    }
+    for &(_, pad, _) in ec.call_sites.iter() {
+        let t = ec.label_off[ec.forward[pad as usize] as usize] as usize;
+        if t < len {
+            state[t / 4] |= REF;
+        }
+    }
+    for i in 1..ec.fixups.len() {
+        let j = ec.fixups[i];
+        if !matches!(j.kind, FixKind::B26 | FixKind::B26At) {
+            continue;
+        }
+        let a = j.at as usize / 4;
+        let Some(ci) = (0..i).rev().find(|&q| !matches!(ec.fixups[q].kind, FixKind::Gone)) else { continue };
+        let c = ec.fixups[ci];
+        let wide = match c.kind {
+            FixKind::B19 | FixKind::B19At => true,
+            FixKind::B14 | FixKind::B14At => false,
+            _ => continue,
+        };
+        let t = dest(&ec.label_off, &ec.forward, &c) as usize;
+        if c.at + 4 != j.at || word(&ec.code, a) & 0xfc00_0000 != 0x1400_0000 || t >= len || t % 4 != 0 {
+            continue;
+        }
+        let ti = t / 4;
+        if ti == 0 || state[ti] & START == 0 || state[ti] & (FIXED | MOVED) != 0 {
+            continue;
+        }
+        let (k, r) = (run_of(&starts, a), run_of(&starts, ti));
+        let k_end = if k + 1 < nr { starts[k + 1] as usize } else { n };
+        if a + 1 != k_end || succ[k] != NONE || state[a] & (START | REF) != 0 {
+            continue;
+        }
+        let (pk, pr) = (find(&mut parent, k as u32), find(&mut parent, r as u32));
+        if pk == pr {
+            continue;
+        }
+        parent[pr as usize] = pk;
+        succ[k] = r as u32;
+        state[ti] |= MOVED;
+        state[a] |= GONE_W;
+        // `b.cond`: the condition's low bit; `cbz`/`tbz`: the op bit.
+        let w = word(&ec.code, a - 1);
+        let w = if w & 0xff00_0010 == 0x5400_0000 { w ^ 1 } else { w ^ (1 << 24) };
+        ec.code[4 * a - 4..4 * a].copy_from_slice(&w.to_le_bytes());
+        ec.fixups[ci].label = j.label;
+        ec.fixups[ci].kind = match (wide, matches!(j.kind, FixKind::B26At)) {
+            (true, false) => FixKind::B19,
+            (true, true) => FixKind::B19At,
+            (false, false) => FixKind::B14,
+            (false, true) => FixKind::B14At,
+        };
         ec.fixups[i].kind = FixKind::Gone;
         chained += 1;
     }
