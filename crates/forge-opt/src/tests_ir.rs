@@ -6976,3 +6976,25 @@ fn a_whole_program_ignores_the_calls_of_unreachable_functions() {
     assert_eq!(text(&m, "big"), "<removed>");
     assert_eq!(text(&m, "dead"), "<removed>");
 }
+
+/// One function's text read back against the module's declarations
+/// (`FORGE_IR_ROUNDTRIP_MID=1` does that to every body between the phases).
+#[test]
+fn a_function_reads_back_from_its_text() {
+    let src = format!(
+        "decl @ext(i64) -> i64 import\n{}func @api(i64) -> i64 hidden inlinehint {{\n  ro_args 0 8\nblock0(v0: i64):\n  v1 = call @single(v0)\n  v2 = call @ext(v1)\n  return v2\n}}\n",
+        chain("single", 3)
+    );
+    let mut m = parse(&src);
+    optimize_module(&mut m, OptLevel::O2);
+    for (i, f) in m.bodies.iter().enumerate() {
+        let Some(f) = f else { continue };
+        let mut text = String::new();
+        forge_ir::print::write_function(&mut text, f, Some(&m.decls), Some(forge_ir::FuncId::new(i))).unwrap();
+        let back = forge_ir::parse::parse_function(&text, &m.decls).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let mut again = String::new();
+        forge_ir::print::write_function(&mut again, &back, Some(&m.decls), Some(forge_ir::FuncId::new(i))).unwrap();
+        assert_eq!(text, again);
+    }
+    assert!(forge_ir::parse::parse_function("func @nope() local {\nblock0:\n  return\n}\n", &m.decls).is_err());
+}

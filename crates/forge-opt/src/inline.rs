@@ -650,6 +650,18 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
         }
     }
     remove_dead_functions(m);
+    // Debugging aid: the text a library writes for the whole-program mode
+    // must be all there is to a body. Every body goes on as its own text
+    // read back; the object must come out the same, byte for byte.
+    if std::env::var_os("FORGE_IR_ROUNDTRIP_MID").is_some() {
+        let decls = &m.decls;
+        for (i, b) in m.bodies.iter_mut().enumerate() {
+            let Some(f) = b else { continue };
+            let mut text = String::new();
+            forge_ir::print::write_function(&mut text, f, Some(decls), Some(FuncId::new(i))).unwrap();
+            *f = forge_ir::parse::parse_function(&text, decls).unwrap_or_else(|e| panic!("{}: IR round trip: {e}", f.name));
+        }
+    }
     if let Some(hook) = after_inline {
         for b in m.bodies.iter_mut().flatten() {
             b.pre_opt = true;

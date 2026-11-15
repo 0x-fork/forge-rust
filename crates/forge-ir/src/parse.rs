@@ -358,6 +358,23 @@ impl<'a> P<'a> {
 }
 
 /// Parses a module.
+/// Parses the text of one function, as `print::write_function` prints it,
+/// whose symbols `decls` declares (the function itself among them).
+pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseError> {
+    let lexed = lex(src, 1)?;
+    let mut p = P { toks: &lexed.toks, pos: 0 };
+    p.skip_nl();
+    p.expect_ident("func")?;
+    let name = p.sym()?;
+    p.sig()?;
+    p.ident()?;
+    let id = decls.func_by_name(&name).map_or_else(|| p.err(format!("unknown function @{name}")), Ok)?;
+    let mut attrs = decls.funcs[id.index()].clone();
+    p.func_attrs(&mut attrs);
+    p.expect_punct('{')?;
+    parse_body(&mut p, decls, &decls.funcs[id.index()])
+}
+
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     let chunks = lex_chunks(src)?;
     let mut m = Module::new();

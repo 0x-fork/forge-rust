@@ -515,6 +515,13 @@ other callers are all unreachable also moves into its caller (`__text`
 −0.3% on synbench, −0.1% on realworld; a higher or lower limit than 1000
 instructions for such a callee gains nothing).
 
+What a library writes must be all the optimizer knows of a body at that
+point. `FORGE_IR_ROUNDTRIP_MID=1` checks it: between the two phases every
+body is replaced by its own text read back, in any build. synbench and
+realworld built that way without the whole-program mode (every body of
+every crate) are the same binaries, byte for byte, and so are the objects
+of their whole programs.
+
 With std in the program (`FORGE_BUILD_STD=1`), the binaries are smaller
 still, but std's own code compiled by Forge costs cycles (synbench
 +1.5–2% instructions, realworld +3%, measured with the unoptimized
