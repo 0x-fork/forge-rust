@@ -504,4 +504,73 @@ block0(v0: i64):
         let addr = |n: &str| plain.symbols().find(|s| s.name() == Ok(n)).map(|s| s.address());
         assert!(addr("l___forge_alloc.0").is_some() && addr("l___forge_alloc.1").is_some());
     }
+
+    // The names of the constants of a module with a path string, a
+    // `Location`-like record that points to it, and two tables of one
+    // function pointer: a local function, then a hidden one.
+    fn constant_names(path: &str) -> Vec<String> {
+        let ir = format!(
+            r#"
+data @__forge_alloc.0 local rodata align 1 = "{path}"
+data @__forge_alloc.1 local rodata align 8 = "\00\00\00\00\00\00\00\00\04\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.0
+data @__forge_alloc.2 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @private
+data @__forge_alloc.3 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @shared
+func @private(i64) -> i64 local {{
+block0(v0: i64):
+  return v0
+}}
+func @shared(i64) -> i64 hidden {{
+block0(v0: i64):
+  return v0
+}}
+"#
+        );
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        let d = &m.decls;
+        // Different code: identical functions are folded, and their tables.
+        let ret = |n: &str, nops: usize| {
+            let words = std::iter::repeat_n(0xD503_201Fu32, nops).chain([0xD65F_03C0]);
+            let cf = CompiledFunction {
+                code: words.flat_map(|w| w.to_le_bytes()).collect(),
+                relocs: Vec::new(),
+                align: 4,
+                unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+                num_insts: nops as u32 + 1,
+                lsda: Vec::new(),
+            };
+            (d.func_by_name(n).unwrap(), cf)
+        };
+        let funcs = vec![ret("private", 0), ret("shared", 1)];
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        // The string (`__TEXT,__const`), then the others (`__DATA,__const`).
+        let in_data = |s: &object::Symbol<'_, '_>| {
+            let section = obj.section_by_index(s.section_index().unwrap()).unwrap();
+            section.segment_name().unwrap() == Some("__DATA")
+        };
+        let mut syms: Vec<(bool, u64, String)> = obj
+            .symbols()
+            .filter(|s| s.name().is_ok_and(|n| n.starts_with("l_")))
+            .map(|s| (in_data(&s), s.address(), s.name().unwrap().to_string()))
+            .collect();
+        syms.sort();
+        syms.into_iter().map(|(_, _, n)| n).collect()
+    }
+
+    #[test]
+    fn constants_named_after_contents() {
+        let a = constant_names("a.rs");
+        assert_eq!(a, constant_names("a.rs"));
+        let b = constant_names("b.rs");
+        assert_eq!(a.len(), 4);
+        // The string, and the record that points to it.
+        assert!(a[0].starts_with("l_forge.c.") && a[1].starts_with("l_forge.c."));
+        assert!(a[0] != b[0] && a[1] != b[1] && a[0] != a[1]);
+        // A local function is another one in another object.
+        assert_eq!(a[2], "l___forge_alloc.2");
+        // A hidden one is the same everywhere.
+        assert!(a[3].starts_with("l_forge.c."));
+        assert_eq!(a[3], b[3]);
+    }
 }
