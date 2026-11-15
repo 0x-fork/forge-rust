@@ -47,6 +47,7 @@ mod base;
 mod constant;
 mod driver;
 mod intrinsics;
+mod lto;
 mod num;
 mod place;
 mod shims;

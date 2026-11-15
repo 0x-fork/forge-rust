@@ -94,6 +94,15 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.unwind {
         writeln!(out, "unwind")?;
     }
+    if d.no_trap_after_noreturn {
+        writeln!(out, "no_trap_after_noreturn")?;
+    }
+    if d.unreachable_traps {
+        writeln!(out, "unreachable_traps")?;
+    }
+    if let Some(p) = d.personality {
+        writeln!(out, "personality @{}", d.funcs[p.index()].name)?;
+    }
     for (i, f) in d.funcs.iter().enumerate() {
         if has_body(FuncId::new(i)) {
             continue;
@@ -150,6 +159,25 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         _ => ("local", String::new()),
     };
     writeln!(out, "func @{}{} {}{} {{", f.name, sig_to_string(&f.sig), linkage, attrs)?;
+    let pairs = |out: &mut String, kw: &str, l: &[(u32, u32)]| -> fmt::Result {
+        if !l.is_empty() {
+            write!(out, "  {kw}")?;
+            for &(a, b) in l {
+                write!(out, " {a} {b}")?;
+            }
+            writeln!(out)?;
+        }
+        Ok(())
+    };
+    pairs(out, "ro_args", &f.ro_args)?;
+    pairs(out, "deref_args", &f.deref_args)?;
+    if !f.noalias_args.is_empty() {
+        out.push_str("  noalias_args");
+        for a in &f.noalias_args {
+            write!(out, " {a}")?;
+        }
+        out.push('\n');
+    }
     for (i, s) in f.slots.iter().enumerate() {
         writeln!(out, "  ss{} = slot {} align {}", i, s.size, s.align)?;
     }

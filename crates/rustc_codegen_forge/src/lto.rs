@@ -1,0 +1,146 @@
+//! Whole-program mode (`FORGE_LTO=1`), Forge's equivalent of fat LTO.
+//!
+//! * A library (`rlib`) writes its unoptimized crate module, after its CGUs
+//!   are linked, next to the rlib (`lib<name>.forge-lto`), with the names
+//!   of the functions only Rust code can reference.
+//! * An executable loads the modules of all its Rust dependencies, links
+//!   them with its own into one module, makes local every function that
+//!   only Rust code references (not the entry point, `#[no_mangle]`, std's
+//!   internal symbols, what assembly names), then optimizes and compiles
+//!   that module with Forge's per-function parallelism. Inlining, constant
+//!   propagation, dead-function removal and identical-code folding then
+//!   cross crates. The dependencies' own objects stay in their rlibs: the
+//!   linker only loads an archive member for an undefined symbol, and the
+//!   module defines everything they did.
+//!
+//! Crates without such a file (the prebuilt std, LLVM-compiled crates) are
+//! boundaries. A boundary that is not from the sysroot could reference a
+//! dependency's function the module made local, and pull that dependency's
+//! object in next to the module's copy: the executable is then built
+//! without the whole-program step.
+
+use std::path::{Path, PathBuf};
+
+use rustc_hir::def_id::LOCAL_CRATE;
+use rustc_middle::ty::TyCtxt;
+use rustc_structures::CrateType;
+
+use crate::backend::ir;
+
+const MAGIC: &str = "forge-lto 1";
+
+/// What the whole-program mode asks of a module.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Role {
+    #[default]
+    None,
+    /// Write the crate module to this path.
+    Write(PathBuf),
+    /// Link the modules at these paths into the crate module.
+    Link(Vec<PathBuf>),
+}
+
+pub(crate) fn enabled() -> bool {
+    crate::env_flag("FORGE_LTO")
+}
+
+fn sidecar(rlib: &Path) -> PathBuf {
+    rlib.with_extension("forge-lto")
+}
+
+/// The role of this crate's (whole-crate) module.
+pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
+    if !enabled() || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || tcx.sess.opts.incremental.is_some() {
+        return Role::None;
+    }
+    let types = tcx.crate_types();
+    if types == [CrateType::Rlib] {
+        if tcx.is_compiler_builtins(LOCAL_CRATE) || rustc_attr_ir::find_attr!(tcx, crate, NoBuiltins) {
+            return Role::None;
+        }
+        let name = tcx.crate_name(LOCAL_CRATE);
+        let out = rustc_session::output::filename_for_input(tcx.sess, CrateType::Rlib, name, tcx.output_filenames(()));
+        return match out {
+            rustc_session::config::OutFileName::Real(p) => Role::Write(sidecar(&p)),
+            _ => Role::None,
+        };
+    }
+    if types != [CrateType::Executable] {
+        return Role::None;
+    }
+    use rustc_middle::middle::dependency_format::Linkage;
+    let formats = tcx.dependency_formats(());
+    let Some(list) = formats.get(&CrateType::Executable) else { return Role::None };
+    let mut deps = Vec::new();
+    for &cnum in tcx.crates(()) {
+        match list.get(cnum) {
+            Some(Linkage::Static) => {}
+            Some(Linkage::NotLinked) | None => continue,
+            Some(_) => return note(tcx, "a dependency is linked dynamically"),
+        }
+        let src = tcx.used_crate_source(cnum);
+        let Some(rlib) = src.rlib.as_ref() else { continue };
+        let ir = sidecar(rlib);
+        if ir.is_file() {
+            deps.push(ir);
+        } else if !(rlib.to_string_lossy().contains("/lib/rustlib/") || tcx.is_compiler_builtins(cnum)) {
+            return note(tcx, &format!("crate `{}` has no Forge IR", tcx.crate_name(cnum)));
+        }
+    }
+    deps.sort();
+    if deps.is_empty() { Role::None } else { Role::Link(deps) }
+}
+
+fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
+    tcx.sess.dcx().warn(format!("FORGE_LTO: {why}: building without the whole-program step"));
+    Role::None
+}
+
+/// Writes `module` (with the names of the functions only Rust code
+/// references, and the ones assembly names) to `path`.
+pub(crate) fn write(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String]) -> Result<(), String> {
+    let text = ir::print::module_to_string(module);
+    let mut out = String::with_capacity(text.len() + 64 * private.len() + 64);
+    out.push_str(&format!("{MAGIC} {} {}\n", private.len(), asm_syms.len()));
+    for n in private.iter().chain(asm_syms) {
+        out.push_str(n);
+        out.push('\n');
+    }
+    out.push_str(&text);
+    // Written whole, then renamed: a reader never sees half a module.
+    let tmp = path.with_extension("forge-lto.tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+pub(crate) struct Loaded {
+    pub module: ir::Module,
+    pub private: Vec<String>,
+    pub asm_syms: Vec<String>,
+}
+
+fn read(path: &Path) -> Result<Loaded, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bad = || format!("{}: not a Forge LTO module", path.display());
+    let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
+    let counts = header.strip_prefix(MAGIC).ok_or_else(bad)?;
+    let counts: Vec<usize> = counts.split_whitespace().map(|c| c.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
+    let [np, na] = counts[..] else { return Err(bad()) };
+    let mut names = Vec::with_capacity(np + na);
+    for _ in 0..np + na {
+        let (n, r) = rest.split_once('\n').ok_or_else(bad)?;
+        names.push(n.to_string());
+        rest = r;
+    }
+    let asm_syms = names.split_off(np);
+    let module = ir::parse::parse_module(rest).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Loaded { module, private: names, asm_syms })
+}
+
+/// Reads the modules at `paths`, in parallel.
+pub(crate) fn read_all(paths: &[PathBuf]) -> Result<Vec<Loaded>, String> {
+    std::thread::scope(|s| {
+        let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || read(p))).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()))).collect()
+    })
+}

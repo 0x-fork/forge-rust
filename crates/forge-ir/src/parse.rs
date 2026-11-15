@@ -318,6 +318,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     let mut bodies: Vec<(FuncId, usize)> = Vec::new();
     let mut datas: Vec<(DataId, usize)> = Vec::new();
     let mut p = P { toks, pos: 0 };
+    let mut personality: Option<String> = None;
     loop {
         p.skip_nl();
         let Some(tok) = p.peek().cloned() else { break };
@@ -325,6 +326,9 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         p.pos += 1;
         match kw.as_str() {
             "unwind" => m.decls.unwind = true,
+            "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
+            "unreachable_traps" => m.decls.unreachable_traps = true,
+            "personality" => personality = Some(p.sym()?),
             "decl" | "func" => {
                 let name = p.sym()?;
                 let sig = p.sig()?;
@@ -362,6 +366,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             }
             _ => return p.err(format!("unknown top-level item {kw}")),
         }
+    }
+    if let Some(name) = personality {
+        let id = m.decls.func_by_name(&name).map_or_else(|| p.err(format!("unknown personality @{name}")), Ok)?;
+        m.decls.personality = Some(id);
     }
     // Pass 2: data contents.
     for (id, pos) in datas {
@@ -452,6 +460,18 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             p.expect_ident("align")?;
             let align = p.int()? as u32;
             f.create_stack_slot(size, align);
+            continue;
+        }
+        if matches!(first.as_str(), "ro_args" | "deref_args" | "noalias_args") && cur.is_none() {
+            let mut l = Vec::new();
+            while !p.at_eol() {
+                l.push(p.int()? as u32);
+            }
+            match first.as_str() {
+                "ro_args" => f.ro_args = l.chunks(2).map(|c| (c[0], c[1])).collect(),
+                "deref_args" => f.deref_args = l.chunks(2).map(|c| (c[0], c[1])).collect(),
+                _ => f.noalias_args = l,
+            }
             continue;
         }
         if first.starts_with("sig") && p.peek() == Some(&Tok::Punct('=')) {
