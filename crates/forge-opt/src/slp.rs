@@ -1094,14 +1094,25 @@ fn pair_seed(f: &Function, i: Inst, roots: bool) -> bool {
 /// precedes every user of the first result.
 pub fn slp_pairs(f: &mut Function) -> bool {
     let mut changed = false;
-    for b in f.layout.clone() {
-        if f.block_insts(b).len() > 4096 {
+    for k in 0..f.layout.len() {
+        let b = f.layout[k];
+        // One scan per block: most have neither.
+        let (mut divs, mut roots) = (0u32, 0u32);
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Binary { op: BinaryOp::Fdiv, .. } => divs += 1,
+                InstData::Unary { op: UnaryOp::Sqrt, .. } => roots += 1,
+                _ => {}
+            }
+        }
+        if (divs < 2 && roots < 2) || f.block_insts(b).len() > 4096 {
             continue;
         }
-        for roots in [false, true] {
-            if f.block_insts(b).iter().filter(|&&i| pair_seed(f, i, roots)).count() >= 2 {
-                changed |= slp_pairs_block(f, b, roots);
-            }
+        if divs >= 2 {
+            changed |= slp_pairs_block(f, b, false);
+        }
+        if roots >= 2 {
+            changed |= slp_pairs_block(f, b, true);
         }
     }
     changed
