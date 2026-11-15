@@ -12,6 +12,7 @@
 //! * `FORGE_VERIFY=1`       run the IR verifier (always on in debug builds of this crate)
 //! * `FORGE_OPT=0..3`       override the optimization level
 //! * `FORGE_TIME=1`         print per-CGU timings
+//! * `FORGE_EXPORT_RUST_SYMBOLS=1`  Mach-O executables keep exporting mangled Rust names
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -25,9 +26,11 @@ extern crate rustc_data_structures;
 extern crate rustc_errors;
 extern crate rustc_hir;
 extern crate rustc_index;
+extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 
@@ -142,6 +145,62 @@ impl CodegenBackend for ForgeCodegenBackend {
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()
             .join(sess, incr_comp_session, crate_info)
+    }
+
+    fn link(
+        &self,
+        sess: &Session,
+        compiled_modules: CompiledModules,
+        mut crate_info: CrateInfo,
+        metadata: rustc_metadata::EncodedMetadata,
+        outputs: &OutputFilenames,
+    ) {
+        hide_rust_symbols_of_executable(sess, &mut crate_info);
+        rustc_codegen_ssa::back::link::link_binary(
+            sess,
+            &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
+            compiled_modules,
+            crate_info,
+            metadata,
+            outputs,
+            self.name(),
+        );
+    }
+}
+
+/// A Mach-O executable exports every external symbol it defines: each
+/// mangled Rust name gets a node in the export trie although nothing can
+/// import it (fat LTO makes them all internal). The linker is told not to
+/// export Rust-mangled names; they stay in the symbol table, as local
+/// symbols, so backtraces still name them. Unmangled names (`main`,
+/// `#[no_mangle]`, C and C++ symbols) stay exported.
+fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
+    use rustc_structures::{CrateType, NativeLibKind};
+    if !sess.target.is_like_darwin
+        || crate_info.crate_types.is_empty()
+        || crate_info.crate_types.iter().any(|&t| t != CrateType::Executable)
+        || sess.opts.unstable_opts.export_executable_symbols
+        || env_flag("FORGE_EXPORT_RUST_SYMBOLS")
+    {
+        return;
+    }
+    // Whoever passes export options of their own decides.
+    if sess.opts.cg.link_args.iter().any(|a| a.contains("export") || a.contains("rdynamic")) {
+        return;
+    }
+    // v0: `_R` then the first tag of the path; legacy: `_ZN..17h<hash>E`,
+    // the hash being 16 hexadecimal characters.
+    let patterns = ["__R[CMXYNIB]*".to_string(), format!("__ZN*17h{}E", "[0-9a-f]".repeat(16))];
+    for p in patterns {
+        for arg in ["-unexported_symbol", &p] {
+            crate_info.used_libraries.push(rustc_codegen_ssa::NativeLib {
+                kind: NativeLibKind::LinkArg,
+                name: Symbol::intern(arg),
+                cfg: None,
+                verbatim: false,
+                dll_imports: Vec::new(),
+            });
+        }
     }
 }
 
