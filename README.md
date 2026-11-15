@@ -260,13 +260,20 @@ about it:
 * The CGUs of an optimized crate are lowered from MIR all at once on
   rustc's thread pool (`FORGE_NO_LOWER_AHEAD=1`: rustc's scheduler lowers
   4 at once, then the others one by one, which is right for LLVM and
-  leaves Forge's threads idle). syn's 16 CGUs: 20 + 78 ms of lowering one
-  after the other become about 35 ms; same CPU, same rlib.
+  leaves Forge's threads idle). syn's 16 CGUs: 12 ms for the first four,
+  then 67 ms for the others one by one, become 27 ms (min of 5); its rustc
+  goes from 0.94 to 0.91 s (min of 11), same instructions, same rlib.
 * Whole program (`FORGE_LTO=1`): the functions nothing references are not
   optimized before they are removed (the executable's rustc: −5.2%
   instructions on realworld, −3.7% on synbench;
   `FORGE_OPT_DEAD_FUNCTIONS=1` for the old behavior), and a library's
   module is printed on all cores (syn's 13 MB: 26 → 7 ms).
+
+Whole cold builds, before → after, minimum of 9 interleaved runs with a
+load average of 30 (the differences are of the size of the noise there;
+the executables are the same, byte for byte): realworld 1.92 → 1.86 s
+(CPU 11.0 → 10.8 s), with `FORGE_LTO=1` 2.24 → 2.09 s; synbench 1.82 →
+1.81 s (minimum of 15), with `FORGE_LTO=1` 2.06 → 1.88 s.
 
 Measured and not adopted: more front-end threads (syn alone on the
 machine: 1.04 s with 4 threads, 1.05 s with 8, 1.10 s with 14), and
