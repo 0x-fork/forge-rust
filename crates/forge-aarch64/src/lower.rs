@@ -56,6 +56,11 @@ pub struct LowerCtx {
     hoisted: Vec<Vec<Inst>>,
     /// Per block: the preheader its constants are hoisted to (or NONE).
     block_hoist: Vec<u32>,
+    /// Innermost loop of each block and parent of each loop (`NONE`: no
+    /// loop); empty when the function has no loop.
+    loop_of: Vec<u32>,
+    loop_parent: Vec<u32>,
+    loop_has_call: Vec<bool>,
     /// Constants created by the lowering itself inside loops: (preheader
     /// block, bits, vreg), materialized before the preheader's terminator.
     late_consts: Vec<(u32, u128, Reg)>,
@@ -223,6 +228,9 @@ impl<'a> Lower<'a> {
         c.hoist_to.resize(ni, NONE);
         c.block_hoist.clear();
         c.block_hoist.resize(nb, NONE);
+        c.loop_of.clear();
+        c.loop_parent.clear();
+        c.loop_has_call.clear();
         c.late_consts.clear();
         for h in &mut c.hoisted {
             h.clear();
@@ -451,6 +459,8 @@ impl<'a> Lower<'a> {
         if li.loops.is_empty() {
             return;
         }
+        self.c.loop_of.extend(li.block_loop.iter().map(|l| l.unwrap_or(NONE)));
+        self.c.loop_parent.extend(li.loops.iter().map(|l| l.parent.unwrap_or(NONE)));
         // Loops containing a call: a constant hoisted above one lives across
         // the call (callee-saved register or rematerialized in the loop).
         let has_call: Vec<bool> = li
@@ -466,6 +476,7 @@ impl<'a> Lower<'a> {
                 })
             })
             .collect();
+        self.c.loop_has_call.extend(has_call.iter().copied());
         let call_aware = std::env::var_os("FORGE_HOIST_OUTERMOST").is_none();
         for &b in &self.c.order {
             let Some(mut l) = li.block_loop[b.index()] else { continue };
@@ -493,6 +504,27 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+    }
+
+    /// Is the current block outside every loop that does not contain
+    /// `def_block` (see `is_cheap_const`)?
+    #[inline]
+    fn remat_here(&self, def_block: u32) -> bool {
+        if def_block == self.cur_block {
+            return true;
+        }
+        let Some(&l) = self.c.loop_of.get(self.cur_block as usize) else { return true };
+        if l == NONE || self.c.loop_has_call[l as usize] {
+            return true;
+        }
+        let mut d = self.c.loop_of.get(def_block as usize).copied().unwrap_or(NONE);
+        while d != NONE {
+            if d == l {
+                return true;
+            }
+            d = self.c.loop_parent[d as usize];
+        }
+        false
     }
 
     #[inline]
@@ -549,9 +581,12 @@ impl<'a> Lower<'a> {
     }
 
     /// Cheap (single instruction) constants are rematerialized at each use
-    /// in their defining block (shorter live ranges, better immediates);
-    /// uses in other blocks share the value computed at the definition, so
-    /// constants hoisted out of loops stay hoisted.
+    /// (shorter live ranges, better immediates: a constant shared between
+    /// blocks lives across the calls in between, in a callee-saved
+    /// register the prologue then has to save), except at a use inside a
+    /// loop without calls that the definition is outside of: that one
+    /// shares the value computed at the definition, so constants hoisted
+    /// out of loops (here or by the optimizer) stay hoisted.
     fn is_cheap_const(&self, v: Value) -> bool {
         let v = self.f.resolve(v);
         match self.f.value_inst_data(v) {
@@ -571,7 +606,7 @@ impl<'a> Lower<'a> {
         let v = self.f.resolve(v);
         if self.is_cheap_const(v)
             && !self.is_hoisted(v)
-            && self.f.value_inst(v).is_some_and(|d| self.c.inst_block[d.index()] == self.cur_block)
+            && self.f.value_inst(v).is_some_and(|d| self.remat_here(self.c.inst_block[d.index()]))
         {
             self.consume(v);
             let ty = self.ty(v);
