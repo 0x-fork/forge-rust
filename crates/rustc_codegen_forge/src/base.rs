@@ -73,6 +73,15 @@ impl<'tcx> ModuleCx<'tcx> {
         module.decls.unwind = unwind;
         module.decls.no_trap_after_noreturn = true;
         module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");
+        if tcx.sess.opts.debuginfo != rustc_session::config::DebugInfo::None && !crate::env_flag("FORGE_NO_DEBUGINFO") {
+            module.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+                producer: "forge (rustc_codegen_forge)".to_string(),
+                name: tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
+                comp_dir: std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+                files: Vec::new(),
+                funcs: Vec::new(),
+            }));
+        }
         ModuleCx {
             tcx,
             unwind,
@@ -562,6 +571,31 @@ fn local_is_ssa_candidate(layout: TyAndLayout<'_>) -> bool {
 
 // =================================================================== codegen_fn
 
+/// Index of the file of `span` in the module's debug info, and its line.
+pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)> {
+    if span.is_dummy() {
+        return None;
+    }
+    let loc = mcx.tcx.sess.source_map().lookup_char_pos(span.lo());
+    let dbg = mcx.module.decls.debug.as_mut()?;
+    let name = loc.file.name.prefer_local_unconditionally().to_string();
+    let file = match dbg.files.iter().rposition(|f| *f == name) {
+        Some(i) => i,
+        None => {
+            dbg.files.push(name);
+            dbg.files.len() - 1
+        }
+    };
+    Some((file as u32, loc.line as u32))
+}
+
+fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, func: FuncId, symbol_name: &str, span: Span) {
+    let Some((file, line)) = debug_loc(mcx, span) else { return };
+    let name = rustc_middle::ty::print::with_no_trimmed_paths!(mcx.tcx.def_path_str(instance.def_id()));
+    let dbg = mcx.module.decls.debug.as_mut().unwrap();
+    dbg.funcs.push(forge_ir::DebugFunc { func, name, linkage_name: symbol_name.to_string(), file, line });
+}
+
 pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) {
     let tcx = mcx.tcx;
     let symbol_name = tcx.symbol_name(instance).name.to_string();
@@ -571,6 +605,9 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     let sig = mcx.module.decls.func(func_id).sig.clone();
 
     let mut func = forge_ir::Function::new(symbol_name.clone(), sig);
+    if mcx.module.decls.debug.is_some() {
+        record_debug_fn(mcx, instance, func_id, &symbol_name, mir.span);
+    }
     let mut ssa = std::mem::take(&mut mcx.ssa);
     {
         let mut bcx = FunctionBuilder::new(&mut func, &mut ssa);

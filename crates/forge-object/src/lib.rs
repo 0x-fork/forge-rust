@@ -11,6 +11,7 @@ use forge_codegen::{BinaryFormat, CompiledFunction, Triple};
 use forge_ir::{FuncId, ModuleDecls};
 
 mod coff;
+mod dwarf;
 mod elf;
 mod fold;
 mod macho;

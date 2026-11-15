@@ -276,6 +276,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let cgu = tcx.codegen_unit(cgu_name);
     let mono_items = cgu.items_in_deterministic_order(tcx);
     let mut mcx = ModuleCx::new(tcx);
+    if let Some(dbg) = mcx.module.decls.debug.as_mut() {
+        dbg.name = format!("{}.{}", dbg.name, cgu_name);
+    }
     let is_compiler_builtins = tcx.is_compiler_builtins(rustc_hir::def_id::LOCAL_CRATE);
     let mut private: Vec<String> = Vec::new();
     let mut lto_private: Vec<String> = Vec::new();

@@ -417,6 +417,27 @@ pub(crate) fn write(
         }
     }
 
+    if let Some(dbg) = &decls.debug {
+        let dbg_text = obj.section_symbol(text);
+        let mut at: FxHashMap<FuncId, usize> = FxHashMap::default();
+        for (k, (id, _)) in funcs.iter().enumerate() {
+            if fcanon[k] == k as u32 {
+                at.insert(*id, k);
+            }
+        }
+        let ranges: Vec<_> = dbg
+            .funcs
+            .iter()
+            .filter_map(|f| {
+                let k = *at.get(&f.func)?;
+                Some(crate::dwarf::DebugRange { sym: dbg_text, addend: func_off[k].0 as i64, size: funcs[k].1.code.len() as u64, func: f, rows: &[] })
+            })
+            .collect();
+        let lo = ranges.iter().map(|r| r.addend).min().unwrap_or(0);
+        let hi = ranges.iter().map(|r| r.addend + r.size as i64).max().unwrap_or(0);
+        crate::dwarf::emit(&mut obj, dbg, &ranges, Some((dbg_text, lo, (hi - lo) as u64)))?;
+    }
+
     obj.write().map_err(|e| ObjectError(e.to_string()))
 }
 

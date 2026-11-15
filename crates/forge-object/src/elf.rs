@@ -202,6 +202,25 @@ pub(crate) fn write(
         eh_frame(&mut obj, decls, &mut syms, funcs, &func_sec, &fcanon, x86)?;
     }
 
+    if let Some(dbg) = &decls.debug {
+        let mut at: rustc_hash::FxHashMap<forge_ir::FuncId, usize> = Default::default();
+        for (k, (id, _)) in funcs.iter().enumerate() {
+            if fcanon[k] == k as u32 {
+                at.insert(*id, k);
+            }
+        }
+        let ranges: Vec<_> = dbg
+            .funcs
+            .iter()
+            .filter_map(|f| {
+                let k = *at.get(&f.func)?;
+                let sym = syms.funcs[f.func.index()]?;
+                Some(crate::dwarf::DebugRange { sym, addend: 0, size: funcs[k].1.code.len() as u64, func: f, rows: &[] })
+            })
+            .collect();
+        crate::dwarf::emit(&mut obj, dbg, &ranges, None)?;
+    }
+
     // Non-executable stack.
     obj.add_section(Vec::new(), b".note.GNU-stack".to_vec(), SectionKind::Other);
 
