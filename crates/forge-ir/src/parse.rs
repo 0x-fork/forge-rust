@@ -38,10 +38,58 @@ struct Lexed {
     toks: Vec<(Tok, u32)>,
 }
 
-fn lex(src: &str) -> Result<Lexed, ParseError> {
+/// Lexes `src` in pieces cut before top-level `func` lines, in parallel
+/// when it is large (a whole crate's module).
+fn lex_chunks(src: &str) -> Result<Vec<Lexed>, ParseError> {
+    const PIECE: usize = 1 << 20;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if src.len() < 2 * PIECE || threads < 2 {
+        return Ok(vec![lex(src, 1)?]);
+    }
+    let want = (src.len() / PIECE).clamp(2, 4 * threads);
+    let mut cuts = vec![0];
+    for k in 1..want {
+        let at = src.len() * k / want;
+        let last = *cuts.last().unwrap();
+        if at <= last {
+            continue;
+        }
+        if let Some(o) = src[at..].find("\nfunc @") {
+            cuts.push(at + o + 1);
+        }
+    }
+    cuts.push(src.len());
+    cuts.dedup();
+    let pieces: Vec<&str> = cuts.windows(2).map(|w| &src[w[0]..w[1]]).collect();
+    let mut first_lines = Vec::with_capacity(pieces.len());
+    let mut line = 1u32;
+    for p in &pieces {
+        first_lines.push(line);
+        line += p.bytes().filter(|&c| c == b'\n').count() as u32;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out: std::sync::Mutex<Vec<Option<Result<Lexed, ParseError>>>> = std::sync::Mutex::new((0..pieces.len()).map(|_| None).collect());
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(pieces.len()) {
+            sc.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= pieces.len() {
+                        break;
+                    }
+                    let r = lex(pieces[k], first_lines[k]);
+                    out.lock().unwrap()[k] = Some(r);
+                }
+            });
+        }
+    });
+    out.into_inner().unwrap().into_iter().map(|r| r.expect("piece not lexed")).collect()
+}
+
+fn lex(src: &str, first_line: u32) -> Result<Lexed, ParseError> {
     let b = src.as_bytes();
     let mut i = 0;
-    let mut line = 1u32;
+    let mut line = first_line;
     let mut toks = Vec::new();
     let err = |line, msg: String| ParseError { line, msg };
     while i < b.len() {
@@ -311,69 +359,72 @@ impl<'a> P<'a> {
 
 /// Parses a module.
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
-    let lexed = lex(src)?;
-    let toks = &lexed.toks[..];
+    let chunks = lex_chunks(src)?;
     let mut m = Module::new();
     // Pass 1: declare all symbols, remember function body positions.
-    let mut bodies: Vec<(FuncId, usize)> = Vec::new();
-    let mut datas: Vec<(DataId, usize)> = Vec::new();
-    let mut p = P { toks, pos: 0 };
+    let mut bodies: Vec<(FuncId, usize, usize)> = Vec::new();
+    let mut datas: Vec<(DataId, usize, usize)> = Vec::new();
     let mut personality: Option<String> = None;
-    loop {
-        p.skip_nl();
-        let Some(tok) = p.peek().cloned() else { break };
-        let Tok::Ident(kw) = tok else { return p.err(format!("expected decl/data/func, found {tok:?}")) };
-        p.pos += 1;
-        match kw.as_str() {
-            "unwind" => m.decls.unwind = true,
-            "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
-            "unreachable_traps" => m.decls.unreachable_traps = true,
-            "personality" => personality = Some(p.sym()?),
-            "decl" | "func" => {
-                let name = p.sym()?;
-                let sig = p.sig()?;
-                let linkage_s = p.ident()?;
-                let linkage = Linkage::from_name(&linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
-                let id = m.declare_func(&name, sig, linkage);
-                let mut d = m.decls.funcs[id.index()].clone();
-                p.func_attrs(&mut d);
-                m.decls.funcs[id.index()] = d;
-                if kw == "func" {
-                    p.expect_punct('{')?;
-                    bodies.push((id, p.pos));
-                    let mut depth = 1;
-                    while depth > 0 {
-                        match p.next() {
-                            Some(Tok::Punct('{')) => depth += 1,
-                            Some(Tok::Punct('}')) => depth -= 1,
-                            None => return p.err("unterminated function"),
-                            _ => {}
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let toks = &chunk.toks[..];
+        let mut p = P { toks, pos: 0 };
+        loop {
+            p.skip_nl();
+            let Some(tok) = p.peek().cloned() else { break };
+            let Tok::Ident(kw) = tok else { return p.err(format!("expected decl/data/func, found {tok:?}")) };
+            p.pos += 1;
+            match kw.as_str() {
+                "unwind" => m.decls.unwind = true,
+                "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
+                "unreachable_traps" => m.decls.unreachable_traps = true,
+                "personality" => personality = Some(p.sym()?),
+                "decl" | "func" => {
+                    let name = p.sym()?;
+                    let sig = p.sig()?;
+                    let linkage_s = p.ident()?;
+                    let linkage = Linkage::from_name(&linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
+                    let id = m.declare_func(&name, sig, linkage);
+                    let mut d = m.decls.funcs[id.index()].clone();
+                    p.func_attrs(&mut d);
+                    m.decls.funcs[id.index()] = d;
+                    if kw == "func" {
+                        p.expect_punct('{')?;
+                        bodies.push((id, ci, p.pos));
+                        let mut depth = 1;
+                        while depth > 0 {
+                            match p.next() {
+                                Some(Tok::Punct('{')) => depth += 1,
+                                Some(Tok::Punct('}')) => depth -= 1,
+                                None => return p.err("unterminated function"),
+                                _ => {}
+                            }
                         }
                     }
                 }
-            }
-            "data" => {
-                let name = p.sym()?;
-                let linkage_s = p.ident()?;
-                let linkage = Linkage::from_name(&linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
-                let kind_s = p.ident()?;
-                let kind = DataKind::from_name(&kind_s).map_or_else(|| p.err("bad data kind"), Ok)?;
-                let id = m.declare_data(&name, linkage, kind);
-                datas.push((id, p.pos));
-                while !p.at_eol() {
-                    p.pos += 1
+                "data" => {
+                    let name = p.sym()?;
+                    let linkage_s = p.ident()?;
+                    let linkage = Linkage::from_name(&linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
+                    let kind_s = p.ident()?;
+                    let kind = DataKind::from_name(&kind_s).map_or_else(|| p.err("bad data kind"), Ok)?;
+                    let id = m.declare_data(&name, linkage, kind);
+                    datas.push((id, ci, p.pos));
+                    while !p.at_eol() {
+                        p.pos += 1
+                    }
                 }
+                _ => return p.err(format!("unknown top-level item {kw}")),
             }
-            _ => return p.err(format!("unknown top-level item {kw}")),
         }
     }
+    let p = P { toks: &[], pos: 0 };
     if let Some(name) = personality {
         let id = m.decls.func_by_name(&name).map_or_else(|| p.err(format!("unknown personality @{name}")), Ok)?;
         m.decls.personality = Some(id);
     }
     // Pass 2: data contents.
-    for (id, pos) in datas {
-        let mut p = P { toks, pos };
+    for (id, ci, pos) in datas {
+        let mut p = P { toks: &chunks[ci].toks, pos };
         p.expect_ident("align")?;
         let align = p.int()? as u32;
         let (bytes, mut relocs) = if p.eat_ident("zero") {
@@ -396,11 +447,22 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         m.decls.define_data(id, align, bytes, relocs);
     }
     // Pass 3: function bodies.
-    for (id, pos) in bodies {
-        let mut p = P { toks, pos };
-        let decl = m.decls.func(id).clone();
-        let f = parse_body(&mut p, &m.decls, &decl)?;
-        m.define_func(id, f);
+    let parse_one = |&(id, ci, pos): &(FuncId, usize, usize)| {
+        let mut p = P { toks: &chunks[ci].toks, pos };
+        parse_body(&mut p, &m.decls, m.decls.func(id))
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let parsed: Vec<R<Function>> = if bodies.len() < 256 || threads < 2 {
+        bodies.iter().map(parse_one).collect()
+    } else {
+        let per = bodies.len().div_ceil(threads * 4);
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = bodies.chunks(per).map(|c| sc.spawn(move || c.iter().map(parse_one).collect::<Vec<_>>())).collect();
+            hs.into_iter().flat_map(|h| h.join().expect("parser thread panicked")).collect()
+        })
+    };
+    for (&(id, _, _), f) in bodies.iter().zip(parsed) {
+        m.define_func(id, f?);
     }
     Ok(m)
 }
@@ -657,8 +719,7 @@ fn parse_inst(p: &mut P<'_>, f: &mut Function, cx: &mut FnCtx, decls: &ModuleDec
                     let cc = IntCC::ALL.iter().copied().find(|c| c.name() == s).map_or_else(|| p.err("bad intcc"), Ok)?;
                     InstData::VIcmp { cc, shape, args: [a, b] }
                 } else {
-                    let cc =
-                        FloatCC::ALL.iter().copied().find(|c| c.name() == s).map_or_else(|| p.err("bad floatcc"), Ok)?;
+                    let cc = FloatCC::ALL.iter().copied().find(|c| c.name() == s).map_or_else(|| p.err("bad floatcc"), Ok)?;
                     InstData::VFcmp { cc, shape, args: [a, b] }
                 };
                 f.make_inst(data, &[Type::V128])
@@ -792,10 +853,7 @@ fn parse_inst(p: &mut P<'_>, f: &mut Function, cx: &mut FnCtx, decls: &ModuleDec
         }
         "stack_addr" => {
             let s = p.ident()?;
-            let slot = s
-                .strip_prefix("ss")
-                .and_then(|n| n.parse::<usize>().ok())
-                .map_or_else(|| p.err("bad stack slot"), Ok)?;
+            let slot = s.strip_prefix("ss").and_then(|n| n.parse::<usize>().ok()).map_or_else(|| p.err("bad stack slot"), Ok)?;
             if slot >= f.slots.len() {
                 return p.err("undefined stack slot");
             }
