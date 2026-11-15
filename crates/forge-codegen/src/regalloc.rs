@@ -22,7 +22,7 @@
 //!   possible (move hints first, caller-saved before callee-saved);
 //!   otherwise the interval is split where the register stops being free.
 //!   When no register is free, the interval whose next use is farthest away
-//!   is split and spilled. Every use gets a register; spilled pieces are
+//!   (around a loop: on its next turn) is split and spilled. Every use gets a register; spilled pieces are
 //!   reloaded by moves before their next use.
 //!   A piece whose next use is in a loop that begins after the place where
 //!   it lost its register starts at the header of the outermost such loop,
@@ -39,6 +39,10 @@
 //!   parameter defined in a register is stored on the edges that do not
 //!   already have it in the slot instead of at the block start (a value
 //!   that waits in memory around a loop costs no store per turn).
+//!   Before that, a value with a slot is sent back to it where its
+//!   register only costs reloads: between two uses far apart in the linear
+//!   order, when the blocks in between are entered from places where it
+//!   is in the slot, and after its last use (see `trim_reloads`).
 //! * **Vector values** ([`RegClass::Vector`]): allocated in the float bank
 //!   together with `Float` values, but the [`RegEnv::partially_saved`]
 //!   registers count as clobbered by every call for them (e.g. AArch64
@@ -2163,7 +2167,7 @@ impl RegAllocator {
     /// the values resumed together are reloaded together (in pairs, where
     /// the ISA has them).
     fn trim_reloads(&mut self, f: &RaFunc) -> bool {
-        const MAX_TRIES: u32 = 12;
+        const MAX_TRIES: u32 = 40;
         let nv = f.vreg_class.len();
         // (vreg, cut, where it resumes), in order.
         let mut cuts: Vec<(u32, u32, u32)> = Vec::new();
@@ -2364,6 +2368,9 @@ impl RegAllocator {
             let n = reloads_into(sb, false);
             gone = (gone.0 + n.0, gone.1 + n.1);
         }
+        if gone.0 == 0 {
+            return false;
+        }
         let live = &self.livein[self.livein_start[v as usize] as usize..self.livein_start[v as usize + 1] as usize];
         let cb = self.inst_block[(cut / 2) as usize];
         for &p in std::iter::once(&cb).chain(gap.iter().filter(|&&b| b != cb)) {
@@ -2379,23 +2386,23 @@ impl RegAllocator {
                 new = (new.0 + 1, new.1 + edge_weight(p, sb));
             }
         }
-        new.0 < gone.0 && new.1 <= gone.1
+        (new.0 < gone.0 && new.1 <= gone.1) || (new.0 == gone.0 && new.1 < gone.1)
     }
 
     fn resolve(&mut self, f: &RaFunc, env: &RegEnv, out: &mut RaOutput) -> Result<(), String> {
         let nv = f.vreg_class.len();
         self.group_pieces(nv);
         self.recolor(f, env);
+        self.share_slots(f);
+        if self.trim_reloads(f) {
+            self.group_pieces(nv);
+        }
         for it in &self.intervals {
             if it.reg != NO_REG {
                 out.used.insert(PReg(it.reg));
             } else if !it.spilled {
                 return Err(format!("internal: piece of %{} left unallocated", it.vreg));
             }
-        }
-        self.share_slots(f);
-        if self.trim_reloads(f) {
-            self.group_pieces(nv);
         }
 
         // 1. Operand allocations.
