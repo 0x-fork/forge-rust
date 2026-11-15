@@ -1364,3 +1364,83 @@ int main(void) {
         assert_eq!(dis.matches("xzr").count(), 1, "the ninth word:\n{dis}");
     }
 }
+
+/// `a == b || c < d` and `a != b && c >= d` as branches to one block (or
+/// the first one over the second): the second compare is a `ccmp`, and one
+/// conditional branch is left; a third test chains another `ccmp`.
+#[test]
+fn compare_chains_are_conditional_compares() {
+    require_cc!();
+    let ir = r#"
+func @either(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64):
+  v1 = icmp eq a, b
+  brif v1, block2, block1
+block1:
+  v2 = icmp ult c, d
+  brif v2, block2, block3
+block3:
+  v3 = iconst.i64 0
+  return v3
+block2:
+  v4 = iconst.i64 1
+  return v4
+}
+
+func @both(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64):
+  v1 = icmp eq a, b
+  brif v1, block2, block1
+block1:
+  v2 = icmp ult c, d
+  brif v2, block2, block3
+block2:
+  v4 = iconst.i64 10
+  return v4
+block3:
+  v3 = iconst.i64 20
+  return v3
+}
+
+func @any3(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64):
+  v1 = icmp slt a, b
+  brif v1, block2, block1
+block1:
+  v2 = iconst.i64 7
+  v3 = icmp eq c, v2
+  brif v3, block2, block4
+block4:
+  v5 = iconst.i64 -3
+  v6 = icmp eq d, v5
+  brif v6, block2, block3
+block3:
+  v7 = iconst.i64 0
+  return v7
+block2:
+  v8 = iconst.i64 1
+  return v8
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t either(int64_t, int64_t, uint64_t, uint64_t);
+int64_t both(int64_t, int64_t, uint64_t, uint64_t);
+int64_t any3(int64_t, int64_t, int64_t, int64_t);
+int main(void) {
+    printf("%lld%lld%lld%lld ", either(1, 1, 5, 2), either(1, 2, 2, 5), either(1, 2, 5, 2), either(3, 3, 1, 9));
+    printf("%lld %lld %lld %lld ", both(1, 1, 5, 2), both(1, 2, 2, 5), both(1, 2, 5, 2), both(1, 2, 5, 5));
+    printf("%lld%lld%lld%lld%lld\n", any3(1, 2, 0, 0), any3(2, 1, 7, 0), any3(2, 1, 0, -3), any3(2, 2, 8, 3), any3(-5, -6, 6, -2));
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("ccmpchain", ir, c, opt), "1101 10 10 20 20 11100\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("ccm").count(), 4, "conditional compares:\n{dis}");
+        assert_eq!(dis.matches("\tb.").count(), 3, "one conditional branch per function:\n{dis}");
+    }
+}
