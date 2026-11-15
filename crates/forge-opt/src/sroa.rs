@@ -52,7 +52,7 @@ struct SlotUses {
     /// (the "escaped region") keeps using memory; the rest is promoted and
     /// the values are stored back on edges entering the escaped region.
     escapes: SmallVec<[Block; 2]>,
-    accesses: Vec<Access>,
+    accesses: SmallVec<[Access; 4]>,
     memops: Vec<(Inst, Block)>,
 }
 

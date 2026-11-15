@@ -289,6 +289,8 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         mem_out: Vec<MemFact>,
     }
     let mut stack: Vec<Frame> = Vec::with_capacity(dt.rpo.len().min(16));
+    // Fact lists of the blocks that are done, to be filled again.
+    let mut spare: Vec<Vec<MemFact>> = Vec::new();
     let mut out: Vec<Inst> = Vec::new();
     let mut clean = vec![CLEAN_UNKNOWN; if has_loads { nblocks } else { 0 }];
     let mut clean_local = vec![CLEAN_UNKNOWN; if has_loads && !clobbers_local.is_empty() { nblocks } else { 0 }];
@@ -297,7 +299,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let mut pending: Option<(Block, Option<usize>)> = Some((entry, None));
     loop {
         if let Some((b, parent)) = pending.take() {
-            let mut mem: Vec<MemFact> = Vec::new();
+            let mut mem: Vec<MemFact> = spare.pop().unwrap_or_default();
             if let Some(pi) = parent {
                 let p = stack[pi].block;
                 // Facts from the dominating branch.
@@ -398,7 +400,12 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             pending = Some((c, Some(stack.len() - 1)));
             continue;
         }
-        stack.pop();
+        if let Some(mut done) = stack.pop().map(|fr| fr.mem_out)
+            && done.capacity() != 0
+        {
+            done.clear();
+            spare.push(done);
+        }
     }
     // Every use was visited after its definition (dominator pre-order) and
     // resolved, so no aliased operands remain.

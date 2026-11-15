@@ -1441,7 +1441,12 @@ fn inline_call_ex(
         f.blocks[cont.index()].params.push(r);
     }
 
-    // Clone the callee.
+    // Clone the callee (room for all of it at once).
+    f.blocks.reserve(callee.layout.len() + 1);
+    f.insts.reserve(callee.insts.len() + 2);
+    f.results.reserve(callee.insts.len() + 2);
+    f.values.reserve(callee.values.len());
+    f.pool.reserve(callee.pool.len());
     let mut bmap = vec![Block::INVALID; callee.blocks.len()];
     let mut blocks: SmallVec<[Block; 4]> = SmallVec::new();
     for &cb in &callee.layout {
@@ -1495,6 +1500,7 @@ fn inline_call_ex(
             continue;
         }
         let nb = bmap[cb.index()];
+        f.blocks[nb.index()].insts.reserve_exact(callee.block_insts(cb).len());
         for &ci in callee.block_insts(cb) {
             let tys: SmallVec<[Type; 2]> = callee.inst_results(ci).map(|v| callee.value_type(v)).collect();
             let ni = f.make_inst(InstData::Trap { code: TrapCode(0) }, &tys);

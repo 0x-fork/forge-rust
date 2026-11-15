@@ -328,6 +328,7 @@ impl LoopInfo {
         let mut loops: Vec<Loop> = Vec::new();
         // The blocks of each loop, as a set.
         let mut sets: Vec<BitSet> = Vec::new();
+        let mut work: Vec<Block> = Vec::new();
         // Headers in RPO order -> outer loops discovered before inner ones.
         for &h in &dt.rpo {
             let latches: SmallVec<[Block; 2]> =
@@ -337,8 +338,10 @@ impl LoopInfo {
             }
             let mut in_loop = BitSet::new(n);
             in_loop.insert(h.index());
-            let mut work: Vec<Block> = latches.to_vec();
-            let mut blocks = vec![h];
+            work.clear();
+            work.extend_from_slice(&latches);
+            let mut blocks = Vec::with_capacity(8);
+            blocks.push(h);
             while let Some(b) = work.pop() {
                 if in_loop.insert(b.index()) {
                     blocks.push(b);
