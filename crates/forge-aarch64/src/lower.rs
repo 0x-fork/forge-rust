@@ -13,7 +13,7 @@
 //! be zero-extended (narrow loads, compare results, `uext`, masked `and`,
 //! constants) skip that extension.
 
-use forge_codegen::{CodegenError, PReg, PRegSet, Reg, RegClass, RelocTarget, VReg};
+use forge_codegen::{CodegenError, OperandKind, PReg, PRegSet, Reg, RegClass, RelocTarget, VReg};
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -66,6 +66,9 @@ pub struct LowerCtx {
     late_consts: Vec<(u32, u128, Reg)>,
     /// Scratch of the load/store pairing pass.
     pair_gone: Vec<bool>,
+    /// Per vreg: defined by a constant rematerialized for one use (see
+    /// `reuse_consts`).
+    fresh_const: Vec<bool>,
     reachable: Vec<bool>,
     order: Vec<Block>,
     // output
@@ -247,6 +250,7 @@ impl<'a> Lower<'a> {
         c.jt_targets.clear();
         c.call_infos.clear();
         c.vreg_class.clear();
+        c.fresh_const.clear();
         c.outgoing_size = 0;
         c.has_calls = false;
         c.uses_incoming_stack = false;
@@ -338,6 +342,7 @@ impl<'a> Lower<'a> {
         }
         self.insert_late_consts();
         let c = &mut *self.c;
+        reuse_consts(&mut c.insts, &mut c.mblocks, &mut c.args_pool, &c.call_infos, &c.fresh_const, &mut c.pair_gone);
         pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone);
         self.plan_emission(entry);
         Ok(())
@@ -634,6 +639,11 @@ impl<'a> Lower<'a> {
             }
             let c = self.iconst(v).unwrap();
             let r = self.new_int();
+            let k = r.as_vreg().unwrap().0 as usize;
+            if self.c.fresh_const.len() <= k {
+                self.c.fresh_const.resize(k + 1, false);
+            }
+            self.c.fresh_const[k] = true;
             self.emit(MInst::LoadConst { sz: size_of(ty), rd: r, value: c });
             return r;
         }
@@ -1654,6 +1664,113 @@ fn next_to(a: AMode, b: AMode, size: i64) -> bool {
         }
         _ => false,
     }
+}
+
+/// A constant rematerialized at each use (see `is_cheap_const`) that
+/// another such constant of the same block already holds, a few
+/// instructions before and with no call in between, is that register:
+/// `mov w9, #1; strb w9, [x0, #8]; mov w9, #1; strb w9, [x0, #9]` sets
+/// `w9` once. (Under register pressure the allocator rematerializes it.)
+fn reuse_consts(
+    insts: &mut Vec<MInst>,
+    mblocks: &mut [MBlock],
+    args_pool: &mut [VReg],
+    infos: &[CallInfo],
+    fresh: &[bool],
+    gone: &mut Vec<bool>,
+) {
+    const WINDOW: usize = 24;
+    if !fresh.iter().any(|&x| x) {
+        return;
+    }
+    // Machine block of the uses of each fresh constant (`MULTI`: several;
+    // such a register is never replaced).
+    const MULTI: u32 = u32::MAX - 1;
+    let mut use_blk = vec![NONE; fresh.len()];
+    let mut note = |r: Reg, k: usize| {
+        if let Some(v) = r.as_vreg()
+            && let Some(u) = use_blk.get_mut(v.0 as usize)
+        {
+            if *u == NONE {
+                *u = k as u32;
+            } else if *u != k as u32 {
+                *u = MULTI;
+            }
+        }
+    };
+    for (k, mb) in mblocks.iter().enumerate() {
+        for i in mb.start as usize..mb.end as usize {
+            insts[i].visit_operands(infos, &mut |r, kind| {
+                if matches!(kind, OperandKind::Use) {
+                    note(*r, k)
+                }
+            });
+        }
+        for &a in &args_pool[mb.args.0 as usize..mb.args.1 as usize] {
+            note(Reg::vreg(a), k);
+        }
+    }
+    let is_fresh = |r: Reg| r.as_vreg().is_some_and(|v| fresh.get(v.0 as usize).copied().unwrap_or(false));
+    gone.clear();
+    gone.resize(insts.len(), false);
+    let mut any = false;
+    // (register contents, register, position)
+    let mut held: SmallVec<[(u64, Reg, usize); 8]> = SmallVec::new();
+    let mut map: SmallVec<[(Reg, Reg); 8]> = SmallVec::new();
+    for (k, mb) in mblocks.iter().enumerate() {
+        let (s, e) = (mb.start as usize, mb.end as usize);
+        held.clear();
+        map.clear();
+        for i in s..e {
+            if !map.is_empty() {
+                insts[i].visit_operands(infos, &mut |r, k| {
+                    if matches!(k, OperandKind::Use)
+                        && let Some(&(_, to)) = map.iter().find(|m| m.0 == *r)
+                    {
+                        *r = to;
+                    }
+                });
+            }
+            match insts[i] {
+                MInst::LoadConst { sz, rd, value } if is_fresh(rd) && use_blk[rd.as_vreg().unwrap().0 as usize] == k as u32 => {
+                    let bits = if sz == Size::W { value & 0xffff_ffff } else { value };
+                    held.retain(|h| i - h.2 <= WINDOW);
+                    if let Some(&(_, r0, _)) = held.iter().find(|h| h.0 == bits) {
+                        map.push((rd, r0));
+                        gone[i] = true;
+                        any = true;
+                    } else {
+                        held.push((bits, rd, i));
+                    }
+                }
+                ref mi if mi.is_call() => held.clear(),
+                _ => {}
+            }
+        }
+        if !map.is_empty() {
+            for a in &mut args_pool[mb.args.0 as usize..mb.args.1 as usize] {
+                if let Some(&(_, to)) = map.iter().find(|m| m.0 == Reg::vreg(*a)) {
+                    *a = to.as_vreg().unwrap();
+                }
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    let mut w = 0;
+    for mb in mblocks.iter_mut() {
+        let start = w;
+        for i in mb.start as usize..mb.end as usize {
+            if !gone[i] {
+                insts[w] = insts[i];
+                w += 1;
+            }
+        }
+        mb.start = start as u32;
+        mb.end = w as u32;
+    }
+    insts.truncate(w);
 }
 
 /// Merges loads (stores) of 4-, 8- or 16-byte registers from adjacent addresses

@@ -502,8 +502,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             // would go to LLVM and find no bitcode in its dependencies.
             let prefix = var.strip_suffix("_PANIC").unwrap_or(&var);
             let lto = std::env::var(format!("{prefix}_LTO")).ok().or_else(|| manifest.as_deref().and_then(|m| profile_setting(m, &parsed.profile, "lto")));
-            if lto.as_deref().is_some_and(|v| !matches!(v, "false" | "off")) {
-                note("the Forge backend has no LTO: building without it (`--llvm` builds with LLVM and LTO)");
+            // The profile's LTO becomes Forge's whole-program mode
+            // (`FORGE_LTO=1`): rustc itself is told nothing, and the
+            // executable links its dependencies' Forge IR. `FORGE_LTO` set
+            // by the user decides either way.
+            if lto.as_deref().is_some_and(|v| !matches!(v, "false" | "off")) && std::env::var_os("FORGE_LTO").is_none() {
+                cmd.env("FORGE_LTO", "1");
             }
             // `false` is cargo's default: no `-C lto` flag, the same
             // command lines (and store keys) as a profile that does not

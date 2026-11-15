@@ -178,6 +178,23 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             };
             in_arg() || crate::ifconv::loaded_before_in(f, &cfg, &dt, i, ph)
         };
+        // Blocks with an edge out of the loop: a block dominating all of
+        // them runs whenever the loop is entered.
+        let exiting: SmallVec<[Block; 4]> =
+            l.blocks.iter().copied().filter(|&b| f.successors(b).iter().any(|s| !in_loop.contains(s.index()))).collect();
+        // A `readonly notrap` load cannot fault where it is, which may be
+        // only because a test before it found its pointer valid (a vtable
+        // entry behind `Option<&dyn T>`, `None` passing a null vtable).
+        // It moves to the preheader only when nothing in the loop decides
+        // whether it runs, or when it reads the function's own arguments
+        // (`scoped`, for the whole call) or constant data.
+        let anywhere = |f: &Function, i: Inst, b: Block| -> bool {
+            let InstData::Load { flags, addr, offset, .. } = *f.inst(i) else { return true };
+            if flags.contains(MemFlags::SCOPED) || exiting.iter().all(|&e| dt.dominates(b, e)) {
+                return true;
+            }
+            matches!(crate::alias::decompose(f, addr, offset as i64).0, crate::alias::Base::Sym(_) | crate::alias::Base::Slot(_))
+        };
         let mut hoisted: Vec<Inst> = Vec::new();
         let mut const_copies: FxHashMap<Value, Value> = FxHashMap::default();
         let mut hoisted_set = BitSet::new(f.insts.len());
@@ -187,7 +204,8 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             for k in 0..n.saturating_sub(1) {
                 let i = f.blocks[b.index()].insts[k];
                 let d = *f.inst(i);
-                if !hoistable(f, &d) && !(matches!(d, InstData::Load { .. }) && plain_load_ok(f, i)) {
+                let is_load = matches!(d, InstData::Load { .. });
+                if !(hoistable(f, &d) && anywhere(f, i, b)) && !(is_load && plain_load_ok(f, i)) {
                     continue;
                 }
                 let mut ok = true;

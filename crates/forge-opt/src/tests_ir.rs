@@ -541,6 +541,91 @@ block3:
     let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(3), Val::i64(5), Val::i64(7)])]);
 }
 
+/// Every call of the local `@g` passes 3 for its first parameter: its
+/// compare gets the constant; `@h`'s second call passes another value.
+#[test]
+fn ipcp_propagates_a_constant_every_call_passes() {
+    let src = r#"
+func @g(i64, i64) -> i64 local {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 3
+  v3 = icmp eq v0, v2
+  brif v3, block1, block2
+block1:
+  return v1
+block2:
+  return v0
+}
+func @h(i64) -> i64 local {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp eq v0, v1
+  brif v2, block1, block2
+block1:
+  return v0
+block2:
+  return v1
+}
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = call @g(v1, v0)
+  v3 = call @g(v1, v2)
+  v4 = call @h(v1)
+  v5 = call @h(v0)
+  v6 = iadd v3, v4
+  v7 = iadd v6, v5
+  return v7
+}
+"#;
+    let mut m = parse(src);
+    assert_eq!(crate::ipcp::propagate_constant_args(&mut m), 1);
+    let g = text(&m, "g");
+    assert!(g.contains("icmp eq v4, v2") || !g.contains("icmp eq v0"), "{g}");
+    assert!(text(&m, "h").contains("icmp eq v0"));
+    let _ = opt(src, OptLevel::O2, &[("f", vec![Val::i64(5)])]);
+}
+
+/// A vtable entry behind `Option<&dyn T>` (`readonly notrap` where it is
+/// read, after the test) stays in the loop: `None` passes a null vtable.
+/// The cli_errors corpus case crashed in url's `parse_query` with LTO.
+#[test]
+fn licm_keeps_guarded_vtable_loads_in_the_loop() {
+    let src = r#"
+decl @sink(i64) import
+func @f(i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  brif v1, block5, block6
+block5:
+  jump block7(v2)
+block6:
+  jump block7(v3)
+block7(v30: i64):
+  jump block1(v3)
+block1(v4: i64):
+  v5 = icmp ult v4, v0
+  brif v5, block2, block3
+block2:
+  brif v1, block4, block8
+block4:
+  v6 = load.i64 readonly notrap aligned v30+40
+  call @sink(v6)
+  jump block8
+block8:
+  v10 = iconst.i64 1
+  v11 = iadd v4, v10
+  jump block1(v11)
+block3:
+  return
+}
+"#;
+    let m = passes(src, &["licm"]);
+    let t = text(&m, "f");
+    let header = t.find("icmp ult").unwrap();
+    assert!(t.find("load").unwrap() > header, "{t}");
+}
+
 #[test]
 fn licm_does_not_hoist_unsafe_division_or_plain_loads() {
     let src = r#"
@@ -6413,4 +6498,117 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
     let t = text(&m, "caller");
     assert_eq!(count(&t, "call @fill"), 2, "{t}");
     assert_not(&t, "call @tiny");
+}
+
+#[test]
+fn blocks_ending_the_same_way_share_their_tail() {
+    // Two arms that differ only in a constant: the common suffix moves to
+    // one block, the constant becomes its parameter.
+    let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(v1: i64):
+  v0 = stack_addr ss0
+  v2 = iconst.i64 3
+  v12 = icmp ult v1, v2
+  brif v12, block1, block2
+block1:
+  v3 = iconst.i64 7
+  v4 = iadd v1, v3
+  store v4, v0+8
+  v5 = imul v4, v4
+  store v5, v0+16
+  store v4, v0+24
+  jump block3(v5)
+block2:
+  v6 = iconst.i64 9
+  v7 = iadd v1, v6
+  store v7, v0+8
+  v8 = imul v7, v7
+  store v8, v0+16
+  store v7, v0+24
+  jump block3(v8)
+block3(v9: i64):
+  v10 = load.i64 v0+8
+  v11 = iadd v9, v10
+  return v11
+}
+"#;
+    let m = passes(src, &["merge_tails"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "imul"), 1, "{t}");
+    assert_eq!(count(&t, "store"), 3, "{t}");
+    assert_has(&t, "iconst.i64 7");
+    assert_has(&t, "iconst.i64 9");
+    check_runs(src, &m, &[("f", vec![Val::i64(1)]), ("f", vec![Val::i64(5)])]);
+}
+
+#[test]
+fn failure_paths_that_differ_in_an_operand_share_their_tail() {
+    // The same calls before a trap, one operand apart: one copy, with
+    // that operand as a parameter.
+    let src = r#"
+decl @log(i64) import
+decl @fail(i64) import cold noreturn
+func @g(i64, i64) export {
+block0(v0: i64, v1: i64):
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block1: cold
+  call @log(v0)
+  call @log(v1)
+  call @fail(v0)
+  trap 1
+block2: cold
+  call @log(v1)
+  call @log(v1)
+  call @fail(v1)
+  trap 1
+}
+"#;
+    let m = passes(src, &["merge_tails"]);
+    let t = text(&m, "g");
+    assert_eq!(count(&t, "call @fail"), 1, "{t}");
+    assert_eq!(count(&t, "call @log"), 2, "{t}");
+}
+
+#[test]
+fn a_lone_call_is_a_tail_but_a_lone_add_is_not() {
+    // Three paths end with the same call and the same jump: one call
+    // stays. Two others end with the same add: both stay (the extra jump
+    // would cost as much as the copy).
+    let src = r#"
+decl @log(i64) import
+func @h(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp ult v0, v1
+  brif v2, block1, block5
+block1:
+  v3 = icmp eq v0, v1
+  brif v3, block2, block3
+block2:
+  call @log(v0)
+  jump block4
+block3:
+  call @log(v0)
+  jump block4
+block4:
+  return v0
+block5:
+  v4 = icmp eq v1, v1
+  brif v4, block6, block7
+block6:
+  v5 = iadd v0, v1
+  jump block8(v5)
+block7:
+  v6 = iadd v0, v1
+  jump block8(v6)
+block8(v7: i64):
+  return v7
+}
+"#;
+    let m = passes(src, &["merge_tails"]);
+    let t = text(&m, "h");
+    assert_eq!(count(&t, "call @log"), 1, "{t}");
+    assert_eq!(count(&t, "iadd"), 2, "{t}");
 }

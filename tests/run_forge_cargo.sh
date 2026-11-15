@@ -277,10 +277,11 @@ log=$($FORGE install --path . --root $T/inst2 2>&1)
 case "$log" in *Compiling*|*"Updating crates.io"*) echo "FAIL  forge install after a build compiled or resolved again: $log"; fails=$((fails + 1)) ;; *) echo "ok    forge install after a build: no compilation, no index update" ;; esac
 check "forge install: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$($T/inst2/bin/realworld | md5)"
 
-# A profile that asks for LTO: the Forge backend has none, and says so.
+# A profile that asks for LTO: Forge's whole-program mode (FORGE_LTO=1), the
+# libraries carry their Forge IR.
 printf '\n[profile.lto]\ninherits = "release"\nlto = true\n' >> Cargo.toml
 log=$($FORGE build --profile lto 2>&1)
-contains "a profile with LTO is built without it" "has no LTO" "$log"
+check "a profile with LTO: the libraries carry Forge IR" yes "$(find target -name 'libregex-*.forge-lto' | grep -q . && echo yes)"
 check "a profile with LTO: same output as cargo's binary" "$($T/ref2/release/realworld | md5)" "$(./target/lto/realworld | md5)"
 
 # FORGE_BUILD_STD=1: std is compiled by Forge too (cargo -Zbuild-std), once

@@ -34,6 +34,7 @@ pub mod fnattr;
 pub mod fold;
 pub mod ifconv;
 pub mod inline;
+pub mod ipcp;
 pub mod instcombine;
 pub mod layout;
 pub mod licm;
@@ -52,6 +53,7 @@ pub mod fsched;
 pub mod idiom;
 pub mod sroa;
 pub mod tagsplit;
+pub mod tailmerge;
 pub mod thread;
 pub mod unroll;
 pub mod util;
@@ -147,6 +149,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
+    Pass { name: "merge_tails", run: tailmerge::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
 ];
@@ -224,6 +227,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "fsched",
             "switch_branches",
             "merge_ends",
+            "merge_tails",
             "layout",
             "compact",
         ],
@@ -271,6 +275,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "fsched",
             "switch_branches",
             "merge_ends",
+            "merge_tails",
             "layout",
             "compact",
         ],
@@ -436,6 +441,17 @@ pub fn print_timings() {
 
 /// Optimizes a whole module: interprocedural passes (inlining) plus the
 /// per-function pipeline on every defined function (in parallel).
+/// `level`, lowered to the function's own cap ([`Function::opt_cap`]).
+pub(crate) fn capped(level: OptLevel, f: &Function) -> OptLevel {
+    let cap = match f.opt_cap {
+        0 => return level,
+        1 => OptLevel::O1,
+        2 => OptLevel::O2,
+        _ => OptLevel::O3,
+    };
+    level.min(cap)
+}
+
 pub fn optimize_module(module: &mut Module, level: OptLevel) {
     if level == OptLevel::O0 {
         return;

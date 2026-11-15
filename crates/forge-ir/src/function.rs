@@ -80,6 +80,10 @@ pub struct Function {
     /// Bytes of heap allocations this function's optimizer moved to stack
     /// slots (`heap2stack` caps them per function).
     pub heap_promoted: u32,
+    /// The highest optimization level for this function (1 to 3 for O1 to
+    /// O3; 0: the module's). The whole-program mode keeps each crate's
+    /// level (the Forge-built std is compiled at O2).
+    pub opt_cap: u8,
 }
 
 impl Function {
