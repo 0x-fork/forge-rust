@@ -232,6 +232,48 @@ the final crate: 0.23 s with either for realworld, 0.28 s vs 0.27 s for
 synbench: no gain). `split-debuginfo=unpacked` is
 already cargo's default for dev builds on macOS.
 
+**The critical path of a cold build** (`forge build --release --timings`,
+2026-11-15; times from a loaded machine, so read them as proportions).
+For realworld it is the proc-macro chain, host code that LLVM compiles at
+-O0: cargo's own start (resolving without a lock file, probing rustc)
+0.3 s, proc-macro2's build script (compile and link 0.2 s, run 0.1 s),
+proc-macro2 and quote up to their metadata 0.2 s, syn 0.5 s, serde_derive
+0.8 s (front-end 0.45 s, LLVM 0.15 s, link 0.2 s), serde 0.2 s, realworld
+0.2 s. The regex chain compiled by Forge ends 0.4 s earlier: Forge's code
+generation is not on that path, apart from the executable. For synbench
+the path is the same build script, then proc-macro2, quote, syn (front-end
+1.0 s, lowering and backend 0.3 s) and the executable. What `forge` does
+about it:
+
+* A link step on macOS starts three more processes than the linker: rustc
+  asks `xcrun` for the SDK, `/usr/bin/cc` is a shim that asks the same
+  machinery for the compiler driver, and a release build runs `strip`
+  (CPU of each, min of 50 runs: 4 ms, 7 ms and 10–15 ms more than an empty
+  process). There are 8 link steps in realworld's build, 3 on its critical
+  path. `forge` asks `xcrun` both questions once, while cargo starts, and
+  the wrapper hands the answers to rustc (`-C linker`, `SDKROOT`); build
+  scripts and proc-macros are linked with `-S` instead of being stripped.
+  The executable is linked and stripped as before, byte for byte.
+* The CGUs of an optimized crate are lowered from MIR all at once on
+  rustc's thread pool (`FORGE_NO_LOWER_AHEAD=1`: rustc's scheduler lowers
+  4 at once, then the others one by one, which is right for LLVM and
+  leaves Forge's threads idle). syn's 16 CGUs: 20 + 78 ms of lowering one
+  after the other become about 35 ms; same CPU, same rlib.
+* Whole program (`FORGE_LTO=1`): the functions nothing references are not
+  optimized before they are removed (the executable's rustc: −5.2%
+  instructions on realworld, −3.7% on synbench;
+  `FORGE_OPT_DEAD_FUNCTIONS=1` for the old behavior), and a library's
+  module is printed on all cores (syn's 13 MB: 26 → 7 ms).
+
+Not on the list because they did not pay: more front-end threads (syn
+alone on the machine: 1.04 s with 4 threads, 1.05 s with 8, 1.10 s with
+14), and anything in the wrapper (per unit: 4 ms to start, 3–8 ms to hash
+and store 0.4–4.6 MB of outputs at 2 GB/s).
+`crates/forge/examples/compile_ir` compiles a module dumped by the plugin
+outside rustc (`FORGE_TIME=1` prints the phases): realworld's whole
+program is 8750 functions, 1.35 s of CPU, 160–175 ms of wall time, of
+which the two parallel phases of the optimizer are 80%.
+
 The programs print the same output as cargo's builds. Their run time
 (cycles, minimum of 7): `syn` parsing and printing this repository's
 sources 601 M vs 753 M for LLVM (**1.25× faster**); the `regex` +
