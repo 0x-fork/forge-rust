@@ -579,7 +579,10 @@ int main(void) {
   int16_t h[] = { 0, -300, 0, -301, 0, 7 };
   for (int i = 0; i < 6; i += 2) printf("%lld ", neg_half(&h[i]));
   int8_t s[] = { -100, 5 };
-  printf("%lld %lld %d %d\n", stored_between(&s[0]), stored_between(&s[1]), s[0], s[1]);
+  /* The calls first: C leaves the order of the arguments' evaluation open
+     (gcc for x86-64 reads s[] before it calls). */
+  long long r0 = stored_between(&s[0]), r1 = stored_between(&s[1]);
+  printf("%lld %lld %d %d\n", r0, r1, s[0], s[1]);
   return 0;
 }
 "#;
@@ -669,7 +672,9 @@ block3:
 #include <stdint.h>
 int64_t is_digit(uint8_t *); int64_t not_upper(uint8_t *); int64_t hi_nibble(uint8_t *); int64_t wrap_range(uint8_t *);
 int64_t sw_call(int64_t); int64_t sw_word(int64_t);
-uint8_t c_kind(int64_t x) { return (uint8_t)x; }
+/* Returned extended to 32 bits, as the declaration's `zext` says: for a
+   uint8_t, AAPCS64 (unlike Apple's ABI) leaves that to the caller. */
+unsigned c_kind(int64_t x) { return (uint8_t)x; }
 int main(void) {
   uint8_t b[] = { '5', '/', ':', 0, 255, '0', '9', 'A', 'Z', '@', '[', 0x30, 0x3f, 0x40, 3, 250, 5, 249 };
   for (int i = 0; i < 7; i++) printf("%lld", is_digit(&b[i]));
