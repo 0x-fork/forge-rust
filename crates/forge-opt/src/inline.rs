@@ -290,6 +290,14 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
     for b in m.bodies.iter_mut().flatten() {
         devirtualize(b, &m.decls);
     }
+    // The functions nothing references any more (in a whole program, most
+    // of what the libraries define for other programs) are not optimized:
+    // `remove_dead_functions` drops them after the first phase whatever
+    // they have become. They still count in the call graph below (the
+    // number of call sites of a callee decides how it is inlined), so the
+    // other functions come out the same; `FORGE_OPT_DEAD_FUNCTIONS=1`
+    // optimizes them as before, to check that.
+    let unreferenced = if std::env::var_os("FORGE_OPT_DEAD_FUNCTIONS").is_some() { BitSet::new(nf) } else { unreferenced_functions(m) };
     let decls = &m.decls;
 
     // Call graph.
@@ -365,6 +373,9 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
     let mut deps = vec![0u32; nf];
     let mut rdeps: Vec<Vec<FuncId>> = vec![Vec::new(); nf];
     for f in 0..nf {
+        if unreferenced.contains(f) {
+            continue;
+        }
         for &g in &succ[f] {
             if info.scc[g.index()] != info.scc[f] {
                 deps[f] += 1;
@@ -372,7 +383,7 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
             }
         }
     }
-    let todo: Vec<FuncId> = (0..nf).filter(|&i| m.bodies[i].is_some()).map(FuncId::new).collect();
+    let todo: Vec<FuncId> = (0..nf).filter(|&i| m.bodies[i].is_some() && !unreferenced.contains(i)).map(FuncId::new).collect();
     let total_size: usize = m.bodies.iter().flatten().map(|b| b.insts.len()).sum();
 
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
@@ -1337,19 +1348,26 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
     }
 }
 
-/// Removes the bodies of local functions that are no longer referenced.
-pub fn remove_dead_functions(m: &mut Module) {
+/// The functions a body references (one entry per reference).
+fn refs_of(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
+    f.layout_insts().filter_map(|(_, i)| match f.inst(i) {
+        InstData::Call { callee, .. } => Some(*callee),
+        InstData::SymbolAddr { sym: Symbol::Func(g), .. } => Some(*g),
+        _ => None,
+    })
+}
+
+/// The local functions that are not referenced: by no body and no data,
+/// or only by bodies that are themselves in the set.
+///
+/// Optimizing the module keeps them so: a body only gains references by
+/// inlining a function it references, and those are that function's own.
+/// So a member is still referenced only by members, and by none that a
+/// member did not already (indirectly) lead to: [`remove_dead_functions`]
+/// removes the whole set later, whatever the bodies have become.
+fn unreferenced_functions(m: &Module) -> BitSet {
     let nf = m.decls.funcs.len();
     let mut refs = vec![0u32; nf];
-    let refs_of = |f: &Function| -> Vec<FuncId> {
-        f.layout_insts()
-            .filter_map(|(_, i)| match f.inst(i) {
-                InstData::Call { callee, .. } => Some(*callee),
-                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => Some(*g),
-                _ => None,
-            })
-            .collect()
-    };
     for b in m.bodies.iter().flatten() {
         for g in refs_of(b) {
             refs[g.index()] += 1;
@@ -1362,15 +1380,30 @@ pub fn remove_dead_functions(m: &mut Module) {
             }
         }
     }
-    let removable = |m: &Module, i: usize| m.decls.funcs[i].linkage == Linkage::Local && m.bodies[i].is_some();
-    let mut work: Vec<usize> = (0..nf).filter(|&i| refs[i] == 0 && removable(m, i)).collect();
+    let removable = |i: usize| m.decls.funcs[i].linkage == Linkage::Local && m.bodies.get(i).is_some_and(|b| b.is_some());
+    let mut dead = BitSet::new(nf);
+    let mut work: Vec<usize> = (0..nf).filter(|&i| refs[i] == 0 && removable(i)).collect();
     while let Some(i) = work.pop() {
-        let Some(body) = m.bodies[i].take() else { continue };
-        for g in refs_of(&body) {
+        if dead.contains(i) {
+            continue;
+        }
+        dead.insert(i);
+        for g in refs_of(m.bodies[i].as_ref().unwrap()) {
             refs[g.index()] -= 1;
-            if refs[g.index()] == 0 && removable(m, g.index()) {
+            if refs[g.index()] == 0 && removable(g.index()) {
                 work.push(g.index());
             }
+        }
+    }
+    dead
+}
+
+/// Removes the bodies of local functions that are no longer referenced.
+pub fn remove_dead_functions(m: &mut Module) {
+    let dead = unreferenced_functions(m);
+    for (i, b) in m.bodies.iter_mut().enumerate() {
+        if dead.contains(i) {
+            *b = None;
         }
     }
 }
