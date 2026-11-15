@@ -44,9 +44,12 @@ struct Plan {
     trips: u32,
     /// Edge of the header's brif that exits the loop (0 = then, 1 = else).
     exit_edge: usize,
+    /// Loop values used outside the loop, with the exit target that
+    /// dominates those uses (see [`exit_values`]).
+    carried: Vec<(Block, Value)>,
 }
 
-fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop, max_trips: u32, budget: usize) -> Option<Plan> {
+fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::analysis::Loop, max_trips: u32, budget: usize) -> Option<Plan> {
     let h = l.header;
     let mut in_loop = BitSet::new(f.blocks.len());
     for &b in &l.blocks {
@@ -68,9 +71,11 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
             }
         }
     }
-    if early_exit && loop_values_used_outside(f, &l.blocks, &in_loop) {
-        return None;
-    }
+    let carried = if early_exit && loop_values_used_outside(f, &l.blocks, &in_loop) {
+        exit_values(f, cfg, dt, &l.blocks, &in_loop)?
+    } else {
+        Vec::new()
+    };
     let t = f.terminator(h)?;
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return None };
     let (tin, ein) = (in_loop.contains(then_dest.block.index()), in_loop.contains(else_dest.block.index()));
@@ -118,7 +123,22 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
     };
     let ty = f.value_type(iv);
     let pidx = params.iter().position(|&p| p == iv)?;
-    let init_v = f.list(init_args)[pidx];
+    // A preheader may hand the start value on as its own param.
+    let mut init_v = f.resolve(f.list(init_args)[pidx]);
+    for _ in 0..4 {
+        let ValueDef::Param(pb, i) = f.values[init_v.index()].def else { break };
+        let &[pp] = cfg.preds(pb) else { break };
+        let Some(pt) = f.terminator(pp) else { break };
+        let mut src: SmallVec<[Value; 2]> = SmallVec::new();
+        for e in 0..num_edges(f, pt) {
+            let bc = edge(f, pt, e);
+            if bc.block == pb {
+                src.push(f.resolve(f.list(bc.args)[i as usize]));
+            }
+        }
+        let &[v] = &src[..] else { break };
+        init_v = v;
+    }
     // Every back edge advances iv by the same constant.
     let mut step: Option<u128> = None;
     for &b in &l.blocks {
@@ -201,7 +221,7 @@ fn analyze(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &forge_ir::analysis::Loop,
             x = x.wrapping_add(step);
         }
     }
-    Some(Plan { header: h, blocks: l.blocks.clone(), trips, exit_edge })
+    Some(Plan { header: h, blocks: l.blocks.clone(), trips, exit_edge, carried })
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -249,6 +269,95 @@ fn strip_nonnull(f: &Function, v: Value) -> Value {
     v
 }
 
+/// The loop values used outside the loop, each with the exit target (a
+/// block outside the loop that one edge enters, from the loop) dominating
+/// its uses there; `None` if a use has no such block. The value can then
+/// reach its uses as an argument of that edge:
+/// ```text
+/// b (in loop): brif c, s, next        b: brif c, s(max), next
+/// s: use(max)                    =>   s(m): use(m)
+/// ```
+/// (`for i in 1..4 { let max = max_scalar_value(i); if .. { push(start,
+/// max); .. } }` in regex-syntax's `Utf8Sequences`), and every copy of the
+/// body passes its own.
+fn exit_values(f: &Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop: &BitSet) -> Option<Vec<(Block, Value)>> {
+    let mut def = BitSet::new(f.values.len());
+    let mut targets: SmallVec<[Block; 4]> = SmallVec::new();
+    for &b in blocks {
+        for &p in f.block_params(b) {
+            def.insert(p.index());
+        }
+        for &i in f.block_insts(b) {
+            for r in f.inst_results(i) {
+                def.insert(r.index());
+            }
+        }
+        let succs = f.successors(b);
+        for &s in &succs {
+            if !in_loop.contains(s.index()) && cfg.preds(s) == [b] && succs.iter().filter(|&&x| x == s).count() == 1 {
+                targets.push(s);
+            }
+        }
+    }
+    let mut out: Vec<(Block, Value)> = Vec::new();
+    for &u in &f.layout {
+        if in_loop.contains(u.index()) {
+            continue;
+        }
+        let mut ok = true;
+        for &i in f.block_insts(u) {
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                if def.contains(v.index()) {
+                    match targets.iter().find(|&&s| dt.dominates(s, u)) {
+                        Some(&s) if dt.is_reachable(u) => {
+                            if !out.contains(&(s, v)) {
+                                out.push((s, v));
+                            }
+                        }
+                        _ => ok = false,
+                    }
+                }
+            });
+        }
+        if !ok {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Passes the plan's `carried` values to their exit targets as arguments.
+fn carry_exit_values(f: &mut Function, p: &Plan, dt: &DomTree) {
+    for &(s, v) in &p.carried {
+        let np = f.append_block_param(s, f.value_type(v));
+        for &b in &p.blocks {
+            let Some(t) = f.terminator(b) else { continue };
+            for e in 0..num_edges(f, t) {
+                if edge(f, t, e).block == s {
+                    append_edge_args(f, t, e, &[v]);
+                }
+            }
+        }
+        for bi in 0..f.layout.len() {
+            let u = f.layout[bi];
+            if !dt.dominates(s, u) || !dt.is_reachable(u) || p.blocks.contains(&u) {
+                continue;
+            }
+            for k in 0..f.blocks[u.index()].insts.len() {
+                let i = f.blocks[u.index()].insts[k];
+                let mut hit = false;
+                f.for_each_arg(i, |a| hit |= f.resolve(a) == v);
+                if hit {
+                    crate::thread::clone_lists(f, i);
+                    resolve_args(f, i);
+                    f.map_args(i, |a| if a == v { np } else { a });
+                }
+            }
+        }
+    }
+}
+
 /// Whether a value defined in the loop is used outside it other than as a
 /// branch argument of a loop block's exit edge.
 pub(crate) fn loop_values_used_outside(f: &Function, blocks: &[Block], in_loop: &BitSet) -> bool {
@@ -292,7 +401,7 @@ pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
         if l.blocks.iter().any(|b| taken.contains(b.index())) {
             continue;
         }
-        if let Some(p) = analyze(f, &cfg, &li, l, max_trips, budget) {
+        if let Some(p) = analyze(f, &cfg, &dt, &li, l, max_trips, budget) {
             for &b in &p.blocks {
                 taken.insert(b.index());
             }
@@ -301,6 +410,10 @@ pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
     }
     if plans.is_empty() {
         return removed;
+    }
+    // (Before any copy is made: the dominator tree is of this function.)
+    for p in &plans {
+        carry_exit_values(f, p, &dt);
     }
     for p in &plans {
         apply(f, p, &dt);

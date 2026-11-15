@@ -2245,12 +2245,19 @@ block5:
     let t = text(&m, "f");
     assert_not(&t, "memcmp");
     assert_not(&t, "@tab");
-    // The early exit uses a loop value directly (the matched length):
-    // copies would disagree on it, so the loop is kept, and stays correct.
+    // The early exit uses a loop value directly (the matched length): each
+    // copy hands its own to the exit block as an argument of its exit edge.
     let src2 = src.replace("  v16 = iconst.i8 1\n  return v16", "  v16 = trunc.i8 v12\n  return v16");
-    let runs2 = [("f", vec![Val::u64(0), Val::u64(4)]), ("f", vec![Val::u64(1), Val::u64(4)])];
+    let runs2 = [
+        ("f", vec![Val::u64(0), Val::u64(4)]),
+        ("f", vec![Val::u64(1), Val::u64(4)]),
+        ("f", vec![Val::u64(0), Val::u64(2)]),
+        ("f", vec![Val::u64(1), Val::u64(1)]),
+    ];
     let m = opt(&src2, OptLevel::O3, &runs2);
-    assert_has(&text(&m, "f"), "memcmp");
+    let t = text(&m, "f");
+    assert_not(&t, "memcmp");
+    assert_not(&t, "@tab");
 }
 
 #[test]
