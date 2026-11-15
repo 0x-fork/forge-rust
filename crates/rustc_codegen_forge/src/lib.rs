@@ -239,9 +239,10 @@ fn strip_local_labels(
 /// link (the crate's own and its dependencies', std's included: LLVM
 /// merges functions too): text symbols other objects can reference, at the
 /// address of an earlier symbol of their object. Reading the symbol tables
-/// takes 1 to 2 ms (`FORGE_TIME=1` prints it). A backtrace names that address once whichever
-/// name the table has. A name that is also a local function of some object
-/// (a private copy of the same item) is kept: the list goes by name.
+/// takes 1 to 2 ms (`FORGE_TIME=1` prints it). A backtrace names that
+/// address once whichever name the table has. A name that is also a local
+/// function of some object (a private copy of the same item) is kept: the
+/// list goes by name.
 fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) -> Vec<Vec<u8>> {
     use object::read::archive::ArchiveFile;
     use object::{Object as _, ObjectSymbol as _, SymbolKind};
@@ -250,7 +251,9 @@ fn folded_aliases(crate_info: &CrateInfo, compiled_modules: &CompiledModules) ->
         let Ok(file) = object::File::parse(data) else { return };
         let mut seen: Set<(Option<object::SectionIndex>, u64)> = Set::default();
         for s in file.symbols() {
-            if !s.is_definition() || s.kind() != SymbolKind::Text {
+            // A weak definition is not folded, and the linker may take
+            // another object's: it is no alias, and keeps no address named.
+            if !s.is_definition() || s.kind() != SymbolKind::Text || s.is_weak() {
                 continue;
             }
             let Ok(name) = s.name_bytes() else { continue };
