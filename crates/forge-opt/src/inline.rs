@@ -13,7 +13,8 @@
 //!   call sites in cold blocks (cleanup code takes small callees, see
 //!   `CLEANUP_THRESHOLD`); threshold per level, doubled for `Hint`,
 //!   raised for single-call-site local functions and calls inside loops;
-//!   caller growth is capped.
+//!   caller growth is capped, and so are the copies of one callee in one
+//!   caller (`REPEAT_MAX`).
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
 
@@ -53,6 +54,17 @@ pub fn inline_cost(f: &Function) -> usize {
 /// stays, although no panic ever happens. Small glue costs about what its
 /// call does; larger glue stays out of line, as in every cold block.
 const CLEANUP_THRESHOLD: usize = 45;
+
+/// Copies of one callee inlined into one caller, when the callee costs
+/// more than `REPEAT_COST`. A function that calls the same helper again
+/// and again (the parser's `char()` at 84 places, the translator's `push`
+/// at 41, one boxed constructor per match arm) gets its body that many
+/// times: the first copies make the common path call-free, each further
+/// one adds as much code for a path that is no more likely than the
+/// others. Smaller callees cost about what their call does and are always
+/// taken; `Always` callees and dropped results are not counted.
+const REPEAT_MAX: u32 = 2;
+const REPEAT_COST: usize = 45;
 
 struct ModInfo {
     /// SCC id per function in the full call graph (before cutting cycles):
@@ -899,6 +911,8 @@ fn inline_into(
     // Blocks of such a body (and what follows the calls inlined in them).
     let mut nested: rustc_hash::FxHashSet<Block> = Default::default();
     let mut dinfo: Option<DropInfo> = None;
+    // Copies taken per callee (see `REPEAT_MAX`).
+    let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
     let mut swept = level < OptLevel::O2;
     loop {
         let Some(b) = work.pop() else {
@@ -947,6 +961,12 @@ fn inline_into(
                         dropped = choice.is_some();
                     }
                 }
+                if let Some((cost, _)) = choice {
+                    let counted = cost > REPEAT_COST && !dropped && decls.func(callee).inline != InlineHint::Always;
+                    if counted && repeats.get(&callee).copied().unwrap_or(0) >= REPEAT_MAX {
+                        choice = None;
+                    }
+                }
                 if let Some((cost, partial)) = choice {
                     let always = decls.func(callee).inline == InlineHint::Always;
                     if size + cost <= max_size || (always && size + cost <= 200_000) || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD) {
@@ -961,6 +981,9 @@ fn inline_into(
         let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
         let slow = if partial { dn.partial.as_ref().map(|p| (p, callee)) } else { None };
+        if cost > REPEAT_COST && !dropped && decls.func(callee).inline != InlineHint::Always {
+            *repeats.entry(callee).or_insert(0) += 1;
+        }
         let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls));
         size += cost;
         count += 1;

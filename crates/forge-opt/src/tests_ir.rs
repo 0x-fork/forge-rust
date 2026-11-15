@@ -6282,3 +6282,38 @@ block8: cold
     assert_not(&t, "v8 = iconst");
     assert_eq!(count(&t, "iconst.i64 1"), 2, "{t}");
 }
+
+#[test]
+fn a_callee_is_inlined_twice_per_caller_unless_small() {
+    // `fill` stores 60 words (cost 60), `tiny` two: four calls of each.
+    let mut src = String::from("func @fill(i64, i64) local {\nblock0(v0: i64, v1: i64):\n");
+    for k in 0..60 {
+        src.push_str(&format!("  store v1, v0+{}\n", 8 * k));
+    }
+    src.push_str("  return\n}\n");
+    src.push_str(
+        r#"func @tiny(i64, i64) local {
+block0(v0: i64, v1: i64):
+  store v1, v0
+  store v1, v0+8
+  return
+}
+func @caller(i64, i64, i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+  call @fill(v0, v4)
+  call @fill(v1, v4)
+  call @fill(v2, v4)
+  call @fill(v3, v4)
+  call @tiny(v0, v4)
+  call @tiny(v1, v4)
+  call @tiny(v2, v4)
+  call @tiny(v3, v4)
+  return
+}
+"#,
+    );
+    let m = opt(&src, OptLevel::O3, &[]);
+    let t = text(&m, "caller");
+    assert_eq!(count(&t, "call @fill"), 2, "{t}");
+    assert_not(&t, "call @tiny");
+}
