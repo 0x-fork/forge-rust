@@ -542,6 +542,63 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
             ec.forward[id] = t;
         }
     }
+    // Blocks that only move (the allocator's edge moves on a split
+    // critical edge) and jump: those with the same moves to the same
+    // target are one block. `(target, first edit, number of edits, id)`.
+    let mut cands: smallvec::SmallVec<[(u32, u32, u32, u32); 16]> = smallvec::SmallVec::new();
+    for (li, mb) in lc.mblocks.iter().enumerate() {
+        if li == 0 || mb.end == mb.start || direct[mb.id as usize] != NONE {
+            continue;
+        }
+        let MInst::Jump { target } = lc.insts[mb.end as usize - 1] else { continue };
+        let self_moves = lc.insts[mb.start as usize..mb.end as usize - 1].iter().all(|mi| match *mi {
+            MInst::Mov { rd, rm } => rd == rm,
+            MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => rd == rn,
+            _ => false,
+        });
+        if !self_moves {
+            continue;
+        }
+        let k = edits.partition_point(|e| e.gap < mb.start);
+        let n = edits[k..].partition_point(|e| e.gap < mb.end);
+        cands.push((ec.forward[target as usize], k as u32, n as u32, mb.id));
+    }
+    if cands.len() < 2 {
+        return;
+    }
+    cands.sort_unstable_by_key(|c| (c.0, c.2));
+    let same = |a: &(u32, u32, u32, u32), b: &(u32, u32, u32, u32)| {
+        a.0 == b.0
+            && a.2 == b.2
+            && (0..a.2 as usize).all(|j| {
+                let (x, y) = (&edits[a.1 as usize + j], &edits[b.1 as usize + j]);
+                x.from == y.from && x.to == y.to && x.class == y.class
+            })
+    };
+    let mut merged = false;
+    for i in 1..cands.len() {
+        // The first block of the run with the same target and length
+        // that has the same moves (it is kept: nothing is forwarded to a
+        // forwarded block).
+        let mut j = i;
+        while j > 0 && cands[j - 1].0 == cands[i].0 && cands[j - 1].2 == cands[i].2 {
+            j -= 1;
+        }
+        if let Some(keep) = (j..i).find(|&k| direct[cands[k].3 as usize] == NONE && same(&cands[k], &cands[i])) {
+            direct[cands[i].3 as usize] = cands[keep].3;
+            merged = true;
+        }
+    }
+    if merged {
+        for id in 0..n {
+            let t = ec.forward[id] as usize;
+            // (Set by the merge: its target is a kept block, which
+            // forwards nowhere.)
+            if direct[t] != NONE && direct[direct[t] as usize] == NONE {
+                ec.forward[id] = direct[t];
+            }
+        }
+    }
 }
 
 fn emit_body(
