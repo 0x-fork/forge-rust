@@ -586,6 +586,11 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             Act::Rewrite(InstData::Unary { op: Uext, ty, arg: y })
         }
         (Sext, InstData::Unary { op: Sext, arg: y, .. }) => Act::Rewrite(InstData::Unary { op: Sext, ty, arg: y }),
+        // Narrowed and widened again, and it fitted all along (a state id
+        // taken out of a transition word: `(t >> 43) as u32 as usize`).
+        (Uext, InstData::Unary { op: Trunc, arg: y, .. }) if c.ty(y) == ty && umax_of(c.f, y, 0) <= mask(from, u128::MAX) => {
+            Act::Replace(y)
+        }
         (Trunc, InstData::Unary { op: iop @ (Uext | Sext), arg: y, .. }) => {
             let yt = c.ty(y);
             if yt == ty {
