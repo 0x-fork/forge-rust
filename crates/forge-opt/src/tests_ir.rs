@@ -6360,3 +6360,32 @@ block3(v9: i64):
     assert_has(&t, "iconst.i64 9");
     check_runs(src, &m, &[("f", vec![Val::i64(1)]), ("f", vec![Val::i64(5)])]);
 }
+
+#[test]
+fn failure_paths_that_differ_in_an_operand_share_their_tail() {
+    // The same calls before a trap, one operand apart: one copy, with
+    // that operand as a parameter.
+    let src = r#"
+decl @log(i64) import
+decl @fail(i64) import cold noreturn
+func @g(i64, i64) export {
+block0(v0: i64, v1: i64):
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block1: cold
+  call @log(v0)
+  call @log(v1)
+  call @fail(v0)
+  trap 1
+block2: cold
+  call @log(v1)
+  call @log(v1)
+  call @fail(v1)
+  trap 1
+}
+"#;
+    let m = passes(src, &["merge_tails"]);
+    let t = text(&m, "g");
+    assert_eq!(count(&t, "call @fail"), 1, "{t}");
+    assert_eq!(count(&t, "call @log"), 2, "{t}");
+}

@@ -1,5 +1,6 @@
 //! Tail merging: blocks that end with the same instructions and the same
-//! jump (or return) share one copy of those instructions.
+//! terminator (a jump or a branch to the same blocks, a return, a trap)
+//! share one copy of those instructions.
 //!
 //! ```text
 //! block3:  v9 = iconst.i32 2;  v10 = call @alloc(..); store v9, v10+56; ...; jump block7(v10)
@@ -26,9 +27,9 @@ use crate::PassCtx;
 /// Longest suffix compared (instructions, the jump included).
 const MAX_TAIL: usize = 64;
 /// Parameters of a shared tail, at most.
-const MAX_PARAMS: usize = 3;
+const MAX_PARAMS: usize = 5;
 /// Instructions a merge must save, at least.
-const MIN_SAVED: isize = 3;
+const MIN_SAVED: isize = 1;
 /// Blocks compared with one leader, at most.
 const MAX_CANDS: usize = 64;
 
@@ -56,7 +57,13 @@ fn shape(f: &Function, i: Inst) -> Option<InstData> {
         }
         InstData::Jump { dest } => dest.args = blank(dest.args),
         InstData::Return { args } => *args = blank(*args),
-        InstData::LandingPad | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } | InstData::Trap { .. } | InstData::TlsAddr { .. } => {
+        InstData::Brif { cond, then_dest, else_dest } => {
+            *cond = z;
+            then_dest.args = blank(then_dest.args);
+            else_dest.args = blank(else_dest.args);
+        }
+        InstData::Trap { .. } => {}
+        InstData::LandingPad | InstData::Switch { .. } | InstData::Invoke { .. } | InstData::TlsAddr { .. } => {
             return None;
         }
         _ => crate::inline::remap_fixed(&mut d, &|_| z),
@@ -180,18 +187,98 @@ fn param_tuples(f: &Function, tails: &[&[Inst]], len: usize, srcs: &[Src]) -> Ve
     tuples
 }
 
+/// Merge rounds, at most: a block left with only a jump forwards its
+/// predecessors to the shared tail, and the blocks that branched to it the
+/// same way can share their own tails in the next round.
+const ROUNDS: usize = 3;
+
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if f.layout.len() < 3 {
         return false;
     }
-    // Candidates by terminator: a jump to a block (`Some`) or a return.
-    let mut groups: FxHashMap<Option<Block>, Vec<Block>> = FxHashMap::default();
-    let mut keys: Vec<Option<Block>> = Vec::new();
+    let mut changed = false;
+    for _ in 0..ROUNDS {
+        if !round(f) {
+            break;
+        }
+        changed = true;
+        if !forward(f) {
+            break;
+        }
+    }
+    changed
+}
+
+/// Branches to a block that has no parameters and holds only a jump go to
+/// that jump's target directly. (A value the block passes on comes from a
+/// block that dominates it, so it dominates each predecessor too.)
+fn forward(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let mut fwd: FxHashMap<Block, BlockCall> = FxHashMap::default();
+    for &b in &f.layout {
+        if b == entry || !f.block_params(b).is_empty() || f.block_insts(b).len() != 1 {
+            continue;
+        }
+        let t = f.block_insts(b)[0];
+        if let InstData::Jump { dest } = *f.inst(t)
+            && dest.block != b
+        {
+            fwd.insert(b, dest);
+        }
+    }
+    if fwd.is_empty() {
+        return false;
+    }
+    let mut any = false;
+    // Branches to a forwarded block that stay (one hop only).
+    let mut refs: FxHashMap<Block, u32> = FxHashMap::default();
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        let Some(t) = f.terminator(b) else { continue };
+        let simple = matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. }) && !fwd.contains_key(&b);
+        let mut dests: SmallVec<[BlockCall; 2]> = SmallVec::new();
+        f.for_each_dest(t, |bc| dests.push(*bc));
+        let mut new: SmallVec<[BlockCall; 2]> = SmallVec::new();
+        for bc in &dests {
+            match fwd.get(&bc.block) {
+                Some(&to) if simple && bc.args.is_empty() => {
+                    let args: SmallVec<[Value; 8]> = f.list(to.args).iter().copied().collect();
+                    new.push(f.block_call(to.block, &args));
+                    any = true;
+                }
+                _ => {
+                    if fwd.contains_key(&bc.block) {
+                        *refs.entry(bc.block).or_default() += 1;
+                    }
+                    new.push(*bc);
+                }
+            }
+        }
+        let mut k = 0;
+        f.for_each_dest_mut(t, |bc| {
+            *bc = new[k];
+            k += 1;
+        });
+    }
+    if any {
+        f.layout.retain(|b| !fwd.contains_key(b) || refs.get(b).copied().unwrap_or(0) > 0);
+    }
+    any
+}
+
+/// One round of merges.
+fn round(f: &mut Function) -> bool {
+    // Candidates by terminator: a jump to a block, a return, a branch to
+    // two blocks, a trap (after a call that does not return).
+    let mut groups: FxHashMap<(u8, u32, u32), Vec<Block>> = FxHashMap::default();
+    let mut keys: Vec<(u8, u32, u32)> = Vec::new();
     for &b in &f.layout {
         let Some(t) = f.terminator(b) else { continue };
         let key = match *f.inst(t) {
-            InstData::Jump { dest } if dest.block != b => Some(dest.block),
-            InstData::Return { .. } => None,
+            InstData::Jump { dest } if dest.block != b => (0, dest.block.0, 0),
+            InstData::Return { .. } => (1, 0, 0),
+            InstData::Trap { .. } => (3, 0, 0),
+            InstData::Brif { then_dest, else_dest, .. } if then_dest.block != b && else_dest.block != b => (2, then_dest.block.0, else_dest.block.0),
             _ => continue,
         };
         // A tail needs at least two instructions before the terminator.
@@ -356,6 +443,12 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
                 *args = f.make_list(&ops[1..]);
             }
             InstData::Jump { dest } => dest.args = f.make_list(&ops),
+            InstData::Brif { cond, then_dest, else_dest } => {
+                let nt = then_dest.args.len as usize;
+                *cond = ops[0];
+                then_dest.args = f.make_list(&ops[1..1 + nt]);
+                else_dest.args = f.make_list(&ops[1 + nt..]);
+            }
             _ => {
                 let n = std::cell::Cell::new(0usize);
                 crate::inline::remap_fixed(&mut d, &|_| {
