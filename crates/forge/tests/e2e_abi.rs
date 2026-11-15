@@ -728,3 +728,49 @@ int main(void) {
         assert!(!dis.contains("sub\tw"), "no difference of two csets:\n{dis}");
     }
 }
+
+/// `x > isize::MAX` (unsigned) tests the sign bit: `tbnz`, or a compare
+/// with zero for the value.
+#[test]
+fn above_signed_max_is_the_sign_bit() {
+    require_cc!();
+    let ir = r#"
+func @neg_br(i64) -> i64 export {
+block0(x: i64):
+  k = iconst.i64 9223372036854775807
+  c = icmp ugt x, k
+  brif c, block1, block2
+block1:
+  v1 = iconst.i64 1
+  return v1
+block2:
+  v2 = iconst.i64 0
+  return v2
+}
+func @nonneg_val(i32) -> i64 export {
+block0(x: i32):
+  k = iconst.i32 2147483647
+  c = icmp uge k, x
+  r = uext.i64 c
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t neg_br(int64_t); int64_t nonneg_val(int32_t);
+int main(void) {
+  printf("%lld %lld %lld %lld ", neg_br(-1), neg_br(5), neg_br(INT64_MIN), neg_br(INT64_MAX));
+  printf("%lld %lld %lld %lld\n", nonneg_val(-1), nonneg_val(5), nonneg_val(INT32_MAX), nonneg_val(INT32_MIN));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("signbit", ir, c, opt), "1 0 1 0 0 1 1 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(dis.contains("#63") || dis.contains("#0x3f"), "a test of bit 63:\n{dis}");
+        assert!(!dis.contains("0x7fff"), "no constant to compare with:\n{dis}");
+    }
+}

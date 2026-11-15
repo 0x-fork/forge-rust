@@ -1278,6 +1278,13 @@ impl<'a> Lower<'a> {
             std::mem::swap(&mut a, &mut b);
             cc = cc.swap();
         }
+        // Above the largest signed value (the overflow check of a reference
+        // count, `n > isize::MAX`): the sign bit is set.
+        if bits >= 32 && matches!(cc, IntCC::Ugt | IntCC::Ule) && self.iconst(b) == Some((1u64 << (bits - 1)) - 1) {
+            self.consume(b);
+            let r = self.reg(a);
+            return CondBrKind::TestBit(r, (bits - 1) as u8, cc == IntCC::Ugt);
+        }
         if let Some(0) = self.iconst(b) {
             if bits >= 32 {
                 let sz = size_of(ty);
@@ -1352,6 +1359,13 @@ impl<'a> Lower<'a> {
         let signed = cc.is_signed();
         if bits >= 32 {
             let sz = size_of(ty);
+            // Above the largest signed value: negative.
+            if matches!(cc, IntCC::Ugt | IntCC::Ule) && self.iconst(b) == Some((1u64 << (bits - 1)) - 1) {
+                self.consume(b);
+                let rn = self.reg(a);
+                self.emit(MInst::AluRRImm12 { op: AluOp::Subs, sz, rd: zr(), rn, imm: 0, lsl12: false });
+                return if cc == IntCC::Ugt { Cond::Lt } else { Cond::Ge };
+            }
             let rn = self.reg(a);
             if let Some(c) = self.iconst(b) {
                 let cv = if bits == 32 { (c as u32 as i32) as i64 } else { c as i64 };
