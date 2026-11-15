@@ -793,7 +793,7 @@ objects in `.debug_*` sections.
   through the optimizer: instructions it creates or inlines have none.
   The whole-program mode drops debug info.
 * Without `-Cdebuginfo` nothing changes: release binaries are
-  byte-identical. A dev build of `bench/realworld` takes about 8% more
+  byte-identical. A dev build of `bench/realworld` takes about 6% more
   CPU with it than with `debug = 0`.
 * `tests/run_debuginfo.sh` checks `dwarfdump --verify`, the backtrace
   lines and an lldb breakpoint, for DWARF in the objects and in a .dSYM.
