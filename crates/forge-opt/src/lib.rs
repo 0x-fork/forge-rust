@@ -140,6 +140,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "runroll", run: runroll::run },
     Pass { name: "loop_vectorize", run: vectorize::run },
     Pass { name: "slp", run: slp::run },
+    Pass { name: "slp_pairs", run: slp::run_pairs },
     Pass { name: "loop_idiom", run: idiom::run },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
@@ -159,7 +160,7 @@ thread_local! {
 
 /// Passes that create vector instructions (skipped by the pipelines unless
 /// enabled, see [`Options::vectorize`]).
-const VECTORIZERS: &[&str] = &["loop_vectorize", "slp"];
+const VECTORIZERS: &[&str] = &["loop_vectorize", "slp", "slp_pairs"];
 
 pub fn pass_by_name(name: &str) -> Option<&'static Pass> {
     PASSES.iter().find(|p| p.name == name)
@@ -256,6 +257,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "heapfwd",
             "slp",
             "dce",
+            "slp_pairs",
             "jump_thread",
             "branch_dup",
             "rotate",

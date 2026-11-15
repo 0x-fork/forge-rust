@@ -255,6 +255,8 @@ pub mod sse {
     pub const ADDSD: SseOp = d(0x0F58);
     pub const ADDPS: SseOp = n(0x0F58);
     pub const ADDPD: SseOp = p(0x0F58);
+    /// SSE3: `[d0 + d1, s0 + s1]`.
+    pub const HADDPD: SseOp = p(0x0F7C);
     pub const MULSS: SseOp = s(0x0F59);
     pub const MULSD: SseOp = d(0x0F59);
     pub const MULPS: SseOp = n(0x0F59);

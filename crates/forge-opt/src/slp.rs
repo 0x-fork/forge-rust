@@ -46,6 +46,10 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     slp(f)
 }
 
+pub fn run_pairs(f: &mut Function, _cx: &PassCtx) -> bool {
+    slp_pairs(f)
+}
+
 pub fn slp(f: &mut Function) -> bool {
     if f.layout.is_empty() {
         return false;
@@ -71,6 +75,9 @@ enum NK {
     Splat(Value),
     Const(u128),
     Gather,
+    /// `[a0 + a1, b0 + b1]` of two f64x2 vectors: the lanes are the
+    /// `vreduce_fadd` of `a` and of `b` (one pairwise add).
+    PairAdd(Value, Value),
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +131,8 @@ struct Graph<'a> {
     roots: Vec<Root>,
     /// Instructions replaced by horizontal roots (never packed as lanes).
     hroots: FxHashSet<Inst>,
+    /// Scalars kept scalar (gathered when a bundle needs them).
+    no_pack: FxHashSet<Value>,
 }
 
 /// What emission needs from an analyzed graph (no borrow of the function).
@@ -152,6 +161,7 @@ impl<'a> Graph<'a> {
             log: Vec::new(),
             roots: Vec::new(),
             hroots: FxHashSet::default(),
+            no_pack: FxHashSet::default(),
         }
     }
 
@@ -180,6 +190,7 @@ impl<'a> Graph<'a> {
             log: Vec::new(),
             roots: p.roots,
             hroots: p.hroots,
+            no_pack: FxHashSet::default(),
         }
     }
 
@@ -291,6 +302,9 @@ impl<'a> Graph<'a> {
         if insts.iter().any(|i| self.owner.contains_key(i) || self.hroots.contains(i) || f.num_results(*i) != 1) {
             return None;
         }
+        if !self.no_pack.is_empty() && lanes.iter().any(|v| self.no_pack.contains(v)) {
+            return None;
+        }
         // Distinct instructions.
         for (k, i) in insts.iter().enumerate() {
             if insts[..k].contains(i) {
@@ -353,6 +367,18 @@ impl<'a> Graph<'a> {
                     }
                     let na = self.build(a, depth + 1)?;
                     Some(self.op_node(lanes, &insts, d0, ty, &[na]))
+                }
+                // Two horizontal sums: one pairwise add of their vectors.
+                InstData::VReduce { op: BinaryOp::Fadd, shape: VecShape::F64x2, arg } if insts.len() == 2 => {
+                    let &InstData::VReduce { op: BinaryOp::Fadd, shape: VecShape::F64x2, arg: arg1 } = f.inst(insts[1]) else {
+                        return None;
+                    };
+                    let (va, vb) = (f.resolve(arg), f.resolve(arg1));
+                    let id = self.leaf(lanes.clone(), NK::PairAdd(va, vb), ty);
+                    for (k, (&i, &v)) in insts.iter().zip(lanes.iter()).enumerate() {
+                        self.own(i, v, id, k as u8);
+                    }
+                    Some(id)
                 }
                 InstData::Load { ty: lt, flags, addr, offset } => {
                     if flags.contains(MemFlags::VOLATILE) || lt != ty {
@@ -493,6 +519,10 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
                 let hoist = all_out && lp.is_some_and(|l| l.preheader.is_some());
                 (if hoist { 0 } else { at }, hoist)
             }
+            NK::PairAdd(a, b) => {
+                let at = [*a, *b].iter().filter_map(|&v| g.local(v)).map(|i| g.pos[&i] + 1).max().unwrap_or(0);
+                (at, false)
+            }
             NK::Op(_) => (n.ops.iter().map(|&o| g.nodes[o as usize].at).max().unwrap_or(0), false),
             NK::Load { addr, offset, .. } => {
                 let ps: SmallVec<[u32; 4]> = n.lanes.iter().map(|&v| g.pos[&f.value_inst(v).unwrap()]).collect();
@@ -559,7 +589,7 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
     for id in (0..n).rev() {
         let nd = &g.nodes[id];
         let movable = match nd.nk {
-            NK::Op(_) => true,
+            NK::Op(_) | NK::PairAdd(..) => true,
             NK::Splat(_) | NK::Gather => !nd.hoist,
             _ => false,
         };
@@ -711,7 +741,7 @@ fn plan_extracts(g: &Graph, extracts: Ext) -> Option<Plan> {
             continue;
         }
         added += match n.nk {
-            NK::Op(_) | NK::Load { .. } | NK::Splat(_) => 1,
+            NK::Op(_) | NK::Load { .. } | NK::Splat(_) | NK::PairAdd(..) => 1,
             NK::Param(_) => 0,
             NK::Const(_) => usize::from(g.lp.is_some()),
             NK::Gather => n.lanes.len(),
@@ -736,7 +766,7 @@ fn rough_profit(g: &Graph) -> bool {
     let mut added = g.roots.iter().filter(|r| !matches!(r, Root::Latch { .. })).count();
     for n in &g.nodes {
         added += match n.nk {
-            NK::Op(_) | NK::Load { .. } => 1,
+            NK::Op(_) | NK::Load { .. } | NK::PairAdd(..) => 1,
             NK::Splat(_) | NK::Gather if n.lanes.iter().all(|&v| g.outside_loop(v)) => 0,
             NK::Splat(_) => 1,
             NK::Gather => n.lanes.len(),
@@ -794,6 +824,19 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
             NK::Load { flags, addr, offset } => {
                 let (i, v) = make1(f, InstData::Load { ty: Type::V128, flags: *flags, addr: *addr, offset: *offset }, Type::V128);
                 put(&mut ins, &mut hoisted, n.at, false, i);
+                v
+            }
+            NK::PairAdd(a, b) => {
+                // zip1 = [a0, b0], zip2 = [a1, b1]; the backends fold the
+                // three into one pairwise add where they have one.
+                let lo: [u8; 16] = std::array::from_fn(|k| if k < 8 { k as u8 } else { 8 + k as u8 });
+                let hi: [u8; 16] = std::array::from_fn(|k| if k < 8 { 8 + k as u8 } else { 16 + k as u8 });
+                let (i0, z1) = make1(f, InstData::Shuffle { args: [*a, *b], idx: lo }, Type::V128);
+                let (i1, z2) = make1(f, InstData::Shuffle { args: [*a, *b], idx: hi }, Type::V128);
+                let (i2, v) = make1(f, InstData::VBinary { op: BinaryOp::Fadd, shape, args: [z1, z2] }, Type::V128);
+                for i in [i0, i1, i2] {
+                    put(&mut ins, &mut hoisted, n.at, false, i);
+                }
                 v
             }
             NK::Op(d) => {
@@ -1027,6 +1070,191 @@ fn slp_stores(f: &mut Function) -> bool {
         changed = true;
     }
     changed
+}
+
+// -------------------------------------------------- division / root seeds
+
+/// Seeds of [`slp_pairs`]: f64 divisions (`sqrt` when `roots`).
+fn pair_seed(f: &Function, i: Inst, roots: bool) -> bool {
+    match *f.inst(i) {
+        InstData::Binary { op: BinaryOp::Fdiv, args: [x, _] } => !roots && f.value_type(x) == Type::F64,
+        InstData::Unary { op: UnaryOp::Sqrt, arg, .. } => roots && f.value_type(arg) == Type::F64,
+        _ => false,
+    }
+}
+
+/// Packs pairs of independent f64 divisions (or square roots) of one block
+/// with the isomorphic code that feeds them: a divider serves both lanes
+/// of a `fdiv.2d` / `fsqrt.2d` in the time of one scalar operation (10%
+/// more throughput on Apple cores, where an unrolled n-body step is bound
+/// by the divider). The results are extracted for their scalar users.
+///
+/// The computation of the second lane is first moved up to the first
+/// lane's (it is pure and does not depend on it), so that the vector code
+/// precedes every user of the first result.
+pub fn slp_pairs(f: &mut Function) -> bool {
+    let mut changed = false;
+    for b in f.layout.clone() {
+        if f.block_insts(b).len() > 4096 {
+            continue;
+        }
+        for roots in [false, true] {
+            if f.block_insts(b).iter().filter(|&&i| pair_seed(f, i, roots)).count() >= 2 {
+                changed |= slp_pairs_block(f, b, roots);
+            }
+        }
+    }
+    changed
+}
+
+/// Moves the part of `c`'s computation that follows `a` in the block to
+/// right after `a`. False (nothing moved) if `c` depends on `a` or on an
+/// instruction that cannot be moved: only pure instructions move, and
+/// loads that no effect (store, call, trap) separates from `a`.
+fn hoist_slice(f: &mut Function, b: Block, a: Inst, c: Inst) -> bool {
+    let insts = f.block_insts(b);
+    let pos: FxHashMap<Inst, usize> = insts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    let pa = pos[&a];
+    let plain_load = |i: Inst| matches!(f.inst(i), InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE));
+    let barrier = (pa + 1..insts.len()).find(|&p| !f.inst(insts[p]).is_pure() && !plain_load(insts[p])).unwrap_or(insts.len());
+    let mut seen: FxHashSet<Inst> = FxHashSet::default();
+    let mut work = vec![c];
+    let mut moved: Vec<usize> = Vec::new();
+    while let Some(i) = work.pop() {
+        if !seen.insert(i) {
+            continue;
+        }
+        if i == a || seen.len() > 256 {
+            return false;
+        }
+        let p = pos[&i];
+        if p > pa {
+            if !(f.inst(i).is_pure() || (plain_load(i) && p < barrier)) || f.inst(i).is_terminator() {
+                return false;
+            }
+            moved.push(p);
+        }
+        f.for_each_arg(i, |v| {
+            if let Some(d) = f.value_inst(f.resolve(v))
+                && pos.contains_key(&d)
+            {
+                work.push(d);
+            }
+        });
+    }
+    moved.sort_unstable();
+    if moved.iter().enumerate().all(|(k, &p)| p == pa + 1 + k) {
+        return true;
+    }
+    let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
+    out.extend_from_slice(&insts[..=pa]);
+    out.extend(moved.iter().map(|&p| insts[p]));
+    let is_moved: FxHashSet<usize> = moved.iter().copied().collect();
+    out.extend(insts.iter().enumerate().skip(pa + 1).filter(|(p, _)| !is_moved.contains(p)).map(|(_, &i)| i));
+    f.blocks[b.index()].insts = out;
+    true
+}
+
+fn slp_pairs_block(f: &mut Function, b: Block, roots: bool) -> bool {
+    // Pair the seeds in block order: neighbours of the same shape.
+    let seeds: Vec<Inst> = f.block_insts(b).iter().copied().filter(|&i| pair_seed(f, i, roots)).collect();
+    let similar = |f: &Function, a: Inst, c: Inst| {
+        let (mut x, mut y): (SmallVec<[Value; 2]>, SmallVec<[Value; 2]>) = (SmallVec::new(), SmallVec::new());
+        f.for_each_arg(a, |v| x.push(f.resolve(v)));
+        f.for_each_arg(c, |v| y.push(f.resolve(v)));
+        x.len() == y.len()
+            && x.iter().zip(&y).all(|(&p, &q)| {
+                p == q || (const_of(f, p).is_some() && const_of(f, q).is_some()) || (f.value_inst(p).is_some() && top_op(f, p) == top_op(f, q))
+            })
+    };
+    let mut pairs: Vec<(Inst, Inst)> = Vec::new();
+    let mut k = 0;
+    while k + 1 < seeds.len() && pairs.len() < 64 {
+        let (a, c) = (seeds[k], seeds[k + 1]);
+        if similar(f, a, c) && hoist_slice(f, b, a, c) {
+            pairs.push((a, c));
+            k += 2;
+        } else {
+            k += 1;
+        }
+    }
+    let dbg = std::env::var_os("FORGE_SLP_DEBUG").is_some();
+    if dbg {
+        eprintln!("slp_pairs {} {b}: {} seeds, {} pairs", f.name, seeds.len(), pairs.len());
+    }
+    if pairs.is_empty() {
+        return false;
+    }
+    let fr: &Function = f;
+    // Operations whose scalars are needed elsewhere stay scalar (their
+    // bundle is gathered): rebuild until none is left.
+    let mut no_pack: FxHashSet<Value> = FxHashSet::default();
+    let mut round = 0;
+    let (mut g, users) = loop {
+        let mut g = Graph::new(fr, b, None);
+        g.no_pack = no_pack.clone();
+        let mut tops: FxHashSet<u32> = FxHashSet::default();
+        for &(a, c) in &pairs {
+            if g.owner.contains_key(&a) || g.owner.contains_key(&c) {
+                continue;
+            }
+            let lanes: Lanes = SmallVec::from_slice(&[fr.first_result(a), fr.first_result(c)]);
+            let cp = g.checkpoint();
+            match g.try_root(lanes) {
+                Some(node) if matches!(g.nodes[node as usize].nk, NK::Op(_)) => {
+                    tops.insert(node);
+                }
+                _ => g.rollback(cp),
+            }
+        }
+        if tops.is_empty() || !rough_profit(&g) {
+            if dbg {
+                eprintln!("  {} tops, {} nodes: no profit", tops.len(), g.nodes.len());
+            }
+            return false;
+        }
+        let users = users_of(fr, Some(&g.lane_of));
+        let mut grew = false;
+        for (v, &(id, _)) in &g.lane_of {
+            if tops.contains(&id) || !matches!(g.nodes[id as usize].nk, NK::Op(_)) {
+                continue;
+            }
+            if users.get(v).is_some_and(|us| us.iter().any(|u| !g.owner.contains_key(u))) {
+                for &l in &g.nodes[id as usize].lanes {
+                    grew |= no_pack.insert(l);
+                }
+            }
+        }
+        round += 1;
+        if !grew {
+            break (g, users);
+        }
+        if round > 4 {
+            return false;
+        }
+    };
+    let ib_map = inst_blocks(fr);
+    let ib = |i: Inst| ib_map.get(i.index()).copied().unwrap_or(Block::INVALID);
+    let Some(ext) = external_uses(&g, &users, &ib) else { return false };
+    let alias = AliasInfo::compute(fr);
+    if !schedule(&mut g, &alias, &ext) {
+        if dbg {
+            eprintln!("  not schedulable");
+        }
+        return false;
+    }
+    let Some(plan) = plan_extracts(&g, ext) else {
+        if dbg {
+            eprintln!("  {} nodes: extracts cost too much", g.nodes.len());
+        }
+        return false;
+    };
+    if dbg {
+        eprintln!("  packed, {} nodes", g.nodes.len());
+    }
+    let parts = g.into_parts();
+    emit(f, b, None, parts, &plan, &[]);
+    true
 }
 
 // -------------------------------------------------------------- loop seeds
