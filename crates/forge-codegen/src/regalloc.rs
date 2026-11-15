@@ -1738,21 +1738,37 @@ impl RegAllocator {
                         // Exchange registers with `y`, if that is fewer
                         // moves for the two together.
                         let yi = &self.intervals[y as usize];
-                        if yi.class == RegClass::Vector || holders(&occ[cur as usize], &yi.ranges, id) != Ok(None) {
+                        if yi.class == RegClass::Vector {
                             continue;
                         }
                         let before = self.move_cost(f, id, &mut tmp) + self.move_cost(f, y, &mut tmp);
-                        self.intervals[id as usize].reg = to;
-                        self.intervals[y as usize].reg = cur;
-                        let after = self.move_cost(f, id, &mut tmp) + self.move_cost(f, y, &mut tmp);
-                        if after >= before {
+                        // `y` goes to `cur` (an exchange) or to a third
+                        // register free over it, whichever is fewer moves.
+                        let mut best: Option<(u32, u8)> = None;
+                        let regs = &env.allocatable[class.bank()];
+                        for &q in regs.iter() {
+                            let q = q.0;
+                            if q == to || (q != cur && env.callee_saved.contains(PReg(q)) && !self.used_callee.contains(PReg(q))) {
+                                continue;
+                            }
+                            let skip = if q == cur { id } else { y };
+                            if holders(&occ[q as usize], &self.intervals[y as usize].ranges, skip) != Ok(None) {
+                                continue;
+                            }
+                            self.intervals[id as usize].reg = to;
+                            self.intervals[y as usize].reg = q;
+                            let after = self.move_cost(f, id, &mut tmp) + self.move_cost(f, y, &mut tmp);
                             self.intervals[id as usize].reg = cur;
                             self.intervals[y as usize].reg = to;
-                            continue;
+                            if after < before && best.is_none_or(|b| after < b.0) {
+                                best = Some((after, q));
+                            }
                         }
+                        let Some((_, q)) = best else { continue };
+                        self.intervals[y as usize].reg = q;
                         let yr = &self.intervals[y as usize].ranges;
                         take(&mut occ[to as usize], yr, y);
-                        put(&mut occ[cur as usize], yr, y);
+                        put(&mut occ[q as usize], yr, y);
                     }
                     let xr = &self.intervals[id as usize].ranges;
                     take(&mut occ[cur as usize], xr, id);
