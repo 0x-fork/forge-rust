@@ -66,9 +66,12 @@ with Forge (`cargo -Zbuild-std`; needs the `rust-src` component), with the
 profile of the build. The store keeps it like any dependency: it is built
 once per toolchain, target and set of flags (about 8 s), and the binary goes
 to `target/<triple>/<profile>`. It is opt-in because it does not pay yet:
-measured on synbench and realworld, the binaries are 5-6% larger (Forge's
-code for std's cold paths, the backtrace symbolizer above all, is 1.6x
-LLVM's) and take 3-4% more cycles (`__rdl_alloc`, `memchr`, `fmt::write`).
+measured on synbench and realworld, the binaries are 2.3% larger (Forge's
+code for std's cold paths, the backtrace symbolizer above all, is 1.4x
+LLVM's, more than the unwind tables a `panic = "abort"` std saves) and take
+about 3% more cycles (`__rdl_alloc` gets a frame, `memchr`, `fmt::write`).
+The sysroot crates are compiled at -O2: Forge's -O3 made them larger still
+(binaries +5-6%) and no faster.
 `scripts/forge-sysroot.sh` builds the same std as a sysroot for
 `rustc --sysroot` (`SYSROOT=dir tests/run_unwind.sh`,
 `bench/run.py --sysroot dir`).
