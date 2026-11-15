@@ -1143,6 +1143,43 @@ fn icmp_by_range(f: &Function, b: Block, args: &[Value], x: Value, cc: IntCC, k:
     }
 }
 
+/// Moves the `iconst`s of `b` that other blocks use to the end of the
+/// entry block. Threading a block gives its successor a copy of the
+/// constants used below it (the `1` of every later `iadd`); the successor,
+/// a `switch` on a param that is a constant on every edge (serde's field
+/// index, then the match on it), could then not be threaded itself.
+fn lift_constants(f: &mut Function, b: Block, entry: Block) -> bool {
+    let consts: SmallVec<[Inst; 4]> =
+        f.block_insts(b).iter().copied().filter(|&i| matches!(f.inst(i), InstData::Iconst { .. })).collect();
+    if consts.is_empty() {
+        return false;
+    }
+    let mut used: SmallVec<[Inst; 4]> = SmallVec::new();
+    for &ub in &f.layout {
+        if ub == b {
+            continue;
+        }
+        for &i in f.block_insts(ub) {
+            f.for_each_arg(i, |v| {
+                if let ValueDef::Result(d, _) = f.values[f.resolve(v).index()].def {
+                    if consts.contains(&d) && !used.contains(&d) {
+                        used.push(d);
+                    }
+                }
+            });
+        }
+    }
+    if used.is_empty() {
+        return false;
+    }
+    f.blocks[b.index()].insts.retain(|i| !used.contains(i));
+    let at = f.blocks[entry.index()].insts.len() - 1;
+    for (k, i) in used.into_iter().enumerate() {
+        f.blocks[entry.index()].insts.insert(at + k, i);
+    }
+    true
+}
+
 /// Returns `Some(true)` if a block was threaded, `Some(false)` if a
 /// candidate was rejected (marked in `skip`), `None` if nothing is left.
 /// CFG, dominator tree and incoming edges of the function, handed from one
@@ -1173,8 +1210,10 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
             InstData::Switch { arg, .. } => arg,
             _ => continue,
         };
-        // Not a loop header, no self-successor.
-        if cfg.preds(b).iter().any(|&p| dt.dominates(b, p)) || cfg.succs(b).contains(&b) {
+        // Not a loop header, no self-successor. (A predecessor that an
+        // earlier round left unreachable is no back edge: `dominates` says
+        // yes for every unreachable block.)
+        if cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p)) || cfg.succs(b).contains(&b) {
             continue;
         }
         let mut threads: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
@@ -1283,10 +1322,14 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
         }
     }
     if bad {
-        skip.insert(b.index());
-        // Nothing was changed.
+        // Constants are no obstacle: they go to the entry block, and `b`
+        // is looked at again (the CFG is as it was).
+        let lifted = lift_constants(f, b, entry);
+        if !lifted {
+            skip.insert(b.index());
+        }
         *analyses = Some((ana, incoming));
-        return Some(false);
+        return Some(lifted);
     }
     let untouched = outside.is_empty();
     if !outside.is_empty() {

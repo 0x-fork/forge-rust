@@ -31,18 +31,72 @@ use crate::{OptLevel, PassCtx, run_passes};
 
 /// Inlining cost of a function body (roughly: machine instructions added).
 pub fn inline_cost(f: &Function) -> usize {
-    let mut c = 0;
-    for (_, i) in f.layout_insts() {
-        c += match f.inst(i) {
-            // (An `invoke` falls through to its normal edge.)
-            InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } | InstData::Invoke { .. } => 0,
-            InstData::Call { args, .. } => 2 + args.len() / 2,
-            InstData::CallIndirect { args, .. } => 3 + args.len() / 2,
-            InstData::Switch { table, .. } => 2 + f.switches[table.index()].cases.len() / 2,
-            _ => 1,
-        };
+    f.layout_insts().map(|(_, i)| inst_cost(f, i)).sum()
+}
+
+fn inst_cost(f: &Function, i: Inst) -> usize {
+    match f.inst(i) {
+        // (An `invoke` falls through to its normal edge.)
+        InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } | InstData::Invoke { .. } => 0,
+        InstData::Call { args, .. } => 2 + args.len() / 2,
+        InstData::CallIndirect { args, .. } => 3 + args.len() / 2,
+        InstData::Switch { table, .. } => 2 + f.switches[table.index()].cases.len() / 2,
+        _ => 1,
     }
-    c
+}
+
+/// [`inline_cost`] of the part of `f` that is reached when its params
+/// `consts` (`(index, value)`) have these values: a `brif` or `switch` on
+/// such a param (or on its compare with a constant) has one successor.
+/// serde_json's `skip_to_escape(validate)` holds a `memchr2` and a
+/// word-at-a-time scan; every caller picks one with a constant.
+fn pruned_cost(f: &Function, consts: &[(usize, u128)]) -> usize {
+    let Some(entry) = f.entry_block() else { return usize::MAX };
+    let params = f.block_params(entry);
+    let known = |v: Value| -> Option<u128> {
+        let v = f.resolve(v);
+        consts.iter().find(|&&(i, _)| params.get(i) == Some(&v)).map(|&(_, c)| crate::util::mask(f.value_type(v), c))
+    };
+    let cond_val = |v: Value| -> Option<u128> {
+        if let Some(c) = known(v) {
+            return Some(c);
+        }
+        match *f.value_inst_data(f.resolve(v))? {
+            InstData::Icmp { cc, args: [a, b] } => {
+                let x = known(a)?;
+                let k = f.iconst_value(b)? as u128;
+                Some(crate::fold::icmp(cc, f.value_type(f.resolve(a)), x, k) as u128)
+            }
+            _ => None,
+        }
+    };
+    let mut seen = vec![false; f.blocks.len()];
+    let mut stack = vec![entry];
+    seen[entry.index()] = true;
+    let mut cost = 0;
+    while let Some(b) = stack.pop() {
+        cost += f.block_insts(b).iter().map(|&i| inst_cost(f, i)).sum::<usize>();
+        let Some(t) = f.terminator(b) else { continue };
+        let only = match *f.inst(t) {
+            InstData::Brif { cond, then_dest, else_dest } => cond_val(cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block }),
+            InstData::Switch { arg, table } => known(arg).map(|c| {
+                let d = &f.switches[table.index()];
+                d.cases.iter().find(|x| x.0 as u128 == c).map_or(d.default.block, |x| x.1.block)
+            }),
+            _ => None,
+        };
+        let mut reach = |s: Block| {
+            if !seen[s.index()] {
+                seen[s.index()] = true;
+                stack.push(s);
+            }
+        };
+        match only {
+            Some(s) => reach(s),
+            None => (0..crate::util::num_edges(f, t)).for_each(|k| reach(crate::util::edge(f, t, k).block)),
+        }
+    }
+    cost
 }
 
 /// Largest callee inlined at a call in cleanup code (a landing pad and
@@ -64,6 +118,9 @@ const CLEANUP_THRESHOLD: usize = 45;
 /// others. Smaller callees cost about what their call does and are always
 /// taken; `Always` callees and dropped results are not counted.
 const REPEAT_MAX: u32 = 2;
+/// A callee up to this many times the threshold is walked for what its
+/// constant arguments leave of it (see [`pruned_cost`]).
+const PRUNED_MAX: usize = 4;
 const REPEAT_COST: usize = 45;
 
 struct ModInfo {
@@ -650,6 +707,8 @@ fn should_inline(
     cold_site: bool,
     loop_depth: u32,
     nconst_args: usize,
+    consts: &[(usize, u128)],
+    pruned_only: bool,
     dropped: bool,
 ) -> Option<(usize, bool)> {
     if callee == caller || info.head.contains(callee.index()) || info.scc[callee.index()] == info.scc[caller.index()] {
@@ -667,7 +726,7 @@ fn should_inline(
     if cd.body.entry_block().is_none() {
         return None;
     }
-    if d.inline == InlineHint::Always {
+    if d.inline == InlineHint::Always && !pruned_only {
         return Some((cd.cost, false));
     }
     if cold_site || d.cold || d.noreturn {
@@ -700,8 +759,18 @@ fn should_inline(
     if dropped {
         threshold = threshold.max(DROPPED_RESULT_THRESHOLD);
     }
-    if cd.cost <= threshold {
+    if cd.cost <= threshold && !pruned_only {
         return Some((cd.cost, false));
+    }
+    // What the constant arguments leave of the body.
+    if !consts.is_empty() && level >= OptLevel::O2 && cd.cost <= PRUNED_MAX * threshold {
+        let pc = pruned_cost(&cd.body, consts);
+        if pc <= threshold && (!pruned_only || pc < cd.cost) {
+            return Some((pc, false));
+        }
+    }
+    if pruned_only {
+        return None;
     }
     // Partial inlining: the fast side only (never for the function itself:
     // its out-of-line call is the slow side).
@@ -943,6 +1012,10 @@ fn inline_into(
     let mut dropped_only: rustc_hash::FxHashSet<Block> = Default::default();
     // Blocks of such a body (and what follows the calls inlined in them).
     let mut nested: rustc_hash::FxHashSet<Block> = Default::default();
+    // Blocks of a body inlined at a call with constant arguments: a call
+    // in them that the callee turned down is looked at again when it now
+    // has constant arguments that cut its callee down (`pruned_cost`).
+    let mut pruned_only: rustc_hash::FxHashSet<Block> = Default::default();
     let mut dinfo: Option<DropInfo> = None;
     // Copies taken per callee (see `REPEAT_MAX`).
     let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
@@ -973,24 +1046,30 @@ fn inline_into(
         };
         let cold = is_cold_block(f, b, decls);
         let only = dropped_only.contains(&b);
+        let ponly = pruned_only.contains(&b);
         let pad = in_pad.get(b.index()).copied().unwrap_or(false);
         let mut pick = None;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let InstData::Call { callee, args } = *f.inst(i) {
                 let nconst = f.list(args).iter().filter(|&&a| f.value_inst_data(a).is_some_and(|d| matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::SymbolAddr { .. } | InstData::StackAddr { .. }))).count();
                 let lvl_depth = depth.get(b.index()).copied().unwrap_or(0);
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, cold && !pad, lvl_depth, nconst, false) };
+                let consts: SmallVec<[(usize, u128); 2]> =
+                    f.list(args).iter().enumerate().filter_map(|(k, &a)| Some((k, f.iconst_value(f.resolve(a))? as u128))).collect();
+                if ponly && consts.is_empty() {
+                    continue;
+                }
+                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, cold && !pad, lvl_depth, nconst, &consts, ponly, false) };
                 if pad && decls.func(callee).inline != InlineHint::Always {
                     choice = choice.filter(|&(cost, partial)| !partial && cost <= CLEANUP_THRESHOLD);
                 }
                 let mut dropped = false;
                 let inner = nested.contains(&b);
                 let fits = done.get(callee.index()).and_then(|d| d.get()).is_some_and(|d| if inner { d.allocs && d.cost <= DROPPED_RESULT_NESTED } else { orig_size <= DROPPED_RESULT_CALLER });
-                if choice.is_none() && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                if choice.is_none() && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
-                        choice = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst, true).filter(|&(_, partial)| !partial);
+                        choice = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst, &consts, false, true).filter(|&(_, partial)| !partial);
                         dropped = choice.is_some();
                     }
                 }
@@ -1003,13 +1082,13 @@ fn inline_into(
                 if let Some((cost, partial)) = choice {
                     let always = decls.func(callee).inline == InlineHint::Always;
                     if size + cost <= max_size || (always && size + cost <= 200_000) || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD) {
-                        pick = Some((pos, i, callee, cost, partial, dropped));
+                        pick = Some((pos, i, callee, cost, partial, dropped, !consts.is_empty()));
                         break;
                     }
                 }
             }
         }
-        let Some((pos, call, callee, cost, partial, dropped)) = pick else { continue };
+        let Some((pos, call, callee, cost, partial, dropped, had_consts)) = pick else { continue };
         dinfo = None;
         let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
@@ -1029,6 +1108,15 @@ fn inline_into(
         if !in_pad.is_empty() {
             let p = in_pad[b.index()];
             in_pad.resize(f.blocks.len(), p);
+        }
+        if ponly {
+            pruned_only.insert(cont);
+        }
+        if had_consts && !dropped && !only && level >= OptLevel::O2 {
+            for &nb in blocks.iter().rev() {
+                pruned_only.insert(nb);
+                work.push(nb);
+            }
         }
         if dropped || only {
             if only {

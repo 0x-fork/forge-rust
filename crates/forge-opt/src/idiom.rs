@@ -442,6 +442,57 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
     true
 }
 
+/// Replaces the terminator `t` of `b` by
+/// ```text
+/// b: d = x - base ; brif (d ule top), t, miss
+/// t: brif ((set >> d) & 1), hit, miss
+/// ```
+#[allow(clippy::too_many_arguments)]
+fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, set: u64, hit: BlockCall, miss: BlockCall) {
+    let ty = f.value_type(x);
+    let mut new: Vec<Inst> = Vec::new();
+    let d = if base == 0 {
+        x
+    } else {
+        let (ci, cv) = make_const(f, ty, base as u128).unwrap();
+        let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [x, cv] }, ty);
+        new.extend([ci, si]);
+        sv
+    };
+    let (ki, kv) = make_const(f, ty, top as u128).unwrap();
+    let (qi, qv) = make1(f, InstData::Icmp { cc: IntCC::Ule, args: [d, kv] }, Type::I8);
+    new.extend([ki, qi]);
+    let tb = f.create_block();
+    f.blocks[tb.index()].cold = f.blocks[b.index()].cold;
+    let hitv: Vec<Value> = f.list(hit.args).to_vec();
+    let missv: Vec<Value> = f.list(miss.args).to_vec();
+    let tc = f.block_call(tb, &[]);
+    let mc = f.block_call(miss.block, &missv);
+    let br = f.make_inst(InstData::Brif { cond: qv, then_dest: tc, else_dest: mc }, &[]);
+    let p = f.block_insts(b).iter().position(|&i| i == t).unwrap();
+    f.blocks[b.index()].insts.splice(p..p + 1, new.into_iter().chain(std::iter::once(br)));
+    let d64 = if ty == Type::I64 {
+        d
+    } else {
+        let (i, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: d }, Type::I64);
+        f.append_inst(tb, i);
+        v
+    };
+    let (si, sv) = make_const(f, Type::I64, set as u128).unwrap();
+    let (hi, hv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [sv, d64] }, Type::I64);
+    let (oi, ov) = make_const(f, Type::I64, 1).unwrap();
+    let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, Type::I64);
+    for i in [si, hi, oi, bi] {
+        f.append_inst(tb, i);
+    }
+    let hc = f.block_call(hit.block, &hitv);
+    let mc2 = f.block_call(miss.block, &missv);
+    let br2 = f.make_inst(InstData::Brif { cond: bv, then_dest: hc, else_dest: mc2 }, &[]);
+    f.append_inst(tb, br2);
+    let at = f.layout.iter().position(|&blk| blk == b).unwrap();
+    f.layout.insert(at + 1, tb);
+}
+
 /// A `switch` whose cases form at most 3 clusters (runs of consecutive
 /// values with the same destination) becomes a chain of `brif`s: `x == k`
 /// or `(x - lo) ule (hi - lo)` per cluster, then the default. A jump table
@@ -487,6 +538,19 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
             match clusters.last_mut() {
                 Some((_, hi, d)) if *hi + 1 == v && same(f, d, &bc) => *hi = v,
                 _ => clusters.push((v, v, bc)),
+            }
+        }
+        if clusters.len() >= 2 && clusters.iter().all(|c| same(f, &c.2, &clusters[0].2)) {
+            // One destination for scattered small values (JSON whitespace:
+            // 9, 10, 13, 32): a range check and a bit test. Values above
+            // the largest member leave after one compare.
+            let (min, max) = (cases[0].0, cases[cases.len() - 1].0);
+            let base = if max < 64 { 0 } else { min };
+            if max - base < 64 {
+                let set = cases.iter().fold(0u64, |s, c| s | 1 << (c.0 - base));
+                bit_test(f, b, t, arg, base, max - base, set, clusters[0].2, data.default);
+                changed = true;
+                continue;
             }
         }
         if clusters.len() > 3 {

@@ -2245,12 +2245,19 @@ block5:
     let t = text(&m, "f");
     assert_not(&t, "memcmp");
     assert_not(&t, "@tab");
-    // The early exit uses a loop value directly (the matched length):
-    // copies would disagree on it, so the loop is kept, and stays correct.
+    // The early exit uses a loop value directly (the matched length): each
+    // copy hands its own to the exit block as an argument of its exit edge.
     let src2 = src.replace("  v16 = iconst.i8 1\n  return v16", "  v16 = trunc.i8 v12\n  return v16");
-    let runs2 = [("f", vec![Val::u64(0), Val::u64(4)]), ("f", vec![Val::u64(1), Val::u64(4)])];
+    let runs2 = [
+        ("f", vec![Val::u64(0), Val::u64(4)]),
+        ("f", vec![Val::u64(1), Val::u64(4)]),
+        ("f", vec![Val::u64(0), Val::u64(2)]),
+        ("f", vec![Val::u64(1), Val::u64(1)]),
+    ];
     let m = opt(&src2, OptLevel::O3, &runs2);
-    assert_has(&text(&m, "f"), "memcmp");
+    let t = text(&m, "f");
+    assert_not(&t, "memcmp");
+    assert_not(&t, "@tab");
 }
 
 #[test]
@@ -3187,6 +3194,45 @@ block7:
     let t = text(&m, "f");
     assert_not(&t, "4294967295");
     assert!(t.contains("ushr"), "{t}");
+}
+
+#[test]
+fn a_constant_used_below_a_block_does_not_stop_its_threading() {
+    // block3 switches on a param that is a constant on both edges; its
+    // `1` is used in several successors and past their join.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp eq v0, v2
+  brif v3, block1, block2
+block1:
+  v4 = iconst.i8 0
+  jump block3(v4)
+block2:
+  v5 = iconst.i8 1
+  jump block3(v5)
+block3(v6: i8):
+  v7 = iconst.i64 1
+  switch v6, block6 [0: block4, 1: block5]
+block4:
+  v8 = iadd v1, v7
+  jump block7(v8)
+block5:
+  v9 = isub v1, v7
+  jump block7(v9)
+block6:
+  jump block7(v1)
+block7(v10: i64):
+  v11 = iadd v10, v7
+  return v11
+}
+"#;
+    let runs: Vec<_> = [0u64, 1, 7].iter().map(|&a| ("f", vec![Val::u64(a), Val::u64(40)])).collect();
+    let m = passes(src, &["jump_thread"]);
+    check_runs(src, &m, &runs);
+    assert_not(&text(&m, "f"), "switch");
 }
 
 #[test]
