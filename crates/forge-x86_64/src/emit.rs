@@ -114,10 +114,19 @@ struct Emitter<'a> {
     call_sites: Vec<(u32, u32, u32, bool)>,
     /// Offset of the first block that only traps, or NONE.
     trap_at: u32,
+    /// Offset and length of the first epilogue emitted (`ret` included),
+    /// or NONE.
+    epilogue_at: u32,
+    epilogue_len: u32,
     /// Code offset that nothing falls through to: the end of a `jmp`,
     /// `ret`, `ud2`, jump table or call that does not return.
     dead_end: u32,
 }
+
+/// A return after the first one jumps to the first epilogue when that
+/// saves at least this many bytes. Shorter epilogues are repeated at every
+/// return (a jump saves little, and costs a taken branch).
+const SHARED_EPILOGUE_SAVES: u32 = 4;
 
 type R<T> = Result<T, CodegenError>;
 
@@ -193,6 +202,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         last_call: (NONE, 0),
         call_sites: Vec::new(),
         trap_at: NONE,
+        epilogue_at: NONE,
+        epilogue_len: 0,
         dead_end: NONE,
     };
     let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
@@ -561,6 +572,19 @@ fn emit_body(
                 em.bound[mb.id as usize] = em.trap_at;
                 continue;
             }
+        }
+        // A block that only returns, when nothing falls through to it, is
+        // the epilogue emitted before: branches to it go there, instead
+        // of to a jump to it (or to another copy of a short epilogue).
+        if mb.end - mb.start == 1
+            && matches!(lc.insts[mb.start as usize], MInst::Ret { .. })
+            && !(ek < edits.len() && edits[ek].gap <= mb.start)
+            && em.epilogue_at != NONE
+            && em.no_fallthrough()
+        {
+            label_off[mb.id as usize] = em.epilogue_at;
+            em.bound[mb.id as usize] = em.epilogue_at;
+            continue;
         }
         label_off[mb.id as usize] = em.code.len() as u32;
         em.bound[mb.id as usize] = em.code.len() as u32;
@@ -1767,8 +1791,26 @@ impl Emitter<'_> {
                 self.last_call = (start, self.pos() - start);
             }
             MInst::Ret { .. } => {
-                self.epilogue();
-                self.b(0xC3);
+                // One copy of a long epilogue: the returns after the first
+                // jump to it.
+                let start = self.pos();
+                let d = self.epilogue_at as i64 - (start as i64 + 2);
+                if self.epilogue_at != NONE && self.epilogue_len >= if d >= -128 { 2 } else { 5 } + SHARED_EPILOGUE_SAVES {
+                    if d >= -128 {
+                        self.b(0xEB);
+                        self.b(d as u8);
+                    } else {
+                        self.b(0xE9);
+                        enc::imm32(self.code, (d - 3) as i32);
+                    }
+                } else {
+                    self.epilogue();
+                    self.b(0xC3);
+                    if self.epilogue_at == NONE {
+                        self.epilogue_at = start;
+                        self.epilogue_len = self.pos() - start;
+                    }
+                }
                 self.dead_end = self.pos();
             }
             MInst::TailCall { target, .. } => {
@@ -2080,6 +2122,8 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         last_call: (NONE, 0),
         call_sites: Vec::new(),
         trap_at: NONE,
+        epilogue_at: NONE,
+        epilogue_len: 0,
         dead_end: NONE,
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
