@@ -359,6 +359,9 @@ pub struct RegAllocator {
     loop_end: Vec<u32>,
     loop_inner: Vec<u32>,
     loop_parent: Vec<u32>,
+    /// Per block in a loop: where the nearest jump back to the header of
+    /// its innermost loop ends, at or after the block (or NONE).
+    back_pos: Vec<u32>,
     block_start: Vec<u32>,
     /// Per block: how much a move there costs, 4 to the power of the loop
     /// depth (at most 4^4): a move that runs every turn of a loop counts
@@ -523,6 +526,24 @@ impl RegAllocator {
             }
             self.loop_inner[b as usize] = stack.last().copied().unwrap_or(NONE);
             self.block_weight[b as usize] = 1 << (2 * stack.len().min(4));
+        }
+        // The nearest back edge after each block. Going backwards, the
+        // back edge seen last is the nearest one (kept per header, in
+        // `stack`, which is empty here and as long as the blocks).
+        stack.clear();
+        stack.resize(nb, NONE);
+        self.back_pos.clear();
+        self.back_pos.resize(nb, NONE);
+        for b in (0..nb).rev() {
+            for &s in f.block_succs(b) {
+                if s as usize <= b {
+                    stack[s as usize] = 2 * f.blocks[b].inst_end;
+                }
+            }
+            let h = self.loop_inner[b];
+            if h != NONE {
+                self.back_pos[b] = stack[h as usize];
+            }
         }
         stack.clear();
         self.worklist = stack;
@@ -1322,6 +1343,41 @@ impl RegAllocator {
         true
     }
 
+    /// The next use of piece `it` that needs a register, at or after
+    /// `start`, as the program runs: a value that lives around a loop that
+    /// `start` is in, and is used in it before `start`, is used again on
+    /// the next turn, however far its next use in the linear order is
+    /// (after the loop, or never). Such a use counts as lying past the
+    /// nearest jump back to the loop's header (for an enclosing loop: past
+    /// its end) by its distance from the header. Without this the value
+    /// that a loop reads on every turn is the first one evicted in it, and
+    /// every back edge reloads it.
+    fn next_use_around(&self, it: &Interval, start: u32) -> u32 {
+        let u = it.next_reg_use(start).unwrap_or(u32::MAX);
+        let b = self.inst_block[(start / 2) as usize] as usize;
+        let mut h = self.loop_inner[b];
+        let mut back = if h != NONE { self.back_pos[b] } else { NONE };
+        while h != NONE {
+            let hs = self.block_start[h as usize];
+            let he = if back != NONE { back } else { self.block_start.get(self.loop_end[h as usize] as usize + 1).copied().unwrap_or(2 * self.inst_block.len() as u32) };
+            back = NONE;
+            if u < he {
+                break;
+            }
+            if it.covers(hs) {
+                let us = &self.uses[self.use_start[it.vreg as usize] as usize..self.use_start[it.vreg as usize + 1] as usize];
+                let k = us.partition_point(|&x| (x >> 1) < hs);
+                if let Some(&x) = us[k..].iter().find(|&&x| x & 1 != 0)
+                    && (x >> 1) < start
+                {
+                    return u.min(he.saturating_add((x >> 1) - hs));
+                }
+            }
+            h = self.loop_parent[h as usize];
+        }
+        u
+    }
+
     fn alloc_blocked(&mut self, id: u32, regs: &[PReg], env: &RegEnv) -> Result<(), String> {
         let mut use_pos = [u32::MAX; PREG_LIMIT as usize];
         let mut block_pos = [u32::MAX; PREG_LIMIT as usize];
@@ -1334,7 +1390,7 @@ impl RegAllocator {
             for &a in self.active.iter().chain(self.inactive.iter()) {
                 let it = &self.intervals[a as usize];
                 if next_intersection(&it.ranges, &cur.ranges, start).is_some() {
-                    let u = it.next_reg_use(start).unwrap_or(u32::MAX);
+                    let u = self.next_use_around(it, start);
                     let r = it.reg as usize;
                     use_pos[r] = use_pos[r].min(u);
                 }
