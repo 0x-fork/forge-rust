@@ -293,6 +293,15 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     m
 }
 
+fn level_number(l: crate::backend::OptLevel) -> u8 {
+    match l {
+        crate::backend::OptLevel::O0 => 0,
+        crate::backend::OptLevel::O1 => 1,
+        crate::backend::OptLevel::O2 => 2,
+        crate::backend::OptLevel::O3 => 3,
+    }
+}
+
 /// The whole-program step (see `crate::lto`) of a whole-crate module.
 fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
     use crate::backend::ir::Linkage;
@@ -303,7 +312,7 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
     match &module.lto {
         crate::lto::Role::None => {}
         crate::lto::Role::Write(path) => {
-            crate::lto::write(path, &module.module, &module.lto_private, &module.asm_syms)?;
+            crate::lto::write(path, &module.module, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level))?;
             if crate::env_flag("FORGE_TIME") {
                 eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t0.elapsed());
             }
@@ -315,7 +324,15 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
             let mut asm_syms: std::collections::HashSet<String> = module.asm_syms.iter().cloned().collect();
             let own = std::mem::take(&mut module.module);
             let mut parts = vec![own];
-            for l in loaded {
+            let level = level_number(module.opts.opt_level);
+            for mut l in loaded {
+                // Each crate keeps its own level (the Forge-built std is
+                // compiled at O2).
+                if l.level < level {
+                    for b in l.module.bodies.iter_mut().flatten() {
+                        b.opt_cap = l.level;
+                    }
+                }
                 private.extend(l.private);
                 asm_syms.extend(l.asm_syms);
                 parts.push(l.module);

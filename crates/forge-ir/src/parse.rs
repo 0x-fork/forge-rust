@@ -524,6 +524,10 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.create_stack_slot(size, align);
             continue;
         }
+        if first == "opt_cap" && cur.is_none() {
+            f.opt_cap = p.int()? as u8;
+            continue;
+        }
         if matches!(first.as_str(), "ro_args" | "deref_args" | "noalias_args") && cur.is_none() {
             let mut l = Vec::new();
             while !p.at_eol() {

@@ -169,6 +169,9 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         }
         Ok(())
     };
+    if f.opt_cap != 0 {
+        writeln!(out, "  opt_cap {}", f.opt_cap)?;
+    }
     pairs(out, "ro_args", &f.ro_args)?;
     pairs(out, "deref_args", &f.deref_args)?;
     if !f.noalias_args.is_empty() {

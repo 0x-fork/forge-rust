@@ -50,10 +50,19 @@ fn sidecar(rlib: &Path) -> PathBuf {
 
 /// The role of this crate's (whole-crate) module.
 pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
+    let types = tcx.crate_types();
+    if types == [CrateType::Rlib] {
+        let name = tcx.crate_name(LOCAL_CRATE);
+        // A module left by an earlier build must not outlive this rlib.
+        if let rustc_session::config::OutFileName::Real(p) =
+            rustc_session::output::filename_for_input(tcx.sess, CrateType::Rlib, name, tcx.output_filenames(()))
+        {
+            let _ = std::fs::remove_file(sidecar(&p));
+        }
+    }
     if !enabled() || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || tcx.sess.opts.incremental.is_some() {
         return Role::None;
     }
-    let types = tcx.crate_types();
     if types == [CrateType::Rlib] {
         if tcx.is_compiler_builtins(LOCAL_CRATE) || rustc_attr_ir::find_attr!(tcx, crate, NoBuiltins) {
             return Role::None;
@@ -98,10 +107,10 @@ fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
 
 /// Writes `module` (with the names of the functions only Rust code
 /// references, and the ones assembly names) to `path`.
-pub(crate) fn write(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String]) -> Result<(), String> {
+pub(crate) fn write(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8) -> Result<(), String> {
     let text = ir::print::module_to_string(module);
     let mut out = String::with_capacity(text.len() + 64 * private.len() + 64);
-    out.push_str(&format!("{MAGIC} {} {}\n", private.len(), asm_syms.len()));
+    out.push_str(&format!("{MAGIC} {} {} {level}\n", private.len(), asm_syms.len()));
     for n in private.iter().chain(asm_syms) {
         out.push_str(n);
         out.push('\n');
@@ -117,6 +126,8 @@ pub(crate) struct Loaded {
     pub module: ir::Module,
     pub private: Vec<String>,
     pub asm_syms: Vec<String>,
+    /// The crate's optimization level (1 to 3).
+    pub level: u8,
 }
 
 fn read(path: &Path) -> Result<Loaded, String> {
@@ -125,7 +136,7 @@ fn read(path: &Path) -> Result<Loaded, String> {
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
     let counts = header.strip_prefix(MAGIC).ok_or_else(bad)?;
     let counts: Vec<usize> = counts.split_whitespace().map(|c| c.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
-    let [np, na] = counts[..] else { return Err(bad()) };
+    let [np, na, level] = counts[..] else { return Err(bad()) };
     let mut names = Vec::with_capacity(np + na);
     for _ in 0..np + na {
         let (n, r) = rest.split_once('\n').ok_or_else(bad)?;
@@ -134,7 +145,7 @@ fn read(path: &Path) -> Result<Loaded, String> {
     }
     let asm_syms = names.split_off(np);
     let module = ir::parse::parse_module(rest).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Loaded { module, private: names, asm_syms })
+    Ok(Loaded { module, private: names, asm_syms, level: level as u8 })
 }
 
 /// Reads the modules at `paths`, in parallel.
