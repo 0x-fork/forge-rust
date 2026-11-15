@@ -303,8 +303,46 @@ which the two parallel phases of the optimizer are 80%. Sampled on syn
 CPU goes first to the allocator (about 14% in `malloc`/`free`, most of
 it vectors growing in cse, compact, the inliner and sroa: no single
 site) and to `AliasInfo::compute` (about 11%: cse, dse, memcpyopt,
-heapfwd and licm each compute it again for the same function): what to
-look at next.
+heapfwd and licm each compute it again for the same function).
+
+Both were then cut, with the same objects, byte for byte (syn,
+realworld's 11 crates, and the two executables). Instructions retired by
+`compile_ir` for three compilations, before → after: syn 34.51 → 31.58 G
+(−8.5%), regex_automata 20.67 → 19.12 G (−7.5%), regex_syntax 13.26 →
+12.22 G (−7.8%); the backend's CPU for one compilation (minimum of 6
+interleaved runs): syn 1058 → 979 ms, regex_automata 682 → 632 ms. The
+whole rustc of syn retires 27.69 → 26.59 G instructions (−4.0%),
+regex_automata's 16.53 → 15.95 G (−3.5%), regex_syntax's 13.31 → 12.93 G
+(−2.9%). A cold `forge build --release` (minimum of 9 interleaved runs,
+on a machine under a load of 60 to 240, so only the CPU means something):
+realworld 12.80 → 12.30 s of CPU, synbench 5.44 → 5.26 s. What changed:
+
+* alias analysis (−3.7%): cse, memcpyopt and dse hand one `AliasInfo` on
+  while the function is as it was (see `crates/forge-opt/README.md`);
+  memcpyopt's build-in-place step only computes which slots escape; no
+  root table without `noalias` params; the small-integer fixpoint of the
+  lower bounds runs only for a sum of two non-constants, and after its
+  first walk only over the additions;
+* allocations (−3.3%): slot accesses, def/use block lists and fact lists
+  inline or reused (slotfwd, sroa, cse), compact reuses each block's
+  instruction list, the inliner reserves the callee's size at once, and
+  the analysis cache recomputes the CFG and dominator tree in the vectors
+  of the ones it drops;
+* unroll looks for a loop's values in the rest of the function only once
+  the loop passed every other test (−1.3% on syn: 2358 of its 2362 runs
+  change nothing); heapfwd indexes the uses only if some `memcpy` has an
+  allocation's size; sroa walks the cached CFG for a slot's escaped
+  region.
+
+Measured and not kept (no fewer instructions): one output buffer per
+pass in cse and sroa instead of swapping block lists, the reachability
+walk of `cfg_simplify` skipped after a round without change, or run on
+the cached successor lists, and later rounds of the `noalias` root
+fixpoint restricted to the instructions that carry a root (+0.4%). The
+register allocator has no hot spot (its samples spread over 50 lines);
+what is left is the passes re-deriving the CFG from the terminators
+(`remove_unreachable_blocks`, `Cfg::is_current`, `incoming_edges`: about
+8% together) and `malloc`/`free` (about 13%).
 
 The programs print the same output as cargo's builds. Their run time
 (cycles, minimum of 7): `syn` parsing and printing this repository's

@@ -159,6 +159,16 @@ chains longer than 64 are "unknown" and alias everything).
   escaped slot vs. pointer value) may alias.
 * Memory marked `readonly` is never written while the function runs.
 
+`cse`, `memcpyopt` and `dse` run in a row and need the same facts: as
+steps of `run_passes` they share one `AliasInfo` (`AliasInfo::shared`)
+while the function is as it was when it was computed. A step that reports
+a change, or that made values or instructions, ends the sharing; so does
+any other pass; and `cse` says when it reorders the operands of a sum,
+which it does not report as a change and which the lower bounds depend
+on. A pass that another pass runs on its own (`run_pass`) shares nothing.
+A new pass may join (`alias::SHARING`) only if it leaves the function
+untouched whenever it reports no change.
+
 With module context (`PassCtx::attrs`, see below):
 
 * A slot whose address only goes to `nocapture` parameters is *not
@@ -237,7 +247,8 @@ Environment variables (read once):
 * `FORGE_PRINT_AFTER=pass` (or `all`, or `inline`): print the function after a pass.
 * With `FORGE_VERIFY_EACH_PASS=1` the pass manager also checks the invariant
   that no placed instruction keeps an aliased operand, and every analysis
-  handed out by the cache is compared with a fresh computation.
+  handed out by the cache is compared with a fresh computation, as are
+  the alias facts one pass hands to the next (below).
 * `FORGE_OPT_TIME=1`: per-pass timings at the end of `optimize_module`.
 * `FORGE_VECTORIZE=0`: no `loop_vectorize`/`slp` in the pipelines (they
   still run when named explicitly, e.g. by tests or `optfile`).
