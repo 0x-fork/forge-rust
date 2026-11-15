@@ -340,6 +340,10 @@ pub struct RegAllocator {
     loop_inner: Vec<u32>,
     loop_parent: Vec<u32>,
     block_start: Vec<u32>,
+    /// Per block: how much a move there costs, 4 to the power of the loop
+    /// depth (at most 4^4): a move that runs every turn of a loop counts
+    /// for more than one that runs once on its way in.
+    block_weight: Vec<u32>,
 
     def_pos: Vec<u32>,
     def_block: Vec<u32>,
@@ -459,6 +463,8 @@ impl RegAllocator {
         self.loop_parent.resize(nb, NONE);
         self.block_start.clear();
         self.block_start.extend(f.blocks.iter().map(|b| 2 * b.inst_start));
+        self.block_weight.clear();
+        self.block_weight.resize(nb, 1);
         let mut any = false;
         for b in 0..nb {
             for &s in f.block_succs(b) {
@@ -490,6 +496,7 @@ impl RegAllocator {
                 stack.push(b);
             }
             self.loop_inner[b as usize] = stack.last().copied().unwrap_or(NONE);
+            self.block_weight[b as usize] = 1 << (2 * stack.len().min(4));
         }
         stack.clear();
         self.worklist = stack;
@@ -1532,14 +1539,16 @@ impl RegAllocator {
                 None => aff.push((r, w)),
             }
         };
+        let wt = |pos: u32| self.block_weight[self.inst_block[(pos / 2) as usize] as usize];
         let kids = &self.child_order[self.child_start[v] as usize..self.child_start[v + 1] as usize];
         if kids.len() > 1 {
             let k = kids.partition_point(|&c| self.intervals[c as usize].start() <= it.start()) - 1;
             if k > 0 {
-                add(self.intervals[kids[k - 1] as usize].reg, 2);
+                add(self.intervals[kids[k - 1] as usize].reg, 2 * wt(it.start()));
             }
             if k + 1 < kids.len() {
-                add(self.intervals[kids[k + 1] as usize].reg, 2);
+                let nx = &self.intervals[kids[k + 1] as usize];
+                add(nx.reg, 2 * wt(nx.start()));
             }
         }
         let reg_at = |x: VReg, pos: u32| -> u8 {
@@ -1567,7 +1576,7 @@ impl RegAllocator {
                 let ss = 2 * f.blocks[s].inst_start;
                 for (&a, &par) in f.block_args(b).iter().zip(f.block_params(s)) {
                     if a.index() == v {
-                        add(reg_at(par, ss), 1);
+                        add(reg_at(par, ss), self.block_weight[b]);
                     }
                 }
                 continue;
@@ -1584,22 +1593,23 @@ impl RegAllocator {
                 continue;
             }
             let is_def = (u >> 1) & 1 != 0;
+            let w = self.block_weight[self.inst_block[i as usize] as usize];
             if is_def && ops[0].reg.as_vreg().is_some_and(|x| x.index() == v) {
-                add(of(ops[1].reg, i, OperandKind::Use), 1);
+                add(of(ops[1].reg, i, OperandKind::Use), w);
             } else if !is_def && ops[1].reg.as_vreg().is_some_and(|x| x.index() == v) {
-                add(of(ops[0].reg, i, OperandKind::Def), 1);
+                add(of(ops[0].reg, i, OperandKind::Def), w);
             }
         }
         let dp = self.def_pos[v];
         let db = self.def_block[v] as usize;
-        if it.start() == dp
+        if dp != NONE && it.covers(dp)
             && dp == 2 * f.blocks[db].inst_start
             && let Some(k) = f.block_params(db).iter().position(|p| p.index() == v)
         {
             for pi in self.pred_start[db]..self.pred_start[db + 1] {
                 let p = self.preds[pi as usize] as usize;
                 if let Some(&a) = f.block_args(p).get(k) {
-                    add(reg_at(a, 2 * (f.blocks[p].inst_end - 1)), 1);
+                    add(reg_at(a, 2 * (f.blocks[p].inst_end - 1)), self.block_weight[p]);
                 }
             }
         }
