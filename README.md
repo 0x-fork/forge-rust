@@ -486,6 +486,14 @@ rough); cycles and instructions are the minimum of 11-15 interleaved runs:
 | `FORGE_LTO_RAW=1`: file, `__text` | 1 147 712, 836 848 | 1 745 696, 959 088 |
 | `FORGE_LTO_RAW=1`: the executable's rustc and link | 0.375 s | 0.405 s |
 
+Three programs of the corpus, the same way (plain cargo with the plugin,
+`FORGE_LTO=0` → `auto`; same output): `cli_errors` (clap, anyhow,
+thiserror...) 1 369 584 → 1 335 680 bytes (−2.5%), its executable's rustc
+and link 0.36 → 0.45 s; `async_rt` (tokio, futures) 618 352 → 606 736
+(−1.9%), 0.30 → 0.29 s; `hashes` (17 crates) 564 352 → 561 184 (−0.6%),
+0.22 → 0.25 s. The step grows with the program, not with what changed:
+a large binary that is relinked often may prefer `FORGE_LTO=0`.
+
 The libraries used to write their unoptimized modules (`FORGE_LTO_RAW=1`
 still does), and the executable optimized the whole program from scratch:
 1.25 s of CPU in the backend for synbench's merged module, 1.40 s for
