@@ -117,6 +117,7 @@ fn run_seed(seed: u64, opt: forge::OptLevel) -> usize {
     ir += "decl @rep(i64, i64, i64) import\n";
     let mut cases = Vec::new();
     for (ci, (fid, args)) in tp.cases.iter().enumerate() {
+        forge_interp::eval::set_x86_nans(common::test_triple().starts_with("x86_64"));
         let o = forge_interp::run_outcome(&tp.module, *fid, args, 2_000_000);
         let Some(exp) = expected(&o) else { continue };
         let decl = tp.module.decls.func(*fid);
@@ -239,4 +240,77 @@ fn progen_differential_o2() {
         total += run_seed(seed, forge::OptLevel::O2);
     }
     eprintln!("{total} cases matched");
+}
+
+/// The NaN an invalid operation makes is the target's: sign clear on
+/// AArch64, set on x86 (progen seed 95109 on x86_64: `copysign(inf, inf /
+/// inf)` is `-inf` there, and the reference said `+inf`). Neither the
+/// constant folder (host arithmetic) nor the reference interpreter may
+/// decide it for another target.
+#[test]
+fn nan_of_an_invalid_operation_is_the_targets() {
+    require_cc!();
+    let ir = r#"
+func @inv(f64, f64) -> i64 export {
+block0(v0: f64, v1: f64):
+  v2 = fdiv v0, v1
+  v3 = fcopysign v0, v2
+  v4 = bitcast.i64 v3
+  v5 = fsub v0, v0
+  v6 = fmul v5, v1
+  v7 = bitcast.i64 v6
+  v8 = iconst.i64 63
+  v9 = ushr v7, v8
+  v10 = iadd v4, v9
+  return v10
+}
+func @invf(f32) -> i32 export {
+block0(v0: f32):
+  v1 = sqrt.f32 v0
+  v2 = fconst.f32 0x3f800000
+  v3 = fcopysign v2, v1
+  v4 = bitcast.i32 v3
+  return v4
+}
+func @folded() -> i64 export {
+block0:
+  v0 = fconst.f64 0x7ff0000000000000
+  v1 = fdiv v0, v0
+  v2 = fcopysign v0, v1
+  v3 = bitcast.i64 v2
+  v4 = fconst.f64 0xbff0000000000000
+  v5 = sqrt.f64 v4
+  v6 = fconst.f64 0x0
+  v7 = fmul v0, v6
+  v8 = fadd v5, v7
+  v9 = bitcast.i64 v8
+  v10 = iconst.i64 63
+  v11 = ushr v9, v10
+  v12 = iadd v3, v11
+  return v12
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <math.h>
+uint64_t inv(double, double);
+uint32_t invf(float);
+uint64_t folded(void);
+int main(void) {
+  volatile double inf = INFINITY;
+  volatile float m1 = -1.0f;
+  printf("%llx %x %llx\n", (unsigned long long)inv(inf, inf), invf(m1), (unsigned long long)folded());
+  return 0;
+}
+"#;
+    let x86 = common::test_triple().starts_with("x86_64");
+    let want = if x86 { "fff0000000000001 bf800000 fff0000000000001\n" } else { "7ff0000000000000 3f800000 7ff0000000000000\n" };
+    assert_eq!(common::run("nansign0", ir, c), want);
+    assert_eq!(common::run_opt("nansign2", ir, c, forge::OptLevel::O2), want);
+    // The reference agrees.
+    forge_interp::eval::set_x86_nans(x86);
+    let inf = f64::INFINITY.to_bits() as u128;
+    let nan = forge_interp::eval::binary(forge::ir::BinaryOp::Fdiv, forge::ir::Type::F64, inf, inf).ok().unwrap();
+    assert_eq!(nan >> 63 == 1, x86);
 }

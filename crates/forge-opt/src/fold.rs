@@ -37,6 +37,17 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
     use UnaryOp::*;
     let w = from.bits();
     let x = if from.is_int() { mask(from, x) } else { x };
+    // The NaN of an invalid operation is the target's (see `binary`).
+    if op == Sqrt {
+        let (nan_in, nan_out) = if from == Type::F32 {
+            (f32b(x).is_nan(), f32b(x).sqrt().is_nan())
+        } else {
+            (f64b(x).is_nan(), f64b(x).sqrt().is_nan())
+        };
+        if nan_out && !nan_in {
+            return None;
+        }
+    }
     let fl = |r32: fn(f32) -> f32, r64: fn(f64) -> f64| -> u128 {
         if from == Type::F32 { r32(f32b(x)).to_bits() as u128 } else { r64(f64b(x)).to_bits() as u128 }
     };
@@ -111,6 +122,35 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
     use BinaryOp::*;
     let w = ty.bits();
     if op.is_float() {
+        // A NaN an arithmetic operation makes is the target's, not the
+        // host's: an invalid operation (`0/0`, `inf - inf`) gives the
+        // default NaN with the sign clear on AArch64 and set on x86, and of
+        // two different NaN operands they do not return the same one. Left
+        // to run time (the sign is observable: `fcopysign`, `bitcast`).
+        if matches!(op, Fadd | Fsub | Fmul | Fdiv) {
+            let (nx, ny, nr) = if ty == Type::F32 {
+                let (x, y) = (f32b(a), f32b(b));
+                let r = match op {
+                    Fadd => x + y,
+                    Fsub => x - y,
+                    Fmul => x * y,
+                    _ => x / y,
+                };
+                (x.is_nan(), y.is_nan(), r.is_nan())
+            } else {
+                let (x, y) = (f64b(a), f64b(b));
+                let r = match op {
+                    Fadd => x + y,
+                    Fsub => x - y,
+                    Fmul => x * y,
+                    _ => x / y,
+                };
+                (x.is_nan(), y.is_nan(), r.is_nan())
+            };
+            if nr && ((!nx && !ny) || (nx && ny && a != b)) {
+                return None;
+            }
+        }
         let r = if ty == Type::F32 {
             let (x, y) = (f32b(a), f32b(b));
             (match op {
