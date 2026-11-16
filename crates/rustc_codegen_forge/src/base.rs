@@ -123,7 +123,7 @@ impl<'tcx> ModuleCx<'tcx> {
             // landing pads: `noreturn` (nothing of the caller runs after
             // the call) does not hold.
             decl.cold |= fn_abi.ret.layout.is_uninhabited();
-            decl.nounwind = !fn_abi.can_unwind;
+            decl.nounwind = !fn_abi.can_unwind || std_leaf_never_unwinds(tcx, instance);
         } else {
             decl.noreturn = fn_abi.ret.layout.is_uninhabited();
         }
@@ -741,6 +741,43 @@ fn mark_readonly_arg_loads<'tcx>(
     func.ro_args = ro.iter().map(|&(p, n)| (params.iter().position(|&q| q == p).unwrap() as u32, n as u32)).collect();
     func.noalias_args = noalias.into_iter().filter(|&i| (i as usize) < params.len()).collect();
     func.deref_args = deref;
+}
+
+/// Leaf functions of std's runtime that never unwind. They are not
+/// generic and not `#[inline]`: a program calls the copy compiled into
+/// libstd, whose body Forge never sees, so nothing infers it (LLVM does,
+/// from std's bitcode, when std takes part in LTO). Every `MutexGuard`
+/// drop calls the first two; a landing pad for them is dead code.
+///
+/// * `panic_count::is_zero_slow_path` reads a `const` thread-local `Cell`
+///   that has no destructor (`LocalKey::with` cannot fail on those);
+/// * the pthread mutex `unlock` and both `drop`s are libc calls
+///   (`pthread_mutex_unlock`, `_trylock`, `_destroy`) whose results only
+///   `debug_assert!`s read, off in the libstd that ships.
+///
+/// Matched by the path of the function or, for a method, of its type.
+fn std_leaf_never_unwinds<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
+    let did = instance.def_id();
+    if did.is_local() || !matches!(instance.def, ty::InstanceKind::Item(_)) || tcx.crate_name(did.krate) != rustc_span::sym::std {
+        return false;
+    }
+    let Some(name) = tcx.opt_item_name(did) else { return false };
+    let parent = tcx.parent(did);
+    let owner = if matches!(tcx.def_kind(parent), rustc_hir::def::DefKind::Impl { .. }) {
+        match tcx.type_of(parent).skip_binder().kind() {
+            ty::Adt(adt, _) => adt.did(),
+            _ => return false,
+        }
+    } else {
+        parent
+    };
+    let owner = tcx.def_path(owner).to_string_no_crate_verbose();
+    matches!(
+        (owner.as_str(), name.as_str()),
+        ("::panicking::panic_count", "is_zero_slow_path")
+            | ("::sys::pal::unix::sync::mutex::Mutex", "unlock" | "drop")
+            | ("::sys::sync::mutex::pthread::Mutex", "drop")
+    )
 }
 
 /// An `assume` whose condition is known to be false in this session.
