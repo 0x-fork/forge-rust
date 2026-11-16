@@ -1152,7 +1152,7 @@ fn cases() -> Vec<Case> {
 
     // ------------------------------------------------- FMinMax / FToInt
     // Ordered: combine op(b, a) and op(a, b) so that -0 < +0 either way;
-    // a NaN input selects the other one, two NaNs the first.
+    // a NaN input selects the other one, two NaNs the first, quieted.
     for (k, &(max, sz)) in [(false, FSz::S), (true, FSz::S), (false, FSz::D), (true, FSz::D)].iter().enumerate() {
         for (rd, ra, rb) in [(x(0), x(1), x(2)), (x(9), x(3), x(12)), (x(4), x(10), x(k as u8))] {
             let (dn, a, b_) = (xn(rd), xn(ra), xn(rb));
@@ -1163,12 +1163,13 @@ fn cases() -> Vec<Case> {
                 (FSz::D, true) => ("ucomisd", "maxsd"),
             };
             let join = if max { "andps" } else { "orps" };
+            let sub = if sz == FSz::S { "subss" } else { "subsd" };
             t.c(
                 MInst::FMinMax { max, sz, rd, rn: ra, rm: rb },
                 format!(
                     "{cmp} {a}, {b_}; jp L@nan; movaps xmm15, {b_}; {op} xmm15, {a}; movaps {dn}, {a}; \
-                     {op} {dn}, {b_}; {join} {dn}, xmm15; jmp L@done; L@nan:; {cmp} {b_}, {b_}; movaps {dn}, {a}; \
-                     jp L@done; movaps {dn}, {b_}; L@done:"
+                     {op} {dn}, {b_}; {join} {dn}, xmm15; jmp L@done; L@nan:; {cmp} {b_}, {b_}; movaps {dn}, {b_}; \
+                     jnp L@done; xorps xmm15, xmm15; movaps {dn}, {a}; {sub} {dn}, xmm15; L@done:"
                 ),
             );
         }

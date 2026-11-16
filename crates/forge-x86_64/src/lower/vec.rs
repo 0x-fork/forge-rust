@@ -453,8 +453,12 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::VAlu { op: sse::POR, comm: true, rd: v, rn: ma, rm: t2 });
                     self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: u, rn: t1, rm: v });
                 }
-                // rd = mb ? t2 : u
-                self.vselect(rd, mb, t2, u);
+                // r = mb ? t2 : u, and rd = r - 0: r, but for the lanes
+                // where both are NaN, which get the first one (t2) quieted
+                // as the reference has it.
+                let (r, zero) = (self.new_vec(), self.vconst([0, 0]));
+                self.vselect(r, mb, t2, u);
+                self.emit(MInst::VAlu { op: if f32s { sse::SUBPS } else { sse::SUBPD }, comm: false, rd, rn: r, rm: zero });
             }
             BinaryOp::Fcopysign => {
                 let sign = self.vconst(Self::lane_splat(shape, 1 << (shape.lane_bits() - 1)));

@@ -2100,11 +2100,11 @@ impl Emitter<'_> {
             }
             MInst::FMinMax { max, sz, rd, rn, rm } => {
                 let (d, a, b) = (h(rd), h(rn), h(rm));
-                let (cmp, op) = match (sz, max) {
-                    (FSz::S, false) => (sse::UCOMISS, sse::MINSS),
-                    (FSz::S, true) => (sse::UCOMISS, sse::MAXSS),
-                    (FSz::D, false) => (sse::UCOMISD, sse::MINSD),
-                    (FSz::D, true) => (sse::UCOMISD, sse::MAXSD),
+                let (cmp, op, sub) = match (sz, max) {
+                    (FSz::S, false) => (sse::UCOMISS, sse::MINSS, sse::SUBSS),
+                    (FSz::S, true) => (sse::UCOMISS, sse::MAXSS, sse::SUBSS),
+                    (FSz::D, false) => (sse::UCOMISD, sse::MINSD, sse::SUBSD),
+                    (FSz::D, true) => (sse::UCOMISD, sse::MAXSD, sse::SUBSD),
                 };
                 self.sse(cmp, a, b);
                 let nan = self.jcc8(Cc::P);
@@ -2114,13 +2114,16 @@ impl Emitter<'_> {
                 self.sse(op, d, b);
                 self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, X15);
                 let done = self.jmp8();
-                // A NaN operand: the other one; of two NaNs the first, as
-                // the vector form and the reference do.
+                // A NaN operand: the other one; of two NaNs the first,
+                // quieted, as the vector form and the reference do
+                // (`a - 0` is `a`, quieted if it is a NaN).
                 self.bind8(nan);
                 self.sse(cmp, b, b);
-                self.movaps(d, a);
-                let done2 = self.jcc8(Cc::P);
                 self.movaps(d, b);
+                let done2 = self.jcc8(Cc::Np);
+                self.sse(sse::XORPS, X15, X15);
+                self.movaps(d, a);
+                self.sse(sub, d, X15);
                 self.bind8(done);
                 self.bind8(done2);
             }

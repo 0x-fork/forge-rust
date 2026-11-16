@@ -387,6 +387,92 @@ int main(void) {
     }
 }
 
+/// ... and quieted when it is a signaling one, as `fminnm` and the
+/// reference have it: the x86 forms copied the first operand as it was.
+/// A signaling NaN next to a number is ignored like a quiet one.
+#[test]
+fn fmin_of_two_nans_is_quiet() {
+    require_cc!();
+    let ir = r#"
+func @min2(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = bitcast.f64 v0
+  v3 = bitcast.f64 v1
+  v4 = fmin v2, v3
+  v5 = bitcast.i64 v4
+  return v5
+}
+func @max2f(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = bitcast.f32 v0
+  v3 = bitcast.f32 v1
+  v4 = fmax v2, v3
+  v5 = bitcast.i32 v4
+  return v5
+}
+func @vmin(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.v128 notrap aligned v0
+  v3 = load.v128 notrap aligned v1
+  v4 = vfmin.f64x2 v2, v3
+  v5 = extractlane.i64x2 v4, 1
+  return v5
+}
+func @vmaxf(i64, i64) -> i32 export {
+block0(v0: i64, v1: i64):
+  v2 = load.v128 notrap aligned v0
+  v3 = load.v128 notrap aligned v1
+  v4 = vfmax.f32x4 v2, v3
+  v5 = extractlane.i32x4 v4, 2
+  return v5
+}
+func @red(i64) -> i64 export {
+block0(v0: i64):
+  v1 = load.v128 notrap aligned v0
+  v2 = vreduce_fmin.f64x2 v1
+  v3 = bitcast.i64 v2
+  return v3
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint64_t min2(uint64_t, uint64_t), vmin(void *, void *), red(void *);
+uint32_t max2f(uint32_t, uint32_t), vmaxf(void *, void *);
+int main(void) {
+  volatile uint64_t s = 0x7ff0000000000001ull, q = 0xfff8000000000002ull, one = 0x3ff0000000000000ull, mz = 0x8000000000000000ull;
+  volatile uint32_t sf = 0x7f800001u, qf = 0xffc00002u, onef = 0x3f800000u;
+  _Alignas(16) uint64_t vs[2] = {s, s}, vq[2] = {q, q}, v1[2] = {one, one}, vz[2] = {mz, mz}, v0[2] = {0, 0};
+  _Alignas(16) uint32_t ws[4] = {sf, sf, sf, sf}, wq[4] = {qf, qf, qf, qf}, w1[4] = {onef, onef, onef, onef};
+  printf("%llx %llx %llx %llx\n", (unsigned long long)min2(s, q), (unsigned long long)min2(q, s), (unsigned long long)min2(s, one), (unsigned long long)min2(one, s));
+  printf("%x %x %x %x\n", max2f(sf, qf), max2f(qf, sf), max2f(sf, onef), max2f(onef, sf));
+  printf("%llx %llx %llx %llx\n", (unsigned long long)vmin(vs, vq), (unsigned long long)vmin(vq, vs), (unsigned long long)vmin(vs, v1), (unsigned long long)vmin(v1, vs));
+  printf("%x %x %x %x\n", vmaxf(ws, wq), vmaxf(wq, ws), vmaxf(ws, w1), vmaxf(w1, ws));
+  printf("%llx %llx %llx %llx\n", (unsigned long long)vmin(vz, v0), (unsigned long long)vmin(v0, vz), (unsigned long long)min2(mz, s), (unsigned long long)min2(s, mz));
+  vq[0] = s;
+  v1[1] = s;
+  printf("%llx %llx %llx\n", (unsigned long long)red(vs), (unsigned long long)red(vq), (unsigned long long)red(v1));
+  return 0;
+}
+"#;
+    let want = "7ff8000000000001 fff8000000000002 3ff0000000000000 3ff0000000000000\n\
+                7fc00001 ffc00002 3f800000 3f800000\n\
+                7ff8000000000001 fff8000000000002 3ff0000000000000 3ff0000000000000\n\
+                7fc00001 ffc00002 3f800000 3f800000\n\
+                8000000000000000 8000000000000000 8000000000000000 8000000000000000\n\
+                7ff8000000000001 7ff8000000000001 3ff0000000000000\n";
+    assert_eq!(common::run("nanquiet0", ir, c), want);
+    assert_eq!(common::run_opt("nanquiet2", ir, c, forge::OptLevel::O2), want);
+    // The reference agrees.
+    use forge::ir::{BinaryOp, Type};
+    forge_interp::eval::set_x86_nans(common::test_triple().starts_with("x86_64"));
+    let (s, q, one) = (0x7ff0_0000_0000_0001u128, 0xfff8_0000_0000_0002u128, 0x3ff0_0000_0000_0000u128);
+    for op in [BinaryOp::Fmin, BinaryOp::Fmax] {
+        let e = |x, y| forge_interp::eval::binary(op, Type::F64, x, y).ok().unwrap();
+        assert_eq!([e(s, q), e(q, s), e(s, one), e(one, s)], [s | 1 << 51, q, one, one], "{op:?}");
+    }
+}
+
 /// A float add or multiply of two NaNs is the first one, on both targets
 /// (x86: the destination of the two-address instruction; AArch64: the
 /// first of two quiet NaNs), and its sign and payload are observable. The
