@@ -616,6 +616,22 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::FpuRR { op: FpuOp1::Cvt, sz: FSize::D, rd, rn });
             }
             UnaryOp::Bitcast => {
+                // The bits of a value read from memory (`f64::to_bits` of a
+                // field, in every `total_cmp`): read them into the other
+                // kind of register, instead of a load and a move between
+                // the two.
+                if ty.is_int() != aty.is_int()
+                    && matches!(ty, Type::I32 | Type::I64 | Type::F32 | Type::F64)
+                    && let Some(d) = self.fusable(arg, inst)
+                    && let InstData::Load { ty: lty, addr, offset, .. } = *f.inst(d)
+                    && lty == aty
+                    && lty.bytes() == ty.bytes()
+                {
+                    self.fuse(d);
+                    let mem = self.amode(addr, offset as i64, lty.bytes(), d);
+                    self.emit(MInst::Load { op: load_op(ty), rd, mem });
+                    return Ok(());
+                }
                 let rn = self.reg(arg);
                 if ty.is_float() {
                     self.emit(MInst::MovToFpu { sz: fsize(ty), rd, rn });
