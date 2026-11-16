@@ -1795,7 +1795,7 @@ impl<'a> Lower<'a> {
 
 /// Memory effect of a machine instruction for load/store pairing: 0 none,
 /// 1 reads memory, 2 writes (or is a barrier: calls, atomics, branches).
-fn mem_effect(mi: &MInst) -> u8 {
+pub(crate) fn mem_effect(mi: &MInst) -> u8 {
     match mi {
         MInst::Load { .. } | MInst::LoadPair { .. } | MInst::VecLd1r { .. } => 1,
         MInst::Store { .. }

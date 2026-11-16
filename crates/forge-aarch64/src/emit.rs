@@ -156,6 +156,50 @@ struct Emitter<'a> {
     /// return), or NONE.
     dead_end: u32,
     call_sites: &'a mut Vec<(u32, u32, bool)>,
+    /// `Some(b)`: x16 holds `sp + b` (see [`Emitter::far_disp`]).
+    far_base: Option<i64>,
+    /// The instruction being emitted and the end of its block.
+    at: u32,
+    blk_end: u32,
+}
+
+/// `d` is the offset of an `ldp`/`stp` of `size`-byte registers.
+#[inline]
+fn pair_fits(d: i64, size: i64) -> bool {
+    d % size == 0 && (-64 * size..64 * size).contains(&d)
+}
+
+/// The base to address a pair at `sp + off` from, and the instructions
+/// that set it: one `add`, of `off` or of the multiple of 4096 next to it.
+fn far_base_of(off: i64, size: i64) -> (i64, u32) {
+    if imm12(off as u64).is_some() {
+        return (off, 1);
+    }
+    let m = (off + 2048) & !4095;
+    if imm12(m as u64).is_some() && pair_fits(off - m, size) { (m, 1) } else { (off, 2) }
+}
+
+/// The instruction `w` leaves x16 and sp as they are, and what follows it
+/// runs after it only: a load or store with a plain offset (not into
+/// x16), or integer data processing into another register. Conservative:
+/// false for everything else.
+fn keeps_x16(w: u32) -> bool {
+    let (rt, rt2) = (w & 31, w >> 10 & 31);
+    let gpr = w & (1 << 26) == 0;
+    // ldp/stp, signed offset.
+    if w & 0x3b80_0000 == 0x2900_0000 {
+        return !gpr || (rt != 16 && rt2 != 16);
+    }
+    // Unsigned scaled offset, unscaled offset, register offset.
+    if w & 0x3b00_0000 == 0x3900_0000 || w & 0x3b20_0c00 == 0x3800_0000 || w & 0x3b20_0c00 == 0x3820_0800 {
+        return !gpr || rt != 16;
+    }
+    // Data processing, immediate or register: writes its rd only (31 may
+    // be sp).
+    if w & 0x1c00_0000 == 0x1000_0000 || w & 0x0e00_0000 == 0x0a00_0000 {
+        return rt != 16 && rt != 31;
+    }
+    false
 }
 
 /// Shortest epilogue (instructions, `ret` included) kept in one copy:
@@ -251,6 +295,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             trap_at: NONE,
             dead_end: NONE,
             call_sites: &mut ec.call_sites,
+            far_base: None,
+            at: 0,
+            blk_end: 0,
         };
         let r = emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks);
         let mut num_insts = em.num_insts;
@@ -1545,6 +1592,9 @@ fn emit_body(
     }
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
+        // Branches lead here.
+        em.far_base = None;
+        em.blk_end = mb.end;
         ek = edits.partition_point(|e| e.gap < mb.start);
         // A block that only traps: one per function. Later ones are the
         // first one, when nothing falls through to them.
@@ -1596,18 +1646,20 @@ fn emit_body(
         targets_of(mb, &mut prev_targets);
         let mut skip_at = NONE;
         for i in mb.start..mb.end {
+            em.at = i;
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
             }
-            while ek < edits.len() && edits[ek].gap == i {
+            let gap_start = ek;
+            let gap_end = ek + edits[ek..].partition_point(|e| e.gap == i);
+            while ek < gap_end {
                 em.last_cmp = None;
                 let e = edits[ek];
                 let vec = e.class == RegClass::Vector;
                 // Two reloads from, or two stores to, neighbouring spill
                 // slots: one ldp / stp.
-                if ek + 1 < edits.len()
-                    && edits[ek + 1].gap == i
-                    && let Some(word) = em.pair_edits(&e, &edits[ek + 1])
+                if ek + 1 < gap_end
+                    && let Some(word) = em.pair_edits(&edits[gap_start..gap_end], ek - gap_start)
                 {
                     em.put(word);
                     ek += 2;
@@ -1947,6 +1999,9 @@ impl Emitter<'_> {
 
     #[inline]
     fn put(&mut self, w: u32) {
+        if self.far_base.is_some() && !keeps_x16(w) {
+            self.far_base = None;
+        }
         self.code.extend_from_slice(&w.to_le_bytes());
         self.num_insts += 1;
     }
@@ -2087,10 +2142,11 @@ impl Emitter<'_> {
         (self.frame.spill_base + 8 * s) as i64
     }
 
-    /// The `ldp` / `stp` that does two consecutive allocator moves at once:
-    /// two reloads into different registers of one bank, or two stores,
-    /// from or to two neighbouring 8-byte spill slots within reach.
-    fn pair_edits(&mut self, a: &forge_codegen::Edit, b: &forge_codegen::Edit) -> Option<u32> {
+    /// Two consecutive allocator moves one `ldp` / `stp` does: two reloads
+    /// into different registers of one bank, or two stores, from or to two
+    /// neighbouring 8-byte spill slots. Returns (load, first and second
+    /// register, offset of the first slot from sp).
+    fn edit_pair(&self, a: &forge_codegen::Edit, b: &forge_codegen::Edit) -> Option<(bool, PReg, PReg, i64)> {
         if a.class == RegClass::Vector || b.class == RegClass::Vector {
             return None;
         }
@@ -2109,21 +2165,112 @@ impl Emitter<'_> {
         } else {
             return None;
         };
-        let off = self.spill_off(lo);
-        // From sp, or from x29 for a slot at the top of a large frame.
+        Some((load, r1, r2, self.spill_off(lo)))
+    }
+
+    /// `sp + off` is out of the reach of a pair of `size`-byte registers,
+    /// from sp and from x29.
+    fn is_far(&self, off: i64, size: i64) -> bool {
+        !(off >= 0 && pair_fits(off, size)) && !self.fp_dist(off).is_some_and(|d| d % size == 0 && (1..=64 * size).contains(&d))
+    }
+
+    /// The offset from x16 of a pair at `sp + off` that neither sp nor x29
+    /// reaches. x16 is the scratch register of the emitter: it holds
+    /// `sp + far_base` from the `add` emitted here until an instruction
+    /// that is not known to keep it ([`keeps_x16`], checked by `put`), or
+    /// the end of the block. The `add` is emitted when `more(base)`, the
+    /// pairs that follow within reach of that base, pay for it:
+    ///
+    /// ```text
+    ///     str x9, [sp, #0x370]           add x16, sp, #0x370
+    ///     str x22, [sp, #0x378]          stp x9, x22, [x16]
+    ///     str x21, [sp, #0x380]    =>    stp x21, x8, [x16, #16]
+    ///     str x8, [sp, #0x388]
+    /// ```
+    fn far_disp(&mut self, off: i64, size: i64, more: impl FnOnce(&Self, i64) -> u32) -> Option<i64> {
+        if let Some(b) = self.far_base
+            && pair_fits(off - b, size)
+        {
+            return Some(off - b);
+        }
+        if !(0..1 << 24).contains(&off) {
+            return None;
+        }
+        let (b, cost) = far_base_of(off, size);
+        if more(self, b) < cost {
+            return None;
+        }
+        self.add_imm(16, 31, b);
+        self.far_base = Some(b);
+        Some(off - b)
+    }
+
+    /// The far pairs (see [`Emitter::far_disp`]) within reach of `sp + b`
+    /// among the instructions after the current one, up to a call or a
+    /// branch.
+    fn far_pairs_ahead(&self, b: i64) -> u32 {
+        let mut n = 0;
+        for j in self.at + 1..(self.at + 1 + 16).min(self.blk_end) {
+            let (mem, size) = match self.insts[j as usize] {
+                MInst::LoadPair { op, mem, .. } => (mem, 1i64 << op.log2()),
+                MInst::StorePair { op, mem, .. } => (mem, 1i64 << op.log2()),
+                MInst::Store { .. } => continue,
+                ref mi if crate::lower::mem_effect(mi) == 2 => break,
+                _ => continue,
+            };
+            let off = match mem {
+                AMode::Slot { slot, off } => self.slot_off[slot as usize] as i64 + off,
+                AMode::OutArg { off } => off,
+                _ => continue,
+            };
+            if self.is_far(off, size) && pair_fits(off - b, size) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The `ldp` / `stp` that does the allocator moves `gap[k]` and
+    /// `gap[k + 1]` at once (see [`Emitter::edit_pair`]); `gap` holds the
+    /// moves of one gap.
+    fn pair_edits(&mut self, gap: &[forge_codegen::Edit], k: usize) -> Option<u32> {
+        let (load, r1, r2, off) = self.edit_pair(&gap[k], &gap[k + 1])?;
+        // From sp, or from x29 for a slot at the top of a large frame, or
+        // from x16 (not while it is the scratch location of these moves).
         let (base, off) = if (0..=504).contains(&off) {
             (31, off)
         } else {
             match self.fp_dist(off) {
-                Some(d) if d <= 512 => (29, -d),
-                _ => return None,
+                Some(d) if d <= 512 && d >= 1 => (29, -d),
+                _ => {
+                    let scratch = gap.iter().any(|e| matches!(e.from, Loc::Scratch) || matches!(e.to, Loc::Scratch));
+                    let d = self.far_disp(off, 8, |em, b| {
+                        if scratch {
+                            return 0;
+                        }
+                        let (mut n, mut j) = (0, k + 2);
+                        while j + 1 < gap.len() {
+                            if let Some((_, _, _, o)) = em.edit_pair(&gap[j], &gap[j + 1])
+                                && em.is_far(o, 8)
+                                && pair_fits(o - b, 8)
+                            {
+                                n += 1;
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        n
+                    })?;
+                    (16, d)
+                }
             }
         };
         if load {
-            self.cp_def(ra);
-            self.cp_def(rb);
+            self.cp_def(r1);
+            self.cp_def(r2);
         }
-        Some(enc_ldp_stp(load, is_fpr(ra), 2, hw(r1), hw(r2), base, off as i32))
+        Some(enc_ldp_stp(load, is_fpr(r1), 2, hw(r1), hw(r2), base, off as i32))
     }
 
     /// Emits an allocator move; `vec` moves a 128-bit vector value.
@@ -2432,6 +2579,20 @@ impl Emitter<'_> {
                 enc_ldp_stp_w(load, r1, r2, 29, d)
             } else {
                 enc_ldp_stp(load, fp, 2, r1, r2, 29, d)
+            });
+            return Ok(());
+        }
+        // Out of reach of both: from x16, when several pairs share it.
+        if base == 31
+            && let Some(d) = self.far_disp(off, size, |em, b| em.far_pairs_ahead(b))
+        {
+            let d = d as i32;
+            self.put(if log2 == 4 {
+                enc_ldp_stp_q(load, r1, r2, 16, d)
+            } else if log2 == 2 {
+                enc_ldp_stp_w(load, r1, r2, 16, d)
+            } else {
+                enc_ldp_stp(load, fp, 2, r1, r2, 16, d)
             });
             return Ok(());
         }

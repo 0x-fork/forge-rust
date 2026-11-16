@@ -627,6 +627,69 @@ int main(void) { printf("%lld\n", bigframe(3, 5)); return 0; }
     }
 }
 
+/// Pairs that neither sp nor x29 reaches share a base in x16: one `add`,
+/// then `ldp`/`stp` off it, until a call or a branch.
+#[test]
+fn far_pairs_share_a_scratch_base() {
+    require_cc!();
+    let ir = r#"
+decl @c_fill(i64) -> i64 import
+func @farpairs(i64, i64) -> i64 export {
+  ss0 = slot 4096 align 8
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  store a, p+2048
+  store b, p+2056
+  store b, p+2064
+  store a, p+2072
+  store a, p+2080
+  store a, p+2088
+  r = call @c_fill(p)
+  x0 = load.i64 p+2048
+  x1 = load.i64 p+2056
+  x2 = load.i64 p+2064
+  x3 = load.i64 p+2072
+  x4 = load.i64 p+2080
+  x5 = load.i64 p+2088
+  k2 = iconst.i64 2
+  k4 = iconst.i64 4
+  k8 = iconst.i64 8
+  k16 = iconst.i64 16
+  k32 = iconst.i64 32
+  y1 = imul x1, k2
+  y2 = imul x2, k4
+  y3 = imul x3, k8
+  y4 = imul x4, k16
+  y5 = imul x5, k32
+  s1 = iadd x0, y1
+  s2 = iadd s1, y2
+  s3 = iadd s2, y3
+  s4 = iadd s3, y4
+  s5 = iadd s4, y5
+  s6 = iadd s5, r
+  return s6
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+int64_t farpairs(int64_t, int64_t);
+int64_t c_fill(int64_t p) { memset((void *)p, 0x55, 64); return ((unsigned char *)p)[63] == 0x55; }
+int main(void) { printf("%lld\n", farpairs(3, 5)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("farpairs", ir, c, opt), "202\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if dis.contains("x29") {
+        let singles = dis.lines().filter(|l| (l.contains("str\tx") || l.contains("ldr\tx")) && l.contains("[sp") && !l.contains("xzr")).count();
+        assert_eq!(singles, 0, "slot accesses should all be pairs:\n{dis}");
+        assert_eq!(dis.matches("add\tx16, sp, #").count(), 2, "one base for the stores, one for the loads:\n{dis}");
+        assert_eq!(dis.matches(", [x16").count(), 6, "three stp and three ldp off x16:\n{dis}");
+    }
+}
+
 /// Two blocks that jump to the same block and end with the same machine
 /// instruction keep one copy of it: the block that falls through.
 #[test]
