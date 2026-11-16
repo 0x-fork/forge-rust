@@ -557,3 +557,83 @@ int main(void) {
         assert_eq!(forge_interp::eval::binary(op, Type::F64, p, q).ok().unwrap(), p, "{op:?}");
     }
 }
+
+/// Every float operation, scalar, vector and reduction, on every pairing
+/// of quiet and signaling NaNs of either sign, numbers, zeros and
+/// infinities gives the bits the reference gives, at O0 and O2: which NaN
+/// an operation returns, with which sign and quiet bit, is observable, and
+/// the three x86 bugs above each showed here.
+#[test]
+fn nan_operands_match_the_reference() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut names: Vec<String> = Vec::new();
+    for op in ["fadd", "fsub", "fmul", "fdiv", "fmin", "fmax", "fcopysign"] {
+        ir += &format!("func @s64_{op}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = bitcast.f64 v0\n  v3 = bitcast.f64 v1\n  v4 = {op} v2, v3\n  v5 = bitcast.i64 v4\n  return v5\n}}\n");
+        names.push(format!("s64_{op}"));
+        // The first operand stays live and the second does not: the
+        // result may take the register of the second.
+        ir += &format!("func @l64_{op}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = bitcast.f64 v0\n  v3 = bitcast.f64 v1\n  v6 = fneg.f64 v3\n  v7 = fneg.f64 v6\n  v4 = {op} v2, v7\n  v8 = bitcast.i64 v2\n  v5 = bitcast.i64 v4\n  v9 = bxor v5, v8\n  v10 = bxor v9, v0\n  return v10\n}}\n");
+        names.push(format!("l64_{op}"));
+        ir += &format!("func @s32_{op}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v6 = trunc.i32 v0\n  v7 = trunc.i32 v1\n  v2 = bitcast.f32 v6\n  v3 = bitcast.f32 v7\n  v4 = {op} v2, v3\n  v5 = bitcast.i32 v4\n  v8 = uext.i64 v5\n  return v8\n}}\n");
+        names.push(format!("s32_{op}"));
+        ir += &format!("func @v64_{op}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = splat.i64x2 v0\n  v3 = splat.i64x2 v1\n  v4 = v{op}.f64x2 v2, v3\n  v5 = extractlane.i64x2 v4, 1\n  return v5\n}}\n");
+        names.push(format!("v64_{op}"));
+        ir += &format!("func @w64_{op}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = splat.i64x2 v0\n  v3 = splat.i64x2 v1\n  v4 = v{op}.f64x2 v2, v3\n  v6 = v{op}.f64x2 v2, v4\n  v7 = v{op}.f64x2 v4, v6\n  v5 = extractlane.i64x2 v7, 0\n  return v5\n}}\n");
+        names.push(format!("w64_{op}"));
+        ir += &format!("func @v32_{op}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v6 = trunc.i32 v0\n  v7 = trunc.i32 v1\n  v2 = splat.i32x4 v6\n  v3 = splat.i32x4 v7\n  v4 = v{op}.f32x4 v2, v3\n  v5 = extractlane.i32x4 v4, 2\n  v8 = uext.i64 v5\n  return v8\n}}\n");
+        names.push(format!("v32_{op}"));
+    }
+    for op in ["fadd", "fmin", "fmax"] {
+        ir += &format!("func @r64_{op}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = splat.i64x2 v0\n  v3 = insertlane.i64x2 v2, v1, 1\n  v4 = vreduce_{op}.f64x2 v3\n  v5 = bitcast.i64 v4\n  return v5\n}}\n");
+        names.push(format!("r64_{op}"));
+    }
+    // zip1 + zip2 of one pair: `haddpd` on x86.
+    ir += "func @hadd(i64, i64) -> i64 export {\nblock0(v0: i64, v1: i64):\n  v2 = splat.i64x2 v0\n  v3 = insertlane.i64x2 v2, v1, 1\n  v6 = bnot.i64 v1\n  v7 = splat.i64x2 v6\n  v8 = shuffle v3, v7, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]\n  v9 = shuffle v3, v7, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]\n  v4 = vfadd.f64x2 v8, v9\n  v5 = extractlane.i64x2 v4, 0\n  return v5\n}\n";
+    names.push("hadd".into());
+    for (n, body) in [
+        ("sqrt64", "  v2 = bitcast.f64 v0\n  v3 = sqrt.f64 v2\n  v4 = bitcast.i64 v3\n  return v4\n"),
+        ("dem", "  v2 = bitcast.f64 v0\n  v3 = fdemote.f32 v2\n  v4 = bitcast.i32 v3\n  v5 = uext.i64 v4\n  return v5\n"),
+        ("pro", "  v6 = trunc.i32 v0\n  v2 = bitcast.f32 v6\n  v3 = fpromote.f64 v2\n  v4 = bitcast.i64 v3\n  return v4\n"),
+        ("flo", "  v2 = bitcast.f64 v0\n  v3 = floor.f64 v2\n  v4 = bitcast.i64 v3\n  return v4\n"),
+        ("near", "  v2 = bitcast.f64 v0\n  v3 = nearest.f64 v2\n  v4 = bitcast.i64 v3\n  return v4\n"),
+        ("rnd", "  v2 = bitcast.f64 v0\n  v3 = round.f64 v2\n  v4 = bitcast.i64 v3\n  return v4\n"),
+        ("vsqrt", "  v2 = splat.i64x2 v0\n  v3 = vsqrt.f64x2 v2\n  v4 = extractlane.i64x2 v3, 1\n  return v4\n"),
+    ] {
+        ir += &format!("func @{n}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n{body}}}\n");
+        names.push(n.into());
+    }
+    let tab: [u64; 11] = [
+        0x7ff8000000000001, 0xfff8000000000002, 0x7ff0000000000001, 0xfff0000000000003, 0x3ff0000000000000, 0x8000000000000000, 0,
+        0x7ff0000000000000, 0xfff0000000000000, 0x7fc00001_ffc00002, 0x7f800001_ff800003,
+    ];
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\n");
+    for n in &names {
+        c += &format!("uint64_t {n}(uint64_t, uint64_t);\n");
+    }
+    c += &format!("static volatile uint64_t tab[] = {{{}}};\n", tab.iter().map(|x| format!("{x}ull")).collect::<Vec<_>>().join(", "));
+    c += "int main(void) {\n";
+    for n in &names {
+        c += &format!("  for (int i = 0; i < 11; i++) for (int j = 0; j < 11; j++) printf(\"{n} %d %d %llx\\n\", i, j, (unsigned long long){n}(tab[i], tab[j]));\n");
+    }
+    c += "  return 0;\n}\n";
+    let m = forge::ir::parse::parse_module(&ir).unwrap();
+    forge_interp::eval::set_x86_nans(common::test_triple().starts_with("x86_64"));
+    for (lvl, opt) in [("O0", forge::OptLevel::O0), ("O2", forge::OptLevel::O2)] {
+        let out = common::run_opt(&format!("nanops{lvl}"), &ir, &c, opt);
+        assert_eq!(out.lines().count(), names.len() * tab.len() * tab.len());
+        let mut bad = Vec::new();
+        for line in out.lines() {
+            let p: Vec<&str> = line.split(' ').collect();
+            let (i, j): (usize, usize) = (p[1].parse().unwrap(), p[2].parse().unwrap());
+            let got = u64::from_str_radix(p[3], 16).unwrap();
+            let fid = m.decls.func_by_name(p[0]).unwrap();
+            let args = [forge_interp::Val::u64(tab[i]), forge_interp::Val::u64(tab[j])];
+            let want = forge_interp::run_outcome(&m, fid, &args, 100_000).result.unwrap()[0].as_u64();
+            if got != want {
+                bad.push(format!("{lvl} {}({:x}, {:x}): native {got:x}, reference {want:x}", p[0], tab[i], tab[j]));
+            }
+        }
+        assert!(bad.is_empty(), "{} results differ from the reference:\n{}", bad.len(), bad[..bad.len().min(40)].join("\n"));
+    }
+}
