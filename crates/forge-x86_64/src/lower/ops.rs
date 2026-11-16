@@ -571,6 +571,18 @@ impl<'a> Lower<'a> {
             return unsupported(format!("{} from {aty} to {ty}", op.name()));
         }
         let rd = self.vreg(res);
+        // The bits of a value read from memory (`f64::to_bits` of a field,
+        // in every `total_cmp`): read them into the other kind of register,
+        // instead of a load and a move between the two.
+        if op == UnaryOp::Bitcast
+            && ty.is_int() != aty.is_int()
+            && matches!(ty, Type::I32 | Type::I64 | Type::F32 | Type::F64)
+            && ty.bytes() == aty.bytes()
+            && let Some(mem) = self.mem_operand(arg, inst, aty)
+        {
+            self.emit(MInst::Load { op: load_op(ty), rd, mem });
+            return Ok(());
+        }
         match op {
             UnaryOp::Sext | UnaryOp::Uext => {
                 let signed = op == UnaryOp::Sext;
