@@ -1,8 +1,9 @@
 //! Whole-program mode (`FORGE_LTO=1`; `forge` sets `FORGE_LTO=auto` for
 //! release profiles), Forge's equivalent of fat LTO.
 //!
-//! * A library (`rlib`) writes its crate module next to the rlib
-//!   (`lib<name>.forge-lto`), with the names of the functions only Rust code
+//! * A library (an `rlib`, also when the same compilation makes a
+//!   `staticlib` or a `cdylib` of it) writes its crate module next to the
+//!   rlib (`lib<name>.forge-lto`), with the names of the functions only Rust code
 //!   can reference: the module as it is between the optimizer's two phases
 //!   (inlined into, through the early pipeline, each body marked
 //!   `pre_opt`), so that the executable does not redo that work. With
@@ -78,7 +79,12 @@ fn sidecar(rlib: &Path) -> PathBuf {
 /// The role of this crate's (whole-crate) module.
 pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     let types = tcx.crate_types();
-    if types == [CrateType::Rlib] {
+    // A library: an rlib, alone or with the other forms cargo's
+    // `crate-type` asks of the same compilation (`["staticlib", "rlib"]`,
+    // `["cdylib", "rlib"]`: one object for all of them). What a Rust
+    // dependent links is the rlib, and the module goes next to it.
+    let library = types.contains(&CrateType::Rlib) && !types.contains(&CrateType::Executable);
+    if library {
         let name = tcx.crate_name(LOCAL_CRATE);
         // A module left by an earlier build must not outlive this rlib.
         if let rustc_session::config::OutFileName::Real(p) =
@@ -93,7 +99,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     if auto() && !auto_target(&tcx.sess.target) {
         return Role::None;
     }
-    if types == [CrateType::Rlib] {
+    if library {
         if tcx.is_compiler_builtins(LOCAL_CRATE) || rustc_attr_ir::find_attr!(tcx, crate, NoBuiltins) {
             return Role::None;
         }

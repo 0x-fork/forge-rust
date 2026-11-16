@@ -320,6 +320,24 @@ if [ "$(uname -s)" = Darwin ]; then
   log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
   check "whole program: the dependency changed back, nothing new" "$((n + 1))" "$(wholes)"
   check "whole program: ... and the old code again" 41 "$(./target/release/wpapp)"
+  # A dependency whose `crate-type` asks for more than the rlib (a
+  # staticlib, a cdylib of the same compilation) carries its Forge IR too:
+  # the executable is still a whole program.
+  mkdir -p $T/wp3/app/src $T/wp3/sdep/src $T/wp3/cdep/src
+  printf '[workspace]\nmembers = ["app", "sdep", "cdep"]\nresolver = "2"\n' > $T/wp3/Cargo.toml
+  printf '[package]\nname = "wp3app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nwpsdep = { path = "../sdep" }\nwpcdep = { path = "../cdep" }\n' > $T/wp3/app/Cargo.toml
+  printf '[package]\nname = "wpsdep"\nversion = "0.1.0"\nedition = "2021"\n[lib]\ncrate-type = ["staticlib", "rlib"]\n' > $T/wp3/sdep/Cargo.toml
+  printf '[package]\nname = "wpcdep"\nversion = "0.1.0"\nedition = "2021"\n[lib]\ncrate-type = ["cdylib", "rlib"]\n' > $T/wp3/cdep/Cargo.toml
+  echo 'fn main() { println!("{} {}", wpsdep::twice(20) + wpsdep::wpsdep_one(), wpcdep::words("a b c")); }' > $T/wp3/app/src/main.rs
+  printf '#[inline(never)] pub fn twice(x: u32) -> u32 { 2 * x }\n#[no_mangle] pub extern "C" fn wpsdep_one() -> u32 { 1 }\n' > $T/wp3/sdep/src/lib.rs
+  printf '#[inline(never)] pub fn words(s: &str) -> usize { s.split_whitespace().count() }\n#[no_mangle] pub extern "C" fn wpcdep_three() -> usize { words("x y z") }\n' > $T/wp3/cdep/src/lib.rs
+  n=$(wholes)
+  cd $T/wp3 && log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
+  check "staticlib+rlib, cdylib+rlib dependencies: built" "41 3" "$(./target/release/wp3app)"
+  check "... they carry Forge IR" 2 "$(find target/release -name 'libwp[sc]dep*.forge-lto' | sed 's/.*lib\(wp.dep\).*/\1/' | sort -u | wc -l | tr -d ' ')"
+  check "... and the executable is a whole program" "$((n + 1))" "$(wholes)"
+  check "... the staticlib and the cdylib are made" 2 "$(ls target/release/libwpsdep.a target/release/libwpcdep.dylib 2>/dev/null | wc -l | tr -d ' ')"
+  check "... the cdylib exports its C function" yes "$(nm -gU target/release/libwpcdep.dylib | grep -q wpcdep_three && echo yes)"
   cd $T/two
 fi
 
