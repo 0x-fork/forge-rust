@@ -508,6 +508,22 @@ impl<'a> Lower<'a> {
             .collect();
         self.c.loop_has_call.extend(has_call.iter().copied());
         let call_aware = std::env::var_os("FORGE_HOIST_OUTERMOST").is_none();
+        // Uses as arguments of a block call. A cheap constant that is only
+        // passed to block params stays where it is: the edge then sets the
+        // param with one `mov #imm`, where the hoisted constant costs the
+        // same one move and a register through the whole loop (the flags
+        // and counters each copy of an unrolled body passes on: a dozen
+        // callee-saved registers for the prologue to save).
+        let mut edge_uses: Vec<u32> = vec![0; f.values.len()];
+        for &b in &self.c.order {
+            if let Some(t) = f.terminator(b) {
+                f.for_each_dest(t, |bc| {
+                    for &a in f.list(bc.args) {
+                        edge_uses[f.resolve(a).index()] += 1;
+                    }
+                });
+            }
+        }
         for &b in &self.c.order {
             let Some(mut l) = li.block_loop[b.index()] else { continue };
             if call_aware && has_call[l as usize] {
@@ -529,6 +545,10 @@ impl<'a> Lower<'a> {
                 if matches!(d, InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. })
                     || Self::is_const_splat(f, d)
                 {
+                    let r = f.first_result(inst);
+                    if edge_uses[r.index()] != 0 && edge_uses[r.index()] == self.c.uses[r.index()] && self.is_cheap_const(r) {
+                        continue;
+                    }
                     self.c.hoist_to[inst.index()] = pre.0;
                     self.c.hoisted[pre.index()].push(inst);
                 }
