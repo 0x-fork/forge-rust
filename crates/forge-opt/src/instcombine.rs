@@ -460,7 +460,7 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
     // memcmp's sign carries the ordering: only expand when every use asks
     // for (in)equality.
     if !is_bcmp && !c.memcmp_eq.contains(&inst) {
-        return Act::Keep;
+        return if n <= MAX_MEMCMP_ORDER_INLINE { memcmp_order(c, a, b, n as u32, rty) } else { Act::Keep };
     }
     let n = n as u32;
     let size = [8u32, 4, 2, 1].into_iter().find(|&s| s <= n).unwrap();
@@ -485,6 +485,47 @@ fn simplify_call(c: &mut Cx, inst: Inst, callee: FuncId, args: ValueList) -> Act
     let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [acc.unwrap(), zero] }, Type::I8);
     let v = if rty == Type::I8 { ne } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty: rty, arg: ne }, rty) };
     Act::Replace(v)
+}
+
+/// `memcmp` of a constant length up to this many bytes whose sign is used
+/// (the `Ord` of a byte array: a UUID, a hash, a short key) becomes loads,
+/// byte swaps and a three-way compare.
+const MAX_MEMCMP_ORDER_INLINE: u128 = 16;
+
+/// The ordering of two runs of `n` bytes (1 to 16), without a call nor a
+/// branch: each run is read as one or two big-endian integers (the second
+/// may overlap the first: the bytes they share are equal when it decides),
+/// and the first pair that differs is compared, as `(x > y) - (x < y)`
+/// (which [`ord3`] recognizes in the tests of the result).
+fn memcmp_order(c: &mut Cx, a: Value, b: Value, n: u32, rty: Type) -> Act {
+    if !rty.is_int() || rty.bits() < 8 {
+        return Act::Keep;
+    }
+    let size = [8u32, 4, 2, 1].into_iter().find(|&s| s <= n).unwrap();
+    // One chunk, two (the second ending at `n`), or too many for this form.
+    let offs: smallvec::SmallVec<[i32; 2]> = match n {
+        _ if n == size => smallvec::smallvec![0],
+        _ if n <= 2 * size => smallvec::smallvec![0, (n - size) as i32],
+        _ => return Act::Keep,
+    };
+    let ty = Type::int(size * 8).unwrap();
+    let fl = MemFlags::default();
+    let be = |c: &mut Cx, p: Value, off: i32| {
+        let l = c.ins(InstData::Load { ty, flags: fl, addr: p, offset: off }, ty);
+        if size == 1 { l } else { c.ins(InstData::Unary { op: UnaryOp::Bswap, ty, arg: l }, ty) }
+    };
+    let (mut x, mut y) = (be(c, a, offs[0]), be(c, b, offs[0]));
+    if let Some(&off) = offs.get(1) {
+        let (x1, y1) = (be(c, a, off), be(c, b, off));
+        let ne = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8);
+        x = c.ins(InstData::Select { cond: ne, args: [x, x1] }, ty);
+        y = c.ins(InstData::Select { cond: ne, args: [y, y1] }, ty);
+    }
+    let gt = c.ins(InstData::Icmp { cc: IntCC::Ugt, args: [x, y] }, Type::I8);
+    let lt = c.ins(InstData::Icmp { cc: IntCC::Ult, args: [x, y] }, Type::I8);
+    let ext = |c: &mut Cx, v: Value| if rty == Type::I8 { v } else { c.ins(InstData::Unary { op: UnaryOp::Uext, ty: rty, arg: v }, rty) };
+    let (gt, lt) = (ext(c, gt), ext(c, lt));
+    Act::Replace(c.bin(BinaryOp::Isub, gt, lt))
 }
 
 /// `memcmp` calls (by any length) whose result is only used by `icmp eq/ne`
