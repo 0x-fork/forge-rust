@@ -295,6 +295,9 @@ pub(crate) struct Options {
     pub time: bool,
     /// Base inlining threshold at O2/O3 (`FORGE_INLINE_THRESHOLD`, tuning).
     pub inline_threshold: Option<usize>,
+    /// What a call that may unwind adds to the inlining cost of the body
+    /// it is in (`FORGE_UNWIND_CALL_COST`, tuning).
+    pub unwind_call_cost: Option<usize>,
     /// Run the vectorizers in the pipelines (default; `FORGE_VECTORIZE=0` disables).
     pub vectorize: bool,
 }
@@ -318,6 +321,7 @@ pub(crate) fn options() -> &'static Options {
             print_func: env("FORGE_PRINT_FUNC"),
             time: env("FORGE_OPT_TIME").is_some_and(|s| s != "0"),
             inline_threshold: env("FORGE_INLINE_THRESHOLD").and_then(|s| s.parse().ok()),
+            unwind_call_cost: env("FORGE_UNWIND_CALL_COST").and_then(|s| s.parse().ok()),
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
         }
     })

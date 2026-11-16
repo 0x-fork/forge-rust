@@ -29,6 +29,7 @@ inside the compiler). Debug knobs: `FORGE_DUMP_IR=1` (+ `FORGE_DUMP_FILTER`),
 `FORGE_VECTORIZE=0`, `FORGE_NO_VECTOR_SIMD=1`, `FORGE_PRINT_FUNC=<substr>`
 (limits `FORGE_PRINT_AFTER`), `FORGE_NO_CRATE_OPT=1` (optimize each CGU
 alone), `FORGE_NO_TAIL_CALLS=1`, `FORGE_INLINE_THRESHOLD=<n>`,
+`FORGE_UNWIND_CALL_COST=<n>` (see "Whole program"),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
@@ -84,10 +85,11 @@ executables of a release profile (`release`, `bench`, and the profiles that
 inherit from them) on Darwin and on Linux (aarch64 and x86_64, glibc);
 `FORGE_LTO=0`, or `lto = false` in the profile, turns it off, and
 `FORGE_LTO=1` turns it on anywhere (plain `cargo` with the plugin, a
-profile with `lto` set, other targets). Each library writes its crate module
-next to its rlib (`lib<name>.forge-lto`, text IR) between the optimizer's
-two phases: inlined into, through the early pipeline, its unreferenced
-local functions gone. The executable links all of them into its own
+profile with `lto` set, other targets). Each library (also one whose
+`crate-type` asks for a `staticlib` or a `cdylib` next to the rlib) writes
+its crate module next to its rlib (`lib<name>.forge-lto`, text IR) between
+the optimizer's two phases: inlined into, through the early pipeline, its
+unreferenced local functions gone. The executable links all of them into its own
 module, makes local every function only Rust code can reach, and
 optimizes and compiles that one module in parallel. The libraries' work is
 not redone: such a body goes straight to the late pipeline, unless a
@@ -551,6 +553,41 @@ and link 0.36 → 0.45 s; `async_rt` (tokio, futures) 618 352 → 606 736
 0.22 → 0.25 s. The step grows with the program, not with what changed:
 a large binary that is relinked often may prefer `FORGE_LTO=0`.
 
+A real application, carnet (a Notion-like app on loro, tokio, sqlx and
+gpui; its perf bench is one program of 362 crates, 68 738 functions,
+5.6 s in the backend), 2026-11-16. Two of its dependencies (`rav1d`,
+`avif-parse`) have `crate-type = ["staticlib", "rlib"]`: they wrote no
+module, and every executable above them was built per crate, without a
+word under `FORGE_LTO=auto`. With their modules, `__text` of the perf
+bench goes 13 309 232 → 12 632 304, of the app 66 → 60.2 MB, of the server
+36 → 33.1 MB, and the bench runs faster (minimum of 3 interleaved rounds
+on a loaded machine: sync of 1 000 updates 10.7 → 8.4 s, compaction 31.6 →
+27.8 ms, opening a page 25.6 → 24.8 ms). Without the traps after the calls
+that only unwind (see "Unwinding"): 12 431 344. LLVM's best build (fat
+LTO, one codegen unit) has 8 525 632, 1.65 MB of it C. What the rest is
+made of:
+- not the code of a function: the 985 Rust functions that hold as many
+  calls in both binaries are 8.8% larger with Forge (one point of it the
+  traps);
+- how much is inlined: 191 000 call instructions against 118 000 (+62%,
+  like the instructions, 2.74 M against 1.71 M) in as many functions;
+- cleanup code: 15% of `__text` (10 734 064 with `FORGE_NO_UNWIND=1`).
+
+Inlining less costs run time. `FORGE_INLINE_THRESHOLD=45` gives 10 920 688
+bytes and slower scenarios (compaction 31.6 → 41.3 ms, a design's 1 000
+remote updates 543 → 616 ms). `FORGE_UNWIND_CALL_COST=10` makes each call
+that may unwind, outside cold blocks, cost 10 more in the body the
+inliner judges as a callee: drop glue made of calls stays a call
+(`drop_glue::<LoroValue>`, 356 bytes: called at 780 places instead of
+210). That gives 11 834 992 bytes (−4.8%) for +0.1 to +0.5% instructions
+on the page, typing and design scenarios (the noise is 0.3%), and on syn
+with `panic=unwind` 974 064 → 927 344 bytes for +1.6% instructions
+(regex+serde_json: 1 077 424 → 1 057 840, as many instructions). Not a
+trade that is taken by default: the knob is off. Charging only from the
+third call of a body on keeps a fifth of the gain for half the cost;
+charging the calls of cold blocks too (11 047 728 bytes) slows carnet's
+typing by 6% and its compaction by 12% (4 rounds under load).
+
 The libraries used to write their unoptimized modules (`FORGE_LTO_RAW=1`
 still does), and the executable optimized the whole program from scratch:
 1.25 s of CPU in the backend for synbench's merged module, 1.40 s for
@@ -750,7 +787,11 @@ How it is built:
   block on the normal edge), so the allocator resolves the unwind edge with
   the state right after the call: live values are in callee-saved
   registers or spill slots, which is what the unwinder restores. The pad
-  reads the exception pointer from `x0`. Call sites go into an LSDA
+  reads the exception pointer from `x0`. A function that only panics may
+  unwind, so it is not `noreturn`; what says that nothing runs after its
+  call is the `trap 1` behind it, which takes no code after a call (nor
+  does a jump to it after an invoked one), as without unwinding. Call
+  sites go into an LSDA
   (call-site table covering the whole function, one catch-all action
   record for `catch_unwind`) in `__TEXT,__gcc_except_tab`; the compact
   unwind entry names `rust_eh_personality` and the LSDA.

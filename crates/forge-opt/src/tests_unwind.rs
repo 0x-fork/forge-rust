@@ -668,3 +668,34 @@ block6: cold
     let t = text(&m, "f");
     assert!(t.contains("__rust_alloc"), "{t}");
 }
+
+/// `FORGE_UNWIND_CALL_COST`: what it counts in a callee. The calls that may
+/// unwind, in the blocks that are not cold; nothing without unwinding.
+#[test]
+fn unwind_call_cost_counts_the_warm_calls_that_may_unwind() {
+    let src = format!(
+        r#"{PRELUDE}
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @opaque(v0)
+  call @sink(v1)
+  v2 = call @opaque(v1)
+  brif v2, block1, block2
+block1: cold
+  v3 = call @opaque(v2)
+  call @__forge_test_throw(v3)
+  trap 1
+block2:
+  return v2
+}}
+"#
+    );
+    let m = parse(&src);
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    let base = crate::inline::inline_cost(f);
+    assert_eq!(crate::inline::callee_cost(f, &m.decls, 0), base);
+    assert_eq!(crate::inline::callee_cost(f, &m.decls, 10), base + 20, "the two @opaque calls of block0: not @sink, not the cold block");
+    let mut abort = m.decls.clone();
+    abort.unwind = false;
+    assert_eq!(crate::inline::callee_cost(f, &abort, 10), base);
+}

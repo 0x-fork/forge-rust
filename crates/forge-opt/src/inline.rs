@@ -39,6 +39,43 @@ pub fn inline_cost(f: &Function) -> usize {
     f.layout_insts().map(|(_, i)| inst_cost(f, i)).sum()
 }
 
+/// `FORGE_UNWIND_CALL_COST=<n>` (tuning, off by default): what a call that
+/// may unwind adds to the cost of the body it is in when that body is
+/// judged as a callee. Each copy of such a call is one more place the
+/// caller's cleanups are reached from: its ranges in the call-site table,
+/// its unwind edge, and whatever the copy keeps alive for the landing pad.
+/// With 10, the drop glue that frees field after field stays a call
+/// instead of being copied into every user. Not the calls of cold blocks
+/// (a panic, the cleanup code): a small function with three bounds checks
+/// is still the hot helper it was. Nothing without `panic=unwind`.
+/// Measured in the README ("Whole program"): code size against
+/// instructions, a trade that is not taken by default.
+fn unwind_call_cost() -> usize {
+    crate::options().unwind_call_cost.unwrap_or(0)
+}
+
+/// The calls of block `b` that [`unwind_call_cost`] is about.
+fn unwind_calls(f: &Function, b: Block, decls: &ModuleDecls) -> usize {
+    if !decls.unwind || is_cold_block(f, b, decls) {
+        return 0;
+    }
+    f.block_insts(b)
+        .iter()
+        .filter(|&&i| match *f.inst(i) {
+            InstData::Call { callee, .. } => decls.may_unwind(callee),
+            InstData::CallIndirect { .. } => true,
+            _ => false,
+        })
+        .count()
+}
+
+/// [`inline_cost`] of a body as a callee: with `per_call` for each of its
+/// [`unwind_calls`].
+pub(crate) fn callee_cost(f: &Function, decls: &ModuleDecls, per_call: usize) -> usize {
+    let calls: usize = if per_call == 0 { 0 } else { f.layout.iter().map(|&b| unwind_calls(f, b, decls)).sum() };
+    inline_cost(f) + calls * per_call
+}
+
 fn inst_cost(f: &Function, i: Inst) -> usize {
     match f.inst(i) {
         // (An `invoke` falls through to its normal edge.)
@@ -50,12 +87,12 @@ fn inst_cost(f: &Function, i: Inst) -> usize {
     }
 }
 
-/// [`inline_cost`] of the part of `f` that is reached when its params
+/// [`callee_cost`] of the part of `f` that is reached when its params
 /// `consts` (`(index, value)`) have these values: a `brif` or `switch` on
 /// such a param (or on its compare with a constant) has one successor.
 /// serde_json's `skip_to_escape(validate)` holds a `memchr2` and a
 /// word-at-a-time scan; every caller picks one with a constant.
-fn pruned_cost(f: &Function, consts: &[(usize, u128)]) -> usize {
+fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls) -> usize {
     let Some(entry) = f.entry_block() else { return usize::MAX };
     let params = f.block_params(entry);
     let known = |v: Value| -> Option<u128> {
@@ -79,8 +116,12 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)]) -> usize {
     let mut stack = vec![entry];
     seen[entry.index()] = true;
     let mut cost = 0;
+    let per_call = unwind_call_cost();
     while let Some(b) = stack.pop() {
         cost += f.block_insts(b).iter().map(|&i| inst_cost(f, i)).sum::<usize>();
+        if per_call != 0 {
+            cost += per_call * unwind_calls(f, b, decls);
+        }
         let Some(t) = f.terminator(b) else { continue };
         let only = match *f.inst(t) {
             InstData::Brif { cond, then_dest, else_dest } => cond_val(cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block }),
@@ -168,7 +209,7 @@ struct Partial {
 /// again in the out-of-line call) and ends in a branch one side of which
 /// dominates most of the function (`<char as Pattern>::is_contained_in`:
 /// `if c < 128 { memchr } else { two-way search }`).
-fn partial_plan(f: &Function, cost: usize) -> Option<Partial> {
+fn partial_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Partial> {
     let entry = f.entry_block()?;
     let insts = f.block_insts(entry);
     let (&term, body) = insts.split_last()?;
@@ -181,6 +222,7 @@ fn partial_plan(f: &Function, cost: usize) -> Option<Partial> {
     }
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
+    let per_call = unwind_call_cost();
     let mut best: Option<Partial> = None;
     for s in [then_dest.block, else_dest.block] {
         if s == entry || cfg.preds(s) != [entry] {
@@ -197,6 +239,9 @@ fn partial_plan(f: &Function, cost: usize) -> Option<Partial> {
                     InstData::Call { args, .. } => 2 + f.list(*args).len() / 2,
                     _ => 1,
                 };
+            }
+            if per_call != 0 {
+                rcost += per_call * unwind_calls(f, x, decls);
             }
             stack.extend(dt.children[x.index()].iter().copied());
         }
@@ -530,8 +575,8 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
                 eprintln!("fnattr {} no_write={} nocapture={:b} readonly={:b} hidden={}", body.name, s.no_write, s.nocapture, s.readonly, unordered.contains(fid.index()));
             }
         }
-        let cost = inline_cost(&body);
-        let partial = if level >= OptLevel::O2 { partial_plan(&body, cost) } else { None };
+        let cost = callee_cost(&body, decls, unwind_call_cost());
+        let partial = if level >= OptLevel::O2 { partial_plan(&body, cost, decls) } else { None };
         let allocs = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_alloc")));
         let _ = done[fid.index()].set(Done { body, cost, allocs, partial });
     };
@@ -1042,7 +1087,7 @@ fn should_inline(
     }
     // What the constant arguments leave of the body.
     if !consts.is_empty() && level >= OptLevel::O2 && cd.cost <= PRUNED_MAX * threshold {
-        let pc = pruned_cost(&cd.body, consts);
+        let pc = pruned_cost(&cd.body, consts, decls);
         if pc <= threshold && (!pruned_only || pc < cd.cost) {
             return Some((pc, false));
         }
