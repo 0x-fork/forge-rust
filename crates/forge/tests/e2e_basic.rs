@@ -153,3 +153,49 @@ int main() {
         assert!(dis.contains("ldp\tw") && dis.contains("stp\tw"), "32-bit accesses should pair:\n{dis}");
     }
 }
+
+/// A narrow block param that only receives zero-extended values (constants
+/// here: a drop flag) is tested without masking it first.
+#[test]
+fn flag_params_are_tested_without_a_mask() {
+    require_cc!();
+    let ir = r#"
+decl @c_side(i64) -> i64 import
+func @flags(i64, i64) -> i64 export {
+block0(a: i64, n: i64):
+  z = iconst.i64 0
+  c = icmp eq a, z
+  brif c, block1, block2
+block1:
+  k1 = iconst.i8 0
+  jump block3(k1)
+block2:
+  k2 = iconst.i8 -1
+  jump block3(k2)
+block3(f: i8):
+  r = call @c_side(n)
+  brif f, block4, block5
+block4:
+  h = iconst.i64 100
+  s = iadd r, h
+  return s
+block5:
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t flags(int64_t, int64_t);
+int64_t c_side(int64_t x) { return x * 3; }
+int main(void) { printf("%lld %lld\n", flags(0, 5), flags(7, 5)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("flags", ir, c, opt), "15 115\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if dis.contains("x29") {
+        assert!(!dis.contains("tst\t"), "the flag needs no mask:\n{dis}");
+        assert!(dis.contains("cbz\tw") || dis.contains("cbnz\tw"), "one branch on the flag:\n{dis}");
+    }
+}

@@ -43,6 +43,9 @@ pub struct LowerCtx {
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
     alias: Vec<u32>,
+    /// Block params known to be zero-extended (see `find_zext_params`).
+    zext_param: Vec<bool>,
+    zext_edges: Vec<(Value, Value)>,
     // per inst
     fused: Vec<bool>,
     inst_block: Vec<u32>,
@@ -329,6 +332,8 @@ impl<'a> Lower<'a> {
         }
 
         self.plan_constant_hoisting();
+
+        self.find_zext_params();
 
         // A zero-extension of a value whose register already holds it
         // zero-extended is that register (no copy for the allocator to
@@ -760,6 +765,68 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Marks the 8- and 16-bit block params that only receive values
+    /// zero-extended in the low 32 bits of their registers (the moves into
+    /// a param copy whole registers): a drop flag, a `bool` merged from
+    /// constants, compare results and other such params. Testing one is
+    /// then `cbz w` instead of `tst w, #0xff; b.eq`. Not the params of the
+    /// entry block (see `known_zext32`) nor of a block an `invoke` leads
+    /// to. Greatest fixpoint: a flag carried around a loop counts.
+    fn find_zext_params(&mut self) {
+        let f = self.f;
+        self.c.zext_param.clear();
+        self.c.zext_param.resize(f.values.len(), false);
+        self.c.zext_edges.clear();
+        let entry = f.entry_block();
+        let mut any = false;
+        for k in 0..self.c.order.len() {
+            let b = self.c.order[k];
+            if Some(b) == entry {
+                continue;
+            }
+            for &p in f.block_params(b) {
+                let ty = f.value_type(p);
+                if ty.is_int() && ty.bits() < 32 {
+                    self.c.zext_param[p.index()] = true;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        // (param, incoming value) of every edge into a candidate.
+        for k in 0..self.c.order.len() {
+            let Some(t) = f.terminator(self.c.order[k]) else { continue };
+            let invoke = matches!(f.inst(t), InstData::Invoke { .. });
+            let c = &mut *self.c;
+            f.for_each_dest(t, |bc| {
+                let args = f.list(bc.args);
+                for (k, &p) in f.block_params(bc.block).iter().enumerate() {
+                    if c.zext_param[p.index()] {
+                        match args.get(k) {
+                            Some(&a) if !invoke => c.zext_edges.push((p, f.resolve(a))),
+                            _ => c.zext_param[p.index()] = false,
+                        }
+                    }
+                }
+            });
+        }
+        loop {
+            let mut changed = false;
+            for k in 0..self.c.zext_edges.len() {
+                let (p, a) = self.c.zext_edges[k];
+                if self.c.zext_param[p.index()] && !self.known_zext32(a) {
+                    self.c.zext_param[p.index()] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     /// The low 32 bits of `v`'s register hold `v` zero-extended (the upper
     /// 32 may not): also a narrow value the calling convention extends, the
     /// single result of a call or a parameter marked `zext` (Rust's `bool`),
@@ -775,6 +842,9 @@ impl<'a> Lower<'a> {
         }
         let f = self.f;
         let v = f.resolve(v);
+        if self.c.zext_param.get(v.index()).copied().unwrap_or(false) {
+            return true;
+        }
         let sig_ext = |sig: &forge_ir::Signature| sig.returns.len() == 1 && sig.returns[0].ext == ArgExt::Zext;
         match f.value_def(v) {
             ValueDef::Result(i, 0) => match *f.inst(i) {
