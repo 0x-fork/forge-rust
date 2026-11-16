@@ -560,10 +560,13 @@ gpui; its perf bench is one program of 362 crates, 68 738 functions,
 module, and every executable above them was built per crate, without a
 word under `FORGE_LTO=auto`. With their modules, `__text` of the perf
 bench goes 13 309 232 → 12 632 304, of the app 66 → 60.2 MB, of the server
-36 → 33.1 MB, and the bench runs faster (minimum of 3 interleaved rounds
-on a loaded machine: sync of 1 000 updates 10.7 → 8.4 s, compaction 31.6 →
-27.8 ms, opening a page 25.6 → 24.8 ms). Without the traps after the calls
-that only unwind (see "Unwinding"): 12 431 344. LLVM's best build (fat
+36 → 33.1 MB. Without the traps after the calls that only unwind (see
+"Unwinding"): 12 431 344. Run time moves little (minimum of 5 interleaved
+rounds, machine under a load of 35 to 125, both changes: opening a page
+26.4 → 25.3 ms, typing 3.58 → 3.46 µs per key, compaction 30.2 → 29.9 ms,
+sync of 1 000 updates 8.10 → 8.08 s, the design scenarios within 2%
+either way; a first run of 3 rounds had shown sync 10.7 → 8.4 s, which
+this one does not confirm). LLVM's best build (fat
 LTO, one codegen unit) has 8 525 632, 1.65 MB of it C. What the rest is
 made of:
 - not the code of a function: the 985 Rust functions that hold as many
