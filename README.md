@@ -524,6 +524,67 @@ code 16% but costs 4% more instructions. The sort benchmarks would also
 benefit from `noalias` on `&mut` arguments (stores into a scratch buffer
 currently block hoisting loads from the slice).
 
+### A real application: carnet's design engine
+
+carnet (a Notion-like app: loro CRDT, tokio, sqlite, a design engine) has
+a perf bench of seven scenarios. Its worst one against cargo's best build
+(fat LTO, one codegen unit, `-Ctarget-cpu=native`) was "import 1,000 remote
+updates into a 10,000-node design", 45% slower. Each update rebuilds a
+`HashMap<Option<NodeId>, Vec<&Node>>` of the children (SipHash of an enum
+and a UUID) and sorts every list with
+`sort_by(|a, b| a.z.total_cmp(&b.z).then(a.id.cmp(&b.id)))`. Six things
+were wrong, none of them specific to carnet; instructions retired by a
+driver that builds the design and imports the updates twice:
+
+| change | instructions |
+|---|---:|
+| before | 58.9 G |
+| `memcmp` of up to 16 constant bytes whose sign is used (`[u8; 16]: Ord`) is loads, byte swaps and a three-way compare, not a call per comparison | 49.7 G |
+| unrolling sees a loop bound that is arithmetic on constants not folded yet: the inlined `Hasher::write` of 8 or 16 bytes loses its loop and the stack slot the key went through | 48.1 G |
+| the direct calls the early pipeline makes out of indirect ones are inlined once every body is final: hashbrown's `find_inner(.., eq: &mut dyn FnMut(usize) -> bool)` called the key comparison out of line for every candidate bucket (54 such closures left in the driver, 3 with LLVM; its `__text` −0.65%) | 46.5 G |
+| `f64::to_bits` of a loaded field (both sides of `total_cmp`) is one load into a general register, not a load and an `fmov` | 45.6 G |
+| `[MaybeUninit::uninit(); N]` writes nothing (every stable sort of more than 20 elements began with a 4 KB `memset` of its stack scratch) | 45.3 G |
+| the copy of a stack slot nothing writes is removed (the same scratch, moved into the struct that holds it: a 4 KB `memcpy` per sort) | 44.5 G |
+| cargo's best build | 42.3 G |
+
+The map and the sorts alone, as a 30-line program (10,000 nodes, 300
+times, minimum of 9 interleaved runs): 1 137 M → 921 M instructions and
+203 M → 166 M cycles, against 923 M and 188 M for
+`rustc -Copt-level=3 -Ctarget-cpu=native -Ccodegen-units=1`.
+
+The bench itself, minimum of 7 interleaved rounds (2026-11-16, load
+falling from 90 to 10; cargo's best, Forge before, Forge after):
+
+| scenario | cargo best | before | after | after / best |
+|---|---:|---:|---:|---:|
+| open a 5,000-block page | 23.38 ms | 25.27 | 23.91 | 1.02× |
+| typing in a 10,000-char block (per key) | 3.42 µs | 3.58 | 3.54 | 1.04× |
+| sync 1,000 updates between two devices | 6 569 ms | 7 756 | 7 679 | 1.17× |
+| compaction of 1,000 updates | 25.87 ms | 28.21 | 27.49 | 1.06× |
+| open a 10,000-node design | 57.94 ms | 60.81 | 60.93 | 1.05× |
+| import 1,000 remote updates into a design | 320.2 ms | 465.4 | **333.1** | **1.04×** (was 1.45×) |
+| local edit of one design node (per op) | 14.12 µs | 15.33 | 15.42 | 1.09× |
+
+The bench executable's `__text`: 13 309 232 → 13 250 096 bytes (cargo's
+best: 8 525 632). It does not get the whole-program step: `FORGE_LTO=1`
+says ``crate `rav1d` has no Forge IR``. synbench and realworld: same
+instructions and cycles within noise (the same synbench binary measured
+twice in one interleaved run: 2 920.8 M and 2 930.1 M cycles; after:
+2 916.5 M), `__text` 820 272 → 820 208 and 974 448 → 973 936, same compile
+time (instructions retired by every rustc of the build: 37.3–37.5 G and
+91.1–91.6 G before and after).
+
+What is left of the local edit (a loro commit and the export of its
+update) is spread over serde_columnar, postcard and loro's block encoder
+with no function standing out; the design's opening is at parity in the
+profile (the same samples under `materialize_with_index`). Tried and
+dropped: an `instcombine` in front of `licm` instead of the unroll change
+(synbench +1.1% instructions); inlining those late calls up to the O2
+threshold of 45 instead of 30 (syn's `__text` +0.6%, compile time +0.9%,
+no cycle); the whole early pipeline after them instead of
+`cfg_simplify sroa instcombine cse dce` (0.5% fewer instructions on the
+driver; on one thread, its cold build took a fifth more wall time).
+
 ### Whole program (the default of `forge build --release`)
 
 Cold `forge build --release` with an empty store, 2026-11-15, minimum of 9
