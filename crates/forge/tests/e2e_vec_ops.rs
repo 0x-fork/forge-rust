@@ -842,3 +842,73 @@ int main(void) {
         assert!(out.trim_end().ends_with("bad 0"), "{tag}:\n{out}");
     }
 }
+
+/// A shift whose amounts are a constant `splat` of another shape shifts
+/// every lane by its own amount: `splat.i32x4 0x80003` read as i16 lanes
+/// is 3, 8, 3, 8, ..., not one constant (progen seed 9900604 on x86_64 at
+/// O0: the shift-by-constant form took the scalar of the splat for the
+/// amount of every lane). A splat that repeats at the lane width of the
+/// shift (`splat.i32x4 0x50005`) is still one amount.
+#[test]
+fn shift_by_a_splat_of_another_shape() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut names = Vec::new();
+    for (op, shape, sshape, sty, k) in [
+        ("vishl", "i16x8", "i32x4", "i32", 0x0008_0003u64),
+        ("vushr", "i16x8", "i32x4", "i32", 0x0008_0003),
+        ("vsshr", "i16x8", "i32x4", "i32", 0x0008_0003),
+        ("vishl", "i16x8", "i32x4", "i32", 0x0005_0005),
+        ("vushr", "i16x8", "i64x2", "i64", 0x0001_0002_0003_0004),
+        ("vishl", "i32x4", "i64x2", "i64", 0x0000_0009_0000_0001),
+        ("vsshr", "i32x4", "i64x2", "i64", 0x0000_0009_0000_0001),
+        ("vushr", "i32x4", "i16x8", "i16", 0x0003),
+        ("vishl", "i64x2", "i32x4", "i32", 0x0000_0007),
+        ("vushr", "i64x2", "i8x16", "i8", 0x01),
+        ("vishl", "i8x16", "i16x8", "i16", 0x0301),
+    ] {
+        let n = format!("sh{}", names.len());
+        ir += &format!(
+            "func @{n}(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = splat.i64x2 v0
+  v2 = iconst.{sty} {k}
+  v3 = splat.{sshape} v2
+  v4 = {op}.{shape} v1, v3
+  v5 = extractlane.i64x2 v4, 1
+  return v5
+}}
+"
+        );
+        names.push(n);
+    }
+    let args = [0x0001_0001_0001_0001u64, 0x8000_8000_8000_8000, 0xf1d8_61d3_f1d8_61d3, 0x0123_4567_89ab_cdef];
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\n");
+    for n in &names {
+        c += &format!("uint64_t {n}(uint64_t);\n");
+    }
+    c += &format!("static volatile uint64_t tab[] = {{{}}};\n", args.map(|x| format!("{x}ull")).join(", "));
+    c += "int main(void) {\n";
+    for n in &names {
+        c += &format!("  for (int i = 0; i < 4; i++) printf(\"{n} %d %llx\\n\", i, (unsigned long long){n}(tab[i]));\n");
+    }
+    c += "  return 0;\n}\n";
+    let m = parse::parse_module(&ir).unwrap();
+    for (lvl, opt) in [("0", forge::OptLevel::O0), ("2", forge::OptLevel::O2)] {
+        let out = common::run_opt(&format!("splatshift{lvl}"), &ir, &c, opt);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), names.len() * args.len());
+        // i16 lanes shifted left, right and right (signed) by 3, 8, 3, 8.
+        assert_eq!(lines[0], "sh0 0 100000801000008");
+        assert_eq!(lines[5], "sh1 1 80100000801000");
+        assert_eq!(lines[9], "sh2 1 ff80f000ff80f000");
+        assert_eq!(lines[2], "sh0 2 d8000e98d8000e98");
+        for line in lines {
+            let p: Vec<&str> = line.split(' ').collect();
+            let a = args[p[1].parse::<usize>().unwrap()];
+            let fid = m.decls.func_by_name(p[0]).unwrap();
+            let want = run_outcome(&m, fid, &[Val::u64(a)], 100_000).result.unwrap()[0].as_u64();
+            assert_eq!(u64::from_str_radix(p[2], 16).unwrap(), want, "O{lvl} {} of {a:x}", p[0]);
+        }
+    }
+}

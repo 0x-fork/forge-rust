@@ -216,18 +216,20 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The constant every lane of `v` holds, if it is a constant splat.
+    /// The constant every lane of `v` holds when read as `shape`, if it is
+    /// a constant splat there. A `splat` of another shape is one only if
+    /// its lanes repeat at the width of `shape` too (`splat.i32x4
+    /// 0x80003` is not a splat of i16 lanes).
     fn splat_const(&self, v: Value, shape: VecShape) -> Option<u64> {
-        match *self.f.value_inst_data(self.f.resolve(v))? {
-            InstData::Splat { arg, .. } => self.iconst(arg),
-            InstData::Vconst { bits } => {
-                let lb = shape.lane_bits();
-                let mask = shape.lane_ty().mask();
-                let lane = |i: u32| (bits[(i * lb / 64) as usize] >> (i * lb % 64)) & mask;
-                (1..shape.lanes()).all(|i| lane(i) == lane(0)).then(|| lane(0))
-            }
-            _ => None,
-        }
+        let bits = match *self.f.value_inst_data(self.f.resolve(v))? {
+            InstData::Splat { shape: s, arg } => Self::lane_splat(s, self.iconst(arg)?),
+            InstData::Vconst { bits } => bits,
+            _ => return None,
+        };
+        let lb = shape.lane_bits();
+        let mask = shape.lane_ty().mask();
+        let lane = |i: u32| (bits[(i * lb / 64) as usize] >> (i * lb % 64)) & mask;
+        (1..shape.lanes()).all(|i| lane(i) == lane(0)).then(|| lane(0))
     }
 
     fn splat(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
