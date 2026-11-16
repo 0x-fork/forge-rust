@@ -711,8 +711,8 @@ impl<'m> Interpreter<'m> {
 pub struct Outcome {
     pub result: Result<Vec<Val>, Trap>,
     pub log: Vec<LogEntry>,
-    /// Final contents of all writable data objects.
-    pub data: Vec<Vec<u8>>,
+    /// Final contents of all writable data objects, by name.
+    pub data: Vec<(String, Vec<u8>)>,
     pub heap: Vec<u8>,
 }
 
@@ -727,7 +727,7 @@ pub fn run_outcome(m: &Module, func: FuncId, args: &[Val], step_limit: u64) -> O
         .iter()
         .enumerate()
         .filter(|(_, d)| matches!(d.kind, DataKind::Writable | DataKind::Zeroed | DataKind::ThreadLocal))
-        .map(|(i, _)| it.data_bytes(DataId::new(i)).to_vec())
+        .map(|(i, d)| (d.name.clone(), it.data_bytes(DataId::new(i)).to_vec()))
         .collect();
     Outcome { result, log: it.log, data, heap: it.mem.heap }
 }
@@ -754,8 +754,13 @@ pub fn check_refines(orig: &Outcome, new: &Outcome) -> Result<(), String> {
             new.log.len()
         ));
     }
+    // The objects the transformed program still has (an optimizer removes
+    // the local ones nothing reaches any more), by name.
     if orig.data != new.data {
-        return Err("final data memory differs".into());
+        let before: std::collections::HashMap<&str, &[u8]> = orig.data.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        if new.data.iter().any(|(n, b)| before.get(n.as_str()) != Some(&b.as_slice())) {
+            return Err("final data memory differs".into());
+        }
     }
     if orig.heap != new.heap {
         return Err("final heap differs".into());

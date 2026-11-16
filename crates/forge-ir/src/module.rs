@@ -503,6 +503,50 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
     out
 }
 
+/// Removes the data objects of `dead` from the module and renumbers the
+/// others. Nothing that stays may reference them: no body in its layout,
+/// no relocation of a data object that is kept.
+pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
+    let n = m.decls.datas.len();
+    let mut dmap: Vec<DataId> = Vec::with_capacity(n);
+    let mut next = 0;
+    for i in 0..n {
+        // (An instruction outside the layouts may still name a removed
+        // object: it gets a number that exists.)
+        dmap.push(DataId::new(next));
+        if !dead.contains(i) {
+            next += 1;
+        }
+    }
+    if next == n {
+        return 0;
+    }
+    let old = std::mem::take(&mut m.decls.datas);
+    m.decls.data_names.clear();
+    for (i, mut d) in old.into_iter().enumerate() {
+        if dead.contains(i) {
+            continue;
+        }
+        for r in d.relocs.iter_mut() {
+            if let Symbol::Data(t) = r.target {
+                r.target = Symbol::Data(dmap[t.index()]);
+            }
+        }
+        m.decls.push_data(d);
+    }
+    let last = next.saturating_sub(1);
+    for body in m.bodies.iter_mut().flatten() {
+        for inst in body.insts.iter_mut() {
+            match inst {
+                crate::InstData::SymbolAddr { sym: Symbol::Data(d), .. } => *d = DataId::new(dmap[d.index()].index().min(last)),
+                crate::InstData::TlsAddr { data } => *data = DataId::new(dmap[data.index()].index().min(last)),
+                _ => {}
+            }
+        }
+    }
+    n - next
+}
+
 /// True for the anonymous constants of the frontend (`__forge_alloc.N`,
 /// possibly renamed `.mK` by [`merge_modules`]): promoted constants, string
 /// literals, vtables. Their address identifies nothing, so two with the same

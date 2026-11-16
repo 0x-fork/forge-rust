@@ -421,8 +421,6 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
     let mut succ: Vec<Vec<FuncId>> = vec![Vec::new(); nf];
     let mut call_sites = vec![0u32; nf];
     let mut addr_taken = BitSet::new(nf);
-    // References to each function, as `unreferenced_functions` counts them.
-    let mut refs = vec![0u32; nf];
     for id in 0..nf {
         match m.bodies[id].as_mut() {
             Some(f) => devirtualize(f, &m.decls),
@@ -433,14 +431,12 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
             match f.inst(i) {
                 InstData::Call { callee, .. } => {
                     call_sites[callee.index()] += 1;
-                    refs[callee.index()] += 1;
                     if m.bodies[callee.index()].is_some() && !succ[id].contains(callee) {
                         succ[id].push(*callee);
                     }
                 }
                 InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
                     addr_taken.insert(g.index());
-                    refs[g.index()] += 1;
                 }
                 _ => {}
             }
@@ -450,18 +446,26 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
         for r in &d.relocs {
             if let Symbol::Func(g) = r.target {
                 addr_taken.insert(g.index());
-                refs[g.index()] += 1;
             }
         }
     }
-    // The functions nothing references any more (in a whole program, most
+    // The functions nothing reaches any more (in a whole program, most
     // of what the libraries define for other programs) are not optimized:
     // `remove_dead_functions` drops them after the first phase whatever
     // they have become. `FORGE_OPT_DEAD_FUNCTIONS=1` optimizes them as
     // before; outside a whole program they still count in the call graph
     // (the number of call sites of a callee decides how it is inlined), so
     // the other functions come out the same either way.
-    let unreferenced = if std::env::var_os("FORGE_OPT_DEAD_FUNCTIONS").is_some() { BitSet::new(nf) } else { unreferenced_given(m, refs) };
+    let unreferenced = if std::env::var_os("FORGE_OPT_DEAD_FUNCTIONS").is_some() {
+        BitSet::new(nf)
+    } else {
+        // The data only they name goes now (the vtables of types the
+        // program does not use, whose methods are unreached too); their
+        // bodies once the call graph is settled, below.
+        let (dead_f, dead_d) = unreached(m);
+        forge_ir::remove_datas(m, &dead_d);
+        dead_f
+    };
     // In a whole program, their calls do not count either: a function
     // whose other callers are all among them has one call site, moves
     // into its caller and disappears (realworld's merged module: `__text`
@@ -1941,66 +1945,111 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
     }
 }
 
-/// The functions a body references (one entry per reference).
-fn refs_of(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
-    f.layout_insts().filter_map(|(_, i)| match f.inst(i) {
-        InstData::Call { callee, .. } => Some(*callee),
-        InstData::SymbolAddr { sym: Symbol::Func(g), .. } => Some(*g),
-        _ => None,
-    })
+/// What the module's roots reach: the functions and the data objects.
+/// The roots are everything another object can name (functions and data
+/// that are not local), and the personality routine. A body reaches the
+/// functions it calls or takes the address of and the data it names; a
+/// data object reaches the targets of its relocations.
+///
+/// References are not counted: a local vtable that only unreached code
+/// names keeps none of its methods, and neither do the members of an
+/// unreached recursive family keep each other.
+fn reachable(m: &Module) -> (BitSet, BitSet) {
+    let nf = m.decls.funcs.len();
+    let nd = m.decls.datas.len();
+    let mut live_f = BitSet::new(nf);
+    let mut live_d = BitSet::new(nd);
+    let mut work_f: Vec<usize> = Vec::new();
+    let mut work_d: Vec<usize> = Vec::new();
+    for (i, d) in m.decls.funcs.iter().enumerate() {
+        if d.linkage != Linkage::Local {
+            live_f.insert(i);
+            work_f.push(i);
+        }
+    }
+    if let Some(p) = m.decls.personality {
+        if live_f.insert(p.index()) {
+            work_f.push(p.index());
+        }
+    }
+    for (i, d) in m.decls.datas.iter().enumerate() {
+        if d.linkage != Linkage::Local {
+            live_d.insert(i);
+            work_d.push(i);
+        }
+    }
+    loop {
+        if let Some(i) = work_f.pop() {
+            let Some(f) = m.bodies.get(i).and_then(|b| b.as_ref()) else { continue };
+            for (_, inst) in f.layout_insts() {
+                match f.inst(inst) {
+                    InstData::Call { callee: g, .. } | InstData::SymbolAddr { sym: Symbol::Func(g), .. } => {
+                        if live_f.insert(g.index()) {
+                            work_f.push(g.index());
+                        }
+                    }
+                    InstData::SymbolAddr { sym: Symbol::Data(d), .. } | InstData::TlsAddr { data: d } => {
+                        if live_d.insert(d.index()) {
+                            work_d.push(d.index());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(i) = work_d.pop() {
+            for r in &m.decls.datas[i].relocs {
+                match r.target {
+                    Symbol::Func(g) => {
+                        if live_f.insert(g.index()) {
+                            work_f.push(g.index());
+                        }
+                    }
+                    Symbol::Data(d) => {
+                        if live_d.insert(d.index()) {
+                            work_d.push(d.index());
+                        }
+                    }
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    (live_f, live_d)
 }
 
-/// The local functions that are not referenced: by no body and no data,
-/// or only by bodies that are themselves in the set.
+/// The local functions with a body, and the local data objects, that the
+/// module's roots do not reach (see [`reachable`]).
 ///
 /// Optimizing the module keeps them so: a body only gains references by
-/// inlining a function it references, and those are that function's own.
-/// So a member is still referenced only by members, and by none that a
-/// member did not already (indirectly) lead to: [`remove_dead_functions`]
-/// removes the whole set later, whatever the bodies have become.
-fn unreferenced_functions(m: &Module) -> BitSet {
-    let mut refs = vec![0u32; m.decls.funcs.len()];
-    for b in m.bodies.iter().flatten() {
-        for g in refs_of(b) {
-            refs[g.index()] += 1;
+/// inlining a function it references, and those are that function's own;
+/// a constant read out of a data object is one of its relocations. So
+/// what a member is referenced by stays unreached:
+/// [`remove_dead_functions`] removes the whole set later, whatever the
+/// bodies have become.
+fn unreached(m: &Module) -> (BitSet, BitSet) {
+    let (live_f, live_d) = reachable(m);
+    let mut dead_f = BitSet::new(m.decls.funcs.len());
+    for i in 0..m.decls.funcs.len() {
+        if !live_f.contains(i) && m.bodies.get(i).is_some_and(|b| b.is_some()) {
+            dead_f.insert(i);
         }
     }
-    for d in &m.decls.datas {
-        for r in &d.relocs {
-            if let Symbol::Func(g) = r.target {
-                refs[g.index()] += 1;
-            }
+    let mut dead_d = BitSet::new(m.decls.datas.len());
+    for i in 0..m.decls.datas.len() {
+        if !live_d.contains(i) {
+            dead_d.insert(i);
         }
     }
-    unreferenced_given(m, refs)
+    (dead_f, dead_d)
 }
 
-/// [`unreferenced_functions`], given the number of references to each
-/// function (from the bodies and from the data).
-fn unreferenced_given(m: &Module, mut refs: Vec<u32>) -> BitSet {
-    let nf = m.decls.funcs.len();
-    let removable = |i: usize| m.decls.funcs[i].linkage == Linkage::Local && m.bodies.get(i).is_some_and(|b| b.is_some());
-    let mut dead = BitSet::new(nf);
-    let mut work: Vec<usize> = (0..nf).filter(|&i| refs[i] == 0 && removable(i)).collect();
-    while let Some(i) = work.pop() {
-        if dead.contains(i) {
-            continue;
-        }
-        dead.insert(i);
-        for g in refs_of(m.bodies[i].as_ref().unwrap()) {
-            refs[g.index()] -= 1;
-            if refs[g.index()] == 0 && removable(g.index()) {
-                work.push(g.index());
-            }
-        }
-    }
-    dead
-}
-
-/// Removes the bodies of local functions that are no longer referenced.
+/// Removes the bodies of the local functions, and the local data objects,
+/// that nothing reaches any more.
 pub fn remove_dead_functions(m: &mut Module) {
-    let dead = unreferenced_functions(m);
-    free_later((0..m.bodies.len()).filter(|&i| dead.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
+    let (dead_f, dead_d) = unreached(m);
+    free_later((0..m.bodies.len()).filter(|&i| dead_f.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
+    forge_ir::remove_datas(m, &dead_d);
 }
 
 /// Drops `bodies`; many of them on another thread (freeing the thousands
