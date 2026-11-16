@@ -278,7 +278,16 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     let mut vecs: SmallVec<[i64; 2]> = SmallVec::new();
                     let mut add_cuts = |v: Value| {
                         if let Some((s, o)) = an.derived(f, v) {
-                            for acc in &an.slots[s.index()].accesses {
+                            // A slot that stays in memory here (not
+                            // promotable, or this copy is in its escaped
+                            // region) has no fields to cut along: the copy
+                            // of a buffer filled byte by byte would move
+                            // as that many byte loads.
+                            let su = &an.slots[s.index()];
+                            if su.bad || !su.memops.iter().any(|&(m, _)| m == i) {
+                                return;
+                            }
+                            for acc in &su.accesses {
                                 if acc.ty == Type::V128 && kind != MemOpKind::Set {
                                     vecs.push(acc.off - o);
                                 }
