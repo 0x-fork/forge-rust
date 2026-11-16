@@ -2979,6 +2979,35 @@ block0(v0: i64, v1: i64):
     assert_eq!(count(&t, "memcpy"), 2, "{t}");
 }
 
+#[test]
+fn threading_folds_the_constants_it_passes() {
+    // The compare of a param with a constant moves to the incoming edges
+    // (`sink_ord_compares`), which pass constants here: no `instcombine`
+    // runs after the last `jump_thread` of the pipeline to fold them.
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = iconst.i64 0
+  v3 = icmp eq v0, v2
+  brif v3, block1(v1), block2
+block2:
+  v4 = iconst.i64 9
+  jump block1(v4)
+block1(v5: i64):
+  v6 = iconst.i64 9
+  v7 = icmp eq v5, v6
+  v8 = uext.i64 v7
+  v9 = iadd v8, v0
+  return v9
+}
+"#;
+    let m = passes(src, &["jump_thread"]);
+    check_runs(src, &m, &[("f", vec![Val::i64(0)]), ("f", vec![Val::i64(7)])]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "icmp"), 1, "{t}");
+}
+
 const DEAD_WALK: &str = r#"
 func @f(i64, i64, i64) -> i64 export {
 block0(v0: i64, v1: i64, v2: i64):

@@ -39,7 +39,51 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         }
         merge_range_checks(f);
     }
+    if a | b | c | d | e {
+        fold_constants(f);
+    }
     a | b | c | d | e
+}
+
+/// Folds the operations whose operands are all constants. A block that
+/// threading duplicates for one way in, or leaves with one, has the
+/// constants of that edge for params (the counter of each copy of an
+/// unrolled loop body), and no
+/// `instcombine` runs after the last `jump_thread`: `i == 9` with `i = 3`
+/// would otherwise be computed at run time, from constants kept in
+/// registers.
+fn fold_constants(f: &mut Function) -> bool {
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        for k in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            let get = |f: &Function, v: Value| const_of(f, f.resolve(v));
+            let folded = match *f.inst(i) {
+                InstData::Unary { op, ty, arg } => get(f, arg).and_then(|(at, x)| Some((ty, fold::unary(op, at, ty, x)?))),
+                InstData::Binary { op, args: [x, y] } => match (get(f, x), get(f, y)) {
+                    (Some((ty, a)), Some((_, c))) => {
+                        let rty = f.value_type(f.first_result(i));
+                        if rty == ty { fold::binary(op, ty, a, c).map(|r| (ty, r)) } else { None }
+                    }
+                    _ => None,
+                },
+                InstData::Icmp { cc, args: [x, y] } => match (get(f, x), get(f, y)) {
+                    (Some((ty, a)), Some((_, c))) if ty.is_int() => Some((Type::I8, fold::icmp(cc, ty, a, c) as u128)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((ty, bits)) = folded
+                && f.value_type(f.first_result(i)) == ty
+                && let Some(d) = const_data(ty, bits)
+            {
+                f.insts[i.index()] = d;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Threading on dominating branches.
