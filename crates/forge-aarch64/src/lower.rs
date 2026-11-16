@@ -1903,6 +1903,31 @@ fn next_to(a: AMode, b: AMode, size: i64) -> bool {
     }
 }
 
+/// The `asize` bytes at `a` and the `bsize` bytes at `b` do not overlap:
+/// two stack slots, two areas of the frame, or separate offsets off one
+/// base.
+fn disjoint(a: AMode, asize: i64, b: AMode, bsize: i64) -> bool {
+    let apart = |o1: i64, o2: i64| o1 + asize <= o2 || o2 + bsize <= o1;
+    match (a, b) {
+        (AMode::Slot { slot, off }, AMode::Slot { slot: s2, off: off2 }) => slot != s2 || apart(off, off2),
+        (AMode::OutArg { off }, AMode::OutArg { off: off2 }) | (AMode::InArg { off }, AMode::InArg { off: off2 }) => apart(off, off2),
+        (AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. }, AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. }) => true,
+        (AMode::RegOff { rn, off }, AMode::RegOff { rn: rn2, off: off2 }) => rn == rn2 && rn.is_virtual() && apart(off, off2),
+        _ => false,
+    }
+}
+
+/// The memory a load or store accesses: its address and size.
+fn access_of(mi: &MInst) -> Option<(AMode, i64)> {
+    match *mi {
+        MInst::Load { op, mem, .. } => Some((mem, 1 << op.log2())),
+        MInst::Store { op, mem, .. } => Some((mem, 1 << op.log2())),
+        MInst::LoadPair { op, mem, .. } => Some((mem, 2 << op.log2())),
+        MInst::StorePair { op, mem, .. } => Some((mem, 2 << op.log2())),
+        _ => None,
+    }
+}
+
 /// A constant rematerialized at each use (see `is_cheap_const`) that
 /// another such constant of the same block already holds, a few
 /// instructions before and with no call in between, is that register:
@@ -2013,7 +2038,10 @@ fn reuse_consts(
 /// Merges loads (stores) of 4-, 8- or 16-byte registers from adjacent addresses
 /// off one base into `ldp` (`stp`), like LLVM's load/store optimizer. A load
 /// moves up to its partner past instructions that do not write memory, a
-/// store moves down to its partner past instructions that do not touch it.
+/// store moves down to its partner past instructions that do not touch it;
+/// and each past the loads and stores of memory that is surely not theirs
+/// (`disjoint`): a copy from one stack slot to another, word by word, is
+/// `ldp; stp`.
 fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<bool>, vreg_class: &mut Vec<RegClass>) {
     const WINDOW: usize = 12;
     gone.clear();
@@ -2028,6 +2056,8 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
             match insts[i] {
                 MInst::Load { op: op @ (LoadOp::X64 | LoadOp::U32 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
                     let size = 1i64 << op.log2();
+                    // The stores passed on the way down.
+                    let mut stores: SmallVec<[(AMode, i64); 4]> = SmallVec::new();
                     for j in i + 1..(i + WINDOW).min(e) {
                         if gone[j] {
                             continue;
@@ -2045,14 +2075,20 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
                                 None
                             };
                             if let Some(p) = pair {
-                                insts[i] = p;
-                                gone[j] = true;
-                                any = true;
+                                // The second load moves up past them.
+                                if stores.iter().all(|&(m, n)| disjoint(m, n, m2, size)) {
+                                    insts[i] = p;
+                                    gone[j] = true;
+                                    any = true;
+                                }
                                 break;
                             }
                         }
                         if mem_effect(&insts[j]) == 2 {
-                            break;
+                            match insts[j] {
+                                MInst::Store { .. } | MInst::StorePair { .. } if stores.len() < 4 => stores.push(access_of(&insts[j]).unwrap()),
+                                _ => break,
+                            }
                         }
                     }
                 }
@@ -2081,7 +2117,9 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
                                 break;
                             }
                         }
-                        if mem_effect(&insts[j]) != 0 {
+                        // The store moves down past the accesses of other
+                        // memory.
+                        if mem_effect(&insts[j]) != 0 && !access_of(&insts[j]).is_some_and(|(m, n)| disjoint(mem, size, m, n)) {
                             break;
                         }
                     }

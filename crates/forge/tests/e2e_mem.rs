@@ -690,6 +690,52 @@ int main(void) { printf("%lld\n", farpairs(3, 5)); return 0; }
     }
 }
 
+/// A copy from one slot to another, word by word: the loads pair up past
+/// the stores between them (another slot), then the stores do.
+#[test]
+fn slot_to_slot_copies_are_pairs() {
+    require_cc!();
+    let ir = r#"
+decl @c_fill(i64) -> i64 import
+decl @c_sum(i64) -> i64 import
+func @slotcopy(i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 32 align 8
+block0(a: i64):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  r = call @c_fill(p)
+  x0 = load.i64 p
+  store x0, q
+  x1 = load.i64 p+8
+  store x1, q+8
+  x2 = load.i64 p+16
+  store x2, q+16
+  x3 = load.i64 p+24
+  store x3, q+24
+  r2 = call @c_sum(q)
+  s = iadd r, r2
+  return s
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t slotcopy(int64_t);
+int64_t c_fill(int64_t p) { for (int i = 0; i < 4; i++) ((int64_t *)p)[i] = i + 1; return 0; }
+int64_t c_sum(int64_t p) { int64_t *q = (int64_t *)p; return q[0] + 10 * q[1] + 100 * q[2] + 1000 * q[3]; }
+int main(void) { printf("%lld\n", slotcopy(0)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("slotcopy", ir, c, opt), "4321\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if dis.contains("x29") {
+        let singles = dis.lines().filter(|l| (l.contains("str\tx") || l.contains("ldr\tx")) && (l.contains("[sp") || l.contains("[x29"))).count();
+        assert_eq!(singles, 0, "the copy should be two ldp and two stp:\n{dis}");
+    }
+}
+
 /// Two blocks that jump to the same block and end with the same machine
 /// instruction keep one copy of it: the block that falls through.
 #[test]
