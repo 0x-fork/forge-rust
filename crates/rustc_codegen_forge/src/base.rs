@@ -761,6 +761,13 @@ fn std_leaf_never_unwinds<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> 
     if did.is_local() || !matches!(instance.def, ty::InstanceKind::Item(_)) || tcx.crate_name(did.krate) != rustc_span::sym::std {
         return false;
     }
+    // Only the libstd that ships with the toolchain (debug assertions off,
+    // checked above): a std built from source (`-Zbuild-std`,
+    // `FORGE_BUILD_STD`) may have its `debug_assert!`s on, and those panic.
+    let src = tcx.used_crate_source(did.krate);
+    if !src.rlib.as_ref().is_some_and(|p| p.to_string_lossy().contains("/lib/rustlib/")) {
+        return false;
+    }
     let Some(name) = tcx.opt_item_name(did) else { return false };
     let parent = tcx.parent(did);
     let owner = if matches!(tcx.def_kind(parent), rustc_hir::def::DefKind::Impl { .. }) {
