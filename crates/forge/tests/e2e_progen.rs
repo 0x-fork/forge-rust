@@ -386,3 +386,88 @@ int main(void) {
         assert_eq!(forge_interp::eval::binary(op, Type::F64, p, q).ok().unwrap(), p, "{op:?}");
     }
 }
+
+/// A float add or multiply of two NaNs is the first one, on both targets
+/// (x86: the destination of the two-address instruction; AArch64: the
+/// first of two quiet NaNs), and its sign and payload are observable. The
+/// x86 backend may therefore not commute the operands to spare a move when
+/// the result takes the register of the second one (progen seeds 7741045,
+/// `fadd`, and 7770135 and 201105, `vfadd`, on x86_64 at O0).
+#[test]
+fn float_add_of_two_nans_is_the_first() {
+    require_cc!();
+    let mut ir = String::new();
+    for (name, ty, op, ity, nan) in [
+        ("add_r", "f64", "fadd", "i64", "0x7ff8000000000001"),
+        ("mul_r", "f64", "fmul", "i64", "0x7ff8000000000001"),
+        ("addf_r", "f32", "fadd", "i32", "0x7fc00001"),
+        ("mulf_r", "f32", "fmul", "i32", "0x7fc00001"),
+    ] {
+        // `q op (p / q)` = `q op p`, with `q` live after it and `p` not.
+        ir += &format!(
+            "func @{name}({ty}, i64) -> {ity} export {{
+block0(v0: {ty}, v9: i64):
+  v1 = fconst.{ty} {nan}
+  v2 = fdiv v1, v0
+  v3 = {op} v0, v2
+  store notrap aligned v0, v9
+  v4 = bitcast.{ity} v3
+  return v4
+}}
+"
+        );
+    }
+    // `q op p` again: `q` (v3) is live after it and `p` is not.
+    ir += r#"
+func @vadd_r(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.v128 notrap aligned v0
+  v3 = load.v128 notrap aligned v1
+  v4 = vfadd.f64x2 v3, v2
+  v5 = vfmul.f64x2 v3, v4
+  store notrap aligned v3, v0
+  v7 = extractlane.i64x2 v5, 1
+  return v7
+}
+func @vaddf_r(i64, i64) -> i32 export {
+block0(v0: i64, v1: i64):
+  v2 = load.v128 notrap aligned v0
+  v3 = load.v128 notrap aligned v1
+  v4 = vfmul.f32x4 v3, v2
+  v5 = vfadd.f32x4 v3, v4
+  store notrap aligned v3, v0
+  v6 = extractlane.i32x4 v5, 2
+  return v6
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+uint64_t add_r(double, void *), mul_r(double, void *), vadd_r(void *, void *);
+uint32_t addf_r(float, void *), mulf_r(float, void *), vaddf_r(void *, void *);
+static double d(uint64_t b) { double x; memcpy(&x, &b, 8); return x; }
+static float f(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
+int main(void) {
+  volatile uint64_t p = 0x7ff8000000000001ull, q = 0xfff8000000000002ull;
+  volatile uint32_t pf = 0x7fc00001u, qf = 0xffc00002u;
+  _Alignas(16) uint64_t vp[2] = {p, p}, vq[2] = {q, q};
+  _Alignas(16) uint32_t wp[4] = {pf, pf, pf, pf}, wq[4] = {qf, qf, qf, qf};
+  uint64_t o[1];
+  printf("%llx %llx %x %x\n", (unsigned long long)add_r(d(q), o), (unsigned long long)mul_r(d(q), o), addf_r(f(qf), o), mulf_r(f(qf), o));
+  printf("%llx %x\n", (unsigned long long)vadd_r(vp, vq), vaddf_r(wp, wq));
+  return 0;
+}
+"#;
+    let want = "fff8000000000002 fff8000000000002 ffc00002 ffc00002\nfff8000000000002 ffc00002\n";
+    assert_eq!(common::run("nanadd0", &ir, c), want);
+    assert_eq!(common::run_opt("nanadd2", &ir, c, forge::OptLevel::O2), want);
+    // The reference agrees.
+    use forge::ir::{BinaryOp, Type};
+    forge_interp::eval::set_x86_nans(common::test_triple().starts_with("x86_64"));
+    let (p, q) = (0x7ff8_0000_0000_0001u128, 0xfff8_0000_0000_0002u128);
+    for op in [BinaryOp::Fadd, BinaryOp::Fmul] {
+        assert_eq!(forge_interp::eval::binary(op, Type::F64, q, p).ok().unwrap(), q, "{op:?}");
+        assert_eq!(forge_interp::eval::binary(op, Type::F64, p, q).ok().unwrap(), p, "{op:?}");
+    }
+}

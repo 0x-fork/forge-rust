@@ -414,9 +414,11 @@ impl<'a> Lower<'a> {
             BinaryOp::Smax if s < 3 => Some(([sse::PMAXSB, sse::PMAXSW, sse::PMAXSD][s], true)),
             BinaryOp::Umin if s < 3 => Some(([sse::PMINUB, sse::PMINUW, sse::PMINUD][s], true)),
             BinaryOp::Umax if s < 3 => Some(([sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s], true)),
-            BinaryOp::Fadd => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, true)),
+            // Float add and multiply do not commute: of two NaN lanes the
+            // result is the first operand's.
+            BinaryOp::Fadd => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, false)),
             BinaryOp::Fsub => Some((if f32s { sse::SUBPS } else { sse::SUBPD }, false)),
-            BinaryOp::Fmul => Some((if f32s { sse::MULPS } else { sse::MULPD }, true)),
+            BinaryOp::Fmul => Some((if f32s { sse::MULPS } else { sse::MULPD }, false)),
             BinaryOp::Fdiv => Some((if f32s { sse::DIVPS } else { sse::DIVPD }, false)),
             _ => None,
         };

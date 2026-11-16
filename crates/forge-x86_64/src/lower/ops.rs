@@ -1096,13 +1096,16 @@ impl<'a> Lower<'a> {
             }
             BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv => {
                 let s = ty == Type::F32;
-                let (o, comm) = match op {
-                    BinaryOp::Fadd => (if s { sse::ADDSS } else { sse::ADDSD }, true),
-                    BinaryOp::Fsub => (if s { sse::SUBSS } else { sse::SUBSD }, false),
-                    BinaryOp::Fmul => (if s { sse::MULSS } else { sse::MULSD }, true),
-                    _ => (if s { sse::DIVSS } else { sse::DIVSD }, false),
+                let o = match op {
+                    BinaryOp::Fadd => if s { sse::ADDSS } else { sse::ADDSD },
+                    BinaryOp::Fsub => if s { sse::SUBSS } else { sse::SUBSD },
+                    BinaryOp::Fmul => if s { sse::MULSS } else { sse::MULSD },
+                    _ => if s { sse::DIVSS } else { sse::DIVSD },
                 };
-                self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
+                // Not commutative, add and multiply included: of two NaN
+                // operands the result is the first (the destination), and
+                // its sign and payload are observable.
+                self.emit(MInst::VAlu { op: o, comm: false, rd, rn, rm });
             }
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, sz: fsz(ty), rd, rn, rm });
