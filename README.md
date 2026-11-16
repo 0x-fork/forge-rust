@@ -639,6 +639,12 @@ made of:
   like the instructions, 2.74 M against 1.71 M) in as many functions;
 - cleanup code: 15% of `__text` (10 734 064 with `FORGE_NO_UNWIND=1`).
 
+Of the cleanup code, the pads that had nothing left to do and the
+`_Unwind_Resume` calls that only led to the next pad of the same function
+are gone since (see "Unwinding"): 12 338 928 → 12 199 472 bytes for the
+perf bench, 6 282 calls of `_Unwind_Resume` left of 39 045 (LLVM's best
+build: 7 537), as many instructions on the design scenarios (±0.3%).
+
 Inlining less costs run time. `FORGE_INLINE_THRESHOLD=45` gives 10 920 688
 bytes and slower scenarios (compaction 31.6 → 41.3 ms, a design's 1 000
 remote updates 543 → 616 ms). `FORGE_UNWIND_CALL_COST=10` makes each call
@@ -897,7 +903,11 @@ How it is built:
 * **Optimizer.** Inlining at an invoking call turns the callee's calls that
   may unwind (its `_Unwind_Resume` included) into invokes to the caller's
   pad. `fnattr` infers `nounwind` bottom-up; `cfg_simplify` turns the invoke
-  of a call that cannot unwind into a jump, so the pad dies. `dse` keeps
+  of a call that cannot unwind into a jump, so the pad dies; so does the
+  pad that only resumes (its cleanup was optimized away), and a cleanup
+  that ends by resuming into a pad of its own function (the inlined
+  callee's `_Unwind_Resume`) jumps to what that pad does, with its
+  exception, as LLVM's inliner makes it a branch. `dse` keeps
   stores to caller-visible memory before a call that may unwind. Calls in
   cleanup code are inlined when the callee is small (drop glue), so that
   what a local owns does not escape through its destructor. A pass

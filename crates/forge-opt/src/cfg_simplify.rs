@@ -19,8 +19,107 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let c = simplify_invokes(f, cx);
+    let c = chain_resumes(f, cx) | simplify_invokes(f, cx);
     simplify(f) | c
+}
+
+/// A cleanup that ends by resuming into a landing pad of its own function
+/// (what inlining leaves of a callee's `_Unwind_Resume` under an invoking
+/// call: `call @_Unwind_Resume(e)`, `invoke .., unwind pad`) jumps to what
+/// that pad does, with its exception: the pad is `landingpad`, `jump
+/// body(..)` (split that way when it is not), and the cleanup ends in
+/// `jump body(..)` with `e` in place of the pad's exception. One call, its
+/// entry in the call-site table and a trip through the unwinder less per
+/// level of inlined cleanups. Not under a catching call: the unwinder's
+/// search stops at such an edge.
+pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
+    if !cx.decls.unwind {
+        return false;
+    }
+    // (block, the exception it resumes with, the pad)
+    let mut sites: SmallVec<[(Block, Value, Block); 8]> = SmallVec::new();
+    for &b in &f.layout {
+        let insts = f.block_insts(b);
+        let n = insts.len();
+        if n < 2 {
+            continue;
+        }
+        let InstData::Invoke { unwind, catch: false, .. } = f.insts[insts[n - 1].index()] else { continue };
+        let InstData::Call { callee, args } = f.insts[insts[n - 2].index()] else { continue };
+        if cx.decls.func(callee).name != "_Unwind_Resume" {
+            continue;
+        }
+        let &[e] = f.list(args) else { continue };
+        let pad = unwind.block;
+        if pad == b || !f.list(unwind.args).is_empty() || !f.block_params(pad).is_empty() {
+            continue;
+        }
+        if !f.block_insts(pad).first().is_some_and(|&i| matches!(f.insts[i.index()], InstData::LandingPad)) {
+            continue;
+        }
+        sites.push((b, e, pad));
+    }
+    if sites.is_empty() {
+        return false;
+    }
+    let mut split = false;
+    for k in 0..sites.len() {
+        let (b, e, pad) = sites[k];
+        let lp = f.block_insts(pad)[0];
+        // Already `landingpad`, `jump body(..)`, the exception used by
+        // that jump only (not by what the pad dominates).
+        let shaped = match *f.block_insts(pad) {
+            [_, j] => {
+                let v = f.first_result(lp);
+                matches!(f.insts[j.index()], InstData::Jump { .. })
+                    && !f.layout_insts().any(|(_, i)| {
+                        let mut used = false;
+                        if i != j {
+                            f.for_each_arg(i, |a| used |= f.resolve(a) == v);
+                        }
+                        used
+                    })
+            }
+            _ => false,
+        };
+        if !shaped {
+            // pad: v = landingpad; rest   =>   pad: v2 = landingpad; jump body(v2)
+            //                                  body(p): rest, with p for v
+            let v = f.first_result(lp);
+            let rest: Vec<Inst> = f.blocks[pad.index()].insts[1..].to_vec();
+            let body = f.create_block();
+            f.blocks[body.index()].cold = f.blocks[pad.index()].cold;
+            let p = f.append_block_param(body, Type::PTR);
+            f.blocks[body.index()].insts = rest.into_iter().collect();
+            f.replace_uses(v, p);
+            let nlp = f.make_inst(InstData::LandingPad, &[Type::PTR]);
+            let nv = f.first_result(nlp);
+            let dest = f.block_call(body, &[nv]);
+            let j = f.make_inst(InstData::Jump { dest }, &[]);
+            f.blocks[pad.index()].insts = [nlp, j].into_iter().collect();
+            let at = f.layout.iter().position(|&x| x == pad).unwrap();
+            f.layout.insert(at + 1, body);
+            split = true;
+            // A pad that resumes into another one: its resume moved.
+            for s in sites[k + 1..].iter_mut().filter(|s| s.0 == pad) {
+                s.0 = body;
+            }
+        }
+        let &[lp, j] = f.block_insts(pad) else { unreachable!() };
+        let InstData::Jump { dest } = f.insts[j.index()] else { unreachable!() };
+        let v = f.first_result(lp);
+        let e = f.resolve(e);
+        let args: SmallVec<[Value; 8]> = f.list(dest.args).iter().map(|&a| if f.resolve(a) == v { e } else { a }).collect();
+        let dest = f.block_call(dest.block, &args);
+        let jump = f.make_inst(InstData::Jump { dest }, &[]);
+        let insts = &mut f.blocks[b.index()].insts;
+        insts.truncate(insts.len() - 2);
+        insts.push(jump);
+    }
+    if split {
+        crate::util::resolve_aliases(f);
+    }
+    true
 }
 
 /// An `invoke` whose call cannot unwind is a jump to its normal edge, and

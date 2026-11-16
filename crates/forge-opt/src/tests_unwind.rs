@@ -762,3 +762,122 @@ block2: cold
     let t = text(&m, "h");
     assert!(t.contains("invoke") && t.contains("landingpad"), "{t}");
 }
+
+#[test]
+fn a_cleanup_that_resumes_into_a_pad_of_its_function_jumps_there() {
+    // What inlining leaves of nested cleanups: block2 resumes into the pad
+    // block4, which resumes into the pad block6 (and is a pad that is
+    // split while it is itself rewritten). The cleanups run in the same
+    // order with the same exception, and one `_Unwind_Resume` is left.
+    let src = format!(
+        r#"{PRELUDE}
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @opaque(v0)
+  invoke block1, unwind block2
+block1:
+  v9 = call @opaque(v1)
+  invoke block8, unwind block4
+block8:
+  return v9
+block2: cold
+  v2 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v2)
+  invoke block3, unwind block4
+block3: cold
+  trap 1
+block4: cold
+  v4 = landingpad
+  call @_Unwind_Resume(v4)
+  invoke block5, unwind block6
+block5: cold
+  trap 1
+block6: cold
+  v6 = landingpad
+  call @sink(v6)
+  call @_Unwind_Resume(v6)
+  trap 1
+}}
+
+func @thrower(i64) -> i64 local noinline {{
+block0(v0: i64):
+  brif v0, block1, block2
+block1:
+  call @__forge_test_throw(v0)
+  trap 1
+block2:
+  return v0
+}}
+
+func @g(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = call @thrower(v0)
+  invoke block1, unwind block2
+block1:
+  v9 = call @thrower(v1)
+  invoke block8, unwind block4
+block8:
+  return v9
+block2: cold
+  v3 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v3)
+  invoke block3, unwind block4
+block3: cold
+  trap 1
+block4: cold
+  v4 = landingpad
+  call @_Unwind_Resume(v4)
+  invoke block5, unwind block6
+block5: cold
+  trap 1
+block6: cold
+  v6 = landingpad
+  call @sink(v6)
+  call @_Unwind_Resume(v6)
+  trap 1
+}}
+"#
+    );
+    // `h`: the outer pad is `landingpad`, `jump`, and its exception is
+    // used further down, not passed along.
+    let src = format!(
+        r#"{src}
+func @h(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = call @thrower(v0)
+  invoke block1, unwind block2
+block1:
+  v9 = call @thrower(v1)
+  invoke block8, unwind block6
+block8:
+  return v9
+block2: cold
+  v3 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v3)
+  invoke block3, unwind block6
+block3: cold
+  trap 1
+block6: cold
+  v6 = landingpad
+  jump block7
+block7: cold
+  call @sink(v1)
+  brif v1, block9, block10
+block9: cold
+  call @sink(v6)
+  jump block10
+block10: cold
+  call @_Unwind_Resume(v6)
+  trap 1
+}}
+"#
+    );
+    let m = opt_all(&src, &[("f", vals(&[1])), ("g", vals(&[0, 0])), ("g", vals(&[7, 0])), ("g", vals(&[0, 9])), ("h", vals(&[7, 0])), ("h", vals(&[0, 9])), ("h", vals(&[7, 9]))]);
+    for name in ["f", "g", "h"] {
+        let t = text(&m, name);
+        assert_eq!(t.matches("_Unwind_Resume").count(), 1, "{t}");
+    }
+}
