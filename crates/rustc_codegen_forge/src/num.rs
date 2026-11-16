@@ -123,7 +123,18 @@ pub(crate) fn codegen_int_binop<'tcx>(
         let v = fx.lib_call(name, &[Type::I128, Type::I128], &[Type::I128], &[a, b])[0];
         return CValue::by_val(v, lhs.layout());
     }
-    let v = fx.bcx.binary(op, a, b);
+    let mut v = fx.bcx.binary(op, a, b);
+    if bin_op == BinOp::MulUnchecked && ty != Type::I128 && fx.emit_nonnull {
+        // The product does not wrap: it is zero only if a factor is.
+        // `cap * size_of::<T>()` of a `Vec` whose `cap` was just tested
+        // is not tested again before the buffer is freed.
+        let za = fx.bcx.icmp_imm(IntCC::Eq, a, 0);
+        let zb = fx.bcx.icmp_imm(IntCC::Eq, b, 0);
+        let z = fx.bcx.bor(za, zb);
+        let zero = fx.bcx.iconst(ty, 0);
+        let nz = fx.bcx.unary(UnaryOp::NonNull, ty, v);
+        v = fx.bcx.select(z, zero, nz);
+    }
     CValue::by_val(v, lhs.layout())
 }
 
