@@ -2491,6 +2491,42 @@ fn loop_with_unfolded_constant_bound_is_unrolled() {
     check_runs(UNFOLDED_BOUND, &m, &[("f", vec![Val::u64(3)]), ("f", vec![Val::u64(u64::MAX)])]);
 }
 
+/// A slot nothing writes, copied into another one (the uninitialized
+/// scratch array of `driftsort_main`, moved into its `AlignedStorage`): the
+/// copy goes. A slot that is written keeps its copy (or is built in place).
+#[test]
+fn copy_of_an_unwritten_slot_is_removed() {
+    let src = r#"
+decl @use(i64) import
+func @f() export {
+  ss0 = slot 4096 align 8
+  ss1 = slot 4096 align 1
+block0:
+  v0 = stack_addr ss0
+  v1 = stack_addr ss1
+  v2 = iconst.i64 4096
+  memcpy v0, v1, v2
+  call @use(v0)
+  return
+}
+func @g(i64) export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0(v9: i64):
+  v0 = stack_addr ss0
+  v1 = stack_addr ss1
+  v2 = iconst.i64 64
+  memcpy v1, v9, v2
+  memcpy v0, v1, v2
+  call @use(v0)
+  return
+}
+"#;
+    let m = passes(src, &["memcpyopt", "dce"]);
+    assert_not(&text(&m, "f"), "memcpy");
+    assert_has(&text(&m, "g"), "memcpy");
+}
+
 /// `memcmp` of a constant length whose sign is used (`[u8; N]: Ord`).
 /// Rows of 24 bytes; they differ in the first byte, the middle, the last
 /// byte of a 16-byte key, with bytes over 0x7f (the order is unsigned).
