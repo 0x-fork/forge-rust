@@ -654,6 +654,53 @@ third call of a body on keeps a fifth of the gain for half the cost;
 charging the calls of cold blocks too (11 047 728 bytes) slows carnet's
 typing by 6% and its compaction by 12% (4 rounds under load).
 
+What the step costs is what the program reaches, not what its
+dependencies define. It used to be the reverse: with carnet's 362 crates
+in one module, the perf bench's executable took 9 s and 50 s of CPU to
+build (2.5 s without the step), and the application's own build went from
+57 to 88 s. Four things, measured on the rustc of that executable alone
+(instructions retired; the same command replayed on the same
+dependencies):
+
+| change | instructions | |
+|---|---:|---|
+| before | 582 G | an object of 138 MB, 32.3 MB of it `__text` in 24 681 functions; the linker kept 8 841 of them |
+| dead functions are the ones the roots do not reach | 345 G | they were found by counting references: a local vtable only dead code named kept its methods and all they call, a dead recursive family kept itself. Reachability from what another object can name decides, in every module (a library drops the same things, they are few there), and the local data nothing reaches goes with the functions |
+| no undefined symbol for a declaration nothing refers to (Mach-O; ELF and COFF did this) | 341 G | the object named every function of every crate: 342 875 undefined symbols, 75 MB of names, all looked up by the linker. The object is 21 MB |
+| unreached code is removed before the call graph is built | | what dead code took the address of, or called into a recursive family from outside, is no longer held back by it |
+| only the bodies the program reaches are parsed and linked | 207 G | 65 430 functions were read for 20 511 reached. The modules' texts are cut into items while rustc lowers the executable's own code, a walk over the names marks what can be reached (it can only reach more than the optimizer's), and the rest is parsed as declarations. Peak memory 6.7 → 3.2 GB |
+
+The executable is the same file, byte for byte, with and without the last
+change (`FORGE_LTO_NO_PRUNE=1`), and its `__text` is within 0.1% of what
+it was (12 348 016 → 12 338 928): the linker already removed what the
+module no longer compiles. On a quiet machine that rustc takes 3.2 s
+against 2.45 s without the whole-program step. Up to 64 MB of modules
+(synbench and realworld have 13) they are parsed whole as before, while
+rustc works on the executable's own code: parsing only what is reached
+has to wait for that code, and cost synbench's build 40 ms of its 1.6 s.
+
+carnet's cold builds, 2026-11-16: the perf bench 53.7 → 46.3 s (405 →
+354 s of CPU); the application and its server (`forge build --release
+--workspace`, the better of two interleaved runs under a load of 20 to
+55) 86.0 s and 693 s of CPU → 78.4 s and 654 s, with the same `__text`
+(58.9 and 32.5 MB). The application reaches 57% of the functions of its
+560 crates (68 661 of 119 796; the bench 31%): its executable optimizes
+and compiles them a second time, after each crate did so for an object
+that no link uses. That is what is left of the step's cost, not its
+bookkeeping: the backend takes 7.3 of the executable's 12 s or so.
+
+Run time is what it was (minimum of 7 interleaved rounds, cargo's best,
+main, now): a page 21.82, 22.02, 22.16 ms; typing 3.33, 3.25, 3.38 µs;
+sync 5 816, 6 242, 6 162 ms; compaction 24.44, 25.39, 26.06 ms; a design's
+opening 54.83, 56.67, 56.63 ms, its 1 000 remote updates 305.6, 317.2,
+322.2 ms, a local edit 13.04, 14.21, 14.33 µs. The code differs a little:
+a function that only unreached code called a second time now has one
+call site and moves into its caller (850 functions of the bench changed
+size). Giving such a callee less room in a whole program
+(300 instructions instead of 1 000: `__text` −0.5%), or none at a call
+site that rarely runs, measured the same within the noise of two runs
+(±2%), and neither is in.
+
 The libraries used to write their unoptimized modules (`FORGE_LTO_RAW=1`
 still does), and the executable optimized the whole program from scratch:
 1.25 s of CPU in the backend for synbench's merged module, 1.40 s for
