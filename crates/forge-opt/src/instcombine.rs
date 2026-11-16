@@ -971,6 +971,14 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         (Isub, _, Some(InstData::Unary { op: UnaryOp::Ineg, arg: y, .. })) => {
             return Act::Rewrite(InstData::Binary { op: Iadd, args: [a, y] });
         }
+        // The distance between two addresses of one object: the length of
+        // a constant's slice that went through an iterator (`end - start`).
+        (Isub, Some(InstData::SymbolAddr { sym: s1, offset: o1 }), Some(InstData::SymbolAddr { sym: s2, offset: o2 })) if s1 == s2 => {
+            return c.konst(ty, (o1 as i64).wrapping_sub(o2 as i64) as u128).map_or(Act::Keep, Act::Replace);
+        }
+        (Isub, Some(InstData::StackAddr { slot: s1, offset: o1 }), Some(InstData::StackAddr { slot: s2, offset: o2 })) if s1 == s2 => {
+            return c.konst(ty, (o1 as i64).wrapping_sub(o2 as i64) as u128).map_or(Act::Keep, Act::Replace);
+        }
         (Isub, Some(InstData::Binary { op: Iadd, args: [x, y] }), _) if y == b => return Act::Replace(x),
         (Isub, Some(InstData::Binary { op: Iadd, args: [x, y] }), _) if x == b => return Act::Replace(y),
         (Isub, _, Some(InstData::Binary { op: Iadd, args: [x, y] })) if x == a => {

@@ -3008,6 +3008,34 @@ block1(v5: i64):
     assert_eq!(count(&t, "icmp"), 1, "{t}");
 }
 
+#[test]
+fn distance_between_two_addresses_of_one_object_is_a_constant() {
+    // The length of a constant's slice that went through an iterator is
+    // `end - start`; the copy of it then has a constant size.
+    let src = r#"
+data @msg local rodata align 1 = "0123456789abcdefghijklmn"
+func @f(i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(v0: i64):
+  v1 = symbol_addr @msg
+  v2 = iconst.i64 24
+  v3 = iadd v1, v2
+  v4 = isub v3, v1
+  memcpy v0, v1, v4
+  v5 = stack_addr ss0+24
+  v6 = stack_addr ss0+8
+  v7 = isub v5, v6
+  v8 = iadd v4, v7
+  return v8
+}
+"#;
+    let m = passes(src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "isub");
+    assert_not(&t, "memcpy");
+    assert_has(&t, "iconst.i64 40");
+}
+
 const DEAD_WALK: &str = r#"
 func @f(i64, i64, i64) -> i64 export {
 block0(v0: i64, v1: i64, v2: i64):
