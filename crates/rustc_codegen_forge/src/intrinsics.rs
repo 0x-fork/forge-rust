@@ -270,7 +270,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 wide_atomic_call(fx, "__atomic_load", &[p, out]);
                 fx.bcx.load(Type::I128, MemFlags::NOTRAP, out, 0)
             } else {
-                fx.bcx.atomic_load(ty, AtomicOrdering::SeqCst, p)
+                fx.bcx.atomic_load(ty, atomic_order(generic_args, 1), p)
             };
             ret.write_cvalue(fx, CValue::by_val(v, layout));
         }
@@ -284,7 +284,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 fx.bcx.store(MemFlags::NOTRAP, v, src, 0);
                 wide_atomic_call(fx, "__atomic_store", &[p, src]);
             } else {
-                fx.bcx.atomic_store(AtomicOrdering::SeqCst, v, p);
+                fx.bcx.atomic_store(atomic_order(generic_args, 1), v, p);
             }
         }
         sym::atomic_xchg
@@ -322,7 +322,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 sym::atomic_umax => AtomicRmwOp::Umax,
                 _ => AtomicRmwOp::Umin,
             };
-            let old = fx.bcx.atomic_rmw(op, AtomicOrdering::SeqCst, p, v);
+            let old = fx.bcx.atomic_rmw(op, atomic_order(generic_args, generic_args.len() - 1), p, v);
             ret.write_cvalue(fx, CValue::by_val(old, layout));
         }
         sym::atomic_cxchg | sym::atomic_cxchgweak => {
@@ -338,7 +338,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 wide_atomic_cas(fx, p, exp, new);
                 fx.bcx.load(Type::I128, MemFlags::NOTRAP, exp, 0)
             } else {
-                fx.bcx.atomic_cas(AtomicOrdering::SeqCst, p, t, n)
+                fx.bcx.atomic_cas(atomic_order(generic_args, 1), p, t, n)
             };
             let eq = fx.bcx.icmp(IntCC::Eq, old, t);
             ret.write_cvalue(fx, CValue::by_val_pair(old, eq, ret.layout()));
@@ -704,4 +704,19 @@ fn codegen_float_intrinsic<'tcx>(
         "cos" => libcall(fx, "cosf", "cos", 1),
         _ => return None,
     })
+}
+
+/// The ordering an atomic intrinsic is instantiated with: its const generic
+/// argument `idx`, a `core::intrinsics::AtomicOrdering` (for a
+/// compare-exchange, the ordering on success, which is at least as strong
+/// as the one on failure).
+fn atomic_order<'tcx>(args: ty::GenericArgs<'tcx>, idx: usize) -> AtomicOrdering {
+    let discr = args.const_at(idx).to_value().to_branch()[0].to_leaf();
+    match discr.to_atomic_ordering() {
+        ty::AtomicOrdering::Relaxed => AtomicOrdering::Relaxed,
+        ty::AtomicOrdering::Release => AtomicOrdering::Release,
+        ty::AtomicOrdering::Acquire => AtomicOrdering::Acquire,
+        ty::AtomicOrdering::AcqRel => AtomicOrdering::AcqRel,
+        ty::AtomicOrdering::SeqCst => AtomicOrdering::SeqCst,
+    }
 }
