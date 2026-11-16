@@ -2774,7 +2774,10 @@ block0(v0: i64, v1: i64):
 "#;
     let m = passes(src, &["memcpyopt", "dse", "dce"]);
     let t = text(&m, "f");
-    assert_eq!(count(&t, "memcpy"), 1, "{t}");
+    // The temporaries are one slot (slot merging), which is then built in
+    // the allocation.
+    assert_eq!(count(&t, "memcpy"), 0, "{t}");
+    assert_has(&t, "store v1, v7+56");
     assert_has(&t, "store v9, v0+8");
     let _ = Val::i64(0);
 }
@@ -2803,6 +2806,177 @@ block0(v0: i64, v1: i64):
     let m = passes(src, &["memcpyopt"]);
     let t = text(&m, "f");
     assert_has(&t, "memcpy v0, v4");
+}
+
+#[test]
+fn wrapper_temporaries_merge_into_the_final_slot() {
+    // `Outer { h, inner: Inner { h, value } }` built through one temporary
+    // per level, as `Arc::new(Mutex::new(v))` is: the value is copied once
+    // into its final place, then once out. The load through `v1` and the
+    // early exit sit between the temporaries' writes and their copies.
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 48 align 8
+  ss2 = slot 64 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 32
+  memcpy v2, v1, v3
+  v4 = stack_addr ss1
+  store v0, v4
+  v20 = iconst.i64 9
+  store v20, v4+8
+  v5 = stack_addr ss1+16
+  memcpy v5, v2, v3
+  v6 = load.i64 v1+8
+  v21 = iconst.i64 0
+  v22 = icmp eq v6, v21
+  brif v22, block2, block1
+block1:
+  v7 = stack_addr ss2
+  store v6, v7
+  store v6, v7+8
+  v8 = stack_addr ss2+16
+  v9 = iconst.i64 48
+  memcpy v8, v4, v9
+  v10 = iconst.i64 64
+  memcpy v0, v7, v10
+  v11 = load.i64 v0+40
+  return v11
+block2:
+  return v21
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "memcpy"), 2, "{t}");
+    assert_has(&t, "stack_addr ss2+32");
+}
+
+#[test]
+fn slot_merge_keeps_what_the_destination_holds_until_the_copy() {
+    // The destination is read (`sum`) or written (`over`) between the
+    // temporary's first write and the copy, or read on a path that leaves
+    // before the copy (`early`): the temporary stays.
+    let src = r#"
+func @sum(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss1
+  store v0, v2
+  store v0, v2+8
+  v3 = stack_addr ss0
+  v9 = iconst.i64 8
+  memcpy v3, v2, v9
+  v4 = load.i64 v2
+  v10 = iadd v4, v1
+  store v10, v3+8
+  v5 = iconst.i64 16
+  memcpy v2, v3, v5
+  v6 = load.i64 v2+8
+  return v6
+}
+func @over(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss1
+  v3 = stack_addr ss0
+  v9 = iconst.i64 8
+  store v0, v3
+  store v1, v2
+  v8 = stack_addr ss0+8
+  memcpy v8, v2, v9
+  store v0, v2+8
+  v5 = iconst.i64 16
+  memcpy v2, v3, v5
+  v6 = load.i64 v2+8
+  return v6
+}
+func @early(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss1
+  store v0, v2
+  store v0, v2+8
+  v3 = stack_addr ss0
+  v9 = iconst.i64 8
+  v8 = stack_addr ss0+8
+  v12 = iconst.i8 7
+  memset v3, v12, v9
+  memset v8, v12, v9
+  v4 = iconst.i64 0
+  v7 = icmp eq v1, v4
+  brif v7, block2, block1
+block1:
+  v5 = iconst.i64 16
+  memcpy v2, v3, v5
+  v6 = load.i64 v2+8
+  return v6
+block2:
+  v11 = load.i64 v2+8
+  return v11
+}
+"#;
+    let m = passes(src, &["memcpyopt", "dse", "dce"]);
+    for name in ["sum", "over", "early"] {
+        check_runs(src, &m, &[(name, vec![Val::i64(3), Val::i64(4)]), (name, vec![Val::i64(5), Val::i64(0)])]);
+    }
+    let m = passes(src, &["memcpyopt"]);
+    for name in ["sum", "over", "early"] {
+        assert_eq!(count(&text(&m, name), "memcpy v2, v3"), 1, "{name}");
+    }
+}
+
+#[test]
+fn slot_merge_looks_through_an_escape_that_comes_later() {
+    // The destination's address is given to a call after the copy, and to
+    // the cleanup of that call: neither can run before the temporary is
+    // written, so the load through `v1` in between cannot read it.
+    let src = r#"
+decl @use(i64) import
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 40 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 32
+  memcpy v2, v1, v3
+  v4 = load.i64 v1+8
+  v5 = stack_addr ss1
+  store v4, v5
+  v6 = stack_addr ss1+8
+  memcpy v6, v2, v3
+  call @use(v5)
+  v7 = load.i64 v5+16
+  return v7
+}
+func @g(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+  ss1 = slot 40 align 8
+block0(v0: i64, v1: i64):
+  v5 = stack_addr ss1
+  call @use(v5)
+  v2 = stack_addr ss0
+  v3 = iconst.i64 32
+  memcpy v2, v1, v3
+  v4 = load.i64 v1+8
+  store v4, v5
+  v6 = stack_addr ss1+8
+  memcpy v6, v2, v3
+  v7 = load.i64 v5+16
+  return v7
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "memcpy"), 1, "{t}");
+    // `g` gave the address away first: `v1` may point into the slot.
+    let t = text(&m, "g");
+    assert_eq!(count(&t, "memcpy"), 2, "{t}");
 }
 
 const DEAD_WALK: &str = r#"

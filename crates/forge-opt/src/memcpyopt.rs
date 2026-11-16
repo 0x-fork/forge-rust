@@ -14,8 +14,22 @@
 //!   `__rust_alloc` returns its destination). Bytes of `S` that no
 //!   store writes are uninitialized, so leaving `D`'s old bytes there is a
 //!   refinement.
+//! * **Slot merging.** A temporary slot `S` that is written, then copied
+//!   whole into a range of another slot `D` (`memcpy D+k, S, n`), and not
+//!   used again, is that range of `D` from the start when nothing reads or
+//!   writes it in between: the accesses of `S` (stores, loads, copies and
+//!   fills into it, copies out of it) address `D+k` and the copy
+//!   disappears. This is what collapses `Arc::new(Mutex::new(v))`, where
+//!   each wrapper is a temporary holding a copy of the previous one plus a
+//!   header: one copy of `v` instead of one per wrapper. The accesses must
+//!   all be on the straight-line path leading to the copy (as for building
+//!   in place), and the paths that leave it early must not use `D`'s range
+//!   before they come back to the first access or leave the function.
+//!   (A copy out of a slot that nothing writes moves uninitialized bytes:
+//!   it is removed.)
 
 use forge_ir::*;
+use smallvec::SmallVec;
 
 use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, loc};
@@ -27,7 +41,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     // Building in place first: forwarding would turn reads of the final
     // destination into reads of the temporary and keep it alive.
-    let mut changed = build_in_place(f);
+    let mut changed = merge_slots(f);
+    changed |= build_in_place(f);
     changed |= forward(f, cx, !changed);
     changed
 }
@@ -259,4 +274,400 @@ fn build_in_place(f: &mut Function) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Scans of [`merge_slots`] per run: a chain of `k` temporaries needs
+/// about `k / 2` of them.
+const MERGE_SCANS: usize = 6;
+/// Blocks looked at on the paths that leave a merge's region early.
+const MERGE_SIDE_BLOCKS: usize = 48;
+
+/// See the module docs ("slot merging").
+fn merge_slots(f: &mut Function) -> bool {
+    let mut changed = false;
+    for _ in 0..MERGE_SCANS {
+        if !merge_scan(f) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// May `i`, an instruction that is not one of the merged slot's accesses,
+/// read or write the range `dl` of slot `ds`? `d_escaped`: something else
+/// than this function's own accesses may hold the slot's address by then.
+fn touches_slot(f: &Function, i: Inst, ds: StackSlot, dl: &Loc, d_escaped: bool) -> bool {
+    let hit = |l: Loc| match l.base {
+        Base::Slot(x) => x == ds && l.overlaps(dl),
+        Base::Sym(_) | Base::Tls(_) => false,
+        Base::Val(_) | Base::Unknown => d_escaped,
+    };
+    match *f.inst(i) {
+        InstData::Load { ty, addr, offset, .. } => hit(loc(f, addr, offset as i64, ty.bytes() as u64)),
+        InstData::Store { addr, offset, value, .. } => hit(loc(f, addr, offset as i64, f.value_type(value).bytes() as u64)),
+        InstData::MemOp { kind, args: [d, s, n] } => {
+            let len = const_len(f, n).unwrap_or(u64::MAX);
+            hit(loc(f, d, 0, len)) || (kind != MemOpKind::Set && hit(loc(f, s, 0, len)))
+        }
+        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Return { .. } | InstData::Trap { .. } | InstData::Invoke { .. } => false,
+        ref d if d.is_pure() => false,
+        _ => {
+            // A call that is given the slot, an atomic access to it.
+            let mut used = false;
+            f.for_each_arg(i, |v| used |= matches!(crate::alias::decompose(f, v, 0).0, Base::Slot(x) if x == ds));
+            used || d_escaped
+        }
+    }
+}
+
+/// Per block, the smallest reverse-postorder number among the blocks it
+/// can reach (itself included): a block cannot reach one with a smaller
+/// number than that. `None` when the fixpoint takes too long.
+fn lowest_reachable(cfg: &forge_ir::analysis::Cfg, rpo: &[Block], nblocks: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    let mut num = vec![u32::MAX; nblocks];
+    for (k, &b) in rpo.iter().enumerate() {
+        num[b.index()] = k as u32;
+    }
+    let mut low = num.clone();
+    for _ in 0..16 {
+        let mut changed = false;
+        for &b in rpo.iter().rev() {
+            let mut m = low[b.index()];
+            for &s in cfg.succs(b) {
+                m = m.min(low[s.index()]);
+            }
+            if m != low[b.index()] {
+                low[b.index()] = m;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Some((num, low));
+        }
+    }
+    None
+}
+
+fn merge_scan(f: &mut Function) -> bool {
+    // The candidates: constant-size copies from a slot into another slot.
+    let mut cands: Vec<(Block, u32, Inst)> = Vec::new();
+    for &b in &f.layout {
+        for (k, &i) in f.block_insts(b).iter().enumerate() {
+            if let InstData::MemOp { kind: MemOpKind::Copy, args: [d, s, n] } = *f.inst(i)
+                && const_len(f, n).is_some()
+                && let (Base::Slot(ss), _) = crate::alias::decompose(f, s, 0)
+                && let (Base::Slot(sd), _) = crate::alias::decompose(f, d, 0)
+                && ss != sd
+            {
+                cands.push((b, k as u32, i));
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let ana = crate::util::analyses_rpo(f);
+    let (escaped, slot_of) = AliasInfo::slots(f);
+    let ns = f.slots.len();
+    let mut is_src = BitSet::new(ns);
+    let mut is_dst = BitSet::new(ns);
+    let mut any = false;
+    for &(_, _, i) in &cands {
+        let InstData::MemOp { args: [d, s, _], .. } = *f.inst(i) else { unreachable!() };
+        if let (Base::Slot(ss), _) = crate::alias::decompose(f, s, 0)
+            && !escaped.contains(ss.index())
+        {
+            is_src.insert(ss.index());
+            any = true;
+            if let (Base::Slot(sd), _) = crate::alias::decompose(f, d, 0)
+                && escaped.contains(sd.index())
+            {
+                is_dst.insert(sd.index());
+            }
+        }
+    }
+    if !any {
+        return false;
+    }
+    let slot = |f: &Function, v: Value| slot_of.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
+    // Every access of the candidate sources (their addresses do not escape:
+    // loads, stores, memops and atomics are all there is), and where the
+    // address of an escaping destination is used for something else than
+    // an access of this function.
+    let mut accesses: Vec<Vec<(Block, u32, Inst)>> = vec![Vec::new(); ns];
+    let mut esc_sites: Vec<Vec<(Block, u32)>> = vec![Vec::new(); ns];
+    for &b in &f.layout {
+        for (k, &i) in f.block_insts(b).iter().enumerate() {
+            let d = f.inst(i);
+            match d {
+                InstData::StackAddr { .. } | InstData::Iconst { .. } => continue,
+                // An address computation.
+                InstData::Binary { .. } if slot(f, f.first_result(i)).is_valid() => continue,
+                _ => {}
+            }
+            let mut seen = StackSlot::INVALID;
+            f.for_each_arg(i, |v| {
+                let s = slot(f, v);
+                if !s.is_valid() {
+                    return;
+                }
+                if is_src.contains(s.index()) && s != seen {
+                    accesses[s.index()].push((b, k as u32, i));
+                    seen = s;
+                }
+                if is_dst.contains(s.index()) {
+                    let address_only = match *d {
+                        InstData::Load { .. } => true,
+                        InstData::Store { value, .. } => slot(f, value) != s,
+                        InstData::MemOp { args, .. } => slot(f, args[2]) != s,
+                        _ => false,
+                    };
+                    if !address_only && esc_sites[s.index()].last() != Some(&(b, k as u32)) {
+                        esc_sites[s.index()].push((b, k as u32));
+                    }
+                }
+            });
+        }
+    }
+    let cfg = &ana.cfg;
+    let mut reach: Option<Option<(Vec<u32>, Vec<u32>)>> = None;
+    let mut dirty = BitSet::new(ns);
+    let mut removed: Vec<Inst> = Vec::new();
+    // New address instructions, each to be placed before its user.
+    let mut placed: rustc_hash::FxHashMap<Inst, SmallVec<[Inst; 2]>> = rustc_hash::FxHashMap::default();
+    let mut touched_blocks: Vec<Block> = Vec::new();
+    let mut seen_blocks = BitSet::new(f.blocks.len());
+    'cand: for &(b, mpos, mc) in &cands {
+        let InstData::MemOp { args: [d, src, n], .. } = *f.inst(mc) else { unreachable!() };
+        let len = const_len(f, n).unwrap();
+        let sl = loc(f, src, 0, len);
+        let dl = loc(f, d, 0, len);
+        let (Base::Slot(ss), Base::Slot(ds)) = (sl.base, dl.base) else { continue };
+        if !is_src.contains(ss.index()) || dirty.contains(ss.index()) || dirty.contains(ds.index()) {
+            continue;
+        }
+        // The straight-line chain of single predecessors ending at `b`
+        // (see `build_in_place`).
+        let mut chain: SmallVec<[Block; 8]> = SmallVec::new();
+        chain.push(b);
+        let mut cur = b;
+        while let [p] = cfg.preds(cur) {
+            if *p == b || chain.contains(p) || chain.len() > 64 {
+                break;
+            }
+            chain.push(*p);
+            cur = *p;
+        }
+        chain.reverse();
+        let last = chain.len() - 1;
+        // The other accesses of the source, in execution order: all on the
+        // chain, before the copy, inside the copied range.
+        let mut accs: SmallVec<[(usize, u32, Inst); 16]> = SmallVec::new();
+        for &(ab, ak, ai) in &accesses[ss.index()] {
+            if ai == mc {
+                continue;
+            }
+            match chain.iter().position(|&c| c == ab) {
+                Some(ci) if ab != b || ak < mpos => accs.push((ci, ak, ai)),
+                _ => continue 'cand,
+            }
+        }
+        if accs.is_empty() {
+            // Never written: the copy moves uninitialized bytes.
+            removed.push(mc);
+            dirty.insert(ss.index());
+            dirty.insert(ds.index());
+            if !touched_blocks.contains(&b) {
+                touched_blocks.push(b);
+            }
+            continue;
+        }
+        accs.sort_unstable_by_key(|&(ci, k, _)| (ci, k));
+        let (first_ci, first_k, _) = accs[0];
+        let head = chain[first_ci];
+        // The destination's address escapes somewhere. Where that cannot
+        // run before the first access (it is not in the region and cannot
+        // reach it: typically the code after the copy, and the cleanup
+        // that drops the destination), nothing else holds the address
+        // while the region runs.
+        let mut d_escaped = escaped.contains(ds.index());
+        if d_escaped {
+            let r = reach.get_or_insert_with(|| lowest_reachable(cfg, ana.rpo(), f.blocks.len()));
+            if let Some((num, low)) = r {
+                let head_num = num[head.index()];
+                // After the copy, in its block: harmless unless the block
+                // leads back to the first access.
+                let after_copy = cfg.succs(b).iter().all(|s| low[s.index()] > head_num);
+                d_escaped = !esc_sites[ds.index()].iter().all(|&(eb, ek)| match chain.iter().position(|&c| c == eb) {
+                    Some(ci) if ci >= first_ci => ci == last && ek > mpos && after_copy,
+                    _ => low[eb.index()] > head_num,
+                });
+            }
+        }
+        // What each access becomes; reads must see bytes written before
+        // them on the chain (not what an earlier run of the chain left).
+        let rel = |l: &Loc| i32::try_from(dl.off + (l.off - sl.off)).ok();
+        // The other operand of a copy into or out of the source.
+        let other_ok = |l: Loc| match l.base {
+            Base::Slot(x) => x != ss && !(x == ds && l.overlaps(&dl)),
+            Base::Sym(_) | Base::Tls(_) => true,
+            Base::Val(_) | Base::Unknown => !d_escaped,
+        };
+        let mut writes: SmallVec<[Loc; 16]> = SmallVec::new();
+        // (instruction, operand index for a memop, new offset)
+        let mut plan: SmallVec<[(Inst, u8, i32); 16]> = SmallVec::new();
+        for &(_, _, ai) in &accs {
+            match *f.inst(ai) {
+                InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                    let l = loc(f, addr, offset as i64, ty.bytes() as u64);
+                    if !sl.covers(&l) || !writes.iter().any(|w| w.covers(&l)) {
+                        continue 'cand;
+                    }
+                    let Some(r) = rel(&l) else { continue 'cand };
+                    plan.push((ai, 0, r));
+                }
+                InstData::Store { flags, addr, offset, value } if !flags.contains(MemFlags::VOLATILE) => {
+                    let l = loc(f, addr, offset as i64, f.value_type(value).bytes() as u64);
+                    if !sl.covers(&l) {
+                        continue 'cand;
+                    }
+                    let Some(r) = rel(&l) else { continue 'cand };
+                    writes.push(l);
+                    plan.push((ai, 0, r));
+                }
+                InstData::MemOp { kind, args: [md, ms, mn] } => {
+                    let Some(mlen) = const_len(f, mn) else { continue 'cand };
+                    let ml = loc(f, md, 0, mlen);
+                    if ml.base == sl.base {
+                        // Written; the source is somewhere else.
+                        if !sl.covers(&ml) || (kind != MemOpKind::Set && !other_ok(loc(f, ms, 0, mlen))) {
+                            continue 'cand;
+                        }
+                        let Some(r) = rel(&ml) else { continue 'cand };
+                        writes.push(ml);
+                        plan.push((ai, 0, r));
+                    } else {
+                        // Copied out before the final copy.
+                        if kind == MemOpKind::Set {
+                            continue 'cand;
+                        }
+                        let rl = loc(f, ms, 0, mlen);
+                        if !sl.covers(&rl) || !writes.iter().any(|w| w.covers(&rl)) || !other_ok(ml) {
+                            continue 'cand;
+                        }
+                        let Some(r) = rel(&rl) else { continue 'cand };
+                        plan.push((ai, 1, r));
+                    }
+                }
+                _ => continue 'cand,
+            }
+        }
+        // Nothing else reads or writes the destination range from the
+        // first access to the copy...
+        let mut next = 0;
+        for ci in first_ci..=last {
+            let insts = f.block_insts(chain[ci]);
+            let from = if ci == first_ci { first_k as usize } else { 0 };
+            let to = if ci == last { mpos as usize } else { insts.len() };
+            for &i in &insts[from..to] {
+                if next < accs.len() && accs[next].2 == i {
+                    next += 1;
+                    continue;
+                }
+                if touches_slot(f, i, ds, &dl, d_escaped) {
+                    continue 'cand;
+                }
+            }
+        }
+        // ...nor on the paths that leave the chain in between, where the
+        // destination now holds the bytes written so far: until they come
+        // back to the first access (where everything is written again) or
+        // leave the function.
+        let mut work: SmallVec<[Block; 8]> = SmallVec::new();
+        for ci in first_ci..last {
+            for &s in cfg.succs(chain[ci]) {
+                if s != chain[ci + 1] {
+                    work.push(s);
+                }
+            }
+        }
+        if !work.is_empty() {
+            seen_blocks.clear();
+            let mut count = 0;
+            while let Some(x) = work.pop() {
+                if !seen_blocks.insert(x.index()) {
+                    continue;
+                }
+                count += 1;
+                // (A path that hands the destination to someone: what it
+                // may do with it afterwards is not followed.)
+                if count > MERGE_SIDE_BLOCKS || esc_sites[ds.index()].iter().any(|s| s.0 == x) {
+                    continue 'cand;
+                }
+                let insts = f.block_insts(x);
+                let to = if x == head { first_k as usize } else { insts.len() };
+                for &i in &insts[..to] {
+                    if touches_slot(f, i, ds, &dl, d_escaped) {
+                        continue 'cand;
+                    }
+                }
+                if x != head {
+                    work.extend(cfg.succs(x).iter().copied());
+                }
+            }
+        }
+        // Merge: the accesses go to the destination, the copy disappears.
+        for &(ai, operand, r) in &plan {
+            let mut addr_at = |f: &mut Function, offset: i32| {
+                let (ni, nv) = make1(f, InstData::StackAddr { slot: ds, offset }, Type::PTR);
+                placed.entry(ai).or_default().push(ni);
+                nv
+            };
+            match *f.inst(ai) {
+                InstData::Load { ty, flags, .. } => {
+                    let a = addr_at(f, 0);
+                    f.insts[ai.index()] = InstData::Load { ty, flags: flags.without(MemFlags::ALIGNED), addr: a, offset: r };
+                }
+                InstData::Store { flags, value, .. } => {
+                    let a = addr_at(f, 0);
+                    f.insts[ai.index()] = InstData::Store { flags: flags.without(MemFlags::ALIGNED), value, addr: a, offset: r };
+                }
+                InstData::MemOp { kind, mut args } => {
+                    args[operand as usize] = addr_at(f, r);
+                    f.insts[ai.index()] = InstData::MemOp { kind, args };
+                }
+                _ => unreachable!(),
+            }
+        }
+        removed.push(mc);
+        dirty.insert(ss.index());
+        dirty.insert(ds.index());
+        for &(ci, _, _) in &accs {
+            if !touched_blocks.contains(&chain[ci]) {
+                touched_blocks.push(chain[ci]);
+            }
+        }
+        if !touched_blocks.contains(&b) {
+            touched_blocks.push(b);
+        }
+    }
+    if removed.is_empty() {
+        return false;
+    }
+    for b in touched_blocks {
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut new = Vec::with_capacity(old.len() + 8);
+        for i in old {
+            if removed.contains(&i) {
+                continue;
+            }
+            if let Some(p) = placed.get(&i) {
+                new.extend(p.iter().copied());
+            }
+            new.push(i);
+        }
+        f.blocks[b.index()].insts = new;
+    }
+    true
 }
