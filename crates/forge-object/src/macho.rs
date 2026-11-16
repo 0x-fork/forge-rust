@@ -69,9 +69,39 @@ pub(crate) fn write(
             folded_local[id.index()] = Some(funcs[fcanon[k] as usize].0);
         }
     }
+    // What a relocation of this object names. A declaration nothing here
+    // refers to gets no undefined symbol: the linker would have to look
+    // each one up, and a whole program declares every function of every
+    // crate (carnet's bench: 340 000 such symbols, 75 MB of names, around
+    // 9 500 functions).
+    let mut used_f = vec![false; decls.funcs.len()];
+    let mut used_d = vec![false; decls.datas.len()];
+    for (k, (_, cf)) in funcs.iter().enumerate() {
+        if fcanon[k] != k as u32 {
+            continue;
+        }
+        for r in &cf.relocs {
+            match r.target {
+                RelocTarget::Func(f) => used_f[f.index()] = true,
+                RelocTarget::Data(d) => used_d[d.index()] = true,
+                RelocTarget::LibCall(_) => {}
+            }
+        }
+    }
+    for d in decls.datas.iter().filter(|d| d.linkage != Linkage::Import) {
+        for r in &d.relocs {
+            match r.target {
+                IrSymbol::Func(f) => used_f[f.index()] = true,
+                IrSymbol::Data(t) => used_d[t.index()] = true,
+            }
+        }
+    }
+    if let Some(p) = decls.personality {
+        used_f[p.index()] = true;
+    }
     let mut own_sym: Vec<Option<SymbolId>> = Vec::with_capacity(decls.funcs.len());
     for (i, d) in decls.funcs.iter().enumerate() {
-        if folded_local[i].is_some() {
+        if folded_local[i].is_some() || !(defined[i] || used_f[i]) {
             own_sym.push(None);
             continue;
         }
@@ -89,14 +119,15 @@ pub(crate) fn write(
         names.insert(&d.name, sym);
         own_sym.push(Some(sym));
     }
-    let mut func_sym: Vec<SymbolId> = Vec::with_capacity(decls.funcs.len());
+    let mut func_sym: Vec<Option<SymbolId>> = Vec::with_capacity(decls.funcs.len());
     for (i, d) in decls.funcs.iter().enumerate() {
-        let sym = own_sym[folded_local[i].map_or(i, |rep| rep.index())].expect("representative has a symbol");
+        let sym = own_sym[folded_local[i].map_or(i, |rep| rep.index())];
         if folded_local[i].is_some() {
-            names.insert(&d.name, sym);
+            names.insert(&d.name, sym.expect("representative has a symbol"));
         }
         func_sym.push(sym);
     }
+    let func_sym = |f: FuncId| func_sym[f.index()].expect("a function that is defined or referenced has a symbol");
     // Data symbols. An anonymous constant with a content key is a weak
     // private-extern definition named after the key: the linker keeps one
     // copy of those of all the objects it links, and the `l` prefix
@@ -109,14 +140,20 @@ pub(crate) fn write(
     let mut by_key: FxHashMap<u128, usize> = FxHashMap::default();
     // Not folded, but has the key of an earlier constant.
     let mut same_key = vec![false; decls.datas.len()];
-    let mut data_sym: Vec<SymbolId> = Vec::with_capacity(decls.datas.len());
+    let mut data_sym: Vec<Option<SymbolId>> = Vec::with_capacity(decls.datas.len());
     for (i, d) in decls.datas.iter().enumerate() {
+        if d.linkage == Linkage::Import && !used_d[i] {
+            data_sym.push(None);
+            continue;
+        }
         let folded = dcanon[i] != i as u32;
         let first = if folded { Some(dcanon[i] as usize) } else { keys[i].and_then(|k| by_key.get(&k).copied()) };
         if let Some(first) = first {
             same_key[i] = !folded;
             let sym = data_sym[first];
-            names.insert(&d.name, sym);
+            if let Some(sym) = sym {
+                names.insert(&d.name, sym);
+            }
             data_sym.push(sym);
             continue;
         }
@@ -146,8 +183,9 @@ pub(crate) fn write(
             obj.symbol_mut(sym).name.insert(0, b'l');
         }
         names.insert(&d.name, sym);
-        data_sym.push(sym);
+        data_sym.push(Some(sym));
     }
+    let data_sym = |d: usize| data_sym[d].expect("a data object that is defined or referenced has a symbol");
 
     // Code.
     let mut func_off: Vec<(u64, u64)> = Vec::with_capacity(funcs.len());
@@ -155,12 +193,12 @@ pub(crate) fn write(
         if fcanon[k] != k as u32 {
             let (off, len) = func_off[fcanon[k] as usize];
             if folded_local[id.index()].is_none() {
-                obj.set_symbol_data(func_sym[id.index()], text, off, len);
+                obj.set_symbol_data(func_sym(*id), text, off, len);
             }
             func_off.push((off, len));
             continue;
         }
-        let off = obj.add_symbol_data(func_sym[id.index()], text, &cf.code, cf.align.max(4) as u64);
+        let off = obj.add_symbol_data(func_sym(*id), text, &cf.code, cf.align.max(4) as u64);
         func_off.push((off, cf.code.len() as u64));
     }
 
@@ -209,9 +247,9 @@ pub(crate) fn write(
             obj.section_id(sec)
         };
         let off = if matches!(sec, StandardSection::UninitializedData | StandardSection::UninitializedTls) {
-            obj.add_symbol_bss(data_sym[i], sec_id, d.bytes.len() as u64, align)
+            obj.add_symbol_bss(data_sym(i), sec_id, d.bytes.len() as u64, align)
         } else {
-            obj.add_symbol_data(data_sym[i], sec_id, &d.bytes, align)
+            obj.add_symbol_data(data_sym(i), sec_id, &d.bytes, align)
         };
         data_off[i] = Some((sec_id, off));
     }
@@ -221,8 +259,8 @@ pub(crate) fn write(
     let mut extra: FxHashMap<&'static str, SymbolId> = FxHashMap::default();
     let mut sym_for = |obj: &mut Object<'_>, t: RelocTarget| -> SymbolId {
         match t {
-            RelocTarget::Func(f) => func_sym[f.index()],
-            RelocTarget::Data(d) => data_sym[d.index()],
+            RelocTarget::Func(f) => func_sym(f),
+            RelocTarget::Data(d) => data_sym(d.index()),
             RelocTarget::LibCall(lc) => {
                 let n = lc.symbol_name();
                 if let Some(&s) = names.get(n) {
@@ -302,8 +340,8 @@ pub(crate) fn write(
         let Some((sec, off)) = data_off[i] else { continue };
         for r in &d.relocs {
             let symbol = match r.target {
-                IrSymbol::Func(f) => func_sym[f.index()],
-                IrSymbol::Data(t) => data_sym[t.index()],
+                IrSymbol::Func(f) => func_sym(f),
+                IrSymbol::Data(t) => data_sym(t.index()),
             };
             obj.add_relocation(
                 sec,
@@ -356,7 +394,7 @@ pub(crate) fn write(
         if !lsda_relocs.is_empty() {
             let et = obj.add_section(b"__TEXT".to_vec(), b"__gcc_except_tab".to_vec(), SectionKind::ReadOnlyData);
             let personality = match decls.personality {
-                Some(p) => func_sym[p.index()],
+                Some(p) => func_sym(p),
                 None => match names.get("rust_eh_personality") {
                     Some(&s) => s,
                     None => obj.add_symbol(Symbol {
