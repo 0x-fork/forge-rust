@@ -436,9 +436,16 @@ impl Scans {
 
     /// Parses the modules, in parallel: the functions the program reaches
     /// (see [`Scans::live`]) with their bodies, the others as declarations.
-    /// `FORGE_LTO_NO_PRUNE=1` (a debugging aid) parses every body.
+    /// `FORGE_LTO_NO_PRUNE=1` (a debugging aid) parses every body;
+    /// `FORGE_LTO_PRUNE=1` takes this path whatever the size of the
+    /// modules (see [`EAGER_MAX`]).
     fn load(self, own: &mut dyn Iterator<Item = &str>) -> Result<Vec<Loaded>, String> {
         let live = if crate::env_flag("FORGE_LTO_NO_PRUNE") || crate::env_flag("FORGE_LTO_NO_INTERNALIZE") { None } else { Some(self.live(own)) };
+        self.parse(live)
+    }
+
+    /// [`Scans::load`], given the nodes that are reached (`None`: all).
+    fn parse(self, live: Option<Vec<bool>>) -> Result<Vec<Loaded>, String> {
         let (live, nodes) = (&live, &self.nodes);
         std::thread::scope(|s| {
             let handles: Vec<_> = self
@@ -473,13 +480,37 @@ impl Scans {
     }
 }
 
+/// The dependencies' modules, as the prefetch thread leaves them.
+enum Deps {
+    /// Parsed, every body.
+    Parsed(Vec<Loaded>),
+    /// Scanned: parsed once the executable's own module says what it
+    /// reaches.
+    Scanned(Scans),
+}
+
+/// Up to this much text, the modules are parsed whole by the prefetch
+/// thread: that is hidden behind rustc's work on the executable's own
+/// code (on synbench, 105 ms of reading behind 110 ms of mono item
+/// collection), where parsing what is reached afterwards is not (half of
+/// those 105 ms). Above, there is more to skip than that work hides
+/// (carnet's perf bench: 636 MB, two thirds of it not reached).
+const EAGER_MAX: usize = 64 << 20;
+
+/// Reads the modules at `paths` for [`prefetch`].
+fn fetch(paths: &[PathBuf]) -> Result<Deps, String> {
+    let scans = scan_all(paths)?;
+    let size: usize = scans.files.iter().map(|f| f.text.len()).sum();
+    if size <= EAGER_MAX && !crate::env_flag("FORGE_LTO_PRUNE") { Ok(Deps::Parsed(scans.parse(None)?)) } else { Ok(Deps::Scanned(scans)) }
+}
+
 /// What the prefetch thread found.
 struct Fetched {
     /// The key of the dependencies' modules, when the build has a cache.
     deps_key: Option<String>,
     /// The modules; `None` when the cache is expected to have the result
     /// (see [`prefetch`]) and nothing was read.
-    loaded: Option<Result<Scans, String>>,
+    loaded: Option<Result<Deps, String>>,
 }
 
 enum Fetch {
@@ -507,8 +538,7 @@ pub(crate) fn hint() -> &'static str {
 static PREFETCH: std::sync::Mutex<Option<(Vec<PathBuf>, Fetch)>> = std::sync::Mutex::new(None);
 
 /// Starts reading and scanning the modules at `paths` on another thread, while rustc
-/// collects and lowers the executable's own code (on synbench, that hides
-/// the 105 ms of reading behind the 110 ms of mono item collection).
+/// collects and lowers the executable's own code (see [`EAGER_MAX`]).
 /// With a cache ([`cache_root`]) the thread also hashes the files: while
 /// it scans them, or, when the last build of the same source (`hint`)
 /// left its result in the cache, before, and then it only scans them if
@@ -517,16 +547,16 @@ pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
     let _ = HINT.set(hint.clone());
     let owned = paths.to_vec();
     let handle = std::thread::spawn(move || {
-        let Some(root) = cache_root() else { return Fetched { deps_key: None, loaded: Some(scan_all(&owned)) } };
+        let Some(root) = cache_root() else { return Fetched { deps_key: None, loaded: Some(fetch(&owned)) } };
         match std::fs::read_to_string(hint_path(&root, &hint)) {
             Ok(expected) => {
                 let deps_key = deps_key_of(&owned);
                 let known = deps_key.as_deref() == Some(expected.trim());
-                Fetched { deps_key, loaded: if known { None } else { Some(scan_all(&owned)) } }
+                Fetched { deps_key, loaded: if known { None } else { Some(fetch(&owned)) } }
             }
             Err(_) => std::thread::scope(|s| {
                 let key = s.spawn(|| deps_key_of(&owned));
-                let loaded = Some(scan_all(&owned));
+                let loaded = Some(fetch(&owned));
                 Fetched { deps_key: key.join().ok().flatten(), loaded }
             }),
         }
@@ -541,8 +571,11 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
     let pending = PREFETCH.lock().unwrap().take();
     if let Some((p, f)) = pending {
         if p == paths {
-            if let Some(scans) = f.wait().loaded {
-                return scans?.load(own);
+            match f.wait().loaded {
+                Some(Ok(Deps::Parsed(loaded))) => return Ok(loaded),
+                Some(Ok(Deps::Scanned(scans))) => return scans.load(own),
+                Some(Err(e)) => return Err(e),
+                None => {}
             }
         }
     }
