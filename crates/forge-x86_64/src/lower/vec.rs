@@ -414,9 +414,11 @@ impl<'a> Lower<'a> {
             BinaryOp::Smax if s < 3 => Some(([sse::PMAXSB, sse::PMAXSW, sse::PMAXSD][s], true)),
             BinaryOp::Umin if s < 3 => Some(([sse::PMINUB, sse::PMINUW, sse::PMINUD][s], true)),
             BinaryOp::Umax if s < 3 => Some(([sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s], true)),
-            BinaryOp::Fadd => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, true)),
+            // Float add and multiply do not commute: of two NaN lanes the
+            // result is the first operand's.
+            BinaryOp::Fadd => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, false)),
             BinaryOp::Fsub => Some((if f32s { sse::SUBPS } else { sse::SUBPD }, false)),
-            BinaryOp::Fmul => Some((if f32s { sse::MULPS } else { sse::MULPD }, true)),
+            BinaryOp::Fmul => Some((if f32s { sse::MULPS } else { sse::MULPD }, false)),
             BinaryOp::Fdiv => Some((if f32s { sse::DIVPS } else { sse::DIVPD }, false)),
             _ => None,
         };
@@ -451,8 +453,12 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::VAlu { op: sse::POR, comm: true, rd: v, rn: ma, rm: t2 });
                     self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: u, rn: t1, rm: v });
                 }
-                // rd = mb ? t2 : u
-                self.vselect(rd, mb, t2, u);
+                // r = mb ? t2 : u, and rd = r - 0: r, but for the lanes
+                // where both are NaN, which get the first one (t2) quieted
+                // as the reference has it.
+                let (r, zero) = (self.new_vec(), self.vconst([0, 0]));
+                self.vselect(r, mb, t2, u);
+                self.emit(MInst::VAlu { op: if f32s { sse::SUBPS } else { sse::SUBPD }, comm: false, rd, rn: r, rm: zero });
             }
             BinaryOp::Fcopysign => {
                 let sign = self.vconst(Self::lane_splat(shape, 1 << (shape.lane_bits() - 1)));
