@@ -436,7 +436,11 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
             // into a target directory cargo considers up to date): when the
             // mode was not asked for by name, the executable is linked the
             // usual way, from the objects the rlibs always carry.
-            let loaded = match crate::lto::take_or_read(&paths) {
+            // What the executable's own code names is what it can reach
+            // of the dependencies.
+            let decls = &module.module.decls;
+            let mut own = decls.funcs.iter().map(|d| d.name.as_str()).chain(decls.datas.iter().map(|d| d.name.as_str()));
+            let loaded = match crate::lto::take_or_read(&paths, &mut own) {
                 Ok(loaded) => loaded,
                 Err(e) if crate::lto::auto() => {
                     if crate::env_flag("FORGE_TIME") {

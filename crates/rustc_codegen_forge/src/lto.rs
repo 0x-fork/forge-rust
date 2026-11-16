@@ -169,7 +169,95 @@ pub(crate) struct Loaded {
     pub level: u8,
 }
 
-fn read(path: &Path) -> Result<Loaded, String> {
+// ---- reading the dependencies' modules ----
+//
+// A program uses a part of what its dependencies define (carnet's perf
+// bench: a third of the functions of its 362 crates), and the optimizer
+// drops the rest as soon as it has the whole module. Parsing those bodies
+// and linking them into the module was most of the cost of reading: so
+// the text of each module is only cut into its top-level items at first
+// (`scan`, while rustc works on the executable's own code), what the
+// program can reach is marked on the names (`Scans::live`: the same walk
+// as the optimizer's, on a graph that can only be larger), and a function
+// that is not reached is parsed as its declaration.
+
+/// A symbol a module's text names.
+struct Sym {
+    /// Hash of the name (two names with one hash are one node: more is
+    /// reached, never less).
+    hash: u64,
+    /// The module's own (a `local` symbol that is not a mangled function:
+    /// `merge_modules` makes one function of the local copies of those).
+    own: bool,
+    /// Defined here, and another object can name it once the program is
+    /// linked: not a function the whole-program step makes local.
+    root: bool,
+}
+
+/// A function a module defines: `text[start..end]` is the item, from
+/// `func` to the line of its `}`; `brace` is where ` {` begins.
+struct FuncItem {
+    sym: u32,
+    start: usize,
+    brace: usize,
+    end: usize,
+    /// The symbols the body names.
+    refs: Vec<u32>,
+}
+
+struct Scan {
+    text: String,
+    /// Where the module itself begins in `text`.
+    ir: usize,
+    private: Vec<String>,
+    asm_syms: Vec<String>,
+    level: u8,
+    syms: Vec<Sym>,
+    funcs: Vec<FuncItem>,
+    /// The data objects defined here: the symbol, what its relocations name.
+    datas: Vec<(u32, Vec<u32>)>,
+}
+
+fn name_hash(name: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(name.as_bytes());
+    h.finish()
+}
+
+fn is_mangled(name: &str) -> bool {
+    name.starts_with("_R") || name.starts_with("_ZN")
+}
+
+/// The symbol at the start of `s` (what follows an `@`), as the lexer cuts it.
+fn sym_at(s: &str) -> &str {
+    let end = s.bytes().position(|c| matches!(c, b' ' | b'\t' | b'\n' | b'(' | b')' | b',' | b'+' | b'-' | b'\r')).unwrap_or(s.len());
+    &s[..end]
+}
+
+fn intern<'a>(table: &mut rustc_hash::FxHashMap<&'a str, u32>, syms: &mut Vec<Sym>, name: &'a str) -> u32 {
+    *table.entry(name).or_insert_with(|| {
+        syms.push(Sym { hash: name_hash(name), own: false, root: false });
+        syms.len() as u32 - 1
+    })
+}
+
+/// The symbols `line` names, added to `out`.
+fn refs_in<'a>(table: &mut rustc_hash::FxHashMap<&'a str, u32>, syms: &mut Vec<Sym>, mut line: &'a str, out: &mut Vec<u32>) {
+    while let Some(at) = line.find('@') {
+        line = &line[at + 1..];
+        let name = sym_at(line);
+        out.push(intern(table, syms, name));
+        line = &line[name.len()..];
+    }
+}
+
+/// The linkage in what follows the name of a `decl`, `func` or `data` line.
+fn linkage_of(after_name: &str) -> Option<&str> {
+    after_name.split_ascii_whitespace().find(|w| matches!(*w, "import" | "export" | "hidden" | "local" | "weak"))
+}
+
+fn scan(path: &Path) -> Result<Scan, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
@@ -183,16 +271,206 @@ fn read(path: &Path) -> Result<Loaded, String> {
         rest = r;
     }
     let asm_syms = names.split_off(np);
-    let module = ir::parse::parse_module(rest).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Loaded { module, private: names, asm_syms, level: level as u8 })
+    let private = names;
+    let ir = text.len() - rest.len();
+
+    // The names this module's functions keep for other objects.
+    let internal: rustc_hash::FxHashSet<&str> = private.iter().map(|n| n.as_str()).collect();
+    let asm: rustc_hash::FxHashSet<&str> = asm_syms.iter().map(|n| n.as_str()).collect();
+    let mut table: rustc_hash::FxHashMap<&str, u32> = Default::default();
+    let mut syms: Vec<Sym> = Vec::new();
+    let mut funcs: Vec<FuncItem> = Vec::new();
+    let mut datas: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut cur: Option<FuncItem> = None;
+    let mut pos = ir;
+    while pos < text.len() {
+        let end = text[pos..].find('\n').map_or(text.len(), |n| pos + n);
+        let line = &text[pos..end];
+        let next = (end + 1).min(text.len());
+        if let Some(f) = cur.as_mut() {
+            if line == "}" {
+                f.end = next;
+                f.refs.sort_unstable();
+                f.refs.dedup();
+                funcs.push(cur.take().unwrap());
+            } else {
+                refs_in(&mut table, &mut syms, line, &mut f.refs);
+            }
+        } else if let Some(r) = line.strip_prefix("func @").or_else(|| line.strip_prefix("decl @")) {
+            let name = sym_at(r);
+            let link = linkage_of(&r[name.len()..]).ok_or_else(bad)?;
+            let id = intern(&mut table, &mut syms, name);
+            let defined = line.starts_with("func");
+            let s = &mut syms[id as usize];
+            s.own = link == "local" && !is_mangled(name);
+            if defined {
+                s.root = match link {
+                    "local" => false,
+                    "hidden" | "export" => !internal.contains(name) || asm.contains(name),
+                    _ => true,
+                };
+                let brace = line.strip_suffix(" {").ok_or_else(bad)?.len() + pos;
+                cur = Some(FuncItem { sym: id, start: pos, brace, end: 0, refs: Vec::new() });
+            }
+        } else if let Some(r) = line.strip_prefix("data @") {
+            let name = sym_at(r);
+            let link = linkage_of(&r[name.len()..]).ok_or_else(bad)?;
+            let id = intern(&mut table, &mut syms, name);
+            let s = &mut syms[id as usize];
+            s.own = link == "local";
+            s.root = !matches!(link, "local" | "import");
+            if link != "import" {
+                // The relocations follow the contents (a string, with `\`
+                // escapes).
+                let mut tail = &r[name.len()..];
+                if let Some(q) = tail.find('"') {
+                    let b = tail.as_bytes();
+                    let mut i = q + 1;
+                    while i < b.len() && b[i] != b'"' {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                    tail = tail.get(i..).unwrap_or("");
+                }
+                let mut refs = Vec::new();
+                refs_in(&mut table, &mut syms, tail, &mut refs);
+                datas.push((id, refs));
+            }
+        } else if let Some(r) = line.strip_prefix("personality @") {
+            let id = intern(&mut table, &mut syms, sym_at(r));
+            syms[id as usize].root = true;
+        }
+        pos = next;
+    }
+    if cur.is_some() {
+        return Err(bad());
+    }
+    Ok(Scan { text, ir, private, asm_syms, level: level as u8, syms, funcs, datas })
 }
 
-/// Reads the modules at `paths`, in parallel.
-pub(crate) fn read_all(paths: &[PathBuf]) -> Result<Vec<Loaded>, String> {
-    std::thread::scope(|s| {
-        let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || read(p))).collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()))).collect()
-    })
+/// The modules of a program's dependencies, scanned.
+pub(crate) struct Scans {
+    files: Vec<Scan>,
+    /// Per file and symbol, its node.
+    nodes: Vec<Vec<u32>>,
+    /// The node of a name that is not a module's own.
+    by_name: rustc_hash::FxHashMap<u64, u32>,
+    /// Per node: the functions (file, index) and data objects that define it.
+    defs: Vec<SmallVec<[(u32, u32, bool); 1]>>,
+    roots: Vec<u32>,
+}
+
+use smallvec::SmallVec;
+
+fn scan_all(paths: &[PathBuf]) -> Result<Scans, String> {
+    let files: Vec<Scan> = std::thread::scope(|s| {
+        let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || scan(p))).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()))).collect::<Result<_, _>>()
+    })?;
+    let mut by_name: rustc_hash::FxHashMap<u64, u32> = Default::default();
+    let mut nodes: Vec<Vec<u32>> = Vec::with_capacity(files.len());
+    let mut n = 0u32;
+    let mut roots = Vec::new();
+    for f in &files {
+        let mut of = Vec::with_capacity(f.syms.len());
+        for s in &f.syms {
+            let id = if s.own {
+                n += 1;
+                n - 1
+            } else {
+                *by_name.entry(s.hash).or_insert_with(|| {
+                    n += 1;
+                    n - 1
+                })
+            };
+            if s.root {
+                roots.push(id);
+            }
+            of.push(id);
+        }
+        nodes.push(of);
+    }
+    let mut defs: Vec<SmallVec<[(u32, u32, bool); 1]>> = vec![SmallVec::new(); n as usize];
+    for (fi, f) in files.iter().enumerate() {
+        for (k, item) in f.funcs.iter().enumerate() {
+            defs[nodes[fi][item.sym as usize] as usize].push((fi as u32, k as u32, true));
+        }
+        for (k, (sym, _)) in f.datas.iter().enumerate() {
+            defs[nodes[fi][*sym as usize] as usize].push((fi as u32, k as u32, false));
+        }
+    }
+    Ok(Scans { files, nodes, by_name, defs, roots })
+}
+
+impl Scans {
+    /// The nodes the program reaches: from the roots of the modules and
+    /// from `own`, the names the executable's own module declares.
+    fn live(&self, own: &mut dyn Iterator<Item = &str>) -> Vec<bool> {
+        let mut live = vec![false; self.defs.len()];
+        let mut work: Vec<u32> = Vec::new();
+        for &r in &self.roots {
+            if !std::mem::replace(&mut live[r as usize], true) {
+                work.push(r);
+            }
+        }
+        for name in own {
+            if let Some(&r) = self.by_name.get(&name_hash(name)) {
+                if !std::mem::replace(&mut live[r as usize], true) {
+                    work.push(r);
+                }
+            }
+        }
+        while let Some(x) = work.pop() {
+            for &(fi, k, func) in &self.defs[x as usize] {
+                let f = &self.files[fi as usize];
+                let refs = if func { &f.funcs[k as usize].refs } else { &f.datas[k as usize].1 };
+                for &r in refs {
+                    let y = self.nodes[fi as usize][r as usize];
+                    if !std::mem::replace(&mut live[y as usize], true) {
+                        work.push(y);
+                    }
+                }
+            }
+        }
+        live
+    }
+
+    /// Parses the modules, in parallel: the functions the program reaches
+    /// (see [`Scans::live`]) with their bodies, the others as declarations.
+    /// `FORGE_LTO_NO_PRUNE=1` (a debugging aid) parses every body.
+    fn load(self, own: &mut dyn Iterator<Item = &str>) -> Result<Vec<Loaded>, String> {
+        let live = if crate::env_flag("FORGE_LTO_NO_PRUNE") || crate::env_flag("FORGE_LTO_NO_INTERNALIZE") { None } else { Some(self.live(own)) };
+        let (live, nodes) = (&live, &self.nodes);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .files
+                .into_iter()
+                .enumerate()
+                .map(|(fi, f)| {
+                    s.spawn(move || {
+                        let dead = |item: &FuncItem| live.as_ref().is_some_and(|l| !l[nodes[fi][item.sym as usize] as usize]);
+                        let module = if f.funcs.iter().any(dead) {
+                            let mut text = String::with_capacity(f.text.len() - f.ir);
+                            let mut at = f.ir;
+                            for item in f.funcs.iter().filter(|i| dead(i)) {
+                                text.push_str(&f.text[at..item.start]);
+                                text.push_str("decl");
+                                text.push_str(&f.text[item.start + 4..item.brace]);
+                                text.push('\n');
+                                at = item.end;
+                            }
+                            text.push_str(&f.text[at..]);
+                            ir::parse::parse_module(&text)
+                        } else {
+                            ir::parse::parse_module(&f.text[f.ir..])
+                        };
+                        let module = module.map_err(|e| format!("a Forge LTO module: {e}"))?;
+                        Ok(Loaded { module, private: f.private, asm_syms: f.asm_syms, level: f.level })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()))).collect()
+        })
+    }
 }
 
 /// What the prefetch thread found.
@@ -201,7 +479,7 @@ struct Fetched {
     deps_key: Option<String>,
     /// The modules; `None` when the cache is expected to have the result
     /// (see [`prefetch`]) and nothing was read.
-    loaded: Option<Result<Vec<Loaded>, String>>,
+    loaded: Option<Result<Scans, String>>,
 }
 
 enum Fetch {
@@ -228,27 +506,27 @@ pub(crate) fn hint() -> &'static str {
 
 static PREFETCH: std::sync::Mutex<Option<(Vec<PathBuf>, Fetch)>> = std::sync::Mutex::new(None);
 
-/// Starts reading the modules at `paths` on another thread, while rustc
+/// Starts reading and scanning the modules at `paths` on another thread, while rustc
 /// collects and lowers the executable's own code (on synbench, that hides
 /// the 105 ms of reading behind the 110 ms of mono item collection).
 /// With a cache ([`cache_root`]) the thread also hashes the files: while
-/// it parses them, or, when the last build of the same source (`hint`)
-/// left its result in the cache, before, and then it only parses them if
+/// it scans them, or, when the last build of the same source (`hint`)
+/// left its result in the cache, before, and then it only scans them if
 /// they are not the ones that build read.
 pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
     let _ = HINT.set(hint.clone());
     let owned = paths.to_vec();
     let handle = std::thread::spawn(move || {
-        let Some(root) = cache_root() else { return Fetched { deps_key: None, loaded: Some(read_all(&owned)) } };
+        let Some(root) = cache_root() else { return Fetched { deps_key: None, loaded: Some(scan_all(&owned)) } };
         match std::fs::read_to_string(hint_path(&root, &hint)) {
             Ok(expected) => {
                 let deps_key = deps_key_of(&owned);
                 let known = deps_key.as_deref() == Some(expected.trim());
-                Fetched { deps_key, loaded: if known { None } else { Some(read_all(&owned)) } }
+                Fetched { deps_key, loaded: if known { None } else { Some(scan_all(&owned)) } }
             }
             Err(_) => std::thread::scope(|s| {
                 let key = s.spawn(|| deps_key_of(&owned));
-                let loaded = Some(read_all(&owned));
+                let loaded = Some(scan_all(&owned));
                 Fetched { deps_key: key.join().ok().flatten(), loaded }
             }),
         }
@@ -256,18 +534,19 @@ pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
     *PREFETCH.lock().unwrap() = Some((paths.to_vec(), Fetch::Running(handle)));
 }
 
-/// The modules at `paths`: the prefetched ones when they are the same
-/// files, else read now.
-pub(crate) fn take_or_read(paths: &[PathBuf]) -> Result<Vec<Loaded>, String> {
+/// The modules at `paths` (scanned ahead when they are the same files),
+/// with the bodies a program can reach whose own module declares the
+/// names `own`.
+pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str>) -> Result<Vec<Loaded>, String> {
     let pending = PREFETCH.lock().unwrap().take();
     if let Some((p, f)) = pending {
         if p == paths {
-            if let Some(loaded) = f.wait().loaded {
-                return loaded;
+            if let Some(scans) = f.wait().loaded {
+                return scans?.load(own);
             }
         }
     }
-    read_all(paths)
+    scan_all(paths)?.load(own)
 }
 
 // ---- the cache of the whole-program step ----
