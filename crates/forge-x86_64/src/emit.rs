@@ -2114,11 +2114,13 @@ impl Emitter<'_> {
                 self.sse(op, d, b);
                 self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, X15);
                 let done = self.jmp8();
+                // A NaN operand: the other one; of two NaNs the first, as
+                // the vector form and the reference do.
                 self.bind8(nan);
-                self.sse(cmp, a, a);
-                self.movaps(d, b);
-                let done2 = self.jcc8(Cc::P);
+                self.sse(cmp, b, b);
                 self.movaps(d, a);
+                let done2 = self.jcc8(Cc::P);
+                self.movaps(d, b);
                 self.bind8(done);
                 self.bind8(done2);
             }

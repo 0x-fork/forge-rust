@@ -314,3 +314,75 @@ int main(void) {
     let nan = forge_interp::eval::binary(forge::ir::BinaryOp::Fdiv, forge::ir::Type::F64, inf, inf).ok().unwrap();
     assert_eq!(nan >> 63 == 1, x86);
 }
+
+/// `fmin`/`fmax` of two NaNs is the first one, on both targets and in the
+/// scalar form as in the vector one (progen seed 7732180 on x86_64 at O0:
+/// `vreduce_fmin.f32x4` of four NaNs folds the lanes with the scalar
+/// operation, which returned the second NaN, of the other sign, and
+/// `fcopysign` read it).
+#[test]
+fn fmin_of_two_nans_is_the_first() {
+    require_cc!();
+    let ir = r#"
+func @min2(f64, f64) -> i64 export {
+block0(v0: f64, v1: f64):
+  v2 = fmin v0, v1
+  v3 = bitcast.i64 v2
+  return v3
+}
+func @max2(f32, f32) -> i32 export {
+block0(v0: f32, v1: f32):
+  v2 = fmax v0, v1
+  v3 = bitcast.i32 v2
+  return v3
+}
+func @redmin(i64) -> i32 export {
+block0(v0: i64):
+  v1 = load.v128 notrap aligned v0
+  v2 = vreduce_fmin.f32x4 v1
+  v3 = bitcast.i32 v2
+  return v3
+}
+func @redmax(i64) -> i64 export {
+block0(v0: i64):
+  v1 = load.v128 notrap aligned v0
+  v2 = vreduce_fmax.f64x2 v1
+  v3 = bitcast.i64 v2
+  return v3
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+uint64_t min2(double, double), redmax(void *);
+uint32_t max2(float, float), redmin(void *);
+static double d(uint64_t b) { double x; memcpy(&x, &b, 8); return x; }
+static float f(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
+int main(void) {
+  volatile uint64_t p = 0x7ff8000000000001ull, q = 0xfff8000000000002ull;
+  volatile uint32_t pf = 0x7fc00001u, qf = 0xffc00002u;
+  volatile double one = 1.0;
+  _Alignas(16) uint64_t vq[2] = {q, p};
+  _Alignas(16) uint32_t wr[4] = {qf, pf, qf, pf};
+  printf("%llx %llx %x %x\n", (unsigned long long)min2(d(p), d(q)), (unsigned long long)min2(d(q), d(p)), max2(f(pf), f(qf)), max2(f(qf), f(pf)));
+  printf("%llx %llx %x %x\n", (unsigned long long)min2(d(p), one), (unsigned long long)min2(one, d(q)), max2(f(pf), 1.0f), max2(1.0f, f(qf)));
+  printf("%x %llx\n", redmin(wr), (unsigned long long)redmax(vq));
+  return 0;
+}
+"#;
+    // A NaN and a number: the number.
+    let want = "7ff8000000000001 fff8000000000002 7fc00001 ffc00002\n\
+                3ff0000000000000 3ff0000000000000 3f800000 3f800000\n\
+                ffc00002 fff8000000000002\n";
+    assert_eq!(common::run("nanmin0", ir, c), want);
+    assert_eq!(common::run_opt("nanmin2", ir, c, forge::OptLevel::O2), want);
+    // The reference agrees.
+    use forge::ir::{BinaryOp, Type};
+    forge_interp::eval::set_x86_nans(common::test_triple().starts_with("x86_64"));
+    let (p, q) = (0x7ff8_0000_0000_0001u128, 0xfff8_0000_0000_0002u128);
+    for op in [BinaryOp::Fmin, BinaryOp::Fmax] {
+        assert_eq!(forge_interp::eval::binary(op, Type::F64, q, p).ok().unwrap(), q, "{op:?}");
+        assert_eq!(forge_interp::eval::binary(op, Type::F64, p, q).ok().unwrap(), p, "{op:?}");
+    }
+}
