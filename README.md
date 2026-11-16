@@ -658,7 +658,7 @@ What the step costs is what the program reaches, not what its
 dependencies define. It used to be the reverse: with carnet's 362 crates
 in one module, the perf bench's executable took 9 s and 50 s of CPU to
 build (2.5 s without the step), and the application's own build went from
-57 to 88 s. Four things, measured on the rustc of that executable alone
+57 to 88 s. Five things, measured on the rustc of that executable alone
 (instructions retired; the same command replayed on the same
 dependencies):
 
@@ -669,11 +669,12 @@ dependencies):
 | no undefined symbol for a declaration nothing refers to (Mach-O; ELF and COFF did this) | 341 G | the object named every function of every crate: 342 875 undefined symbols, 75 MB of names, all looked up by the linker. The object is 21 MB |
 | unreached code is removed before the call graph is built | | what dead code took the address of, or called into a recursive family from outside, is no longer held back by it |
 | only the bodies the program reaches are parsed and linked | 207 G | 65 430 functions were read for 20 511 reached. The modules' texts are cut into items while rustc lowers the executable's own code, a walk over the names marks what can be reached (it can only reach more than the optimizer's), and the rest is parsed as declarations. Peak memory 6.7 → 3.2 GB |
+| the parser's tokens are slices of the text | 176 G | each name was a string allocated by the lexer and copied again when the parser took the token; the names of a body's values and blocks were allocated a third time. Reading the reached bodies: 456 → 235 ms |
 
-The executable is the same file, byte for byte, with and without the last
-change (`FORGE_LTO_NO_PRUNE=1`), and its `__text` is within 0.1% of what
+The executable is the same file, byte for byte, with and without the
+pruned read (`FORGE_LTO_NO_PRUNE=1`), and its `__text` is within 0.1% of what
 it was (12 348 016 → 12 338 928): the linker already removed what the
-module no longer compiles. On a quiet machine that rustc takes 3.2 s
+module no longer compiles. On a quiet machine that rustc takes 2.7 s
 against 2.45 s without the whole-program step. Up to 64 MB of modules
 (synbench and realworld have 13) they are parsed whole as before, while
 rustc works on the executable's own code: parsing only what is reached
@@ -690,7 +691,10 @@ after each crate did so for an object that no link uses. That is most of
 what is left of the step: 6.6 s in the backend, of the 10.5 s it adds to
 the application's executable (12 s before), and 2.9 s to parse what is
 reached (the old read parsed everything while rustc worked on the
-executable's own code, and was waited for 2.3 s).
+executable's own code, and was waited for 2.3 s). Those builds were
+timed before the parser's change: with it that read takes 1.6 to 1.8 s
+(two builds under a load of 30 to 50, where the wall times of whole
+builds no longer compare: 85.5 and 102 s for main, 84.3 and 99.6 s).
 
 Run time is what it was (minimum of 7 interleaved rounds, cargo's best,
 main, now): a page 21.82, 22.02, 22.16 ms; typing 3.33, 3.25, 3.38 µs;
