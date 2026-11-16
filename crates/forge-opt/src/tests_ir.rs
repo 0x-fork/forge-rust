@@ -2455,6 +2455,42 @@ fn str_eq_memcmp_is_expanded() {
     assert_has(&t, "load.i64");
 }
 
+/// A loop whose bound is arithmetic on constants that nothing folded yet
+/// (`len - (len & 7)` with `len = 8`, as in an inlined `Hasher::write`): one
+/// trip, the loop goes away.
+const UNFOLDED_BOUND: &str = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 0
+  v3 = isub v1, v2
+  v4 = iconst.i64 7
+  v5 = band v3, v4
+  v6 = isub v3, v5
+  jump block1(v2, v0)
+block1(v7: i64, v8: i64):
+  v9 = icmp ult v7, v6
+  brif v9, block2, block3
+block2:
+  v10 = iadd v8, v7
+  v11 = imul v10, v10
+  v12 = iadd v7, v1
+  jump block1(v12, v11)
+block3:
+  return v8
+}
+"#;
+
+#[test]
+fn loop_with_unfolded_constant_bound_is_unrolled() {
+    use forge_interp::Val;
+    let m = passes(UNFOLDED_BOUND, &["unroll", "cfg_simplify"]);
+    let t = text(&m, "f");
+    assert_not(&t, "brif");
+    assert_has(&t, "imul");
+    check_runs(UNFOLDED_BOUND, &m, &[("f", vec![Val::u64(3)]), ("f", vec![Val::u64(u64::MAX)])]);
+}
+
 /// `memcmp` of a constant length whose sign is used (`[u8; N]: Ord`).
 /// Rows of 24 bytes; they differ in the first byte, the middle, the last
 /// byte of a 16-byte key, with bytes over 0x7f (the order is unsigned).
