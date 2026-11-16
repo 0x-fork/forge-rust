@@ -136,6 +136,21 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if let Some(p) = d.personality {
         writeln!(out, "personality @{}", d.funcs[p.index()].name)?;
     }
+    if let Some(dbg) = &d.debug {
+        let esc = |s: &str| escape_bytes(s.as_bytes());
+        writeln!(out, "debug {} {} {}", esc(&dbg.producer), esc(&dbg.name), esc(&dbg.comp_dir))?;
+        for f in &dbg.files {
+            writeln!(out, "dfile {}", esc(f))?;
+        }
+        for f in &dbg.funcs {
+            let sym = &d.funcs[f.func.index()].name;
+            write!(out, "dfunc @{sym} {} {} {}", esc(&f.name), f.file, f.line)?;
+            if f.linkage_name != *sym {
+                write!(out, " {}", esc(&f.linkage_name))?;
+            }
+            writeln!(out)?;
+        }
+    }
     for (i, f) in d.funcs.iter().enumerate() {
         if has_body(FuncId::new(i)) {
             continue;
@@ -223,6 +238,8 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
     for (i, s) in f.sigs.iter().enumerate() {
         writeln!(out, "  sig{} = {}", i, sig_to_string(s))?;
     }
+    // The source location of the instructions that follow (`loc 0`: none).
+    let mut loc = 0u32;
     for &b in &f.layout {
         write!(out, "{b}")?;
         let params = f.block_params(b);
@@ -242,6 +259,13 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         }
         out.push('\n');
         for &inst in f.block_insts(b) {
+            if !f.locs.is_empty() {
+                let l = f.locs.get(inst.index()).copied().unwrap_or(0);
+                if l != loc {
+                    writeln!(out, "  loc {l}")?;
+                    loc = l;
+                }
+            }
             out.push_str("  ");
             write_inst(out, f, decls, inst)?;
             out.push('\n');

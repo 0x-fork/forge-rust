@@ -984,12 +984,20 @@ objects in `.debug_*` sections.
   macro expansion has the line of the macro's use.
 * Locations are per IR instruction (`Function::locs`) and best effort
   through the optimizer: instructions it creates or inlines have none.
-  The whole-program mode drops debug info.
+* The whole-program mode keeps them: a library's module
+  (`lib*.forge-lto`) carries its file table, its functions' entries and
+  the instructions' locations (`loc` lines), and the executable's one
+  object has one compile unit with the files its kept functions name
+  (`debug = "line-tables-only"` or `debug = true` in the release profile:
+  backtraces, `atos`, `dwarfdump --debug-line`, lldb breakpoints). A
+  frame inlined across crates has the line of the caller's statement.
 * Without `-Cdebuginfo` nothing changes: release binaries are
   byte-identical. A dev build of `bench/realworld` takes about 6% more
   CPU with it than with `debug = 0`.
 * `tests/run_debuginfo.sh` checks `dwarfdump --verify`, the backtrace
-  lines and an lldb breakpoint, for DWARF in the objects and in a .dSYM.
+  lines and an lldb breakpoint, for DWARF in the objects and in a .dSYM,
+  then the same for a two-crate workspace built by `forge build --release`
+  (the whole-program step).
 
 ## Not supported yet
 

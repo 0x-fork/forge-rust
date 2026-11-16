@@ -256,6 +256,12 @@ impl<'a> P<'a> {
             }
         }
     }
+    fn string(&mut self) -> R<String> {
+        match self.next() {
+            Some(Tok::Str(s)) => Ok(String::from_utf8_lossy(&s).into_owned()),
+            t => self.err(format!("expected a string, found {t:?}")),
+        }
+    }
     fn sym(&mut self) -> R<&'a str> {
         match self.next() {
             Some(Tok::Sym(s)) => Ok(s),
@@ -384,6 +390,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     let mut bodies: Vec<(FuncId, usize, usize)> = Vec::new();
     let mut datas: Vec<(DataId, usize, usize)> = Vec::new();
     let mut personality: Option<String> = None;
+    let mut dfuncs: Vec<(String, DebugFunc)> = Vec::new();
     for (ci, chunk) in chunks.iter().enumerate() {
         let toks = &chunk.toks[..];
         let mut p = P { toks, pos: 0 };
@@ -397,6 +404,22 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
                 "personality" => personality = Some(p.sym()?.to_string()),
+                "debug" => {
+                    let (producer, name, comp_dir) = (p.string()?, p.string()?, p.string()?);
+                    m.decls.debug = Some(Box::new(DebugInfo { producer, name, comp_dir, ..Default::default() }));
+                }
+                "dfile" | "dfunc" => {
+                    let Some(dbg) = m.decls.debug.as_mut() else { return p.err(format!("{kw} without debug")) };
+                    if kw == "dfile" {
+                        dbg.files.push(p.string()?);
+                    } else {
+                        let sym = p.sym()?.to_string();
+                        let name = p.string()?;
+                        let (file, line) = (p.int()? as u32, p.int()? as u32);
+                        let linkage_name = if p.at_eol() { sym.clone() } else { p.string()? };
+                        dfuncs.push((sym, DebugFunc { func: FuncId::new(0), name, linkage_name, file, line }));
+                    }
+                }
                 "decl" | "func" => {
                     let name = p.sym()?;
                     let sig = p.sig()?;
@@ -440,6 +463,13 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     if let Some(name) = personality {
         let id = m.decls.func_by_name(&name).map_or_else(|| p.err(format!("unknown personality @{name}")), Ok)?;
         m.decls.personality = Some(id);
+    }
+    if let Some(mut dbg) = m.decls.debug.take() {
+        for (sym, mut f) in dfuncs {
+            f.func = m.decls.func_by_name(&sym).map_or_else(|| p.err(format!("unknown function @{sym}")), Ok)?;
+            dbg.funcs.push(f);
+        }
+        m.decls.debug = Some(dbg);
     }
     // Pass 2: data contents.
     for (id, ci, pos) in datas {
@@ -528,12 +558,17 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
     let mut f = Function::new(decl.name.clone(), decl.sig.clone());
     let mut cx = FnCtx { vals: FxHashMap::default(), pending: FxHashMap::default(), blocks: FxHashMap::default() };
     let mut cur: Option<Block> = None;
+    let mut loc = 0u32;
     loop {
         p.skip_nl();
         if p.eat_punct('}') {
             break;
         }
         let first = p.ident()?;
+        if first == "loc" && matches!(p.peek(), Some(Tok::Int(_))) {
+            loc = p.int()? as u32;
+            continue;
+        }
         // slot / sig decls
         if first.starts_with("ss") && p.peek() == Some(&Tok::Punct('=')) {
             p.pos += 1;
@@ -619,6 +654,12 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             cx.define(&mut f, name, v).or_else(|e| p.err(e))?;
         }
         f.append_inst(b, inst);
+        if loc != 0 {
+            if f.locs.len() <= inst.index() {
+                f.locs.resize(inst.index() + 1, 0);
+            }
+            f.locs[inst.index()] = loc;
+        }
         if !p.at_eol() {
             return p.err(format!("trailing tokens after {opname}: {:?}", p.peek()));
         }

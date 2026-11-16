@@ -247,3 +247,43 @@ block0(v0: i64):
     assert_eq!(d.relocs[1].target, Symbol::Data(m.decls.data_by_name("__forge_alloc.1.m2").unwrap()));
     assert_eq!(d.relocs[1].addend, 2);
 }
+
+/// Debug info goes through the text (a library's module for the
+/// whole-program mode) and through `merge_modules`: one table of files
+/// (the ones kept functions name), locations renumbered.
+#[test]
+fn debug_info_round_trip_and_merge() {
+    let unit = |dir: &str, f: &str, files: &[&str], file: u32| {
+        let dfiles: String = files.iter().map(|n| format!("dfile \"{n}\"\n")).collect();
+        let (l1, l2) = (pack_loc(file, 7), pack_loc(file, 9));
+        format!(
+            "debug \"forge\" \"{f}\" \"{dir}\"\n{dfiles}dfunc @{f} \"m::{f}\" {file} 6\ndfunc @dead_{f} \"m::dead\" 0 1\n\
+             decl @dead_{f}(i64) -> i64 import\n\n\
+             func @{f}(i64) -> i64 export {{\nblock0(v0: i64):\n  loc {l1}\n  v1 = iconst.i64 1\n  v2 = iadd v0, v1\n  loc {l2}\n  return v2\n}}\n"
+        )
+    };
+    let ta = unit("/a", "f", &["unused.rs", "src/lib.rs"], 1);
+    let a = parse_module(&ta).unwrap();
+    assert_eq!(module_to_string(&a), ta);
+    let f = a.body(a.decls.func_by_name("f").unwrap()).unwrap();
+    assert_eq!(f.locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>(), [(1, 7), (1, 7), (1, 9)]);
+    let b = parse_module(&unit("/b", "g", &["src/lib.rs", "/abs/x.rs"], 1)).unwrap();
+    let c = parse_module(&unit("/a", "h", &["src/lib.rs"], 0)).unwrap();
+    let m = crate::merge_modules(vec![a, b, c]);
+    let d = m.decls.debug.as_ref().unwrap();
+    assert_eq!((d.name.as_str(), d.comp_dir.as_str()), ("f", "/a"));
+    // `unused.rs` and `dead`'s file are not named by a kept function;
+    // `h`'s file is `f`'s.
+    assert_eq!(d.files, ["src/lib.rs", "/abs/x.rs"]);
+    let lines = |name: &str| {
+        let id = m.decls.func_by_name(name).unwrap();
+        let df = d.funcs.iter().find(|x| x.func == id).unwrap();
+        (df.file, df.line, m.body(id).unwrap().locs.iter().map(|&l| unpack_loc(l)).collect::<Vec<_>>())
+    };
+    assert_eq!(lines("f"), (0, 6, vec![(0, 7), (0, 7), (0, 9)]));
+    assert_eq!(lines("g"), (1, 6, vec![(1, 7), (1, 7), (1, 9)]));
+    assert_eq!(lines("h"), (0, 6, vec![(0, 7), (0, 7), (0, 9)]));
+    assert_eq!(d.funcs.len(), 3);
+    // Without debug info nothing is printed.
+    assert!(!module_to_string(&parse_module(SAMPLE).unwrap()).contains("\n  loc "));
+}

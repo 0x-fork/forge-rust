@@ -143,16 +143,19 @@ pub struct DebugFunc {
     pub line: u32,
 }
 
-/// A source location in 32 bits: file index (12 bits) and line (20 bits);
-/// 0 is "no location" (lines are 1-based).
+/// A source location in 32 bits: file index (14 bits: a whole program has
+/// the files of all its crates) and line (18 bits); 0 is "no location"
+/// (lines are 1-based).
 #[inline]
 pub fn pack_loc(file: u32, line: u32) -> u32 {
-    if file >= 1 << 12 { 0 } else { file << 20 | line.min((1 << 20) - 1) }
+    if file >= 1 << (32 - LINE_BITS) { 0 } else { file << LINE_BITS | line.min((1 << LINE_BITS) - 1) }
 }
+
+const LINE_BITS: u32 = 18;
 
 #[inline]
 pub fn unpack_loc(loc: u32) -> (u32, u32) {
-    (loc >> 20, loc & ((1 << 20) - 1))
+    (loc >> LINE_BITS, loc & ((1 << LINE_BITS) - 1))
 }
 
 /// Declarations of everything a module can reference. Shared read-only by
@@ -380,10 +383,20 @@ fn is_mangled(name: &str) -> bool {
 ///   definition from another module; duplicate `weak` definitions keep one.
 /// * `local` symbols never clash: copies of the same mangled function are
 ///   deduplicated, anything else is renamed.
+///
+/// With debug info, the result has one table of files (the ones a kept
+/// function names, by their full path) and the kept functions' entries.
 pub fn merge_modules(mods: Vec<Module>) -> Module {
     let mut out = Module::new();
+    let mut files: FxHashMap<String, u32> = FxHashMap::default();
     for m in mods {
-        let Module { decls, mut bodies } = m;
+        let Module { mut decls, mut bodies } = m;
+        let debug = decls.debug.take();
+        if let (Some(d), None) = (&debug, &out.decls.debug) {
+            out.decls.debug = Some(Box::new(DebugInfo { producer: d.producer.clone(), name: d.name.clone(), comp_dir: d.comp_dir.clone(), ..Default::default() }));
+        }
+        // This module's file numbers in the result (`u32::MAX`: not seen yet).
+        let mut file_map: Vec<u32> = vec![u32::MAX; debug.as_ref().map_or(0, |d| d.files.len())];
         out.decls.unwind |= decls.unwind;
         out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
         out.decls.unreachable_traps |= decls.unreachable_traps;
@@ -495,12 +508,48 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                 }
             }
             body.name = out.decls.funcs[fmap[i].index()].name.clone();
+            match (&debug, out.decls.debug.as_deref_mut()) {
+                (Some(d), Some(od)) => {
+                    for l in body.locs.iter_mut().filter(|l| **l != 0) {
+                        let (file, line) = unpack_loc(*l);
+                        *l = pack_loc(merged_file(od, &mut files, &mut file_map, d, file), line);
+                    }
+                }
+                _ => body.locs = Vec::new(),
+            }
             out.define_func(fmap[i], body);
         }
+        if let (Some(d), Some(od)) = (debug, out.decls.debug.as_deref_mut()) {
+            for df in &d.funcs {
+                if keep[df.func.index()] {
+                    let file = merged_file(od, &mut files, &mut file_map, &d, df.file);
+                    od.funcs.push(DebugFunc { func: fmap[df.func.index()], file, ..df.clone() });
+                }
+            }
+        }
+    }
+    if let Some(od) = out.decls.debug.as_deref_mut() {
+        od.funcs.sort_by_key(|f| f.func);
     }
     let n = out.decls.funcs.len();
     out.bodies.resize_with(n, || None);
     out
+}
+
+/// The number, in the merged module's debug info `od`, of file `file` of a
+/// module whose debug info is `d` (`merge_modules`).
+fn merged_file(od: &mut DebugInfo, files: &mut FxHashMap<String, u32>, file_map: &mut [u32], d: &DebugInfo, file: u32) -> u32 {
+    let Some(slot) = file_map.get_mut(file as usize) else { return u32::MAX };
+    if *slot == u32::MAX {
+        let name = &d.files[file as usize];
+        // A name relative to another directory than the result's.
+        let full = if name.starts_with('/') || d.comp_dir == od.comp_dir { name.clone() } else { format!("{}/{name}", d.comp_dir) };
+        *slot = *files.entry(full).or_insert_with_key(|full| {
+            od.files.push(full.clone());
+            od.files.len() as u32 - 1
+        });
+    }
+    *slot
 }
 
 /// Removes the data objects of `dead` from the module and renumbers the
