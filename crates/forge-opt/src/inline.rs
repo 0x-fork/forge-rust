@@ -194,6 +194,9 @@ struct Done {
     allocs: bool,
     /// Partial inlining plan (see [`partial_plan`]).
     partial: Option<Partial>,
+    /// Callees of direct calls the early pipeline made out of indirect
+    /// ones, here or in a body inlined here (see [`inline_late_calls`]).
+    late: SmallVec<[FuncId; 2]>,
 }
 
 /// Inline only the entry block and the cheap side of its branch; the other
@@ -551,7 +554,8 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
         let cx = PassCtx { decls, level, attrs };
         devirtualize(&mut body, decls);
         let t0 = Instant::now();
-        let inlined = inline_into(&mut body, fid, decls, &info, &done, level);
+        let mut late: SmallVec<[FuncId; 2]> = SmallVec::new();
+        let inlined = inline_into(&mut body, fid, decls, &info, &done, level, &mut late);
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") && crate::options().prints(&body.name) {
             eprintln!("; after inline\n{}", forge_ir::print::function_to_string(&body, Some(decls)));
@@ -559,7 +563,18 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
         // A body its own crate already took this far (`pre_opt`) is
         // unchanged unless something new was inlined into it.
         if inlined || !body.pre_opt {
+            // An indirect call may become a direct one in there (the
+            // closure behind a `&mut dyn FnMut` of a callee inlined above).
+            let watch = level >= OptLevel::O2 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
+            let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
             run_passes(crate::pipeline_early(level), &mut body, &cx);
+            if watch {
+                for g in direct_callees(&body) {
+                    if g != fid && info.addr_taken.contains(g.index()) && !before.contains(&g) && !late.contains(&g) {
+                        late.push(g);
+                    }
+                }
+            }
         }
         let t0 = crate::options().time.then(Instant::now);
         let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
@@ -578,7 +593,7 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
         let cost = callee_cost(&body, decls, unwind_call_cost());
         let partial = if level >= OptLevel::O2 { partial_plan(&body, cost, decls) } else { None };
         let allocs = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_alloc")));
-        let _ = done[fid.index()].set(Done { body, cost, allocs, partial });
+        let _ = done[fid.index()].set(Done { body, cost, allocs, partial, late });
     };
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
@@ -689,10 +704,18 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
         });
     }
 
+    let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
     for (i, d) in done.into_iter().enumerate() {
         if let Some(d) = d.into_inner() {
             m.bodies[i] = Some(d.body);
+            if !d.late.is_empty() {
+                lates.push((FuncId::new(i), d.late));
+            }
         }
+    }
+    if !lates.is_empty() {
+        let attrs = |fid: FuncId| (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
+        inline_late_calls(m, &lates, level, &attrs);
     }
     remove_dead_functions(m);
     // Debugging aid: the text a library writes for the whole-program mode
@@ -868,22 +891,123 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns whether
 /// `f` changed.
 fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Function>]) -> bool {
-    let is_tiny = |g: FuncId| g != fid && tiny.get(g.index()).is_some_and(|t| t.is_some());
-    if !direct_callees(f).any(is_tiny) {
+    inline_calls_of(f, decls, TINY_DEPTH, false, &|g| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
+}
+
+/// Largest callee [`inline_late_calls`] takes. These calls are found after
+/// the first round, when the growth of their caller is no longer weighed:
+/// a key comparison or a hasher (carnet: 9 in 10 of the 428 callees cost
+/// less), not a parser (at the O2 threshold of 45, syn's `__text` grows by
+/// 0.6% for no cycle).
+const LATE_THRESHOLD: usize = 30;
+/// What follows in a function that took such a body: the closure's
+/// environment, a stack slot of pointers, is promoted and the loads through
+/// it fold. The late phase does the rest (the whole early pipeline again
+/// here costs carnet's whole-program step a fifth of its time for the same
+/// code).
+const LATE_CLEANUP: &[&str] = &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"];
+
+/// The first round judges the direct calls a function has when its turn
+/// comes. A call through a pointer that only the early pipeline resolves is
+/// left behind as a direct call nothing looks at again: hashbrown's
+/// `find_inner(hash, eq: &mut dyn FnMut(usize) -> bool)`, inlined into every
+/// `find`, calls the key comparison of that lookup through the closure's
+/// vtable, once per candidate bucket. `lates` holds, by function, the
+/// callees of such calls: the ones its own early pipeline resolved, and the
+/// ones of the bodies inlined into it (`find` itself is inlined, call
+/// included, wherever it is used). A callee like that was not a call graph
+/// edge of its caller, so its body was not known to be final at that point
+/// (it would have been taken or not depending on which thread was faster).
+/// Here every body is final: the small ones among these callees are inlined
+/// outside cold blocks, from a copy taken before any body changes, and the
+/// functions that took one are cleaned up (`LATE_CLEANUP`).
+fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>)], level: OptLevel, attrs: &(dyn Fn(FuncId) -> Option<crate::fnattr::AttrView<'a>> + Sync)) {
+    let mut bodies: FxHashMap<FuncId, Function> = FxHashMap::default();
+    for &g in lates.iter().flat_map(|(_, gs)| gs.iter()) {
+        if bodies.contains_key(&g) {
+            continue;
+        }
+        let d = m.decls.func(g);
+        let Some(b) = m.bodies[g.index()].as_ref() else { continue };
+        if d.inline == InlineHint::Never || d.cold || d.noreturn || b.sig.variadic_from.is_some() || b.sig != d.sig || b.entry_block().is_none() {
+            continue;
+        }
+        if direct_callees(b).any(|c| c == g) {
+            continue;
+        }
+        let threshold = if d.inline == InlineHint::Hint { 2 * LATE_THRESHOLD } else { LATE_THRESHOLD };
+        let cost = inline_cost(b);
+        // (The bodies that cost what their call does are left to
+        // `inline_tiny`, which needs no cleanup after them.)
+        let call = 2 + b.block_params(b.entry_block().unwrap()).len() / 2;
+        if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= threshold) {
+            bodies.insert(g, b.clone());
+        }
+    }
+    if bodies.is_empty() {
+        return;
+    }
+    let decls = &m.decls;
+    let by_caller: FxHashMap<FuncId, &[FuncId]> = lates.iter().map(|(f, gs)| (*f, &gs[..])).collect();
+    let work: Vec<(FuncId, &[FuncId], &mut Function)> = m
+        .bodies
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let (fid, f) = (FuncId::new(i), b.as_mut()?);
+            let gs = *by_caller.get(&fid)?;
+            let any = direct_callees(f).any(|g| g != fid && gs.contains(&g) && bodies.contains_key(&g));
+            any.then_some((fid, gs, f))
+        })
+        .collect();
+    let one = |(fid, gs, f): (FuncId, &[FuncId], &mut Function)| {
+        if inline_calls_of(f, decls, 0, true, &|g| if g != fid && gs.contains(&g) { bodies.get(&g) } else { None }) {
+            let lv = crate::capped(level, f);
+            run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(work.len() / 8 + 1);
+    if threads <= 1 {
+        work.into_iter().for_each(one);
+    } else {
+        let slots: Vec<Mutex<Option<(FuncId, &[FuncId], &mut Function)>>> = work.into_iter().map(|w| Mutex::new(Some(w))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(slot) = slots.get(i) else { break };
+                        one(slot.lock().unwrap().take().unwrap());
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Inlines every call in `f` of a function `body_of` gives a body for (and,
+/// up to `max_depth` levels, such calls in the inlined bodies), except in
+/// cold blocks when `skip_cold`. Returns whether `f` changed.
+fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, skip_cold: bool, body_of: &dyn Fn(FuncId) -> Option<&'a Function>) -> bool {
+    if !direct_callees(f).any(|g| body_of(g).is_some()) {
         return false;
     }
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
     let mut work: Vec<(Block, u8)> = f.layout.iter().rev().map(|&b| (b, 0)).collect();
     let mut count = 0usize;
     while let Some((b, depth)) = work.pop() {
+        if skip_cold && is_cold_block(f, b, decls) {
+            continue;
+        }
         let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| match *f.inst(i) {
-            InstData::Call { callee, .. } if is_tiny(callee) => Some((pos, i, callee)),
+            InstData::Call { callee, .. } => body_of(callee).map(|body| (pos, i, body)),
             _ => None,
         });
-        let Some((pos, call, callee)) = pick else { continue };
-        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, tiny[callee.index()].as_ref().unwrap(), None, Some(decls));
+        let Some((pos, call, body)) = pick else { continue };
+        let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls));
         work.push((cont, depth));
-        if depth < TINY_DEPTH {
+        if depth < max_depth {
             work.extend(blocks.iter().rev().map(|&nb| (nb, depth + 1)));
         }
         blocks.push(cont);
@@ -1300,6 +1424,7 @@ fn inline_into(
     info: &ModInfo,
     done: &[OnceLock<Done>],
     level: OptLevel,
+    late: &mut SmallVec<[FuncId; 2]>,
 ) -> bool {
     // Quick exit: no call has an inlinable callee.
     // A body optimized in its own crate (`pre_opt`): its calls were judged
@@ -1442,6 +1567,13 @@ fn inline_into(
             *repeats.entry(callee).or_insert(0) += 1;
         }
         let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls));
+        // The calls of the body that are waiting for `inline_late_calls`
+        // wait here now.
+        for &g in &dn.late {
+            if g != fid && !late.contains(&g) {
+                late.push(g);
+            }
+        }
         size += cost;
         count += 1;
         let d = depth.get(b.index()).copied().unwrap_or(0);

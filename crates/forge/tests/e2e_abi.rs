@@ -596,6 +596,64 @@ int main(void) {
     }
 }
 
+/// The bits of a float just loaded (`f64::to_bits` of a field, as in
+/// `total_cmp`), or the float of an integer just loaded, are read into the
+/// register they are wanted in (no `fmov`), unless memory is written in
+/// between.
+#[test]
+fn bits_of_a_loaded_float() {
+    require_cc!();
+    let ir = r#"
+func @bits(i64) -> i64 export {
+block0(p: i64):
+  x = load.f64 p+8
+  b = bitcast.i64 x
+  return b
+}
+func @bits32(i64) -> i32 export {
+block0(p: i64):
+  x = load.f32 p
+  b = bitcast.i32 x
+  return b
+}
+func @from_bits(i64) -> f64 export {
+block0(p: i64):
+  x = load.i64 p
+  b = bitcast.f64 x
+  return b
+}
+func @stored_between(i64) -> i64 export {
+block0(p: i64):
+  x = load.f64 p
+  z = iconst.i64 0
+  store z, p
+  b = bitcast.i64 x
+  return b
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t bits(double *); int32_t bits32(float *); double from_bits(int64_t *); int64_t stored_between(double *);
+int main(void) {
+  double d[] = { 1.0, -2.5 };
+  float f = 0.5f;
+  int64_t i = 0x4008000000000000LL;
+  double s = 4.0;
+  long long r = stored_between(&s);
+  printf("%llx %x %g %llx %g\n", (long long)bits(d), bits32(&f), from_bits(&i), r, s);
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("fbits", ir, c, opt), "c004000000000000 3f000000 3 4010000000000000 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("fmov").count(), 1, "only the load before the store is moved between registers:\n{dis}");
+    }
+}
+
 /// Narrow values that need no extension before a compare: the difference
 /// of a range check that does not wrap, a shift right by a constant, and
 /// the selector of a compare tree (tested with `w` compares) that the

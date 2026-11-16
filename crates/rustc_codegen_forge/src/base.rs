@@ -1256,6 +1256,15 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             codegen_get_discriminant(fx, lval, value, dest_layout);
         }
         Rvalue::Repeat(ref operand, times) => {
+            // An array of uninitialized elements (`[MaybeUninit::uninit(); N]`:
+            // the 4 KB of stack scratch of every stable sort): nothing is
+            // written.
+            if let Operand::Constant(c) = operand {
+                let cv = fx.monomorphize(c.const_);
+                if cv.eval(fx.tcx, fx.typing_env(), c.span).is_ok_and(|v| v.all_bytes_uninit(fx.tcx)) {
+                    return;
+                }
+            }
             let operand = codegen_operand(fx, operand);
             let times = fx.monomorphize(times).try_to_target_usize(fx.tcx).expect("monomorphic const");
             if operand.layout().size.bytes() == 0 || times == 0 {

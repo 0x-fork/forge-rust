@@ -153,7 +153,7 @@ fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::a
             } else {
                 return None;
             };
-            let (_, s) = iconst_of(f, k)?;
+            let s = const_expr(f, k, 0)?;
             if step.is_some_and(|p| p != s) {
                 return None;
             }
@@ -163,10 +163,10 @@ fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::a
     let step = step?;
     let const_n = match nval {
         None => Some(0),
-        Some(n) => iconst_of(f, n).map(|(_, k)| k),
+        Some(n) => const_expr(f, n, 0),
     };
     let mut trips = 0u32;
-    if let (Some(n), Some((_, init))) = (const_n, iconst_of(f, init_v)) {
+    if let (Some(n), Some(init)) = (const_n, const_expr(f, init_v, 0)) {
         // Constant bounds: simulate exactly in the IV's type.
         let mut x = init;
         loop {
@@ -224,6 +224,35 @@ fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::a
         Vec::new()
     };
     Some(Plan { header: h, blocks: l.blocks.clone(), trips, exit_edge, carried })
+}
+
+/// The value of `v` if it is an integer constant, or arithmetic on constants
+/// that is not folded yet. The early pipeline ends with CFG simplification,
+/// which turns block parameters with one incoming value into that value, and
+/// nothing folds before this pass: the bound `len - (len & 7)` of an inlined
+/// `Hasher::write` of 8 bytes is still spelled out.
+fn const_expr(f: &Function, v: Value, depth: u32) -> Option<u128> {
+    let v = f.resolve(v);
+    if let Some((_, k)) = iconst_of(f, v) {
+        return Some(k);
+    }
+    if depth >= 6 {
+        return None;
+    }
+    let ty = f.value_type(v);
+    if !ty.is_int() || ty.bits() > 64 {
+        return None;
+    }
+    match *f.value_inst_data(v)? {
+        InstData::Binary { op, args: [a, b] } => {
+            if f.value_type(a) != ty || f.value_type(b) != ty {
+                return None;
+            }
+            let (x, y) = (const_expr(f, a, depth + 1)?, const_expr(f, b, depth + 1)?);
+            fold::binary(op, ty, x, y)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

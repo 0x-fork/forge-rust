@@ -13,7 +13,7 @@
 //!   the copy disappears (e.g. `Box::new` builds the value before
 //!   `__rust_alloc` returns its destination). Bytes of `S` that no
 //!   store writes are uninitialized, so leaving `D`'s old bytes there is a
-//!   refinement.
+//!   refinement. With no store at all, the copy just goes.
 
 use forge_ir::*;
 
@@ -231,7 +231,15 @@ fn build_in_place(f: &mut Function) -> bool {
                 }
             }
         }
-        if !ok || stores.is_empty() {
+        if !ok {
+            continue;
+        }
+        if stores.is_empty() {
+            // Nothing writes the slot: the copy moves uninitialized bytes
+            // (`[MaybeUninit::uninit(); N]` moved into the struct that holds
+            // it: the 4 KB of stack scratch of every stable sort).
+            f.blocks[b.index()].insts.retain(|&x| x != mc);
+            changed = true;
             continue;
         }
         stores.sort_unstable_by_key(|&(ci, k, _)| (ci, k));

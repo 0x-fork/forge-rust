@@ -2455,6 +2455,284 @@ fn str_eq_memcmp_is_expanded() {
     assert_has(&t, "load.i64");
 }
 
+/// A loop whose bound is arithmetic on constants that nothing folded yet
+/// (`len - (len & 7)` with `len = 8`, as in an inlined `Hasher::write`): one
+/// trip, the loop goes away.
+const UNFOLDED_BOUND: &str = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iconst.i64 0
+  v3 = isub v1, v2
+  v4 = iconst.i64 7
+  v5 = band v3, v4
+  v6 = isub v3, v5
+  jump block1(v2, v0)
+block1(v7: i64, v8: i64):
+  v9 = icmp ult v7, v6
+  brif v9, block2, block3
+block2:
+  v10 = iadd v8, v7
+  v11 = imul v10, v10
+  v12 = iadd v7, v1
+  jump block1(v12, v11)
+block3:
+  return v8
+}
+"#;
+
+#[test]
+fn loop_with_unfolded_constant_bound_is_unrolled() {
+    use forge_interp::Val;
+    let m = passes(UNFOLDED_BOUND, &["unroll", "cfg_simplify"]);
+    let t = text(&m, "f");
+    assert_not(&t, "brif");
+    assert_has(&t, "imul");
+    check_runs(UNFOLDED_BOUND, &m, &[("f", vec![Val::u64(3)]), ("f", vec![Val::u64(u64::MAX)])]);
+}
+
+/// A slot nothing writes, copied into another one (the uninitialized
+/// scratch array of `driftsort_main`, moved into its `AlignedStorage`): the
+/// copy goes. A slot that is written keeps its copy (or is built in place).
+#[test]
+fn copy_of_an_unwritten_slot_is_removed() {
+    let src = r#"
+decl @use(i64) import
+func @f() export {
+  ss0 = slot 4096 align 8
+  ss1 = slot 4096 align 1
+block0:
+  v0 = stack_addr ss0
+  v1 = stack_addr ss1
+  v2 = iconst.i64 4096
+  memcpy v0, v1, v2
+  call @use(v0)
+  return
+}
+func @g(i64) export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0(v9: i64):
+  v0 = stack_addr ss0
+  v1 = stack_addr ss1
+  v2 = iconst.i64 64
+  memcpy v1, v9, v2
+  memcpy v0, v1, v2
+  call @use(v0)
+  return
+}
+"#;
+    let m = passes(src, &["memcpyopt", "dce"]);
+    assert_not(&text(&m, "f"), "memcpy");
+    assert_has(&text(&m, "g"), "memcpy");
+}
+
+/// `memcmp` of a constant length whose sign is used (`[u8; N]: Ord`).
+/// Rows of 24 bytes; they differ in the first byte, the middle, the last
+/// byte of a 16-byte key, with bytes over 0x7f (the order is unsigned).
+const MEMCMP_ORDER: &str = r#"
+data @rows local rodata align 1 = "abcdefghijklmnopqrstuvwxabcdefghijklmnoqqrstuvwxabcdefg\ffijklmnopqrstuvwx\80bcdefghijklmnopqrstuvwxabcdefghijkl\7fnopqrstuvwxabcdefghi\81klmnopqrstuvwx"
+decl @memcmp(i64, i64, i64) -> i32 import
+func @c1(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 1
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+func @c2(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 2
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+func @c3(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 3
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+func @c5(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 5
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+func @c7(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 7
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+func @c8(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 8
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+func @c9(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 9
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+func @c12(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 12
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+func @c15(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 15
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+func @c16(i64, i64) -> i8 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = imul v0, v2
+  v4 = imul v1, v2
+  v5 = symbol_addr @rows
+  v6 = iadd v5, v3
+  v7 = iadd v5, v4
+  v8 = iconst.i64 16
+  v9 = call @memcmp(v6, v7, v8)
+  v10 = iconst.i32 0
+  v11 = icmp slt v9, v10
+  v12 = icmp sgt v9, v10
+  v13 = iconst.i8 1
+  v14 = ishl v12, v13
+  v15 = bor v14, v11
+  return v15
+}
+"#;
+
+#[test]
+fn memcmp_order_of_constant_length_is_expanded() {
+    use forge_interp::Val;
+    let mut runs = Vec::new();
+    for f in ["c1", "c2", "c3", "c5", "c7", "c8", "c9", "c12", "c15", "c16"] {
+        for a in 0..6u64 {
+            for b in 0..6u64 {
+                runs.push((f, vec![Val::u64(a), Val::u64(b)]));
+            }
+        }
+    }
+    let m = opt(MEMCMP_ORDER, OptLevel::O2, &runs);
+    for f in ["c1", "c2", "c3", "c5", "c7", "c8", "c9", "c12", "c15", "c16"] {
+        assert_not(&text(&m, f), "memcmp");
+    }
+    assert_has(&text(&m, "c16"), "bswap");
+}
+
 #[test]
 fn any_over_constant_str_table_is_unrolled() {
     // `["ab", "xyz", "q"].iter().any(|p| s.starts_with(p))`: a pointer loop
@@ -2528,17 +2806,17 @@ block5:
 }
 
 #[test]
-fn memcmp_with_ordering_use_is_kept() {
-    // `a.cmp(b)` needs memcmp's sign: no expansion.
+fn long_memcmp_with_ordering_use_is_kept() {
+    // `a.cmp(b)` needs memcmp's sign: over 16 bytes, no expansion.
     let src = r#"
-data @s1 local rodata align 1 = "abc"
-data @s2 local rodata align 1 = "abd"
+data @s1 local rodata align 1 = "abcdefghijklmnopqrstuvwxabc"
+data @s2 local rodata align 1 = "abcdefghijklmnopqrstuvwxabd"
 decl @memcmp(i64, i64, i64) -> i32 import
 func @lt() -> i8 export {
 block0:
   v0 = symbol_addr @s1
   v1 = symbol_addr @s2
-  v2 = iconst.i64 3
+  v2 = iconst.i64 27
   v3 = call @memcmp(v0, v1, v2)
   v4 = iconst.i32 0
   v5 = icmp slt v3, v4
@@ -5641,6 +5919,78 @@ block0(v0: i64):
     // v4 was loaded after the allocation: it may point into the block.
     let t = text(&m, "g");
     assert_has(&t, "v6 = load");
+}
+
+/// hashbrown's `find_inner(.., eq: &mut dyn FnMut(usize) -> bool)`: `@inner`
+/// calls through a vtable. Inlined into `@find`, the early pipeline reads
+/// the function out of the constant vtable; that direct call is inlined
+/// after the first round, in `@find` and in `@outer`, which took `@find`'s
+/// body, call included (or would have, had `@find` been larger).
+const LATE_CALL: &str = r#"
+data @vtable local rodata align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 8 @eq
+data @key local rodata align 8 = "\08\00\00\00\00\00\00\00\18\00\00\00\00\00\00\00"
+func @eq(i64, i64) -> i8 local {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 v0
+  v3 = load.i64 v2
+  v4 = load.i64 v2+8
+  v5 = iconst.i64 3
+  v6 = ishl v1, v5
+  v7 = iadd v6, v3
+  v8 = bxor v7, v4
+  v9 = iconst.i64 255
+  v10 = band v8, v9
+  v11 = iconst.i64 0
+  v12 = icmp eq v10, v11
+  return v12
+}
+func @inner(i64, i64, i64) -> i64 local {
+  sig0 = (i64, i64) -> i8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3, v3)
+block1(v4: i64, v5: i64):
+  v6 = icmp ult v4, v2
+  brif v6, block2, block3
+block2:
+  v7 = load.i64 v1+8
+  v8 = call_indirect sig0, v7(v0, v4)
+  v9 = uext.i64 v8
+  v10 = iadd v5, v9
+  v11 = iconst.i64 1
+  v12 = iadd v4, v11
+  jump block1(v12, v10)
+block3:
+  return v5
+}
+func @find(i64, i64) -> i64 local {
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store v0, v2
+  v3 = symbol_addr @vtable
+  v4 = call @inner(v2, v3, v1)
+  return v4
+}
+func @outer(i64) -> i64 export {
+block0(v1: i64):
+  v0 = symbol_addr @key
+  v2 = call @find(v0, v1)
+  v3 = call @find(v0, v2)
+  v4 = iadd v2, v3
+  return v4
+}
+"#;
+
+#[test]
+fn call_resolved_by_the_early_pipeline_is_inlined() {
+    use forge_interp::Val;
+    let runs = [("outer", vec![Val::u64(0)]), ("outer", vec![Val::u64(7)]), ("outer", vec![Val::u64(200)])];
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let m = opt(LATE_CALL, level, &runs);
+        let t = text(&m, "outer");
+        assert_not(&t, "call");
+    }
 }
 
 #[test]
