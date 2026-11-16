@@ -425,7 +425,8 @@ fn drop_glue_in_a_pad_is_inlined_and_the_allocation_goes() {
     // `peek_keyword`: a heap copy is compared and freed; on a side path a
     // call may unwind, and the pad frees the copy through drop glue. The
     // glue is inlined into the pad (it is small), so the copy does not
-    // escape and `heapfwd` removes it, on the unwinding path as well.
+    // escape and `heapfwd` removes it, on the unwinding path as well; the
+    // pad then only resumes, and goes too.
     let src = format!(
         r#"{PRELUDE}{ALLOC}
 func @drop_buf(i64) local {{
@@ -480,7 +481,8 @@ block5: cold
     verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
     let t = text(&m, "f");
     assert!(!t.contains("__rust_alloc") && !t.contains("__rust_dealloc") && !t.contains("drop_buf"), "{t}");
-    assert!(t.contains("invoke") && t.contains("_Unwind_Resume"), "{t}");
+    // The pad has nothing left to do: the call unwinds out of the function.
+    assert!(!t.contains("invoke") && !t.contains("_Unwind_Resume"), "{t}");
 }
 
 #[test]
@@ -698,4 +700,65 @@ block2:
     let mut abort = m.decls.clone();
     abort.unwind = false;
     assert_eq!(crate::inline::callee_cost(f, &abort, 10), base);
+}
+
+#[test]
+fn a_pad_that_only_resumes_is_no_pad() {
+    // `f`: the pad resumes at once, `g`: through a shared block that takes
+    // the exception as a parameter. Both calls become plain calls (the
+    // unwinder goes through the frame); `h` catches, and keeps its pad.
+    let src = format!(
+        r#"{PRELUDE}
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @opaque(v0)
+  invoke block1, unwind block2
+block1:
+  return v1
+block2: cold
+  v2 = landingpad
+  call @_Unwind_Resume(v2)
+  trap 1
+}}
+
+func @g(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @opaque(v0)
+  invoke block1, unwind block2
+block1:
+  v3 = call @opaque(v1)
+  invoke block4, unwind block5
+block4:
+  return v3
+block2: cold
+  v2 = landingpad
+  jump block3(v2)
+block5: cold
+  v5 = landingpad
+  jump block3(v5)
+block3(v4: i64): cold
+  call @_Unwind_Resume(v4)
+  trap 1
+}}
+
+func @h(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @opaque(v0)
+  invoke block1, catch block2
+block1:
+  return v1
+block2: cold
+  v2 = landingpad
+  call @_Unwind_Resume(v2)
+  trap 1
+}}
+"#
+    );
+    let m = opt_all(&src, &[("f", vals(&[1])), ("g", vals(&[2])), ("h", vals(&[3]))]);
+    for name in ["f", "g"] {
+        let t = text(&m, name);
+        assert!(!t.contains("invoke") && !t.contains("landingpad") && !t.contains("_Unwind_Resume"), "{t}");
+    }
+    let t = text(&m, "h");
+    assert!(t.contains("invoke") && t.contains("landingpad"), "{t}");
 }

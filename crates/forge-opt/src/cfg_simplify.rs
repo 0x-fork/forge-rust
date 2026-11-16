@@ -23,19 +23,58 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     simplify(f) | c
 }
 
-/// An `invoke` whose call cannot unwind is a jump to its normal edge.
+/// An `invoke` whose call cannot unwind is a jump to its normal edge, and
+/// so is one whose landing pad only resumes (the cleanup it led to is
+/// gone: what it dropped was moved out, forwarded or never built). The
+/// unwinder then goes through the frame as it does for a plain call.
 pub fn simplify_invokes(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let Some(t) = f.terminator(b) else { continue };
-        let InstData::Invoke { normal, .. } = f.insts[t.index()] else { continue };
-        if f.invoking_call(b).is_some_and(|c| !cx.call_may_unwind(f, c)) {
+        let InstData::Invoke { normal, unwind, catch } = f.insts[t.index()] else { continue };
+        if f.invoking_call(b).is_some_and(|c| !cx.call_may_unwind(f, c)) || (!catch && only_resumes(f, cx.decls, unwind.block)) {
             f.insts[t.index()] = InstData::Jump { dest: normal };
             changed = true;
         }
     }
     changed
+}
+
+/// Is `pad` a landing pad that does nothing but resume the unwinding with
+/// the exception it got: `landingpad`, `call @_Unwind_Resume(it)`, `trap`,
+/// the last two possibly in a block of their own that it jumps to?
+fn only_resumes(f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
+    let resume_of = |i: Inst| match *f.inst(i) {
+        InstData::Call { callee, args } if decls.func(callee).name == "_Unwind_Resume" => match f.list(args) {
+            &[e] => Some(f.resolve(e)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let is_trap = |i: Inst| matches!(f.inst(i), InstData::Trap { .. });
+    let insts = f.block_insts(pad);
+    let Some(&first) = insts.first() else { return false };
+    if !matches!(f.inst(first), InstData::LandingPad) {
+        return false;
+    }
+    let exc = f.resolve(f.first_result(first));
+    match *insts {
+        [_, call, trap] => resume_of(call) == Some(exc) && is_trap(trap),
+        [_, jump] => {
+            let InstData::Jump { dest } = *f.inst(jump) else { return false };
+            let &[call, trap] = f.block_insts(dest.block) else { return false };
+            let Some(e) = resume_of(call) else { return false };
+            if !is_trap(trap) {
+                return false;
+            }
+            // The exception of this pad, directly or as the argument of
+            // the block's parameter.
+            e == exc
+                || f.block_params(dest.block).iter().position(|&p| p == e).is_some_and(|k| f.list(dest.args).get(k).is_some_and(|&a| f.resolve(a) == exc))
+        }
+        _ => false,
+    }
 }
 
 pub fn simplify(f: &mut Function) -> bool {
