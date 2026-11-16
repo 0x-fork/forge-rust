@@ -19,7 +19,7 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let c = chain_resumes(f, cx) | simplify_invokes(f, cx);
+    let c = simplify_invokes(f, cx);
     simplify(f) | c
 }
 
@@ -32,6 +32,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 /// entry in the call-site table and a trip through the unwinder less per
 /// level of inlined cleanups. Not under a catching call: the unwinder's
 /// search stops at such an edge.
+///
+/// A pass of the late pipeline only (`chain_resumes`): a body is judged
+/// for inlining with its `_Unwind_Resume` calls. Without them the bodies
+/// that hold inlined cleanups look smaller and more of them are copied
+/// (carnet's server: +3% of `__text`, where the bench loses 0.4%).
 pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
     if !cx.decls.unwind {
         return false;
@@ -88,7 +93,7 @@ pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
             let v = f.first_result(lp);
             let rest: Vec<Inst> = f.blocks[pad.index()].insts[1..].to_vec();
             let body = f.create_block();
-            f.blocks[body.index()].cold = f.blocks[pad.index()].cold;
+            f.blocks[body.index()].cold = true;
             let p = f.append_block_param(body, Type::PTR);
             f.blocks[body.index()].insts = rest.into_iter().collect();
             f.replace_uses(v, p);
@@ -115,6 +120,8 @@ pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
         let insts = &mut f.blocks[b.index()].insts;
         insts.truncate(insts.len() - 2);
         insts.push(jump);
+        // Still cleanup code, as the call of `_Unwind_Resume` (cold) said.
+        f.blocks[b.index()].cold = true;
     }
     if split {
         crate::util::resolve_aliases(f);

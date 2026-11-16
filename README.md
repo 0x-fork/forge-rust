@@ -641,9 +641,14 @@ made of:
 
 Of the cleanup code, the pads that had nothing left to do and the
 `_Unwind_Resume` calls that only led to the next pad of the same function
-are gone since (see "Unwinding"): 12 338 928 → 12 199 472 bytes for the
-perf bench, 6 282 calls of `_Unwind_Resume` left of 39 045 (LLVM's best
-build: 7 537), as many instructions on the design scenarios (±0.3%).
+are gone since (see "Unwinding"): 12 338 928 → 12 119 920 bytes for the
+perf bench (−1.8%), 58 853 808 → 57 891 184 for the app, 32 448 368 →
+31 925 872 for the server, 6 899 calls of `_Unwind_Resume` left of 39 045
+in the bench (LLVM's best build: 7 537), as many instructions on the
+design scenarios (±0.4%). The second rewrite runs in the late pipeline
+only: done before inlining, it makes the bodies that hold inlined
+cleanups look smaller, more of them are copied, and the server grows by
+3% where the bench loses 0.4%.
 
 Inlining less costs run time. `FORGE_INLINE_THRESHOLD=45` gives 10 920 688
 bytes and slower scenarios (compaction 31.6 → 41.3 ms, a design's 1 000
@@ -904,10 +909,11 @@ How it is built:
   may unwind (its `_Unwind_Resume` included) into invokes to the caller's
   pad. `fnattr` infers `nounwind` bottom-up; `cfg_simplify` turns the invoke
   of a call that cannot unwind into a jump, so the pad dies; so does the
-  pad that only resumes (its cleanup was optimized away), and a cleanup
-  that ends by resuming into a pad of its own function (the inlined
-  callee's `_Unwind_Resume`) jumps to what that pad does, with its
-  exception, as LLVM's inliner makes it a branch. `dse` keeps
+  pad that only resumes (its cleanup was optimized away). Once inlining
+  is over (`chain_resumes`, late pipeline), a cleanup that ends by
+  resuming into a pad of its own function (the inlined callee's
+  `_Unwind_Resume`) jumps to what that pad does, with its exception, as
+  LLVM's inliner makes it a branch. `dse` keeps
   stores to caller-visible memory before a call that may unwind. Calls in
   cleanup code are inlined when the callee is small (drop glue), so that
   what a local owns does not escape through its destructor. A pass

@@ -149,6 +149,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "hoist", run: hoist::run },
     Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
+    Pass { name: "chain_resumes", run: cfg_simplify::chain_resumes },
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
     Pass { name: "merge_tails", run: tailmerge::run },
     Pass { name: "layout", run: layout::run },
@@ -221,6 +222,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
+            "chain_resumes",
             "cfg_simplify",
             // Allocations that threading left alone with their free.
             "heap2stack",
@@ -270,6 +272,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
             "dce",
+            "chain_resumes",
             "cfg_simplify",
             // Allocations that threading left alone with their free.
             "heap2stack",
