@@ -5885,6 +5885,78 @@ block0(v0: i64):
     assert_has(&t, "v6 = load");
 }
 
+/// hashbrown's `find_inner(.., eq: &mut dyn FnMut(usize) -> bool)`: `@inner`
+/// calls through a vtable. Inlined into `@find`, the early pipeline reads
+/// the function out of the constant vtable; that direct call is inlined
+/// after the first round, in `@find` and in `@outer`, which took `@find`'s
+/// body, call included (or would have, had `@find` been larger).
+const LATE_CALL: &str = r#"
+data @vtable local rodata align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 8 @eq
+data @key local rodata align 8 = "\08\00\00\00\00\00\00\00\18\00\00\00\00\00\00\00"
+func @eq(i64, i64) -> i8 local {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 v0
+  v3 = load.i64 v2
+  v4 = load.i64 v2+8
+  v5 = iconst.i64 3
+  v6 = ishl v1, v5
+  v7 = iadd v6, v3
+  v8 = bxor v7, v4
+  v9 = iconst.i64 255
+  v10 = band v8, v9
+  v11 = iconst.i64 0
+  v12 = icmp eq v10, v11
+  return v12
+}
+func @inner(i64, i64, i64) -> i64 local {
+  sig0 = (i64, i64) -> i8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v3, v3)
+block1(v4: i64, v5: i64):
+  v6 = icmp ult v4, v2
+  brif v6, block2, block3
+block2:
+  v7 = load.i64 v1+8
+  v8 = call_indirect sig0, v7(v0, v4)
+  v9 = uext.i64 v8
+  v10 = iadd v5, v9
+  v11 = iconst.i64 1
+  v12 = iadd v4, v11
+  jump block1(v12, v10)
+block3:
+  return v5
+}
+func @find(i64, i64) -> i64 local {
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store v0, v2
+  v3 = symbol_addr @vtable
+  v4 = call @inner(v2, v3, v1)
+  return v4
+}
+func @outer(i64) -> i64 export {
+block0(v1: i64):
+  v0 = symbol_addr @key
+  v2 = call @find(v0, v1)
+  v3 = call @find(v0, v2)
+  v4 = iadd v2, v3
+  return v4
+}
+"#;
+
+#[test]
+fn call_resolved_by_the_early_pipeline_is_inlined() {
+    use forge_interp::Val;
+    let runs = [("outer", vec![Val::u64(0)]), ("outer", vec![Val::u64(7)]), ("outer", vec![Val::u64(200)])];
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let m = opt(LATE_CALL, level, &runs);
+        let t = text(&m, "outer");
+        assert_not(&t, "call");
+    }
+}
+
 #[test]
 fn devirtualized_call_is_a_call_graph_edge() {
     // The caller comes first in the module. The indirect call becomes a
