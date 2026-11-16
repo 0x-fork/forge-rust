@@ -230,6 +230,120 @@ pub struct RaOutput {
 const NONE: u32 = u32::MAX;
 const NO_REG: u8 = u8::MAX;
 
+/// `FORGE_NO_RELOAD_FORWARD=1` turns [`forward_reloads`] off.
+fn forward_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_FORWARD").is_none())
+}
+
+/// Reloads of values that are still in a register.
+///
+/// A spilled value is stored once, right after its definition, and every
+/// later piece of its interval reloads it from the slot, also when the
+/// register it was stored from (or last reloaded into) has not been written
+/// since: the allocator only knows that the register is free there. A
+/// pointer that steps around a loop and is kept for a path that calls then
+/// goes through memory on every turn (`str x28, [sp]; ..; ldr x20, [sp]`:
+/// the loop's dependency chain waits for the store to be forwarded).
+///
+/// This walks the final code, block by block (and into a block from its
+/// only predecessor when that is the block right before it), with the
+/// registers known to hold what a slot holds: a reload from such a slot
+/// becomes a register move, or nothing when it is the same register, and a
+/// store of a register into the slot it mirrors is dropped. A register
+/// stops mirroring a slot at any definition, clobber or move into it, a
+/// slot at any move into it.
+fn forward_reloads(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
+    if !out.edits.iter().any(|e| matches!(e.from, Loc::Stack(_))) {
+        return;
+    }
+    // Per block: its predecessor when it has exactly one.
+    let nb = f.blocks.len();
+    let mut pred: Vec<u32> = vec![NONE; nb];
+    let mut npred: Vec<u32> = vec![0; nb];
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for &s in &f.succs[blk.succ_start as usize..(blk.succ_start + blk.succ_len) as usize] {
+            npred[s as usize] += 1;
+            pred[s as usize] = b as u32;
+        }
+    }
+    // (register, slot, class of the value): the register holds the slot's contents.
+    let mut holds: SmallVec<[(PReg, u32, RegClass); 16]> = SmallVec::new();
+    fn kill_reg(holds: &mut SmallVec<[(PReg, u32, RegClass); 16]>, r: PReg) {
+        holds.retain(|h| h.0 != r);
+    }
+    fn kill_slot(holds: &mut SmallVec<[(PReg, u32, RegClass); 16]>, s: u32, class: RegClass) {
+        holds.retain(|h| h.1 + h.2.slot_units() <= s || s + class.slot_units() <= h.1);
+    }
+    fn add(holds: &mut SmallVec<[(PReg, u32, RegClass); 16]>, h: (PReg, u32, RegClass)) {
+        if holds.len() == 16 {
+            holds.remove(0);
+        }
+        holds.push(h);
+    }
+    let edits = std::mem::take(&mut out.edits);
+    let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
+    let mut ei = 0;
+    let mut do_edits = |holds: &mut SmallVec<[(PReg, u32, RegClass); 16]>, kept: &mut Vec<Edit>, upto: u32| {
+        while ei < edits.len() && edits[ei].gap <= upto {
+            let mut e = edits[ei];
+            ei += 1;
+            match (e.from, e.to) {
+                (Loc::Stack(s), Loc::Reg(q)) => {
+                    let have = holds.iter().find(|h| h.1 == s && h.2 == e.class).map(|h| h.0);
+                    match have {
+                        Some(r) if r == q => continue,
+                        Some(r) => e.from = Loc::Reg(r),
+                        None => {}
+                    }
+                    kill_reg(holds, q);
+                    add(holds, (q, s, e.class));
+                }
+                (Loc::Reg(r), Loc::Stack(s)) => {
+                    if holds.iter().any(|h| *h == (r, s, e.class)) {
+                        continue;
+                    }
+                    kill_slot(holds, s, e.class);
+                    add(holds, (r, s, e.class));
+                }
+                (Loc::Reg(r), Loc::Reg(q)) => {
+                    kill_reg(holds, q);
+                    if let Some(h) = holds.iter().find(|h| h.0 == r && h.2 == e.class).copied() {
+                        add(holds, (q, h.1, h.2));
+                    }
+                }
+                (_, Loc::Reg(q)) => kill_reg(holds, q),
+                (_, Loc::Stack(s)) => kill_slot(holds, s, e.class),
+                _ => {}
+            }
+            kept.push(e);
+        }
+    };
+    for (b, blk) in f.blocks.iter().enumerate() {
+        if !(npred[b] == 1 && b > 0 && pred[b] == b as u32 - 1) {
+            holds.clear();
+        }
+        for i in blk.inst_start..blk.inst_end {
+            do_edits(&mut holds, &mut kept, i);
+            if holds.is_empty() {
+                continue;
+            }
+            let inst = &f.insts[i as usize];
+            for k in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
+                if f.operands[k].kind != OperandKind::Use {
+                    kill_reg(&mut holds, out.allocs[k]);
+                }
+            }
+            if inst.clobber != NO_CLOBBER {
+                let c = f.clobbers[inst.clobber as usize].union(env.partially_saved);
+                holds.retain(|h| !c.contains(h.0));
+            }
+        }
+    }
+    do_edits(&mut holds, &mut kept, u32::MAX);
+    out.edits = kept;
+}
+
 /// `FORGE_RA_STATS=1` prints per-function allocator statistics to stderr.
 fn stats_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -457,6 +571,9 @@ impl RegAllocator {
         }
         let t3 = now();
         self.resolve(f, env, out)?;
+        if forward_enabled() {
+            forward_reloads(f, env, out);
+        }
         let t4 = now();
         if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {
             eprintln!(

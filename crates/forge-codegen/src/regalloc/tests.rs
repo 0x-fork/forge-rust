@@ -1277,3 +1277,45 @@ fn loop_counter_that_crosses_a_call_stays_in_one_register() {
     let in_loop = o.edits.iter().filter(|m| m.gap >= 3 && matches!((m.from, m.to), (Loc::Reg(_), Loc::Reg(_)))).count();
     assert_eq!(in_loop, 0, "{:?}\n{}", o.edits, ra.dump());
 }
+
+#[test]
+fn reload_of_a_value_still_in_its_register_is_a_register_move() {
+    // B0: v0 = .. (p3); [store p3 -> s0]; v1 = .. (p0); brif B1, B2
+    // B1: [reload s0 -> p1]; jump B3     B0 is its only predecessor, right before it
+    // B2: v2 = .. (p3); [reload s0 -> p2]; jump B3
+    // B3: [reload s0 -> p3]; [reload s0 -> p3]; ret     two predecessors
+    fn inst(f: &mut RaFunc, allocs: &mut Vec<PReg>, def: Option<(VReg, u8)>) {
+        let s = f.operands.len() as u32;
+        if let Some((v, p)) = def {
+            f.operands.push(Operand::new(Reg::vreg(v), OperandKind::Def));
+            allocs.push(PReg(p));
+        }
+        f.add_inst(s, 0, NO_CLOBBER);
+    }
+    let mut f = RaFunc::default();
+    let v: Vec<VReg> = (0..3).map(|_| f.new_vreg(RegClass::Int)).collect();
+    let mut allocs = Vec::new();
+    f.begin_block();
+    inst(&mut f, &mut allocs, Some((v[0], 3)));
+    inst(&mut f, &mut allocs, Some((v[1], 0)));
+    inst(&mut f, &mut allocs, None);
+    f.add_succ(1);
+    f.add_succ(2);
+    f.begin_block();
+    inst(&mut f, &mut allocs, None);
+    f.add_succ(3);
+    f.begin_block();
+    inst(&mut f, &mut allocs, Some((v[2], 3)));
+    inst(&mut f, &mut allocs, None);
+    f.add_succ(3);
+    f.begin_block();
+    inst(&mut f, &mut allocs, None);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p1, p2, p3) = (Loc::Reg(PReg(1)), Loc::Reg(PReg(2)), Loc::Reg(PReg(3)));
+    let edits = vec![mv(1, p3, Loc::Stack(0)), mv(3, Loc::Stack(0), p1), mv(5, Loc::Stack(0), p2), mv(6, Loc::Stack(0), p3), mv(6, Loc::Stack(0), p3)];
+    let mut o = RaOutput { allocs, edits, ..Default::default() };
+    forward_reloads(&f, &env(5), &mut o);
+    // In B1 the register still holds the value; in B2 it was defined again;
+    // B3 does not know where it comes from, but reloads only once.
+    assert_eq!(o.edits, vec![mv(1, p3, Loc::Stack(0)), mv(3, p3, p1), mv(5, Loc::Stack(0), p2), mv(6, Loc::Stack(0), p3)]);
+}

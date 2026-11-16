@@ -35,7 +35,9 @@ constants keep local names, so the linker no longer merges them with the
 identical ones of other crates), `FORGE_NO_ALLOC_REDIRECT=1` (an executable's allocations go
 through the `__rust_alloc` shim again instead of straight to `__rdl_alloc`),
 `FORGE_NO_ALLOC_FAST_PATH=1` (no direct `malloc`/`free`/`realloc` calls, in
-the executable or in its allocator shim; 64-bit Apple targets).
+the executable or in its allocator shim; 64-bit Apple targets),
+`FORGE_NO_RELOAD_FORWARD=1` (the register allocator reloads a spilled value
+from its slot even where a register still holds it).
 
 ## `forge`: cargo, faster, with a shared build store
 
