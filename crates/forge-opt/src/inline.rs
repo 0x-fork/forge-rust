@@ -17,6 +17,10 @@
 //!   caller (`REPEAT_MAX`).
 //! * At O3, a call site estimated to run in at most one call of its
 //!   function out of eight (`rare_blocks`) gets the O2 threshold.
+//! * At O3, a call site outside the loops of a caller that has already
+//!   grown large gets the O2 threshold as well (`BIG_CALLER`), unless the
+//!   caller is recursive or called by a recursive function, may still move
+//!   into a loop, or the callee holds one end of an allocation.
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
 //! * Before the late phase, every call that is left of a callee no larger
@@ -185,6 +189,9 @@ struct ModInfo {
     head: BitSet,
     call_sites: Vec<u32>,
     addr_taken: BitSet,
+    /// Functions called by a recursive function: what they do runs as
+    /// often as the recursion turns.
+    rec_called: BitSet,
 }
 
 struct Done {
@@ -192,6 +199,8 @@ struct Done {
     cost: usize,
     /// The body calls `__rust_alloc` itself.
     allocs: bool,
+    /// The body calls `__rust_dealloc` itself.
+    frees: bool,
     /// Partial inlining plan (see [`partial_plan`]).
     partial: Option<Partial>,
     /// Callees of direct calls the early pipeline made out of indirect
@@ -496,6 +505,15 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
             }
         }
     }
+    // What a recursive function calls runs as often as the recursion turns.
+    let mut rec_called = BitSet::new(nf);
+    for f in 0..nf {
+        if family_size[family[f] as usize] > 1 || succ[f].contains(&FuncId::new(f)) {
+            for &g in &succ[f] {
+                rec_called.insert(g.index());
+            }
+        }
+    }
     let single: Vec<bool> = (0..nf)
         .map(|g| decls.funcs[g].linkage == Linkage::Local && call_sites[g] == 1 && !addr_taken.contains(g) && !succ[g].contains(&FuncId::new(g)))
         .collect();
@@ -521,7 +539,7 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
     let summaries = crate::fnattr::Summaries::new(decls);
     let no_attrs = std::env::var_os("FORGE_NO_FNATTR").is_some();
     let print_attrs = std::env::var_os("FORGE_PRINT_FNATTR").is_some();
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken };
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -590,7 +608,8 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
         let cost = callee_cost(&body, decls, unwind_call_cost());
         let partial = if level >= OptLevel::O2 { partial_plan(&body, cost, decls) } else { None };
         let allocs = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_alloc")));
-        let _ = done[fid.index()].set(Done { body, cost, allocs, partial, late });
+        let frees = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc")));
+        let _ = done[fid.index()].set(Done { body, cost, allocs, frees, partial, late });
     };
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
@@ -1122,6 +1141,69 @@ fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
     if f.layout.iter().any(|&b| rare[b.index()]) { rare } else { Vec::new() }
 }
 
+/// A caller that has grown past `BIG_CALLER` (its own code and what it
+/// has taken so far) gives its call sites outside loops the O2 threshold,
+/// `BIG_CALLER_THRESHOLD`. Such a function is not inlined anywhere itself,
+/// so the site runs once per call of a function that does at least that
+/// much work around it: the call that stays is a small part of it, the
+/// body that is not copied is 46 to 110 instructions at every such site
+/// (drop glue of a field inside the glue of a large type, a serializer's
+/// helper inside a derived `deserialize`).
+///
+/// Not when the caller is what a loop runs:
+/// * a member of a recursive family (a recursive-descent parser: the
+///   recursion is its loop, `peek`/`parse::<Token>` its hot helpers);
+/// * a function called by a recursive one (`ModInfo::rec_called`; syn's
+///   `BinOp::parse`, 28 `peek`s in a row, once per operand of every
+///   expression);
+/// * a local function with one call site, up to `BIG_SINGLE_CALLER`: it
+///   moves into its caller, and nothing here says how deep in loops.
+///
+/// And not when the callee holds one end of an allocation (see
+/// [`ends_meet`]). Callees with one call site and `Always` ones are taken
+/// as before; a callee turned down is still taken for its fast side
+/// (`partial_plan`) when that fits.
+const BIG_CALLER: usize = 150;
+const BIG_CALLER_THRESHOLD: usize = 45;
+const BIG_SINGLE_CALLER: usize = 500;
+
+/// What [`BIG_CALLER`] needs to know of the caller.
+struct CallerInfo {
+    /// The rule can apply: not recursive, not called by a recursive
+    /// function (see [`BIG_CALLER`]).
+    settled: bool,
+    /// A local function with one call site.
+    single: bool,
+    /// Calls `__rust_alloc`, itself or in a callee's body.
+    allocs: bool,
+}
+
+fn caller_info(f: &Function, fid: FuncId, decls: &ModuleDecls, info: &ModInfo, done: &[OnceLock<Done>]) -> CallerInfo {
+    let recursive = info.family_size[info.family[fid.index()] as usize] > 1 || direct_callees(f).any(|g| g == fid);
+    let single = decls.func(fid).linkage == Linkage::Local && info.call_sites[fid.index()] == 1 && !info.addr_taken.contains(fid.index());
+    // Every block: the ones inlined so far are not in the layout yet. Only
+    // the callees that are final when `f` is processed are looked at (the
+    // others may or may not be done by now).
+    let allocs = f.blocks.iter().flat_map(|b| b.insts.iter()).any(|&i| match *f.inst(i) {
+        InstData::Call { callee: g, .. } => {
+            crate::heapfwd::callee_is(decls, g, "__rust_alloc")
+                || (info.scc[g.index()] != info.scc[fid.index()] && !info.head.contains(g.index()) && done.get(g.index()).and_then(|d| d.get()).is_some_and(|d| d.allocs))
+        }
+        _ => false,
+    });
+    CallerInfo { settled: !recursive && !info.rec_called.contains(fid.index()), single, allocs }
+}
+
+/// Inlining `callee` may bring an allocation and its release into one
+/// function, where `heap2stack` and `heapfwd` remove both: the callee
+/// allocates (a constructor, a `clone`), or it frees and the caller
+/// allocates (the drop glue of what the caller built). syn's `peek` makes
+/// an `Ident` to compare and drop it: out of line, each one is a `malloc`
+/// and a `free`.
+fn ends_meet(callee: &Done, caller: &CallerInfo) -> bool {
+    callee.allocs || (callee.frees && caller.allocs)
+}
+
 fn is_cold_block(f: &Function, b: Block, decls: &ModuleDecls) -> bool {
     if f.blocks[b.index()].cold {
         return true;
@@ -1475,6 +1557,7 @@ fn inline_into(
     // has constant arguments that cut its callee down (`pruned_cost`).
     let mut pruned_only: rustc_hash::FxHashSet<Block> = Default::default();
     let mut dinfo: Option<DropInfo> = None;
+    let mut big: Option<CallerInfo> = None;
     // Copies taken per callee (see `REPEAT_MAX`).
     let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
     let mut swept = level < OptLevel::O2;
@@ -1525,6 +1608,20 @@ fn inline_into(
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     let limit = RARE_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
                     choice = choice.filter(|&(cost, _)| cost <= limit || single || d.inline == InlineHint::Always);
+                }
+                // A large caller, outside its loops (see `BIG_CALLER`).
+                if level >= OptLevel::O3 && lvl_depth == 0 && size > BIG_CALLER && choice.is_some_and(|(cost, _)| cost > BIG_CALLER_THRESHOLD) {
+                    let d = decls.func(callee);
+                    let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
+                    let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
+                    let dn = done[callee.index()].get().unwrap();
+                    if ci.settled && !(ci.single && size <= BIG_SINGLE_CALLER) && !single && d.inline != InlineHint::Always && !ends_meet(dn, ci) {
+                        let limit = BIG_CALLER_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
+                        choice = match choice {
+                            Some((cost, false)) if cost > limit => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
+                            c => c.filter(|&(cost, _)| cost <= limit),
+                        };
+                    }
                 }
                 if pad && decls.func(callee).inline != InlineHint::Always {
                     choice = choice.filter(|&(cost, partial)| !partial && cost <= CLEANUP_THRESHOLD);

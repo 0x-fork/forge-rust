@@ -7445,6 +7445,145 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
 }
 
 #[test]
+fn a_large_caller_takes_small_callees_only_outside_its_loops() {
+    // `helper` costs 60, `small` 8. `big` has 160 instructions of its own
+    // before it calls them: only `small` is taken. `helper` is taken by a
+    // small caller, in a loop of a large one, by a recursive one, by a
+    // large one that the recursive one calls (`leaf`), and by a large one
+    // that has a single call site (it moves into `outer`).
+    let stores = |n: usize, base: usize| (0..n).map(|k| format!("  store v1, v0+{}\n", 8 * (base + k))).collect::<String>();
+    let src = format!(
+        r#"
+func @helper(i64, i64) -> i64 local {{
+block0(v0: i64, v1: i64):
+{h}  return v1
+}}
+func @small(i64, i64) -> i64 local {{
+block0(v0: i64, v1: i64):
+{s}  return v1
+}}
+func @little(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = call @helper(v0, v1)
+  return v2
+}}
+func @big(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+{b}  v2 = call @helper(v0, v1)
+  v3 = call @small(v0, v2)
+  return v3
+}}
+func @looped(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+{b}  jump block1(v1)
+block1(v2: i64):
+  v3 = call @helper(v0, v2)
+  v4 = iconst.i64 1
+  v5 = isub v2, v4
+  brif v5, block1(v5), block2
+block2:
+  return v3
+}}
+func @rec(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+{b}  brif v1, block1, block2
+block1:
+  v2 = call @helper(v0, v1)
+  v3 = iconst.i64 1
+  v4 = isub v1, v3
+  v5 = call @rec(v0, v4)
+  v6 = call @leaf(v0, v5)
+  return v6
+block2:
+  return v1
+}}
+func @leaf(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+{b}  v2 = call @helper(v0, v1)
+  return v2
+}}
+func @once(i64, i64) -> i64 local {{
+block0(v0: i64, v1: i64):
+{b}  v2 = call @helper(v0, v1)
+  return v2
+}}
+func @outer(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = call @once(v0, v1)
+  return v2
+}}
+"#,
+        h = stores(60, 200),
+        s = stores(8, 300),
+        b = stores(160, 0)
+    );
+    let m = opt(&src, OptLevel::O3, &[]);
+    assert_not(&text(&m, "little"), "call");
+    let t = text(&m, "big");
+    assert_has(&t, "call @helper");
+    assert_not(&t, "call @small");
+    assert_not(&text(&m, "looped"), "call @helper");
+    let t = text(&m, "rec");
+    assert_not(&t, "call @helper");
+    assert_has(&t, "call @rec");
+    assert_not(&text(&m, "leaf"), "call @helper");
+    assert_not(&text(&m, "outer"), "call");
+}
+
+#[test]
+fn a_large_caller_still_takes_the_ends_of_an_allocation() {
+    // `mk` allocates and `fr` frees (both cost about 60). A large caller
+    // takes `mk`; it takes `fr` when it allocates itself (`both`: the two
+    // ends meet), not otherwise (`frees`).
+    let stores = |n: usize, base: usize| (0..n).map(|k| format!("  store v1, v0+{}\n", 8 * (base + k))).collect::<String>();
+    let src = format!(
+        r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @mk(i64, i64) -> i64 local {{
+block0(v0: i64, v1: i64):
+{h}  v3 = iconst.i64 24
+  v4 = iconst.i64 8
+  v5 = call @__rust_alloc(v3, v4)
+  store v1, v5
+  return v5
+}}
+func @fr(i64, i64) local {{
+block0(v0: i64, v1: i64):
+{h}  v3 = iconst.i64 24
+  v4 = iconst.i64 8
+  call @__rust_dealloc(v1, v3, v4)
+  return
+}}
+func @builds(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+{b}  v2 = call @mk(v0, v1)
+  return v2
+}}
+func @frees(i64, i64) export {{
+block0(v0: i64, v1: i64):
+{b}  call @fr(v0, v1)
+  return
+}}
+func @both(i64, i64) export {{
+block0(v0: i64, v1: i64):
+{b}  v2 = call @mk(v0, v1)
+  call @fr(v0, v2)
+  return
+}}
+"#,
+        h = stores(55, 200),
+        b = stores(160, 0)
+    );
+    let m = opt(&src, OptLevel::O3, &[]);
+    assert_not(&text(&m, "builds"), "call @mk");
+    assert_has(&text(&m, "frees"), "call @fr");
+    let t = text(&m, "both");
+    assert_not(&t, "call @mk");
+    assert_not(&t, "call @fr");
+}
+
+#[test]
 fn blocks_ending_the_same_way_share_their_tail() {
     // Two arms that differ only in a constant: the common suffix moves to
     // one block, the constant becomes its parameter.
