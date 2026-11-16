@@ -541,8 +541,57 @@ const MERGE_ENDS_MAX: usize = 12;
 /// `trap` defines nothing that is used elsewhere; when another one has
 /// the same instructions with the same operands (the same value, or the
 /// same constant), every branch to it goes to the first instead.
+///
+/// So do the blocks whose last call may unwind, when they leave it the
+/// same way: an `invoke` into a block that only traps, without arguments,
+/// whose landing pads are one block or go on the same way (each only
+/// jumps to the same cleanup with the same values, its own exception
+/// aside). Where locals are live, the panics of an inlined callee all
+/// run one cleanup of the caller. Such a block has successors: it only
+/// goes when nothing it defines is used elsewhere.
 pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
     let Some(entry) = f.entry_block() else { return false };
+    // `b` only traps.
+    fn only_traps(f: &Function, b: Block) -> Option<&InstData> {
+        match f.block_insts(b) {
+            &[t] if f.block_params(b).is_empty() && matches!(f.inst(t), InstData::Trap { .. }) => Some(f.inst(t)),
+            _ => None,
+        }
+    }
+    // The landing pad of an end that unwinds.
+    fn end_pad(f: &Function, t: Inst) -> Option<Block> {
+        match *f.inst(t) {
+            InstData::Invoke { normal, unwind, .. }
+                if normal.args.len == 0 && unwind.args.len == 0 && normal.block != unwind.block && only_traps(f, normal.block).is_some() =>
+            {
+                Some(unwind.block)
+            }
+            _ => None,
+        }
+    }
+    // Where a pad that only jumps goes, and with what (`None`: the
+    // exception it landed with).
+    fn pad_jump(f: &Function, pad: Block) -> Option<(Block, SmallVec<[Option<Value>; 4]>)> {
+        let &[lp, j] = f.block_insts(pad) else { return None };
+        let (InstData::LandingPad, InstData::Jump { dest }) = (f.inst(lp), f.inst(j)) else { return None };
+        if !f.block_params(pad).is_empty() || dest.block == pad {
+            return None;
+        }
+        let args = f.list(dest.args).iter().map(|&v| f.resolve(v)).map(|v| (!f.inst_results(lp).any(|r| r == v)).then_some(v)).collect();
+        Some((dest.block, args))
+    }
+    fn same_end(f: &Function, a: Inst, b: Inst) -> bool {
+        match (*f.inst(a), *f.inst(b)) {
+            (InstData::Invoke { normal: n1, unwind: u1, catch: c1 }, InstData::Invoke { normal: n2, unwind: u2, catch: c2 }) => {
+                c1 == c2
+                    && end_pad(f, a).is_some()
+                    && end_pad(f, b).is_some()
+                    && only_traps(f, n1.block) == only_traps(f, n2.block)
+                    && (u1.block == u2.block || pad_jump(f, u1.block).is_some_and(|x| pad_jump(f, u2.block) == Some(x)))
+            }
+            (x, y) => x == y,
+        }
+    }
     // The constant behind an operand, if it is one.
     fn konst(f: &Function, v: Value) -> Option<InstData> {
         match f.value_inst_data(v) {
@@ -566,20 +615,27 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
             let (p, q) = (f.list(p), f.list(q));
             c == d && p.len() == q.len() && p.iter().zip(q).all(|(&u, &v)| same_value(f, u, v))
         };
-        f.terminator(a).map(|t| f.inst(t)) == f.terminator(b).map(|t| f.inst(t)) && calls(f, a).zip(calls(f, b)).all(|(x, y)| same_call(x, y))
+        f.terminator(a).zip(f.terminator(b)).is_some_and(|(s, t)| same_end(f, s, t)) && calls(f, a).zip(calls(f, b)).all(|(x, y)| same_call(x, y))
     }
     let mut seen: rustc_hash::FxHashMap<(u32, u32), SmallVec<[Block; 2]>> = Default::default();
     let mut to: Vec<(Block, Block)> = Vec::new();
+    // Some candidate unwinds.
+    let mut unwinds = false;
     for &b in &f.layout {
         let insts = f.block_insts(b);
         if b == entry || insts.len() < 2 || insts.len() > MERGE_ENDS_MAX || !f.block_params(b).is_empty() {
             continue;
         }
         let Some((&t, body)) = insts.split_last() else { continue };
-        if !matches!(f.inst(t), InstData::Trap { .. }) {
-            continue;
-        }
-        let mut key = 0u32;
+        let mut key = match end_pad(f, t) {
+            Some(pad) => {
+                unwinds = true;
+                // (Pads that go on the same way meet in one list.)
+                1 + pad_jump(f, pad).map_or(pad.0, |(to, _)| to.0)
+            }
+            None if matches!(f.inst(t), InstData::Trap { .. }) => 0,
+            None => continue,
+        };
         let mut calls = 0u32;
         let ok = body.iter().all(|&i| match f.inst(i) {
             InstData::Call { callee, .. } => {
@@ -598,6 +654,35 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
             Some(&a) => to.push((b, a)),
             None => list.push(b),
         }
+    }
+    // A block that unwinds has successors, which may use what it defines
+    // (they do not when they are also reached from the block it would
+    // merge into, but that is not looked at): it stays if anything does.
+    if unwinds && to.iter().any(|&(b, _)| f.terminator(b).is_some_and(|t| end_pad(f, t).is_some())) {
+        let mut going = vec![false; f.blocks.len()];
+        let mut def_in = vec![u32::MAX; f.values.len()];
+        for &(b, _) in &to {
+            if f.terminator(b).is_some_and(|t| end_pad(f, t).is_some()) {
+                going[b.index()] = true;
+                for &i in f.block_insts(b) {
+                    for v in f.inst_results(i) {
+                        def_in[v.index()] = b.0;
+                    }
+                }
+            }
+        }
+        let mut stays = vec![false; f.blocks.len()];
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                for v in f.inst_args(i) {
+                    let d = def_in[f.resolve(v).index()];
+                    if d != u32::MAX && d != b.0 {
+                        stays[d as usize] = true;
+                    }
+                }
+            }
+        }
+        to.retain(|&(b, _)| !(going[b.index()] && stays[b.index()]));
     }
     if to.is_empty() {
         return false;
@@ -661,5 +746,10 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
         }
     }
     f.layout.retain(|b| map[b.index()] == *b);
+    if unwinds {
+        // The blocks that only trap after the calls that went, and their
+        // pads.
+        crate::util::remove_unreachable_blocks(f);
+    }
     true
 }

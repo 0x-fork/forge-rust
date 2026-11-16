@@ -7299,6 +7299,117 @@ block8: cold
 }
 
 #[test]
+fn identical_noreturn_blocks_with_one_landing_pad_are_one_block() {
+    let src = r#"
+unwind
+decl @fail(i64, i64) import cold
+decl @_Unwind_Resume(i64) import cold
+decl @sink(i64) import nounwind
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v4 = icmp ult v0, v1
+  brif v4, block1, block4
+block1:
+  v5 = icmp ult v2, v1
+  brif v5, block2, block5
+block2:
+  v6 = icmp ult v0, v2
+  brif v6, block3, block6
+block3:
+  v7 = iadd v0, v2
+  return v7
+block4: cold
+  v10 = iconst.i64 1
+  call @fail(v10, v1)
+  invoke block7, unwind block10
+block5: cold
+  v11 = iconst.i64 1
+  call @fail(v11, v1)
+  invoke block8, unwind block10
+block6: cold
+  v12 = iconst.i64 1
+  call @fail(v12, v1)
+  invoke block9, unwind block11
+block7:
+  trap 1
+block8:
+  trap 1
+block9:
+  trap 1
+block10: cold
+  v20 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v20)
+  trap 1
+block11: cold
+  v21 = landingpad
+  call @sink(v1)
+  call @_Unwind_Resume(v21)
+  trap 1
+}
+func @g(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v4 = icmp ult v0, v1
+  brif v4, block1, block4
+block1:
+  v5 = icmp ult v2, v1
+  brif v5, block2, block5
+block2:
+  v6 = icmp ult v0, v2
+  brif v6, block3, block6
+block3:
+  v7 = iadd v0, v2
+  return v7
+block4: cold
+  v10 = iconst.i64 1
+  call @fail(v10, v1)
+  invoke block7, unwind block10
+block5: cold
+  v11 = iconst.i64 1
+  call @fail(v11, v1)
+  invoke block8, unwind block11
+block6: cold
+  v12 = iconst.i64 1
+  call @fail(v12, v1)
+  invoke block9, unwind block12
+block7:
+  trap 1
+block8:
+  trap 1
+block9:
+  trap 1
+block10: cold
+  v20 = landingpad
+  jump block13(v20, v0)
+block11: cold
+  v21 = landingpad
+  jump block13(v21, v0)
+block12: cold
+  v22 = landingpad
+  jump block13(v22, v1)
+block13(v30: i64, v31: i64): cold
+  call @sink(v31)
+  call @_Unwind_Resume(v30)
+  trap 1
+}
+"#;
+    let m = passes(src, &["merge_ends"]);
+    let t = text(&m, "f");
+    // block5 is block4, and the block that trapped after it is gone; the
+    // call that unwinds into another pad keeps its block.
+    assert_eq!(count(&t, "call @fail"), 2, "{t}");
+    assert_eq!(count(&t, "invoke block"), 2, "{t}");
+    assert_eq!(count(&t, "landingpad"), 2, "{t}");
+    assert_eq!(count(&t, "trap 1"), 4, "{t}");
+    // Two pads that pass the same value to one cleanup are the same way
+    // out: block5 and its pad are gone; the third passes another value.
+    let t = text(&m, "g");
+    assert_eq!(count(&t, "call @fail"), 2, "{t}");
+    assert_eq!(count(&t, "landingpad"), 2, "{t}");
+    assert_eq!(count(&t, "trap 1"), 3, "{t}");
+}
+
+#[test]
 fn a_callee_is_inlined_twice_per_caller_unless_small() {
     // `fill` stores 60 words (cost 60), `tiny` two: four calls of each.
     let mut src = String::from("func @fill(i64, i64) local {\nblock0(v0: i64, v1: i64):\n");
