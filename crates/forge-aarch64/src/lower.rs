@@ -1123,7 +1123,7 @@ impl<'a> Lower<'a> {
                 let after_noreturn = self.decls.no_trap_after_noreturn
                     && code.0 < forge_ir::TRAP_BRK_IMM
                     && insts.len() >= 2
-                    && matches!(*f.inst(insts[insts.len() - 2]), InstData::Call { callee, .. } if self.decls.func(callee).noreturn);
+                    && self.never_returns(insts[insts.len() - 2], code.0 == 1);
                 self.emit(MInst::Trap { code: code.0, after_noreturn });
                 Ok(none)
             }
@@ -1165,8 +1165,10 @@ impl<'a> Lower<'a> {
                 self.push_aux(id, (a0, a1));
                 self.c.cur = saved;
                 self.c.invoke_call = Some(call);
-                let noreturn = self.decls.no_trap_after_noreturn
-                    && matches!(*f.inst(call), InstData::Call { callee, .. } if self.decls.func(callee).noreturn);
+                // The normal edge of a call that only unwinds leads to
+                // the trap that says so.
+                let to_unreachable = normal.args.is_empty() && matches!(*f.block_insts(normal.block), [t] if matches!(*f.inst(t), InstData::Trap { code } if code.0 == 1));
+                let noreturn = self.decls.no_trap_after_noreturn && self.never_returns(call, to_unreachable);
                 self.emit(MInst::Invoke { normal: id, pad, catch, noreturn });
                 Ok(none)
             }
@@ -1604,6 +1606,20 @@ impl<'a> Lower<'a> {
             }
         }
         Cond::Ne
+    }
+
+    /// Does the call `inst` never return to the code after it? A
+    /// `noreturn` callee; or any call that `trap 1` follows
+    /// (`before_unreachable`) in a module where that trap marks a point the
+    /// program never reaches ([`ModuleDecls::unreachable_traps`]). With
+    /// unwinding, that is the only way to tell: a function that panics may
+    /// unwind into its caller's landing pads and is not `noreturn`.
+    fn never_returns(&self, inst: Inst, before_unreachable: bool) -> bool {
+        match *self.f.inst(inst) {
+            InstData::Call { callee, .. } => self.decls.func(callee).noreturn || (before_unreachable && self.decls.unreachable_traps),
+            InstData::CallIndirect { .. } => before_unreachable && self.decls.unreachable_traps,
+            _ => false,
+        }
     }
 
     fn lower_switch(&mut self, arg: Value, table: SwitchRef, inst: Inst) -> R<()> {

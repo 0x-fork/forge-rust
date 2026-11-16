@@ -158,3 +158,91 @@ int main() {
     let out = common::run_cpp("landingpad", ir, cpp);
     assert_eq!(out, "115\nnote 113\nnote 1013\n-1\nnote 113\ncaught boom\n118\n");
 }
+
+/// With unwinding, a function that never returns may still unwind into its
+/// caller's landing pads: its declaration is not `noreturn`. What tells
+/// that nothing runs after its call is the `trap 1` that follows
+/// (`unreachable_traps`): neither that trap nor a jump to it takes code
+/// (`no_trap_after_noreturn`), and the unwinder still finds the frame and
+/// its landing pad from a return address that is the next block's, or
+/// the end of the function.
+#[test]
+fn no_code_after_a_call_that_only_unwinds() {
+    require_cc!();
+    let t = common::test_triple();
+    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || t.contains("windows") {
+        eprintln!("skipping: no landing pads on {t}");
+        return;
+    }
+    // @plain: the call is the last instruction of the function. @padded:
+    // the call has a cleanup pad, and its normal edge leads to the trap.
+    let ir = r#"
+unwind
+no_trap_after_noreturn
+unreachable_traps
+decl @thrower(i64) import
+decl @note(i64) import nounwind
+decl @_Unwind_Resume(ptr) import cold
+func @plain(i64) -> i64 export {
+block0(v0: i64):
+  brif v0, block2, block1
+block1:
+  v1 = iconst.i64 7
+  return v1
+block2: cold
+  call @thrower(v0)
+  trap 1
+}
+func @padded(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 100
+  v2 = iadd v0, v1
+  brif v0, block1, block4
+block4:
+  return v2
+block1: cold
+  call @thrower(v0)
+  invoke block2, unwind block3
+block2: cold
+  trap 1
+block3: cold
+  v5 = landingpad
+  call @note(v2)
+  call @_Unwind_Resume(v5)
+  trap 1
+}
+"#;
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+#include <unwind.h>
+extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, _Unwind_Exception *, _Unwind_Context *);
+extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint64_t c, _Unwind_Exception *e, _Unwind_Context *x) {
+  return __gxx_personality_v0(v, a, c, e, x);
+}
+extern "C" int64_t plain(int64_t);
+extern "C" int64_t padded(int64_t);
+extern "C" void note(int64_t v) { std::printf("note %lld\n", (long long)v); }
+extern "C" void thrower(int64_t a) { throw std::runtime_error(a == 13 ? "boom" : "bang"); }
+int main() {
+  std::printf("%lld %lld\n", (long long)plain(0), (long long)padded(0));
+  const int64_t as[] = {13, 5};
+  for (int64_t a : as) {
+    try { plain(a); } catch (const std::exception &e) { std::printf("plain: caught %s\n", e.what()); }
+    try { padded(a); } catch (const std::exception &e) { std::printf("padded: caught %s\n", e.what()); }
+  }
+  return 0;
+}
+"#;
+    let want = "7 100\nplain: caught boom\nnote 113\npadded: caught boom\nplain: caught bang\nnote 105\npadded: caught bang\n";
+    assert_eq!(common::run_cpp("onlyunwinds", ir, cpp), want);
+    assert_eq!(common::run_lang("onlyunwinds2", ir, cpp, forge::OptLevel::O2, "cpp"), want, "O2");
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        // @padded keeps the one trap block its normal edge names; no
+        // other call is followed by a trap, and none by a jump.
+        assert!(dis.matches("brk").count() <= 1, "no trap after the calls:\n{dis}");
+        assert_eq!(dis.matches("\tb\t").count(), 0, "no jump after the calls:\n{dis}");
+    }
+}

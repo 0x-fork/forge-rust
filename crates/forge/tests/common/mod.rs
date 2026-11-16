@@ -129,7 +129,7 @@ pub fn run_cpp(name: &str, ir: &str, src: &str) -> String {
     run_lang(name, ir, src, forge::OptLevel::O0, "cpp")
 }
 
-fn run_lang(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &str) -> String {
+pub fn run_lang(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &str) -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = tmpdir();
     let tag = format!("{name}-{}-{n}", std::process::id());
