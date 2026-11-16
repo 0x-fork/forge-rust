@@ -681,13 +681,16 @@ has to wait for that code, and cost synbench's build 40 ms of its 1.6 s.
 
 carnet's cold builds, 2026-11-16: the perf bench 53.7 → 46.3 s (405 →
 354 s of CPU); the application and its server (`forge build --release
---workspace`, the better of two interleaved runs under a load of 20 to
-55) 86.0 s and 693 s of CPU → 78.4 s and 654 s, with the same `__text`
-(58.9 and 32.5 MB). The application reaches 57% of the functions of its
-560 crates (68 661 of 119 796; the bench 31%): its executable optimizes
-and compiles them a second time, after each crate did so for an object
-that no link uses. That is what is left of the step's cost, not its
-bookkeeping: the backend takes 7.3 of the executable's 12 s or so.
+--workspace`, the better of two interleaved runs, load 4 to 28) 75.1 s
+and 673 s of CPU → 70.2 s and 636 s (under a load of 20 to 55: 86.0 →
+78.4 s), with the same `__text` (58.9 and 32.5 MB). The application
+reaches 57% of the functions of its 560 crates (68 661 of 119 796; the
+bench 31%): its executable optimizes and compiles them a second time,
+after each crate did so for an object that no link uses. That is most of
+what is left of the step: 6.6 s in the backend, of the 10.5 s it adds to
+the application's executable (12 s before), and 2.9 s to parse what is
+reached (the old read parsed everything while rustc worked on the
+executable's own code, and was waited for 2.3 s).
 
 Run time is what it was (minimum of 7 interleaved rounds, cargo's best,
 main, now): a page 21.82, 22.02, 22.16 ms; typing 3.33, 3.25, 3.38 µs;
