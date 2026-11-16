@@ -7337,8 +7337,9 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
 fn a_large_caller_takes_small_callees_only_outside_its_loops() {
     // `helper` costs 60, `small` 8. `big` has 160 instructions of its own
     // before it calls them: only `small` is taken. `helper` is taken by a
-    // small caller, in a loop of a large one, by a recursive one, and by a
-    // large one that has a single call site (it moves into `outer`).
+    // small caller, in a loop of a large one, by a recursive one, by a
+    // large one that the recursive one calls (`leaf`), and by a large one
+    // that has a single call site (it moves into `outer`).
     let stores = |n: usize, base: usize| (0..n).map(|k| format!("  store v1, v0+{}\n", 8 * (base + k))).collect::<String>();
     let src = format!(
         r#"
@@ -7380,9 +7381,15 @@ block1:
   v3 = iconst.i64 1
   v4 = isub v1, v3
   v5 = call @rec(v0, v4)
-  return v5
+  v6 = call @leaf(v0, v5)
+  return v6
 block2:
   return v1
+}}
+func @leaf(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+{b}  v2 = call @helper(v0, v1)
+  return v2
 }}
 func @once(i64, i64) -> i64 local {{
 block0(v0: i64, v1: i64):
@@ -7408,6 +7415,7 @@ block0(v0: i64, v1: i64):
     let t = text(&m, "rec");
     assert_not(&t, "call @helper");
     assert_has(&t, "call @rec");
+    assert_not(&text(&m, "leaf"), "call @helper");
     assert_not(&text(&m, "outer"), "call");
 }
 

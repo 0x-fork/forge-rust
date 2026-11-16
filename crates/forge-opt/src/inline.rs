@@ -19,8 +19,8 @@
 //!   function out of eight (`rare_blocks`) gets the O2 threshold.
 //! * At O3, a call site outside the loops of a caller that has already
 //!   grown large gets the O2 threshold as well (`BIG_CALLER`), unless the
-//!   caller is recursive, may still move into a loop, or the callee holds
-//!   one end of an allocation.
+//!   caller is recursive or called by a recursive function, may still move
+//!   into a loop, or the callee holds one end of an allocation.
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
 //! * Before the late phase, every call that is left of a callee no larger
@@ -189,6 +189,9 @@ struct ModInfo {
     head: BitSet,
     call_sites: Vec<u32>,
     addr_taken: BitSet,
+    /// Functions called by a recursive function: what they do runs as
+    /// often as the recursion turns.
+    rec_called: BitSet,
 }
 
 struct Done {
@@ -502,6 +505,15 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
             }
         }
     }
+    // What a recursive function calls runs as often as the recursion turns.
+    let mut rec_called = BitSet::new(nf);
+    for f in 0..nf {
+        if family_size[family[f] as usize] > 1 || succ[f].contains(&FuncId::new(f)) {
+            for &g in &succ[f] {
+                rec_called.insert(g.index());
+            }
+        }
+    }
     let single: Vec<bool> = (0..nf)
         .map(|g| decls.funcs[g].linkage == Linkage::Local && call_sites[g] == 1 && !addr_taken.contains(g) && !succ[g].contains(&FuncId::new(g)))
         .collect();
@@ -527,7 +539,7 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
     let summaries = crate::fnattr::Summaries::new(decls);
     let no_attrs = std::env::var_os("FORGE_NO_FNATTR").is_some();
     let print_attrs = std::env::var_os("FORGE_PRINT_FNATTR").is_some();
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken };
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -1141,6 +1153,9 @@ fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
 /// Not when the caller is what a loop runs:
 /// * a member of a recursive family (a recursive-descent parser: the
 ///   recursion is its loop, `peek`/`parse::<Token>` its hot helpers);
+/// * a function called by a recursive one (`ModInfo::rec_called`; syn's
+///   `BinOp::parse`, 28 `peek`s in a row, once per operand of every
+///   expression);
 /// * a local function with one call site, up to `BIG_SINGLE_CALLER`: it
 ///   moves into its caller, and nothing here says how deep in loops.
 ///
@@ -1154,7 +1169,8 @@ const BIG_SINGLE_CALLER: usize = 500;
 
 /// What [`BIG_CALLER`] needs to know of the caller.
 struct CallerInfo {
-    /// The rule can apply: not recursive (see [`BIG_CALLER`]).
+    /// The rule can apply: not recursive, not called by a recursive
+    /// function (see [`BIG_CALLER`]).
     settled: bool,
     /// A local function with one call site.
     single: bool,
@@ -1175,7 +1191,7 @@ fn caller_info(f: &Function, fid: FuncId, decls: &ModuleDecls, info: &ModInfo, d
         }
         _ => false,
     });
-    CallerInfo { settled: !recursive, single, allocs }
+    CallerInfo { settled: !recursive && !info.rec_called.contains(fid.index()), single, allocs }
 }
 
 /// Inlining `callee` may bring an allocation and its release into one
