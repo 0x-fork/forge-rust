@@ -93,9 +93,10 @@ for src in tests/rust/*.rs bench/programs/*.rs; do
 done
 if [ -z "$diffs" ]; then say plugin "ok ($n objects identical)"; else bad plugin "differs or crashed:$diffs"; fi
 
-# ---- 4. stage 3: same target dir path as stage 2, so the dylibs can match byte for byte
+# ---- 4. stage 3: use the same target dir and package selection as stage 2.
+# Selecting forge-tool also affects feature unification in shared dependencies.
 if [ "${KEEP:-0}" = 1 ]; then mv "$OUT/build" "$OUT/build-stage2"; else rm -rf "$OUT/build"; fi
-build_with "$P2" build -q --release -p rustc_codegen_forge 2>&1 | grep -E '^error' -A8
+build_with "$P2" build -q --release -p rustc_codegen_forge -p forge-tool 2>&1 | grep -E '^error' -A8
 P3=$OUT/stage3.dylib
 if cp "$OUT/build/release/librustc_codegen_forge.dylib" "$P3" 2>/dev/null; then
     if cmp -s "$P2" "$P3"; then
