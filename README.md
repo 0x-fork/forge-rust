@@ -698,6 +698,12 @@ program that only searches (a slice of `(u64, u32)` keys, a
 `BTreeMap<(u64, i32), u64>`): 1,324 M instructions → 736 M, 417 M
 cycles → 260 M (LLVM with `target-cpu=native`: 1,265 M and 366 M);
 `BTreeMap::range` over three-field keys: 58.7 M → 48.1 M (LLVM 56.1 M).
+A hand-written `Ord` in the `a.cmp(b).then_with(|| c.cmp(d))` style
+(loro's history cache key, four fields) leaves a block that first asks
+whether the ordering is Equal and only then switches on it: the two
+count as one switch, and a search over such keys goes from 2,377 M
+instructions to 1,452 M (LLVM 2,388 M), the key loop of that cache's
+`range` from 16 instructions to 9.
 The bench executable: 290 `cset`/`csinv` pairs, 200 back-edge moves and
 150 branches fewer, `__text` 10,256,624 → 10,254,512. synbench: the same
 code; realworld: 10 moves and 14 branches fewer. Tried and not kept: frequency

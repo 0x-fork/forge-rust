@@ -61,7 +61,9 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 /// of a B-tree node with a two-field key: the `Ordering` was made from the
 /// flags on each way in (`cset`, `csinv`), then extended and tested twice.
 /// A predecessor that got there because the two values differ skips the
-/// test for equality. The param has no other use, and the targets
+/// test for equality. A block that branches on the param being Equal and
+/// leads to such a switch (`a.cmp(b).then_with(|| c.cmp(d))`: the next
+/// field's compare, or the `match`) counts as one switch with it. The param has no other use, and the targets
 /// receive what the switch passed them: values that dominate its block,
 /// hence the predecessors too.
 pub fn ord_switch_dup(f: &mut Function) -> bool {
@@ -76,19 +78,38 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
             continue;
         }
         let p = f.block_params(j)[0];
-        let InstData::Switch { arg, table } = *f.inst(f.block_insts(j)[0]) else { continue };
-        if f.resolve(arg) != p {
-            continue;
-        }
-        let (cases, default): (SmallVec<[(u64, BlockCall); 4]>, BlockCall) = {
-            let t = &f.switches[table.index()];
-            (t.cases.iter().copied().collect(), t.default)
+        // The cases of the switch, its default, and the uses of the param
+        // that it accounts for.
+        let (cases, default, own_uses): (SmallVec<[(u64, BlockCall); 4]>, BlockCall, u32) = match *f.inst(f.block_insts(j)[0]) {
+            InstData::Switch { arg, table } if f.resolve(arg) == p => {
+                let t = &f.switches[table.index()];
+                (t.cases.iter().copied().collect(), t.default, 1)
+            }
+            // `brif p, k, equal` with `k: switch p [..]`, entered only from
+            // here (`a.cmp(b).then_with(..)` matched on: Equal goes on to
+            // the next field, the rest to the `match`): one switch, whose
+            // case 0 is the branch's other side.
+            InstData::Brif { cond, then_dest, else_dest } if f.resolve(cond) == p && then_dest.args.is_empty() => {
+                let k = then_dest.block;
+                if k == j || Some(k) == entry || !f.block_params(k).is_empty() || f.block_insts(k).len() != 1 {
+                    continue;
+                }
+                let InstData::Switch { arg, table } = *f.inst(f.block_insts(k)[0]) else { continue };
+                if f.resolve(arg) != p || incoming.get_or_insert_with(|| incoming_edges(f))[k.index()].len() != 1 {
+                    continue;
+                }
+                let t = &f.switches[table.index()];
+                let mut cases: SmallVec<[(u64, BlockCall); 4]> = t.cases.iter().copied().filter(|c| c.0 != 0).collect();
+                cases.push((0, else_dest));
+                (cases, t.default, 2)
+            }
+            _ => continue,
         };
         // The param is only switched on (a target that read it, or was
         // passed it, would be left without it by a predecessor that goes
         // straight there), and a few predecessors share the switch (each
         // gets up to two compares of its own).
-        if cases.len() > 3 || uses.get_or_insert_with(|| use_counts(f))[p.index()] != 1 {
+        if cases.len() > 3 || uses.get_or_insert_with(|| use_counts(f))[p.index()] != own_uses {
             continue;
         }
         let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&incoming.get_or_insert_with(|| incoming_edges(f))[j.index()]);

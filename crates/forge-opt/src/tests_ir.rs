@@ -6998,6 +6998,64 @@ block6: cold
     opt(src, OptLevel::O3, &runs);
 }
 
+/// `a.cmp(b).then_with(|| c.cmp(d)).then_with(|| e.cmp(f))` matched on:
+/// the first two orderings meet in a block that asks whether they are
+/// Equal (then the third field decides) and otherwise switches on them.
+/// Both ways in know which of Less and Greater it is from one compare.
+#[test]
+fn a_then_with_chain_matched_on_compares_and_branches() {
+    let src = r#"
+func @f(i64, i64, i32, i32, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i32, v3: i32, v20: i64, v21: i64):
+  v4 = icmp ugt v0, v1
+  v5 = icmp ult v0, v1
+  v6 = isub v4, v5
+  v7 = icmp ne v0, v1
+  brif v7, block2(v6), block1
+block1:
+  v8 = icmp sgt v2, v3
+  v9 = icmp slt v2, v3
+  v10 = isub v8, v9
+  v22 = icmp ne v2, v3
+  brif v22, block2(v10), block7
+block2(v11: i8):
+  brif v11, block8, block7
+block8:
+  switch v11, block6 [255: block3, 0: block4, 1: block5]
+block7:
+  v23 = icmp ult v20, v21
+  v24 = icmp eq v20, v21
+  brif v24, block4, block9
+block9:
+  brif v23, block3, block5
+block3:
+  v12 = iconst.i64 10
+  return v12
+block4:
+  v13 = iconst.i64 20
+  return v13
+block5:
+  v14 = iconst.i64 30
+  return v14
+block6: cold
+  trap 1
+}
+"#;
+    let run = |a: i64, b: i64, c: i32, d: i32, e: i64, g: i64| {
+        let w = |x: i32| Val::new(forge_ir::Type::I32, x as u32 as u128);
+        ("f", vec![Val::i64(a), Val::i64(b), w(c), w(d), Val::i64(e), Val::i64(g)])
+    };
+    let runs = [run(1, 2, 0, 0, 0, 0), run(2, 1, 0, 0, 0, 0), run(5, 5, -1, 3, 0, 0), run(5, 5, 4, -2, 0, 0), run(5, 5, 3, 3, 1, 2), run(5, 5, 3, 3, 2, 2), run(5, 5, 3, 3, 9, 2)];
+    let m = passes(src, &["jump_thread", "dce"]);
+    let t = text(&m, "f");
+    check_runs(src, &m, &runs);
+    assert_not(&t, "switch");
+    assert_not(&t, "isub");
+    // One compare more than the tests for equality that were there.
+    assert_eq!(count(&t, "icmp"), 6, "{t}");
+    opt(src, OptLevel::O3, &runs);
+}
+
 /// The `Ordering` is read again past the switch (`o => return o as i64`):
 /// a predecessor that went straight to that target would leave it without
 /// the value. The switch stays.
