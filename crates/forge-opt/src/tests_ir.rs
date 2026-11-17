@@ -7445,6 +7445,76 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
 }
 
 #[test]
+fn large_drop_glue_stays_a_call_outside_loops() {
+    // `glue` stores 60 words (cost 60), `small_glue` two; `plain` is `glue`
+    // without the attribute. Each is called at two places of `caller`,
+    // and `glue` once more in its loop. Only the large glue outside the
+    // loop stays a call; with one call site (`owner`) it moves.
+    let body = (0..60).map(|k| format!("  store v1, v0+{}\n", 8 * k)).collect::<String>();
+    let src = format!(
+        r#"
+func @glue(i64, i64) local dropglue {{
+block0(v0: i64, v1: i64):
+{body}  return
+}}
+func @plain(i64, i64) local {{
+block0(v0: i64, v1: i64):
+{body}  return
+}}
+func @small_glue(i64, i64) local dropglue {{
+block0(v0: i64, v1: i64):
+  store v1, v0
+  store v1, v0+8
+  return
+}}
+func @only(i64, i64) local dropglue {{
+block0(v0: i64, v1: i64):
+{body}  return
+}}
+func @caller(i64, i64, i64) export {{
+block0(v0: i64, v1: i64, v2: i64):
+  call @glue(v0, v2)
+  call @plain(v0, v2)
+  call @small_glue(v0, v2)
+  brif v2, block1, block2
+block1:
+  call @glue(v1, v2)
+  call @plain(v1, v2)
+  call @small_glue(v1, v2)
+  jump block2
+block2:
+  v3 = iconst.i64 0
+  jump block3(v3)
+block3(v4: i64):
+  call @glue(v0, v4)
+  v5 = iconst.i64 1
+  v6 = iadd v4, v5
+  v7 = icmp ult v6, v2
+  brif v7, block3(v6), block4
+block4:
+  return
+}}
+func @owner(i64, i64) export {{
+block0(v0: i64, v1: i64):
+  call @only(v0, v1)
+  return
+}}
+"#
+    );
+    let m = opt(&src, OptLevel::O3, &[]);
+    let t = text(&m, "caller");
+    assert_eq!(count(&t, "call @glue"), 2, "{t}");
+    assert_not(&t, "call @plain");
+    assert_not(&t, "call @small_glue");
+    assert_not(&text(&m, "owner"), "call @only");
+    // The attribute is part of the text (a library's module is read back
+    // by the whole program).
+    let printed = format!("{}", parse(&src));
+    assert_has(&printed, "func @glue(i64, i64) local dropglue {");
+    assert!(parse(&printed).decls.func(parse(&printed).decls.func_by_name("glue").unwrap()).drop_glue);
+}
+
+#[test]
 fn a_large_caller_takes_small_callees_only_outside_its_loops() {
     // `helper` costs 60, `small` 8. `big` has 160 instructions of its own
     // before it calls them: only `small` is taken. `helper` is taken by a

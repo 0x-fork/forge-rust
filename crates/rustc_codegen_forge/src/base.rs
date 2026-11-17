@@ -118,6 +118,7 @@ impl<'tcx> ModuleCx<'tcx> {
             InlineAttr::Never => InlineHint::Never,
         };
         decl.cold = attrs.flags.contains(CodegenFnAttrFlags::COLD);
+        decl.drop_glue = matches!(instance.def, ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..)));
         if self.unwind {
             // A diverging function may still unwind into its caller's
             // landing pads: `noreturn` (nothing of the caller runs after

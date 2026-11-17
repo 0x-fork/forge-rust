@@ -21,6 +21,7 @@
 //!   grown large gets the O2 threshold as well (`BIG_CALLER`), unless the
 //!   caller is recursive or called by a recursive function, may still move
 //!   into a loop, or the callee holds one end of an allocation.
+//! * Drop glue larger than `GLUE_THRESHOLD` stays a call outside loops.
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
 //! * Before the late phase, every call that is left of a callee no larger
@@ -158,6 +159,20 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls) -> u
 /// stays, although no panic ever happens. Small glue costs about what its
 /// call does; larger glue stays out of line, as in every cold block.
 const CLEANUP_THRESHOLD: usize = 45;
+
+/// Largest drop glue inlined at a call outside loops (in cleanup code:
+/// `CLEANUP_THRESHOLD`). Glue is called wherever a value of its type
+/// dies, once per early return of every function that owns one: the glue
+/// of a struct with a few `String`s, `Vec`s and `Arc`s costs 50 to 110
+/// and was copied to each of those places. Small glue (one buffer to
+/// free) costs about what its call does, and is what lets an allocation
+/// meet its release in the caller. carnet's perf bench: `__text`
+/// 10 891 632 -> 10 449 264 (-4.1%) for as many instructions retired
+/// (101.11 G -> 101.13 G); synbench 807 856 -> 801 392 and realworld
+/// 961 840 -> 959 280, as many instructions. With 35 or 40 carnet loses
+/// 0.5% more and realworld runs 0.7% more instructions; with 25 synbench
+/// runs 3.5% more.
+const GLUE_THRESHOLD: usize = 45;
 
 /// Copies of one callee inlined into one caller, when the callee costs
 /// more than `REPEAT_COST`. A function that calls the same helper again
@@ -1280,6 +1295,8 @@ fn should_inline(
     }
     if loop_depth > 0 {
         threshold += threshold / 2;
+    } else if d.drop_glue && !single_site {
+        threshold = threshold.min(GLUE_THRESHOLD);
     }
     threshold += 4 * nconst_args;
     if dropped {

@@ -358,6 +358,8 @@ impl<'a> P<'a> {
                 d.noreturn = true
             } else if self.eat_ident("nounwind") {
                 d.nounwind = true
+            } else if self.eat_ident("dropglue") {
+                d.drop_glue = true
             } else {
                 break;
             }

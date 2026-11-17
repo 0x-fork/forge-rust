@@ -192,6 +192,9 @@ fn func_attrs(f: &FuncDecl) -> String {
     if f.nounwind {
         s.push_str(" nounwind");
     }
+    if f.drop_glue {
+        s.push_str(" dropglue");
+    }
     s
 }
 

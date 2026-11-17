@@ -64,6 +64,9 @@ pub struct FuncDecl {
     pub noreturn: bool,
     /// Calls of the function never unwind (see [`ModuleDecls::unwind`]).
     pub nounwind: bool,
+    /// Drop glue (`drop_in_place::<T>`): it destroys the value its
+    /// argument points to, and is called wherever such a value dies.
+    pub drop_glue: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -211,6 +214,7 @@ impl ModuleDecls {
             cold: false,
             noreturn: false,
             nounwind: false,
+            drop_glue: false,
         });
         self.func_names.insert(name.to_string(), id);
         id
@@ -432,6 +436,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         ed.noreturn |= d.noreturn;
                         ed.nounwind |= d.nounwind;
                         ed.cold |= d.cold;
+                        ed.drop_glue |= d.drop_glue;
                         e
                     } else if el == Linkage::Import {
                         let ed = &mut out.decls.funcs[e.index()];
