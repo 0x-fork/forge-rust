@@ -1160,8 +1160,13 @@ objects in `.debug_*` sections.
   fast-math), strided or early-exit loops. Only the common
   `llvm.aarch64.neon.*` intrinsic families are supported; 32-byte and
   larger SIMD types are emulated lane by lane.
-* Inline assembly outside aarch64, and on aarch64 with `label`
-  operands. Straight-line aarch64 templates are assembled by the plugin,
+* Inline assembly with `label` operands, and register classes outside
+  aarch64 general/vector registers or x86-64 general/XMM registers.
+  x86-64 on Mach-O and ELF uses assembled SysV wrappers for complete
+  templates, including explicit registers, `div`, locked memory operations,
+  labels, and Intel/AT&T syntax; call effects conservatively cover asm options.
+  Explicit x86 high-byte register operands and wider SIMD classes are not
+  supported. Straight-line aarch64 templates are assembled by the plugin,
   one instruction each; any other template (labels and branches, explicit
   registers, exclusive load/store loops: portable-atomic's 128-bit
   atomics) becomes a wrapper function called with the operands in a

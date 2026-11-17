@@ -1364,3 +1364,7 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     }
     mcx.asm.push((String::new(), text));
 }
+
+#[path = "asm_x86.rs"]
+mod x86;
+pub(crate) use x86::codegen as codegen_x86;

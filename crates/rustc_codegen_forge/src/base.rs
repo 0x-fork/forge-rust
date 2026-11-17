@@ -1085,8 +1085,8 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             fx.bcx.seal_block(tmp_block);
             crate::abi::codegen_return(fx);
         }
-        TerminatorKind::InlineAsm { template, operands, targets, .. } => {
-            codegen_inline_asm(fx, source_info.span, template, operands, targets);
+        TerminatorKind::InlineAsm { template, operands, options, targets, .. } => {
+            codegen_inline_asm(fx, source_info.span, template, operands, *options, targets);
         }
         TerminatorKind::UnwindTerminate(reason) => {
             codegen_panic_inner(fx, reason.lang_item(), &[], source_info.span);
@@ -1789,6 +1789,7 @@ fn codegen_inline_asm<'tcx>(
     span: Span,
     template: &[rustc_ast::InlineAsmTemplatePiece],
     operands: &[InlineAsmOperand<'tcx>],
+    options: rustc_ast::InlineAsmOptions,
     targets: &[BasicBlock],
 ) {
     use rustc_ast::InlineAsmTemplatePiece;
@@ -1871,8 +1872,8 @@ fn codegen_inline_asm<'tcx>(
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst)
         }
         _ if no_features => {}
-        // Anything else on aarch64: a wrapper for the system assembler.
-        _ if crate::asm::codegen_out_of_line(fx, template, operands) => {
+        // Other supported templates: a wrapper for the system assembler.
+        _ if crate::asm::codegen_x86(fx, template, operands, options) || crate::asm::codegen_out_of_line(fx, template, operands) => {
             match targets.first() {
                 Some(&t) => {
                     let b = fx.get_block(t);
