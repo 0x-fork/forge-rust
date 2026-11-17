@@ -1511,3 +1511,49 @@ int main(void) {
         assert_eq!(dis.matches("\tb.").count(), 3, "one conditional branch per function:\n{dis}");
     }
 }
+
+/// Pair formation must not move volatile accesses past each other, even
+/// when their addresses are disjoint and two could use one LDP/STP.
+#[test]
+fn volatile_accesses_keep_their_order_during_load_store_pairing() {
+    require_cc!();
+    let ir = r#"
+func @volatile_reads(i64) -> i64 export {
+block0(p: i64):
+  a = load.i64 volatile p
+  b = load.i64 volatile p+128
+  c = load.i64 volatile p+8
+  ab = iadd a, b
+  sum = iadd ab, c
+  return sum
+}
+func @volatile_writes(i64, i64) export {
+block0(p: i64, x: i64):
+  store volatile x, p
+  store volatile x, p+128
+  store volatile x, p+8
+  return
+}
+"#;
+    let c = r#"
+#include <stdint.h>
+#include <stdio.h>
+int64_t volatile_reads(int64_t *);
+void volatile_writes(int64_t *, int64_t);
+int main(void) {
+    int64_t values[17] = {0};
+    volatile_writes(values, 7);
+    printf("%lld\n", volatile_reads(values));
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("volatile_pairs", ir, c, opt), "21\n");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert!(!dis.contains("ldp\t") && !dis.contains("stp\t"), "volatile accesses stay separate and in order:\n{dis}");
+        assert!(!dis.contains("dmb\t"), "volatile accesses do not require a hardware fence:\n{dis}");
+        assert_eq!(dis.matches("ldr\t").count(), 3, "{dis}");
+        assert_eq!(dis.matches("str\t").count(), 3, "{dis}");
+    }
+}

@@ -3007,6 +3007,7 @@ impl Emitter<'_> {
             MInst::LoadAcquire { size, rt, rn } => self.put(enc_ldar(size, h(rt), h(rn))),
             MInst::StoreRelease { size, rt, rn } => self.put(enc_stlr(size, h(rt), h(rn))),
             MInst::Fence { ld } => self.put(if ld { DMB_ISHLD } else { DMB_ISH }),
+            MInst::CompilerBarrier => {}
             MInst::SymbolAddr { rd, target, offset, got } => {
                 let d = h(rd);
                 if !got && (-(1 << 23)..(1 << 23)).contains(&offset) {
