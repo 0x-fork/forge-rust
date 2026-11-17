@@ -4122,6 +4122,64 @@ block0(v0: i64):
 }
 
 #[test]
+fn inlined_resumes_forward_to_handlers_with_prefixes_and_parameters() {
+    for catch in [false, true] {
+        let edge = if catch { "catch" } else { "unwind" };
+        let finish = if catch { "return v3" } else { "call @_Unwind_Resume(v4)\n  trap 1" };
+        let src = format!(r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(ptr) import cold
+decl @sink(i64) import nounwind
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v10 = iconst.i64 1
+  v11 = band v0, v10
+  call @__forge_test_throw(v11)
+  invoke block1, {edge} block2
+block1:
+  v12 = iconst.i64 2
+  v13 = band v0, v12
+  v14 = ushr v13, v10
+  call @__forge_test_throw(v14)
+  invoke block7, {edge} block6
+block6: cold
+  v5 = landingpad
+  call @_Unwind_Resume(v5)
+  invoke block3, {edge} block4(v0)
+block7:
+  v15 = iconst.i64 4
+  v16 = band v0, v15
+  v17 = ushr v16, v12
+  call @__forge_test_throw(v17)
+  invoke block5, {edge} block4(v0)
+block5:
+  return v0
+block2: cold
+  v1 = landingpad
+  call @_Unwind_Resume(v1)
+  invoke block3, {edge} block4(v0)
+block3: cold
+  trap 1
+block4(v2: i64): cold
+  v3 = iadd v2, v2
+  v4 = landingpad
+  call @sink(v3)
+  {finish}
+}}
+"#);
+        let m = passes(&src, &["chain_resumes"]);
+        let runs: Vec<_> = (0..9).map(|x| ("f", vec![Val::i64(x)])).collect();
+        check_runs(&src, &m, &runs);
+        assert_eq!(text(&m, "f").matches("call @_Unwind_Resume").count(), usize::from(!catch));
+        // Repeating the pass must neither split again nor lose parameters.
+        let mut again = m.clone();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+        assert!(!crate::cfg_simplify::chain_resumes(again.bodies.iter_mut().flatten().next().unwrap(), &cx));
+    }
+}
+
+#[test]
 fn fsched_keeps_cleanup_values_before_the_invoking_call() {
     let src = r#"
 unwind

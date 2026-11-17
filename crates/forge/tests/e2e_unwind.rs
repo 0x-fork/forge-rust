@@ -167,6 +167,16 @@ int main() {
     // into a catch handler (a separate inlining transform).
     let noinline = ir.replace("-> i64 export {", "-> i64 export noinline {");
     assert_eq!(common::run_lang("landingpad2", &noinline, cpp, forge::OptLevel::O2, "cpp"), want, "O2");
+    // Inlined cleanups must forward their exception to the local catcher
+    // instead of asking the unwinder to resume this frame again.
+    let inlined = ir.replace("-> i64 export {", "-> i64 export alwaysinline {");
+    for (tag, opt) in [
+        ("landinginline1", forge::OptLevel::O1),
+        ("landinginline2", forge::OptLevel::O2),
+        ("landinginline3", forge::OptLevel::O3),
+    ] {
+        assert_eq!(common::run_lang(tag, &inlined, cpp, opt, "cpp"), want, "{tag}");
+    }
 }
 
 /// With unwinding, a function that never returns may still unwind into its

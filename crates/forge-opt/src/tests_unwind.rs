@@ -158,8 +158,9 @@ block2: cold
     let m = opt_all(&src, &runs);
     let t = text(&m, "outer");
     assert!(!t.contains("call @guarded") && !t.contains("call @thrower"), "{t}");
-    // guarded's cleanup is still there, and its call site catches.
-    assert!(t.contains("call @_Unwind_Resume"), "{t}");
+    // guarded's cleanup still runs (checked above), and its call site
+    // catches. Its resume reaches the local handler directly.
+    assert!(!t.contains("call @_Unwind_Resume"), "{t}");
     assert!(t.contains(", catch ") && !t.contains(", unwind "), "{t}");
 }
 

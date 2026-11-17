@@ -197,7 +197,8 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
 pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
     match level {
         OptLevel::O0 => &[],
-        OptLevel::O1 => &["layout", "compact"],
+        // Even O1 may inline an alwaysinline cleanup under a catch.
+        OptLevel::O1 => &["chain_resumes", "layout", "compact"],
         OptLevel::O2 => &[
             "ro_args",
             "licm",
