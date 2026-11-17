@@ -50,10 +50,14 @@ use crate::store::{self, Manifest, Method, Output, Store};
 
 pub const HOST_TARGET: &str = "aarch64-apple-darwin";
 
-/// The targets Forge compiles for when `--target` names one: the host, and
-/// aarch64 and x86_64 Linux (cross-compiled: the linker is the one cargo
-/// is configured with for the target, e.g. `scripts/linux/env.sh`).
-pub const FORGE_TARGETS: [&str; 3] = [HOST_TARGET, "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"];
+/// Rust target names accepted by both the front-end and the per-crate wrapper.
+pub const FORGE_TARGETS: &[&str] = &[
+    HOST_TARGET, "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
+    "aarch64-apple-ios", "aarch64-apple-ios-sim",
+    "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
+    "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
+    "aarch64-apple-visionos", "aarch64-apple-visionos-sim",
+];
 
 /// What the `forge` front-end decided, passed through the environment.
 #[derive(Clone)]
@@ -69,6 +73,7 @@ pub struct Ctx {
     /// When false, such units are host code of a `panic = "abort"` build
     /// (build scripts, proc-macro dependencies) and stay on LLVM.
     pub unwind: bool,
+    pub cross: bool,
     /// Value for `-Zthreads`, if the front-end wants the parallel frontend.
     pub threads: Option<String>,
     pub session: Option<PathBuf>,
@@ -84,6 +89,7 @@ impl Ctx {
             backend: var("__FORGE_BACKEND"),
             backend_id: var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()),
             unwind: var("__FORGE_UNWIND").is_some(),
+            cross: var("__FORGE_CROSS").is_some(),
             threads: var("__FORGE_THREADS"),
             session: var("__FORGE_SESSION").map(PathBuf::from),
         })
@@ -255,6 +261,7 @@ impl Invocation {
     /// build (build scripts, proc-macro dependencies).
     pub fn uses_forge(&self, ctx: &Ctx) -> bool {
         ctx.backend.is_some()
+            && (!ctx.cross || self.target.is_some())
             && (self.panic_abort || ctx.unwind)
             // With `-Zbuild-std`: its build script enables the `f16` and
             // `f128` routines from the cfgs of rustc's default backend,
@@ -341,6 +348,7 @@ pub fn tracked_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<Str
     const EXACT: &[&str] = &[
         "CARGO_CRATE_NAME", "CARGO_BIN_NAME", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_MANIFEST_LINKS",
         "CARGO_PRIMARY_PACKAGE", "OUT_DIR", "RUSTC_BOOTSTRAP", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+        "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
         "SDKROOT", "DEVELOPER_DIR", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE",
     ];
     const PREFIX: &[&str] = &["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATURE_", "CARGO_BIN_EXE_", "FORGE_"];
@@ -1021,7 +1029,7 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     // What rustc itself reads from the environment (`RUSTC_BOOTSTRAP`,
     // ...). Target specifications found through `RUST_TARGET_PATH` are
     // files no argument names.
-    let env: BTreeMap<String, String> = env.filter(|(k, _)| k.starts_with("RUST")).collect();
+    let env: BTreeMap<String, String> = env.filter(|(k, _)| k.starts_with("RUST") || k.ends_with("_DEPLOYMENT_TARGET")).collect();
     if env.contains_key("RUST_TARGET_PATH") {
         return None;
     }
@@ -1286,6 +1294,7 @@ mod tests {
                     threads: None,
                     session: None,
                     unwind: false,
+                    cross: false,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),

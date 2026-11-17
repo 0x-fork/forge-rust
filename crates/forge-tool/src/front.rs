@@ -424,7 +424,7 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBu
         return Err("the Forge backend needs a nightly toolchain".into());
     }
     if tc.host() != HOST_TARGET {
-        return Err(format!("the Forge backend only targets {HOST_TARGET} (host is {})", tc.host()));
+        return Err(format!("the Forge plugin requires a {HOST_TARGET} host (host is {})", tc.host()));
     }
     if let Some(t) = args.targets.iter().find(|t| !FORGE_TARGETS.contains(&t.as_str())) {
         return Err(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", ")));
@@ -556,11 +556,11 @@ fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
     let vars: BTreeMap<String, String> = vars.collect();
     let mut h = Sha256::new();
     h.field("forge-cargo-config-v1");
-    for name in ["__FORGE_BACKEND_ID", "__FORGE_THREADS", "__FORGE_UNWIND"] {
+    for name in ["__FORGE_BACKEND_ID", "__FORGE_THREADS", "__FORGE_UNWIND", "__FORGE_CROSS"] {
         h.field(name);
         h.field(vars.get(name).map_or("", String::as_str));
     }
-    for (name, value) in crate::wrapper::tracked_env(vars.into_iter()).into_iter().filter(|(name, _)| name.starts_with("FORGE_")) {
+    for (name, value) in crate::wrapper::tracked_env(vars.into_iter()).into_iter().filter(|(name, _)| name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) {
         h.field(name);
         h.field(value);
     }
@@ -708,6 +708,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             }
             cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID");
         }
+    }
+    // In an explicit cross build, Cargo passes --target to target units
+    // and omits it for build scripts and their host dependencies.
+    if parsed.targets.iter().any(|t| t != tc.host()) || std::env::var("CARGO_BUILD_TARGET").is_ok_and(|t| t != tc.host()) {
+        cmd.env("__FORGE_CROSS", "1");
+    } else {
+        cmd.env_remove("__FORGE_CROSS");
     }
     cmd.args(&cargo_args);
     // rustc's parallel frontend (nightly). Measured on cold release builds:

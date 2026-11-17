@@ -5,7 +5,8 @@ A compiler backend for Rust, written in Rust, that replaces LLVM inside
 small: ~42k lines for the IR, optimizer, AArch64 code generator, Mach-O
 writer and the rustc plugin. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Target today: `aarch64-apple-darwin`. The IR, optimizer, register allocator
+Forge targets Apple Arm64 (macOS, iOS, tvOS, visionOS and watchOS),
+as well as Linux on Arm64 and x86-64. The IR, optimizer, register allocator
 and rustc frontend are target-independent; a new target is a new
 `forge-<isa>` crate implementing `TargetIsa` (+ an object format in
 `forge-object` if needed).
@@ -40,6 +41,34 @@ the executable or in its allocator shim; 64-bit Apple targets),
 `FORGE_NO_RELOAD_FORWARD=1` (the register allocator reloads a spilled value
 from its slot even where a register still holds it, and stores it right
 after its definition whatever reads the slot).
+
+### Cross-compile for Apple Arm64
+
+On an Apple Silicon Mac, install the target's Xcode SDK and the matching
+Rust standard library for the nightly used to build the plugin. For iOS:
+
+```sh
+rustup target add --toolchain nightly aarch64-apple-ios aarch64-apple-ios-sim
+IPHONEOS_DEPLOYMENT_TARGET=17.2 forge build --release --target aarch64-apple-ios
+IPHONEOS_DEPLOYMENT_TARGET=17.2 forge build --release --target aarch64-apple-ios-sim
+```
+
+| Rust device target | Simulator target | Deployment setting |
+|---|---|---|
+| `aarch64-apple-ios` | `aarch64-apple-ios-sim` | `IPHONEOS_DEPLOYMENT_TARGET` |
+| `aarch64-apple-tvos` | `aarch64-apple-tvos-sim` | `TVOS_DEPLOYMENT_TARGET` |
+| `aarch64-apple-visionos` | `aarch64-apple-visionos-sim` | `XROS_DEPLOYMENT_TARGET` |
+| `aarch64-apple-watchos` | `aarch64-apple-watchos-sim` | `WATCHOS_DEPLOYMENT_TARGET` |
+
+Cargo writes binaries to `target/<triple>/release/`. Device and simulator
+objects use distinct Mach-O platforms. Both use the Apple Arm64 calling
+convention. The watchOS device target uses 64-bit pointers and requires
+watchOS 26 or later. Forge does not implement the `arm64_32` or `arm64e` ABI.
+
+With all eight targets installed, `tests/apple-arm64/check.sh` checks the
+object headers, atomics and C linkage against each SDK. It takes the release
+plugin and CLI from `FORGE_BIN_DIR` (default `target/release`). The check
+only compiles and links.
 
 ## `forge`: cargo, faster, with a shared build store
 
@@ -155,8 +184,10 @@ unless the profile says `"abort"`, and always unwinding for `test` and
 stay on LLVM.
 
 **When LLVM is used instead**, with a one-line reason: `--llvm`,
-a toolchain that is not nightly, a target other than
-`aarch64-apple-darwin`, no plugin (or one built for another rustc). Per
+a toolchain that is not nightly, an unsupported target, or a missing plugin
+(or one built for another rustc). The wrapper accepts Apple Arm64 macOS,
+the eight Apple device and simulator targets above, and Linux GNU on
+Arm64 and x86-64. Per
 crate: proc-macros, build scripts and their dependencies (they run inside
 the compiler and unwind), and any crate the backend cannot compile yet
 (today: e.g. `portable-atomic`, whose 128-bit atomics are inline assembly
@@ -1249,5 +1280,5 @@ objects in `.debug_*` sections.
   C-variadic function definitions are not supported. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
-* Targets other than aarch64-apple-darwin and aarch64-unknown-linux-gnu
-  (aarch64-pc-windows-msvc is experimental); other targets are refused.
+* The Apple mobile targets above have SDK link coverage. Runtime support
+  depends on the target OS and hardware. Windows Arm64 MSVC remains experimental.

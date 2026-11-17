@@ -1,6 +1,6 @@
 //! Mach-O (arm64) object writing on top of the `object` crate.
 
-use forge_codegen::{Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
+use forge_codegen::{ApplePlatform, Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::write::{MachOBuildVersion, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{
@@ -43,10 +43,22 @@ pub(crate) fn write(
     let mut obj = Object::new(BinaryFormat::MachO, arch, Endianness::Little);
     obj.set_subsections_via_symbols();
     let mut bv = MachOBuildVersion::default();
-    bv.platform = macho::PLATFORM_MACOS;
-    let (maj, min, patch) = triple.os_version.unwrap_or(if x86 { (10, 12, 0) } else { (11, 0, 0) });
+    let platform = triple.apple_platform.ok_or_else(|| ObjectError(format!("missing Mach-O platform for {triple}")))?;
+    bv.platform = match platform {
+        ApplePlatform::MacOS => macho::PLATFORM_MACOS,
+        ApplePlatform::IOS => macho::PLATFORM_IOS,
+        ApplePlatform::IOSSimulator => macho::PLATFORM_IOSSIMULATOR,
+        ApplePlatform::TvOS => macho::PLATFORM_TVOS,
+        ApplePlatform::TvOSSimulator => macho::PLATFORM_TVOSSIMULATOR,
+        ApplePlatform::VisionOS => macho::PLATFORM_XROS,
+        ApplePlatform::VisionOSSimulator => macho::PLATFORM_XROSSIMULATOR,
+        ApplePlatform::WatchOS => macho::PLATFORM_WATCHOS,
+        ApplePlatform::WatchOSSimulator => macho::PLATFORM_WATCHOSSIMULATOR,
+    };
+    let (maj, min, patch) = triple.os_version.unwrap_or_else(|| platform.default_version(triple.arch));
     bv.minos = ((maj as u32) << 16) | ((min as u32) << 8) | patch as u32;
-    bv.sdk = bv.minos;
+    // Relocatable objects do not use an SDK. ld records its SDK at final link.
+    bv.sdk = 0;
     obj.set_macho_build_version(bv);
 
     let text = obj.section_id(StandardSection::Text);

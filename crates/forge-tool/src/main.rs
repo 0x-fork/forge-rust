@@ -85,6 +85,7 @@ fn parse_args() -> Option<Args> {
             "-O3" => a.opt = OptLevel::O3,
             "--verify" => a.verify = true,
             "--target" => a.triple = Some(it.next()?),
+            _ if s.starts_with("--target=") => a.triple = Some(s["--target=".len()..].to_string()),
             "-j" => a.threads = it.next()?.parse().ok()?,
             "-n" => a.iters = it.next()?.parse().ok()?,
             _ if a.input.is_none() => a.input = Some(s),

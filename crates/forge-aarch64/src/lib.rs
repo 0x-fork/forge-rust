@@ -44,7 +44,7 @@ struct Scratch {
 
 impl Aarch64Isa {
     pub fn new(triple: Triple) -> Self {
-        let darwin = triple.is_darwin();
+        use forge_codegen::ApplePlatform::*;
         let platform = match triple.os {
             forge_codegen::OperatingSystem::Darwin => abi::Platform::Darwin,
             forge_codegen::OperatingSystem::Windows => abi::Platform::Windows,
@@ -52,7 +52,12 @@ impl Aarch64Isa {
         };
         let lse = match std::env::var("FORGE_AARCH64_LSE") {
             Ok(v) => v != "0",
-            Err(_) => darwin,
+            // iOS, tvOS and watchOS device targets have an Armv8.0 baseline.
+            // Apple Silicon Macs (including simulators) and Vision Pro have LSE.
+            Err(_) => matches!(
+                triple.apple_platform,
+                Some(MacOS | IOSSimulator | TvOSSimulator | WatchOSSimulator | VisionOS | VisionOSSimulator)
+            ),
         };
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
         Aarch64Isa { triple, env: regs::reg_env(x18), platform, lse, x18 }

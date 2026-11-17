@@ -18,6 +18,52 @@ pub enum OperatingSystem {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum ApplePlatform {
+    MacOS,
+    IOS,
+    IOSSimulator,
+    TvOS,
+    TvOSSimulator,
+    VisionOS,
+    VisionOSSimulator,
+    WatchOS,
+    WatchOSSimulator,
+}
+
+impl ApplePlatform {
+    fn parse(os: &str, environment: &[&str], arch: Arch) -> Option<Self> {
+        let simulator = match environment {
+            [] => arch == Arch::X86_64 && matches!(os, "ios" | "tvos" | "watchos"),
+            ["sim" | "simulator"] => true,
+            _ => return None,
+        };
+        Some(match os {
+            "macos" | "macosx" | "darwin" if !simulator => Self::MacOS,
+            "ios" => if simulator { Self::IOSSimulator } else { Self::IOS },
+            "tvos" => if simulator { Self::TvOSSimulator } else { Self::TvOS },
+            "watchos" => if simulator { Self::WatchOSSimulator } else { Self::WatchOS },
+            "visionos" | "xros" => if simulator { Self::VisionOSSimulator } else { Self::VisionOS },
+            _ => return None,
+        })
+    }
+
+    /// The Rust target's deployment floor when raw Forge IR has no version.
+    pub fn default_version(self, arch: Arch) -> (u16, u8, u8) {
+        match self {
+            Self::MacOS if arch == Arch::X86_64 => (10, 12, 0),
+            Self::MacOS => (11, 0, 0),
+            Self::IOS | Self::TvOS => (10, 0, 0),
+            Self::IOSSimulator | Self::TvOSSimulator if arch == Arch::X86_64 => (10, 0, 0),
+            Self::IOSSimulator | Self::TvOSSimulator => (14, 0, 0),
+            Self::WatchOS => (26, 0, 0),
+            Self::WatchOSSimulator if arch == Arch::X86_64 => (5, 0, 0),
+            Self::WatchOSSimulator => (7, 0, 0),
+            Self::VisionOS | Self::VisionOSSimulator => (1, 0, 0),
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum BinaryFormat {
     MachO,
     Elf,
@@ -29,6 +75,7 @@ pub struct Triple {
     pub arch: Arch,
     pub os: OperatingSystem,
     pub format: BinaryFormat,
+    pub apple_platform: Option<ApplePlatform>,
     /// Minimum OS version from the triple (e.g. `macosx11.0.0` -> (11, 0, 0)).
     pub os_version: Option<(u16, u8, u8)>,
     /// The string this triple was parsed from.
@@ -40,40 +87,53 @@ impl Triple {
         let mut parts = s.split('-');
         let arch_s = parts.next().unwrap_or("");
         let arch = match arch_s {
-            "aarch64" | "arm64" | "arm64e" => Arch::Aarch64,
+            "aarch64" | "arm64" => Arch::Aarch64,
             "x86_64" | "amd64" => Arch::X86_64,
             _ => return Err(format!("unsupported architecture `{arch_s}` in triple `{s}`")),
         };
         let rest: Vec<&str> = parts.collect();
         let mut os = OperatingSystem::Unknown;
         let mut os_version = None;
-        for p in &rest {
-            let name: String = p.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-            let ver = &p[name.len()..];
-            let this = match name.as_str() {
-                "darwin" | "macosx" | "macos" | "ios" | "tvos" | "watchos" | "visionos" => OperatingSystem::Darwin,
-                "linux" => OperatingSystem::Linux,
-                "windows" | "win32" => OperatingSystem::Windows,
+        let mut apple_platform = None;
+        for (i, p) in rest.iter().enumerate() {
+            let end = p.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(p.len());
+            let (name, ver) = p.split_at(end);
+            match name {
+                "darwin" | "macosx" | "macos" | "ios" | "tvos" | "watchos" | "visionos" | "xros" => {
+                    apple_platform = Some(ApplePlatform::parse(name, &rest[i + 1..], arch)
+                        .ok_or_else(|| format!("unsupported Apple platform or environment in triple `{s}`"))?);
+                    if !ver.is_empty() && name != "darwin" {
+                        let invalid = || format!("invalid deployment version `{ver}` in triple `{s}`");
+                        let mut v = ver.split('.');
+                        let major = v.next().unwrap().parse().map_err(|_| invalid())?;
+                        let minor = v.next().unwrap_or("0").parse().map_err(|_| invalid())?;
+                        let patch = v.next().unwrap_or("0").parse().map_err(|_| invalid())?;
+                        if v.next().is_some() {
+                            return Err(invalid());
+                        }
+                        os_version = Some((major, minor, patch));
+                    }
+                    os = OperatingSystem::Darwin;
+                    break;
+                }
+                "linux" => os = OperatingSystem::Linux,
+                "windows" => os = OperatingSystem::Windows,
                 _ => continue,
-            };
-            os = this;
-            if !ver.is_empty() && name != "darwin" {
-                let mut it = ver.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
-                let a = it.next().unwrap_or(0);
-                let b = it.next().unwrap_or(0);
-                let c = it.next().unwrap_or(0);
-                os_version = Some((a as u16, b as u8, c as u8));
+            }
+            if !ver.is_empty() {
+                let mut v = ver.split('.').map(|part| part.parse::<u32>().unwrap_or(0));
+                os_version = Some((v.next().unwrap_or(0) as u16, v.next().unwrap_or(0) as u8, v.next().unwrap_or(0) as u8));
             }
         }
         if os == OperatingSystem::Unknown && rest.contains(&"apple") {
-            os = OperatingSystem::Darwin;
+            return Err(format!("unsupported Apple platform in triple `{s}`"));
         }
         let format = match os {
             OperatingSystem::Darwin => BinaryFormat::MachO,
             OperatingSystem::Windows => BinaryFormat::Coff,
             _ => BinaryFormat::Elf,
         };
-        Ok(Triple { arch, os, format, os_version, text: s.to_string() })
+        Ok(Triple { arch, os, format, apple_platform, os_version, text: s.to_string() })
     }
 
     /// The triple of the machine running the compiler (used by tests/tools).
