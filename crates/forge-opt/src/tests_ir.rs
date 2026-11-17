@@ -3700,11 +3700,20 @@ fn licm_hoists_pivot_load_past_stores_to_another_noalias_slice() {
 
 #[test]
 fn licm_keeps_pivot_load_without_noalias_or_with_a_call() {
-    for (dst, call, na) in [("v1", false, &[][..]), ("v0", false, &[0, 1][..]), ("v1", true, &[0, 1][..])] {
+    for (dst, call, na) in [("v1", false, &[][..]), ("v0", false, &[0, 1][..]), ("v1", true, &[][..]), ("v0", true, &[0, 1][..])] {
         let t = partition(dst, call, na);
         let body = t.split("block2:").nth(1).unwrap().split("block3:").next().unwrap();
         assert!(body.contains("load.i64 notrap v6"), "{dst} {call} {na:?}\n{t}");
     }
+}
+
+/// A call in the loop that is handed neither slice cannot write the pivot:
+/// what a `noalias` param points to is only reached through that param.
+#[test]
+fn licm_hoists_pivot_load_past_a_call_not_given_the_noalias_slice() {
+    let t = partition("v1", true, &[0, 1]);
+    let body = t.split("block2:").nth(1).unwrap().split("block3:").next().unwrap();
+    assert!(!body.contains("load.i64 notrap v6"), "{t}");
 }
 
 
@@ -9489,4 +9498,252 @@ block0(n: i8, y: i64):
     for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
         opt(src, level, &runs);
     }
+}
+
+/// `for b in bytes { sum.total += b }` through a pointer: the body loads
+/// what the turn before stored. The test moves to the end of the body and
+/// the value stays in a block param; a loop that does not run loads nothing.
+#[test]
+fn value_stored_by_each_turn_of_a_while_loop_stays_out_of_memory() {
+    let src = r#"
+func @fill(i64, i64, i64) -> i64 local noinline {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iadd v1, v2
+  jump block1(v1)
+block1(v4: i64):
+  v5 = icmp eq v4, v3
+  brif v5, block2, block3
+block2:
+  v20 = isub v4, v1
+  return v20
+block3:
+  v6 = load.i64 notrap v0+16
+  v7 = load.i8 notrap v4
+  v8 = uext.i64 v7
+  v9 = iadd v6, v8
+  store notrap v9, v0+16
+  v10 = iconst.i64 1
+  v11 = iadd v4, v10
+  jump block1(v11)
+}
+
+func @main(i64) -> i64, i64 export {
+  ss0 = slot 24 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = stack_addr ss1
+  v3 = iconst.i64 1000
+  store v3, v1+16
+  v4 = iconst.i64 0x0807060504030201
+  store v4, v2
+  store v4, v2+8
+  v5 = call @fill(v1, v2, v0)
+  v6 = load.i64 v1+16
+  return v5, v6
+}
+
+func @empty() -> i64 export {
+block0:
+  v0 = iconst.i64 0
+  v1 = call @fill(v0, v0, v0)
+  return v1
+}
+"#;
+    let mut runs: Vec<(&str, Vec<Val>)> = [0, 1, 2, 7, 16].iter().map(|&n| ("main", vec![Val::i64(n)])).collect();
+    runs.push(("empty", vec![]));
+    let m = passes(src, &["loop_loads", "cse"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "fill");
+    assert_eq!(count(&t, "load.i64 notrap v0+16"), 1, "{t}");
+    let (load, store) = (t.find("load.i64 notrap v0+16").unwrap(), t.find("store notrap").unwrap());
+    let test = t.find("icmp eq").unwrap();
+    assert!(test < load && load < store, "the load is behind the entry test, before the loop:\n{t}");
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        opt(src, level, &runs);
+    }
+}
+
+/// A header whose test only reads the induction variable is left alone
+/// when the body carries nothing through memory.
+#[test]
+fn while_loop_without_a_carried_load_keeps_its_header_test() {
+    let src = r#"
+func @sum(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = icmp eq v3, v1
+  brif v5, block2, block3
+block2:
+  return v4
+block3:
+  v6 = load.i64 notrap v0+16
+  v7 = iadd v4, v6
+  v8 = iconst.i64 1
+  v9 = iadd v3, v8
+  jump block1(v9, v7)
+}
+"#;
+    let before = text(&parse(src), "sum");
+    let m = passes(src, &["loop_loads"]);
+    assert_eq!(text(&m, "sum"), before);
+}
+
+/// `fn run(w: &mut &mut W, n)` calling `w.touch()` in a loop: the callee is
+/// handed `*w`, not `w`, so by `noalias` it cannot write the pointer `w`
+/// points to, and the load of `*w` leaves the loop. Not when `w` itself
+/// goes to the callee, and not without `noalias`.
+#[test]
+fn licm_hoists_a_load_through_a_noalias_arg_past_calls_not_given_it() {
+    let src = |attrs: &str, arg: &str| {
+        format!(
+            r#"
+func @touch(i64) local noinline {{
+block0(v0: i64):
+  v1 = load.i64 notrap v0
+  v2 = iconst.i64 1
+  v3 = iadd v1, v2
+  store notrap v3, v0
+  return
+}}
+
+func @run(i64, i64) -> i64 local noinline {{
+{attrs}block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2)
+block1(v3: i64):
+  v4 = icmp eq v3, v1
+  brif v4, block2, block3
+block2:
+  return v3
+block3:
+  v5 = load.i64 notrap v0
+  call @touch({arg})
+  v6 = iconst.i64 1
+  v7 = iadd v3, v6
+  jump block1(v7)
+}}
+
+func @main(i64) -> i64, i64 export {{
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = stack_addr ss1
+  v3 = iconst.i64 40
+  store v3, v1
+  store v1, v2
+  v4 = call @run(v2, v0)
+  v5 = load.i64 v1
+  return v4, v5
+}}
+"#
+        )
+    };
+    let runs: Vec<(&str, Vec<Val>)> = [0, 1, 5].iter().map(|&n| ("main", vec![Val::i64(n)])).collect();
+    let in_loop = |t: &str| t.find("load.i64").unwrap() > t.find("brif").unwrap();
+    let hoisted = src("  deref_args 0 8\n  noalias_args 0\n", "v5");
+    let m = passes(&hoisted, &["licm"]);
+    check_runs(&hoisted, &m, &runs);
+    let t = text(&m, "run");
+    assert!(!in_loop(&t), "{t}");
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        opt(&hoisted, level, &runs);
+    }
+    // The callee is given the argument itself (and here bumps the pointer).
+    let given = src("  deref_args 0 8\n  noalias_args 0\n", "v0");
+    let t = text(&passes(&given, &["licm"]), "run");
+    assert!(in_loop(&t), "{t}");
+    // Without `noalias`, the callee may hold another pointer to it.
+    let plain = src("  deref_args 0 8\n", "v5");
+    let t = text(&passes(&plain, &["licm"]), "run");
+    assert!(in_loop(&t), "{t}");
+}
+
+/// The shapes `loop_loads` rotates or leaves: the test's sense, a body of
+/// one block or several, header values used past the exit (directly, or
+/// through the params of an exit other blocks reach too) and passed on the
+/// edge into the body. Each one computes what the original does.
+#[test]
+fn rotated_while_loops_compute_the_same_in_every_shape() {
+    let mut rotated = 0;
+    for exit in 0..3 {
+        for (flip, split, stay_arg) in (0..8).map(|k| (k & 1 != 0, k & 2 != 0, k & 4 != 0)) {
+            let shared = exit == 2;
+            let (exit_call, exit_head, exit_body) = match exit {
+                0 => ("block2", "block2:", "  v21 = iconst.i64 5"),
+                1 => ("block2", "block2:", "  v20 = isub v4, v1\n  v21 = iadd v20, v31"),
+                _ => ("block2(v4, v31)", "block2(v50: i64, v51: i64):", "  v21 = iadd v50, v51"),
+            };
+            let early = if shared { "  v40 = iconst.i64 77\n  v41 = icmp eq v2, v40\n  brif v41, block2(v40, v40), block9\nblock9:\n" } else { "" };
+            let (stay_call, stay_head, extra) = if stay_arg { ("block3(v31)", "block3(v60: i64):", "v60") } else { ("block3", "block3:", "v31") };
+            let (cc, then_dest, else_dest) = if flip { ("ne", stay_call, exit_call) } else { ("eq", exit_call, stay_call) };
+            let (tail, stored) = if split {
+                ("  v70 = iconst.i64 1\n  v71 = band v8, v70\n  brif v71, block5, block6\nblock5:\n  v72 = iadd v9b, v70\n  jump block7(v72)\nblock6:\n  jump block7(v9b)\nblock7(v73: i64):\n", "v73")
+            } else {
+                ("", "v9b")
+            };
+            let src = format!(
+                r#"
+func @f(i64, i64, i64) -> i64 local noinline {{
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iadd v1, v2
+{early}  jump block1(v1, v2)
+block1(v4: i64, v30: i64):
+  v5 = icmp {cc} v4, v3
+  v31 = iadd v30, v30
+  brif v5, {then_dest}, {else_dest}
+{exit_head}
+{exit_body}
+  return v21
+{stay_head}
+  v6 = load.i64 notrap v0+16
+  v7 = load.i8 notrap v4
+  v8 = uext.i64 v7
+  v9 = iadd v6, v8
+  v9b = iadd v9, {extra}
+{tail}  store notrap {stored}, v0+16
+  v10 = iconst.i64 1
+  v11 = iadd v4, v10
+  v12 = isub v30, v10
+  jump block1(v11, v12)
+}}
+
+func @main(i64) -> i64, i64 export {{
+  ss0 = slot 24 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = stack_addr ss1
+  v3 = iconst.i64 1000
+  store v3, v1+16
+  v4 = iconst.i64 0x0807060504030201
+  store v4, v2
+  store v4, v2+8
+  v5 = call @f(v1, v2, v0)
+  v6 = load.i64 v1+16
+  return v5, v6
+}}
+"#
+            );
+            let runs: Vec<(&str, Vec<Val>)> = [0, 1, 2, 3, 7, 16, 77].iter().map(|&n| ("main", vec![Val::i64(n)])).collect();
+            let m = passes(&src, &["loop_loads"]);
+            check_runs(&src, &m, &runs);
+            if text(&m, "f") != text(&parse(&src), "f") {
+                rotated += 1;
+                let m = passes(&src, &["loop_loads", "cse"]);
+                check_runs(&src, &m, &runs);
+                let t = text(&m, "f");
+                assert_eq!(count(&t, "load.i64 notrap v0+16"), 1, "{t}");
+            }
+            let m = passes(&src, &["loop_loads", "cse", "dce", "cfg_simplify", "instcombine", "cse", "licm", "loop_loads", "cse"]);
+            check_runs(&src, &m, &runs);
+            for level in [OptLevel::O2, OptLevel::O3] {
+                opt(&src, level, &runs);
+            }
+        }
+    }
+    assert_eq!(rotated, 24, "every shape is rotated");
 }

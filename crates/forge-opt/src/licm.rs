@@ -148,6 +148,10 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // Memory the loop may write (for hoisting plain loads).
         let mut writes: SmallVec<[crate::alias::Loc; 8]> = SmallVec::new();
         let mut opaque = false;
+        // Calls that may write memory: each load is asked about them (a
+        // callee cannot reach what only a `noalias` argument it was not
+        // handed points to: the `&mut W` behind a `&mut &mut W`).
+        let mut calls: SmallVec<[Inst; 8]> = SmallVec::new();
         for &b in &l.blocks {
             for &i in f.block_insts(b) {
                 match *f.inst(i) {
@@ -156,6 +160,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                         let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
                         writes.push(crate::alias::loc(f, d, 0, len));
                     }
+                    ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) if crate::fnattr::inst_clobbers(cx, d) => calls.push(i),
                     ref d if (d.is_call() && crate::fnattr::inst_clobbers(cx, d)) || (!d.is_call() && d.writes_memory() && !matches!(d, InstData::Store { .. } | InstData::MemOp { .. })) => opaque = true,
                     _ => {}
                 }
@@ -164,11 +169,11 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         let alias = &alias;
         let plain_load_ok = |f: &Function, i: Inst| -> bool {
             let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
-            if flags.contains(MemFlags::VOLATILE) || opaque || writes.len() > 64 {
+            if flags.contains(MemFlags::VOLATILE) || opaque || writes.len() > 64 || calls.len() > 16 {
                 return false;
             }
             let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
-            if writes.iter().any(|w| alias.may_alias(w, &l)) {
+            if writes.iter().any(|w| alias.may_alias(w, &l)) || calls.iter().any(|&c| alias.call_may_write(f, cx, c, &l)) {
                 return false;
             }
             let in_arg = || {

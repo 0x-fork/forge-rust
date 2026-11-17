@@ -24,6 +24,7 @@ pub mod coiv;
 pub mod compact;
 pub mod cse;
 mod cold_outline;
+mod loop_loads;
 pub mod dce;
 pub mod deadloop;
 pub mod dse;
@@ -150,6 +151,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "loop_idiom", run: idiom::run },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
+    Pass { name: "loop_loads", run: loop_loads::run },
     Pass { name: "hoist", run: hoist::run },
     Pass { name: "bump", run: bump::run },
     Pass { name: "sink", run: sink::run },
@@ -207,6 +209,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "licm",
             "coiv",
             "instcombine",
+            "loop_loads",
             "cse",
             "memcpyopt",
             "dse",
@@ -264,6 +267,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // promote the stack slots that became scalarizable.
             "sroa",
             "instcombine",
+            // After the loop passes, which look for the test in the header.
+            "loop_loads",
             "cse",
             "memcpyopt",
             "dse",
