@@ -184,13 +184,32 @@ pub struct ModuleDecls {
     /// Rust crate into it): interprocedural passes that only pay off with
     /// most functions local run.
     pub whole_program: bool,
+    /// After [`merge_modules`], by function: the number (in the merge) of
+    /// the module its body comes from; [`HOME_SHARED`] when several modules
+    /// had a body for it (copies of an `#[inline]` function, weak
+    /// duplicates); `u32::MAX` without a body. Empty otherwise. See
+    /// [`ModuleDecls::from_another_module`].
+    pub home: Vec<u32>,
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     func_names: FxHashMap<String, FuncId>,
     data_names: FxHashMap<String, DataId>,
 }
 
+/// [`ModuleDecls::home`] of a function several modules defined.
+pub const HOME_SHARED: u32 = u32::MAX - 1;
+
 impl ModuleDecls {
+    /// In a merged module: the module that defined `caller` only had a
+    /// declaration of `callee`, whose body another module brought. Nothing
+    /// could inline that call before the merge.
+    pub fn from_another_module(&self, caller: FuncId, callee: FuncId) -> bool {
+        match (self.home.get(caller.index()), self.home.get(callee.index())) {
+            (Some(&a), Some(&b)) => a != b && a < HOME_SHARED && b < HOME_SHARED,
+            _ => false,
+        }
+    }
+
     /// Declares a function, or returns the existing declaration with this name.
     /// A definition linkage upgrades an existing `Import`.
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage) -> FuncId {
@@ -389,7 +408,8 @@ fn is_mangled(name: &str) -> bool {
 pub fn merge_modules(mods: Vec<Module>) -> Module {
     let mut out = Module::new();
     let mut files: FxHashMap<String, u32> = FxHashMap::default();
-    for m in mods {
+    let mut home: Vec<u32> = Vec::new();
+    for (number, m) in mods.into_iter().enumerate() {
         let Module { mut decls, mut bodies } = m;
         let debug = decls.debug.take();
         if let (Some(d), None) = (&debug, &out.decls.debug) {
@@ -415,6 +435,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                     let ed = &out.decls.funcs[e.index()];
                     let (el, edef) = (ed.linkage, out.bodies.get(e.index()).is_some_and(|b| b.is_some()));
                     if d.linkage == Linkage::Local && el == Linkage::Local && is_mangled(&d.name) && defined && edef {
+                        home[e.index()] = HOME_SHARED;
                         e
                     } else if d.linkage == Linkage::Local {
                         let mut nd = d.clone();
@@ -444,10 +465,17 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         e
                     } else {
                         // Already defined (weak duplicate): keep the first.
+                        if defined {
+                            home[e.index()] = HOME_SHARED;
+                        }
                         e
                     }
                 }
             };
+            home.resize(out.decls.funcs.len(), u32::MAX);
+            if keep[i] {
+                home[id.index()] = number as u32;
+            }
             fmap.push(id);
         }
         if let Some(p) = decls.personality {
@@ -533,6 +561,8 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
     }
     let n = out.decls.funcs.len();
     out.bodies.resize_with(n, || None);
+    home.resize(n, u32::MAX);
+    out.decls.home = home;
     out
 }
 

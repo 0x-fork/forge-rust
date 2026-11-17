@@ -7810,6 +7810,65 @@ fn a_pre_optimized_body_only_takes_its_new_single_callee() {
     assert_eq!(text(&m, "single"), "<removed>");
 }
 
+/// In a whole program, a library's body calls a plain function of another
+/// crate: its own crate only had the declaration. A callee no larger than
+/// a few instructions moves in; of a check in front of a panic, the check
+/// does, and the cold side calls the function, which does not come back.
+/// A larger callee stays a call (it is one in every copy of the caller).
+#[test]
+fn a_pre_optimized_body_takes_what_its_crate_could_not_see() {
+    use forge_interp::Val;
+    let between = |src: &str| {
+        let mut m = parse(src);
+        let mut text = String::new();
+        crate::optimize_module_hooked(&mut m, OptLevel::O2, Some(&mut |m: &Module| text = forge_ir::print::module_to_string(m)));
+        parse(&text)
+    };
+    let lib1 = "decl @tiny(i64) -> i64 import\ndecl @check(i64) -> i64 import\ndecl @large(i64) -> i64 import\n\
+        func @api(i64) -> i64 hidden {\nblock0(v0: i64):\n  v1 = call @tiny(v0)\n  v2 = call @check(v1)\n  v3 = call @large(v2)\n  v4 = call @tiny(v3)\n  v5 = call @check(v4)\n  v6 = call @large(v5)\n  return v6\n}\n\
+        func @api2(i64) -> i64 hidden {\nblock0(v0: i64):\n  v1 = call @tiny(v0)\n  v2 = call @check(v1)\n  v3 = call @large(v2)\n  return v3\n}\n";
+    let lib2 = format!(
+        "decl @boom(i64, i64, i64) import\n{}{}\
+         func @check(i64) -> i64 hidden {{\nblock0(v0: i64):\n  v1 = iconst.i64 1000000\n  v2 = icmp ugt v0, v1\n  brif v2, block1, block2\nblock1: cold\n  \
+         call @boom(v0, v0, v0)\n  call @boom(v0, v1, v0)\n  call @boom(v1, v0, v0)\n  call @boom(v0, v0, v1)\n  trap 1\nblock2:\n  v3 = iconst.i64 3\n  v4 = bxor v0, v3\n  return v4\n}}\n",
+        chain("tiny", 3),
+        chain("large", 16)
+    );
+    // (Two callers each, so that nothing is a single call site.)
+    let exe = "decl @api(i64) -> i64 import\ndecl @api2(i64) -> i64 import\nfunc @main(i64) -> i64 export {\nblock0(v0: i64):\n  v1 = call @api(v0)\n  v2 = call @api2(v1)\n  v3 = call @api2(v2)\n  v4 = call @api(v3)\n  return v4\n}\n";
+    let link = |parts: Vec<Module>| {
+        let mut m = forge_ir::merge_modules(parts);
+        for d in m.decls.funcs.iter_mut().filter(|d| d.name != "main" && d.name != "boom") {
+            d.linkage = forge_ir::Linkage::Local;
+        }
+        m.decls.whole_program = true;
+        m
+    };
+    let orig = link(vec![parse(exe), parse(lib1), parse(&lib2)]);
+    let run = |m: &Module| run_outcome(m, m.decls.func_by_name("main").unwrap(), &[Val::i64(0)], 1_000_000);
+    let mut m = link(vec![parse(exe), between(lib1), between(&lib2)]);
+    assert!(m.decls.from_another_module(m.decls.func_by_name("api").unwrap(), m.decls.func_by_name("check").unwrap()));
+    assert!(!m.decls.from_another_module(m.decls.func_by_name("check").unwrap(), m.decls.func_by_name("tiny").unwrap()));
+    optimize_module(&mut m, OptLevel::O2);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    check_refines(&run(&orig), &run(&m)).unwrap();
+    for name in ["api", "api2"] {
+        let t = text(&m, name);
+        if t == "<removed>" {
+            continue;
+        }
+        assert_not(&t, "call @tiny");
+        let n = if name == "api" { 2 } else { 1 };
+        assert_eq!(count(&t, "call @large"), n, "{t}");
+        // The test is in the caller; the call left is followed by a trap.
+        assert_eq!(count(&t, "icmp ugt"), n, "{t}");
+        assert_eq!(count(&t, "call @check"), count(&t, "trap 1"), "{t}");
+        assert_not(&t, "call @boom");
+    }
+    assert_eq!(text(&m, "tiny"), "<removed>");
+    assert_has(&text(&m, "check"), "call @boom");
+}
+
 /// In a whole program, the calls of functions nothing reaches do not count:
 /// the callee has one call site, moves into its caller and disappears.
 #[test]
