@@ -1241,6 +1241,22 @@ impl<'a> Lower<'a> {
 
     /// Emits an overflow op; defines its value result (if used) and returns
     /// the condition that is true on overflow.
+    /// The 64-bit unsigned multiplication with overflow `inst`, for a
+    /// branch on its flag: the product, when something uses it, and the
+    /// high half of the full product, which is zero unless it overflows.
+    pub(super) fn emit_umul64_high(&mut self, inst: Inst, a: Value, b: Value) -> Reg {
+        let val = self.f.result(inst, 0);
+        let vd = (self.c.uses[val.index()] > 0).then(|| self.vreg(val));
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        let hi = self.new_int();
+        self.emit(MInst::AluRRR { op: AluOp::Umulh, sz: Size::X, rd: hi, rn, rm });
+        if let Some(vd) = vd {
+            self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz: Size::X, rd: vd, rn, rm, ra: zr() });
+        }
+        hi
+    }
+
     pub(super) fn emit_overflow(&mut self, inst: Inst, op: OverflowOp, a: Value, b: Value) -> Cond {
         let f = self.f;
         let val = f.result(inst, 0);
@@ -1251,11 +1267,20 @@ impl<'a> Lower<'a> {
         let vd = if val_used { self.vreg(val) } else { self.new_int() };
         let cond = match (op, bits) {
             (OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Usub | OverflowOp::Ssub, 32 | 64) => {
-                let rn = self.reg(a);
-                let rm = self.reg(b);
                 let add = matches!(op, OverflowOp::Uadd | OverflowOp::Sadd);
                 let o = if add { AluOp::Adds } else { AluOp::Subs };
-                self.emit(MInst::AluRRR { op: o, sz, rd: if val_used { vd } else { zr() }, rn, rm });
+                let rd = if val_used { vd } else { zr() };
+                // A small constant is an immediate (`len + 1` that must not
+                // wrap): no register for it.
+                if let Some((imm, lsl12)) = self.iconst(b).and_then(imm12) {
+                    self.consume(b);
+                    let rn = self.reg(a);
+                    self.emit(MInst::AluRRImm12 { op: o, sz, rd, rn, imm, lsl12 });
+                } else {
+                    let rn = self.reg(a);
+                    let rm = self.reg(b);
+                    self.emit(MInst::AluRRR { op: o, sz, rd, rn, rm });
+                }
                 match op {
                     OverflowOp::Uadd => Cond::Hs,
                     OverflowOp::Usub => Cond::Lo,

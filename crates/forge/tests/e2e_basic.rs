@@ -444,3 +444,117 @@ int main(void) { printf("%lld %lld\n", flags(0, 5), flags(7, 5)); return 0; }
         assert!(dis.contains("cbz\tw") || dis.contains("cbnz\tw"), "one branch on the flag:\n{dis}");
     }
 }
+
+/// `len.checked_mul(24)` then a branch: the product overflows when the
+/// high half of the full product is not zero, which `cbnz` tests.
+#[test]
+fn a_branch_on_an_unsigned_multiplication_overflowing_tests_the_high_half() {
+    let ir = r#"
+func @mul24(i64) -> i64 export {
+block0(n: i64):
+  k = iconst.i64 24
+  p, o = umul_overflow n, k
+  brif o, block1, block2
+block1:
+  m = iconst.i64 -1
+  return m
+block2:
+  return p
+}
+func @fits(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  p, o = umul_overflow a, b
+  brif o, block1, block2
+block1:
+  z = iconst.i64 0
+  return z
+block2:
+  one = iconst.i64 1
+  return one
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t mul24(uint64_t);
+int64_t fits(uint64_t, uint64_t);
+int main(void) {
+  printf("%lld %lld %lld %lld %lld\n", mul24(0), mul24(7), mul24(0x0aaaaaaaaaaaaaaaull), mul24(0x0aaaaaaaaaaaaaabull), mul24(~0ull));
+  printf("%lld %lld %lld %lld\n", fits(1ull << 32, 1ull << 31), fits(1ull << 32, 1ull << 32), fits(~0ull, 1), fits(~0ull, 2));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("mul24", ir, c, opt), "0 168 -16 -1 -1\n1 0 1 0\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if dis.contains("x29") || dis.contains("umulh") {
+        assert!(dis.contains("umulh"), "{dis}");
+        assert!(dis.contains("cbnz\tx") || dis.contains("cbz\tx"), "a branch on the high half:\n{dis}");
+        // `fits` does not use the product: no `mul` for it.
+        assert_eq!(dis.matches("\tmul\t").count() + dis.matches("\tmadd\t").count(), 1, "{dis}");
+    }
+}
+
+/// `len.checked_add(7)`, `n.checked_sub(1)`: the constant is an immediate
+/// of the flag-setting instruction.
+#[test]
+fn an_overflow_checked_addition_of_a_small_constant_takes_an_immediate() {
+    let ir = r#"
+func @add7(i64) -> i64 export {
+block0(n: i64):
+  k = iconst.i64 7
+  p, o = uadd_overflow n, k
+  brif o, block1, block2
+block1:
+  m = iconst.i64 123
+  return m
+block2:
+  return p
+}
+func @dec(i32) -> i32 export {
+block0(n: i32):
+  k = iconst.i32 1
+  p, o = usub_overflow n, k
+  brif o, block1, block2
+block1:
+  m = iconst.i32 77
+  return m
+block2:
+  return p
+}
+func @sadd(i64) -> i64 export {
+block0(n: i64):
+  k = iconst.i64 4096
+  p, o = sadd_overflow n, k
+  brif o, block1, block2
+block1:
+  m = iconst.i64 5
+  return m
+block2:
+  return p
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t add7(uint64_t);
+int32_t dec(uint32_t);
+int64_t sadd(int64_t);
+int main(void) {
+  printf("%lld %lld %lld %lld\n", add7(0), add7(~0ull - 7), add7(~0ull - 6), add7(~0ull));
+  printf("%d %d %d\n", dec(0), dec(1), dec(0x80000000u));
+  printf("%lld %lld %lld\n", sadd(-4096), sadd(INT64_MAX - 4096), sadd(INT64_MAX - 4095));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("add7", ir, c, opt), "7 -1 123 123\n77 0 2147483647\n0 9223372036854775807 5\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if dis.contains("x29") || dis.contains("adds") {
+        assert!(dis.contains("adds\tx0, x0, #0x7") || dis.contains("adds\tx0, x0, #7"), "{dis}");
+        assert!(dis.contains("subs\tw0, w0, #0x1") || dis.contains("subs\tw0, w0, #1"), "{dis}");
+        assert!(dis.contains("lsl #12"), "{dis}");
+    }
+}

@@ -704,6 +704,20 @@ whether the ordering is Equal and only then switches on it: the two
 count as one switch, and a search over such keys goes from 2,377 M
 instructions to 1,452 M (LLVM 2,388 M), the key loop of that cache's
 `range` from 16 instructions to 9.
+
+Overflow-checked arithmetic with a constant, found by counting what
+reads the constants each build keeps in registers (`umulh`: 4,425 in
+Forge's bench executable, 2,090 in cargo's best): `len.checked_mul(16)`,
+`Layout::array::<T>(len)` and `Vec::with_capacity` were a `umulh`, a
+`mul`, a compare of the high half and a branch. An unsigned
+multiplication by a power of two that reports overflow is now a shift
+and a test of the bits that leave at the top (`instcombine`); where the
+factor is not a power of two the branch tests the high half directly
+(`cbnz`), and `len + 1` or `n - 1` with an overflow check takes its
+constant as an immediate (`adds x0, x0, #7`). The bench executable:
+1,240 `umulh`, 1,212 `mul`, 2,400 `mov` and 2,000 `cmp` fewer, `__text`
+10,253,808 → 10,230,704; synbench 801,456 → 801,264, realworld 955,056
+→ 953,264.
 The bench executable: 290 `cset`/`csinv` pairs, 200 back-edge moves and
 150 branches fewer, `__text` 10,256,624 → 10,254,512. synbench: the same
 code; realworld: 10 moves and 14 branches fewer. Tried and not kept: frequency

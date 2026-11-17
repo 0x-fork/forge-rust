@@ -1321,8 +1321,8 @@ impl<'a> Lower<'a> {
 
     /// Lowers the branch condition `cond` (an integer, nonzero = true).
     fn lower_cond(&mut self, cond: Value, user: Inst) -> CondBrKind {
-        if let Some(c) = self.fuse_overflow_flag(cond, user) {
-            return CondBrKind::Cond(c);
+        if let Some(k) = self.fuse_overflow_flag(cond, user) {
+            return k;
         }
         if let Some(d) = self.fusable(cond, user) {
             match *self.f.inst(d) {
@@ -1356,7 +1356,7 @@ impl<'a> Lower<'a> {
     /// `brif (overflow flag)`: compute the overflow op at the branch and
     /// branch on the flags directly (b.vs / b.hs / ...), when the op's value
     /// result is not used between the op and the branch.
-    fn fuse_overflow_flag(&mut self, cond: Value, user: Inst) -> Option<Cond> {
+    fn fuse_overflow_flag(&mut self, cond: Value, user: Inst) -> Option<CondBrKind> {
         let f = self.f;
         let cond = f.resolve(cond);
         let ValueDef::Result(d, 1) = f.value_def(cond) else { return None };
@@ -1379,7 +1379,13 @@ impl<'a> Lower<'a> {
         }
         self.c.fused[d.index()] = true;
         self.c.uses[cond.index()] = 0;
-        Some(self.emit_overflow(d, op, args[0], args[1]))
+        // A 64-bit unsigned product overflows when its high half is not
+        // zero: `cbnz` on it, no compare.
+        if op == OverflowOp::Umul && self.ty(args[0]).bits() == 64 {
+            let hi = self.emit_umul64_high(d, args[0], args[1]);
+            return Some(CondBrKind::NotZero(hi, Size::X));
+        }
+        Some(CondBrKind::Cond(self.emit_overflow(d, op, args[0], args[1])))
     }
 
     fn test_nonzero(&mut self, v: Value) -> CondBrKind {
