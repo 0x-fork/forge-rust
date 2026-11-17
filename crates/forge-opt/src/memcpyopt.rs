@@ -8,10 +8,11 @@
 //!   temporaries. Facts flow through straight-line code: a block with a
 //!   single predecessor starts with its predecessor's facts.
 //! * **Build in place.** A non-escaping slot that is only written by stores
-//!   on the straight-line path leading to its single reader `memcpy D, S, n`
+//!   in blocks that dominate its single reader `memcpy D, S, n`
 //!   is built directly in `D`: the stores sink to the copy, write `D`, and
 //!   the copy disappears (e.g. `Box::new` builds the value before
-//!   `__rust_alloc` returns its destination). Bytes of `S` that no
+//!   `__rust_alloc` returns its destination, `Vec::push` before the vector
+//!   has grown). Bytes of `S` that no
 //!   store writes are uninitialized, so leaving `D`'s old bytes there is a
 //!   refinement. With no store at all, the copy just goes.
 //! * **Slot merging.** A temporary slot `S` that is written, then copied
@@ -168,8 +169,8 @@ fn forward(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
 /// See the module docs ("build in place").
 fn build_in_place(f: &mut Function) -> bool {
     let (escaped, slots) = AliasInfo::slots(f);
-    let ana = crate::util::analyses(f);
-    let cfg = &ana.cfg;
+    let ana = crate::util::analyses_dom(f);
+    let dt = ana.dt();
     let ns = f.slots.len();
     // Per slot: the single copy out of it, and whether it is otherwise read.
     let mut copy_out: Vec<Option<(Block, Inst)>> = vec![None; ns];
@@ -222,22 +223,20 @@ fn build_in_place(f: &mut Function) -> bool {
         let sl = loc(f, src, 0, len);
         let dl = loc(f, d, 0, len);
         let mpos = f.block_insts(b).iter().position(|&x| x == mc).unwrap();
-        // The straight-line chain of single predecessors ending at `b`:
-        // every store into the slot must be on it (before the copy in `b`),
-        // so all of them run, in this order, before every execution of the
-        // copy. They then move to the copy and write `d` directly: the same
-        // bytes at the same moment as the copy.
-        let mut chain: Vec<Block> = vec![b];
-        let mut cur = b;
-        while let [p] = cfg.preds(cur) {
-            if *p == b || chain.contains(p) || chain.len() > 64 {
-                break;
-            }
-            chain.push(*p);
-            cur = *p;
+        if !dt.is_reachable(b) {
+            continue;
         }
-        chain.reverse();
-        let mut stores: Vec<(usize, usize, Inst)> = Vec::new();
+        // Every store into the slot must be in a block that dominates `b`
+        // (before the copy in `b` itself): all of them have run before
+        // every execution of the copy, and of two that write the same
+        // bytes, the one in the dominated block ran last (after it, the
+        // other cannot run again without passing it on the way to `b`). A
+        // stored value is the one its definition last made, for the same
+        // reason. They then move to the copy, in that order, and write
+        // `d` directly: the same bytes at the same moment as the copy. (A
+        // copy in a loop whose slot was filled before it repeats the
+        // stores on every turn, with the same values.)
+        let mut stores: Vec<(u32, usize, Inst, Block)> = Vec::new();
         let mut ok = true;
         for &ob in &f.layout {
             for (k, &i) in f.block_insts(ob).iter().enumerate() {
@@ -245,9 +244,11 @@ fn build_in_place(f: &mut Function) -> bool {
                     && slot_of(f, addr).is_some_and(|x| x.index() == s)
                 {
                     let l = loc(f, addr, offset as i64, f.value_type(value).bytes() as u64);
-                    match chain.iter().position(|&c| c == ob) {
-                        Some(ci) if (ob != b || k < mpos) && sl.covers(&l) => stores.push((ci, k, i)),
-                        _ => ok = false,
+                    let before = if ob == b { k < mpos } else { dt.is_reachable(ob) && dt.dominates(ob, b) };
+                    if before && sl.covers(&l) {
+                        stores.push((dt.rpo_index[ob.index()], k, i, ob));
+                    } else {
+                        ok = false;
                     }
                 }
             }
@@ -263,9 +264,9 @@ fn build_in_place(f: &mut Function) -> bool {
             changed = true;
             continue;
         }
-        stores.sort_unstable_by_key(|&(ci, k, _)| (ci, k));
+        stores.sort_unstable_by_key(|&(ci, k, ..)| (ci, k));
         let mut new: Vec<(Inst, InstData)> = Vec::new();
-        for &(_, _, i) in &stores {
+        for &(_, _, i, _) in &stores {
             let InstData::Store { flags, value, addr, offset } = *f.inst(i) else { unreachable!() };
             let l = loc(f, addr, offset as i64, 0);
             let Ok(rel) = i32::try_from(l.off - sl.off) else { break };
@@ -276,8 +277,8 @@ fn build_in_place(f: &mut Function) -> bool {
             continue;
         }
         let _ = dl;
-        for &(ci, _, i) in &stores {
-            f.blocks[chain[ci].index()].insts.retain(|&x| x != i);
+        for &(_, _, i, ob) in &stores {
+            f.blocks[ob.index()].insts.retain(|&x| x != i);
         }
         let order: Vec<Inst> = new.iter().map(|&(i, _)| i).collect();
         for (i, d) in new {

@@ -8721,3 +8721,177 @@ block0(v1: i64, v2: i64):
     assert_eq!(count(&text(&m, "atomic"), "memcpy v0, v3"), 1);
     check_runs(src, &m, &[("run", vec![Val::i64(9), Val::i64(3)])]);
 }
+
+#[test]
+fn build_in_place_takes_stores_from_dominating_blocks() {
+    // `vec.push(Big { a, b, .. })`: the value is built before the vector
+    // grows, on a path that forks (the call that grows it) and joins again
+    // before the copy. The stores dominate the copy: they write the
+    // element directly, after the call (which writes one of the fields
+    // here). In `over`, the store of the dominated block is the one that
+    // ran last.
+    let src = r#"
+func @grow(i64) local {
+block0(v0: i64):
+  v1 = iconst.i64 77
+  store v1, v0+24
+  return
+}
+func @push(i64, i64, i64) local {
+  ss0 = slot 64 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store v1, v3+24
+  store v1, v3+48
+  store v2, v3+56
+  brif v2, block1, block2
+block1:
+  call @grow(v0)
+  jump block2
+block2:
+  v4 = iconst.i64 64
+  memcpy v0, v3, v4
+  return
+}
+func @over(i64, i64, i64) local {
+  ss0 = slot 64 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store v1, v3+24
+  store v1, v3+48
+  store v1, v3+56
+  brif v2, block1, block2
+block1:
+  call @grow(v0)
+  jump block2
+block2:
+  store v2, v3+48
+  jump block3
+block3:
+  v4 = iconst.i64 64
+  memcpy v0, v3, v4
+  return
+}
+func @run(i64, i64, i64) -> i64 export {
+  ss0 = slot 64 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = iconst.i64 5
+  store v4, v3+24
+  store v4, v3+48
+  store v4, v3+56
+  brif v0, block1, block2
+block1:
+  call @push(v3, v1, v2)
+  jump block3
+block2:
+  call @over(v3, v1, v2)
+  jump block3
+block3:
+  v5 = load.i64 v3+24
+  v6 = load.i64 v3+48
+  v7 = load.i64 v3+56
+  v8 = iconst.i64 1000
+  v9 = imul v5, v8
+  v10 = iadd v9, v6
+  v11 = imul v10, v8
+  v12 = iadd v11, v7
+  return v12
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "push");
+    assert_not(&t, "memcpy");
+    assert_has(&t, "store v1, v0+48");
+    assert_has(&t, "store v2, v0+56");
+    let t = text(&m, "over");
+    assert_not(&t, "memcpy");
+    // In the order they ran: the dominated block's store last.
+    let (a, b) = (t.find("store v1, v0+48").expect("first store"), t.find("store v2, v0+48").expect("second store"));
+    assert!(a < b, "{t}");
+    for c in [0, 1] {
+        for x in [0, 3] {
+            check_runs(src, &m, &[("run", vec![Val::i64(c), Val::i64(9), Val::i64(x)])]);
+        }
+    }
+}
+
+#[test]
+fn build_in_place_needs_every_store_before_every_copy() {
+    // A store on one side of a fork does not run before every copy; a
+    // store after the copy, in a loop, changes what the next turn copies.
+    // The copies stay.
+    let src = r#"
+func @cond(i64, i64, i64) local {
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store v1, v3
+  store v1, v3+8
+  store v1, v3+16
+  store v1, v3+24
+  brif v2, block1, block2
+block1:
+  store v2, v3+8
+  jump block2
+block2:
+  v4 = iconst.i64 32
+  memcpy v0, v3, v4
+  return
+}
+func @looped(i64, i64, i64) local {
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store v1, v3
+  store v1, v3+8
+  store v1, v3+16
+  store v1, v3+24
+  v9 = iconst.i64 0
+  jump block1(v9)
+block1(v5: i64):
+  v4 = iconst.i64 32
+  memcpy v0, v3, v4
+  v6 = load.i64 v0+8
+  v7 = iadd v6, v5
+  store v7, v3+8
+  v8 = iconst.i64 1
+  v10 = iadd v5, v8
+  v11 = icmp ult v10, v2
+  brif v11, block1(v10), block2
+block2:
+  return
+}
+func @run(i64, i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = iconst.i64 1
+  v5 = icmp eq v0, v4
+  brif v5, block1, block2
+block1:
+  call @cond(v3, v1, v2)
+  jump block5
+block2:
+  call @looped(v3, v1, v2)
+  jump block5
+block5:
+  v6 = load.i64 v3+8
+  v7 = load.i64 v3+24
+  v8 = iconst.i64 1000
+  v9 = imul v6, v8
+  v10 = iadd v9, v7
+  return v10
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    for name in ["cond", "looped"] {
+        assert_eq!(count(&text(&m, name), "memcpy v0, v3"), 1, "{name}");
+    }
+    for c in [0, 1] {
+        for x in [0, 3] {
+            check_runs(src, &m, &[("run", vec![Val::i64(c), Val::i64(9), Val::i64(x)])]);
+        }
+    }
+}
+
