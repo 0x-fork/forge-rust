@@ -558,6 +558,7 @@ pub fn run(parsed: &CargoArgs) -> Option<i32> {
         quiet: parsed.quiet,
         profile: plan.profile.clone(),
         targets: plan.target.iter().cloned().collect(),
+        config_args: parsed.config_args.clone(),
         project: Some(plan.path.clone()),
     };
     let built = front::run_cargo(&build, Kind::Codegen, true);

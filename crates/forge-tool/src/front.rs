@@ -45,6 +45,14 @@ pub fn kind_of(subcommand: &str) -> Kind {
     }
 }
 
+/// Global options affecting Cargo configuration discovery.
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
+pub struct ConfigArgs {
+    overrides: Vec<String>,
+    directory: Option<PathBuf>,
+    unstable: Vec<String>,
+}
+
 /// A cargo command line, split into what `forge` consumes and what cargo
 /// gets.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -59,6 +67,8 @@ pub struct CargoArgs {
     pub quiet: bool,
     pub profile: String,
     pub targets: Vec<String>,
+    /// Global options needed to query the same configuration as the build.
+    pub config_args: ConfigArgs,
     /// The directory of the package the command is about, when it is not
     /// the current one: `--manifest-path`, or `install --path`.
     pub project: Option<PathBuf>,
@@ -86,6 +96,9 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             if let Some(v) = a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
                 return Some(v.to_string());
             }
+            if flag.len() == 2 && let Some(v) = a.strip_prefix(flag).filter(|v| !v.is_empty()) {
+                return Some(v.to_string());
+            }
             if a == flag {
                 let v = args.get(*i).cloned();
                 // The value stays in place for cargo; the loop must skip it.
@@ -100,9 +113,15 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             "--no-store" => out.no_store = true,
             _ => {
                 let before = i;
-                if out.subcommand.is_none() {
-                    // Global options that take a value.
-                    if matches!(a, "-Z" | "--config" | "-C" | "--color" | "--explain") {
+                if let Some(v) = value_of("--config", &mut i) {
+                    out.config_args.overrides.push(v);
+                } else if let Some(v) = value_of("-C", &mut i) {
+                    out.config_args.directory = Some(v.into());
+                } else if let Some(v) = value_of("-Z", &mut i) {
+                    out.config_args.unstable.push(v);
+                } else if out.subcommand.is_none() {
+                    // Other global options that take a value.
+                    if matches!(a, "--color" | "--explain") {
                         i += 1;
                     } else if !a.starts_with('-') {
                         out.subcommand = Some(a.to_string());
@@ -411,8 +430,91 @@ fn version_marker(plugin: &Path) -> PathBuf {
     plugin.with_extension("rustc-version")
 }
 
-/// The backend for this build: the plugin path, or why LLVM is used.
-fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBuf, String> {
+/// Cargo resolves config from its invocation directory, regardless of --manifest-path.
+/// Read the common scalar case in-process. Cargo handles merged arrays, includes
+/// and --config overrides, which can themselves be paths or TOML expressions.
+fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, String> {
+    if !args.targets.is_empty() {
+        return Ok(args.targets.clone());
+    }
+    let mut cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    if let Some(dir) = &args.config_args.directory {
+        cwd = cwd.join(dir).canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+    let start = if args.subcommand.as_deref() == Some("install") {
+        // Registry installs ignore local config. Path installs start at the package.
+        args.project.as_ref().map(|p| cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?
+    } else {
+        Some(cwd.clone())
+    };
+    let query = || query_targets(tc, &args.config_args, &cwd, start.as_deref(), &cargo_home);
+    if !args.config_args.overrides.is_empty() {
+        return query();
+    }
+
+    let env_target = std::env::var("CARGO_BUILD_TARGET").ok();
+    let dirs = start.iter().flat_map(|p| p.ancestors().map(|d| d.join(".cargo"))).chain(std::iter::once(cargo_home.clone()));
+    for dir in dirs {
+        let legacy = dir.join("config");
+        let path = if legacy.exists() { legacy } else { dir.join("config.toml") };
+        let data = match fs::read_to_string(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let doc = toml_edit::Document::parse(data).map_err(|e| format!("{}: {e}", path.display()))?;
+        let target = doc.get("build").and_then(|b| b.get("target"));
+        if let Some(target) = target.and_then(|t| t.as_str()) {
+            return Ok(vec![env_target.unwrap_or_else(|| target.to_owned())]);
+        }
+        if target.is_some() || doc.contains_key("include") {
+            return query();
+        }
+    }
+    Ok(env_target.into_iter().collect())
+}
+
+fn query_targets(tc: &Toolchain, opts: &ConfigArgs, cwd: &Path, start: Option<&Path>, cargo_home: &Path) -> Result<Vec<String>, String> {
+    use crate::install::Json;
+
+    let mut query = Command::new(&tc.cargo);
+    query.current_dir(start.unwrap_or(Path::new("/"))).env("CARGO_HOME", cargo_home);
+    for flag in &opts.unstable {
+        query.arg("-Z").arg(flag);
+    }
+    for value in &opts.overrides {
+        // Cargo resolves --config paths relative to the invocation directory,
+        // even when an install discovers config from a different directory.
+        query.arg("--config");
+        let path = cwd.join(value);
+        if start != Some(cwd) && path.is_file() {
+            query.arg(path);
+        } else {
+            query.arg(value);
+        }
+    }
+    let output = query.args(["-Zunstable-options", "config", "get", "build.target", "--format=json-value", "--color=never"])
+        .output().map_err(|e| format!("querying Cargo build.target: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        if err.lines().any(|l| l == "error: config value `build.target` is not set") {
+            return Ok(Vec::new());
+        }
+        return Err(format!("querying Cargo build.target: {}", err.trim()));
+    }
+    match Json::parse(&String::from_utf8_lossy(&output.stdout)) {
+        Some(Json::Str(target)) => Ok(vec![target]),
+        Some(Json::Arr(targets)) => targets.into_iter().map(|t| match t {
+            Json::Str(target) => Ok(target),
+            _ => Err("expected a string in Cargo build.target".into()),
+        }).collect(),
+        _ => Err("expected a string or array in Cargo build.target".into()),
+    }
+}
+
+/// The backend and effective target list for this build, or why LLVM is used.
+fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), String> {
     if args.llvm {
         return Err("--llvm".into());
     }
@@ -426,7 +528,13 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBu
     if tc.host() != HOST_TARGET {
         return Err(format!("the Forge plugin requires a {HOST_TARGET} host (host is {})", tc.host()));
     }
-    if let Some(t) = args.targets.iter().find(|t| !FORGE_TARGETS.contains(&t.as_str())) {
+    let mut targets = effective_targets(args, tc)?;
+    for t in &mut targets {
+        if t == "host-tuple" {
+            *t = tc.host().to_owned();
+        }
+    }
+    if let Some(t) = targets.iter().find(|t| !FORGE_TARGETS.contains(&t.as_str())) {
         return Err(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", ")));
     }
     let plugin = find_plugin().ok_or_else(|| format!("Forge backend plugin not found (set FORGE_BACKEND=<path to {PLUGIN}> or run `forge setup`)"))?;
@@ -438,7 +546,7 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBu
             return Err(format!("the Forge plugin was built for `{}`, not `{}` (rebuild it and run `forge setup`)", line(&built_for), line(&tc.version)));
         }
     }
-    Ok(plugin)
+    Ok((plugin, targets))
 }
 
 /// `FORGE_BUILD_STD=1`: the cargo arguments that also build the standard
@@ -448,7 +556,7 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<PathBu
 ///
 /// Opt-in: measured on synbench and realworld, a Forge-built std makes the
 /// binary larger and slower than the toolchain's LLVM-built one today.
-fn build_std_args(parsed: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, String> {
+fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String]) -> Result<Vec<String>, String> {
     if !matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r")) {
         return Err("only for `build` and `run`".into());
     }
@@ -460,7 +568,7 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, Str
         return Err("the toolchain has no `rust-src` component (`rustup component add rust-src`)".into());
     }
     let mut extra = vec!["-Zbuild-std=std,panic_unwind,panic_abort".to_string()];
-    if parsed.targets.is_empty() {
+    if targets.is_empty() {
         // `-Zbuild-std` needs an explicit target: the binary goes to
         // `target/<triple>/<profile>` instead of `target/<profile>`.
         extra.push(format!("--target={}", tc.host()));
@@ -555,7 +663,7 @@ pub struct CargoRun {
 fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
     let vars: BTreeMap<String, String> = vars.collect();
     let mut h = Sha256::new();
-    h.field("forge-cargo-config-v1");
+    h.field("forge-cargo-config-v2");
     for name in ["__FORGE_BACKEND_ID", "__FORGE_THREADS", "__FORGE_UNWIND", "__FORGE_CROSS"] {
         h.field(name);
         h.field(vars.get(name).map_or("", String::as_str));
@@ -611,10 +719,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     // which the wrapper needs to find to use the store. Give it one.
     let elsewhere = parsed.subcommand.as_deref() == Some("install") && parsed.project.is_none();
     let mut temp_target = None;
-    let has_target_dir = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"].iter().any(|v| std::env::var_os(v).is_some())
+    let has_target_dir = || ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"].iter().any(|v| std::env::var_os(v).is_some())
         || parsed.cargo.iter().any(|a| a.starts_with("--target-dir") || a == "--list")
         || cargo_config_mentions(&["target-dir", "build-dir"]);
-    if elsewhere && !has_target_dir {
+    if elsewhere && !has_target_dir() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("forge-install-{}-{nanos}", std::process::id()));
         cmd.env("CARGO_TARGET_DIR", &dir);
@@ -625,8 +733,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     rustc_id.field(&tc.version);
     rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
     cmd.env("__FORGE_RUSTC_ID", rustc_id.hex());
-    match choose_backend(&parsed, kind, &tc) {
-        Ok(plugin) => {
+    cmd.env_remove("__FORGE_CROSS");
+    match choose_backend(parsed, kind, &tc) {
+        Ok((plugin, targets)) => {
+            // Cargo omits --target for build scripts and their host dependencies.
+            if targets.iter().any(|t| t != tc.host()) {
+                cmd.env("__FORGE_CROSS", "1");
+            }
             // The panic strategy stays what cargo makes it (unwinding by
             // default, and always for tests and benches). The wrapper only
             // needs to know which it is: in a `panic = "abort"` build, the
@@ -696,7 +809,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
                 }
             }
             if !capture && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
-                match build_std_args(parsed, &tc) {
+                match build_std_args(parsed, &tc, &targets) {
                     Ok(args) => cargo_args = args,
                     Err(why) => note(&format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
                 }
@@ -708,13 +821,6 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             }
             cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID");
         }
-    }
-    // In an explicit cross build, Cargo passes --target to target units
-    // and omits it for build scripts and their host dependencies.
-    if parsed.targets.iter().any(|t| t != tc.host()) || std::env::var("CARGO_BUILD_TARGET").is_ok_and(|t| t != tc.host()) {
-        cmd.env("__FORGE_CROSS", "1");
-    } else {
-        cmd.env_remove("__FORGE_CROSS");
     }
     cmd.args(&cargo_args);
     // rustc's parallel frontend (nightly). Measured on cold release builds:
@@ -1057,13 +1163,18 @@ mod tests {
     fn build_std_adds_the_flag_and_a_target() {
         let tc = Toolchain { cargo: "/tc/bin/cargo".into(), rustc: "/tc/bin/rustc".into(), version: "host: aarch64-apple-darwin\n".into() };
         // No rust-src in that toolchain.
-        assert!(build_std_args(&parse("build --release"), &tc).is_err());
+        assert!(build_std_args(&parse("build --release"), &tc, &[]).is_err());
         let dir = std::env::temp_dir().join(format!("forge-build-std-{}", std::process::id()));
         let lib = dir.join("lib/rustlib/src/rust/library/std");
         fs::create_dir_all(&lib).unwrap();
         fs::write(lib.join("Cargo.toml"), "").unwrap();
         let tc = Toolchain { cargo: dir.join("bin/cargo"), rustc: dir.join("bin/rustc"), ..tc };
-        let args = |s: &str| build_std_args(&parse(s), &tc).map(|a| a.join(" "));
+        let args = |s: &str| {
+            let parsed = parse(s);
+            build_std_args(&parsed, &tc, &parsed.targets).map(|a| a.join(" "))
+        };
+        let configured = build_std_args(&parse("build --release"), &tc, &["aarch64-apple-ios-sim".into()]).unwrap();
+        assert!(!configured.iter().any(|a| a.starts_with("--target")));
         assert_eq!(args("build --release").unwrap(), "build --release -Zbuild-std=std,panic_unwind,panic_abort --target=aarch64-apple-darwin");
         assert_eq!(
             args("run --target aarch64-apple-darwin -- --flag x").unwrap(),

@@ -343,21 +343,26 @@ fn plain_path(s: &str) -> bool {
     !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '$' | '#'))
 }
 
+/// Inputs to Apple's object writer and linker. Cargo can set them via [env]
+/// after the Forge front-end starts.
+const APPLE_TOOL_ENV: &[&str] = &[
+    "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
+];
+
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
 pub fn tracked_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
     const EXACT: &[&str] = &[
         "CARGO_CRATE_NAME", "CARGO_BIN_NAME", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_MANIFEST_LINKS",
-        "CARGO_PRIMARY_PACKAGE", "OUT_DIR", "RUSTC_BOOTSTRAP", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
-        "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
-        "SDKROOT", "DEVELOPER_DIR", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE",
+        "CARGO_PRIMARY_PACKAGE", "OUT_DIR", "RUSTC_BOOTSTRAP", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE",
     ];
     const PREFIX: &[&str] = &["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATURE_", "CARGO_BIN_EXE_", "FORGE_"];
     // The front-end's own settings (FORGE_THREADS reaches the key as the
     // flag it becomes).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE"];
-    vars.filter(|(k, _)| (EXACT.contains(&k.as_str()) || PREFIX.iter().any(|p| k.starts_with(p))) && !NOT.contains(&k.as_str())).collect()
+    vars.filter(|(k, _)| (EXACT.contains(&k.as_str()) || APPLE_TOOL_ENV.contains(&k.as_str()) || PREFIX.iter().any(|p| k.starts_with(p))) && !NOT.contains(&k.as_str())).collect()
 }
 
 fn file_sha(path: &Path) -> Option<String> {
@@ -1101,10 +1106,14 @@ pub fn run(args: &[String]) -> i32 {
     let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[], None) };
 
     let depinfo = inv.emit.iter().any(|e| e == "dep-info").then(|| inv.out_dir.join(format!("{}.d", inv.output_stem())));
+    let apple = inv.target.as_deref().map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-"));
     let code = run_invocation(ctx, inv, rustc, rargs);
     if code == 0 && let Some(path) = depinfo {
-        let id = std::env::var("__FORGE_CONFIG_ID").ok();
-        if let Err(e) = record_config_dependency(&path, id.as_deref()) {
+        let mut deps = vec![("__FORGE_CONFIG_ID", std::env::var("__FORGE_CONFIG_ID").ok())];
+        if apple {
+            deps.extend(APPLE_TOOL_ENV.iter().map(|&k| (k, std::env::var(k).ok())));
+        }
+        if let Err(e) = record_config_dependencies(&path, &deps) {
             eprintln!("forge: cannot record compiler configuration in {}: {e}", path.display());
             return 1;
         }
@@ -1116,27 +1125,32 @@ pub fn run(args: &[String]) -> i32 {
 /// either compilation or restore, and also when the store is disabled.
 /// The store's key already contains these settings; its cached dep-info
 /// need not retain the digest of the invocation that populated it.
-fn record_config_dependency(path: &Path, id: Option<&str>) -> io::Result<()> {
+fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> io::Result<()> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    const PREFIX: &str = "# env-dep:__FORGE_CONFIG_ID";
-    let mut out = String::with_capacity(text.len() + 100);
+    let mut out = String::with_capacity(text.len() + 256);
     for line in text.lines() {
-        if line == PREFIX || line.strip_prefix(PREFIX).is_some_and(|s| s.starts_with('=')) {
-            continue;
+        if let Some(dep) = line.strip_prefix("# env-dep:") {
+            let name = dep.split('=').next().unwrap_or(dep);
+            if deps.iter().any(|(k, _)| *k == name) {
+                continue;
+            }
         }
         out.push_str(line);
         out.push('\n');
     }
-    out.push_str(PREFIX);
-    if let Some(id) = id {
-        out.push('=');
-        out.push_str(id);
+    for (name, value) in deps {
+        out.push_str("# env-dep:");
+        out.push_str(name);
+        if let Some(value) = value {
+            out.push('=');
+            out.push_str(&value.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r"));
+        }
+        out.push('\n');
     }
-    out.push('\n');
     fs::write(path, out)
 }
 
@@ -1255,7 +1269,7 @@ mod tests {
         let original = "unit.o: src/main.rs\nsrc/main.rs:\n# env-dep:USER_SETTING=value\n";
         fs::write(&path, original).unwrap();
         for id in [Some("first"), Some("second"), None, Some("third")] {
-            record_config_dependency(&path, id).unwrap();
+            record_config_dependencies(&path, &[("__FORGE_CONFIG_ID", id.map(str::to_owned))]).unwrap();
             let text = fs::read_to_string(&path).unwrap();
             assert!(text.starts_with(original));
             assert_eq!(text.matches("# env-dep:__FORGE_CONFIG_ID").count(), 1);

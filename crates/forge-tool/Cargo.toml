@@ -11,3 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 forge.workspace = true
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
