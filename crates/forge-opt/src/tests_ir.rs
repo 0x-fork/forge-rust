@@ -8631,6 +8631,9 @@ block6(v7: i64): cold
     for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
         opt(src, level, &runs);
     }
+}
+
+#[test]
 fn ifconv_keeps_vector_load_swaps_in_pointer_form() {
     // Hashbrown's x86 SSE probes use selected pointers to load both groups.
     // Scalar Select cannot represent a v128 value (use VSelect for vectors).

@@ -1124,6 +1124,9 @@ block8: cold
     assert!(run_pass("jump_thread", m.bodies[id.index()].as_mut().unwrap(), &cx));
     check(&orig, &m, &[("f", vals(&[1, 40])), ("f", vals(&[0, 41])), ("f", vals(&[0, 40]))]);
     assert!(!text(&m, "f").contains("switch"), "{}", text(&m, "f"));
+}
+
+#[test]
 fn sroa_storebacks_preserve_shared_landingpad_exception() {
     // The slot escapes only in cleanup. SROA stores its promoted field
     // back on the two unwind edges. Splitting the shared pad afterwards
