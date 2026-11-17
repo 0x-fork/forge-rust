@@ -452,8 +452,47 @@ impl<'a> Lower<'a> {
         let sz = size_of(ty);
         match op {
             UnaryOp::Ineg => {
-                let rn = self.reg(arg);
-                self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm: rn });
+                // `-(x & 1)`: bit 0 of `x`, sign-extended (`sbfx`), and
+                // `-((y >> k) & 1)`: bit `k` of `y` (the mask of a
+                // bit-at-a-time CRC, `(crc & 1).wrapping_neg()`: the
+                // shift is then left with the `eor` that takes it as a
+                // shifted operand).
+                let one_bit = if bits >= 32 {
+                    self.fusable(arg, inst).and_then(|d| match *f.inst(d) {
+                        InstData::Binary { op: BinaryOp::Band, args: [a, b] } if self.iconst(b) == Some(1) => Some((d, a, b)),
+                        InstData::Binary { op: BinaryOp::Band, args: [a, b] } if self.iconst(a) == Some(1) => Some((d, b, a)),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                if let Some((d, x, one)) = one_bit {
+                    self.fuse(d);
+                    self.consume(one);
+                    let x = f.resolve(x);
+                    let (mut src, mut lsb) = (x, 0u8);
+                    if let Some(sd) = f.value_inst(x)
+                        && self.c.inst_block[sd.index()] == self.c.inst_block[inst.index()]
+                        && !self.c.fused[sd.index()]
+                        && self.c.alias[x.index()] == NONE
+                        && let InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [y, k] } = *f.inst(sd)
+                        && let Some(k) = self.iconst(k)
+                        && k > 0
+                        && k < bits as u64
+                    {
+                        // This use moves from the shift's result to its
+                        // operand.
+                        self.consume(x);
+                        let y = f.resolve(y);
+                        self.c.uses[y.index()] += 1;
+                        (src, lsb) = (y, k as u8);
+                    }
+                    let rn = self.reg(src);
+                    self.emit(MInst::Bfm { signed: true, sz, rd, rn, immr: lsb, imms: lsb });
+                } else {
+                    let rn = self.reg(arg);
+                    self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm: rn });
+                }
             }
             UnaryOp::Bnot => {
                 let rn = self.reg(arg);

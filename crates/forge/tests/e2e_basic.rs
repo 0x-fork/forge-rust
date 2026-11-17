@@ -164,6 +164,87 @@ int main() {
     }
 }
 
+/// `(crc & 1).wrapping_neg()`, the mask of a bit-at-a-time CRC: one
+/// `sbfx`, also for the bit of a value that was shifted right (the shift
+/// then folds into the `eor` that uses it).
+#[test]
+fn a_negated_bit_is_a_sign_extract() {
+    require_cc!();
+    let ir = r#"
+func @crc8(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = iconst.i32 1
+  v3 = iconst.i32 -306674912
+  v4 = bxor v0, v1
+  v5 = band v4, v2
+  v6 = ineg.i32 v5
+  v7 = ushr v4, v2
+  v8 = band v6, v3
+  v9 = bxor v7, v8
+  v10 = band v7, v2
+  v11 = ineg.i32 v10
+  v12 = ushr v9, v2
+  v13 = band v11, v3
+  v14 = bxor v12, v13
+  return v14
+}
+func @bits(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = iconst.i64 63
+  v4 = sshr v0, v3
+  v5 = band v4, v2
+  v6 = ineg.i64 v5
+  v7 = iconst.i64 17
+  v8 = ushr v1, v7
+  v9 = band v2, v8
+  v10 = ineg.i64 v9
+  v11 = iadd v8, v10
+  v12 = bxor v6, v11
+  return v12
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint32_t crc8(uint32_t, uint32_t);
+int64_t bits(int64_t, int64_t);
+static uint32_t ref2(uint32_t crc, uint32_t byte) {
+  crc ^= byte;
+  for (int i = 0; i < 2; i++) { uint32_t m = -(crc & 1); crc = (crc >> 1) ^ (0xedb88320u & m); }
+  return crc;
+}
+static int64_t refb(int64_t a, int64_t b) {
+  int64_t s = (int64_t)((uint64_t)b >> 17);
+  return (-((a >> 63) & 1)) ^ (s + -(s & 1));
+}
+int main() {
+  uint32_t xs[5] = {0, 1, 0xffffffffu, 0x12345678u, 0x80000003u};
+  int64_t ys[5] = {0, -1, 0x20000, 0x7fffffffffffffffLL, (int64_t)0x8000000000060000ULL};
+  int ok = 1;
+  for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) {
+    ok &= crc8(xs[i], xs[j]) == ref2(xs[i], xs[j]);
+    ok &= bits(ys[i], ys[j]) == refb(ys[i], ys[j]);
+  }
+  printf("%d %u %lld\n", ok, crc8(0xffffffffu, 0x61), (long long)bits(-1, 0x60000));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2, forge::OptLevel::O3] {
+        let out = common::run_opt("crc8", ir, c, opt);
+        assert!(out.starts_with("1 "), "{opt:?}: {out}");
+    }
+    let obj = common::tmpdir().join(format!("crc8-dis-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    if !dis.is_empty() && cfg!(target_arch = "aarch64") && std::env::var_os("FORGE_TEST_TRIPLE").is_none() {
+        // (`bits` is folded further before it gets here: an `asr` and a `sub`.)
+        assert_eq!(dis.matches("\tsbfx\t").count(), 2, "sign extracts:\n{dis}");
+        assert!(dis.contains("lsr #1"), "the shift is an operand of the eor:\n{dis}");
+        assert!(!dis.contains("\tneg\t"), "no negation left:\n{dis}");
+    }
+}
+
 /// Adjacent 32-bit loads and stores off one base become `ldp w`/`stp w`.
 #[test]
 fn adjacent_32_bit_accesses_are_paired() {
