@@ -604,9 +604,9 @@ version every other update), gives counts that repeat to 0.1% (0.3% for
 
 | driver scenario | best | before | now | now / best |
 |---|---:|---:|---:|---:|
-| sync path (`syncx`) | 79.84 G | 88.56 G | 85.88 G | 1.076× (was 1.109×) |
-| open a 5,000-block page (its setup included) | 4.56 G | 5.11 G | 4.85 G | 1.062× (was 1.120×) |
-| designs (open, 1,000 remote updates, local edits) | 54.97 G | 58.04 G | 58.01 G | 1.055× |
+| sync path (`syncx`) | 79.72 G | 88.56 G | 85.75 G | 1.076× (was 1.111×) |
+| open a 5,000-block page (its setup included) | 4.56 G | 5.11 G | 4.82 G | 1.057× (was 1.120×) |
+| designs (open, 1,000 remote updates, local edits) | 55.02 G | 58.04 G | 58.03 G | 1.055× |
 
 Without the snapshot at an earlier version the sync path was at 1.037×;
 that export alone (a checkout of loro's state: 35 G with cargo's best)
@@ -619,10 +619,12 @@ loro:
 | in a whole program, a library's body takes the small callees of other crates: a plain function of another crate (not generic, not `#[inline]`) was a declaration when its caller's crate was compiled, so nobody had judged the call. Up to a cost of 8, or the fast side of a larger one: its partial plan, or the check in front of a panic, whose cold side calls the function itself and does not come back. generic_btree's `ArenaIndex::unwrap_leaf` and `unwrap_internal` (a tag test and a panic: 14) were called from 1,100 places of loro's B-trees, 4% of the page scenario's time. `__text` +0.69% on the bench (the code after the check is specialized for the tag), +64 bytes on synbench, none on realworld; at a cost of 20 synbench grows by 4% | −0.7% | −4.0% |
 | `bump`: what follows a pointer's increment in a loop reads through the new pointer (`load p+60` after `n = p + 64` is `load n-4`; a use of the address itself is `n - 64`, sunk to where it is needed; a counter the loop leaves with is recomputed on that exit edge). `slice::Iter::next` advances first and hands out the old element: both pointers were live, in two registers, with a `mov` on every back edge. The loop of `replay_container_ops_from_empty` that skips the operations of other containers (15% of the sync path's time) goes from 12 to 10 instructions per operation (cargo's best: 11), a B-tree's search of a node from 16 to 14 per key. `__text` −0.04% | −1.6% | −1.0% |
 | aarch64: the increment and the first access after it, when that one is at minus the step, are one post-index access (`add x1, x1, #16; ldur x9, [x1, #-16]` is `ldr x9, [x1], #16`, or `ldp` for two 64-bit fields), as the other order already was. 895 more of them in the bench, a B-tree's search at 13 per key. `__text` −0.03% | −0.5% | −0.8% |
+| aarch64: the negation of one bit is a sign extract (`and w13, w11, #1; neg w13, w13` is `sbfx w13, w11, #0, #1`), also for the low bit of a value shifted right, taken from the shift's operand: the shift is then the shifted operand of the `eor` that uses it. `(crc & 1).wrapping_neg()` is the mask of a bit-at-a-time CRC: loro's `mergeable_marker_crc24` (a CRC-32 per container id, 3.7% of the sync path's time) goes from 44 to 28 instructions per byte (cargo's best: 27) | −0.1 to −0.9% | −0.5% |
 
 The bench itself: 452 G instructions (the median of four interleaved
 runs: 449-465 G; 458 G before, 424 G for cargo's best), `__text`
-11,622,768 → 11,695,152 (+0.62%). Its times do not resolve differences
+11,622,768 → 11,694,896 (+0.62%; the times and the count below are
+of the build before the last change). Its times do not resolve differences
 of this size on a loaded machine. Minimum of 7 interleaved rounds under
 a load of 17 to 30 (two earlier runs of the same kind ranked the page
 and the sync scenarios either way, by 3 to 10%):
