@@ -341,6 +341,48 @@ block3: cold
     }
 }
 
+/// A three-word local, written once, dropped by a call in the cleanup
+/// code of `n` calls that may unwind, read on the normal path.
+fn local_dropped_in_pads(n: usize) -> String {
+    let mut src = format!(
+        "{PRELUDE}decl @drop3(i64) import nounwind\nfunc @f(i64, i64, i64) -> i64 export {{\n  ss0 = slot 24 align 8\nblock0(v0: i64, v1: i64, v2: i64):\n  v3 = stack_addr ss0\n  store v0, v3\n  store v1, v3+8\n  store v2, v3+16\n  jump block1\n"
+    );
+    for k in 1..=n {
+        src += &format!("block{k}:\n  v{} = call @opaque(v0)\n  invoke block{}, unwind block{}\n", 10 + k, k + 1, 100 + k);
+    }
+    src += &format!("block{}:\n  v5 = load.i64 v3+8\n  return v5\n", n + 1);
+    for k in 1..=n {
+        src += &format!("block{}: cold\n  v{} = landingpad\n  jump block99(v{})\n", 100 + k, 200 + k, 200 + k);
+    }
+    src += "block99(v6: i64): cold\n  call @drop3(v3)\n  call @_Unwind_Resume(v6)\n  trap 1\n}\n";
+    src
+}
+
+#[test]
+fn a_local_dropped_past_many_unwinding_calls_stays_in_memory() {
+    let run = |n: usize| {
+        let src = local_dropped_in_pads(n);
+        let orig = parse(&src);
+        let mut m = orig.clone();
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+        let id = m.decls.func_by_name("f").unwrap();
+        run_pass("sroa", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        check(&orig, &m, &[("f", vals(&[1, 2, 3]))]);
+        let _ = opt_all(&src, &[("f", vals(&[1, 2, 3]))]);
+        text(&m, "f")
+    };
+    // Eight calls (four accesses: 32): a store per field on each unwind
+    // edge, and the normal path reads no memory.
+    let t = run(8);
+    assert_eq!(t.matches("store ").count(), 24, "{t}");
+    assert!(!t.contains("load"), "{t}");
+    // Nine: the three stores it had, and its load.
+    let t = run(9);
+    assert_eq!(t.matches("store ").count(), 3, "{t}");
+    assert_eq!(t.matches("load.i64").count(), 1, "{t}");
+}
+
 #[test]
 fn an_import_keeps_its_invoke() {
     // Nothing is known about `@opaque`: it may unwind.

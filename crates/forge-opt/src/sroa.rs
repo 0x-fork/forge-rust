@@ -34,6 +34,21 @@ const MAX_MEMOP_EXPAND: u64 = 128;
 const MAX_STORE_BACKS: usize = 4096;
 const MAX_STORE_BACKS_PER_INST: usize = 16;
 const MAX_SLOT_STORE_BACKS: usize = 32;
+/// Field stores on the unwind edges entering a slot's escaped region (the
+/// same bound, over the edges that lead to cleanup code) a slot may need
+/// before it stays in memory, whatever the function's budget. A local
+/// that the cleanup code drops through a call escapes there only: with
+/// `n` calls that may unwind while it is live, promoting it stores every
+/// field on `n` edges, in code that runs when a panic unwinds, and keeps
+/// the fields alive up to each of those calls. carnet's perf bench had
+/// 111 000 stores in its cleanup code, a fifth of it: with this limit
+/// its `__text` is 5.2% smaller for as many instructions retired, and
+/// syn's with `panic=unwind` 5.7% smaller for 0.6% more. Below the limit
+/// are the `String`s and `Vec`s that nine or ten calls may unwind past
+/// (three fields, 27 to 30 stores): promoted, their drop on the normal
+/// path folds, and with a limit of 24 carnet's code is 2.8% larger than
+/// with 32. Nothing changes without `panic=unwind`.
+const MAX_PAD_STORE_BACKS: usize = 32;
 
 #[derive(Copy, Clone, Debug)]
 struct Access {
@@ -453,6 +468,9 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
     // parsers of `syn` reach 6): past a budget for the function, the slots
     // with many store-backs stay in memory.
     let mut store_backs: Vec<usize> = vec![0; an.slots.len()];
+    // Those on unwind edges (see `MAX_PAD_STORE_BACKS`).
+    let mut pad_backs: Vec<usize> = vec![0; an.slots.len()];
+    let mut pads: Option<Vec<bool>> = None;
     let mut total = 0usize;
     // Every edge of the function (source, target), listed once for all
     // the slots with a region.
@@ -471,8 +489,13 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
         }
         let edges = all_edges.iter().filter(|&&(s, d)| !m.contains(s as usize) && m.contains(d as usize)).count();
         // An upper bound on the fields: the accesses.
-        store_backs[si] = edges * su.accesses.len().min(f.slots[si].size as usize);
+        let fields = su.accesses.len().min(f.slots[si].size as usize);
+        store_backs[si] = edges * fields;
         total += store_backs[si];
+        let pads = pads.get_or_insert_with(|| forge_ir::unwind::cleanup_blocks(f));
+        if !pads.is_empty() {
+            pad_backs[si] = fields * all_edges.iter().filter(|&&(s, d)| !m.contains(s as usize) && m.contains(d as usize) && pads[d as usize]).count();
+        }
     }
     let over_budget = total > MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST * f.insts.len());
     for (si, su) in an.slots.iter().enumerate() {
@@ -480,7 +503,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
             continue;
         }
         let Some((fields, map)) = partition(&su.accesses) else { continue };
-        if regions[si].is_some() && over_budget && store_backs[si] > MAX_SLOT_STORE_BACKS {
+        if regions[si].is_some() && ((over_budget && store_backs[si] > MAX_SLOT_STORE_BACKS) || pad_backs[si] > MAX_PAD_STORE_BACKS) {
             continue;
         }
         let base = var_ty.len() as u32;
