@@ -1184,11 +1184,7 @@ fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
 /// Callees with one call site and `Always` ones are taken
 /// as before; a callee turned down is still taken for its fast side
 /// (`partial_plan`) when that fits.
-///
-/// With 100 instead of 150, carnet's perf bench and synbench lose 0.5%
-/// of `__text` more for as many instructions; with 80 or less synbench
-/// loses 3 to 4% and runs 1.2% more cycles.
-const BIG_CALLER: usize = 100;
+const BIG_CALLER: usize = 150;
 const BIG_CALLER_THRESHOLD: usize = 45;
 const BIG_SINGLE_CALLER: usize = 500;
 const BIG_CALLER_MEET: usize = 110;
