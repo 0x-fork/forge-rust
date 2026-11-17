@@ -49,6 +49,8 @@
 ///   scalar forms preserve the source vector's upper lanes.
 /// * `__forge_x86_cmp{ps,ss,pd,sd}_<predicate>(v128, v128) -> v128`:
 ///   native legacy SSE comparisons (predicates 0 through 7).
+/// * `__forge_x86_ps{ll,rl,ra}{w,d,q}(v128, v128) -> v128`: SSE2 packed
+///   shifts using the low 64 bits of the count (no arithmetic qword form).
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
 pub mod abi;

@@ -1268,17 +1268,17 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Ok(RelocTarget::Func(id)) = target
-            && let Some(op) = sse_minmax(&self.decls.func(id).name)
+            && let Some(op) = sse_binary(&self.decls.func(id).name)
         {
             if args.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
                 || sig.params.len() != 2 || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
             {
-                return unsupported("SSE min/max intrinsic signature");
+                return unsupported("SSE binary intrinsic signature");
             }
             let rd = self.vreg(self.f.first_result(inst));
             let rn = self.reg(args[0]);
             let rm = self.reg(args[1]);
-            // Operand order matters for NaNs and signed zero. Scalar forms
+            // Operand order matters for shifts, NaNs and signed zero. Scalar forms
             // also retain the upper lanes of the first operand.
             self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
             return Ok(());
@@ -1520,7 +1520,7 @@ fn sse_convert(name: &str) -> Option<SseOp> {
     })
 }
 
-fn sse_minmax(name: &str) -> Option<SseOp> {
+fn sse_binary(name: &str) -> Option<SseOp> {
     Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
         "minps" => sse::MINPS,
         "maxps" => sse::MAXPS,
@@ -1530,6 +1530,14 @@ fn sse_minmax(name: &str) -> Option<SseOp> {
         "maxpd" => sse::MAXPD,
         "minsd" => sse::MINSD,
         "maxsd" => sse::MAXSD,
+        "psllw" => sse::PSLLW,
+        "pslld" => sse::PSLLD,
+        "psllq" => sse::PSLLQ,
+        "psrlw" => sse::PSRLW,
+        "psrld" => sse::PSRLD,
+        "psrlq" => sse::PSRLQ,
+        "psraw" => sse::PSRAW,
+        "psrad" => sse::PSRAD,
         _ => return None,
     })
 }
@@ -1620,12 +1628,15 @@ mod tests {
     }
 
     #[test]
-    fn sse_minmax_is_an_ordered_native_instruction() {
+    fn sse_binary_intrinsics_preserve_operand_order() {
         for (name, expected) in [
             ("minps", sse::MINPS), ("maxps", sse::MAXPS),
             ("minss", sse::MINSS), ("maxss", sse::MAXSS),
             ("minpd", sse::MINPD), ("maxpd", sse::MAXPD),
             ("minsd", sse::MINSD), ("maxsd", sse::MAXSD),
+            ("psllw", sse::PSLLW), ("pslld", sse::PSLLD), ("psllq", sse::PSLLQ),
+            ("psrlw", sse::PSRLW), ("psrld", sse::PSRLD), ("psrlq", sse::PSRLQ),
+            ("psraw", sse::PSRAW), ("psrad", sse::PSRAD),
         ] {
             let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
             let mut decls = ModuleDecls::default();

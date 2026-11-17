@@ -372,6 +372,14 @@ pub mod sse {
     pub const PSADBW: SseOp = p(0x0FF6);
     pub const PALIGNR: SseOp = p(0x0F3A0F);
     /// Shift-by-immediate groups: `/n` goes in the ModRM reg field.
+    pub const PSLLW: SseOp = p(0x0FF1);
+    pub const PSLLD: SseOp = p(0x0FF2);
+    pub const PSLLQ: SseOp = p(0x0FF3);
+    pub const PSRLW: SseOp = p(0x0FD1);
+    pub const PSRLD: SseOp = p(0x0FD2);
+    pub const PSRLQ: SseOp = p(0x0FD3);
+    pub const PSRAW: SseOp = p(0x0FE1);
+    pub const PSRAD: SseOp = p(0x0FE2);
     pub const PSHIFTW: SseOp = p(0x0F71);
     pub const PSHIFTD: SseOp = p(0x0F72);
     pub const PSHIFTQ: SseOp = p(0x0F73);
