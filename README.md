@@ -589,6 +589,92 @@ no cycle); the whole early pipeline after them instead of
 `cfg_simplify sroa instcombine cse dce` (0.5% fewer instructions on the
 driver; on one thread, its cold build took a fifth more wall time).
 
+### carnet: instructions against cargo's best build
+
+On the whole perf bench Forge executed 8 to 11% more instructions than
+cargo's best build (2026-11-17: 454-457 G against 420-421 G, three
+interleaved runs on a quiet machine; 491-500 G against 441-445 G
+earlier the same day). Nine tenths
+of them are the sync scenario, whose work depends on timing (each
+replica exports a snapshot per batch of updates it receives). A driver
+with the bench's scenarios one by one, and the sync path without threads
+(`syncx`: a second document imports each update, exports its snapshot
+and lists its blocks; the author exports a snapshot at an earlier
+version every other update), gives counts that repeat to 0.1% (0.3% for
+`syncx`). Instructions retired, cargo's best, Forge before, Forge now:
+
+| driver scenario | best | before | now | now / best |
+|---|---:|---:|---:|---:|
+| sync path (`syncx`) | 79.71 G | 88.56 G | 85.45 G | 1.072× (was 1.110×) |
+| open a 5,000-block page (its setup included) | 4.56 G | 5.11 G | 4.81 G | 1.056× (was 1.12×) |
+| designs (open, 1,000 remote updates, local edits) | 54.98 G | 58.04 G | 55.42 G | 1.008× (was 1.055×) |
+
+Without the snapshot at an earlier version the sync path was at 1.037×;
+that export alone (a checkout of loro's state: 35 G with cargo's best)
+ran 20% more instructions. What was found there, none of it specific to
+loro:
+
+| change | sync path | page | designs |
+|---|---:|---:|---:|
+| a call resolved late (the key comparison behind hashbrown's `&mut dyn FnMut(usize) -> bool`) takes a callee up to 60 instead of 30 when it is in a loop of the caller: the comparison of an enum of two indices costs 36, of loro's `ContainerID` 54, and 103 probe loops called it once per candidate bucket (cargo's best: none; 12 are left). `__text` +0.01% | −0.2% | | |
+| in a whole program, a library's body takes the small callees of other crates: a plain function of another crate (not generic, not `#[inline]`) was a declaration when its caller's crate was compiled, so nobody had judged the call. Up to a cost of 8, or the fast side of a larger one: its partial plan, or the check in front of a panic, whose cold side calls the function itself and does not come back. generic_btree's `ArenaIndex::unwrap_leaf` and `unwrap_internal` (a tag test and a panic: 14) were called from 1,100 places of loro's B-trees, 4% of the page scenario's time. `__text` +0.69% on the bench (the code after the check is specialized for the tag), +64 bytes on synbench, none on realworld; at a cost of 20 synbench grows by 4% | −0.7% | −4.0% | |
+| `bump`: what follows a pointer's increment in a loop reads through the new pointer (`load p+60` after `n = p + 64` is `load n-4`; a use of the address itself is `n - 64`, sunk to where it is needed; a counter the loop leaves with is recomputed on that exit edge). `slice::Iter::next` advances first and hands out the old element: both pointers were live, in two registers, with a `mov` on every back edge. The loop of `replay_container_ops_from_empty` that skips the operations of other containers (15% of the sync path's time) goes from 12 to 10 instructions per operation (cargo's best: 11), a B-tree's search of a node from 16 to 14 per key. `__text` −0.04% | −1.6% | −1.0% | −0.1% |
+| aarch64: the increment and the first access after it, when that one is at minus the step, are one post-index access (`add x1, x1, #16; ldur x9, [x1, #-16]` is `ldr x9, [x1], #16`, or `ldp` for two 64-bit fields), as the other order already was. 895 more of them in the bench, a B-tree's search at 13 per key. `__text` −0.03% | −0.5% | −0.8% | |
+| aarch64: the negation of one bit is a sign extract (`and w13, w11, #1; neg w13, w13` is `sbfx w13, w11, #0, #1`), also for the low bit of a value shifted right, taken from the shift's operand: the shift is then the shifted operand of the `eor` that uses it. `(crc & 1).wrapping_neg()` is the mask of a bit-at-a-time CRC: loro's `mergeable_marker_crc24` (a CRC-32 per container id, 3.7% of the sync path's time) goes from 44 to 28 instructions per byte (cargo's best: 27) | −0.1 to −0.9% | −0.5% | |
+| aarch64: a rotation by a constant is the second operand of the `and`, `orr` or `eor` that takes it (`ror x12, x12, #51; eor x12, x10, x12` is `eor x12, x10, x12, ror #51`), as a shift was: `v1 = v1.rotate_left(13) ^ v0`, four times per SipHash round. The design scenarios hash every node of the document with std's `RandomState` on each remote update. 1,212 fewer `ror` in the bench, `__text` −0.04% | −0.1% | −0.1% | −4.4% |
+| aarch64: a negated factor turns a multiply-add into a multiply-subtract (`neg x9, x9; madd x9, x9, x5, x3` is `msub x9, x9, x5, x3`): `ptr.sub(i)` on elements whose size is not a power of two is `base + (-i) * size`, and hashbrown addresses its buckets that way. 822 fewer `neg` in the bench, `__text` −0.03% | −0.1% | −0.2% | −0.3% |
+
+The bench itself: 445 G instructions (the median of three interleaved
+runs on a quiet machine, before the last change: 443-446 G; 454 G
+before, 421 G for cargo's best: 1.058× where it was 1.080×; under a
+load of 50 the same runs give 446-462 G and 457-461 G), `__text`
+11,622,768 → 11,686,768 (+0.55%). Its times do not resolve differences
+of this size on a loaded machine (three earlier runs of 7 rounds, under
+a load of 5 to 55, ranked the page and the sync scenarios either way,
+by 3 to 10%). Minimum of 7 interleaved rounds at a load of 7 to 16:
+
+| scenario | cargo best | before | now |
+|---|---:|---:|---:|
+| open a 5,000-block page | 22.33 ms | 22.04 | 21.59 |
+| typing in a 10,000-char block (per key) | 3.33 µs | 3.38 | 3.25 |
+| sync 1,000 updates between two devices | 5 983 ms | 6 508 | 6 245 |
+| compaction of 1,000 updates | 24.92 ms | 26.07 | 26.33 |
+| open a 10,000-node design | 54.87 ms | 57.26 | 56.41 |
+| import 1,000 remote updates into a design | 307.2 ms | 319.3 | 302.4 |
+| local edit of one design node (per op) | 13.17 µs | 14.12 | 14.29 |
+
+synbench and realworld (`forge build --release`): `__text` 786,864 →
+786,800 and 923,568 → 921,200; instructions −0.2% and −0.2%, cycles
+within the noise of an interleaved run (2.80-2.82 G and 31.2-31.4 M
+either way); compile time (instructions retired by every rustc of the
+build, twice each, before the four aarch64 changes): 37.20-37.26 G →
+37.31-37.34 G and 91.11-91.22 G → 91.23-91.31 G.
+
+What is left is spread out. A dynamic mix estimated from the profiles
+(samples per basic block, before these changes) had Forge execute half
+again as many returns as cargo's best and 40% more stores to the frame:
+calls that stay calls (at an inline threshold of 200 instead of 110 the
+sync path loses 2.7% more instructions, hash functions of map keys
+mostly, for 16% of code), and in the loop above a store of the pointer
+after its increment and a reload of the container index at the header,
+on every turn (the spill store goes after the definition; a value sent
+back to its slot after its last use is reloaded where the loop begins).
+The B-tree searches and that loop are otherwise at par with cargo's
+best, instruction for instruction. Tried and not kept: frequency
+instead of depth for the allocator's block weights (same loop, same
+counts, +0.1% code); the spill store at the one place where a value
+leaves its register instead of after its definition, when there is
+exactly one (not that loop's pointer; same counts, −1.6 KB); copying a loop's top test at the latches that jump
+back to it (−0.4% instructions for +0.3% code, and with the emitter's
+block order the copy branched the wrong way in a nested loop); chaining
+the side of an `if` that the layout already puts before the join (no
+change); a callee with one call site taken beyond 1,000 instructions
+(2,000, 4,000: same counts, +0.75% and +1.2% code); the caller-size and
+rare-block inlining limits lifted (same counts, +1.9% and +1.7% code).
+`FORGE_VERIFY_EACH_PASS=1` fails on carnet since before this (main
+3e60689): `jump_thread` leaves a use its definition does not dominate in
+rustls' `ServerNamePayload::read`, and that crate falls back to LLVM.
+
 ### Whole program (the default of `forge build --release`)
 
 Cold `forge build --release` with an empty store, 2026-11-15, minimum of 9

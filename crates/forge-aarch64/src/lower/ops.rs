@@ -309,6 +309,44 @@ impl<'a> Lower<'a> {
         Some((r, sh, k as u8))
     }
 
+    /// The factors of the multiplication `mul`, with the negation of one
+    /// of them taken off when it has no other use (`(-x) * y`): the
+    /// factors, and whether the product is the opposite of theirs.
+    pub(super) fn negated_factor(&mut self, mul: Inst, args: [Value; 2]) -> (Value, Value, bool) {
+        for k in 0..2 {
+            if let Some(n) = self.fusable(args[k], mul)
+                && let InstData::Unary { op: UnaryOp::Ineg, arg, .. } = *self.f.inst(n)
+            {
+                self.fuse(n);
+                return if k == 0 { (arg, args[1], true) } else { (args[0], arg, true) };
+            }
+        }
+        (args[0], args[1], false)
+    }
+
+    /// A rotation by a constant that can be folded into the second operand
+    /// of a logical instruction on `ty` (`eor x12, x10, x12, ror #47`: the
+    /// `v1 = v1.rotate_left(13) ^ v0` of a SipHash round; not of an
+    /// addition, which has no such form): the register and the amount of
+    /// the rotation to the right.
+    pub(super) fn rotated_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<(Reg, u8)> {
+        let bits = ty.bits();
+        if bits != 32 && bits != 64 {
+            return None;
+        }
+        let d = self.fusable(v, user)?;
+        let InstData::Binary { op: op @ (BinaryOp::Rotl | BinaryOp::Rotr), args } = *self.f.inst(d) else { return None };
+        let k = (self.iconst(args[1])? & (bits as u64 - 1)) as u32;
+        let k = if op == BinaryOp::Rotl { (bits - k) % bits } else { k };
+        if k == 0 {
+            return None;
+        }
+        self.fuse(d);
+        self.consume(args[1]);
+        let r = self.reg(args[0]);
+        Some((r, k as u8))
+    }
+
     /// Address mode for an access of `size` bytes at `addr + offset`.
     pub(super) fn amode(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> AMode {
         let addr = self.f.resolve(addr);
@@ -452,8 +490,47 @@ impl<'a> Lower<'a> {
         let sz = size_of(ty);
         match op {
             UnaryOp::Ineg => {
-                let rn = self.reg(arg);
-                self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm: rn });
+                // `-(x & 1)`: bit 0 of `x`, sign-extended (`sbfx`), and
+                // `-((y >> k) & 1)`: bit `k` of `y` (the mask of a
+                // bit-at-a-time CRC, `(crc & 1).wrapping_neg()`: the
+                // shift is then left with the `eor` that takes it as a
+                // shifted operand).
+                let one_bit = if bits >= 32 {
+                    self.fusable(arg, inst).and_then(|d| match *f.inst(d) {
+                        InstData::Binary { op: BinaryOp::Band, args: [a, b] } if self.iconst(b) == Some(1) => Some((d, a, b)),
+                        InstData::Binary { op: BinaryOp::Band, args: [a, b] } if self.iconst(a) == Some(1) => Some((d, b, a)),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                if let Some((d, x, one)) = one_bit {
+                    self.fuse(d);
+                    self.consume(one);
+                    let x = f.resolve(x);
+                    let (mut src, mut lsb) = (x, 0u8);
+                    if let Some(sd) = f.value_inst(x)
+                        && self.c.inst_block[sd.index()] == self.c.inst_block[inst.index()]
+                        && !self.c.fused[sd.index()]
+                        && self.c.alias[x.index()] == NONE
+                        && let InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [y, k] } = *f.inst(sd)
+                        && let Some(k) = self.iconst(k)
+                        && k > 0
+                        && k < bits as u64
+                    {
+                        // This use moves from the shift's result to its
+                        // operand.
+                        self.consume(x);
+                        let y = f.resolve(y);
+                        self.c.uses[y.index()] += 1;
+                        (src, lsb) = (y, k as u8);
+                    }
+                    let rn = self.reg(src);
+                    self.emit(MInst::Bfm { signed: true, sz, rd, rn, immr: lsb, imms: lsb });
+                } else {
+                    let rn = self.reg(arg);
+                    self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm: rn });
+                }
             }
             UnaryOp::Bnot => {
                 let rn = self.reg(arg);
@@ -894,10 +971,14 @@ impl<'a> Lower<'a> {
                 && let InstData::Binary { op: BinaryOp::Imul, args } = *self.f.inst(d)
             {
                 self.fuse(d);
-                let rn = self.reg(args[0]);
-                let rm = self.reg(args[1]);
+                // `base + (-i) * size` (what `ptr.sub(i)` is for an
+                // element that is not a power of two: a hash table's
+                // bucket) subtracts the product: no negation to make.
+                let (x, y, negated) = self.negated_factor(d, args);
+                let rn = self.reg(x);
+                let rm = self.reg(y);
                 let ra = self.reg(other);
-                let op = if is_add { Alu3Op::Madd } else { Alu3Op::Msub };
+                let op = if is_add != negated { Alu3Op::Madd } else { Alu3Op::Msub };
                 self.emit(MInst::AluRRRR { op, sz, rd, rn, rm, ra });
                 return;
             }
@@ -1039,6 +1120,13 @@ impl<'a> Lower<'a> {
             if let Some((rm, shift, amt)) = self.shifted_operand(y, inst, ty) {
                 let rn = self.reg(x);
                 self.emit(MInst::AluRRRShift { op: aop, sz, rd, rn, rm, shift, amt });
+                return;
+            }
+        }
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some((rm, amt)) = self.rotated_operand(y, inst, ty) {
+                let rn = self.reg(x);
+                self.emit(MInst::AluRRRShift { op: aop, sz, rd, rn, rm, shift: ShiftOp::Ror, amt });
                 return;
             }
         }

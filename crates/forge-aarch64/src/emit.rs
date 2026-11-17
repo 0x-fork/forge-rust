@@ -147,6 +147,8 @@ struct Emitter<'a> {
     no_pool: bool,
     /// Offset of labels already placed (backward branch targets), or NONE.
     bound: Vec<u32>,
+    /// `FORGE_NO_BUMPED_ACCESS=1`: keep `add rn, rn, #k; ldur rt, [rn, #-k]`.
+    no_bumped: bool,
     /// The last compare emitted in this block, while its flags hold.
     last_cmp: Option<MInst>,
     /// Offset of the call instruction emitted last.
@@ -294,6 +296,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             pool_fix: &mut ec.pool_fix,
             no_pool,
             bound: vec![NONE; lc.num_mblock_ids as usize],
+            no_bumped: {
+                static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *OFF.get_or_init(|| std::env::var_os("FORGE_NO_BUMPED_ACCESS").is_some())
+            },
             last_cmp: None,
             last_call: NONE,
             epilogue_at: NONE,
@@ -1673,6 +1679,9 @@ fn emit_body(
         }
         targets_of(mb, &mut prev_targets);
         let mut skip_at = NONE;
+        // An increment held back for the access that absorbs it (see
+        // `bumped_access_at`): its position, the access's, the word.
+        let mut bumped: Option<(u32, u32, u32)> = None;
         for i in mb.start..mb.end {
             em.at = i;
             while ek < edits.len() && edits[ek].gap < i {
@@ -1710,6 +1719,22 @@ fn emit_body(
             let mi = lc.insts[i as usize];
             if i == skip_at {
                 skip_at = NONE;
+                continue;
+            }
+            if let Some((at, j, word)) = bumped {
+                if i == j {
+                    bumped = None;
+                    em.track_flags(&mi);
+                    em.cp_after(&mi);
+                    em.cp_after(&lc.insts[at as usize]);
+                    em.put(word);
+                    continue;
+                }
+            } else if skip_at == NONE
+                && !em.no_bumped
+                && let Some((j, word)) = bumped_access_at(lc, edits, ek, i, mb.end, em.infos)
+            {
+                bumped = Some((i, j, word));
                 continue;
             }
             // A constant whose register is written again before any read
@@ -1869,6 +1894,74 @@ fn post_index_at(lc: &LowerCtx, edits: &[forge_codegen::Edit], ek: usize, i: u32
             b,
             MInst::Call { .. } | MInst::CallInd { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. }
         ) {
+            return None;
+        }
+        let mut touches = false;
+        let mut m = *b;
+        m.visit_operands(infos, &mut |x, _| touches |= x.to_preg() == rn);
+        if touches {
+            return None;
+        }
+    }
+    None
+}
+
+/// The same access when the increment comes first: `add rn, rn, #k` at
+/// `i`, then a load/store at `[rn, #-k]` at the position returned (what
+/// `bump` makes of an iterator's `next`: the pointer is advanced, the
+/// element read through the new one). The access becomes the post-index
+/// one and the increment is not emitted: no edit at the gaps up to the
+/// access, and the instructions between touch neither the base nor
+/// control flow (they run before the increment now).
+fn bumped_access_at(lc: &LowerCtx, edits: &[forge_codegen::Edit], ek: usize, i: u32, end: u32, infos: &[CallInfo]) -> Option<(u32, u32)> {
+    let MInst::AluRRImm12 { op: op @ (AluOp::Add | AluOp::Sub), sz: Size::X, rd, rn: rs, imm, lsl12: false } = lc.insts[i as usize] else { return None };
+    if rd != rs || imm == 0 || imm >= 256 {
+        return None;
+    }
+    let k = if op == AluOp::Add { imm as i64 } else { -(imm as i64) };
+    let h = |r: Reg| hw(r.to_preg());
+    let rn = rd.to_preg();
+    if h(rd) == 31 {
+        return None;
+    }
+    let mut e = ek;
+    for j in i + 1..end.min(i + 1 + POST_INDEX_WINDOW) {
+        while e < edits.len() && edits[e].gap < j {
+            e += 1;
+        }
+        if e < edits.len() && edits[e].gap == j {
+            return None;
+        }
+        let b = &lc.insts[j as usize];
+        let access = match *b {
+            MInst::Load { op, rd: rt, mem: AMode::RegOff { rn: base, off } } if base.to_preg() == rn => Some((ldst_base_load(op), rt, off)),
+            MInst::Store { op, rt, mem: AMode::RegOff { rn: base, off } } if base.to_preg() == rn => Some((ldst_base_store(op), rt, off)),
+            _ => None,
+        };
+        if let Some((base, rt, off)) = access {
+            if off != -k || (!is_fpr(rt.to_preg()) && h(rt) == h(rd)) {
+                return None;
+            }
+            return Some((j, enc_ldst_simm9(base, h(rt), h(rd), k as i32) | 0x400));
+        }
+        // Two 64-bit fields at once.
+        let pair = match *b {
+            MInst::LoadPair { op: LoadOp::X64, rd1, rd2, mem: AMode::RegOff { rn: base, off } } if base.to_preg() == rn => Some((true, rd1, rd2, off)),
+            MInst::StorePair { op: StoreOp::X64, rt1, rt2, mem: AMode::RegOff { rn: base, off } } if base.to_preg() == rn => Some((false, rt1, rt2, off)),
+            _ => None,
+        };
+        if let Some((load, r1, r2, off)) = pair {
+            if off != -k || k % 8 != 0 || h(r1) == h(rd) || h(r2) == h(rd) {
+                return None;
+            }
+            return Some((j, enc_ldp_stp(load, false, 1, h(r1), h(r2), h(rd), k as i32)));
+        }
+        if b.clobbers(infos).is_some()
+            || matches!(
+                b,
+                MInst::Call { .. } | MInst::CallInd { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::Trap { .. }
+            )
+        {
             return None;
         }
         let mut touches = false;

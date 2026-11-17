@@ -6196,6 +6196,63 @@ fn call_resolved_by_the_early_pipeline_is_inlined() {
     }
 }
 
+/// [`LATE_CALL`] with a key comparison of `2 * n` more instructions, and
+/// the same lookup without a loop (`@once`: one candidate).
+fn late_call_with_eq_of(n: usize) -> String {
+    let mut body = String::new();
+    for k in 0..n {
+        body += &format!("  v{} = iadd v{}, v1\n  v{} = bxor v{}, v3\n", 20 + 2 * k, if k == 0 { 10 } else { 19 + 2 * k }, 21 + 2 * k, 20 + 2 * k);
+    }
+    let last = 19 + 2 * n;
+    let eq = format!("{body}  v11 = iconst.i64 0\n  v12 = icmp eq v{last}, v11\n  return v12\n");
+    let src = LATE_CALL.replace("  v11 = iconst.i64 0\n  v12 = icmp eq v10, v11\n  return v12\n", &eq);
+    assert_ne!(src, LATE_CALL);
+    src + r#"
+func @first(i64, i64, i64) -> i64 local {
+  sig0 = (i64, i64) -> i8
+block0(v0: i64, v1: i64, v2: i64):
+  v7 = load.i64 v1+8
+  v8 = call_indirect sig0, v7(v0, v2)
+  v9 = uext.i64 v8
+  return v9
+}
+func @once(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v1: i64):
+  v0 = symbol_addr @key
+  v2 = stack_addr ss0
+  store v0, v2
+  v3 = symbol_addr @vtable
+  v4 = call @first(v2, v3, v1)
+  v5 = call @first(v2, v3, v4)
+  v6 = iadd v4, v5
+  return v6
+}
+"#
+}
+
+/// The comparison of a hash table's keys is often larger than what a call
+/// resolved late may take (an enum of two indices, a `ContainerID`): it
+/// is still inlined where it runs once per candidate bucket, in the probe
+/// loop, and stays a call elsewhere.
+#[test]
+fn call_resolved_late_takes_a_larger_callee_in_a_loop() {
+    use forge_interp::Val;
+    let runs = [("outer", vec![Val::u64(0)]), ("outer", vec![Val::u64(7)]), ("once", vec![Val::u64(5)]), ("once", vec![Val::u64(200)])];
+    // 9 + 2 * 16 instructions: over the limit outside loops, under the one in them.
+    let src = late_call_with_eq_of(16);
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let m = opt(&src, level, &runs);
+        assert_not(&text(&m, "outer"), "call");
+        let t = text(&m, "once");
+        assert_eq!(count(&t, "call @eq"), 2, "{t}");
+    }
+    // Too large for a loop as well.
+    let src = late_call_with_eq_of(30);
+    let m = opt(&src, OptLevel::O3, &runs);
+    assert_has(&text(&m, "outer"), "call @eq");
+}
+
 #[test]
 fn devirtualized_call_is_a_call_graph_edge() {
     // The caller comes first in the module. The indirect call becomes a
@@ -6730,6 +6787,117 @@ block6:
     let mut mem = vec![7u8, 9, 0, 3];
     let p = mem.as_mut_ptr() as i64;
     check_runs(src, &m, &[("scan", vec![Val::i64(p), Val::i64(4)]), ("scan", vec![Val::i64(p), Val::i64(0)])]);
+}
+
+/// `for x in &table { if x.key == key { .. x .. } }`: the iterator bumps
+/// its pointer before the element is looked at.
+const BUMPED_SCAN: &str = r#"
+data @tab local rodata align 8 = "\01\00\00\00\00\00\00\00\07\00\00\00\00\00\00\00\02\00\00\00\00\00\00\00\09\00\00\00\00\00\00\00\03\00\00\00\00\00\00\00\07\00\00\00\00\00\00\00"
+func @scan(i64) -> i64 export {
+block0(v0: i64):
+  v1 = symbol_addr @tab
+  v2 = iconst.i64 48
+  v3 = iadd v1, v2
+  v20 = iconst.i64 0
+  jump block1(v1, v20)
+block1(v4: i64, v5: i64):
+  v6 = icmp eq v4, v3
+  brif v6, block4, block2
+block2:
+  v7 = iconst.i64 16
+  v8 = iadd v4, v7
+  v9 = nonnull.i64 v4
+  v10 = load.i64 v9+8
+  v11 = icmp ne v10, v0
+  brif v11, block1(v8, v5), block3
+block3:
+  v12 = load.i64 v4
+  v13 = isub v9, v1
+  v14 = iadd v12, v13
+  v15 = iadd v5, v14
+  jump block1(v8, v15)
+block4:
+  return v5
+}
+"#;
+
+#[test]
+fn uses_after_a_pointer_increment_read_through_it() {
+    let runs = [("scan", vec![Val::i64(7)]), ("scan", vec![Val::i64(9)]), ("scan", vec![Val::i64(4)])];
+    let m = passes(BUMPED_SCAN, &["bump", "sink", "dce"]);
+    let t = text(&m, "scan");
+    check_runs(BUMPED_SCAN, &m, &runs);
+    // (Printed values are renumbered: the blocks are told apart by their
+    // place between the branches.)
+    let parts: Vec<&str> = t.split("brif").collect();
+    assert_eq!(parts.len(), 3, "{t}");
+    let (body, found) = (parts[1], parts[2]);
+    // The key is read from the new pointer; the old one ends at the
+    // increment, the only addition of the block.
+    assert_eq!(count(body, "iadd"), 1, "{t}");
+    assert_has(body, "-8\n");
+    assert_not(body, "nonnull");
+    // The element too; the address itself is only computed for the one
+    // that matches.
+    assert_has(found, "-16\n");
+    assert_eq!(count(found, "iadd"), 3, "{t}");
+    assert_not(&t, "nonnull");
+    assert_not(&t, "+8\n");
+    // And through the whole pipeline.
+    opt(BUMPED_SCAN, OptLevel::O3, &runs);
+}
+
+/// `v.iter().position(|x| x.key == key)`: the loop leaves with the
+/// counter's value from before its increment.
+#[test]
+fn a_counter_left_with_on_an_exit_is_recomputed_on_that_edge() {
+    let src = r#"
+data @tab local rodata align 8 = "\01\00\00\00\00\00\00\00\07\00\00\00\00\00\00\00\02\00\00\00\00\00\00\00\09\00\00\00\00\00\00\00\03\00\00\00\00\00\00\00\07\00\00\00\00\00\00\00"
+func @find(i64) -> i64 export {
+block0(v0: i64):
+  v1 = symbol_addr @tab
+  v2 = iconst.i64 48
+  v3 = iadd v1, v2
+  v20 = iconst.i64 0
+  jump block1(v1, v20)
+block1(v4: i64, v5: i64):
+  v6 = icmp eq v4, v3
+  brif v6, block3(v5), block2
+block2:
+  v7 = iconst.i64 16
+  v8 = iadd v4, v7
+  v9 = iconst.i64 1
+  v10 = iadd v5, v9
+  v11 = load.i64 v4+8
+  v12 = icmp eq v11, v0
+  brif v12, block3(v5), block1(v8, v10)
+block3(v13: i64):
+  return v13
+}
+"#;
+    let runs = [("find", vec![Val::i64(7)]), ("find", vec![Val::i64(9)]), ("find", vec![Val::i64(5)])];
+    let m = passes(src, &["bump", "sink", "dce"]);
+    let t = text(&m, "find");
+    check_runs(src, &m, &runs);
+    // The exit that passed the old counter goes through a block that
+    // computes it; the loop itself only has the two increments.
+    assert_eq!(count(&t, "jump"), 2, "{t}");
+    assert_has(&t, "iconst.i64 -1\n");
+    let body = t.split("brif").nth(1).unwrap();
+    assert_eq!(count(body, "iadd"), 2, "{t}");
+    assert_has(body, "-8\n");
+    opt(src, OptLevel::O3, &runs);
+}
+
+/// The address is needed in the block of the increment (it is stored on
+/// every turn): both pointers are live there whatever is done.
+#[test]
+fn a_pointer_needed_where_it_is_incremented_is_left_alone() {
+    let src = BUMPED_SCAN.replace("  v11 = icmp ne v10, v0\n", "  v16 = stack_addr ss0\n  store v9, v16\n  v11 = icmp ne v10, v0\n").replace("block0(v0: i64):", "  ss0 = slot 8 align 8\nblock0(v0: i64):");
+    assert_ne!(src, BUMPED_SCAN);
+    let before = text(&parse(&src), "scan");
+    let m = passes(&src, &["bump"]);
+    assert_eq!(text(&m, "scan"), before);
 }
 
 #[test]
@@ -7844,6 +8012,65 @@ fn a_pre_optimized_body_only_takes_its_new_single_callee() {
     assert_not(&t, "call @single");
     assert_eq!(text(&m, "api"), "<removed>");
     assert_eq!(text(&m, "single"), "<removed>");
+}
+
+/// In a whole program, a library's body calls a plain function of another
+/// crate: its own crate only had the declaration. A callee no larger than
+/// a few instructions moves in; of a check in front of a panic, the check
+/// does, and the cold side calls the function, which does not come back.
+/// A larger callee stays a call (it is one in every copy of the caller).
+#[test]
+fn a_pre_optimized_body_takes_what_its_crate_could_not_see() {
+    use forge_interp::Val;
+    let between = |src: &str| {
+        let mut m = parse(src);
+        let mut text = String::new();
+        crate::optimize_module_hooked(&mut m, OptLevel::O2, Some(&mut |m: &Module| text = forge_ir::print::module_to_string(m)));
+        parse(&text)
+    };
+    let lib1 = "decl @tiny(i64) -> i64 import\ndecl @check(i64) -> i64 import\ndecl @large(i64) -> i64 import\n\
+        func @api(i64) -> i64 hidden {\nblock0(v0: i64):\n  v1 = call @tiny(v0)\n  v2 = call @check(v1)\n  v3 = call @large(v2)\n  v4 = call @tiny(v3)\n  v5 = call @check(v4)\n  v6 = call @large(v5)\n  return v6\n}\n\
+        func @api2(i64) -> i64 hidden {\nblock0(v0: i64):\n  v1 = call @tiny(v0)\n  v2 = call @check(v1)\n  v3 = call @large(v2)\n  return v3\n}\n";
+    let lib2 = format!(
+        "decl @boom(i64, i64, i64) import\n{}{}\
+         func @check(i64) -> i64 hidden {{\nblock0(v0: i64):\n  v1 = iconst.i64 1000000\n  v2 = icmp ugt v0, v1\n  brif v2, block1, block2\nblock1: cold\n  \
+         call @boom(v0, v0, v0)\n  call @boom(v0, v1, v0)\n  call @boom(v1, v0, v0)\n  call @boom(v0, v0, v1)\n  trap 1\nblock2:\n  v3 = iconst.i64 3\n  v4 = bxor v0, v3\n  return v4\n}}\n",
+        chain("tiny", 3),
+        chain("large", 16)
+    );
+    // (Two callers each, so that nothing is a single call site.)
+    let exe = "decl @api(i64) -> i64 import\ndecl @api2(i64) -> i64 import\nfunc @main(i64) -> i64 export {\nblock0(v0: i64):\n  v1 = call @api(v0)\n  v2 = call @api2(v1)\n  v3 = call @api2(v2)\n  v4 = call @api(v3)\n  return v4\n}\n";
+    let link = |parts: Vec<Module>| {
+        let mut m = forge_ir::merge_modules(parts);
+        for d in m.decls.funcs.iter_mut().filter(|d| d.name != "main" && d.name != "boom") {
+            d.linkage = forge_ir::Linkage::Local;
+        }
+        m.decls.whole_program = true;
+        m
+    };
+    let orig = link(vec![parse(exe), parse(lib1), parse(&lib2)]);
+    let run = |m: &Module| run_outcome(m, m.decls.func_by_name("main").unwrap(), &[Val::i64(0)], 1_000_000);
+    let mut m = link(vec![parse(exe), between(lib1), between(&lib2)]);
+    assert!(m.decls.from_another_module(m.decls.func_by_name("api").unwrap(), m.decls.func_by_name("check").unwrap()));
+    assert!(!m.decls.from_another_module(m.decls.func_by_name("check").unwrap(), m.decls.func_by_name("tiny").unwrap()));
+    optimize_module(&mut m, OptLevel::O2);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    check_refines(&run(&orig), &run(&m)).unwrap();
+    for name in ["api", "api2"] {
+        let t = text(&m, name);
+        if t == "<removed>" {
+            continue;
+        }
+        assert_not(&t, "call @tiny");
+        let n = if name == "api" { 2 } else { 1 };
+        assert_eq!(count(&t, "call @large"), n, "{t}");
+        // The test is in the caller; the call left is followed by a trap.
+        assert_eq!(count(&t, "icmp ugt"), n, "{t}");
+        assert_eq!(count(&t, "call @check"), count(&t, "trap 1"), "{t}");
+        assert_not(&t, "call @boom");
+    }
+    assert_eq!(text(&m, "tiny"), "<removed>");
+    assert_has(&text(&m, "check"), "call @boom");
 }
 
 /// In a whole program, the calls of functions nothing reaches do not count:

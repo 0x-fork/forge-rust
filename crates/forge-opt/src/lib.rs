@@ -43,6 +43,7 @@ pub mod memcpyopt;
 pub mod peel;
 pub mod rewalk;
 pub mod rotate;
+mod bump;
 pub mod sink;
 pub mod slp;
 pub mod runroll;
@@ -147,6 +148,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
     Pass { name: "rotate", run: rotate::run },
     Pass { name: "hoist", run: hoist::run },
+    Pass { name: "bump", run: bump::run },
     Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "chain_resumes", run: cfg_simplify::chain_resumes },
@@ -218,6 +220,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "branch_dup",
             "rotate",
             "hoist",
+            "bump",
             "sink",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
@@ -268,6 +271,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "branch_dup",
             "rotate",
             "hoist",
+            "bump",
             "sink",
             // Threading leaves values only dead paths used (the previous
             // contents of a word whose tag was rewritten, carried around a loop).
@@ -301,6 +305,9 @@ pub(crate) struct Options {
     /// What a call that may unwind adds to the inlining cost of the body
     /// it is in (`FORGE_UNWIND_CALL_COST`, tuning).
     pub unwind_call_cost: Option<usize>,
+    /// Largest callee a library's body takes, in a whole program, at a call
+    /// its own crate could not inline (`FORGE_XCRATE_INLINE`, tuning; 0: none).
+    pub xcrate_inline: Option<usize>,
     /// Run the vectorizers in the pipelines (default; `FORGE_VECTORIZE=0` disables).
     pub vectorize: bool,
 }
@@ -325,6 +332,7 @@ pub(crate) fn options() -> &'static Options {
             time: env("FORGE_OPT_TIME").is_some_and(|s| s != "0"),
             inline_threshold: env("FORGE_INLINE_THRESHOLD").and_then(|s| s.parse().ok()),
             unwind_call_cost: env("FORGE_UNWIND_CALL_COST").and_then(|s| s.parse().ok()),
+            xcrate_inline: env("FORGE_XCRATE_INLINE").and_then(|s| s.parse().ok()),
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
         }
     })

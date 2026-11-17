@@ -218,6 +218,8 @@ struct Done {
     frees: bool,
     /// Partial inlining plan (see [`partial_plan`]).
     partial: Option<Partial>,
+    /// The same when the slow side is cold code (see [`cold_tail_plan`]).
+    cold_tail: Option<Partial>,
     /// Callees of direct calls the early pipeline made out of indirect
     /// ones, here or in a body inlined here (see [`inline_late_calls`]).
     late: SmallVec<[FuncId; 2]>,
@@ -230,6 +232,9 @@ struct Partial {
     slow: Block,
     region: Vec<bool>,
     fast_cost: usize,
+    /// The slow side never returns (every path through it ends in a trap):
+    /// neither does the call that replaces it.
+    diverges: bool,
 }
 
 /// A partial plan for `f`: its entry block has no side effects (it runs
@@ -274,10 +279,79 @@ fn partial_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Partia
         }
         let fast = cost.saturating_sub(rcost) + 4 + f.block_params(entry).len() / 2;
         if rcost >= 3 * fast && best.as_ref().is_none_or(|b| fast < b.fast_cost) {
-            best = Some(Partial { slow: s, region, fast_cost: fast });
+            best = Some(Partial { slow: s, region, fast_cost: fast, diverges: false });
         }
     }
     best
+}
+
+/// Largest body [`cold_tail_plan`] looks at.
+const COLD_TAIL_MAX: usize = 40;
+
+/// A partial plan for a small `f` whose entry block (no side effects)
+/// branches either to its one live successor or to cold code that only it
+/// reaches: a check and its panic (`fn unwrap_leaf(self) -> LeafIndex {
+/// match self { Leaf(i) => i, _ => panic!(..) } }`). The message and its
+/// formatting are most of the body; the caller takes the check and what
+/// follows it, and calls the function itself on the cold sides (`slow` is
+/// one of them, `region` all of them). [`partial_plan`] asks for a slow
+/// side three times the fast one, which such a body is too small for.
+/// `fast_cost` is what the caller grows by: the call it had moves to the
+/// cold side.
+fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Partial> {
+    if cost > COLD_TAIL_MAX {
+        return None;
+    }
+    let entry = f.entry_block()?;
+    let insts = f.block_insts(entry);
+    let (&term, body) = insts.split_last()?;
+    if !matches!(f.inst(term), InstData::Brif { .. } | InstData::Switch { .. }) {
+        return None;
+    }
+    if !body.iter().all(|&i| f.inst(i).is_pure() || matches!(f.inst(i), InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE))) {
+        return None;
+    }
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut targets = f.successors(entry);
+    targets.sort_unstable();
+    targets.dedup();
+    let mut region = vec![false; f.blocks.len()];
+    let mut slow = None;
+    let mut rcost = 0usize;
+    let mut live = 0usize;
+    let mut diverges = true;
+    for &s in targets.iter() {
+        // A cold side: entered from the entry only, without arguments,
+        // every path through it ends in a panic or a trap.
+        let mut cold = s != entry && cfg.preds(s) == [entry] && f.block_params(s).is_empty();
+        let mut blocks: SmallVec<[Block; 4]> = SmallVec::new();
+        let mut stack: SmallVec<[Block; 4]> = SmallVec::new();
+        let mut traps = true;
+        stack.push(s);
+        while let (true, Some(x)) = (cold, stack.pop()) {
+            let succs = f.successors(x);
+            cold = if succs.is_empty() { is_cold_block(f, x, decls) } else { succs.iter().all(|&t| dt.dominates(s, t)) };
+            traps &= !succs.is_empty() || matches!(f.terminator(x).map(|t| f.inst(t)), Some(InstData::Trap { .. }));
+            blocks.push(x);
+            stack.extend(dt.children[x.index()].iter().copied());
+        }
+        if !cold {
+            live += 1;
+            continue;
+        }
+        diverges &= traps;
+        for &x in &blocks {
+            region[x.index()] = true;
+            rcost += f.block_insts(x).iter().map(|&i| inst_cost(f, i)).sum::<usize>();
+        }
+        slow.get_or_insert(s);
+    }
+    let call = 2 + f.block_params(entry).len() / 2;
+    match slow {
+        Some(slow) if live == 1 && rcost > call => Some(Partial { slow, region, fast_cost: cost.saturating_sub(rcost), diverges }),
+        _ => None,
+    }
 }
 
 fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
@@ -624,7 +698,8 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
         let partial = if level >= OptLevel::O2 { partial_plan(&body, cost, decls) } else { None };
         let allocs = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_alloc")));
         let frees = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc")));
-        let _ = done[fid.index()].set(Done { body, cost, allocs, frees, partial, late });
+        let cold_tail = if level >= OptLevel::O2 && partial.is_none() && decls.whole_program { cold_tail_plan(&body, cost, decls) } else { None };
+        let _ = done[fid.index()].set(Done { body, cost, allocs, frees, partial, cold_tail, late });
     };
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
@@ -922,7 +997,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns whether
 /// `f` changed.
 fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Function>]) -> bool {
-    inline_calls_of(f, decls, TINY_DEPTH, false, &|g| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
+    inline_calls_of(f, decls, TINY_DEPTH, false, false, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
 }
 
 /// Largest callee [`inline_late_calls`] takes. These calls are found after
@@ -931,6 +1006,14 @@ fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Optio
 /// less), not a parser (at the O2 threshold of 45, syn's `__text` grows by
 /// 0.6% for no cycle).
 const LATE_THRESHOLD: usize = 30;
+/// Largest callee it takes at a call inside a loop of the caller: the key
+/// comparison of a hash table runs once per candidate bucket of the probe
+/// loop, the hasher once per element of a table that grows. hashbrown's
+/// `find::{closure}` costs 36 for an enum of two indices (loro's
+/// `ArenaIndex`), 45 for an `Arc` compared by content, 54 for loro's
+/// `ContainerID`; out of line, its environment (the key, the table) also
+/// lives in the caller's frame.
+const LATE_LOOP_THRESHOLD: usize = 60;
 /// What follows in a function that took such a body: the closure's
 /// environment, a stack slot of pointers, is promoted and the loads through
 /// it fold. The late phase does the rest (the whole early pipeline again
@@ -953,7 +1036,8 @@ const LATE_CLEANUP: &[&str] = &["cfg_simplify", "sroa", "instcombine", "cse", "d
 /// outside cold blocks, from a copy taken before any body changes, and the
 /// functions that took one are cleaned up (`LATE_CLEANUP`).
 fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>)], level: OptLevel, attrs: &(dyn Fn(FuncId) -> Option<crate::fnattr::AttrView<'a>> + Sync)) {
-    let mut bodies: FxHashMap<FuncId, Function> = FxHashMap::default();
+    // By callee: its body, and whether only its calls in a loop take it.
+    let mut bodies: FxHashMap<FuncId, (Function, bool)> = FxHashMap::default();
     for &g in lates.iter().flat_map(|(_, gs)| gs.iter()) {
         if bodies.contains_key(&g) {
             continue;
@@ -966,13 +1050,15 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         if direct_callees(b).any(|c| c == g) {
             continue;
         }
-        let threshold = if d.inline == InlineHint::Hint { 2 * LATE_THRESHOLD } else { LATE_THRESHOLD };
+        let hint = if d.inline == InlineHint::Hint { 2 } else { 1 };
         let cost = inline_cost(b);
         // (The bodies that cost what their call does are left to
         // `inline_tiny`, which needs no cleanup after them.)
         let call = 2 + b.block_params(b.entry_block().unwrap()).len() / 2;
-        if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= threshold) {
-            bodies.insert(g, b.clone());
+        if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= hint * LATE_THRESHOLD) {
+            bodies.insert(g, (b.clone(), false));
+        } else if cost > call + TINY_SLACK && cost <= hint * LATE_LOOP_THRESHOLD {
+            bodies.insert(g, (b.clone(), true));
         }
     }
     if bodies.is_empty() {
@@ -992,7 +1078,8 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         })
         .collect();
     let one = |(fid, gs, f): (FuncId, &[FuncId], &mut Function)| {
-        if inline_calls_of(f, decls, 0, true, &|g| if g != fid && gs.contains(&g) { bodies.get(&g) } else { None }) {
+        let body_of = |g: FuncId, looped: bool| if g != fid && gs.contains(&g) { bodies.get(&g).filter(|(_, loop_only)| looped || !loop_only).map(|(b, _)| b) } else { None };
+        if inline_calls_of(f, decls, 0, true, true, &body_of) {
             let lv = crate::capped(level, f);
             run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
         }
@@ -1020,10 +1107,17 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
 /// cold blocks when `skip_cold`. Returns whether `f` changed.
-fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, skip_cold: bool, body_of: &dyn Fn(FuncId) -> Option<&'a Function>) -> bool {
-    if !direct_callees(f).any(|g| body_of(g).is_some()) {
+fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, skip_cold: bool, loops: bool, body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>) -> bool {
+    if !direct_callees(f).any(|g| body_of(g, loops).is_some()) {
         return false;
     }
+    // Which blocks are in a loop of `f`, when the caller asks (`loops`).
+    let mut in_loop: Vec<bool> = if loops && crate::util::may_have_loops(f) {
+        let ana = crate::util::analyses_loops(f);
+        (0..f.blocks.len()).map(|b| ana.li().loop_depth(Block::new(b)) > 0).collect()
+    } else {
+        Vec::new()
+    };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
     let mut work: Vec<(Block, u8)> = f.layout.iter().rev().map(|&b| (b, 0)).collect();
     let mut count = 0usize;
@@ -1031,12 +1125,17 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
         if skip_cold && is_cold_block(f, b, decls) {
             continue;
         }
+        let looped = in_loop.get(b.index()).copied().unwrap_or(false);
         let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| match *f.inst(i) {
-            InstData::Call { callee, .. } => body_of(callee).map(|body| (pos, i, body)),
+            InstData::Call { callee, .. } => body_of(callee, looped).map(|body| (pos, i, body)),
             _ => None,
         });
         let Some((pos, call, body)) = pick else { continue };
         let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls));
+        if !in_loop.is_empty() {
+            // The body runs as often as its call did.
+            in_loop.resize(f.blocks.len(), looped);
+        }
         work.push((cont, depth));
         if depth < max_depth {
             work.extend(blocks.iter().rev().map(|&nb| (nb, depth + 1)));
@@ -1185,6 +1284,20 @@ fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
 /// as before; a callee turned down is still taken for its fast side
 /// (`partial_plan`) when that fits.
 const BIG_CALLER: usize = 150;
+/// In a whole program, a library's body looks again at the calls its own
+/// crate could not judge: the callee is a plain function of another crate
+/// (not generic, not `#[inline]`), a declaration until the modules were
+/// merged ([`ModuleDecls::from_another_module`]). It takes the ones up to
+/// this cost, and of a larger one the fast side when that fits: its
+/// [`partial_plan`], or the check in front of a panic ([`cold_tail_plan`]).
+/// generic_btree's `ArenaIndex::unwrap_leaf` (a tag test, 14 with its
+/// panic) is called from 1 100 places of loro's B-trees, once or twice per
+/// node visited. Fat LTO inlines such calls like any other; the limit is
+/// low here because every copy of the call that the crate's inliner made
+/// takes the body (at 20, syn's code grows by 4% with proc_macro2's
+/// functions; at 8, by 64 bytes). `FORGE_XCRATE_INLINE` overrides it
+/// (0: none).
+const XCRATE_THRESHOLD: usize = 8;
 const BIG_CALLER_THRESHOLD: usize = 45;
 const BIG_SINGLE_CALLER: usize = 500;
 const BIG_CALLER_MEET: usize = 110;
@@ -1538,7 +1651,9 @@ fn inline_into(
     // shows is a callee that became local with this one call site: it
     // moves here.
     let pre = f.pre_opt;
-    let judged = |g: FuncId| pre && !(decls.func(g).linkage == Linkage::Local && info.call_sites[g.index()] == 1 && !info.addr_taken.contains(g.index()));
+    let xlimit = crate::options().xcrate_inline.unwrap_or(XCRATE_THRESHOLD);
+    let xcrate = |g: FuncId| pre && xlimit > 0 && decls.from_another_module(fid, g);
+    let judged = |g: FuncId| pre && !(decls.func(g).linkage == Linkage::Local && info.call_sites[g.index()] == 1 && !info.addr_taken.contains(g.index())) && !xcrate(g);
     let any = direct_callees(f).any(|g| {
         info.scc[g.index()] != info.scc[fid.index()]
             && !info.head.contains(g.index())
@@ -1627,6 +1742,8 @@ fn inline_into(
                     continue;
                 }
                 let mut choice = if only { None } else { should_inline(fid, callee, decls, info, done, level, cold && !pad, lvl_depth, nconst, &consts, ponly, false) };
+                // The partial plan in `choice` is the callee's `cold_tail`.
+                let mut cold_tail = false;
                 if lvl_depth == 0 && rare.get(b.index()).copied().unwrap_or(false) {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
@@ -1650,6 +1767,21 @@ fn inline_into(
                 if pad && decls.func(callee).inline != InlineHint::Always {
                     choice = choice.filter(|&(cost, partial)| !partial && cost <= CLEANUP_THRESHOLD);
                 }
+                if xcrate(callee) && decls.func(callee).inline != InlineHint::Always {
+                    let d = decls.func(callee);
+                    let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
+                    if !single {
+                        let dn = done[callee.index()].get().unwrap();
+                        choice = match choice {
+                            Some((cost, false)) if cost > xlimit => {
+                                let plan = dn.partial.as_ref().filter(|p| p.fast_cost <= xlimit);
+                                cold_tail = plan.is_none();
+                                plan.or(dn.cold_tail.as_ref().filter(|p| p.fast_cost <= xlimit)).map(|p| (p.fast_cost, true))
+                            }
+                            c => c.filter(|&(cost, _)| cost <= xlimit),
+                        };
+                    }
+                }
                 let mut dropped = false;
                 let inner = nested.contains(&b);
                 let fits = done.get(callee.index()).and_then(|d| d.get()).is_some_and(|d| if inner { d.allocs && d.cost <= DROPPED_RESULT_NESTED } else { orig_size <= DROPPED_RESULT_CALLER });
@@ -1670,17 +1802,17 @@ fn inline_into(
                 if let Some((cost, partial)) = choice {
                     let always = decls.func(callee).inline == InlineHint::Always;
                     if size + cost <= max_size || (always && size + cost <= 200_000) || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD) {
-                        pick = Some((pos, i, callee, cost, partial, dropped, !consts.is_empty()));
+                        pick = Some((pos, i, callee, cost, partial, dropped, !consts.is_empty(), cold_tail));
                         break;
                     }
                 }
             }
         }
-        let Some((pos, call, callee, cost, partial, dropped, had_consts)) = pick else { continue };
+        let Some((pos, call, callee, cost, partial, dropped, had_consts, cold_tail)) = pick else { continue };
         dinfo = None;
         let dn = done[callee.index()].get().unwrap();
         let body = &dn.body;
-        let slow = if partial { dn.partial.as_ref().map(|p| (p, callee)) } else { None };
+        let slow = if partial { (if cold_tail { &dn.cold_tail } else { &dn.partial }).as_ref().map(|p| (p, callee)) } else { None };
         if cost > REPEAT_COST && !dropped && decls.func(callee).inline != InlineHint::Always {
             *repeats.entry(callee).or_insert(0) += 1;
         }
@@ -1830,11 +1962,22 @@ fn inline_call_ex(
         let tys: SmallVec<[Type; 2]> = callee.sig.returns.iter().map(|a| a.ty).collect();
         let ci = f.make_inst(InstData::Call { callee: fid, args: la }, &tys);
         f.append_inst(sb, ci);
-        let rs: SmallVec<[Value; 2]> = f.inst_results(ci).collect();
-        let jc = f.block_call(cont, &rs);
-        let j = f.make_inst(InstData::Jump { dest: jc }, &[]);
-        f.append_inst(sb, j);
-        bmap[p.slow.index()] = sb;
+        if p.diverges {
+            // Nothing is live across a call that does not come back.
+            f.blocks[sb.index()].cold = true;
+            let t = f.make_inst(InstData::Trap { code: TrapCode(1) }, &[]);
+            f.append_inst(sb, t);
+        } else {
+            let rs: SmallVec<[Value; 2]> = f.inst_results(ci).collect();
+            let jc = f.block_call(cont, &rs);
+            let j = f.make_inst(InstData::Jump { dest: jc }, &[]);
+            f.append_inst(sb, j);
+        }
+        // (Every block of the region the rest can name: a cold-tail plan
+        // has several sides, all without params.)
+        for (x, _) in p.region.iter().enumerate().filter(|(_, r)| **r) {
+            bmap[x] = sb;
+        }
         blocks.push(sb);
     }
     let mut vmap = vec![Value::INVALID; callee.values.len()];

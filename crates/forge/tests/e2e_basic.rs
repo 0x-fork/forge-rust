@@ -108,6 +108,251 @@ int main() {
     }
 }
 
+/// `for x in &v { sum += x.a; other += x.b }`: the iterator advances its
+/// pointer first. The element is read through the advanced pointer
+/// (`bump`), and the first field's load absorbs the increment: one
+/// post-index load, no `add` and no `mov` on the back edge.
+#[test]
+fn an_iterator_step_is_a_post_index_load() {
+    require_cc!();
+    let ir = r#"
+func @sum(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v0, v2)
+block1(v3: i64, v4: i64):
+  v5 = icmp eq v3, v1
+  brif v5, block3, block2
+block2:
+  v6 = iconst.i64 16
+  v7 = iadd v3, v6
+  v8 = load.i64 v3
+  v9 = load.i64 v3+8
+  v10 = iadd v4, v8
+  v11 = bxor v10, v9
+  jump block1(v7, v11)
+block3:
+  return v4
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t sum(int64_t *, int64_t *);
+int main() {
+  int64_t a[8] = {1, 2, 3, 4, 5, 6, 7, 9};
+  printf("%lld %lld %lld\n", sum(a, a), sum(a, a + 2), sum(a, a + 8));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("sum", ir, c, opt), "0 3 1\n", "{opt:?}");
+    }
+    let obj = common::tmpdir().join(format!("sum-dis-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    // (No disassembler, or another target: nothing to check.)
+    if !dis.is_empty() && cfg!(target_arch = "aarch64") && std::env::var_os("FORGE_TEST_TRIPLE").is_none() {
+        // The loop: from its first instruction to the branch back.
+        let lines: Vec<&str> = dis.lines().filter(|l| l.contains('\t')).collect();
+        let back = lines.iter().rposition(|l| l.contains("\tb.")).unwrap();
+        let first = lines.iter().position(|l| l.contains("\tb.")).unwrap() + 1;
+        let body = lines[first..back].join("\n");
+        assert!(body.contains("], #0x10"), "post-index load:\n{dis}");
+        assert!(!body.contains("\tmov\t"), "no move in the loop:\n{dis}");
+        assert_eq!(body.matches("\tadd\t").count(), 1, "only the sum's add:\n{dis}");
+    }
+}
+
+/// `(crc & 1).wrapping_neg()`, the mask of a bit-at-a-time CRC: one
+/// `sbfx`, also for the bit of a value that was shifted right (the shift
+/// then folds into the `eor` that uses it).
+#[test]
+fn a_negated_bit_is_a_sign_extract() {
+    require_cc!();
+    let ir = r#"
+func @crc8(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = iconst.i32 1
+  v3 = iconst.i32 -306674912
+  v4 = bxor v0, v1
+  v5 = band v4, v2
+  v6 = ineg.i32 v5
+  v7 = ushr v4, v2
+  v8 = band v6, v3
+  v9 = bxor v7, v8
+  v10 = band v7, v2
+  v11 = ineg.i32 v10
+  v12 = ushr v9, v2
+  v13 = band v11, v3
+  v14 = bxor v12, v13
+  return v14
+}
+func @bits(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = iconst.i64 63
+  v4 = sshr v0, v3
+  v5 = band v4, v2
+  v6 = ineg.i64 v5
+  v7 = iconst.i64 17
+  v8 = ushr v1, v7
+  v9 = band v2, v8
+  v10 = ineg.i64 v9
+  v11 = iadd v8, v10
+  v12 = bxor v6, v11
+  return v12
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint32_t crc8(uint32_t, uint32_t);
+int64_t bits(int64_t, int64_t);
+static uint32_t ref2(uint32_t crc, uint32_t byte) {
+  crc ^= byte;
+  for (int i = 0; i < 2; i++) { uint32_t m = -(crc & 1); crc = (crc >> 1) ^ (0xedb88320u & m); }
+  return crc;
+}
+static int64_t refb(int64_t a, int64_t b) {
+  int64_t s = (int64_t)((uint64_t)b >> 17);
+  return (-((a >> 63) & 1)) ^ (s + -(s & 1));
+}
+int main() {
+  uint32_t xs[5] = {0, 1, 0xffffffffu, 0x12345678u, 0x80000003u};
+  int64_t ys[5] = {0, -1, 0x20000, 0x7fffffffffffffffLL, (int64_t)0x8000000000060000ULL};
+  int ok = 1;
+  for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) {
+    ok &= crc8(xs[i], xs[j]) == ref2(xs[i], xs[j]);
+    ok &= bits(ys[i], ys[j]) == refb(ys[i], ys[j]);
+  }
+  printf("%d %u %lld\n", ok, crc8(0xffffffffu, 0x61), (long long)bits(-1, 0x60000));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2, forge::OptLevel::O3] {
+        let out = common::run_opt("crc8", ir, c, opt);
+        assert!(out.starts_with("1 "), "{opt:?}: {out}");
+    }
+    let obj = common::tmpdir().join(format!("crc8-dis-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    if !dis.is_empty() && cfg!(target_arch = "aarch64") && std::env::var_os("FORGE_TEST_TRIPLE").is_none() {
+        // (`bits` is folded further before it gets here: an `asr` and a `sub`.)
+        assert_eq!(dis.matches("\tsbfx\t").count(), 2, "sign extracts:\n{dis}");
+        assert!(dis.contains("lsr #1"), "the shift is an operand of the eor:\n{dis}");
+        assert!(!dis.contains("\tneg\t"), "no negation left:\n{dis}");
+    }
+}
+
+/// A SipHash round: `v1 = v1.rotate_left(13) ^ v0` is one `eor` with a
+/// rotated operand; a rotation whose result is added, or kept, is not.
+#[test]
+fn a_rotation_folds_into_a_logical_operand() {
+    require_cc!();
+    let ir = r#"
+func @round(i64, i64, i32, i32) -> i64 export {
+block0(v0: i64, v1: i64, v2: i32, v3: i32):
+  v4 = iconst.i64 13
+  v5 = iconst.i64 32
+  v6 = iadd v0, v1
+  v7 = rotl v1, v4
+  v8 = bxor v7, v6
+  v9 = rotl v6, v5
+  v10 = iadd v9, v8
+  v11 = iconst.i32 7
+  v12 = rotr v2, v11
+  v13 = bor v3, v12
+  v14 = iconst.i32 21
+  v15 = rotl v3, v14
+  v16 = band v15, v13
+  v17 = uext.i64 v16
+  v18 = bxor v10, v17
+  return v18
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint64_t round(uint64_t, uint64_t, uint32_t, uint32_t);
+static uint64_t rl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+static uint32_t rl32(uint32_t x, int k) { return (x << k) | (x >> (32 - k)); }
+static uint64_t ref(uint64_t a, uint64_t b, uint32_t c, uint32_t d) {
+  uint64_t s = a + b;
+  uint64_t x = rl(b, 13) ^ s;
+  uint64_t y = rl(s, 32) + x;
+  uint32_t o = d | rl32(c, 32 - 7);
+  uint32_t n = rl32(d, 21) & o;
+  return y ^ n;
+}
+int main() {
+  uint64_t xs[4] = {0, 1, 0x0123456789abcdefULL, 0xffffffff80000001ULL};
+  uint32_t ys[3] = {0, 0x80000001u, 0xdeadbeefu};
+  int ok = 1;
+  for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 3; k++) for (int l = 0; l < 3; l++)
+    ok &= round(xs[i], xs[j], ys[k], ys[l]) == ref(xs[i], xs[j], ys[k], ys[l]);
+  printf("%d %llx\n", ok, (unsigned long long)round(xs[2], xs[3], ys[2], ys[1]));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2, forge::OptLevel::O3] {
+        let out = common::run_opt("round", ir, c, opt);
+        assert!(out.starts_with("1 "), "{opt:?}: {out}");
+    }
+    let obj = common::tmpdir().join(format!("round-dis-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    if !dis.is_empty() && cfg!(target_arch = "aarch64") && std::env::var_os("FORGE_TEST_TRIPLE").is_none() {
+        // Three rotations are operands (`ror #51`, `ror #7`, `ror #11`); the
+        // one that is added stays an instruction.
+        assert_eq!(dis.matches("ror #").count(), 3, "rotated operands:\n{dis}");
+        assert_eq!(dis.matches("\tror\t").count(), 1, "the added rotation:\n{dis}");
+    }
+}
+
+/// `base.sub(index)` for 20-byte elements is `base + (-index) * 20`: a
+/// multiply-subtract, not a negation and a multiply-add.
+#[test]
+fn a_negated_factor_turns_madd_into_msub() {
+    require_cc!();
+    let ir = r#"
+func @bucket(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 20
+  v4 = ineg.i64 v1
+  v5 = imul v4, v3
+  v6 = iadd v0, v5
+  v7 = ineg.i64 v2
+  v8 = imul v1, v7
+  v9 = isub v6, v8
+  return v9
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint64_t bucket(uint64_t, uint64_t, uint64_t);
+int main() {
+  uint64_t xs[4] = {0, 7, 0x123456789abcULL, 0xfffffffffffffff0ULL};
+  int ok = 1;
+  for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++)
+    ok &= bucket(xs[i], xs[j], xs[k]) == xs[i] - xs[j] * 20 + xs[j] * xs[k];
+  printf("%d %llu\n", ok, (unsigned long long)bucket(1000, 7, 3));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("bucket", ir, c, opt), "1 881\n", "{opt:?}");
+    }
+    let obj = common::tmpdir().join(format!("bucket-dis-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    if !dis.is_empty() && cfg!(target_arch = "aarch64") && std::env::var_os("FORGE_TEST_TRIPLE").is_none() {
+        assert!(dis.contains("\tmsub\t") && dis.contains("\tmadd\t"), "msub then madd:\n{dis}");
+        assert!(!dis.contains("\tneg\t"), "no negation left:\n{dis}");
+    }
+}
+
 /// Adjacent 32-bit loads and stores off one base become `ldp w`/`stp w`.
 #[test]
 fn adjacent_32_bit_accesses_are_paired() {
