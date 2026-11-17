@@ -719,6 +719,56 @@ size). Giving such a callee less room in a whole program
 site that rarely runs, measured the same within the noise of two runs
 (±2%), and neither is in.
 
+Size, 2026-11-17: the perf bench's `__text` goes 11 622 768 → 10 281 840
+(−11.5%; LLVM's best: 8 525 632) and the application's 53 799 344 →
+48 114 352 (−10.6%), for as many instructions retired (the page, typing,
+sync and design scenarios on one thread: 101.23 G → 101.25 G) and the
+same times within 1% (minimum of 7 interleaved rounds, cargo's best,
+before, now: a page 22.44, 22.69, 22.88 ms; typing 3.38, 3.42, 3.33 µs;
+sync 6 372, 6 673, 6 234 ms; compaction 25.00, 25.59, 25.43 ms; a
+design's opening 57.36, 58.89, 57.66 ms, its 1 000 remote updates 309.6,
+323.1, 326.5 ms, a local edit 13.12, 14.50, 14.54 µs). synbench and
+realworld built as whole programs: 786 864 → 783 216 and 923 568 →
+919 664 bytes of `__text`, as many cycles (2.928 → 2.934 G, 32.25 →
+32.21 M) and the same build times. What it was made of, in the order of
+what it gave:
+- stores in cleanup code (−5.2%): a local that a call in a landing pad
+  drops was promoted outside the pad, with a store of every field on
+  each unwind edge that can reach it: 111 203 stores, a fifth of the
+  cleanup code. Past 32 such stores the slot stays in memory. A limit
+  of 24 loses half of the gain (the `String`s and `Vec`s that nine or
+  ten calls may unwind past: promoted, their drop on the normal path
+  folds); counting the edges into every cold block as well costs
+  realworld 0.5% instructions without `panic=unwind`, where nothing
+  changes now. synbench with `panic=unwind`: −5.7% for +0.6%
+  instructions;
+- drop glue copied wherever a value dies (−4.1%): larger than 45 it
+  stays a call outside loops (35 costs realworld 0.7% instructions, 25
+  costs synbench 3.5%);
+- copies of a recursive function that did not fold (−1.2%): the drop
+  glue or the deserializer of a recursive type, instantiated by several
+  crates, calls itself, so no two copies named the same target. The
+  object writer folds by partition refinement;
+- recursive drop glue taken to unwind (−1.0%): the pad of its call to
+  itself resumes. 82 728 → 75 666 invoking calls;
+- callees of 111 to 220 that large callers took because they allocate
+  (−0.5%);
+- every conditional branch of a function over 32 KB hopping over a `b`,
+  because its bit tests are out of reach (−0.1%).
+
+What did not pay: the inline copies of short `memcpy`s only in loops,
+or capped per function (realworld +1.5 to +2.3% instructions); less room
+for `#[inline]` callees, for the second copy of a callee, in rare blocks
+or for a dropped result (synbench or realworld +0.5 to +3.5%); a lower
+limit for drop glue in cleanup code (20: `__text` +4%, the local then
+escapes); leaving the copies of a slot that stays in memory whole (+3%);
+a caller that is large from 100 or 120 instructions on instead of 150
+(carnet −0.5%, synbench as a whole program +0.2 to +0.9% instructions).
+What is left is not cleanup code (LLVM's best build has 0.91 MB of it:
+7 615 820 with `panic=abort`; Forge about 0.45 MB) but the copies made
+outside it, spread over 25 000 callees of which the largest is 0.75% of
+the volume: per instruction, the mix is LLVM's.
+
 The libraries used to write their unoptimized modules (`FORGE_LTO_RAW=1`
 still does), and the executable optimized the whole program from scratch:
 1.25 s of CPU in the backend for synbench's merged module, 1.40 s for
