@@ -3984,6 +3984,46 @@ block7(v10: i64):
 }
 
 #[test]
+fn threading_lifts_cleanup_constants_before_the_entry_invoke() {
+    // A constant shared below a threaded cleanup must be available even
+    // when the entry call unwinds. Putting it just before `invoke` would
+    // make split_invoke_tails move it onto the normal edge only.
+    let src = r#"
+unwind
+decl @may_unwind() import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  call @may_unwind()
+  invoke block1, unwind block2
+block1:
+  return v0
+block2: cold
+  v1 = landingpad
+  v2 = iconst.i8 0
+  jump block3(v2)
+block3(v3: i8): cold
+  v4 = iconst.i64 1
+  switch v3, block6 [0: block4, 1: block5]
+block4: cold
+  v5 = iadd v0, v4
+  jump block7(v5)
+block5: cold
+  v6 = isub v0, v4
+  jump block7(v6)
+block6: cold
+  jump block7(v0)
+block7(v7: i64): cold
+  v8 = iadd v7, v4
+  return v8
+}
+"#;
+    let m = passes(src, &["jump_thread"]);
+    assert_not(&text(&m, "f"), "switch");
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert!(!forge_ir::unwind::has_invoke_tail(f));
+}
+
+#[test]
 fn single_store_slot_bytes_are_forwarded_past_memcmp() {
     // A searcher-like slot: the needle (offset 0) goes to memcmp, its
     // length (offset 8) is written once; the loop reloads the length.

@@ -1188,7 +1188,8 @@ fn icmp_by_range(f: &Function, b: Block, args: &[Value], x: Value, cc: IntCC, k:
 }
 
 /// Moves the `iconst`s of `b` that other blocks use to the end of the
-/// entry block. Threading a block gives its successor a copy of the
+/// entry block, before its invoking call so cleanup code can use them too.
+/// Threading a block gives its successor a copy of the
 /// constants used below it (the `1` of every later `iadd`); the successor,
 /// a `switch` on a param that is a constant on every edge (serde's field
 /// index, then the match on it), could then not be threaded itself.
@@ -1217,7 +1218,7 @@ fn lift_constants(f: &mut Function, b: Block, entry: Block) -> bool {
         return false;
     }
     f.blocks[b.index()].insts.retain(|i| !used.contains(i));
-    let at = f.blocks[entry.index()].insts.len() - 1;
+    let at = f.end_insert_pos(entry);
     for (k, i) in used.into_iter().enumerate() {
         f.blocks[entry.index()].insts.insert(at + k, i);
     }
