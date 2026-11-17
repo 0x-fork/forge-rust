@@ -35,12 +35,14 @@
 //! `FORGE_LINUX_ARCH=amd64 scripts/linux/test-e2e.sh` (a container).
 
 /// Calls to functions with this prefix are single instructions the backend
-/// emits in place of the call (System V argument and result registers, the
-/// clobbers of a call):
+/// emits in place of the call. CPUID/XGETBV use System V argument/result
+/// registers and call clobbers; SSE min/max use ordinary vector operands:
 ///
 /// * `__forge_x86_cpuid(leaf: i32, subleaf: i32) -> (i64, i64)`: `cpuid`;
 ///   the results are `eax | ebx << 32` and `ecx | edx << 32`.
 /// * `__forge_x86_xgetbv(xcr: i32) -> i64`: `xgetbv`, `eax | edx << 32`.
+/// * `__forge_x86_{min,max}{ps,ss,pd,sd}(v128, v128) -> v128`: native SSE
+///   semantics, including second-operand NaNs/zeros and scalar upper lanes.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
 pub mod abi;

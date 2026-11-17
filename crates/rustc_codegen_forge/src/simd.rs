@@ -1805,6 +1805,18 @@ fn codegen_x86_intrinsic_call<'tcx>(
         finish_dest(fx, d);
         return;
     }
+    if matches!(rest, "sse.min.ps" | "sse.max.ps" | "sse.min.ss" | "sse.max.ss"
+        | "sse2.min.pd" | "sse2.max.pd" | "sse2.min.sd" | "sse2.max.sd")
+    {
+        let vt = vec_ty(fx, ret.layout().ty).unwrap();
+        let (x, y) = (op(fx, 0), op(fx, 1));
+        let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+        let (_, instruction) = rest.split_once('.').unwrap();
+        let name = format!("__forge_x86_{}", instruction.replace('.', ""));
+        let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+        store_v(fx, ret, r, vt);
+        return;
+    }
     let (feature, base) = rest.split_once('.').unwrap_or((rest, ""));
     let base = base.trim_end_matches(".128").trim_end_matches(".256");
     if rest == "xgetbv" {

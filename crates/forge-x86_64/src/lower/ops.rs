@@ -1219,6 +1219,22 @@ impl<'a> Lower<'a> {
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some(op) = sse_minmax(&self.decls.func(id).name)
+        {
+            if args.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
+                || sig.params.len() != 2 || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE min/max intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            // Operand order matters for NaNs and signed zero. Scalar forms
+            // also retain the upper lanes of the first operand.
+            self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+            return Ok(());
+        }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
         let abi = classify(sig, &extra)?;
@@ -1420,5 +1436,54 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
         AMode::Slot { slot, off } => AMode::Slot { slot, off: off + d },
         AMode::OutArg { off } => AMode::OutArg { off: off + d },
         AMode::InArg { off } => AMode::InArg { off: off + d },
+    }
+}
+
+fn sse_minmax(name: &str) -> Option<SseOp> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "minps" => sse::MINPS,
+        "maxps" => sse::MAXPS,
+        "minss" => sse::MINSS,
+        "maxss" => sse::MAXSS,
+        "minpd" => sse::MINPD,
+        "maxpd" => sse::MAXPD,
+        "minsd" => sse::MINSD,
+        "maxsd" => sse::MAXSD,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_minmax_is_an_ordered_native_instruction() {
+        for (name, expected) in [
+            ("minps", sse::MINPS), ("maxps", sse::MAXPS),
+            ("minss", sse::MINSS), ("maxss", sse::MAXSS),
+            ("minpd", sse::MINPD), ("maxpd", sse::MAXPD),
+            ("minsd", sse::MINSD), ("maxsd", sse::MAXSD),
+        ] {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            assert_eq!(c.insts.iter().filter(|i| matches!(i,
+                MInst::VAlu { op, comm: false, .. } if *op == expected)).count(), 1);
+        }
     }
 }
