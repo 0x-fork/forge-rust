@@ -1217,7 +1217,10 @@ fn lift_constants(f: &mut Function, b: Block, entry: Block) -> bool {
         return false;
     }
     f.blocks[b.index()].insts.retain(|i| !used.contains(i));
-    let at = f.blocks[entry.index()].insts.len() - 1;
+    // Before the invoking call of an entry that ends in an `invoke`: what
+    // follows that call only runs on the normal edge, and the constants
+    // may be used on the unwind path.
+    let at = f.end_insert_pos(entry);
     for (k, i) in used.into_iter().enumerate() {
         f.blocks[entry.index()].insts.insert(at + k, i);
     }

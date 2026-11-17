@@ -1068,3 +1068,58 @@ block10: cold
         assert_eq!(t.matches("_Unwind_Resume").count(), 1, "{t}");
     }
 }
+
+#[test]
+fn a_constant_lifted_to_an_invoking_entry_is_there_on_the_unwind_path() {
+    // block5 (cleanup code) switches on a param that is a constant on both
+    // edges; its `1` is used past the join, so threading lifts it to the
+    // entry block. The entry ends in an invoking call whose pad leads to
+    // block5: the constant has to be placed before that call, not between
+    // the call and its `invoke` (where it would only exist on the normal
+    // edge; rustls' `ServerNamePayload::read`).
+    let src = format!(
+        r#"{PRELUDE}{THROWER}
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = call @thrower(v0)
+  invoke block1, catch block2
+block1:
+  v3 = call @thrower(v1)
+  invoke block3, catch block4
+block3:
+  v20 = iadd v2, v3
+  return v20
+block2: cold
+  v4 = landingpad
+  v5 = iconst.i8 0
+  jump block5(v5)
+block4: cold
+  v6 = landingpad
+  v7 = iconst.i8 1
+  jump block5(v7)
+block5(v9: i8): cold
+  v10 = iconst.i64 1
+  switch v9, block8 [0: block6, 1: block7]
+block6: cold
+  v11 = iadd v1, v10
+  call @sink(v11)
+  jump block8
+block7: cold
+  v12 = isub v1, v10
+  call @sink(v12)
+  jump block8
+block8: cold
+  call @sink(v10)
+  return v10
+}}
+"#
+    );
+    let orig = parse(&src);
+    let mut m = orig.clone();
+    let id = m.decls.func_by_name("f").unwrap();
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    assert!(run_pass("jump_thread", m.bodies[id.index()].as_mut().unwrap(), &cx));
+    check(&orig, &m, &[("f", vals(&[1, 40])), ("f", vals(&[0, 41])), ("f", vals(&[0, 40]))]);
+    assert!(!text(&m, "f").contains("switch"), "{}", text(&m, "f"));
+}
