@@ -6789,6 +6789,75 @@ block6:
     check_runs(src, &m, &[("scan", vec![Val::i64(p), Val::i64(4)]), ("scan", vec![Val::i64(p), Val::i64(0)])]);
 }
 
+/// `for x in &table { if x.key == key { .. x .. } }`: the iterator bumps
+/// its pointer before the element is looked at.
+const BUMPED_SCAN: &str = r#"
+data @tab local rodata align 8 = "\01\00\00\00\00\00\00\00\07\00\00\00\00\00\00\00\02\00\00\00\00\00\00\00\09\00\00\00\00\00\00\00\03\00\00\00\00\00\00\00\07\00\00\00\00\00\00\00"
+func @scan(i64) -> i64 export {
+block0(v0: i64):
+  v1 = symbol_addr @tab
+  v2 = iconst.i64 48
+  v3 = iadd v1, v2
+  v20 = iconst.i64 0
+  jump block1(v1, v20)
+block1(v4: i64, v5: i64):
+  v6 = icmp eq v4, v3
+  brif v6, block4, block2
+block2:
+  v7 = iconst.i64 16
+  v8 = iadd v4, v7
+  v9 = nonnull.i64 v4
+  v10 = load.i64 v9+8
+  v11 = icmp ne v10, v0
+  brif v11, block1(v8, v5), block3
+block3:
+  v12 = load.i64 v4
+  v13 = isub v9, v1
+  v14 = iadd v12, v13
+  v15 = iadd v5, v14
+  jump block1(v8, v15)
+block4:
+  return v5
+}
+"#;
+
+#[test]
+fn uses_after_a_pointer_increment_read_through_it() {
+    let runs = [("scan", vec![Val::i64(7)]), ("scan", vec![Val::i64(9)]), ("scan", vec![Val::i64(4)])];
+    let m = passes(BUMPED_SCAN, &["bump", "sink", "dce"]);
+    let t = text(&m, "scan");
+    check_runs(BUMPED_SCAN, &m, &runs);
+    // (Printed values are renumbered: the blocks are told apart by their
+    // place between the branches.)
+    let parts: Vec<&str> = t.split("brif").collect();
+    assert_eq!(parts.len(), 3, "{t}");
+    let (body, found) = (parts[1], parts[2]);
+    // The key is read from the new pointer; the old one ends at the
+    // increment, the only addition of the block.
+    assert_eq!(count(body, "iadd"), 1, "{t}");
+    assert_has(body, "-8\n");
+    assert_not(body, "nonnull");
+    // The element too; the address itself is only computed for the one
+    // that matches.
+    assert_has(found, "-16\n");
+    assert_eq!(count(found, "iadd"), 3, "{t}");
+    assert_not(&t, "nonnull");
+    assert_not(&t, "+8\n");
+    // And through the whole pipeline.
+    opt(BUMPED_SCAN, OptLevel::O3, &runs);
+}
+
+/// The address is needed in the block of the increment (it is stored on
+/// every turn): both pointers are live there whatever is done.
+#[test]
+fn a_pointer_needed_where_it_is_incremented_is_left_alone() {
+    let src = BUMPED_SCAN.replace("  v11 = icmp ne v10, v0\n", "  v16 = stack_addr ss0\n  store v9, v16\n  v11 = icmp ne v10, v0\n").replace("block0(v0: i64):", "  ss0 = slot 8 align 8\nblock0(v0: i64):");
+    assert_ne!(src, BUMPED_SCAN);
+    let before = text(&parse(&src), "scan");
+    let m = passes(&src, &["bump"]);
+    assert_eq!(text(&m, "scan"), before);
+}
+
 #[test]
 fn sink_keeps_values_used_on_both_paths() {
     let src = r#"
