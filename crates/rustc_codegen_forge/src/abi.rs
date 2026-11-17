@@ -116,6 +116,12 @@ fn ret_abi_params<'tcx>(tcx: TyCtxt<'tcx>, ret: &ArgAbi<'tcx, Ty<'tcx>>) -> (Opt
 pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Signature {
     match fn_abi.conv {
         CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C | CanonAbi::Custom => {}
+        // On the x86-64 SysV targets this explicit ABI is the default C
+        // ABI already implemented by Forge. Do not accept it on Windows,
+        // whose C ABI uses a different register/stack convention.
+        CanonAbi::X86(rustc_abi::X86Call::SysV64)
+            if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+                && !tcx.sess.target.is_like_windows => {}
         c => tcx.dcx().fatal(format!("rustc_codegen_forge: calling convention {c:?} is not supported")),
     }
     let (ret_ptr, returns) = ret_abi_params(tcx, &fn_abi.ret);
