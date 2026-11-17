@@ -985,11 +985,9 @@ pub struct RegAllocator {
 
     intervals: Vec<Interval>,
     fixed: Vec<Vec<Range>>,
-    fixed_cursor: Vec<u32>,
     /// Extra fixed ranges of the partially saved registers (calls), which
     /// only `Vector` intervals must respect.
     fixed_vec: Vec<Vec<Range>>,
-    fixed_vec_cursor: Vec<u32>,
     allocatable: PRegSet,
     used_callee: PRegSet,
 
@@ -1750,10 +1748,6 @@ impl RegAllocator {
         }
         self.active.clear();
         self.inactive.clear();
-        self.fixed_cursor.clear();
-        self.fixed_cursor.resize(PREG_LIMIT as usize, 0);
-        self.fixed_vec_cursor.clear();
-        self.fixed_vec_cursor.resize(PREG_LIMIT as usize, 0);
         while let Some(Reverse(k)) = self.unhandled.pop() {
             let id = k as u32;
             let pos = ((k >> 32) as u32) & !1;
@@ -1787,19 +1781,6 @@ impl RegAllocator {
                 self.stat_active += self.active.len() as u64;
                 self.stat_inactive += self.inactive.len() as u64;
             }
-            // Fixed ranges ending before `pos` can never matter again.
-            for &r in regs {
-                let fx = &self.fixed[r.index()];
-                let c = &mut self.fixed_cursor[r.index()];
-                while (*c as usize) < fx.len() && fx[*c as usize].to <= pos {
-                    *c += 1;
-                }
-                let fx = &self.fixed_vec[r.index()];
-                let c = &mut self.fixed_vec_cursor[r.index()];
-                while (*c as usize) < fx.len() && fx[*c as usize].to <= pos {
-                    *c += 1;
-                }
-            }
             if !self.try_alloc_free(id, regs, env) {
                 self.alloc_blocked(id, regs, env)?;
             }
@@ -1816,12 +1797,12 @@ impl RegAllocator {
     fn next_fixed(&self, r: PReg, cur: &Interval, start: u32) -> Option<u32> {
         // Sorted by start: a list that starts after `cur` ends misses it.
         let end = cur.end();
-        let fx = &self.fixed[r.index()][self.fixed_cursor[r.index()] as usize..];
+        let fx = &self.fixed[r.index()];
         let a = if fx.first().is_none_or(|x| x.from >= end) { None } else { next_intersection(fx, &cur.ranges, start) };
         if cur.class != RegClass::Vector {
             return a;
         }
-        let fv = &self.fixed_vec[r.index()][self.fixed_vec_cursor[r.index()] as usize..];
+        let fv = &self.fixed_vec[r.index()];
         let b = if fv.first().is_none_or(|x| x.from >= end) { None } else { next_intersection(fv, &cur.ranges, start) };
         match (a, b) {
             (Some(x), Some(y)) => Some(x.min(y)),
@@ -1831,6 +1812,7 @@ impl RegAllocator {
 
     fn try_alloc_free(&mut self, id: u32, regs: &[PReg], env: &RegEnv) -> bool {
         let mut free_until = [u32::MAX; PREG_LIMIT as usize];
+        let lazy = std::mem::take(&mut self.intervals[id as usize].lazy_until);
         let cur = &self.intervals[id as usize];
         let start = cur.start();
         let end = cur.end();
@@ -1841,13 +1823,44 @@ impl RegAllocator {
                 free_until[r] = free_until[r].min(p);
             }
         }
+        // Check fixed ranges on demand: a whole-interval candidate needs
+        // only its own register to be free. Most intervals find one.
+        let whole = |r: PReg| free_until[r.index()] >= end && self.next_fixed(r, cur, start).is_none();
+        if let Some(h) = self.hint_for(cur.vreg)
+            && regs.contains(&h)
+            && whole(h)
+        {
+            self.assign(id, h, env);
+            return true;
+        }
+        if let Some(h) = self.class_hint(cur.vreg)
+            && regs.contains(&h)
+            && whole(h)
+        {
+            self.assign(id, h, env);
+            return true;
+        }
+        let mut pick = None;
+        for &r in regs {
+            if whole(r) {
+                if !env.callee_saved.contains(r) || self.used_callee.contains(r) {
+                    pick = Some(r);
+                    break;
+                }
+                if pick.is_none() {
+                    pick = Some(r);
+                }
+            }
+        }
+        if let Some(r) = pick {
+            self.assign(id, r, env);
+            return true;
+        }
         for &r in regs {
             if let Some(p) = self.next_fixed(r, cur, start) {
                 free_until[r.index()] = free_until[r.index()].min(p);
             }
         }
-        let lazy = std::mem::take(&mut self.intervals[id as usize].lazy_until);
-        let cur = &self.intervals[id as usize];
         if lazy != 0 && !regs.iter().any(|r| free_until[r.index()] >= end.min(lazy)) {
             // No register is free through the loop: wait in the slot.
             if let Some(fu) = cur.next_reg_use(start)
@@ -1862,38 +1875,6 @@ impl RegAllocator {
                 }
                 return true;
             }
-        }
-        let cur = &self.intervals[id as usize];
-        // Whole-interval candidates.
-        if let Some(h) = self.hint_for(cur.vreg)
-            && regs.contains(&h)
-            && free_until[h.index()] >= end
-        {
-            self.assign(id, h, env);
-            return true;
-        }
-        if let Some(h) = self.class_hint(cur.vreg)
-            && regs.contains(&h)
-            && free_until[h.index()] >= end
-        {
-            self.assign(id, h, env);
-            return true;
-        }
-        let mut pick = None;
-        for &r in regs {
-            if free_until[r.index()] >= end {
-                if !env.callee_saved.contains(r) || self.used_callee.contains(r) {
-                    pick = Some(r);
-                    break;
-                }
-                if pick.is_none() {
-                    pick = Some(r);
-                }
-            }
-        }
-        if let Some(r) = pick {
-            self.assign(id, r, env);
-            return true;
         }
         // Partial: register free for the longest prefix.
         let mut best = regs[0];
