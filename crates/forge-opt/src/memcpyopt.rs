@@ -28,12 +28,21 @@
 //!   before they come back to the first access or leave the function.
 //!   (A copy out of a slot that nothing writes moves uninitialized bytes:
 //!   it is removed.)
+//! * **Narrow copies.** A copy out of a non-escaping slot moves only the
+//!   bytes that something in the function writes: the others are
+//!   uninitialized wherever the copy runs. An empty inline vector (a
+//!   length and `N` uninitialized elements), `None` in an `Option` of a
+//!   large type, an enum built in its small variant: a few stores into a
+//!   slot of hundreds of bytes, which is then moved whole, often twice. The
+//!   copy is split into its written ranges when they are few and leave
+//!   enough out; SROA then turns those into loads and stores, and the next
+//!   run builds the value in place.
 
 use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
-use crate::alias::{AliasInfo, Base, Loc, loc};
+use crate::alias::{AliasInfo, Base, Loc, decompose, loc};
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -45,6 +54,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = merge_slots(f);
     changed |= build_in_place(f);
     changed |= forward(f, cx, !changed);
+    changed |= narrow_copies(f);
     changed
 }
 
@@ -286,6 +296,106 @@ fn build_in_place(f: &mut Function) -> bool {
         }
         let pos = f.block_insts(b).iter().position(|&x| x == mc).unwrap();
         f.blocks[b.index()].insts.splice(pos..pos + 1, order);
+        changed = true;
+    }
+    changed
+}
+
+/// Bytes a copy out of a slot must leave behind before it is split into
+/// its written ranges, and the ranges it may be split into.
+const NARROW_MIN_SAVED: i64 = 32;
+const NARROW_PARTS: usize = 3;
+/// Written ranges no further apart than this are copied as one.
+const NARROW_GAP: i64 = 8;
+
+/// See the module docs ("narrow copies").
+fn narrow_copies(f: &mut Function) -> bool {
+    let (escaped, slots) = AliasInfo::slots(f);
+    let slot_of = |f: &Function, v: Value| {
+        let s = slots.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
+        (s.is_valid() && !escaped.contains(s.index())).then_some(s)
+    };
+    // Per slot, the byte ranges written anywhere in the function; `None`
+    // when a write has no constant place or size. (The address of a slot
+    // that does not escape is only used by this function's accesses.)
+    let mut written: Vec<Option<Vec<(i64, i64)>>> = vec![Some(Vec::new()); f.slots.len()];
+    let mut copies: Vec<(Block, Inst)> = Vec::new();
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let (addr, offset, size) = match *f.inst(i) {
+                InstData::Load { .. } | InstData::StackAddr { .. } => continue,
+                // An address computed from a slot's.
+                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } => continue,
+                InstData::Store { addr, offset, value, .. } => (addr, offset as i64, Some(f.value_type(value).bytes() as u64)),
+                InstData::MemOp { kind, args: [d, src, n] } => {
+                    let len = const_len(f, n);
+                    if kind == MemOpKind::Copy && len.is_some() && slot_of(f, src).is_some() {
+                        copies.push((b, i));
+                    }
+                    (d, 0, len)
+                }
+                // Atomic accesses and whatever else takes the address.
+                _ => {
+                    f.for_each_arg(i, |v| {
+                        if let Some(s) = slot_of(f, v) {
+                            written[s.index()] = None;
+                        }
+                    });
+                    continue;
+                }
+            };
+            let Some(s) = slot_of(f, addr) else { continue };
+            match (decompose(f, addr, offset), size) {
+                ((Base::Slot(x), off), Some(n)) if x == s => {
+                    if let Some(w) = &mut written[s.index()] {
+                        w.push((off, off + n as i64));
+                    }
+                }
+                _ => written[s.index()] = None,
+            }
+        }
+    }
+    let mut changed = false;
+    for (b, mc) in copies {
+        let InstData::MemOp { args: [d, src, n], .. } = *f.inst(mc) else { continue };
+        let len = const_len(f, n).unwrap() as i64;
+        let Some(s) = slot_of(f, src) else { continue };
+        let (Base::Slot(x), k) = decompose(f, src, 0) else { continue };
+        let Some(w) = &written[s.index()] else { continue };
+        if x != s {
+            continue;
+        }
+        // The written bytes of the copied range, from its start.
+        let mut parts: Vec<(i64, i64)> = w.iter().map(|&(a, e)| (a.max(k) - k, e.min(k + len) - k)).filter(|&(a, e)| a < e).collect();
+        parts.sort_unstable();
+        let mut merged: SmallVec<[(i64, i64); 4]> = SmallVec::new();
+        for (a, e) in parts {
+            match merged.last_mut() {
+                Some(l) if a <= l.1 + NARROW_GAP => l.1 = l.1.max(e),
+                _ => merged.push((a, e)),
+            }
+        }
+        let kept: i64 = merged.iter().map(|&(a, e)| e - a).sum();
+        if merged.len() > NARROW_PARTS || len - kept < NARROW_MIN_SAVED {
+            continue;
+        }
+        let mut new: Vec<Inst> = Vec::new();
+        for &(a, e) in &merged {
+            let (dp, sp) = if a == 0 {
+                (d, src)
+            } else {
+                let (ci, c) = make_const(f, Type::I64, a as u128).unwrap();
+                let (di, dv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, Type::I64);
+                let (si, sv) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, c] }, Type::I64);
+                new.extend([ci, di, si]);
+                (dv, sv)
+            };
+            let (li, lv) = make_const(f, Type::I64, (e - a) as u128).unwrap();
+            new.push(li);
+            new.push(f.make_inst(InstData::MemOp { kind: MemOpKind::Copy, args: [dp, sp, lv] }, &[]));
+        }
+        let pos = f.block_insts(b).iter().position(|&x| x == mc).unwrap();
+        f.blocks[b.index()].insts.splice(pos..pos + 1, new);
         changed = true;
     }
     changed

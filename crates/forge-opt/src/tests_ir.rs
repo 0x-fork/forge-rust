@@ -8895,3 +8895,104 @@ block5:
     }
 }
 
+#[test]
+fn copies_out_of_a_slot_leave_its_unwritten_bytes() {
+    // An entry of an arena built around an empty inline vector: a tag and a
+    // length in a slot of 368 bytes, moved into the wrapper that adds a
+    // generation, on two paths, and from there into the arena. Only the
+    // written ranges are copied; SROA and the next run then store the four
+    // values where they go.
+    let src = r#"
+func @insert(i64, i64, i64) local {
+  ss0 = slot 368 align 8
+  ss1 = slot 376 align 8
+  ss2 = slot 376 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store v1, v3
+  store v2, v3+344
+  store v1, v3+352
+  v4 = iconst.i64 368
+  v5 = iconst.i64 376
+  brif v2, block1, block2
+block1:
+  v6 = stack_addr ss1
+  memcpy v6, v3, v4
+  store v2, v6+368
+  memcpy v0, v6, v5
+  return
+block2:
+  v7 = stack_addr ss2
+  memcpy v7, v3, v4
+  v8 = iconst.i64 1
+  store v8, v7+368
+  memcpy v0, v7, v5
+  return
+}
+func @filled(i64, i64, i64) local {
+  ss0 = slot 368 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = iconst.i64 368
+  v5 = iconst.i8 0
+  memset v3, v5, v4
+  store v1, v3
+  brif v2, block1, block2
+block1:
+  memcpy v0, v3, v4
+  return
+block2:
+  store v2, v3+8
+  memcpy v0, v3, v4
+  return
+}
+func @run(i64, i64, i64) -> i64 export {
+  ss0 = slot 376 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = iconst.i64 5
+  store v4, v3+8
+  store v4, v3+368
+  brif v0, block1, block2
+block1:
+  call @insert(v3, v1, v2)
+  jump block3
+block2:
+  call @filled(v3, v1, v2)
+  jump block3
+block3:
+  v5 = load.i64 v3
+  v6 = load.i64 v3+344
+  v7 = load.i64 v3+352
+  v8 = load.i64 v3+368
+  v9 = iadd v5, v6
+  v10 = iconst.i64 100
+  v11 = imul v9, v10
+  v12 = iadd v11, v7
+  v13 = imul v12, v10
+  v14 = iadd v13, v8
+  return v14
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "insert");
+    // The two copies out of ss0 are each a copy of 8 and one of 16 bytes.
+    assert_not(&t, "memcpy v6, v3, v4");
+    assert_not(&t, "memcpy v7, v3, v4");
+    assert_eq!(count(&t, "memcpy"), 6, "{t}");
+    // A slot that is written everywhere keeps its copies whole.
+    assert_eq!(count(&text(&m, "filled"), "memcpy v0, v3, v4"), 2);
+    let all = ["memcpyopt", "sroa", "instcombine", "cse", "memcpyopt", "dse", "dce"];
+    let m2 = passes(src, &all);
+    let t = text(&m2, "insert");
+    assert_not(&t, "memcpy");
+    assert_not(&t, "stack_addr");
+    assert_has(&t, "store notrap v2, v0+344");
+    for m in [&m, &m2] {
+        for c in [0, 1] {
+            for x in [0, 3] {
+                check_runs(src, m, &[("run", vec![Val::i64(c), Val::i64(9), Val::i64(x)])]);
+            }
+        }
+    }
+}
