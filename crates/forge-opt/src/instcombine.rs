@@ -1958,6 +1958,19 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     if a == b {
         return Act::Replace(a);
     }
+    // `x != y ? x < y : false` is `x < y`: the arm taken when the operands
+    // are equal is what the other arm's compare of them gives then (the
+    // last step of `a.cmp(b) == Less` on a key of several fields).
+    if let Some(InstData::Icmp { cc: ec @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) = c.def(cond) {
+        let (on_eq, other) = if ec == IntCC::Eq { (a, b) } else { (b, a) };
+        if let (Some(k), Some(InstData::Icmp { cc, args: [p, q] })) = (c.ic(on_eq), c.def(other)) {
+            let (x, y, p, q) = (c.f.resolve(x), c.f.resolve(y), c.f.resolve(p), c.f.resolve(q));
+            let when_equal = matches!(cc, IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge);
+            if ((x, y) == (p, q) || (x, y) == (q, p)) && k == when_equal as u128 {
+                return Act::Replace(other);
+            }
+        }
+    }
     match c.def(cond) {
         Some(InstData::Icmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) if c.ic(y) == Some(0) => {
             let (p, q) = if cc == IntCC::Ne { (a, b) } else { (b, a) };

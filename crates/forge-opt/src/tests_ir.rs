@@ -9747,3 +9747,42 @@ block0(v0: i64):
     }
     assert_eq!(rotated, 24, "every shape is rotated");
 }
+
+/// `(a, b).cmp(&(c, d)) == Less` ends in `b != d ? b < d : false`, which is
+/// `b < d`; with `true` for equal operands it is the compare that holds
+/// then. A constant the compare does not give for equal operands stays.
+#[test]
+fn select_between_a_compare_and_its_value_for_equal_operands_is_the_compare() {
+    let src = |eq: &str, cc: &str, k: u8, swap: bool| {
+        let (t, e) = if (eq == "ne") != swap { ("v3", "v4") } else { ("v4", "v3") };
+        let eq = if swap { if eq == "ne" { "eq" } else { "ne" } } else { eq };
+        format!(
+            r#"
+func @f(i64, i64) -> i8 export {{
+block0(v0: i64, v1: i64):
+  v2 = icmp {eq} v1, v0
+  v3 = icmp {cc} v0, v1
+  v4 = iconst.i8 {k}
+  v5 = select v2, {t}, {e}
+  return v5
+}}
+"#
+        )
+    };
+    let runs: Vec<(&str, Vec<Val>)> =
+        [(1, 2), (2, 1), (5, 5), (-1, 0), (0, -1), (-3, -3)].iter().map(|&(a, b)| ("f", vec![Val::i64(a), Val::i64(b)])).collect();
+    for cc in ["eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge"] {
+        for k in [0, 1] {
+            for swap in [false, true] {
+                let s = src("ne", cc, k, swap);
+                let m = passes(&s, &["instcombine", "dce"]);
+                check_runs(&s, &m, &runs);
+                let folds = (k == 1) == matches!(cc, "eq" | "ule" | "uge" | "sle" | "sge");
+                assert_eq!(count(&text(&m, "f"), "select") == 0, folds, "{cc} {k} {swap}\n{}", text(&m, "f"));
+                for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+                    opt(&s, level, &runs);
+                }
+            }
+        }
+    }
+}
