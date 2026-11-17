@@ -129,6 +129,7 @@ block2: cold
 "#;
     let cpp = r#"
 #include <cstdio>
+#include <cassert>
 #include <cstdint>
 #include <stdexcept>
 #include <unwind.h>
@@ -138,7 +139,12 @@ extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint
 }
 extern "C" int64_t cleanup(int64_t);
 extern "C" int64_t catcher(int64_t);
-extern "C" void note(int64_t v) { std::printf("note %lld\n", (long long)v); }
+extern "C" void note(int64_t v) {
+  // Bound cleanup activity so a repeated unwind cannot hang the test.
+  static int calls = 0;
+  assert(++calls <= 3);
+  std::printf("note %lld\n", (long long)v);
+}
 extern "C" int64_t thrower(int64_t a) {
   if (a == 13) throw std::runtime_error("boom");
   return a * 2;
@@ -155,8 +161,12 @@ int main() {
   return 0;
 }
 "#;
-    let out = common::run_cpp("landingpad", ir, cpp);
-    assert_eq!(out, "115\nnote 113\nnote 1013\n-1\nnote 113\ncaught boom\n118\n");
+    let want = "115\nnote 113\nnote 1013\n-1\nnote 113\ncaught boom\n118\n";
+    assert_eq!(common::run_cpp("landingpad", ir, cpp), want);
+    // Exercise scheduling across invokes without also inlining a cleanup
+    // into a catch handler (a separate inlining transform).
+    let noinline = ir.replace("-> i64 export {", "-> i64 export noinline {");
+    assert_eq!(common::run_lang("landingpad2", &noinline, cpp, forge::OptLevel::O2, "cpp"), want, "O2");
 }
 
 /// With unwinding, a function that never returns may still unwind into its

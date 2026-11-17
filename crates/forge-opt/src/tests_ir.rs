@@ -4087,6 +4087,57 @@ block0(v0: i64):
 }
 
 #[test]
+fn fsched_keeps_cleanup_values_before_the_invoking_call() {
+    let src = r#"
+unwind
+decl @may_unwind(i64) import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iadd v0, v1
+  call @may_unwind(v0)
+  invoke block1, unwind block2
+block1:
+  return v2
+block2: cold
+  v3 = landingpad
+  return v2
+}
+"#;
+    let m = passes(src, &["fsched"]);
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert!(!forge_ir::unwind::has_invoke_tail(f));
+}
+
+#[test]
+fn fsched_pressure_does_not_schedule_the_invoke_before_cleanup_values() {
+    let src = r#"
+unwind
+decl @may_unwind(f64, f64, f64, f64, f64, f64) import
+func @f(i64, f64) -> i64 export {
+block0(v0: i64, v1: f64):
+  v2 = iadd v0, v0
+  v3 = fdiv v1, v1
+  v4 = fdiv v1, v1
+  v5 = fdiv v1, v1
+  v6 = fdiv v1, v1
+  v7 = fdiv v1, v1
+  v8 = fdiv v1, v1
+  call @may_unwind(v3, v4, v5, v6, v7, v8)
+  invoke block1, unwind block2
+block1:
+  return v2
+block2: cold
+  v9 = landingpad
+  return v2
+}
+"#;
+    let m = passes(src, &["fsched"]);
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert!(!forge_ir::unwind::has_invoke_tail(f));
+}
+
+#[test]
 fn fsched_moves_division_chains_first_and_keeps_results() {
     // Two independent dt / (d * sqrt(d)) chains with stores between: the
     // second chain moves up, memory order and results stay.
