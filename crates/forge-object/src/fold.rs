@@ -21,11 +21,14 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// encoding and LSDA are identical (rustc's functions are `unnamed_addr`:
 /// LLVM's MergeFunctions does the same); anonymous read-only allocations
 /// when their bytes, alignment and relocations are. Relocation targets are
-/// compared after folding, to a fixed point: two vtables of identical
-/// functions fold, then the functions that only differ by the vtable.
+/// compared as what they fold to: two vtables of identical functions
+/// fold, and the functions that only differ by the vtable; so do two
+/// copies of a function that calls itself (the drop glue of a recursive
+/// type, a recursive visitor, instantiated by several crates), each of
+/// which names another target.
 pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], enabled: bool) -> (Vec<u32>, Vec<u32>) {
-    let mut fcanon: Vec<u32> = (0..funcs.len() as u32).collect();
-    let mut dcanon: Vec<u32> = (0..decls.datas.len() as u32).collect();
+    let fcanon: Vec<u32> = (0..funcs.len() as u32).collect();
+    let dcanon: Vec<u32> = (0..decls.datas.len() as u32).collect();
     if !enabled || std::env::var_os("FORGE_NO_ICF").is_some() {
         return (fcanon, dcanon);
     }
@@ -36,16 +39,129 @@ pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunc
     // A weak definition may be replaced by another object's at link time.
     let f_ok: Vec<bool> =
         funcs.iter().map(|(id, cf)| decls.func(*id).linkage != Linkage::Weak && !cf.code.is_empty()).collect();
-    let d_ok: Vec<bool> = decls
-        .datas
-        .iter()
-        .map(|d| {
-            d.linkage == Linkage::Local
-                && d.kind == DataKind::ReadOnly
-                && !d.bytes.is_empty()
-                && d.name.starts_with(ANON_DATA_PREFIX)
-        })
-        .collect();
+    let d_ok: Vec<bool> = decls.datas.iter().map(is_anon_const).collect();
+    refine(decls, funcs, &slot, &f_ok, &d_ok).unwrap_or_else(|| fixed_point(decls, funcs, &slot, &f_ok, &d_ok))
+}
+
+/// Folding by partition refinement: the functions (and constants) that
+/// are the same but for what their relocations name start in one class,
+/// and a class is split while two of its members name, at the same
+/// place, targets of different classes. What is left in a class when
+/// nothing splits is the same code once every class is one symbol,
+/// whatever cycles the references make. `None` when that takes more
+/// rounds than a chain of references in real code is long.
+fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32], f_ok: &[bool], d_ok: &[bool]) -> Option<(Vec<u32>, Vec<u32>)> {
+    const MAX_ROUNDS: usize = 64;
+    let (nf, nd) = (funcs.len(), decls.datas.len());
+    // Classes are named by their first member: functions then constants.
+    let mut class: Vec<u32> = (0..(nf + nd) as u32).collect();
+    // The relocations with the targets that may fold left out (they are
+    // compared by class below).
+    {
+        let blank_f = RelocTarget::Func(FuncId::new(0));
+        let blank_d = RelocTarget::Data(DataId::new(0));
+        let mut seen: FxHashMap<(&[u8], Vec<forge_codegen::Reloc>, UnwindInfo, &[u8], u32), u32> =
+            FxHashMap::with_capacity_and_hasher(nf, Default::default());
+        for (k, (_, cf)) in funcs.iter().enumerate() {
+            if !f_ok[k] {
+                continue;
+            }
+            let relocs = cf
+                .relocs
+                .iter()
+                .map(|r| {
+                    let mut r = *r;
+                    r.target = match r.target {
+                        RelocTarget::Func(f) if slot[f.index()] != u32::MAX => blank_f,
+                        RelocTarget::Data(_) => blank_d,
+                        t => t,
+                    };
+                    r
+                })
+                .collect();
+            class[k] = *seen.entry((&cf.code[..], relocs, cf.unwind, &cf.lsda[..], cf.align)).or_insert(k as u32);
+        }
+        let blank_f = IrSymbol::Func(FuncId::new(0));
+        let blank_d = IrSymbol::Data(DataId::new(0));
+        let mut seen: FxHashMap<(&[u8], Vec<forge_ir::DataReloc>, u32), u32> = FxHashMap::default();
+        for (i, d) in decls.datas.iter().enumerate() {
+            if !d_ok[i] {
+                continue;
+            }
+            let relocs = d
+                .relocs
+                .iter()
+                .map(|r| {
+                    let mut r = *r;
+                    r.target = match r.target {
+                        IrSymbol::Func(f) if slot[f.index()] != u32::MAX => blank_f,
+                        IrSymbol::Data(_) => blank_d,
+                        t => t,
+                    };
+                    r
+                })
+                .collect();
+            class[nf + i] = *seen.entry((&d.bytes[..], relocs, d.align)).or_insert((nf + i) as u32);
+        }
+    }
+    let count = |class: &[u32]| class.iter().enumerate().filter(|&(n, &c)| c == n as u32).count();
+    let mut classes = count(&class);
+    if classes == nf + nd {
+        return Some(((0..nf as u32).collect(), (0..nd as u32).collect()));
+    }
+    let mut next = class.clone();
+    let mut sig: Vec<u32> = Vec::new();
+    for _ in 0..MAX_ROUNDS {
+        let mut seen: FxHashMap<Vec<u32>, u32> = FxHashMap::default();
+        for n in 0..nf + nd {
+            // Alone in its class from the start: nothing to split.
+            if class[n] == n as u32 && (if n < nf { !f_ok[n] } else { !d_ok[n - nf] }) {
+                continue;
+            }
+            sig.clear();
+            sig.push(class[n]);
+            if n < nf {
+                for r in &funcs[n].1.relocs {
+                    match r.target {
+                        RelocTarget::Func(f) if slot[f.index()] != u32::MAX => sig.push(class[slot[f.index()] as usize]),
+                        RelocTarget::Data(d) => sig.push(class[nf + d.index()]),
+                        _ => {}
+                    }
+                }
+            } else {
+                for r in &decls.datas[n - nf].relocs {
+                    match r.target {
+                        IrSymbol::Func(f) if slot[f.index()] != u32::MAX => sig.push(class[slot[f.index()] as usize]),
+                        IrSymbol::Data(d) => sig.push(class[nf + d.index()]),
+                        _ => {}
+                    }
+                }
+            }
+            next[n] = match seen.get(&sig) {
+                Some(&c) => c,
+                None => {
+                    seen.insert(sig.clone(), n as u32);
+                    n as u32
+                }
+            };
+        }
+        let now = count(&next);
+        class.copy_from_slice(&next);
+        if now == classes {
+            let dcanon = class[nf..].iter().map(|&c| c - nf as u32).collect();
+            class.truncate(nf);
+            return Some((class, dcanon));
+        }
+        classes = now;
+    }
+    None
+}
+
+/// Folding to a fixed point from below: what is identical folds, then
+/// what became identical. It misses the cycles.
+fn fixed_point(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32], f_ok: &[bool], d_ok: &[bool]) -> (Vec<u32>, Vec<u32>) {
+    let mut fcanon: Vec<u32> = (0..funcs.len() as u32).collect();
+    let mut dcanon: Vec<u32> = (0..decls.datas.len() as u32).collect();
     for _ in 0..8 {
         let mut changed = false;
         {
@@ -221,4 +337,59 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
     (0..decls.datas.len())
         .map(|i| if dcanon[i] == i as u32 { key(decls, dcanon, &mut state, i, 0) } else { None })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_codegen::{Reloc, RelocKind};
+
+    /// `bl target; ret` after `nops` nops.
+    fn calls(d: &ModuleDecls, name: &str, target: &str, nops: usize) -> (FuncId, CompiledFunction) {
+        let words = std::iter::repeat_n(0xD503_201Fu32, nops).chain([0x9400_0000, 0xD65F_03C0]);
+        let cf = CompiledFunction {
+            lines: Vec::new(),
+            code: words.flat_map(|w| w.to_le_bytes()).collect(),
+            relocs: vec![Reloc { offset: 4 * nops as u32, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(d.func_by_name(target).unwrap()), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: nops as u32 + 2,
+            lsda: Vec::new(),
+        };
+        (d.func_by_name(name).unwrap(), cf)
+    }
+
+    #[test]
+    fn copies_of_recursive_functions_fold() {
+        let names = ["a", "b", "p1", "q1", "p2", "q2", "c", "e", "x", "y", "z"];
+        let ir: String =
+            names.iter().map(|n| format!("func @{n}() local {{\nblock0:\n  return\n}}\n")).chain(["decl @ext() import\n".to_string()]).collect();
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        let d = &m.decls;
+        let funcs = vec![
+            // Two copies of a function that calls itself.
+            calls(d, "a", "a", 0),
+            calls(d, "b", "b", 0),
+            // Two copies of a pair that call each other.
+            calls(d, "p1", "q1", 1),
+            calls(d, "q1", "p1", 2),
+            calls(d, "p2", "q2", 1),
+            calls(d, "q2", "p2", 2),
+            // The code of `a`, calling something else.
+            calls(d, "c", "ext", 0),
+            calls(d, "e", "p1", 0),
+            // A chain: `x` and `y` have the same code, and `y` calls what
+            // `x` calls only once `z` is told apart from `a`.
+            calls(d, "x", "a", 3),
+            calls(d, "y", "z", 3),
+            calls(d, "z", "ext", 0),
+        ];
+        let (fcanon, _) = fold_identical(d, &funcs, true);
+        //                 a  b  p1 q1 p2 q2 c  e  x  y  z
+        assert_eq!(fcanon, [0, 0, 2, 3, 2, 3, 6, 7, 8, 9, 6]);
+        // The fixed point from below folds none of the cycles.
+        let slot: Vec<u32> = (0..d.funcs.len()).map(|i| funcs.iter().position(|f| f.0.index() == i).map_or(u32::MAX, |k| k as u32)).collect();
+        let (fcanon, _) = fixed_point(d, &funcs, &slot, &vec![true; funcs.len()], &[]);
+        assert_eq!(fcanon, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 6]);
+    }
 }
