@@ -309,6 +309,29 @@ impl<'a> Lower<'a> {
         Some((r, sh, k as u8))
     }
 
+    /// A rotation by a constant that can be folded into the second operand
+    /// of a logical instruction on `ty` (`eor x12, x10, x12, ror #47`: the
+    /// `v1 = v1.rotate_left(13) ^ v0` of a SipHash round; not of an
+    /// addition, which has no such form): the register and the amount of
+    /// the rotation to the right.
+    pub(super) fn rotated_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<(Reg, u8)> {
+        let bits = ty.bits();
+        if bits != 32 && bits != 64 {
+            return None;
+        }
+        let d = self.fusable(v, user)?;
+        let InstData::Binary { op: op @ (BinaryOp::Rotl | BinaryOp::Rotr), args } = *self.f.inst(d) else { return None };
+        let k = (self.iconst(args[1])? & (bits as u64 - 1)) as u32;
+        let k = if op == BinaryOp::Rotl { (bits - k) % bits } else { k };
+        if k == 0 {
+            return None;
+        }
+        self.fuse(d);
+        self.consume(args[1]);
+        let r = self.reg(args[0]);
+        Some((r, k as u8))
+    }
+
     /// Address mode for an access of `size` bytes at `addr + offset`.
     pub(super) fn amode(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> AMode {
         let addr = self.f.resolve(addr);
@@ -1078,6 +1101,13 @@ impl<'a> Lower<'a> {
             if let Some((rm, shift, amt)) = self.shifted_operand(y, inst, ty) {
                 let rn = self.reg(x);
                 self.emit(MInst::AluRRRShift { op: aop, sz, rd, rn, rm, shift, amt });
+                return;
+            }
+        }
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some((rm, amt)) = self.rotated_operand(y, inst, ty) {
+                let rn = self.reg(x);
+                self.emit(MInst::AluRRRShift { op: aop, sz, rd, rn, rm, shift: ShiftOp::Ror, amt });
                 return;
             }
         }

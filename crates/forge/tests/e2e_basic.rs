@@ -245,6 +245,71 @@ int main() {
     }
 }
 
+/// A SipHash round: `v1 = v1.rotate_left(13) ^ v0` is one `eor` with a
+/// rotated operand; a rotation whose result is added, or kept, is not.
+#[test]
+fn a_rotation_folds_into_a_logical_operand() {
+    require_cc!();
+    let ir = r#"
+func @round(i64, i64, i32, i32) -> i64 export {
+block0(v0: i64, v1: i64, v2: i32, v3: i32):
+  v4 = iconst.i64 13
+  v5 = iconst.i64 32
+  v6 = iadd v0, v1
+  v7 = rotl v1, v4
+  v8 = bxor v7, v6
+  v9 = rotl v6, v5
+  v10 = iadd v9, v8
+  v11 = iconst.i32 7
+  v12 = rotr v2, v11
+  v13 = bor v3, v12
+  v14 = iconst.i32 21
+  v15 = rotl v3, v14
+  v16 = band v15, v13
+  v17 = uext.i64 v16
+  v18 = bxor v10, v17
+  return v18
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint64_t round(uint64_t, uint64_t, uint32_t, uint32_t);
+static uint64_t rl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+static uint32_t rl32(uint32_t x, int k) { return (x << k) | (x >> (32 - k)); }
+static uint64_t ref(uint64_t a, uint64_t b, uint32_t c, uint32_t d) {
+  uint64_t s = a + b;
+  uint64_t x = rl(b, 13) ^ s;
+  uint64_t y = rl(s, 32) + x;
+  uint32_t o = d | rl32(c, 32 - 7);
+  uint32_t n = rl32(d, 21) & o;
+  return y ^ n;
+}
+int main() {
+  uint64_t xs[4] = {0, 1, 0x0123456789abcdefULL, 0xffffffff80000001ULL};
+  uint32_t ys[3] = {0, 0x80000001u, 0xdeadbeefu};
+  int ok = 1;
+  for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 3; k++) for (int l = 0; l < 3; l++)
+    ok &= round(xs[i], xs[j], ys[k], ys[l]) == ref(xs[i], xs[j], ys[k], ys[l]);
+  printf("%d %llx\n", ok, (unsigned long long)round(xs[2], xs[3], ys[2], ys[1]));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2, forge::OptLevel::O3] {
+        let out = common::run_opt("round", ir, c, opt);
+        assert!(out.starts_with("1 "), "{opt:?}: {out}");
+    }
+    let obj = common::tmpdir().join(format!("round-dis-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    if !dis.is_empty() && cfg!(target_arch = "aarch64") && std::env::var_os("FORGE_TEST_TRIPLE").is_none() {
+        // Three rotations are operands (`ror #51`, `ror #7`, `ror #11`); the
+        // one that is added stays an instruction.
+        assert_eq!(dis.matches("ror #").count(), 3, "rotated operands:\n{dis}");
+        assert_eq!(dis.matches("\tror\t").count(), 1, "the added rotation:\n{dis}");
+    }
+}
+
 /// Adjacent 32-bit loads and stores off one base become `ldp w`/`stp w`.
 #[test]
 fn adjacent_32_bit_accesses_are_paired() {
