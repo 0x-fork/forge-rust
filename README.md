@@ -6,7 +6,7 @@ small: ~42k lines for the IR, optimizer, AArch64 code generator, Mach-O
 writer and the rustc plugin. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Forge targets Apple Arm64 (macOS, iOS, tvOS, visionOS and watchOS),
-as well as Linux on Arm64 and x86-64. The IR, optimizer, register allocator
+Android Arm64, and Linux on Arm64 and x86-64. The IR, optimizer, register allocator
 and rustc frontend are target-independent; a new target is a new
 `forge-<isa>` crate implementing `TargetIsa` (+ an object format in
 `forge-object` if needed).
@@ -69,6 +69,24 @@ With all eight targets installed, `tests/apple-arm64/check.sh` checks the
 object headers, atomics and C linkage against each SDK. It takes the release
 plugin and CLI from `FORGE_BIN_DIR` (default `target/release`). The check
 only compiles and links.
+
+### Cross-compile for Android Arm64
+
+Install the Android NDK on the build host and set `ANDROID_NDK_BIN` to the
+NDK's `toolchains/llvm/prebuilt/<host-tag>/bin` directory.
+
+```sh
+rustup target add --toolchain nightly aarch64-linux-android
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_BIN/aarch64-linux-android29-clang"
+forge build --release --target aarch64-linux-android
+```
+
+Use API level 29 or later for the linker and the app's `minSdkVersion`.
+Forge emits native [ELF thread-local storage](https://android.googlesource.com/platform/bionic/+/HEAD/android-changes-for-ndk-developers.md#elf-tls-available-for-api-level-29).
+Cargo writes a `cdylib` crate's `.so` to
+`target/aarch64-linux-android/release/`. Package it as an `arm64-v8a`
+library in the Android app. To verify the backend and native TLS relocations
+against the NDK, run `tests/android-arm64/check.sh`.
 
 ## `forge`: cargo, faster, with a shared build store
 

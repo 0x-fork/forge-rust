@@ -53,6 +53,7 @@ pub const HOST_TARGET: &str = "aarch64-apple-darwin";
 /// Rust target names accepted by both the front-end and the per-crate wrapper.
 pub const FORGE_TARGETS: &[&str] = &[
     HOST_TARGET, "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
+    "aarch64-linux-android",
     "aarch64-apple-ios", "aarch64-apple-ios-sim",
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
@@ -1384,6 +1385,10 @@ mod tests {
         assert!(!forge(&base.replace("--crate-type lib", "--crate-type proc-macro")));
         assert!(forge(&format!("{base} --target x86_64-unknown-linux-gnu")));
         assert!(forge(&format!("{base} --target aarch64-unknown-linux-gnu")));
+        let cross = Ctx { cross: true, ..unwinding };
+        let android = format!("{base} --target aarch64-linux-android");
+        assert!(Invocation::parse(&args(&android)).unwrap().uses_forge(&cross));
+        assert!(!Invocation::parse(&args(&base)).unwrap().uses_forge(&cross));
         assert!(!forge(&format!("{base} --target wasm32-wasip1")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
         assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
