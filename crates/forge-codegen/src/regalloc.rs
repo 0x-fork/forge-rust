@@ -494,7 +494,9 @@ fn hoist_partial_reloads(
                         let pb = &f.blocks[p as usize];
                         let term = pb.inst_end - 1;
                         let ops = f.insts[term as usize].op_start as usize;
-                        let free = (ops..ops + f.insts[term as usize].op_len as usize).all(|k| allocs[k] != q);
+                        // (The reload goes before the predecessor's jump,
+                        // which neither reads nor clobbers the register.)
+                        let free = f.insts[term as usize].clobber == NO_CLOBBER && (ops..ops + f.insts[term as usize].op_len as usize).all(|k| allocs[k] != q);
                         let own_code = pb.inst_end - pb.inst_start > 1 || ranges[p as usize].0 != ranges[p as usize].1;
                         pb.succ_len == 1 && free && (own_code || p as usize + 1 == h || ((p as usize) < h && around))
                     };
