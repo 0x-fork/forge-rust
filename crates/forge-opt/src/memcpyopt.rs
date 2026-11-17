@@ -186,8 +186,12 @@ fn build_in_place(f: &mut Function) -> bool {
                         bad.insert(s.index());
                     }
                 }
-                InstData::Store { addr, .. } => {
-                    let _ = slot_of(f, addr);
+                InstData::Store { flags, addr, .. } => {
+                    // The access itself is observable: changing its address
+                    // or moving it past another volatile access is invalid.
+                    if flags.contains(MemFlags::VOLATILE) && let Some(s) = slot_of(f, addr) {
+                        bad.insert(s.index());
+                    }
                 }
                 InstData::MemOp { kind, args: [d, s, n] } => {
                     if let Some(sd) = slot_of(f, d) {
