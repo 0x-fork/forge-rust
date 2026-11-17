@@ -605,9 +605,9 @@ version every other update), gives counts that repeat to 0.1% (0.3% for
 
 | driver scenario | best | before | now | now / best |
 |---|---:|---:|---:|---:|
-| sync path (`syncx`) | 79.75 G | 88.56 G | 85.60 G | 1.073× (was 1.110×) |
-| open a 5,000-block page (its setup included) | 4.54 G | 5.11 G | 4.81 G | 1.06× (was 1.12×) |
-| designs (open, 1,000 remote updates, local edits) | 54.99 G | 58.04 G | 55.61 G | 1.011× (was 1.055×) |
+| sync path (`syncx`) | 79.71 G | 88.56 G | 85.45 G | 1.072× (was 1.110×) |
+| open a 5,000-block page (its setup included) | 4.56 G | 5.11 G | 4.81 G | 1.056× (was 1.12×) |
+| designs (open, 1,000 remote updates, local edits) | 54.98 G | 58.04 G | 55.42 G | 1.008× (was 1.055×) |
 
 Without the snapshot at an earlier version the sync path was at 1.037×;
 that export alone (a checkout of loro's state: 35 G with cargo's best)
@@ -622,30 +622,32 @@ loro:
 | aarch64: the increment and the first access after it, when that one is at minus the step, are one post-index access (`add x1, x1, #16; ldur x9, [x1, #-16]` is `ldr x9, [x1], #16`, or `ldp` for two 64-bit fields), as the other order already was. 895 more of them in the bench, a B-tree's search at 13 per key. `__text` −0.03% | −0.5% | −0.8% | |
 | aarch64: the negation of one bit is a sign extract (`and w13, w11, #1; neg w13, w13` is `sbfx w13, w11, #0, #1`), also for the low bit of a value shifted right, taken from the shift's operand: the shift is then the shifted operand of the `eor` that uses it. `(crc & 1).wrapping_neg()` is the mask of a bit-at-a-time CRC: loro's `mergeable_marker_crc24` (a CRC-32 per container id, 3.7% of the sync path's time) goes from 44 to 28 instructions per byte (cargo's best: 27) | −0.1 to −0.9% | −0.5% | |
 | aarch64: a rotation by a constant is the second operand of the `and`, `orr` or `eor` that takes it (`ror x12, x12, #51; eor x12, x10, x12` is `eor x12, x10, x12, ror #51`), as a shift was: `v1 = v1.rotate_left(13) ^ v0`, four times per SipHash round. The design scenarios hash every node of the document with std's `RandomState` on each remote update. 1,212 fewer `ror` in the bench, `__text` −0.04% | −0.1% | −0.1% | −4.4% |
+| aarch64: a negated factor turns a multiply-add into a multiply-subtract (`neg x9, x9; madd x9, x9, x5, x3` is `msub x9, x9, x5, x3`): `ptr.sub(i)` on elements whose size is not a power of two is `base + (-i) * size`, and hashbrown addresses its buckets that way. 822 fewer `neg` in the bench, `__text` −0.03% | −0.1% | −0.2% | −0.3% |
 
 The bench itself: 445 G instructions (the median of three interleaved
-runs on a quiet machine: 443-446 G; 454 G before, 421 G for cargo's
-best: 1.058× where it was 1.080×), `__text` 11,622,768 → 11,690,096
-(+0.58%). Its times do not resolve differences of this size on a
-loaded machine (three earlier runs of 7 rounds, under a load of 5 to
-55, ranked the page and the sync scenarios either way, by 3 to 10%).
-Minimum of 7 interleaved rounds at a load of 4 to 6:
+runs on a quiet machine, before the last change: 443-446 G; 454 G
+before, 421 G for cargo's best: 1.058× where it was 1.080×; under a
+load of 50 the same runs give 446-462 G and 457-461 G), `__text`
+11,622,768 → 11,686,768 (+0.55%). Its times do not resolve differences
+of this size on a loaded machine (three earlier runs of 7 rounds, under
+a load of 5 to 55, ranked the page and the sync scenarios either way,
+by 3 to 10%). Minimum of 7 interleaved rounds at a load of 7 to 16:
 
 | scenario | cargo best | before | now |
 |---|---:|---:|---:|
-| open a 5,000-block page | 21.77 ms | 22.02 | 21.42 |
-| typing in a 10,000-char block (per key) | 3.29 µs | 3.29 | 3.17 |
-| sync 1,000 updates between two devices | 5 943 ms | 6 236 | 6 194 |
-| compaction of 1,000 updates | 24.36 ms | 25.48 | 25.02 |
-| open a 10,000-node design | 53.95 ms | 56.18 | 56.22 |
-| import 1,000 remote updates into a design | 304.6 ms | 320.2 | 306.8 |
-| local edit of one design node (per op) | 12.88 µs | 14.00 | 13.92 |
+| open a 5,000-block page | 22.33 ms | 22.04 | 21.59 |
+| typing in a 10,000-char block (per key) | 3.33 µs | 3.38 | 3.25 |
+| sync 1,000 updates between two devices | 5 983 ms | 6 508 | 6 245 |
+| compaction of 1,000 updates | 24.92 ms | 26.07 | 26.33 |
+| open a 10,000-node design | 54.87 ms | 57.26 | 56.41 |
+| import 1,000 remote updates into a design | 307.2 ms | 319.3 | 302.4 |
+| local edit of one design node (per op) | 13.17 µs | 14.12 | 14.29 |
 
 synbench and realworld (`forge build --release`): `__text` 786,864 →
-786,800 and 923,568 → 921,328; instructions −0.2% and −0.2%, cycles
+786,800 and 923,568 → 921,200; instructions −0.2% and −0.2%, cycles
 within the noise of an interleaved run (2.80-2.82 G and 31.2-31.4 M
 either way); compile time (instructions retired by every rustc of the
-build, twice each, before the three aarch64 changes): 37.20-37.26 G →
+build, twice each, before the four aarch64 changes): 37.20-37.26 G →
 37.31-37.34 G and 91.11-91.22 G → 91.23-91.31 G.
 
 What is left is spread out. A dynamic mix estimated from the profiles
