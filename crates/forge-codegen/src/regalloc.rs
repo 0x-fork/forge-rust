@@ -1475,35 +1475,21 @@ impl RegAllocator {
             let mark = &self.block_mark;
             let live_out = |b: u32| f.block_succs(b as usize).iter().any(|&s| mark[s as usize] == stamp);
             self.tmp_blocks.sort_unstable();
-            for &b in &self.tmp_blocks {
-                let from = Self::block_start_pos(f, b);
-                let to = if live_out(b) { Self::block_end_pos(f, b) } else { last_use_in(b).map_or(from + 1, |p| p + 1) };
-                ranges.push(Range { from, to });
-            }
             self.livein.extend_from_slice(&self.tmp_blocks);
-            {
-                let to = if live_out(db) {
-                    Self::block_end_pos(f, db)
-                } else {
-                    match last_use_in(db) {
-                        Some(p) if p >= dp => p + 1,
-                        _ => dp + 1,
-                    }
-                };
-                let k = ranges.partition_point(|r| r.from < dp);
-                ranges.insert(k, Range { from: dp, to });
-            }
-            if ranges.len() > 1 {
-                let mut w = 0;
-                for r in 1..ranges.len() {
-                    if ranges[r].from <= ranges[w].to {
-                        ranges[w].to = ranges[w].to.max(ranges[r].to);
-                    } else {
-                        w += 1;
-                        ranges[w] = ranges[r];
+            // Visit the definition in layout order too, so adjacent live blocks
+            // coalesce before they can force the range list out of line.
+            let k = self.tmp_blocks.partition_point(|&b| b < db);
+            self.tmp_blocks.insert(k, db);
+            for &b in &self.tmp_blocks {
+                let from = if b == db { dp } else { Self::block_start_pos(f, b) };
+                let to = if live_out(b) { Self::block_end_pos(f, b) } else { last_use_in(b).unwrap_or(from).max(from) + 1 };
+                if let Some(last) = ranges.last_mut() {
+                    if last.to >= from {
+                        last.to = last.to.max(to);
+                        continue;
                     }
                 }
-                ranges.truncate(w + 1);
+                ranges.push(Range { from, to });
             }
             let uses: SmallVec<[UsePos; 4]> = uses_sorted.iter().copied().collect();
             self.intervals.push(Interval {
