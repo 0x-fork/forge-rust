@@ -266,7 +266,9 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
                 if qs.iter().any(|x| x.0 == ub) {
                     continue;
                 }
-                let at = f.block_insts(ub).iter().position(|i| wholes.contains(i)).unwrap();
+                // An invoke uses its cleanup arguments at the call, not at
+                // the terminator: reconstruct the old counter before that call.
+                let at = f.block_insts(ub).iter().position(|i| wholes.contains(i)).unwrap().min(f.end_insert_pos(ub));
                 let ki = f.make_inst(InstData::Iconst { ty: Type::I64, imm: c.wrapping_neg() }, &[Type::I64]);
                 let kv = f.first_result(ki);
                 let qi = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [n, kv] }, &[Type::I64]);

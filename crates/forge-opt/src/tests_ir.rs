@@ -8232,3 +8232,40 @@ fn a_function_reads_back_from_its_text() {
     }
     assert!(forge_ir::parse::parse_function("func @nope() local {\nblock0:\n  return\n}\n", &m.decls).is_err());
 }
+
+#[test]
+fn bumped_counter_cleanup_argument_precedes_invoking_call() {
+    let src = r#"
+unwind
+decl @__forge_test_throw(i64) import
+func @f(i64, i8) -> i64 export {
+block0(v0: i64, v1: i8):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jump block1(v2)
+block1(v4: i64):
+  v6 = icmp eq v4, v0
+  v5 = iadd v4, v3
+  brif v6, block2, block3
+block2:
+  call @__forge_test_throw(v0)
+  invoke block5, unwind block6(v4)
+block3:
+  brif v1, block4, block1(v5)
+block4:
+  return v4
+block5:
+  return v0
+block6(v7: i64): cold
+  v8 = landingpad
+  return v7
+}
+"#;
+    let m = passes(src, &["bump"]);
+    assert_has(&text(&m, "f"), "iconst.i64 -1");
+    let runs: Vec<_> = (0..8).flat_map(|n| [0, 1].map(move |early| ("f", vec![Val::u64(n), Val::i8(early)]))).collect();
+    check_runs(src, &m, &runs);
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        opt(src, level, &runs);
+    }
+}
