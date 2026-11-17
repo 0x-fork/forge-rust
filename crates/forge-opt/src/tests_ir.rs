@@ -9427,3 +9427,25 @@ block0(v0: i64, v1: i64, v2: i64):
     let (first, second) = (t.find("store volatile v2, v3").unwrap(), t.find("store volatile v2, v1").unwrap());
     assert!(first < second, "volatile accesses retain their order:\n{t}");
 }
+
+#[test]
+fn dse_keeps_local_stores_observed_by_atomic_loads() {
+    let src = r#"
+func @f(i64, i64) -> i64, i64 export {
+  ss0 = slot 16 align 8
+block0(x: i64, y: i64):
+  p = stack_addr ss0+8
+  store x, p
+  a = atomic_load.i64 acquire p
+  store y, p
+  b = atomic_load.i64 relaxed p
+  return a, b
+}
+"#;
+    let runs = [("f", vec![Val::i64(17), Val::i64(42)])];
+    let m = passes(src, &["dse"]);
+    check_runs(src, &m, &runs);
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        opt(src, level, &runs);
+    }
+}

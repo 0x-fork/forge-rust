@@ -168,7 +168,9 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                 InstData::AtomicLoad { addr, ty, .. } => {
                     let l = loc(f, addr, 0, ty.bytes() as u64);
                     mark_read(&l, &mut read_after, nslots);
-                    killed.retain(|k| alias.is_local(k.base));
+                    // Even a non-escaping slot can be read atomically. A
+                    // later overwrite cannot kill the value this load sees.
+                    killed.retain(|k| alias.is_local(k.base) && !alias.may_alias(k, &l));
                 }
                 InstData::AtomicRmw { addr, ty, .. } | InstData::AtomicCas { addr, ty, .. } => {
                     let l = loc(f, addr, 0, ty.bytes() as u64);
