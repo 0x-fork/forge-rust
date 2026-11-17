@@ -132,7 +132,10 @@ struct Emitter<'a> {
     relocs: &'a mut Vec<Reloc>,
     frame: &'a Frame,
     slot_off: &'a [u32],
+    /// Every conditional branch hops over a `b` to its target.
     long_branches: bool,
+    /// Only the bit tests do (their reach is 32 KB, the others' 1 MB).
+    long_tests: bool,
     /// Jump tables (by `start`) whose entries are wider than a byte: 1 =
     /// two bytes, 2 = four.
     jt_wide: &'a [(u32, u8)],
@@ -254,7 +257,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
     }
     let frame = layout_frame(lc, ec, f);
     compute_forwarding(lc, ec);
-    let mut long = false;
+    // 0: short branches; 1: long bit tests; 2: every conditional branch long.
+    let mut long = 0u8;
     let mut no_pool = false;
     // Jump tables that need entries wider than a byte: (start, width level).
     let mut jt_wide: Vec<(u32, u8)> = Vec::new();
@@ -282,7 +286,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             relocs: &mut ec.relocs,
             frame: &frame,
             slot_off: &slot_off,
-            long_branches: long,
+            long_branches: long == 2,
+            long_tests: long >= 1,
             jt_wide: &jt_wide,
             num_insts: 0,
             pool: &mut ec.pool,
@@ -303,9 +308,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         let mut num_insts = em.num_insts;
         ec.slot_off = slot_off;
         r?;
-        num_insts -= merge_jump_tails(ec, long);
+        num_insts -= merge_jump_tails(ec, long != 0);
         // Resolve fixups.
         let mut ok = true;
+        let mut short_test = false;
         let mut widen: Vec<u32> = Vec::new();
         for fx in ec.fixups.iter() {
             let target = match fx.kind {
@@ -350,6 +356,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                 Some(w) => ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes()),
                 None => {
                     ok = false;
+                    short_test = matches!(fx.kind, FixKind::B14 | FixKind::B14At);
                     break;
                 }
             }
@@ -430,10 +437,11 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                 lsda,
             });
         }
-        if long {
+        if long == 2 {
             return err("branch out of range even with long branches");
         }
-        long = true;
+        // A function of 32 KB to 1 MB: only its bit tests are out of reach.
+        long = if long == 0 && short_test { 1 } else { 2 };
     }
 }
 
@@ -1604,7 +1612,7 @@ fn emit_body(
         {
             if em.trap_at == NONE {
                 em.trap_at = em.code.len() as u32;
-            } else if !em.long_branches && em.no_fallthrough() {
+            } else if !em.long_tests && em.no_fallthrough() {
                 label_off[mb.id as usize] = em.trap_at;
                 em.bound[mb.id as usize] = em.trap_at;
                 em.last_cmp = None;
@@ -1619,7 +1627,7 @@ fn emit_body(
             && matches!(lc.insts[mb.start as usize], MInst::Ret { .. })
             && !(ek < edits.len() && edits[ek].gap <= mb.start)
             && em.epilogue_at != NONE
-            && !em.long_branches
+            && !em.long_tests
             && em.no_fallthrough()
         {
             label_off[mb.id as usize] = em.epilogue_at;
@@ -1722,7 +1730,7 @@ fn emit_body(
             // two taken branches to get there.
             if let MInst::Jump { target } = mi
                 && i + 1 == mb.end
-                && !em.long_branches
+                && !em.long_tests
                 && let t = forward[target as usize]
                 && t != next
                 && let Some(&ti) = index_of.get(t as usize)
@@ -3079,7 +3087,7 @@ impl Emitter<'_> {
     }
 
     fn cond_branch(&mut self, kind: CondBrKind, target: u32) {
-        if self.long_branches {
+        if self.long_branches || (self.long_tests && matches!(kind, CondBrKind::TestBit(..))) {
             // Inverted short branch over an unconditional one.
             let inv = kind.invert();
             let w = self.cond_word(inv, 8);

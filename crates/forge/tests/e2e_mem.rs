@@ -1175,15 +1175,28 @@ fn long_branches() {
         // make block1's work observable: return it through a store-free path
         ir = ir.replace(&format!("  jump block2\nblock2:\n  r = iadd a, b\n  return r\n}}\n"), &format!("  return x{}\nblock2:\n  r = iadd a, b\n  return r\n}}\n", n - 1));
     }
+    // A bit test and a compare over ~48 KiB in one function: only the bit
+    // test needs the long form.
+    ir += "func @mix(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  c = icmp slt a, b\n  brif c, block3, block1\n";
+    ir += "block1:\n  m = iconst.i64 4\n  t = band a, m\n  z = iconst.i64 0\n  d = icmp ne t, z\n  brif d, block3, block2\nblock2:\n  x0 = iadd a, b\n";
+    for k in 1..12_000 {
+        ir += &format!("  x{k} = iadd x{}, a\n", k - 1);
+    }
+    ir += "  return x11999\nblock3:\n  r = isub a, b\n  return r\n}\n";
     let c = r#"
 #include <stdio.h>
 #include <stdint.h>
-int64_t mid(int64_t, int64_t); int64_t huge(int64_t, int64_t);
-int main(void) { printf("%lld %lld %lld %lld\n", mid(4, 1), mid(3, 1), huge(1, 2), huge(2, 1)); return 0; }
+int64_t mid(int64_t, int64_t); int64_t huge(int64_t, int64_t); int64_t mix(int64_t, int64_t);
+int main(void) {
+  printf("%lld %lld %lld %lld\n", mid(4, 1), mid(3, 1), huge(1, 2), huge(2, 1));
+  printf("%lld %lld %lld\n", mix(1, 2), mix(4, 1), mix(3, 1));
+  return 0;
+}
 "#;
     // mid(4,1): bit set -> a+b = 5; mid(3,1): 3+1 + 3*11999 = 36001
     // huge(1,2): 1<2 -> 3; huge(2,1): 3 + 2*299999 = 600001
-    assert_eq!(common::run("longbr", &ir, c), "5 36001 3 600001\n");
+    // mix(1,2): 1<2 -> -1; mix(4,1): bit set -> 3; mix(3,1): 4 + 3*11999 = 36001
+    assert_eq!(common::run("longbr", &ir, c), "5 36001 3 600001\n-1 3 36001\n");
 }
 
 /// `add x0, x0, #32` falling into `ldr w, [x0]` (the increment is the tail
