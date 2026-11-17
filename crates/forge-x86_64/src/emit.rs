@@ -22,7 +22,7 @@
 //! Edits never change the condition flags.
 
 use forge_codegen::regalloc::{
-    INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
+    INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
 use forge_codegen::{
     CodegenError, CompiledFunction, Loc, Operand, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
@@ -703,6 +703,8 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
                 INST_IS_MOVE_FLAG
             } else if mi.wants_reuse() {
                 INST_REUSE_HINT_FLAG
+            } else if matches!(mi, MInst::Invoke { .. }) {
+                INST_UNWINDS_FLAG
             } else {
                 0
             };

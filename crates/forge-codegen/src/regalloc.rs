@@ -84,6 +84,10 @@ pub const INST_IS_MOVE: u8 = 1;
 /// (a `Use`), e.g. a destructive two-address instruction that otherwise
 /// needs a copy first (AArch64 `ins`, `bsl`). Only a hint.
 pub const INST_REUSE_HINT: u8 = 2;
+/// Instruction flag, on the terminator of a block whose last call may
+/// unwind: the successors after the first are entered from that call, not
+/// from the end of the block.
+pub const INST_UNWINDS: u8 = 4;
 pub const NO_CLOBBER: u16 = u16::MAX;
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -312,6 +316,17 @@ fn forward_inst(f: &RaFunc, env: &RegEnv, allocs: &[PReg], holds: &mut Holds, i:
     }
 }
 
+/// The gap between the invoking call of block `b` and the block's
+/// terminator ([`INST_UNWINDS`]): the instruction index whose moves run
+/// only if the call returns. The unwind edge leaves from the call: what
+/// the moves in that gap do is not done on that edge. (The backends end
+/// such a block right at its call and put nothing there; the passes over
+/// the moves do not rely on it.)
+fn after_invoking_call(f: &RaFunc, b: usize) -> Option<u32> {
+    let blk = &f.blocks[b];
+    (blk.inst_end > blk.inst_start && f.insts[blk.inst_end as usize - 1].flags & INST_UNWINDS != 0).then(|| blk.inst_end - 1)
+}
+
 /// The edits of each block (those in the gaps before its instructions), as
 /// index ranges of `edits`; what follows the last instruction goes to the
 /// last block.
@@ -373,7 +388,13 @@ fn mirrors_at_block_starts(
             ins[b] = inb;
             let blk = &f.blocks[b];
             let (mut ei, ee) = (ranges[b].0 as usize, ranges[b].1 as usize);
+            // What holds right after an invoking call.
+            let tail = after_invoking_call(f, b);
+            let mut at_call: Option<Holds> = None;
             for i in blk.inst_start..blk.inst_end {
+                if tail == Some(i) && ei < ee {
+                    at_call = Some(holds.clone());
+                }
                 while ei < ee && edits[ei].gap <= i {
                     forward_edit(&mut holds, edits[ei]);
                     ei += 1;
@@ -383,6 +404,11 @@ fn mirrors_at_block_starts(
             while ei < ee {
                 forward_edit(&mut holds, edits[ei]);
                 ei += 1;
+            }
+            // The unwind edge leaves from the call: the successors get
+            // what holds both there and at the end of the block.
+            if let Some(c) = at_call {
+                holds.retain(|h| c.contains(h));
             }
             if outs[b].as_ref().is_some_and(|o| same_holds(o, &holds)) {
                 continue;
@@ -626,6 +652,7 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
             npred[s as usize] += 1;
         }
         let (u, d) = (&mut live_in[b * w..(b + 1) * w], &mut defs[b * w..(b + 1) * w]);
+        let tail = after_invoking_call(f, b).unwrap_or(u32::MAX);
         for e in &edits[ranges[b].0 as usize..ranges[b].1 as usize] {
             if let Loc::Stack(s) = e.from {
                 for x in units(s, e.class) {
@@ -634,7 +661,11 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
                     }
                 }
             }
-            if let Loc::Stack(s) = e.to {
+            // (A store after an invoking call is not made on the unwind
+            // edge: the slot is not rewritten there.)
+            if let Loc::Stack(s) = e.to
+                && e.gap < tail
+            {
                 for x in units(s, e.class) {
                     d[x / 64] |= 1 << (x % 64);
                 }
@@ -684,6 +715,7 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
         touched.fill(0);
         keep.clear();
         keep.resize(list.len(), true);
+        let tail = after_invoking_call(f, b).unwrap_or(u32::MAX);
         // Registers written between a point and the end of the block.
         let mut written = PRegSet::EMPTY;
         let mut k = list.len();
@@ -696,6 +728,14 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
                 if let Loc::Stack(s) = e.to {
                     if !units(s, e.class).any(|x| get(&live, x)) {
                         keep[k] = false;
+                        continue;
+                    }
+                    if e.gap >= tail {
+                        // After an invoking call: it stays, and what was in
+                        // the slot may be read on the unwind edge.
+                        for x in units(s, e.class) {
+                            touched[x / 64] |= 1 << (x % 64);
+                        }
                         continue;
                     }
                     let pairs = |o: &Edit| {

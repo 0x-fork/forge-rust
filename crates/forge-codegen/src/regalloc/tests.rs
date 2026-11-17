@@ -1420,3 +1420,36 @@ fn spill_store_moves_to_the_way_that_reloads() {
     sink_spill_stores(&f, &env(5), &mut o);
     assert_eq!(o.edits, edits);
 }
+
+#[test]
+fn moves_after_a_call_that_ends_a_block_are_not_made_on_its_unwind_edge() {
+    // B0: v0 = .. (p3); [store p3 -> s0]; v1 = .. (p4); call (clobbers p0-p2); [store p4 -> s0]; invoke B1, B2
+    // B1: [reload s0 -> p1]; ..; jump B3        the call returned: v1
+    // B2: [reload s0 -> p1]; ..; jump B3        the call unwound: still v0
+    // B3: ret
+    // (The backends put nothing between an invoking call and the end of
+    // its block; if something is there, it only runs when the call returns.)
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[]), (None, &[])];
+    let blocks: &[(&[(Option<u8>, &[u8])], &[u32])] =
+        &[(&[(Some(3), &[]), (Some(4), &[]), (None, &[0, 1, 2]), (None, &[])], &[1, 2]), (j, &[3]), (j, &[3]), (&[(None, &[])], &[])];
+    let (mut f, allocs) = edit_func(blocks);
+    f.insts[3].flags = INST_UNWINDS;
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p1, p3, p4) = (Loc::Reg(PReg(1)), Loc::Reg(PReg(3)), Loc::Reg(PReg(4)));
+    let edits = vec![mv(1, p3, Loc::Stack(0)), mv(3, p4, Loc::Stack(0)), mv(4, Loc::Stack(0), p1), mv(6, Loc::Stack(0), p1)];
+    // The first store is not dead (B2 reads it), the second does not move
+    // to B2, and neither successor takes the slot for a mirror of p4: B2
+    // would read v1 where v0 is due.
+    let mut o = RaOutput { allocs: allocs.clone(), edits: edits.clone(), num_spill_slots: 1, ..Default::default() };
+    sink_spill_stores(&f, &env(5), &mut o);
+    assert_eq!(o.edits, edits);
+    let mut o = RaOutput { allocs: allocs.clone(), edits: edits.clone(), num_spill_slots: 1, ..Default::default() };
+    forward_reloads(&f, &env(5), &mut o);
+    assert_eq!(o.edits, edits);
+    // The same block ending in a plain branch (`call; reload; cbz`): both
+    // ways out have v1 in the slot and in p4.
+    f.insts[3].flags = 0;
+    let mut o = RaOutput { allocs, edits: edits.clone(), num_spill_slots: 1, ..Default::default() };
+    forward_reloads(&f, &env(5), &mut o);
+    assert_eq!(o.edits, vec![edits[0], edits[1], mv(4, p4, p1), mv(6, p4, p1)]);
+}
