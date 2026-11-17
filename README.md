@@ -65,6 +65,10 @@ objects use distinct Mach-O platforms. Both use the Apple Arm64 calling
 convention. The watchOS device target uses 64-bit pointers and requires
 watchOS 26 or later. Forge does not implement the `arm64_32` or `arm64e` ABI.
 
+`forge` also accepts Cargo's `build.target` configuration and
+`CARGO_BUILD_TARGET`. During cross-compilation, the host's build scripts and
+their dependencies use LLVM.
+
 With all eight targets installed, `tests/apple-arm64/check.sh` checks the
 object headers, atomics and C linkage against each SDK. It takes the release
 plugin and CLI from `FORGE_BIN_DIR` (default `target/release`). The check
