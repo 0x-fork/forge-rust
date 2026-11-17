@@ -907,7 +907,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<Function>> {
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns whether
 /// `f` changed.
 fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Function>]) -> bool {
-    inline_calls_of(f, decls, TINY_DEPTH, false, &|g| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
+    inline_calls_of(f, decls, TINY_DEPTH, false, false, &|g, _| if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()) } else { None })
 }
 
 /// Largest callee [`inline_late_calls`] takes. These calls are found after
@@ -916,6 +916,14 @@ fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Optio
 /// less), not a parser (at the O2 threshold of 45, syn's `__text` grows by
 /// 0.6% for no cycle).
 const LATE_THRESHOLD: usize = 30;
+/// Largest callee it takes at a call inside a loop of the caller: the key
+/// comparison of a hash table runs once per candidate bucket of the probe
+/// loop, the hasher once per element of a table that grows. hashbrown's
+/// `find::{closure}` costs 36 for an enum of two indices (loro's
+/// `ArenaIndex`), 45 for an `Arc` compared by content, 54 for loro's
+/// `ContainerID`; out of line, its environment (the key, the table) also
+/// lives in the caller's frame.
+const LATE_LOOP_THRESHOLD: usize = 60;
 /// What follows in a function that took such a body: the closure's
 /// environment, a stack slot of pointers, is promoted and the loads through
 /// it fold. The late phase does the rest (the whole early pipeline again
@@ -938,7 +946,8 @@ const LATE_CLEANUP: &[&str] = &["cfg_simplify", "sroa", "instcombine", "cse", "d
 /// outside cold blocks, from a copy taken before any body changes, and the
 /// functions that took one are cleaned up (`LATE_CLEANUP`).
 fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>)], level: OptLevel, attrs: &(dyn Fn(FuncId) -> Option<crate::fnattr::AttrView<'a>> + Sync)) {
-    let mut bodies: FxHashMap<FuncId, Function> = FxHashMap::default();
+    // By callee: its body, and whether only its calls in a loop take it.
+    let mut bodies: FxHashMap<FuncId, (Function, bool)> = FxHashMap::default();
     for &g in lates.iter().flat_map(|(_, gs)| gs.iter()) {
         if bodies.contains_key(&g) {
             continue;
@@ -951,13 +960,15 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         if direct_callees(b).any(|c| c == g) {
             continue;
         }
-        let threshold = if d.inline == InlineHint::Hint { 2 * LATE_THRESHOLD } else { LATE_THRESHOLD };
+        let hint = if d.inline == InlineHint::Hint { 2 } else { 1 };
         let cost = inline_cost(b);
         // (The bodies that cost what their call does are left to
         // `inline_tiny`, which needs no cleanup after them.)
         let call = 2 + b.block_params(b.entry_block().unwrap()).len() / 2;
-        if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= threshold) {
-            bodies.insert(g, b.clone());
+        if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= hint * LATE_THRESHOLD) {
+            bodies.insert(g, (b.clone(), false));
+        } else if cost > call + TINY_SLACK && cost <= hint * LATE_LOOP_THRESHOLD {
+            bodies.insert(g, (b.clone(), true));
         }
     }
     if bodies.is_empty() {
@@ -977,7 +988,8 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         })
         .collect();
     let one = |(fid, gs, f): (FuncId, &[FuncId], &mut Function)| {
-        if inline_calls_of(f, decls, 0, true, &|g| if g != fid && gs.contains(&g) { bodies.get(&g) } else { None }) {
+        let body_of = |g: FuncId, looped: bool| if g != fid && gs.contains(&g) { bodies.get(&g).filter(|(_, loop_only)| looped || !loop_only).map(|(b, _)| b) } else { None };
+        if inline_calls_of(f, decls, 0, true, true, &body_of) {
             let lv = crate::capped(level, f);
             run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
         }
@@ -1005,10 +1017,17 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
 /// Inlines every call in `f` of a function `body_of` gives a body for (and,
 /// up to `max_depth` levels, such calls in the inlined bodies), except in
 /// cold blocks when `skip_cold`. Returns whether `f` changed.
-fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, skip_cold: bool, body_of: &dyn Fn(FuncId) -> Option<&'a Function>) -> bool {
-    if !direct_callees(f).any(|g| body_of(g).is_some()) {
+fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, skip_cold: bool, loops: bool, body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>) -> bool {
+    if !direct_callees(f).any(|g| body_of(g, loops).is_some()) {
         return false;
     }
+    // Which blocks are in a loop of `f`, when the caller asks (`loops`).
+    let mut in_loop: Vec<bool> = if loops && crate::util::may_have_loops(f) {
+        let ana = crate::util::analyses_loops(f);
+        (0..f.blocks.len()).map(|b| ana.li().loop_depth(Block::new(b)) > 0).collect()
+    } else {
+        Vec::new()
+    };
     let mut after: FxHashMap<Block, SmallVec<[Block; 4]>> = FxHashMap::default();
     let mut work: Vec<(Block, u8)> = f.layout.iter().rev().map(|&b| (b, 0)).collect();
     let mut count = 0usize;
@@ -1016,12 +1035,17 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
         if skip_cold && is_cold_block(f, b, decls) {
             continue;
         }
+        let looped = in_loop.get(b.index()).copied().unwrap_or(false);
         let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| match *f.inst(i) {
-            InstData::Call { callee, .. } => body_of(callee).map(|body| (pos, i, body)),
+            InstData::Call { callee, .. } => body_of(callee, looped).map(|body| (pos, i, body)),
             _ => None,
         });
         let Some((pos, call, body)) = pick else { continue };
         let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, None, Some(decls));
+        if !in_loop.is_empty() {
+            // The body runs as often as its call did.
+            in_loop.resize(f.blocks.len(), looped);
+        }
         work.push((cont, depth));
         if depth < max_depth {
             work.extend(blocks.iter().rev().map(|&nb| (nb, depth + 1)));

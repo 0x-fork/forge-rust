@@ -6196,6 +6196,63 @@ fn call_resolved_by_the_early_pipeline_is_inlined() {
     }
 }
 
+/// [`LATE_CALL`] with a key comparison of `2 * n` more instructions, and
+/// the same lookup without a loop (`@once`: one candidate).
+fn late_call_with_eq_of(n: usize) -> String {
+    let mut body = String::new();
+    for k in 0..n {
+        body += &format!("  v{} = iadd v{}, v1\n  v{} = bxor v{}, v3\n", 20 + 2 * k, if k == 0 { 10 } else { 19 + 2 * k }, 21 + 2 * k, 20 + 2 * k);
+    }
+    let last = 19 + 2 * n;
+    let eq = format!("{body}  v11 = iconst.i64 0\n  v12 = icmp eq v{last}, v11\n  return v12\n");
+    let src = LATE_CALL.replace("  v11 = iconst.i64 0\n  v12 = icmp eq v10, v11\n  return v12\n", &eq);
+    assert_ne!(src, LATE_CALL);
+    src + r#"
+func @first(i64, i64, i64) -> i64 local {
+  sig0 = (i64, i64) -> i8
+block0(v0: i64, v1: i64, v2: i64):
+  v7 = load.i64 v1+8
+  v8 = call_indirect sig0, v7(v0, v2)
+  v9 = uext.i64 v8
+  return v9
+}
+func @once(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v1: i64):
+  v0 = symbol_addr @key
+  v2 = stack_addr ss0
+  store v0, v2
+  v3 = symbol_addr @vtable
+  v4 = call @first(v2, v3, v1)
+  v5 = call @first(v2, v3, v4)
+  v6 = iadd v4, v5
+  return v6
+}
+"#
+}
+
+/// The comparison of a hash table's keys is often larger than what a call
+/// resolved late may take (an enum of two indices, a `ContainerID`): it
+/// is still inlined where it runs once per candidate bucket, in the probe
+/// loop, and stays a call elsewhere.
+#[test]
+fn call_resolved_late_takes_a_larger_callee_in_a_loop() {
+    use forge_interp::Val;
+    let runs = [("outer", vec![Val::u64(0)]), ("outer", vec![Val::u64(7)]), ("once", vec![Val::u64(5)]), ("once", vec![Val::u64(200)])];
+    // 9 + 2 * 16 instructions: over the limit outside loops, under the one in them.
+    let src = late_call_with_eq_of(16);
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let m = opt(&src, level, &runs);
+        assert_not(&text(&m, "outer"), "call");
+        let t = text(&m, "once");
+        assert_eq!(count(&t, "call @eq"), 2, "{t}");
+    }
+    // Too large for a loop as well.
+    let src = late_call_with_eq_of(30);
+    let m = opt(&src, OptLevel::O3, &runs);
+    assert_has(&text(&m, "outer"), "call @eq");
+}
+
 #[test]
 fn devirtualized_call_is_a_call_graph_edge() {
     // The caller comes first in the module. The indirect call becomes a
