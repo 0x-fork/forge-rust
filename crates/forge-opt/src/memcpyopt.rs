@@ -14,7 +14,13 @@
 //!   `__rust_alloc` returns its destination, `Vec::push` before the vector
 //!   has grown). Bytes of `S` that no
 //!   store writes are uninitialized, so leaving `D`'s old bytes there is a
-//!   refinement. With no store at all, the copy just goes.
+//!   refinement. With no store at all, the copy just goes. One of the
+//!   writes may be a copy into the slot (`Entry { generation, value }`
+//!   around a large `value`, `Some(x)`, `Ok(x)`: the value is copied into
+//!   the temporary, a header is stored next to it, and the whole is copied
+//!   out): it moves to the final copy like the stores and reads its source
+//!   there, when nothing on the way from the one to the other can write
+//!   that source.
 //! * **Slot merging.** A temporary slot `S` that is written, then copied
 //!   whole into a range of another slot `D` (`memcpy D+k, S, n`), and not
 //!   used again, is that range of `D` from the start when nothing reads or
@@ -52,7 +58,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Building in place first: forwarding would turn reads of the final
     // destination into reads of the temporary and keep it alive.
     let mut changed = merge_slots(f);
-    changed |= build_in_place(f);
+    changed |= build_in_place(f, cx);
     changed |= forward(f, cx, !changed);
     changed |= narrow_copies(f);
     changed
@@ -176,13 +182,84 @@ fn forward(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     changed
 }
 
+/// Blocks looked at between a copy into a temporary and the copy out of it.
+const COPY_IN_REGION: usize = 24;
+
+/// Is `src` left as it is from the copy into slot `slot` at `from` (block,
+/// position) to the copy out of it at `to`? `from`'s block dominates
+/// `to`'s. The writes of the slot itself are not looked at: they move.
+#[allow(clippy::too_many_arguments)]
+fn source_kept(
+    f: &Function,
+    cx: &PassCtx,
+    alias: &AliasInfo,
+    cfg: &forge_ir::analysis::Cfg,
+    slot_of: &dyn Fn(&Function, Value) -> Option<StackSlot>,
+    slot: StackSlot,
+    src: &Loc,
+    from: (Block, usize),
+    to: (Block, usize),
+) -> bool {
+    let clobbers = |i: Inst| -> bool {
+        match *f.inst(i) {
+            InstData::Store { addr, offset, value, .. } => {
+                slot_of(f, addr) != Some(slot) && alias.may_alias(&loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), src)
+            }
+            InstData::MemOp { args: [d, _, n], .. } => {
+                slot_of(f, d) != Some(slot) && alias.may_alias(&loc(f, d, 0, const_len(f, n).unwrap_or(u64::MAX)), src)
+            }
+            ref d if d.is_call() => {
+                if cx.attrs.is_some() {
+                    alias.call_may_write(f, cx, i, src)
+                } else {
+                    alias.call_may_touch(src)
+                }
+            }
+            ref d => d.writes_memory(),
+        }
+    };
+    let ((ob, k), (b, mpos)) = (from, to);
+    if ob == b {
+        return !f.block_insts(b)[k + 1..mpos].iter().any(|&i| clobbers(i));
+    }
+    // The blocks on the paths from `ob` to `b`: backwards from `b`, every
+    // path meets `ob`. Coming back to `b` first means the copy out runs
+    // again without the copy in.
+    let mut region: SmallVec<[Block; 16]> = SmallVec::new();
+    let mut work: SmallVec<[Block; 16]> = cfg.preds(b).iter().copied().collect();
+    while let Some(x) = work.pop() {
+        if x == ob || region.contains(&x) {
+            continue;
+        }
+        if x == b || region.len() >= COPY_IN_REGION {
+            return false;
+        }
+        region.push(x);
+        work.extend(cfg.preds(x).iter().copied());
+    }
+    // A call that unwinds into the region wrote what it wrote before it
+    // left: `call_may_write` only speaks of the calls that return.
+    let unwinds_in = |x: Block| match f.terminator(x).map(|t| f.inst(t)) {
+        Some(&InstData::Invoke { unwind, .. }) => unwind.block == b || region.contains(&unwind.block),
+        _ => false,
+    };
+    if unwinds_in(ob) || region.iter().any(|&x| unwinds_in(x)) {
+        return false;
+    }
+    !f.block_insts(ob)[k + 1..].iter().any(|&i| clobbers(i))
+        && !region.iter().any(|&x| f.block_insts(x).iter().any(|&i| clobbers(i)))
+        && !f.block_insts(b)[..mpos].iter().any(|&i| clobbers(i))
+}
+
 /// See the module docs ("build in place").
-fn build_in_place(f: &mut Function) -> bool {
+fn build_in_place(f: &mut Function, cx: &PassCtx) -> bool {
     let (escaped, slots) = AliasInfo::slots(f);
     let ana = crate::util::analyses_dom(f);
     let dt = ana.dt();
     let ns = f.slots.len();
-    // Per slot: the single copy out of it, and whether it is otherwise read.
+    // Per slot: the single copy out of it, and whether it is otherwise read;
+    // the single copy into it.
+    let mut copy_in: Vec<Option<(Block, Inst)>> = vec![None; ns];
     let mut copy_out: Vec<Option<(Block, Inst)>> = vec![None; ns];
     let mut bad = BitSet::new(ns);
     let slot_of = |f: &Function, v: Value| {
@@ -202,7 +279,13 @@ fn build_in_place(f: &mut Function) -> bool {
                 }
                 InstData::MemOp { kind, args: [d, s, n] } => {
                     if let Some(sd) = slot_of(f, d) {
-                        bad.insert(sd.index()); // written by a memop: not "stores only"
+                        // One copy from elsewhere may fill the slot; any
+                        // other memory operation: not "stores only".
+                        if kind != MemOpKind::Copy || const_len(f, n).is_none() || copy_in[sd.index()].is_some() || slot_of(f, s) == Some(sd) {
+                            bad.insert(sd.index());
+                        } else {
+                            copy_in[sd.index()] = Some((b, i));
+                        }
                     }
                     if let Some(ss) = slot_of(f, s) {
                         if kind != MemOpKind::Copy || const_len(f, n).is_none() || copy_out[ss.index()].is_some() {
@@ -232,7 +315,8 @@ fn build_in_place(f: &mut Function) -> bool {
         let len = const_len(f, n).unwrap();
         let sl = loc(f, src, 0, len);
         let dl = loc(f, d, 0, len);
-        let mpos = f.block_insts(b).iter().position(|&x| x == mc).unwrap();
+        // (An earlier slot's rewrite may have moved this copy.)
+        let Some(mpos) = f.block_insts(b).iter().position(|&x| x == mc) else { continue };
         if !dt.is_reachable(b) {
             continue;
         }
@@ -266,6 +350,31 @@ fn build_in_place(f: &mut Function) -> bool {
         if !ok {
             continue;
         }
+        // The copy into the slot, with the offset it lands at in the copy
+        // out.
+        let mut copied_in: Option<(Inst, i64)> = None;
+        if let Some((ob, mi)) = copy_in[s] {
+            let Some(k) = f.block_insts(ob).iter().position(|&x| x == mi) else { continue };
+            let InstData::MemOp { kind: MemOpKind::Copy, args: [md, ms, mn] } = *f.inst(mi) else { continue };
+            let Some(mlen) = const_len(f, mn) else { continue };
+            let ml = loc(f, md, 0, mlen);
+            let before = if ob == b { k < mpos } else { dt.is_reachable(ob) && dt.dominates(ob, b) };
+            if !before || !sl.covers(&ml) {
+                continue;
+            }
+            let rel = ml.off - sl.off;
+            let src_loc = loc(f, ms, 0, mlen);
+            // The source is read where the copy out is, among the stores
+            // that now write the destination: no byte of the destination
+            // may be one of its bytes. (Computed for the function as it is
+            // now: the rewrites below add values.)
+            let alias = AliasInfo::compute_cx(f, cx);
+            if alias.may_alias(&dl, &src_loc) || !source_kept(f, cx, &alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos)) {
+                continue;
+            }
+            stores.push((dt.rpo_index[ob.index()], k, mi, ob));
+            copied_in = Some((mi, rel));
+        }
         if stores.is_empty() {
             // Nothing writes the slot: the copy moves uninitialized bytes
             // (`[MaybeUninit::uninit(); N]` moved into the struct that holds
@@ -277,7 +386,11 @@ fn build_in_place(f: &mut Function) -> bool {
         stores.sort_unstable_by_key(|&(ci, k, ..)| (ci, k));
         let mut new: Vec<(Inst, InstData)> = Vec::new();
         for &(_, _, i, _) in &stores {
-            let InstData::Store { flags, value, addr, offset } = *f.inst(i) else { unreachable!() };
+            let InstData::Store { flags, value, addr, offset } = *f.inst(i) else {
+                // The copy into the slot: placed below.
+                new.push((i, *f.inst(i)));
+                continue;
+            };
             let l = loc(f, addr, offset as i64, 0);
             let Ok(rel) = i32::try_from(l.off - sl.off) else { break };
             let flags = flags.without(MemFlags::STACK).without(MemFlags::ALIGNED);
@@ -286,13 +399,26 @@ fn build_in_place(f: &mut Function) -> bool {
         if new.len() != stores.len() {
             continue;
         }
-        let _ = dl;
         for &(_, _, i, ob) in &stores {
             f.blocks[ob.index()].insts.retain(|&x| x != i);
         }
-        let order: Vec<Inst> = new.iter().map(|&(i, _)| i).collect();
-        for (i, d) in new {
-            f.insts[i.index()] = d;
+        let mut order: Vec<Inst> = Vec::with_capacity(new.len() + 2);
+        for (i, data) in new {
+            match (data, copied_in) {
+                (InstData::MemOp { kind, args: [_, ms, mn] }, Some((mi, rel))) if mi == i => {
+                    let to = if rel == 0 {
+                        d
+                    } else {
+                        let (ci, c) = make_const(f, Type::I64, rel as u64 as u128).unwrap();
+                        let (ai, a) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [d, c] }, Type::I64);
+                        order.extend([ci, ai]);
+                        a
+                    };
+                    f.insts[i.index()] = InstData::MemOp { kind, args: [to, ms, mn] };
+                }
+                _ => f.insts[i.index()] = data,
+            }
+            order.push(i);
         }
         let pos = f.block_insts(b).iter().position(|&x| x == mc).unwrap();
         f.blocks[b.index()].insts.splice(pos..pos + 1, order);

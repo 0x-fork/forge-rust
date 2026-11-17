@@ -8976,10 +8976,11 @@ block3:
 "#;
     let m = passes(src, &["memcpyopt"]);
     let t = text(&m, "insert");
-    // The two copies out of ss0 are each a copy of 8 and one of 16 bytes.
+    // The two copies out of ss0 are each a copy of 8 and one of 16 bytes
+    // (straight into the arena: the wrappers were built in place).
     assert_not(&t, "memcpy v6, v3, v4");
     assert_not(&t, "memcpy v7, v3, v4");
-    assert_eq!(count(&t, "memcpy"), 6, "{t}");
+    assert_eq!(count(&t, "memcpy"), 4, "{t}");
     // A slot that is written everywhere keeps its copies whole.
     assert_eq!(count(&text(&m, "filled"), "memcpy v0, v3, v4"), 2);
     let all = ["memcpyopt", "sroa", "instcombine", "cse", "memcpyopt", "dse", "dce"];
@@ -8987,7 +8988,7 @@ block3:
     let t = text(&m2, "insert");
     assert_not(&t, "memcpy");
     assert_not(&t, "stack_addr");
-    assert_has(&t, "store notrap v2, v0+344");
+    assert_has(&t, "v2, v0+344");
     for m in [&m, &m2] {
         for c in [0, 1] {
             for x in [0, 3] {
@@ -9032,4 +9033,111 @@ block2:
     let local = src.replace("decl @memcmp(i64, i64, i64) -> i32 import", "func @memcmp(i64, i64, i64) -> i32 local {\nblock0(v0: i64, v1: i64, v2: i64):\n  store v2, v0\n  v3 = iconst.i32 0\n  return v3\n}");
     let m = passes(&local, &["dce"]);
     assert_eq!(count(&text(&m, "f"), "call @memcmp"), 2);
+}
+
+#[test]
+fn build_in_place_takes_a_copy_into_the_temporary() {
+    // `Entry { value, generation }` around a large value passed by
+    // reference: the value is copied into a temporary, the generation is
+    // stored behind it, and the temporary is copied into the arena. One
+    // copy, from the argument, and one store. A store the copy overwrites
+    // and one that overwrites a part of it keep their order.
+    // `changed`: the argument is written between the two copies, which
+    // then stay. `apart`: so do they when the destination may be the
+    // source (the stores into it would run before the source is read).
+    let src = r#"
+func @wrap(i64, i64, i64) local {
+  noalias_args 0 1
+  ss0 = slot 40 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store v2, v3
+  v4 = iconst.i64 32
+  memcpy v3, v1, v4
+  store v2, v3+8
+  store v2, v3+32
+  v5 = iconst.i64 40
+  memcpy v0, v3, v5
+  return
+}
+func @changed(i64, i64, i64) local {
+  noalias_args 0 1
+  ss0 = slot 40 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = iconst.i64 32
+  memcpy v3, v1, v4
+  store v2, v1+16
+  store v2, v3+32
+  v5 = iconst.i64 40
+  memcpy v0, v3, v5
+  return
+}
+func @apart(i64, i64, i64) local {
+  ss0 = slot 40 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = iconst.i64 32
+  memcpy v3, v1, v4
+  store v2, v3+32
+  v5 = iconst.i64 40
+  memcpy v0, v3, v5
+  return
+}
+func @run(i64, i64, i64) -> i64 export {
+  ss0 = slot 40 align 8
+  ss1 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = stack_addr ss1
+  v5 = iconst.i64 3
+  v6 = imul v1, v5
+  v7 = iadd v6, v5
+  store v1, v4
+  store v6, v4+8
+  store v7, v4+16
+  store v5, v4+24
+  v8 = iconst.i64 1
+  v9 = icmp eq v0, v8
+  brif v9, block1, block2
+block1:
+  call @wrap(v3, v4, v2)
+  jump block5
+block2:
+  brif v0, block3, block4
+block3:
+  call @changed(v3, v4, v2)
+  jump block5
+block4:
+  call @apart(v3, v4, v2)
+  jump block5
+block5:
+  v10 = load.i64 v3
+  v11 = load.i64 v3+8
+  v12 = load.i64 v3+16
+  v13 = load.i64 v3+24
+  v14 = load.i64 v3+32
+  v15 = iconst.i64 100
+  v16 = imul v10, v15
+  v17 = iadd v16, v11
+  v18 = imul v17, v15
+  v19 = iadd v18, v12
+  v20 = imul v19, v15
+  v21 = iadd v20, v13
+  v22 = imul v21, v15
+  v23 = iadd v22, v14
+  return v23
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "wrap");
+    assert_eq!(count(&t, "memcpy"), 1, "{t}");
+    assert_has(&t, "memcpy v0, v1, v4");
+    let (a, b, c) = (t.find("store v2, v0\n").expect("first"), t.find("memcpy v0, v1").unwrap(), t.find("store v2, v0+8").expect("second"));
+    assert!(a < b && b < c, "{t}");
+    assert_eq!(count(&text(&m, "changed"), "memcpy"), 2);
+    assert_eq!(count(&text(&m, "apart"), "memcpy"), 2);
+    for which in [0, 1, 2] {
+        check_runs(src, &m, &[("run", vec![Val::i64(which), Val::i64(7), Val::i64(5)])]);
+    }
 }
