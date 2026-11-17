@@ -8198,6 +8198,52 @@ fn a_pre_optimized_body_only_takes_its_new_single_callee() {
     assert_eq!(text(&m, "single"), "<removed>");
 }
 
+#[test]
+fn repeated_cold_blocks_share_code_and_keep_the_callers_stack() {
+    let mut src = String::from("decl @panic_bounds(i64, i64) import cold\n");
+    for n in 0..3 {
+        src += &format!(r#"
+func @cold{n}(i64, i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  return v1
+block2: cold
+  v2 = stack_addr ss0
+  v3 = iconst.i64 1
+  store v0, v2
+  store v3, v2+8
+  v4 = load.i64 v2
+  v5 = load.i64 v2+8
+  v6 = iadd v4, v5
+  v7 = iconst.i64 99
+  v8 = imul v6, v7
+  call @panic_bounds(v8, v1)
+  trap 1
+}}
+"#);
+    }
+    let unwind = format!("unwind\ndecl @sink_mem(i64, i64) import nounwind\ndecl @_Unwind_Resume(i64) import cold\n{}", src)
+        .replace("@panic_bounds", "@__forge_test_throw")
+        .replace("  trap 1\n}", "  invoke block3, unwind block4\nblock3:\n  trap 1\nblock4: cold\n  v9 = landingpad\n  v10 = iconst.i64 16\n  call @sink_mem(v2, v10)\n  call @_Unwind_Resume(v9)\n  trap 1\n}");
+    for src in [&src, &unwind] {
+        let mut m = parse(src);
+        assert!(crate::cold_outline::run(&mut m));
+        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        for n in 0..3 {
+            let name = format!("cold{n}");
+            let t = text(&m, &name);
+            assert_has(&t, "stack_addr");
+            assert_has(&t, "call @__forge_cold_");
+            assert_not(&t, "call @panic_bounds");
+            check_runs(src, &m, &[(&name, vec![Val::i64(0), Val::i64(17)]), (&name, vec![Val::i64(1), Val::i64(17)])]);
+        }
+        assert_eq!(m.defined_funcs().count(), 4);
+        assert!(!crate::cold_outline::run(&mut m));
+    }
+}
+
 /// In a whole program, a library's body calls a plain function of another
 /// crate: its own crate only had the declaration. A callee no larger than
 /// a few instructions moves in; of a check in front of a panic, the check

@@ -335,3 +335,71 @@ int main() {
         assert_eq!(common::run_lang(tag, ir, cpp, opt, "cpp"), want, "{tag}");
     }
 }
+
+#[test]
+fn outlined_cold_calls_unwind_with_the_callers_stack_storage() {
+    require_cc!();
+    let t = common::test_triple();
+    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || t.contains("windows") {
+        return;
+    }
+    let mut ir = String::from("unwind\ndecl @fail_mem(ptr) import cold\ndecl @note_mem(ptr) import nounwind\ndecl @_Unwind_Resume(ptr) import cold\n");
+    for n in 0..3 {
+        ir += &format!(r#"
+func @cold{n}(i64, i64, i64) -> i64 export {{
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  brif v0, block1, block2
+block1:
+  return v1
+block2: cold
+  v3 = stack_addr ss0
+  v4 = iconst.i64 11
+  v5 = iadd v1, v4
+  v6 = imul v1, v2
+  v7 = isub v2, v4
+  v8 = bxor v1, v2
+  store v5, v3
+  store v6, v3+8
+  store v7, v3+16
+  store v8, v3+24
+  call @fail_mem(v3)
+  invoke block3, unwind block4
+block3:
+  trap 1
+block4: cold
+  v9 = landingpad
+  call @note_mem(v3)
+  call @_Unwind_Resume(v9)
+  trap 1
+}}
+"#);
+    }
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+#include <unwind.h>
+extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, _Unwind_Exception *, _Unwind_Context *);
+extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint64_t c, _Unwind_Exception *e, _Unwind_Context *x) {
+  return __gxx_personality_v0(v, a, c, e, x);
+}
+extern "C" int64_t cold0(int64_t, int64_t, int64_t), cold1(int64_t, int64_t, int64_t), cold2(int64_t, int64_t, int64_t);
+extern "C" void note_mem(const int64_t *p) {
+  std::printf("fields %lld %lld %lld %lld\n", (long long)p[0], (long long)p[1], (long long)p[2], (long long)p[3]);
+}
+extern "C" void fail_mem(const int64_t *p) { note_mem(p); throw std::runtime_error("outlined"); }
+int main() {
+  int64_t (*fs[])(int64_t, int64_t, int64_t) = {cold0, cold1, cold2};
+  for (auto f : fs) {
+    std::printf("hot %lld\n", (long long)f(1, 5, 7));
+    try { f(0, 5, 7); }
+    catch (const std::exception &e) { std::printf("caught %s\n", e.what()); }
+  }
+}
+"#;
+    let want = "hot 5\nfields 16 35 -4 2\nfields 16 35 -4 2\ncaught outlined\n".repeat(3);
+    for (tag, opt) in [("coldoutline2", forge::OptLevel::O2), ("coldoutline3", forge::OptLevel::O3)] {
+        assert_eq!(common::run_lang(tag, &ir, cpp, opt, "cpp"), want, "{tag}");
+    }
+}

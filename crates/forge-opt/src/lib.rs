@@ -23,6 +23,7 @@ pub mod cfg_simplify;
 pub mod coiv;
 pub mod compact;
 pub mod cse;
+mod cold_outline;
 pub mod dce;
 pub mod deadloop;
 pub mod dse;
@@ -496,6 +497,12 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
         return;
     }
     inline::optimize_module_hooked(module, level, after_inline);
+    if level >= OptLevel::O2 {
+        cold_outline::run(module);
+        if options().verify_each {
+            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
+        }
+    }
     if options().time {
         print_timings();
     }
