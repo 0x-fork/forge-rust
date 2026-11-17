@@ -6998,6 +6998,47 @@ block6: cold
     opt(src, OptLevel::O3, &runs);
 }
 
+/// The `Ordering` is read again past the switch (`o => return o as i64`):
+/// a predecessor that went straight to that target would leave it without
+/// the value. The switch stays.
+#[test]
+fn a_switch_on_an_ordering_that_is_read_again_stays() {
+    let src = r#"
+func @f(i64, i64, i32, i32) -> i64 export {
+block0(v0: i64, v1: i64, v2: i32, v3: i32):
+  v4 = icmp ugt v0, v1
+  v5 = icmp ult v0, v1
+  v6 = isub v4, v5
+  v7 = icmp ne v0, v1
+  brif v7, block2(v6), block1
+block1:
+  v8 = icmp sgt v2, v3
+  v9 = icmp slt v2, v3
+  v10 = isub v8, v9
+  jump block2(v10)
+block2(v11: i8):
+  switch v11, block6 [255: block3, 0: block4, 1: block5]
+block3:
+  v12 = sext.i64 v11
+  return v12
+block4:
+  v13 = iconst.i64 20
+  return v13
+block5:
+  v14 = iconst.i64 30
+  return v14
+block6: cold
+  trap 1
+}
+"#;
+    let run = |a: i64, b: i64, c: i32, d: i32| ("f", vec![Val::i64(a), Val::i64(b), Val::new(forge_ir::Type::I32, c as u32 as u128), Val::new(forge_ir::Type::I32, d as u32 as u128)]);
+    let runs = [run(1, 2, 0, 0), run(2, 1, 0, 0), run(5, 5, -1, 3), run(5, 5, 3, 3), run(5, 5, 4, -2)];
+    let m = passes(src, &["jump_thread", "dce"]);
+    check_runs(src, &m, &runs);
+    assert_has(&text(&m, "f"), "switch");
+    opt(src, OptLevel::O3, &runs);
+}
+
 /// The address is needed in the block of the increment (it is stored on
 /// every turn): both pointers are live there whatever is done.
 #[test]

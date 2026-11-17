@@ -61,12 +61,15 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 /// of a B-tree node with a two-field key: the `Ordering` was made from the
 /// flags on each way in (`cset`, `csinv`), then extended and tested twice.
 /// A predecessor that got there because the two values differ skips the
-/// test for equality. The targets receive what the switch passed them:
-/// values that dominate its block, hence the predecessors too.
+/// test for equality. The param has no other use, and the targets
+/// receive what the switch passed them: values that dominate its block,
+/// hence the predecessors too.
 pub fn ord_switch_dup(f: &mut Function) -> bool {
     let entry = f.entry_block();
     let mut incoming: Option<IncomingEdges> = None;
     let mut home: Option<Vec<Block>> = None;
+    // Of the function as it was on entry: a param's own uses do not change.
+    let mut uses: Option<Vec<u32>> = None;
     let mut changed = false;
     for j in f.layout.clone() {
         if Some(j) == entry || f.block_params(j).len() != 1 || f.block_insts(j).len() != 1 {
@@ -81,10 +84,11 @@ pub fn ord_switch_dup(f: &mut Function) -> bool {
             let t = &f.switches[table.index()];
             (t.cases.iter().copied().collect(), t.default)
         };
-        // The param is only switched on, and a few predecessors share the
-        // switch (each gets up to two compares of its own).
-        let passes_p = |bc: &BlockCall| f.list(bc.args).iter().any(|&a| f.resolve(a) == p);
-        if cases.len() > 3 || cases.iter().any(|c| passes_p(&c.1)) || passes_p(&default) {
+        // The param is only switched on (a target that read it, or was
+        // passed it, would be left without it by a predecessor that goes
+        // straight there), and a few predecessors share the switch (each
+        // gets up to two compares of its own).
+        if cases.len() > 3 || uses.get_or_insert_with(|| use_counts(f))[p.index()] != 1 {
             continue;
         }
         let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&incoming.get_or_insert_with(|| incoming_edges(f))[j.index()]);
