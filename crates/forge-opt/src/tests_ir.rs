@@ -6948,6 +6948,56 @@ block5:
     opt(src, OptLevel::O3, &runs);
 }
 
+/// `(a, b).cmp(&(c, d))` matched on: the `Ordering` of each field goes to
+/// a block that only switches on it. Each way in compares and branches
+/// instead, and the one that already knows the first fields differ does
+/// not ask whether they are equal.
+#[test]
+fn a_switch_on_an_ordering_becomes_compares_on_each_way_in() {
+    let src = r#"
+func @f(i64, i64, i32, i32) -> i64 export {
+block0(v0: i64, v1: i64, v2: i32, v3: i32):
+  v4 = icmp ugt v0, v1
+  v5 = icmp ult v0, v1
+  v6 = isub v4, v5
+  v7 = icmp ne v0, v1
+  brif v7, block2(v6), block1
+block1:
+  v8 = icmp sgt v2, v3
+  v9 = icmp slt v2, v3
+  v10 = isub v8, v9
+  jump block2(v10)
+block2(v11: i8):
+  switch v11, block6 [255: block3, 0: block4, 1: block5]
+block3:
+  v12 = iconst.i64 10
+  return v12
+block4:
+  v13 = iconst.i64 20
+  return v13
+block5:
+  v14 = iconst.i64 30
+  return v14
+block6: cold
+  trap 1
+}
+"#;
+    let run = |a: i64, b: i64, c: i32, d: i32| ("f", vec![Val::i64(a), Val::i64(b), Val::new(forge_ir::Type::I32, c as u32 as u128), Val::new(forge_ir::Type::I32, d as u32 as u128)]);
+    let runs = [run(1, 2, 0, 0), run(2, 1, 0, 0), run(-1, 2, 0, 0), run(5, 5, -1, 3), run(5, 5, 3, 3), run(5, 5, 4, -2), run(5, 5, i32::MIN, i32::MAX)];
+    let m = passes(src, &["jump_thread", "dce"]);
+    let t = text(&m, "f");
+    check_runs(src, &m, &runs);
+    assert_not(&t, "switch");
+    assert_not(&t, "isub");
+    assert_not(&t, "trap");
+    // `ne` and `ult` for the first field, `eq` and `slt` for the second.
+    assert_eq!(count(&t, "icmp"), 4, "{t}");
+    assert_eq!(count(&t, "icmp eq"), 1, "{t}");
+    assert_has(&t, "icmp ult v0, v1");
+    assert_has(&t, "icmp slt v2, v3");
+    opt(src, OptLevel::O3, &runs);
+}
+
 /// The address is needed in the block of the increment (it is stored on
 /// every turn): both pointers are live there whatever is done.
 #[test]

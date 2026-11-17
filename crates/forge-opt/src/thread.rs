@@ -42,7 +42,127 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if a | b | c | d | e {
         fold_constants(f);
     }
-    a | b | c | d | e
+    let g = ord_switch_dup(f);
+    a | b | c | d | e | g
+}
+
+/// A block that holds nothing but a `switch` on its only param is taken
+/// apart for the predecessors that pass it a three-way comparison (an
+/// `Ordering`, see `instcombine::ord3`): they compare and branch.
+///
+/// ```text
+/// a:    o1 = (x > y) - (x < y)              a:    brif (x != y), a2, b
+///       brif (x != y), j(o1), b             a2:   brif (x < y), less, greater
+/// b:    o2 = (z > w) - (z < w)        =>    b:    brif (z == w), equal, b2
+///       jump j(o2)                          b2:   brif (z < w), less, greater
+/// j(o): switch o [-1: less, 0: equal, 1: greater]
+/// ```
+/// `(a, b).cmp(&(c, d))` followed by a `match` on the result, the search
+/// of a B-tree node with a two-field key: the `Ordering` was made from the
+/// flags on each way in (`cset`, `csinv`), then extended and tested twice.
+/// A predecessor that got there because the two values differ skips the
+/// test for equality. The targets receive what the switch passed them:
+/// values that dominate its block, hence the predecessors too.
+pub fn ord_switch_dup(f: &mut Function) -> bool {
+    let entry = f.entry_block();
+    let mut incoming: Option<IncomingEdges> = None;
+    let mut home: Option<Vec<Block>> = None;
+    let mut changed = false;
+    for j in f.layout.clone() {
+        if Some(j) == entry || f.block_params(j).len() != 1 || f.block_insts(j).len() != 1 {
+            continue;
+        }
+        let p = f.block_params(j)[0];
+        let InstData::Switch { arg, table } = *f.inst(f.block_insts(j)[0]) else { continue };
+        if f.resolve(arg) != p {
+            continue;
+        }
+        let (cases, default): (SmallVec<[(u64, BlockCall); 4]>, BlockCall) = {
+            let t = &f.switches[table.index()];
+            (t.cases.iter().copied().collect(), t.default)
+        };
+        // The param is only switched on, and a few predecessors share the
+        // switch (each gets up to two compares of its own).
+        let passes_p = |bc: &BlockCall| f.list(bc.args).iter().any(|&a| f.resolve(a) == p);
+        if cases.len() > 3 || cases.iter().any(|c| passes_p(&c.1)) || passes_p(&default) {
+            continue;
+        }
+        let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&incoming.get_or_insert_with(|| incoming_edges(f))[j.index()]);
+        if edges.is_empty() || edges.len() > 4 {
+            continue;
+        }
+        for &(pt, e) in &edges {
+            let here = edge(f, pt, e as usize);
+            if here.block != j {
+                continue;
+            }
+            let a = f.resolve(f.list(here.args)[0]);
+            let Some((x, y, signed, vals)) = crate::instcombine::ord3(f, a, 0) else { continue };
+            if f.value_type(a) != f.value_type(p) {
+                continue;
+            }
+            let target = |bits: u128| cases.iter().find(|c| c.0 as u128 == bits).map_or(default, |c| c.1);
+            let (less, equal, greater) = (target(vals[0]), target(vals[1]), target(vals[2]));
+            // Did this edge already ask whether the two are equal?
+            let known_ne = match *f.inst(pt) {
+                InstData::Brif { cond, .. } => match f.value_inst_data(cond) {
+                    Some(&InstData::Icmp { cc, args: [c, d] }) => {
+                        let (c, d) = (f.resolve(c), f.resolve(d));
+                        ((c, d) == (x, y) || (c, d) == (y, x)) && ((cc == IntCC::Ne && e == 0) || (cc == IntCC::Eq && e == 1))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            let call = |f: &mut Function, bc: BlockCall| {
+                let vals: SmallVec<[Value; 4]> = f.list(bc.args).iter().copied().collect();
+                f.block_call(bc.block, &vals)
+            };
+            let cold = f.blocks[j.index()].cold;
+            let mut new: SmallVec<[Block; 2]> = SmallVec::new();
+            // Where the two differ: one target for both ways (`a == b`
+            // was all the `match` asked), or a second compare.
+            let differ = if less.block == greater.block && f.list(less.args) == f.list(greater.args) {
+                call(f, less)
+            } else {
+                let b2 = f.create_block();
+                f.blocks[b2.index()].cold = cold;
+                let (ci, cv) = make1(f, InstData::Icmp { cc: if signed { IntCC::Slt } else { IntCC::Ult }, args: [x, y] }, Type::I8);
+                f.append_inst(b2, ci);
+                let (l, g) = (call(f, less), call(f, greater));
+                let br = f.make_inst(InstData::Brif { cond: cv, then_dest: l, else_dest: g }, &[]);
+                f.append_inst(b2, br);
+                new.push(b2);
+                f.block_call(b2, &[])
+            };
+            let first = if known_ne {
+                differ
+            } else {
+                let b1 = f.create_block();
+                f.blocks[b1.index()].cold = cold;
+                let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [x, y] }, Type::I8);
+                f.append_inst(b1, ci);
+                let q = call(f, equal);
+                let br = f.make_inst(InstData::Brif { cond: cv, then_dest: q, else_dest: differ }, &[]);
+                f.append_inst(b1, br);
+                new.insert(0, b1);
+                f.block_call(b1, &[])
+            };
+            *edge_mut(f, pt, e as usize) = first;
+            let pb = home.get_or_insert_with(|| crate::util::inst_blocks(f)).get(pt.index()).copied().unwrap_or(j);
+            let at = f.layout.iter().position(|&b| b == pb).map_or(f.layout.len(), |k| k + 1);
+            f.layout.splice(at..at, new);
+            changed = true;
+        }
+        if changed {
+            // The edges of the targets changed.
+            incoming = None;
+        }
+    }
+    if changed {
+        remove_unreachable_blocks(f);
+    }
+    changed
 }
 
 /// Folds the operations whose operands are all constants. A block that
