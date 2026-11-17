@@ -6889,6 +6889,65 @@ block3(v13: i64):
     opt(src, OptLevel::O3, &runs);
 }
 
+/// A node search that leaves with the counter where the key is found and
+/// where it is passed, in two blocks out of the loop: each computes the
+/// old value from the new one, and the loop keeps one counter.
+#[test]
+fn a_counter_used_at_two_exits_is_recomputed_at_each() {
+    let src = r#"
+data @tab local rodata align 8 = "\01\00\00\00\00\00\00\00\07\00\00\00\00\00\00\00\02\00\00\00\00\00\00\00\09\00\00\00\00\00\00\00\03\00\00\00\00\00\00\00\0b\00\00\00\00\00\00\00"
+func @find(i64, i64) -> i64 export {
+block0(v0: i64, v30: i64):
+  v1 = symbol_addr @tab
+  v2 = iconst.i64 48
+  v3 = iadd v1, v2
+  v20 = iconst.i64 0
+  jump block1(v1, v20)
+block1(v4: i64, v5: i64):
+  v6 = icmp eq v4, v3
+  brif v6, block5, block2
+block2:
+  v7 = iconst.i64 16
+  v8 = iadd v4, v7
+  v9 = iconst.i64 1
+  v10 = iadd v5, v9
+  v11 = load.i64 v4+8
+  v12 = icmp eq v11, v0
+  brif v12, block3, block6
+block6:
+  v14 = icmp ugt v11, v0
+  brif v14, block4, block1(v8, v10)
+block3:
+  v15 = iadd v30, v5
+  return v15
+block4:
+  v16 = iconst.i64 3
+  v17 = imul v30, v16
+  v18 = iadd v17, v5
+  return v18
+block5:
+  v19 = iconst.i64 -7
+  return v19
+}
+"#;
+    let runs: Vec<_> = [7, 9, 11, 5, 8, 10, 100].iter().map(|&k| ("find", vec![Val::i64(k), Val::i64(1000)])).collect();
+    let before = passes(src, &[]);
+    let m = passes(src, &["bump", "sink", "dce"]);
+    let t = text(&m, "find");
+    check_runs(src, &m, &runs);
+    // The old counter is only read by its increment (and the old pointer
+    // by its own): the exits take the new one, less one.
+    // The old counter (v7) is only read by its increment now: the exits
+    // take the new one, less one, and the loop computes nothing more.
+    assert_eq!(count(&text(&before, "find"), "v7"), 4, "{t}");
+    assert_eq!(count(&t, "v7"), 2, "{t}");
+    assert_eq!(count(&t, "iconst.i64 -1\n"), 2, "{t}");
+    let body = t.split("block4:").next().unwrap();
+    assert_not(body, "iconst.i64 -1\n");
+    assert_eq!(count(body, "iadd"), 3, "{t}");
+    opt(src, OptLevel::O3, &runs);
+}
+
 /// The address is needed in the block of the increment (it is stored on
 /// every turn): both pointers are live there whatever is done.
 #[test]

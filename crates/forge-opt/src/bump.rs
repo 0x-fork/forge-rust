@@ -34,7 +34,9 @@
 //! edge out of a `brif` or a `switch`. Such an edge gets a block of its
 //! own that computes `q` on the way out, so that the turns that stay pay
 //! nothing (a B-tree's search of a node: the key's index when it is
-//! found or passed).
+//! found or passed). Uses of the old value in several blocks, all out of
+//! the loop (`return base + i` where the key is found, `base * 3 + i`
+//! where it is passed), each get their `q` where they are.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -229,15 +231,51 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
         if !ok || (after.is_empty() && passing.is_empty()) {
             continue;
         }
-        // `q` is worth its instruction only out of this block.
+        // `q` is worth its instruction only out of this block: behind one
+        // successor, where `sink` takes it, or, when the uses are behind
+        // several (the key that was found, and the one that was passed),
+        // in each of their blocks once they are all out of the loop: the
+        // turns that stay still pay nothing.
         let wholes: SmallVec<[Inst; 4]> = after.iter().filter(|a| a.1).map(|a| a.0).collect();
+        let mut out_of_loop = false;
         if !wholes.is_empty() {
             let behind = |s: Block| s != b && cfg.preds(s) == [b] && wholes.iter().all(|&u| inst_block[u.index()] != b && dt.dominates(s, inst_block[u.index()]));
             if !cfg.succs(b).iter().any(|&s| behind(s)) {
-                continue;
+                let ValueDef::Param(h, _) = f.values[param.index()].def else { continue };
+                // The loop: what reaches a jump back to `h` without leaving it.
+                let mut in_loop = BitSet::new(f.blocks.len());
+                in_loop.insert(h.index());
+                let mut work: SmallVec<[Block; 8]> = cfg.preds(h).iter().copied().filter(|&p| dt.is_reachable(p) && dt.dominates(h, p)).collect();
+                while let Some(x) = work.pop() {
+                    if !in_loop.contains(x.index()) {
+                        in_loop.insert(x.index());
+                        work.extend(cfg.preds(x).iter().copied().filter(|&p| dt.is_reachable(p)));
+                    }
+                }
+                if wholes.iter().any(|&u| in_loop.contains(inst_block[u.index()].index())) {
+                    continue;
+                }
+                out_of_loop = true;
             }
         }
-        let q = if wholes.is_empty() {
+        // `q` per block of uses, for uses out of the loop.
+        let mut qs: SmallVec<[(Block, Value); 4]> = SmallVec::new();
+        if out_of_loop {
+            for &u in &wholes {
+                let ub = inst_block[u.index()];
+                if qs.iter().any(|x| x.0 == ub) {
+                    continue;
+                }
+                let at = f.block_insts(ub).iter().position(|i| wholes.contains(i)).unwrap();
+                let ki = f.make_inst(InstData::Iconst { ty: Type::I64, imm: c.wrapping_neg() }, &[Type::I64]);
+                let kv = f.first_result(ki);
+                let qi = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [n, kv] }, &[Type::I64]);
+                f.blocks[ub.index()].insts.splice(at..at, [ki, qi]);
+                inst_block.resize(f.insts.len(), ub);
+                qs.push((ub, f.first_result(qi)));
+            }
+        }
+        let q = if wholes.is_empty() || out_of_loop {
             None
         } else {
             let ki = f.make_inst(InstData::Iconst { ty: Type::I64, imm: c.wrapping_neg() }, &[Type::I64]);
@@ -254,7 +292,10 @@ fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
                     *offset = (*offset as i64 - c) as i32;
                 }
                 _ => {
-                    let q = q.unwrap();
+                    let q = match q {
+                        Some(q) => q,
+                        None => qs.iter().find(|x| x.0 == inst_block[u.index()]).unwrap().1,
+                    };
                     let fam = &family;
                     let values = &f.values;
                     let res = |mut v: Value| {
