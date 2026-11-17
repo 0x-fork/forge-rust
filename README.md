@@ -656,7 +656,9 @@ back to its slot after its last use is reloaded where the loop begins).
 The B-tree searches and that loop are otherwise at par with cargo's
 best, instruction for instruction. Tried and not kept: frequency
 instead of depth for the allocator's block weights (same loop, same
-counts, +0.1% code); copying a loop's top test at the latches that jump
+counts, +0.1% code); the spill store at the one place where a value
+leaves its register instead of after its definition, when there is
+exactly one (not that loop's pointer; same counts, −1.6 KB); copying a loop's top test at the latches that jump
 back to it (−0.4% instructions for +0.3% code, and with the emitter's
 block order the copy branched the wrong way in a nested loop); chaining
 the side of an `if` that the layout already puts before the join (no
