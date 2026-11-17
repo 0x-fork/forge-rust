@@ -3984,6 +3984,41 @@ block7(v10: i64):
 }
 
 #[test]
+fn threading_folds_cleanup_parameters_before_the_invoking_call() {
+    // Both edge transformations must materialize their replacement values
+    // before a call that can transfer directly to this cleanup.
+    for expr in ["v6 = trunc.i8 v4", "v7 = iconst.i64 150\n  v6 = icmp ult v4, v7"] {
+        let src = format!(r#"
+unwind
+decl @may_unwind() import
+func @f(i8) -> i8 export {{
+block0(v0: i8):
+  brif v0, block1, block2
+block1:
+  v1 = iconst.i64 101
+  call @may_unwind()
+  invoke block3, unwind block4(v1)
+block2:
+  v2 = iconst.i64 202
+  call @may_unwind()
+  invoke block3, unwind block4(v2)
+block3:
+  v3 = iconst.i8 0
+  return v3
+block4(v4: i64): cold
+  v5 = landingpad
+  {expr}
+  return v6
+}}
+"#);
+        let m = passes(&src, &["jump_thread"]);
+        assert_not(&text(&m, "f"), "trunc.i8");
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        assert!(!forge_ir::unwind::has_invoke_tail(f));
+    }
+}
+
+#[test]
 fn threading_lifts_cleanup_constants_before_the_entry_invoke() {
     // A constant shared below a threaded cleanup must be available even
     // when the entry call unwinds. Putting it just before `invoke` would
