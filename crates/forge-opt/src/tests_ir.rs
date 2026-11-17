@@ -9141,3 +9141,79 @@ block5:
         check_runs(src, &m, &[("run", vec![Val::i64(which), Val::i64(7), Val::i64(5)])]);
     }
 }
+
+#[test]
+fn volatile_stores_into_a_temporary_stay_where_they_are() {
+    // A volatile store is an access of its own address at its own moment.
+    // It keeps a slot out of building in place, whether it sits in a
+    // dominating block (`forked`) or next to a copy into the slot
+    // (`wrapped`). A narrowed copy still moves the bytes it wrote, and the
+    // store is left alone (`sparse`: two readers).
+    let src = r#"
+func @grow(i64) local {
+block0(v0: i64):
+  return
+}
+func @forked(i64, i64, i64) export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store volatile v1, v3
+  store v2, v3+8
+  brif v2, block1, block2
+block1:
+  call @grow(v0)
+  jump block2
+block2:
+  v4 = iconst.i64 16
+  memcpy v0, v3, v4
+  return
+}
+func @wrapped(i64, i64, i64) export {
+  noalias_args 0 1
+  ss0 = slot 40 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  v4 = iconst.i64 32
+  memcpy v3, v1, v4
+  store volatile v2, v3+32
+  v5 = iconst.i64 40
+  memcpy v0, v3, v5
+  return
+}
+func @sparse(i64, i64, i64) export {
+  ss0 = slot 368 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store volatile v1, v3
+  store v2, v3+344
+  v4 = iconst.i64 368
+  brif v2, block1, block2
+block1:
+  memcpy v0, v3, v4
+  return
+block2:
+  memcpy v1, v3, v4
+  return
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "forked");
+    assert_has(&t, "store volatile v1, v3");
+    assert_has(&t, "memcpy v0, v3, v4");
+    let t = text(&m, "wrapped");
+    assert_has(&t, "store volatile v2, v3+32");
+    assert_eq!(count(&t, "memcpy"), 2, "{t}");
+    let t = text(&m, "sparse");
+    assert_has(&t, "store volatile v1, v3");
+    // Each copy is now the 8 bytes of the volatile store and the 8 of the
+    // other one.
+    assert_eq!(count(&t, "memcpy"), 4, "{t}");
+    assert_not(&t, "v3, v4");
+    assert_eq!(count(&t, "memcpy v0, v3, "), 1, "{t}");
+    // What follows in the pipeline keeps the three stores as well.
+    let m = passes(src, &["memcpyopt", "sroa", "instcombine", "cse", "memcpyopt", "dse", "dce"]);
+    for name in ["forked", "wrapped", "sparse"] {
+        assert_eq!(count(&text(&m, name), "store volatile"), 1, "{name}: {}", text(&m, name));
+    }
+}
