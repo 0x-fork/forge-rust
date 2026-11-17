@@ -108,6 +108,62 @@ int main() {
     }
 }
 
+/// `for x in &v { sum += x.a; other += x.b }`: the iterator advances its
+/// pointer first. The element is read through the advanced pointer
+/// (`bump`), and the first field's load absorbs the increment: one
+/// post-index load, no `add` and no `mov` on the back edge.
+#[test]
+fn an_iterator_step_is_a_post_index_load() {
+    require_cc!();
+    let ir = r#"
+func @sum(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v0, v2)
+block1(v3: i64, v4: i64):
+  v5 = icmp eq v3, v1
+  brif v5, block3, block2
+block2:
+  v6 = iconst.i64 16
+  v7 = iadd v3, v6
+  v8 = load.i64 v3
+  v9 = load.i64 v3+8
+  v10 = iadd v4, v8
+  v11 = bxor v10, v9
+  jump block1(v7, v11)
+block3:
+  return v4
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t sum(int64_t *, int64_t *);
+int main() {
+  int64_t a[8] = {1, 2, 3, 4, 5, 6, 7, 9};
+  printf("%lld %lld %lld\n", sum(a, a), sum(a, a + 2), sum(a, a + 8));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("sum", ir, c, opt), "0 3 1\n", "{opt:?}");
+    }
+    let obj = common::tmpdir().join(format!("sum-dis-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    // (No disassembler, or another target: nothing to check.)
+    if !dis.is_empty() && cfg!(target_arch = "aarch64") && std::env::var_os("FORGE_TEST_TRIPLE").is_none() {
+        // The loop: from its first instruction to the branch back.
+        let lines: Vec<&str> = dis.lines().filter(|l| l.contains('\t')).collect();
+        let back = lines.iter().rposition(|l| l.contains("\tb.")).unwrap();
+        let first = lines.iter().position(|l| l.contains("\tb.")).unwrap() + 1;
+        let body = lines[first..back].join("\n");
+        assert!(body.contains("], #0x10"), "post-index load:\n{dis}");
+        assert!(!body.contains("\tmov\t"), "no move in the loop:\n{dis}");
+        assert_eq!(body.matches("\tadd\t").count(), 1, "only the sum's add:\n{dis}");
+    }
+}
+
 /// Adjacent 32-bit loads and stores off one base become `ldp w`/`stp w`.
 #[test]
 fn adjacent_32_bit_accesses_are_paired() {
