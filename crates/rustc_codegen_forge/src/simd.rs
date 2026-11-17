@@ -1805,6 +1805,20 @@ fn codegen_x86_intrinsic_call<'tcx>(
         finish_dest(fx, d);
         return;
     }
+    if matches!(rest, "sse.cmp.ps" | "sse.cmp.ss" | "sse2.cmp.pd" | "sse2.cmp.sd") {
+        let (x, y) = (op(fx, 0), op(fx, 1));
+        let vt = vec_ty(fx, x.layout().ty).unwrap();
+        let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+        let predicate = op(fx, 2).load_scalar(fx);
+        let Some(predicate) = fx.bcx.func.iconst_value(predicate).filter(|&p| (0..8).contains(&p)) else {
+            fx.tcx.dcx().span_fatal(span, "legacy SSE comparison predicate must be an immediate in 0..8");
+        };
+        let (_, instruction) = rest.split_once('.').unwrap();
+        let name = format!("__forge_x86_{}_{predicate}", instruction.replace('.', ""));
+        let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+        store_v(fx, ret, r, vt);
+        return;
+    }
     if matches!(rest, "sse.rcp.ps" | "sse.rcp.ss" | "sse.rsqrt.ps" | "sse.rsqrt.ss") {
         let x = op(fx, 0);
         let vt = vec_ty(fx, x.layout().ty).unwrap();

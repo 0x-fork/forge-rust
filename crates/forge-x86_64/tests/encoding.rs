@@ -918,6 +918,8 @@ fn cases() -> Vec<Case> {
     let valui: &[(SseOp, &str)] = &[
         (CMPPS, "cmpps"),
         (CMPPD, "cmppd"),
+        (CMPSS, "cmpss"),
+        (CMPSD, "cmpsd"),
         (SHUFPS, "shufps"),
         (SHUFPD, "shufpd"),
         (PALIGNR, "palignr"),
@@ -928,7 +930,7 @@ fn cases() -> Vec<Case> {
     for (k, &(op, m)) in valui.iter().enumerate() {
         let (ra, rb, rc) = (xm(3 * k), xm(3 * k + 4), xm(3 * k + 11));
         let (a, b_, c) = (xn(ra), xn(rb), xn(rc));
-        let imm = [1u8, 2, 0x4e, 3, 8, 0x30, 9, 0x0b][k];
+        let imm = [1u8, 2, 5, 7, 0x4e, 3, 8, 0x30, 9, 0x0b][k];
         t.c(MInst::VAluImm { op, rd: ra, rn: ra, rm: rb, imm }, format!("{m} {a}, {b_}, {imm}"));
         t.c(MInst::VAluImm { op, rd: ra, rn: rb, rm: rc, imm }, format!("movaps {a}, {b_}; {m} {a}, {c}, {imm}"));
         t.c(

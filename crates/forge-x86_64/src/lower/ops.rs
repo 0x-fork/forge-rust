@@ -1220,6 +1220,20 @@ impl<'a> Lower<'a> {
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
         if let Ok(RelocTarget::Func(id)) = target
+            && let Some((op, imm)) = sse_compare(&self.decls.func(id).name)
+        {
+            if args.len() != 2 || sig.params.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE comparison intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
             && let Some((op, scalar)) = sse_estimate(&self.decls.func(id).name)
         {
             if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
@@ -1473,6 +1487,19 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
     }
 }
 
+fn sse_compare(name: &str) -> Option<(SseOp, u8)> {
+    let (name, predicate) = name.strip_prefix(crate::X86_INTRINSIC_PREFIX)?.rsplit_once('_')?;
+    let imm = predicate.parse::<u8>().ok().filter(|&p| p < 8)?;
+    let op = match name {
+        "cmpps" => sse::CMPPS,
+        "cmpss" => sse::CMPSS,
+        "cmppd" => sse::CMPPD,
+        "cmpsd" => sse::CMPSD,
+        _ => return None,
+    };
+    Some((op, imm))
+}
+
 fn sse_estimate(name: &str) -> Option<(SseOp, bool)> {
     Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
         "rcpps" => (sse::RCPPS, false),
@@ -1510,6 +1537,34 @@ fn sse_minmax(name: &str) -> Option<SseOp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_comparisons_keep_predicate_and_operand_order() {
+        for (name, expected) in [("cmpps", sse::CMPPS), ("cmpss", sse::CMPSS),
+            ("cmppd", sse::CMPPD), ("cmpsd", sse::CMPSD)] {
+            for predicate in 0..8 {
+                let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+                let mut decls = ModuleDecls::default();
+                let callee = decls.declare_func(&format!("__forge_x86_{name}_{predicate}"), sig.clone(), forge_ir::Linkage::Import);
+                let mut f = Function::new("test", sig);
+                let mut ssa = forge_ir::builder::SsaState::default();
+                let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+                let entry = b.create_block();
+                let a = b.append_block_param(entry, Type::V128);
+                let z = b.append_block_param(entry, Type::V128);
+                b.switch_to_block(entry);
+                let call = b.call(callee, &[a, z], &[Type::V128]);
+                let r = b.func.first_result(call);
+                b.ret(&[r]);
+                b.seal_all_blocks();
+                let mut c = super::super::LowerCtx::default();
+                Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+                assert!(!c.has_calls);
+                assert_eq!(c.insts.iter().filter(|i| matches!(i,
+                    MInst::VAluImm { op, imm, .. } if *op == expected && *imm == predicate)).count(), 1);
+            }
+        }
+    }
 
     #[test]
     fn sse_estimates_preserve_scalar_upper_lanes() {

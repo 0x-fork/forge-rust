@@ -47,6 +47,8 @@
 ///   conversions with native rounding, invalid-input and upper-lane behavior.
 /// * `__forge_x86_{rcp,rsqrt}{ps,ss}(v128) -> v128`: native estimates;
 ///   scalar forms preserve the source vector's upper lanes.
+/// * `__forge_x86_cmp{ps,ss,pd,sd}_<predicate>(v128, v128) -> v128`:
+///   native legacy SSE comparisons (predicates 0 through 7).
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
 pub mod abi;
