@@ -253,8 +253,8 @@ fn refs_in<'a>(table: &mut rustc_hash::FxHashMap<&'a str, u32>, syms: &mut Vec<S
 }
 
 /// The linkage in what follows the name of a `decl`, `func` or `data` line.
-fn linkage_of(after_name: &str) -> Option<&str> {
-    after_name.split_ascii_whitespace().find(|w| matches!(*w, "import" | "export" | "hidden" | "local" | "weak"))
+fn linkage_of(after_name: &str) -> Option<ir::Linkage> {
+    after_name.split_ascii_whitespace().find_map(ir::Linkage::from_name)
 }
 
 fn scan(path: &Path) -> Result<Scan, String> {
@@ -302,11 +302,11 @@ fn scan(path: &Path) -> Result<Scan, String> {
             let id = intern(&mut table, &mut syms, name);
             let defined = line.starts_with("func");
             let s = &mut syms[id as usize];
-            s.own = link == "local" && !is_mangled(name);
+            s.own = link == ir::Linkage::Local && !is_mangled(name);
             if defined {
                 s.root = match link {
-                    "local" => false,
-                    "hidden" | "export" => !internal.contains(name) || asm.contains(name),
+                    ir::Linkage::Local => false,
+                    ir::Linkage::Hidden | ir::Linkage::Export => !internal.contains(name) || asm.contains(name),
                     _ => true,
                 };
                 let brace = line.strip_suffix(" {").ok_or_else(bad)?.len() + pos;
@@ -317,9 +317,9 @@ fn scan(path: &Path) -> Result<Scan, String> {
             let link = linkage_of(&r[name.len()..]).ok_or_else(bad)?;
             let id = intern(&mut table, &mut syms, name);
             let s = &mut syms[id as usize];
-            s.own = link == "local";
-            s.root = !matches!(link, "local" | "import");
-            if link != "import" {
+            s.own = link == ir::Linkage::Local;
+            s.root = link.is_definition() && link != ir::Linkage::Local;
+            if link.is_definition() {
                 // The relocations follow the contents (a string, with `\`
                 // escapes).
                 let mut tail = &r[name.len()..];

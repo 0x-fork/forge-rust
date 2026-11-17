@@ -16,7 +16,7 @@ unsafe extern "C" {
 // The initializer also takes the address of the Rust pointer cell.
 static MISSING_CELL: &Callback = unsafe { &forge_missing_fn };
 
-fn main() {
+pub fn check() {
     unsafe {
         assert!(forge_missing_fn.is_none());
         assert!(std::hint::black_box(MISSING_CELL).is_none());

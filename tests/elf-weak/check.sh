@@ -10,9 +10,13 @@ trap 'rm -rf "$out"' EXIT
 args=(--target "$target" --edition 2024)
 if [[ -n ${LINKER:-} ]]; then args+=("-Clinker=$LINKER"); fi
 "$rustc" +nightly "${args[@]}" "$here/provider.rs" --crate-type=lib --emit=obj -o "$out/provider.o"
+# O3 also exercises importing a dependency's weak declarations from its LTO sidecar.
+export FORGE_LTO=1
 for opt in 0 3; do
-    "$rustc" +nightly "${args[@]}" "$here/pointers.rs" "-Zcodegen-backend=$plugin" \
-        "-Copt-level=$opt" "-Clink-arg=$out/provider.o" -o "$out/pointers"
+    forge_args=("${args[@]}" "-Zcodegen-backend=$plugin" "-Copt-level=$opt")
+    "$rustc" +nightly "${forge_args[@]}" "$here/pointers.rs" --crate-type=rlib -o "$out/libpointers.rlib"
+    "$rustc" +nightly "${forge_args[@]}" - --extern "pointers=$out/libpointers.rlib" \
+        "-Clink-arg=$out/provider.o" -o "$out/pointers" <<< 'fn main() { pointers::check(); }'
     if [[ -n ${RUNNER:-} ]]; then "$RUNNER" "$out/pointers"; else "$out/pointers"; fi
     echo "$target O$opt passed absent and present weak function and data pointers"
 done
