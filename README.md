@@ -162,6 +162,14 @@ the compiler and unwind), and any crate the backend cannot compile yet
 with loops). In that case
 the first attempt fails, `forge` records it in the store and runs cargo
 again with LLVM for that crate; later builds go straight to LLVM.
+Either way the build says it, one `forge: warning:` line per such crate
+in every build that has it, with the reason. A panic of the plugin (a
+bug of the backend) is named as such, with the panic's place and message:
+``forge: warning: the Forge backend panicked on `dep` (crates/..:390:13:
+forge-opt: pass `jump_thread` produced invalid IR: ..): using LLVM for
+that crate and continuing the build``. (`FORGE_TEST_PANIC=<crate>` makes
+the plugin panic in a crate, for the test of this in
+`tests/run_forge_cargo.sh`.)
 
 ### Design
 
@@ -671,9 +679,11 @@ the side of an `if` that the layout already puts before the join (no
 change); a callee with one call site taken beyond 1,000 instructions
 (2,000, 4,000: same counts, +0.75% and +1.2% code); the caller-size and
 rare-block inlining limits lifted (same counts, +1.9% and +1.7% code).
-`FORGE_VERIFY_EACH_PASS=1` fails on carnet since before this (main
-3e60689): `jump_thread` leaves a use its definition does not dominate in
-rustls' `ServerNamePayload::read`, and that crate falls back to LLVM.
+`FORGE_VERIFY_EACH_PASS=1` failed on carnet since before this (main
+3e60689): `jump_thread` left a use its definition does not dominate in
+rustls' `ServerNamePayload::read`, and that crate fell back to LLVM
+(fixed since: a constant lifted to an entry block that ends in an
+invoking call goes before that call).
 
 ### Whole program (the default of `forge build --release`)
 

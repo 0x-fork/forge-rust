@@ -262,6 +262,30 @@ log=$($FORGE build --release 2>&1 && $FORGE clean -q && $FORGE build --release 2
 case "$log" in *"error"*) echo "FAIL  the fallback is not remembered: $log"; fails=$((fails + 1)) ;; *) echo "ok    the fallback is remembered: no failed attempt the next time" ;; esac
 cd $W
 
+# A crate the plugin panics on is compiled with LLVM too, and forge says so
+# in one line with the crate and the panic message: in that build, and in
+# every later build that has the crate (the fallback is remembered).
+mkdir -p $T/pn/src $T/pn/dep/src
+printf '[package]\nname = "pn"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ndep = { path = "dep" }\n\n[profile.release]\npanic = "abort"\n' > $T/pn/Cargo.toml
+printf '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"\n' > $T/pn/dep/Cargo.toml
+echo 'pub fn twice(x: u32) -> u32 { x * 2 }' > $T/pn/dep/src/lib.rs
+echo 'fn main() { println!("{}", dep::twice(21)); }' > $T/pn/src/main.rs
+cd $T/pn
+log=$(FORGE_TEST_PANIC=dep $FORGE build --release 2>&1); check "a crate the plugin panics on does not fail the build" 0 $?
+check "... and the program is right" "42" "$(./target/release/pn)"
+warn=$(echo "$log" | grep '^forge: warning: ')
+check "... one warning line" 1 "$(echo "$warn" | grep -c .)"
+contains "... that names the crate" 'the Forge backend panicked on `dep` (' "$warn"
+contains "... and the panic message" 'FORGE_TEST_PANIC: asked to panic in this crate): using LLVM for that crate' "$warn"
+$FORGE clean -q
+log=$(FORGE_TEST_PANIC=dep $FORGE build --release 2>&1); check "the next build does not fail either" 0 $?
+warn=$(echo "$log" | grep '^forge: warning: ')
+check "... and warns again, once" 1 "$(echo "$warn" | grep -c .)"
+contains "... with the crate and the panic message" 'panicked on `dep` (' "$warn"
+contains "... as a fallback of an earlier build" 'FORGE_TEST_PANIC: asked to panic in this crate) in an earlier build: `dep` is compiled with LLVM' "$warn"
+case "$log" in *"error"*) echo "FAIL  the panic is not remembered: $log"; fails=$((fails + 1)) ;; *) echo "ok    ... without another failed attempt" ;; esac
+cd $W
+
 # Registry dependencies are shared between projects.
 for p in one two; do
   mkdir -p $T/$p && cp -R $ROOT/bench/realworld/Cargo.toml $ROOT/bench/realworld/src $T/$p/

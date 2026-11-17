@@ -756,6 +756,27 @@ fn llvm_only_marker(ctx: &Ctx, inv: &Invocation) -> PathBuf {
     ctx.store_root.join("v1/llvm-only").join(h.hex())
 }
 
+/// How the recorded reason of a fallback starts when the plugin panicked.
+pub const PANIC_REASON: &str = "the backend panicked at ";
+
+/// The first panic in rustc's stderr, on one line: `<file>:<line>:<col>:
+/// <first line of the message>` (later panics are the threads that waited
+/// for the first one).
+fn panic_message(stderr: &str) -> Option<String> {
+    let mut lines = stderr.lines();
+    let at = lines.by_ref().find_map(|l| l.strip_prefix("thread '")?.split_once(" panicked at ").map(|(_, at)| at))?;
+    let msg = lines.next().unwrap_or("").trim();
+    let msg: String = if msg.chars().count() > 300 { msg.chars().take(300).chain("...".chars()).collect() } else { msg.into() };
+    Some(format!("{} {msg}", at.trim()).trim_end().to_string())
+}
+
+/// The reason recorded in an LLVM-only marker (`<crate>: <reason>`).
+fn marker_reason(marker: &Path) -> String {
+    let text = fs::read_to_string(marker).unwrap_or_default();
+    let line = text.lines().next().unwrap_or("");
+    line.split_once(": ").map_or(line, |(_, r)| r).to_string()
+}
+
 /// A unit compiled with Forge failed. If the backend is to blame (an
 /// unsupported construct, a crash), remember to use LLVM for this unit and
 /// tell the front-end, which runs cargo again. The metadata rustc already
@@ -768,7 +789,12 @@ fn note_backend_failure(ctx: &Ctx, inv: &Invocation, marker: &Path, code: Option
     if blamed.is_none() && !crashed {
         return;
     }
-    let reason = blamed.and_then(|l| json_string_field(l, "message")).unwrap_or_else(|| "the backend crashed".into());
+    // A panic of the plugin is a bug of the backend, not a construct it
+    // does not know yet: say what it said.
+    let reason = match panic_message(&text) {
+        Some(p) => format!("{PANIC_REASON}{p}"),
+        None => blamed.and_then(|l| json_string_field(l, "message")).unwrap_or_else(|| "the backend crashed".into()),
+    };
     let reason = reason.replace(['\t', '\n', '\\'], " ");
     let _ = fs::create_dir_all(marker.parent().unwrap());
     if fs::write(marker, format!("{}: {reason}\n", inv.crate_name)).is_ok() {
@@ -1067,6 +1093,11 @@ pub fn run(args: &[String]) -> i32 {
 
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
+    if let Some(m) = marker.as_ref().filter(|_| !uses_forge) {
+        // An earlier build gave up on this unit: the front-end says so in
+        // every build that has it, a program is not all Forge's code.
+        session_log(&ctx, "llvm", &inv, 0, 0, &marker_reason(m));
+    }
     let marker = marker.filter(|_| uses_forge);
     let env = tracked_env(std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))));
     let mut extra = Vec::new();
@@ -1216,6 +1247,38 @@ mod tests {
             let forge = inv.uses_forge(&self.ctx);
             level1_key(&self.ctx, &inv, "/reg/foo-1.2.3", &self.paths, &self.env, &[], forge).0
         }
+    }
+
+    #[test]
+    fn the_first_panic_of_the_plugin_is_the_reason_of_a_fallback() {
+        let stderr = "{\"$message_type\":\"diagnostic\",\"message\":\"unused\"}\n\
+            \nthread '<unnamed>' (139184714) panicked at crates/forge-opt/src/lib.rs:390:13:\n\
+            forge-opt: pass `jump_thread` produced invalid IR: verifier error in f: i1 in block2 uses v8\n\
+            func @f(i64) local {\nstack backtrace:\n\
+            thread 'lto cgu.00' (139184709) panicked at crates/forge-opt/src/inline.rs:748:9:\n\
+            a scoped thread panicked\n\
+            error: the compiler unexpectedly panicked. This is a bug\n";
+        assert_eq!(
+            panic_message(stderr).as_deref(),
+            Some("crates/forge-opt/src/lib.rs:390:13: forge-opt: pass `jump_thread` produced invalid IR: verifier error in f: i1 in block2 uses v8")
+        );
+        assert_eq!(panic_message("error: linking with `cc` failed\n"), None);
+        // A long message is cut, and the reason stays on one line.
+        let long = format!("thread 'rustc' panicked at a.rs:1:2:\n{}\nmore\n", "x".repeat(1000));
+        let p = panic_message(&long).unwrap();
+        assert!(p.starts_with("a.rs:1:2: xxx") && p.ends_with("...") && p.len() < 330 && !p.contains('\n'), "{p}");
+
+        // The marker keeps it, and the session log of a later build has it.
+        let mut f = Fixture::new("panic-reason");
+        let session = f.dir.join("session");
+        f.ctx.session = Some(session.clone());
+        let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
+        let marker = llvm_only_marker(&f.ctx, &inv);
+        note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr.as_bytes());
+        let reason = marker_reason(&marker);
+        assert!(reason.starts_with("the backend panicked at crates/forge-opt/src/lib.rs:390:13: forge-opt: pass `jump_thread`"), "{reason}");
+        let log = fs::read_to_string(&session).unwrap();
+        assert_eq!(log, format!("fallback\tfoo\t0\t0\t{reason}\n"));
     }
 
     #[test]

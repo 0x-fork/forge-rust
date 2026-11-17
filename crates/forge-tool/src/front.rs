@@ -472,6 +472,21 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, Str
     Ok(args)
 }
 
+/// The line that says a crate is compiled with LLVM because the Forge
+/// backend failed on it: now (`earlier` false) or in a build before this
+/// one. A panic of the plugin is named as such, with its message.
+fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
+    let what = match reason.strip_prefix(crate::wrapper::PANIC_REASON) {
+        Some(p) => format!("the Forge backend panicked on `{krate}` ({p})"),
+        None => format!("the Forge backend cannot compile `{krate}` yet ({reason})"),
+    };
+    if earlier {
+        format!("forge: warning: {what} in an earlier build: `{krate}` is compiled with LLVM")
+    } else {
+        format!("forge: warning: {what}: using LLVM for that crate and continuing the build")
+    }
+}
+
 fn summarize(session: &Path) -> Option<String> {
     let text = fs::read_to_string(session).ok()?;
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored, mut copied) = (0u64, 0u64, 0u64, 0u64, 0u64, false);
@@ -716,6 +731,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     };
     let mut status = spawn(&mut cmd);
     let mut fallbacks = 0;
+    let mut warned: Vec<String> = Vec::new();
     for _ in 0..100 {
         let log = fs::read_to_string(&session).unwrap_or_default();
         let new: Vec<&str> = log.lines().filter(|l| l.starts_with("fallback\t")).skip(fallbacks).collect();
@@ -724,10 +740,20 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
         }
         for line in &new {
             let f: Vec<&str> = line.split('\t').collect();
-            eprintln!("forge: the Forge backend cannot compile `{}` yet ({}): using LLVM for that crate and continuing the build", f[1], f.get(4).unwrap_or(&""));
+            eprintln!("{}", fallback_warning(f[1], f.get(4).unwrap_or(&""), false));
+            warned.push(f[1].to_string());
         }
         fallbacks += new.len();
         status = spawn(&mut cmd);
+    }
+    // The units an earlier build gave up on are compiled with LLVM without
+    // another attempt: say it in every build that has them.
+    for line in fs::read_to_string(&session).unwrap_or_default().lines().filter(|l| l.starts_with("llvm\t")) {
+        let f: Vec<&str> = line.split('\t').collect();
+        if !warned.iter().any(|w| w == f[1]) {
+            eprintln!("{}", fallback_warning(f[1], f.get(4).unwrap_or(&""), true));
+            warned.push(f[1].to_string());
+        }
     }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
     if std::env::var_os("FORGE_VERBOSE").is_some() {
