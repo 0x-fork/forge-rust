@@ -787,6 +787,13 @@ fn cases() -> Vec<Case> {
     t.c(MInst::FMov { rd: x(0), rn: x(1) }, "movaps xmm0, xmm1");
     t.c(MInst::FMov { rd: x(8), rn: x(3) }, "movaps xmm8, xmm3");
     t.c(MInst::FMov { rd: x(2), rn: x(14) }, "movaps xmm2, xmm14");
+    // Exact packed float-to-integer conversions, including MXCSR rounding.
+    for (op, mnemonic) in [(sse::CVTPS2DQ, "cvtps2dq"), (sse::CVTTPS2DQ, "cvttps2dq"),
+        (sse::CVTPD2DQ, "cvtpd2dq"), (sse::CVTTPD2DQ, "cvttpd2dq")] {
+        for (rd, rn) in [(x(0), x(1)), (x(9), x(13)), (x(12), x(12))] {
+            t.c(MInst::VUn { op, rd, rn }, format!("{mnemonic} {}, {}", xn(rd), xn(rn)));
+        }
+    }
     t.c(MInst::FMov { rd: x(5), rn: x(5) }, "");
     t.c(MInst::VMov { rd: x(13), rn: x(9) }, "movaps xmm13, xmm9");
     t.c(MInst::VMov { rd: x(7), rn: x(6) }, "movaps xmm7, xmm6");

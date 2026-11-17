@@ -1220,6 +1220,21 @@ impl<'a> Lower<'a> {
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
         if let Ok(RelocTarget::Func(id)) = target
+            && let Some(op) = sse_convert(&self.decls.func(id).name)
+        {
+            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE conversion intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            // Native conversion honors MXCSR and returns integer-indefinite
+            // on invalid inputs. The double forms also clear the upper lanes.
+            self.emit(MInst::VUn { op, rd, rn });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
             && let Some(op) = sse_minmax(&self.decls.func(id).name)
         {
             if args.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
@@ -1439,6 +1454,16 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
     }
 }
 
+fn sse_convert(name: &str) -> Option<SseOp> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "cvtps2dq" => sse::CVTPS2DQ,
+        "cvttps2dq" => sse::CVTTPS2DQ,
+        "cvtpd2dq" => sse::CVTPD2DQ,
+        "cvttpd2dq" => sse::CVTTPD2DQ,
+        _ => return None,
+    })
+}
+
 fn sse_minmax(name: &str) -> Option<SseOp> {
     Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
         "minps" => sse::MINPS,
@@ -1456,6 +1481,30 @@ fn sse_minmax(name: &str) -> Option<SseOp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_conversions_use_native_rounding_and_no_call_clobbers() {
+        for (name, expected) in [("cvtps2dq", sse::CVTPS2DQ), ("cvttps2dq", sse::CVTTPS2DQ),
+            ("cvtpd2dq", sse::CVTPD2DQ), ("cvttpd2dq", sse::CVTTPD2DQ)] {
+            let sig = Signature::new(&[Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VUn { op, .. } if *op == expected)).count(), 1);
+        }
+    }
 
     #[test]
     fn sse_minmax_is_an_ordered_native_instruction() {

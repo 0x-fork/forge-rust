@@ -313,6 +313,9 @@ pub mod sse {
     pub const SHUFPD: SseOp = p(0x0FC6);
     pub const CVTDQ2PS: SseOp = n(0x0F5B);
     pub const CVTTPS2DQ: SseOp = s(0x0F5B);
+    pub const CVTPS2DQ: SseOp = p(0x0F5B);
+    pub const CVTPD2DQ: SseOp = d(0x0FE6);
+    pub const CVTTPD2DQ: SseOp = p(0x0FE6);
     pub const PXOR: SseOp = p(0x0FEF);
     pub const PAND: SseOp = p(0x0FDB);
     pub const PANDN: SseOp = p(0x0FDF);

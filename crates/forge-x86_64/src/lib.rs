@@ -43,6 +43,8 @@
 /// * `__forge_x86_xgetbv(xcr: i32) -> i64`: `xgetbv`, `eax | edx << 32`.
 /// * `__forge_x86_{min,max}{ps,ss,pd,sd}(v128, v128) -> v128`: native SSE
 ///   semantics, including second-operand NaNs/zeros and scalar upper lanes.
+/// * `__forge_x86_cvt{,t}{ps,pd}2dq(v128) -> v128`: packed float-to-i32
+///   conversions with native rounding, invalid-input and upper-lane behavior.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
 pub mod abi;
