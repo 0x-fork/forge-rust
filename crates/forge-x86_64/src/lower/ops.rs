@@ -1220,6 +1220,28 @@ impl<'a> Lower<'a> {
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
         if let Ok(RelocTarget::Func(id)) = target
+            && self.decls.func(id).name == "__forge_x86_prefetch"
+        {
+            if args.len() != 4 || sig.params.iter().map(|p| p.ty).collect::<Vec<_>>() != [Type::PTR, Type::I32, Type::I32, Type::I32]
+                || !sig.returns.is_empty()
+            {
+                return unsupported("prefetch intrinsic signature");
+            }
+            // Hint expressions are normally constant after optimization.
+            // At O0 an unresolved hint may conservatively use T0: prefetch
+            // locality, read/write intent, and cache type are advisory.
+            let locality = self.iconst(args[2]).filter(|&k| k < 4).unwrap_or(3) as usize;
+            let instruction_cache = self.iconst(args[3]) == Some(0);
+            for &hint in &args[1..] { self.consume(hint); }
+            if instruction_cache {
+                self.consume(args[0]);
+            } else {
+                let base = self.reg(args[0]);
+                self.emit(MInst::Prefetch { hint: [0, 3, 2, 1][locality], mem: AMode::Base { base, disp: 0 } });
+            }
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
             && let Some((op, imm)) = sse_compare(&self.decls.func(id).name)
         {
             if args.len() != 2 || sig.params.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
@@ -1545,6 +1567,34 @@ fn sse_binary(name: &str) -> Option<SseOp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_is_a_native_hint_without_call_or_flag_clobbers() {
+        for (locality, expected) in [(0, 0), (1, 3), (2, 2), (3, 1)] {
+            let sig = Signature::new(&[Type::PTR], &[]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func("__forge_x86_prefetch",
+                Signature::new(&[Type::PTR, Type::I32, Type::I32, Type::I32], &[]), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::PTR);
+            b.switch_to_block(entry);
+            let rw = b.iconst(Type::I32, 0);
+            let locality = b.iconst(Type::I32, locality);
+            let cache = b.iconst(Type::I32, 1);
+            b.call(callee, &[a, rw, locality, cache], &[]);
+            b.ret(&[]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            let hints: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Prefetch { hint, .. } if *hint == expected)).collect();
+            assert_eq!(hints.len(), 1);
+            assert!(hints[0].keeps_flags());
+        }
+    }
 
     #[test]
     fn sse_comparisons_keep_predicate_and_operand_order() {

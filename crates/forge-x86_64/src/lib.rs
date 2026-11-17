@@ -51,6 +51,8 @@
 ///   native legacy SSE comparisons (predicates 0 through 7).
 /// * `__forge_x86_ps{ll,rl,ra}{w,d,q}(v128, v128) -> v128`: SSE2 packed
 ///   shifts using the low 64 bits of the count (no arithmetic qword form).
+/// * `__forge_x86_prefetch(i64, i32, i32, i32) -> ()`: non-faulting cache
+///   hint with LLVM's address, read/write intent, locality and cache type.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
 pub mod abi;

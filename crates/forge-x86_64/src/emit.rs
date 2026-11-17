@@ -743,6 +743,7 @@ fn slot_of(mi: &MInst) -> Option<u32> {
         | MInst::Load { mem, .. }
         | MInst::Store { mem, .. }
         | MInst::StoreImm { mem, .. }
+        | MInst::Prefetch { mem, .. }
         | MInst::VAluMem { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::LockXadd { mem, .. }
@@ -1890,6 +1891,10 @@ impl Emitter<'_> {
                     (true, Sz::W) => enc::rr(self.code, 0, w, 0x0FBF, d, n, 0),
                     (true, _) => enc::rr(self.code, 0, true, 0x63, d, n, 0),
                 }
+            }
+            MInst::Prefetch { hint, mem } => {
+                let m = self.amode(mem);
+                enc::rm(self.code, 0, false, 0x0F18, hint, m, false);
             }
             MInst::Load { op, rd, mem } => {
                 let m = self.amode(mem);

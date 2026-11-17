@@ -533,6 +533,8 @@ pub enum MInst {
     /// `cmpxchg` loop.
     AtomicRmwLoop { op: RmwOp, sz: Sz, mem: AMode, rs: Reg },
     Mfence,
+    /// Non-faulting cache hint: ModRM extension 0=NTA, 1=T0, 2=T1, 3=T2.
+    Prefetch { hint: u8, mem: AMode },
 
     // -------------------------------------------------------- addresses
     SymbolAddr { rd: Reg, target: RelocTarget, offset: i32, got: bool },
@@ -637,7 +639,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } => v(rn, Use),
-            MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } => amode(mem, &mut v),
+            MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::CmpMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)
@@ -788,6 +790,7 @@ impl MInst {
                 | MInst::Load { .. }
                 | MInst::Store { .. }
                 | MInst::StoreImm { .. }
+                | MInst::Prefetch { .. }
                 | MInst::Setcc { .. }
                 | MInst::Cmov { .. }
                 | MInst::FMov { .. }

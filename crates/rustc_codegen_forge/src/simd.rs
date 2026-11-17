@@ -1122,6 +1122,16 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     span: Span,
 ) {
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    if name == "llvm.prefetch.p0" {
+        let values: Vec<_> = (0..args.len()).map(|i| op(fx, i).load_scalar(fx)).collect();
+        // llvm.prefetch is an optional, non-trapping hint (LLVM LangRef).
+        // Preserve computed hint operands until instruction selection: stdarch
+        // forms them with integer operations on const-generic parameters.
+        if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+            fx.lib_call("__forge_x86_prefetch", &[Type::PTR, Type::I32, Type::I32, Type::I32], &[], &values);
+        }
+        return;
+    }
     // x86: spin-loop hint and fences.
     match name {
         "llvm.x86.sse2.pause" => return,

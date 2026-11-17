@@ -801,6 +801,10 @@ fn cases() -> Vec<Case> {
             t.c(MInst::VUn { op, rd, rn }, format!("{mnemonic} {}, {}", xn(rd), xn(rn)));
         }
     }
+    for (hint, name) in [(0, "prefetchnta"), (1, "prefetcht0"), (2, "prefetcht1"), (3, "prefetcht2")] {
+        t.c(MInst::Prefetch { hint, mem: mb(g(13), 17) }, format!("{name} [r13 + 17]"));
+        t.c(MInst::Prefetch { hint, mem: mx(g(12), g(9), 2, -32) }, format!("{name} [r12 + r9*4 - 32]"));
+    }
     t.c(MInst::FMov { rd: x(5), rn: x(5) }, "");
     t.c(MInst::VMov { rd: x(13), rn: x(9) }, "movaps xmm13, xmm9");
     t.c(MInst::VMov { rd: x(7), rn: x(6) }, "movaps xmm7, xmm6");
