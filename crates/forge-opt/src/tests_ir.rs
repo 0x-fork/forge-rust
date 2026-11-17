@@ -7516,7 +7516,7 @@ block0(v0: i64, v1: i64):
 
 #[test]
 fn a_large_caller_takes_small_callees_only_outside_its_loops() {
-    // `helper` costs 60, `small` 8. `big` has 160 instructions of its own
+    // `helper` costs 60, `small` 8. `big` has 120 instructions of its own
     // before it calls them: only `small` is taken. `helper` is taken by a
     // small caller, in a loop of a large one, by a recursive one, by a
     // large one that the recursive one calls (`leaf`), and by a large one
@@ -7585,7 +7585,7 @@ block0(v0: i64, v1: i64):
 "#,
         h = stores(60, 200),
         s = stores(8, 300),
-        b = stores(160, 0)
+        b = stores(120, 0)
     );
     let m = opt(&src, OptLevel::O3, &[]);
     assert_not(&text(&m, "little"), "call");
@@ -7662,7 +7662,7 @@ block0(v0: i64, v1: i64):
 "#,
         h = stores(55, 200),
         hb = stores(150, 200),
-        b = stores(160, 0)
+        b = stores(120, 0)
     );
     let m = opt(&src, OptLevel::O3, &[]);
     assert_not(&text(&m, "builds"), "call @mk");
