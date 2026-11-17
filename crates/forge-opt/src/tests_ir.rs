@@ -9265,3 +9265,140 @@ block2:
     assert_not(&t, "memcpy v0, v2, v4");
     assert_eq!(count(&t, "memcpy"), 5, "{t}");
 }
+
+#[test]
+fn a_tag_stored_on_one_edge_is_a_block_param() {
+    // `match vec.pop() { Some(x) => .., None => .. }` with a large element:
+    // one way in copies the element into the slot, the other stores the
+    // `None` tag, and the merge reads the tag back. As a parameter that is
+    // a constant on one edge, the tag lets threading take the merge apart.
+    // `late`: a write of the slot between the top of the block and the
+    // load, which then stays a load. `vol`: so does a volatile load.
+    let src = r#"
+func @pop(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  brif v1, block1, block2
+block1:
+  store v0, v2
+  store v1, v2+8
+  jump block3
+block2:
+  v3 = iconst.i64 0
+  store v3, v2
+  jump block3
+block3:
+  v4 = load.i64 v2
+  brif v4, block4, block5
+block4:
+  v5 = load.i64 v2+8
+  v6 = iadd v4, v5
+  return v6
+block5:
+  v7 = iconst.i64 77
+  return v7
+}
+func @late(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  brif v1, block1, block2
+block1:
+  store v0, v2
+  jump block3
+block2:
+  v3 = iconst.i64 0
+  store v3, v2
+  jump block3
+block3:
+  store v1, v2
+  v4 = load.i64 v2
+  return v4
+}
+func @vol(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  brif v1, block1, block2
+block1:
+  store v0, v2
+  jump block3
+block2:
+  v3 = iconst.i64 0
+  store v3, v2
+  jump block3
+block3:
+  v4 = load.i64 volatile v2
+  return v4
+}
+func @copied(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v8 = iconst.i64 9
+  store v8, v0
+  store v1, v0+8
+  brif v1, block1, block2
+block1:
+  v9 = iconst.i64 16
+  memcpy v2, v0, v9
+  jump block3
+block2:
+  v3 = iconst.i64 0
+  store v3, v2
+  jump block3
+block3:
+  v4 = load.i64 v2
+  brif v4, block4, block5
+block4:
+  v5 = load.i64 v2+8
+  v6 = iadd v4, v5
+  return v6
+block5:
+  v7 = iconst.i64 77
+  return v7
+}
+func @run(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = call @pop(v0, v1)
+  v4 = call @late(v0, v1)
+  v5 = call @vol(v0, v1)
+  v6 = call @copied(v2, v1)
+  v7 = iconst.i64 100
+  v8 = imul v3, v7
+  v9 = iadd v8, v4
+  v10 = imul v9, v7
+  v11 = iadd v10, v5
+  v12 = imul v11, v7
+  v13 = iadd v12, v6
+  return v13
+}
+"#;
+    let m = passes(src, &["tagphi"]);
+    let t = text(&m, "pop");
+    // The stored value on one edge, the constant on the other.
+    assert_has(&t, "jump block3(v0)");
+    assert_has(&t, "jump block3(v3)");
+    assert_not(&t, "load.i64 v2\n");
+    assert_has(&text(&m, "late"), "= load.i64 v2");
+    assert_has(&text(&m, "vol"), "load.i64 volatile v2");
+    // After a copy into the slot the tag is reloaded at the end of that
+    // block.
+    let t = text(&m, "copied");
+    assert_eq!(count(&t, "load.i64"), 2, "{t}");
+    assert_has(&t, "block3(v");
+    for a in [0, 5] {
+        for b in [0, 3] {
+            check_runs(src, &m, &[("run", vec![Val::i64(a), Val::i64(b)])]);
+        }
+    }
+    let m = passes(src, &["tagphi", "jump_thread", "cfg_simplify", "instcombine", "dce", "cfg_simplify"]);
+    for a in [0, 5] {
+        for b in [0, 3] {
+            check_runs(src, &m, &[("run", vec![Val::i64(a), Val::i64(b)])]);
+        }
+    }
+}

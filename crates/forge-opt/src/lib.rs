@@ -54,6 +54,7 @@ pub mod vecload;
 pub mod fsched;
 pub mod idiom;
 pub mod sroa;
+pub mod tagphi;
 pub mod tagsplit;
 pub mod tailmerge;
 pub mod thread;
@@ -126,6 +127,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "dce", run: dce::run },
     Pass { name: "dse", run: dse::run },
     Pass { name: "deadloop", run: deadloop::run },
+    Pass { name: "tagphi", run: tagphi::run },
     Pass { name: "tagsplit", run: tagsplit::run },
     Pass { name: "heapfwd", run: heapfwd::run },
     Pass { name: "heap2stack", run: heap2stack::run },
@@ -188,7 +190,7 @@ pub fn pipeline_early(level: OptLevel) -> &'static [&'static str] {
         OptLevel::O0 => &[],
         OptLevel::O1 => &["cfg_simplify", "sroa", "instcombine", "cse", "dce", "cfg_simplify"],
         OptLevel::O2 | OptLevel::O3 => {
-            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "compact"]
+            &["ro_args", "cfg_simplify", "sroa", "instcombine", "cse", "memcpyopt", "dse", "heap2stack", "eqprop", "dce", "deadloop", "peel", "tagphi", "tagsplit", "heapfwd", "jump_thread", "cfg_simplify", "rewalk", "compact"]
         }
     }
 }
