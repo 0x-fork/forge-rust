@@ -437,6 +437,10 @@ const NARROW_MIN_SAVED: i64 = 32;
 const NARROW_PARTS: usize = 3;
 /// Written ranges no further apart than this are copied as one.
 const NARROW_GAP: i64 = 8;
+/// The longest range that is expanded into loads and stores, and the bytes
+/// each further range beyond that must save.
+const NARROW_INLINE: i64 = 64;
+const NARROW_CALL: i64 = 256;
 
 /// See the module docs ("narrow copies").
 fn narrow_copies(f: &mut Function) -> bool {
@@ -507,6 +511,13 @@ fn narrow_copies(f: &mut Function) -> bool {
         }
         let kept: i64 = merged.iter().map(|&(a, e)| e - a).sum();
         if merged.len() > NARROW_PARTS || len - kept < NARROW_MIN_SAVED {
+            continue;
+        }
+        // A range of up to `NARROW_INLINE` bytes becomes loads and stores;
+        // a longer one stays a call, and a second call costs what copying
+        // a few hundred bytes does.
+        let calls = merged.iter().filter(|&&(a, e)| e - a > NARROW_INLINE).count() as i64;
+        if calls > 1 && len - kept < NARROW_CALL * (calls - 1) {
             continue;
         }
         let mut new: Vec<Inst> = Vec::new();

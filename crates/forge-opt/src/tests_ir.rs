@@ -9217,3 +9217,51 @@ block2:
         assert_eq!(count(&text(&m, name), "store volatile"), 1, "{name}: {}", text(&m, name));
     }
 }
+
+#[test]
+fn narrowed_copies_do_not_multiply_calls() {
+    // Two written ranges of 96 bytes in a slot of 368: two copies that
+    // stay calls for 176 bytes less is no gain, the copy stays whole. With
+    // one of them short enough for loads and stores, it is split.
+    let src = r#"
+func @two_long(i64, i64) export {
+  ss0 = slot 368 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 96
+  memcpy v2, v1, v3
+  v4 = stack_addr ss0+200
+  memcpy v4, v1, v3
+  v5 = iconst.i64 368
+  brif v1, block1, block2
+block1:
+  memcpy v0, v2, v5
+  return
+block2:
+  memcpy v1, v2, v5
+  return
+}
+func @one_long(i64, i64) export {
+  ss0 = slot 368 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 96
+  memcpy v2, v1, v3
+  store v1, v2+200
+  v5 = iconst.i64 368
+  brif v1, block1, block2
+block1:
+  memcpy v0, v2, v5
+  return
+block2:
+  memcpy v1, v2, v5
+  return
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    assert_eq!(count(&text(&m, "two_long"), "memcpy v0, v2, v5"), 1);
+    // (Printed with the values renumbered: v4 is the 368 here.)
+    let t = text(&m, "one_long");
+    assert_not(&t, "memcpy v0, v2, v4");
+    assert_eq!(count(&t, "memcpy"), 5, "{t}");
+}
