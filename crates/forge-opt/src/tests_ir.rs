@@ -9786,3 +9786,59 @@ block0(v0: i64, v1: i64):
         }
     }
 }
+
+/// `x.overflowing_add(1)` on both sides of `if x < 100` in a loop: on the
+/// side that knows the bound, cse makes the flag 0. licm then moves both
+/// additions out of the loop, where a second cse finds them equal: the
+/// addition of the other side does not take the 0 of the first with it
+/// (255 + 1 overflows there).
+#[test]
+fn flag_folded_under_a_bound_is_not_the_flag_of_the_same_addition_elsewhere() {
+    let src = r#"
+func @f(i8, i64) -> i64 export {
+block0(v0: i8, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = icmp eq v3, v1
+  brif v5, block6, block2
+block2:
+  v6 = iconst.i8 100
+  v7 = icmp uge v0, v6
+  brif v7, block4, block3
+block3:
+  v8 = iconst.i8 1
+  v9, v10 = uadd_overflow v0, v8
+  v11 = select v10, v3, v4
+  v12 = uext.i64 v9
+  v13 = iadd v11, v12
+  jump block5(v13)
+block4:
+  v14 = iconst.i8 1
+  v15, v16 = uadd_overflow v0, v14
+  v17 = uext.i64 v16
+  v18 = uext.i64 v15
+  v19 = iadd v17, v18
+  v20 = iconst.i64 1000
+  v21 = imul v19, v20
+  v22 = iadd v21, v4
+  jump block5(v22)
+block5(v23: i64):
+  v24 = iconst.i64 1
+  v25 = iadd v3, v24
+  jump block1(v25, v23)
+block6:
+  return v4
+}
+"#;
+    let runs: Vec<(&str, Vec<Val>)> =
+        [(5, 0), (5, 3), (99, 2), (100, 4), (254, 2), (255, 1), (255, 3)].iter().map(|&(x, n)| ("f", vec![Val::i8(x as u8 as i8), Val::i64(n)])).collect();
+    for list in [&["cse", "licm", "cse"][..], &["cse", "licm", "cse", "dce", "cse"], &["cse", "hoist", "licm", "cse", "sink", "cse"]] {
+        let m = passes(src, list);
+        verify_module(&m).unwrap_or_else(|e| panic!("{list:?}: {e}\n{m}"));
+        check_runs(src, &m, &runs);
+    }
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        opt(src, level, &runs);
+    }
+}

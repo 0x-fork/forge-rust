@@ -48,7 +48,8 @@ pub(crate) fn apply_passes(seed: u64, m: &Module, passes: &[&str], level: OptLev
         for p in passes {
             run_pass(p, body, &cx);
             if let Some((b, i, v)) = crate::util::find_aliased_operand(body) {
-                panic!("seed {seed}: pass {p} (in {passes:?}) left aliased operand {v} in {i} ({b})\n{body}");
+                let (data, to) = (body.inst(i), body.resolve(v));
+                panic!("seed {seed}: pass {p} (in {passes:?}) left aliased operand {v} (now {to}) in {i} ({b}): {data:?}\n{body}");
             }
             if let Err(e) = verify_function(body, Some(&decls)) {
                 panic!("seed {seed}: pass {p} (in {passes:?}) produced invalid IR: {e}\n{}", print::function_to_string(body, Some(&decls)));
@@ -136,6 +137,38 @@ fn fuzz_long() {
     let seqs: Vec<&[&str]> = seqs.iter().map(|v| v.as_slice()).collect();
     fuzz_passes(start..start + n, &seqs);
     fuzz_levels(start..start + n);
+}
+
+/// Random pass sequences: each pass on what other passes leave, in orders
+/// the pipelines do not use (`FORGE_FUZZ_SEEDS` programs from
+/// `FORGE_FUZZ_START`, four sequences of 3 to 7 passes each; or the one
+/// sequence `FORGE_FUZZ_SEQ=cse,licm,cse`, to run a failure again).
+#[test]
+#[ignore]
+fn fuzz_sequences_long() {
+    let n: u64 = std::env::var("FORGE_FUZZ_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(5000);
+    let start: u64 = std::env::var("FORGE_FUZZ_START").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
+    for seed in start..start + n {
+        let p = progen::generate(seed, &gen_cfg(seed));
+        let base = outcomes(&p.module, &p.cases);
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let fixed = std::env::var("FORGE_FUZZ_SEQ").ok();
+        for _ in 0..if fixed.is_some() { 1 } else { 4 } {
+            let len = 3 + next() % 5;
+            let seq: Vec<&str> = match &fixed {
+                Some(list) => list.split(',').collect(),
+                None => (0..len).map(|_| PASSES[(next() % PASSES.len() as u64) as usize].name).collect(),
+            };
+            let new = apply_passes(seed, &p.module, &seq, OptLevel::O2);
+            compare(&format!("{seq:?}"), seed, &p.module, &new, &p.cases, &base);
+        }
+    }
 }
 
 /// The constant folder leaves the NaNs that depend on the target to run

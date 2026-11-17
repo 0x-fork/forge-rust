@@ -999,13 +999,34 @@ fn process_block(
                 if let Some((k, ks)) = k {
                     let signed = op == OverflowOp::Sadd;
                     if (k != 0 && (!signed || ks > 0)) && st.add_no_overflow(f, x, k, signed, b) {
-                        // Keep the value result; the flag becomes 0 (dce turns the op into an add).
+                        // The flag is 0 and the value a plain addition. The
+                        // operation does not stay with a flag that reads 0:
+                        // that holds here, not where the operation may be
+                        // moved to (out of a loop whose body tests the
+                        // bound), and an equal operation found there later
+                        // would take the 0 with the value.
                         if !matches!(f.values[flag.index()].def, ValueDef::Alias(_)) {
                             let (ci, cv) = make_const(f, Type::I8, 0).unwrap();
                             out.push(ci);
                             f.replace_uses(flag, cv);
+                            let sum = f.result(inst, 0);
+                            let mut key = InstData::Binary { op: BinaryOp::Iadd, args: [f.resolve(x), f.resolve(y)] };
+                            normalize(&mut key);
+                            match st.pure.get(&key) {
+                                Some(&(prev, pb)) if st.dt.dominates(pb, b) => {
+                                    let pr = f.first_result(prev);
+                                    f.replace_uses(sum, pr);
+                                }
+                                _ => {
+                                    let (ai, av) = make1(f, key, f.value_type(sum));
+                                    f.replace_uses(sum, av);
+                                    st.pure.insert(key, (ai, b));
+                                    out.push(ai);
+                                }
+                            }
                             changed = true;
                             replaced = true;
+                            continue;
                         }
                     }
                 }
