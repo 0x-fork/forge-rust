@@ -280,6 +280,10 @@ pub mod sse {
     pub const MAXSD: SseOp = d(0x0F5F);
     pub const MAXPS: SseOp = n(0x0F5F);
     pub const MAXPD: SseOp = p(0x0F5F);
+    pub const RCPPS: SseOp = n(0x0F53);
+    pub const RCPSS: SseOp = s(0x0F53);
+    pub const RSQRTPS: SseOp = n(0x0F52);
+    pub const RSQRTSS: SseOp = s(0x0F52);
     pub const SQRTSS: SseOp = s(0x0F51);
     pub const SQRTSD: SseOp = d(0x0F51);
     pub const SQRTPS: SseOp = n(0x0F51);

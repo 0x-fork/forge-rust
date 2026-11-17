@@ -1805,6 +1805,16 @@ fn codegen_x86_intrinsic_call<'tcx>(
         finish_dest(fx, d);
         return;
     }
+    if matches!(rest, "sse.rcp.ps" | "sse.rcp.ss" | "sse.rsqrt.ps" | "sse.rsqrt.ss") {
+        let x = op(fx, 0);
+        let vt = vec_ty(fx, x.layout().ty).unwrap();
+        let a = load_v(fx, x, vt);
+        let (_, instruction) = rest.split_once('.').unwrap();
+        let name = format!("__forge_x86_{}", instruction.replace('.', ""));
+        let r = fx.lib_call(&name, &[Type::V128], &[Type::V128], &[a])[0];
+        store_v(fx, ret, r, vt);
+        return;
+    }
     if matches!(rest, "sse2.cvtps2dq" | "sse2.cvttps2dq" | "sse2.cvtpd2dq" | "sse2.cvttpd2dq") {
         let x = op(fx, 0);
         let vt = vec_ty(fx, x.layout().ty).unwrap();

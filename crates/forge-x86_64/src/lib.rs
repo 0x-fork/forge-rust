@@ -45,6 +45,8 @@
 ///   semantics, including second-operand NaNs/zeros and scalar upper lanes.
 /// * `__forge_x86_cvt{,t}{ps,pd}2dq(v128) -> v128`: packed float-to-i32
 ///   conversions with native rounding, invalid-input and upper-lane behavior.
+/// * `__forge_x86_{rcp,rsqrt}{ps,ss}(v128) -> v128`: native estimates;
+///   scalar forms preserve the source vector's upper lanes.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
 pub mod abi;
