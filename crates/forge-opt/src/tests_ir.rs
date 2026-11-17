@@ -9449,3 +9449,44 @@ block0(x: i64, y: i64):
         opt(src, level, &runs);
     }
 }
+
+/// `(n == 0 ? 5 : y) == 3` is `n != 0 && y == 3`: the select's condition
+/// becomes `n` itself, a byte that is not 0 or 1, and anding it with the
+/// compare would test its low bit only.
+#[test]
+fn select_on_a_byte_compared_with_a_constant_tests_the_byte_against_zero() {
+    let src = r#"
+func @f(i8, i64) -> i8 export {
+block0(n: i8, y: i64):
+  z = iconst.i8 0
+  c = icmp eq n, z
+  k5 = iconst.i64 5
+  s = select c, k5, y
+  k3 = iconst.i64 3
+  e = icmp eq s, k3
+  return e
+}
+
+func @g(i8, i64) -> i8 export {
+block0(n: i8, y: i64):
+  k5 = iconst.i64 5
+  s = select n, y, k5
+  k3 = iconst.i64 3
+  e = icmp ne s, k3
+  return e
+}
+"#;
+    let mut runs = Vec::new();
+    for name in ["f", "g"] {
+        for n in [0, 1, 2, 3, 128, 255] {
+            for y in [3, 5, 7] {
+                runs.push((name, vec![Val::i8(n as u8 as i8), Val::i64(y)]));
+            }
+        }
+    }
+    let m = passes(src, &["instcombine", "instcombine"]);
+    check_runs(src, &m, &runs);
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        opt(src, level, &runs);
+    }
+}

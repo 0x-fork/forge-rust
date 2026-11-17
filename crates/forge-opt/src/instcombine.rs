@@ -1867,7 +1867,7 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                     let cond = if negate {
                         let z = c.konst(c.ty(cond), 0).unwrap();
                         c.ins(InstData::Icmp { cc: IntCC::Eq, args: [cond, z] }, Type::I8)
-                    } else if c.ty(cond) != Type::I8 {
+                    } else if !is_bool(c.f, cond) {
                         let z = c.konst(c.ty(cond), 0).unwrap();
                         c.ins(InstData::Icmp { cc: IntCC::Ne, args: [cond, z] }, Type::I8)
                     } else {
