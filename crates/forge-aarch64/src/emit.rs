@@ -531,6 +531,12 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         if k == 0 {
             continue;
         }
+        // The `b` is a block of its own that other code branches to (a
+        // return after the first one is a `b` to the epilogue; a landing
+        // pad that only jumps): those paths do not run the tail.
+        if ec.label_off.iter().any(|&l| l == a) && branched_to(ec, i, a) {
+            continue;
+        }
         let start = a - 4 * k;
         for j in 1..=k {
             state[(a - 4 * j) as usize / 4] = 1;
@@ -608,6 +614,20 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
     ec.word_state = state;
     ec.merges = merges;
     removed / 4
+}
+
+/// Does a branch other than fixup `skip`, a jump table or an unwind edge
+/// lead to the code at `at`?
+fn branched_to(ec: &EmitCtx, skip: usize, at: u32) -> bool {
+    let bound = |label: u32| ec.label_off[ec.forward[label as usize] as usize];
+    ec.fixups.iter().enumerate().any(|(j, g)| {
+        j != skip
+            && match g.kind {
+                FixKind::Gone => false,
+                FixKind::B26At | FixKind::B19At | FixKind::B14At => g.label == at,
+                _ => bound(g.label) == at,
+            }
+    }) || ec.call_sites.iter().any(|&(_, pad, _)| bound(pad) == at)
 }
 
 /// Block placement on the emitted code. A *run* is the code from one

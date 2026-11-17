@@ -1199,6 +1199,56 @@ int main(void) {
     assert_eq!(common::run("longbr", &ir, c), "5 36001 3 600001\n-1 3 36001\n");
 }
 
+/// A return after the first one is a `b` to the shared epilogue. When the
+/// block before it falls into that `b` with the instructions that also
+/// precede the epilogue, they are merged with that copy and the `b` goes
+/// there; a path that jumps to the return block must not run them.
+#[test]
+fn a_jump_to_a_return_block_skips_the_tail_merged_before_it() {
+    require_cc!();
+    let ir = r#"
+decl @c_note(i64) -> i64 import
+
+func @pick(i64, i64, i64) export {
+block0(p: i64, a: i64, b: i64):
+  r = call @c_note(a)
+  brif a, block1, block2
+block1:
+  m = iconst.i64 -1
+  store m, p
+  return
+block2:
+  brif b, block3, block4
+block3:
+  n = iconst.i64 9
+  store n, p+8
+  jump block5
+block4:
+  r2 = call @c_note(b)
+  m2 = iconst.i64 -1
+  store m2, p
+  jump block5
+block5:
+  return
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t c_note(int64_t x) { return x + 1; }
+void pick(int64_t *, int64_t, int64_t);
+int main(void) {
+  int64_t v[6] = {0, 0, 0, 0, 0, 0};
+  pick(&v[0], 1, 0); pick(&v[2], 0, 1); pick(&v[4], 0, 0);
+  printf("%lld %lld %lld %lld %lld %lld\n", v[0], v[1], v[2], v[3], v[4], v[5]);
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O1] {
+        assert_eq!(common::run_opt("tailret", ir, c, opt), "-1 0 0 9 -1 0\n", "{opt:?}");
+    }
+}
+
 /// `add x0, x0, #32` falling into `ldr w, [x0]` (the increment is the tail
 /// the loop's latch shares with the entry) is one pre-index load; an access
 /// some branch leads to keeps its increment apart.
