@@ -8307,3 +8307,54 @@ fn a_function_reads_back_from_its_text() {
     }
     assert!(forge_ir::parse::parse_function("func @nope() local {\nblock0:\n  return\n}\n", &m.decls).is_err());
 }
+
+#[test]
+fn ifconv_keeps_vector_load_swaps_in_pointer_form() {
+    // Hashbrown's x86 SSE probes use selected pointers to load both groups.
+    // Scalar Select cannot represent a v128 value (use VSelect for vectors).
+    let src = r#"
+func @f(i64) -> i32 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = stack_addr ss1
+  v3 = vconst 0x807f807f807f807f, 0xff00ff00ff00ff00
+  v4 = vconst 0x0101010101010101, 0x8080808080808080
+  store notrap stack v3, v1
+  store notrap stack v4, v2
+  v5 = iconst.i64 0
+  v6 = icmp ne v0, v5
+  v7 = select v6, v1, v2
+  v8 = select v6, v2, v1
+  v9 = load.v128 notrap v7
+  v10 = load.v128 notrap v8
+  v11 = vbitmask.i8x16 v9
+  v12 = vbitmask.i8x16 v10
+  v13 = iconst.i32 16
+  v14 = ishl v11, v13
+  v15 = bor v14, v12
+  return v15
+}
+"#;
+    let m = passes(src, &["ifconv"]);
+    assert_eq!(count(&text(&m, "f"), "select"), 2);
+    check_runs(src, &m, &[("f", vec![Val::u64(0)]), ("f", vec![Val::u64(1)]), ("f", vec![Val::u64(7)])]);
+
+    // Scalar pairs remain eligible for the optimization.
+    let scalar = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = icmp ne v0, v3
+  v5 = select v4, v1, v2
+  v6 = select v4, v2, v1
+  v7 = load.i64 notrap v5
+  v8 = load.i64 notrap v6
+  v9 = isub v7, v8
+  return v9
+}
+"#;
+    let m = passes(scalar, &["ifconv"]);
+    assert_eq!(count(&text(&m, "f"), "select"), 4);
+}
