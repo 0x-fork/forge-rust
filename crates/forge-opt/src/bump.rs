@@ -28,6 +28,13 @@
 //! such use is behind one successor that only this block enters: the
 //! element that was found, not the ones skipped). A use `n` does not
 //! dominate that could run after it keeps `p` alive, and nothing is done.
+//!
+//! A counter is the same (`for (i, x) in v.iter().enumerate()`), and its
+//! old value is what the loop leaves with: `return i` passes it on an
+//! edge out of a `brif` or a `switch`. Such an edge gets a block of its
+//! own that computes `q` on the way out, so that the turns that stay pay
+//! nothing (a B-tree's search of a node: the key's index when it is
+//! found or passed).
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -57,6 +64,34 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if !crate::util::may_have_loops(f) {
         return false;
     }
+    // A round ends at the first candidate that splits an edge: the
+    // analyses are computed again for the next ones.
+    let mut seen: Vec<Value> = Vec::new();
+    let mut changed = false;
+    loop {
+        let (c, again) = round(f, &mut seen);
+        changed |= c;
+        if !again {
+            return changed;
+        }
+    }
+}
+
+/// The edges of terminator `t` that pass a value of `family`: their
+/// positions among its destinations.
+fn family_edges(f: &Function, t: Inst, family: &[Value]) -> SmallVec<[usize; 2]> {
+    let mut out = SmallVec::new();
+    let mut k = 0;
+    f.for_each_dest(t, |bc| {
+        if f.list(bc.args).iter().any(|&a| family.contains(&f.resolve(a))) {
+            out.push(k);
+        }
+        k += 1;
+    });
+    out
+}
+
+fn round(f: &mut Function, seen: &mut Vec<Value>) -> (bool, bool) {
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
     // The increments passed back to a loop header for the param they are
@@ -81,6 +116,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                     if f.value_type(n) == Type::I64
                         && increment(f, n).is_some_and(|(x, c)| c != 0 && root(f, x) == param)
                         && !cands.iter().any(|c| c.0 == n)
+                        && !seen.contains(&n)
                     {
                         cands.push((n, param));
                     }
@@ -89,7 +125,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         }
     }
     if cands.is_empty() {
-        return false;
+        return (false, false);
     }
     let mut inst_block = vec![Block::INVALID; f.insts.len()];
     let mut users: Vec<SmallVec<[Inst; 2]>> = vec![SmallVec::new(); f.values.len()];
@@ -106,6 +142,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     }
     let mut changed = false;
     for &(n, param) in &cands {
+        seen.push(n);
         let Some(ni) = f.value_inst(n) else { continue };
         let b = inst_block[ni.index()];
         if !b.is_valid() {
@@ -132,6 +169,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         let in_family = |f: &Function, v: Value| family.contains(&f.resolve(v));
         // The uses `n` dominates: `(use, needs the address itself)`.
         let mut after: SmallVec<[(Inst, bool); 8]> = SmallVec::new();
+        // The branches that only pass it on, on some of their edges.
+        let mut passing: SmallVec<[Inst; 2]> = SmallVec::new();
         let mut ok = true;
         'uses: for &v in &family {
             for &u in &users[v.index()] {
@@ -161,6 +200,21 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                 if !later {
                     continue;
                 }
+                if matches!(f.inst(u), InstData::Brif { .. } | InstData::Switch { .. }) {
+                    let on_edges: usize = family_edges(f, u, &family).len();
+                    let mut elsewhere = false;
+                    match *f.inst(u) {
+                        InstData::Brif { cond, .. } => elsewhere = in_family(f, cond),
+                        InstData::Switch { arg, .. } => elsewhere = in_family(f, arg),
+                        _ => {}
+                    }
+                    if on_edges != 0 && !elsewhere {
+                        if !passing.contains(&u) {
+                            passing.push(u);
+                        }
+                        continue;
+                    }
+                }
                 let fits = |offset: i32| (offset as i64).checked_sub(c).is_some_and(|o| i32::try_from(o).is_ok());
                 let whole = match *f.inst(u) {
                     InstData::Load { addr, offset, .. } => !(in_family(f, addr) && fits(offset)),
@@ -172,7 +226,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                 }
             }
         }
-        if !ok || after.is_empty() {
+        if !ok || (after.is_empty() && passing.is_empty()) {
             continue;
         }
         // `q` is worth its instruction only out of this block.
@@ -215,6 +269,51 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
             }
         }
         changed = true;
+        if passing.is_empty() {
+            continue;
+        }
+        for &t in &passing {
+            let tb = inst_block[t.index()];
+            let ks = family_edges(f, t, &family);
+            // One block per edge: `q`, then the jump with the edge's
+            // arguments.
+            let mut new_blocks: SmallVec<[(usize, Block); 2]> = SmallVec::new();
+            for &k in &ks {
+                let mut dest = None;
+                let mut j = 0;
+                f.for_each_dest(t, |bc| {
+                    if j == k {
+                        dest = Some(*bc);
+                    }
+                    j += 1;
+                });
+                let dest = dest.unwrap();
+                let e = f.create_block();
+                f.blocks[e.index()].cold = f.blocks[dest.block.index()].cold;
+                let ki = f.make_inst(InstData::Iconst { ty: Type::I64, imm: c.wrapping_neg() }, &[Type::I64]);
+                let kv = f.first_result(ki);
+                let qi = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [n, kv] }, &[Type::I64]);
+                let q = f.first_result(qi);
+                let args: SmallVec<[Value; 8]> = f.list(dest.args).iter().map(|&a| if family.contains(&f.resolve(a)) { q } else { a }).collect();
+                let bc = f.block_call(dest.block, &args);
+                let ji = f.make_inst(InstData::Jump { dest: bc }, &[]);
+                f.append_inst(e, ki);
+                f.append_inst(e, qi);
+                f.append_inst(e, ji);
+                new_blocks.push((k, e));
+            }
+            let mut j = 0;
+            f.for_each_dest_mut(t, |bc| {
+                if let Some(&(_, e)) = new_blocks.iter().find(|x| x.0 == j) {
+                    *bc = BlockCall { block: e, args: ValueList::EMPTY };
+                }
+                j += 1;
+            });
+            let at = f.layout.iter().position(|&x| x == tb).map_or(f.layout.len(), |p| p + 1);
+            f.layout.splice(at..at, new_blocks.iter().map(|x| x.1));
+        }
+        // The graph changed.
+        return (true, true);
     }
-    changed
+    (changed, false)
 }

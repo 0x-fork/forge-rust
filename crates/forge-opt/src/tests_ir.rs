@@ -6847,6 +6847,48 @@ fn uses_after_a_pointer_increment_read_through_it() {
     opt(BUMPED_SCAN, OptLevel::O3, &runs);
 }
 
+/// `v.iter().position(|x| x.key == key)`: the loop leaves with the
+/// counter's value from before its increment.
+#[test]
+fn a_counter_left_with_on_an_exit_is_recomputed_on_that_edge() {
+    let src = r#"
+data @tab local rodata align 8 = "\01\00\00\00\00\00\00\00\07\00\00\00\00\00\00\00\02\00\00\00\00\00\00\00\09\00\00\00\00\00\00\00\03\00\00\00\00\00\00\00\07\00\00\00\00\00\00\00"
+func @find(i64) -> i64 export {
+block0(v0: i64):
+  v1 = symbol_addr @tab
+  v2 = iconst.i64 48
+  v3 = iadd v1, v2
+  v20 = iconst.i64 0
+  jump block1(v1, v20)
+block1(v4: i64, v5: i64):
+  v6 = icmp eq v4, v3
+  brif v6, block3(v5), block2
+block2:
+  v7 = iconst.i64 16
+  v8 = iadd v4, v7
+  v9 = iconst.i64 1
+  v10 = iadd v5, v9
+  v11 = load.i64 v4+8
+  v12 = icmp eq v11, v0
+  brif v12, block3(v5), block1(v8, v10)
+block3(v13: i64):
+  return v13
+}
+"#;
+    let runs = [("find", vec![Val::i64(7)]), ("find", vec![Val::i64(9)]), ("find", vec![Val::i64(5)])];
+    let m = passes(src, &["bump", "sink", "dce"]);
+    let t = text(&m, "find");
+    check_runs(src, &m, &runs);
+    // The exit that passed the old counter goes through a block that
+    // computes it; the loop itself only has the two increments.
+    assert_eq!(count(&t, "jump"), 2, "{t}");
+    assert_has(&t, "iconst.i64 -1\n");
+    let body = t.split("brif").nth(1).unwrap();
+    assert_eq!(count(body, "iadd"), 2, "{t}");
+    assert_has(body, "-8\n");
+    opt(src, OptLevel::O3, &runs);
+}
+
 /// The address is needed in the block of the increment (it is stored on
 /// every turn): both pointers are live there whatever is done.
 #[test]
