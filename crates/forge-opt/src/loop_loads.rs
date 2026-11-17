@@ -206,7 +206,7 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
         }
 
         // They are block params of the body and of the exit.
-        let mut add_params = |f: &mut Function, b: Block, vals: &[Value]| -> SmallVec<[Value; 8]> {
+        let add_params = |f: &mut Function, b: Block, vals: &[Value]| -> SmallVec<[Value; 8]> {
             vals.iter()
                 .map(|&v| {
                     let ty = f.value_type(v);
