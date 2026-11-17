@@ -8,7 +8,7 @@
 //! `metadata`, `add`, third-party subcommands, ...) is handed to cargo
 //! untouched.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -549,6 +549,24 @@ pub struct CargoRun {
     pub rustc_version: String,
 }
 
+/// Settings added by the wrapper are invisible to Cargo's command-line
+/// fingerprint. The wrapper records this digest as an environment dependency
+/// in every successful compilation's dep-info, including store hits.
+fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
+    let vars: BTreeMap<String, String> = vars.collect();
+    let mut h = Sha256::new();
+    h.field("forge-cargo-config-v1");
+    for name in ["__FORGE_BACKEND_ID", "__FORGE_THREADS", "__FORGE_UNWIND"] {
+        h.field(name);
+        h.field(vars.get(name).map_or("", String::as_str));
+    }
+    for (name, value) in crate::wrapper::tracked_env(vars.into_iter()).into_iter().filter(|(name, _)| name.starts_with("FORGE_")) {
+        h.field(name);
+        h.field(value);
+    }
+    h.hex()
+}
+
 /// Runs the cargo command `parsed` with the backend, the store and the
 /// parallel frontend set up. With `capture`, cargo's standard output is
 /// returned instead of printed.
@@ -703,6 +721,18 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     } else {
         cmd.env_remove("__FORGE_THREADS");
     }
+    // Include the effective settings, such as the automatic FORGE_LTO value,
+    // rather than just the environment that launched this process.
+    let mut vars: BTreeMap<_, _> = std::env::vars_os().collect();
+    for (name, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            vars.insert(name.to_owned(), value.to_owned());
+        } else {
+            vars.remove(name);
+        }
+    }
+    let config = compilation_config(vars.into_iter().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))));
+    cmd.env("__FORGE_CONFIG_ID", config);
     match std::env::current_exe() {
         Ok(exe) => {
             if let Some(other) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
@@ -943,6 +973,26 @@ mod tests {
 
     fn parse(s: &str) -> CargoArgs {
         parse_cargo_args(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn cargo_fingerprint_tracks_backend_contents_and_codegen_settings() {
+        let key = |pairs: &[(&str, &str)]| compilation_config(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let base = [("__FORGE_BACKEND_ID", "forge:old"), ("FORGE_LTO", "auto")];
+        assert_eq!(key(&base), key(&[base[1], base[0]]));
+        for extra in [
+            ("__FORGE_BACKEND_ID", "forge:new"),
+            ("__FORGE_THREADS", "4"),
+            ("__FORGE_UNWIND", "1"),
+            ("FORGE_OPT", "0"),
+            ("FORGE_LTO", "0"),
+        ] {
+            assert_ne!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
+        }
+        assert_ne!(key(&base), key(&[("FORGE_LTO", "auto")]));
+        for extra in [("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"), ("FORGE_VERBOSE", "1")] {
+            assert_eq!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
+        }
     }
 
     #[test]

@@ -133,6 +133,17 @@ obj=$(nm $W/target/release/app 2>/dev/null | grep -c . )
 log=$($FORGE build --release 2>&1)
 check "no-op rebuild runs no rustc" "" "$(summary "$log")"
 
+log=$(FORGE_OPT=0 $FORGE build --release 2>&1)
+contains "changing backend options invalidates cargo artifacts" "forge:" "$(summary "$log")"
+check "changed backend options preserve output" "$ref" "$(./target/release/app)"
+log=$($FORGE build --release 2>&1)
+contains "removing a backend option invalidates cargo artifacts" "forge:" "$(summary "$log")"
+log=$($FORGE build --release 2>&1)
+check "same backend options still give a no-op build" "" "$(summary "$log")"
+log=$(FORGE_LTO=0 $FORGE build --release --no-store 2>&1)
+contains "configuration tracking also works without the store" "Compiling app" "$log"
+$FORGE build -q --release
+
 # No stale hits: every kind of input change must produce the new output,
 # and going back must produce the old one (from the store).
 echo data2 > util/src/data.txt
@@ -163,7 +174,11 @@ contains "forge du sees the shared blocks" "shared with clones" "$($FORGE du tar
 # Backends and panic strategy.
 log=$($FORGE build --release --llvm 2>&1)
 contains "--llvm says so" "compiling with LLVM: --llvm" "$log"
+contains "switching backend runs rustc in an existing target" "forge:" "$(summary "$log")"
 check "--llvm builds the same program" "$ref" "$(./target/release/app)"
+log=$($FORGE build --release 2>&1)
+contains "switching back restores the Forge artifacts" "forge:" "$(summary "$log")"
+check "switching back preserves output" "$ref" "$(./target/release/app)"
 # The dev profile unwinds (cargo's default): Forge compiles it as is.
 log=$($FORGE build 2>&1)
 case "$log" in *"panic=abort"*|*"compiling with LLVM"*) echo "FAIL  dev profile: forge changed the panic strategy or the backend: $log"; fails=$((fails + 1)) ;; *) echo "ok    dev profile unwinds, compiled by Forge" ;; esac

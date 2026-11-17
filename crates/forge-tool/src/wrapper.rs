@@ -1091,6 +1091,47 @@ pub fn run(args: &[String]) -> i32 {
     }
     let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[], None) };
 
+    let depinfo = inv.emit.iter().any(|e| e == "dep-info").then(|| inv.out_dir.join(format!("{}.d", inv.output_stem())));
+    let code = run_invocation(ctx, inv, rustc, rargs);
+    if code == 0 && let Some(path) = depinfo {
+        let id = std::env::var("__FORGE_CONFIG_ID").ok();
+        if let Err(e) = record_config_dependency(&path, id.as_deref()) {
+            eprintln!("forge: cannot record compiler configuration in {}: {e}", path.display());
+            return 1;
+        }
+    }
+    code
+}
+
+/// Cargo reads these comments after the wrapper returns. Add them after
+/// either compilation or restore, and also when the store is disabled.
+/// The store's key already contains these settings; its cached dep-info
+/// need not retain the digest of the invocation that populated it.
+fn record_config_dependency(path: &Path, id: Option<&str>) -> io::Result<()> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    const PREFIX: &str = "# env-dep:__FORGE_CONFIG_ID";
+    let mut out = String::with_capacity(text.len() + 100);
+    for line in text.lines() {
+        if line == PREFIX || line.strip_prefix(PREFIX).is_some_and(|s| s.starts_with('=')) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(PREFIX);
+    if let Some(id) = id {
+        out.push('=');
+        out.push_str(id);
+    }
+    out.push('\n');
+    fs::write(path, out)
+}
+
+fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String]) -> i32 {
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
     if let Some(m) = marker.as_ref().filter(|_| !uses_forge) {
@@ -1196,6 +1237,25 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_dependency_preserves_sources_and_replaces_an_old_digest() {
+        let dir = store::test_dir("config-dependency");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unit.d");
+        let original = "unit.o: src/main.rs\nsrc/main.rs:\n# env-dep:USER_SETTING=value\n";
+        fs::write(&path, original).unwrap();
+        for id in [Some("first"), Some("second"), None, Some("third")] {
+            record_config_dependency(&path, id).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.starts_with(original));
+            assert_eq!(text.matches("# env-dep:__FORGE_CONFIG_ID").count(), 1);
+            let (files, env) = parse_depinfo(&text);
+            assert_eq!(files, ["src/main.rs"]);
+            assert_eq!(env, [("USER_SETTING".into(), Some("value".into())), ("__FORGE_CONFIG_ID".into(), id.map(str::to_owned))]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
