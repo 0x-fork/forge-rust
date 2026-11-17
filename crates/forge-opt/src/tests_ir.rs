@@ -8996,3 +8996,40 @@ block3:
         }
     }
 }
+
+#[test]
+fn unused_reader_calls_are_dead() {
+    // The closure of a binary search over ranges of byte keys: the loop
+    // only asks whether the first comparison says `Greater`, and the
+    // second `memcmp` has no reader. A user's own `memcmp` (not the
+    // import) and a call that writes stay.
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import
+decl @strlen(i64) -> i64 import
+decl @touch(i64, i64, i64) -> i32 import
+func @f(i64, i64, i64, i64) -> i32 export {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = call @memcmp(v0, v1, v3)
+  v5 = iconst.i32 0
+  v6 = icmp slt v4, v5
+  brif v6, block1, block2
+block1:
+  return v5
+block2:
+  v7 = call @memcmp(v0, v2, v3)
+  v8 = call @strlen(v2)
+  v9 = call @touch(v0, v2, v3)
+  v10 = iconst.i32 1
+  return v10
+}
+"#;
+    let m = passes(src, &["dce"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "call @memcmp"), 1, "{t}");
+    assert_has(&t, "call @memcmp(v0, v1, v3)");
+    assert_not(&t, "strlen");
+    assert_has(&t, "call @touch");
+    let local = src.replace("decl @memcmp(i64, i64, i64) -> i32 import", "func @memcmp(i64, i64, i64) -> i32 local {\nblock0(v0: i64, v1: i64, v2: i64):\n  store v2, v0\n  v3 = iconst.i32 0\n  return v3\n}");
+    let m = passes(&local, &["dce"]);
+    assert_eq!(count(&text(&m, "f"), "call @memcmp"), 2);
+}

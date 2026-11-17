@@ -6,6 +6,12 @@
 //! every unmarked instruction and every unmarked block param (with its
 //! branch arguments), which also deletes dead block-param cycles such as
 //! unused loop-carried values. Linear time.
+//!
+//! A call of libc's `memcmp`, `bcmp` or `strlen` whose result nothing uses
+//! is no root: they only read. (`slice.binary_search_by(|x| if key <
+//! x.start { Greater } else if key > x.end { Less } else { Equal })` only
+//! asks whether the answer is `Greater` inside its loop: for keys that
+//! compare as bytes, the second `memcmp` is left with no reader.)
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -13,11 +19,27 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    dce(f)
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    dce_with(f, Some(cx.decls))
 }
 
 pub fn dce(f: &mut Function) -> bool {
+    dce_with(f, None)
+}
+
+/// A call that only reads memory and returns: removable when its result is
+/// unused. Not the call an `invoke` belongs to (none of these unwinds, but
+/// the terminator must keep its call).
+fn reader_call(f: &Function, decls: Option<&ModuleDecls>, b: Block, i: Inst) -> bool {
+    let (Some(decls), InstData::Call { callee, .. }) = (decls, f.inst(i)) else { return false };
+    let d = decls.func(*callee);
+    d.linkage == Linkage::Import
+        && matches!(d.name.as_str(), "memcmp" | "bcmp" | "strlen")
+        && !decls.may_unwind(*callee)
+        && !matches!(f.block_insts(b), [.., c, t] if *c == i && matches!(f.inst(*t), InstData::Invoke { .. }))
+}
+
+fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let incoming = incoming_edges(f);
     let mut live_val = BitSet::new(f.values.len());
@@ -48,7 +70,7 @@ pub fn dce(f: &mut Function) -> bool {
                     }
                     _ => {}
                 }
-            } else if !d.is_removable_if_unused() {
+            } else if !d.is_removable_if_unused() && !reader_call(f, decls, b, i) {
                 live_inst.insert(i.index());
                 f.for_each_arg(i, |v| mark!(v));
             }
