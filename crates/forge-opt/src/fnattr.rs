@@ -83,20 +83,44 @@ pub struct Summaries {
 /// `f` cannot unwind into its caller: every call that is not an invoking
 /// call (those unwind into a landing pad of `f`, whose own calls count) is
 /// a direct call of a function that does not unwind (`known`, or `f`
-/// itself).
+/// itself). The landing pad of an invoking call that does not unwind is
+/// never entered, and what only such pads lead to (their
+/// `_Unwind_Resume`) is not looked at: drop glue that calls itself for a
+/// boxed field invokes itself, to free the box if the inner drop unwinds.
 pub fn body_nounwind(f: &Function, me: FuncId, decls: &ModuleDecls, known: &dyn Fn(FuncId) -> bool) -> bool {
-    for &b in &f.layout {
+    let quiet = |callee: FuncId| callee == me || decls.func(callee).nounwind || known(callee);
+    let Some(entry) = f.entry_block() else { return true };
+    let mut seen = vec![false; f.blocks.len()];
+    seen[entry.index()] = true;
+    let mut stack = vec![entry];
+    while let Some(b) = stack.pop() {
         let invoking = f.invoking_call(b);
         for &i in f.block_insts(b) {
             match *f.inst(i) {
                 InstData::Call { callee, .. } => {
-                    if Some(i) != invoking && callee != me && !decls.func(callee).nounwind && !known(callee) {
+                    if Some(i) != invoking && !quiet(callee) {
                         return false;
                     }
                 }
                 InstData::CallIndirect { .. } if Some(i) != invoking => return false,
                 _ => {}
             }
+        }
+        let Some(t) = f.terminator(b) else { continue };
+        let mut reach = |s: Block| {
+            if !std::mem::replace(&mut seen[s.index()], true) {
+                stack.push(s);
+            }
+        };
+        match *f.inst(t) {
+            InstData::Invoke { normal, unwind, .. } => {
+                reach(normal.block);
+                let silent = invoking.is_some_and(|c| matches!(*f.inst(c), InstData::Call { callee, .. } if quiet(callee)));
+                if !silent {
+                    reach(unwind.block);
+                }
+            }
+            _ => f.for_each_dest(t, |bc| reach(bc.block)),
         }
     }
     true

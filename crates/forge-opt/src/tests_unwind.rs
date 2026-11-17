@@ -197,6 +197,151 @@ block2: cold
 }
 
 #[test]
+fn glue_that_invokes_itself_cannot_unwind() {
+    // Drop glue of a recursive type: it calls itself for the boxed field
+    // with a pad that frees the box, and `pair_a`/`pair_b` do so through
+    // each other. Nothing in them unwinds, so none of those pads is ever
+    // entered: their `_Unwind_Resume` does not make the glue unwind, its
+    // callers lose their pads, and so does the glue.
+    let src = format!(
+        r#"{PRELUDE}
+func @glue(i64) local noinline {{
+block0(v0: i64):
+  brif v0, block1, block4
+block1:
+  v1 = iconst.i64 1
+  v2 = isub v0, v1
+  call @glue(v2)
+  invoke block2, unwind block3
+block2:
+  call @sink(v0)
+  return
+block3: cold
+  v3 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v3)
+  trap 1
+block4:
+  return
+}}
+
+func @pair_a(i64) local noinline {{
+block0(v0: i64):
+  brif v0, block1, block4
+block1:
+  v1 = iconst.i64 1
+  v2 = isub v0, v1
+  call @pair_b(v2)
+  invoke block2, unwind block3
+block2:
+  call @sink(v0)
+  return
+block3: cold
+  v3 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v3)
+  trap 1
+block4:
+  return
+}}
+
+func @pair_b(i64) local noinline {{
+block0(v0: i64):
+  brif v0, block1, block4
+block1:
+  v1 = iconst.i64 1
+  v2 = isub v0, v1
+  call @pair_a(v2)
+  invoke block2, unwind block3
+block2:
+  return
+block3: cold
+  v3 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v3)
+  trap 1
+block4:
+  return
+}}
+
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  call @glue(v0)
+  invoke block1, unwind block3
+block1:
+  call @pair_a(v0)
+  invoke block2, unwind block3
+block2:
+  return v0
+block3: cold
+  v2 = landingpad
+  call @sink(v2)
+  call @_Unwind_Resume(v2)
+  trap 1
+}}
+"#
+    );
+    let orig = parse(&src);
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let mut m = orig.clone();
+        optimize_module(&mut m, level);
+        check(&orig, &m, &[("f", vals(&[0])), ("f", vals(&[3]))]);
+        for name in ["f", "glue", "pair_a", "pair_b"] {
+            let t = text(&m, name);
+            assert!(!t.contains("invoke") && !t.contains("landingpad") && !t.contains("_Unwind_Resume"), "{name} at {level:?}:\n{t}");
+        }
+    }
+}
+
+#[test]
+fn glue_that_invokes_itself_and_something_that_unwinds_keeps_its_pads() {
+    // The same glue with a call that may unwind next to the recursion:
+    // the pad of the recursive call is entered when an inner call unwinds.
+    let src = format!(
+        r#"{PRELUDE}
+func @glue(i64) local noinline {{
+block0(v0: i64):
+  brif v0, block1, block4
+block1:
+  v1 = iconst.i64 1
+  v2 = isub v0, v1
+  v5 = call @opaque(v0)
+  call @glue(v2)
+  invoke block2, unwind block3
+block2:
+  call @sink(v0)
+  return
+block3: cold
+  v3 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v3)
+  trap 1
+block4:
+  return
+}}
+
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  call @glue(v0)
+  invoke block1, unwind block3
+block1:
+  return v0
+block3: cold
+  v2 = landingpad
+  call @sink(v2)
+  call @_Unwind_Resume(v2)
+  trap 1
+}}
+"#
+    );
+    let m = opt_all(&src, &[("f", vals(&[0])), ("f", vals(&[3]))]);
+    for name in ["f", "glue"] {
+        let t = text(&m, name);
+        assert!(t.contains("invoke") && t.contains("landingpad"), "{name}:\n{t}");
+    }
+}
+
+#[test]
 fn an_import_keeps_its_invoke() {
     // Nothing is known about `@opaque`: it may unwind.
     let src = format!(
