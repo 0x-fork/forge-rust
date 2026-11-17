@@ -5,7 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 rustc="${RUSTC:-$HOME/.cargo/bin/rustc}"
 target=${TARGET:-$("$rustc" +nightly -vV | awk '/^host:/ {print $2}')}
 plugin=${FORGE_BACKEND:?set FORGE_BACKEND to the release plugin}
-out=$(mktemp -d)
+out=$(mktemp -d "${TMPDIR:-/tmp}/forge-weak.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 args=(--target "$target" --edition 2024)
 if [[ -n ${LINKER:-} ]]; then args+=("-Clinker=$LINKER"); fi

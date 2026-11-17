@@ -276,7 +276,7 @@ impl<'a> Lower<'a> {
     fn through_got(&self, l: Linkage) -> bool {
         match self.platform {
             Platform::Darwin => matches!(l, Linkage::Import | Linkage::Weak),
-            Platform::Linux => matches!(l, Linkage::Import | Linkage::Weak | Linkage::Export),
+            Platform::Linux => matches!(l, Linkage::Import | Linkage::WeakImport | Linkage::Weak | Linkage::Export),
             Platform::Windows => false,
         }
     }

@@ -35,17 +35,23 @@ pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
 /// If `v` is an integer constant, its type and (masked) bits.
 #[inline]
 /// True if `v` is provably nonzero (`nonnull` markers, stack/symbol
-/// addresses, nonzero constants, and selects/extensions of those).
-pub fn known_nonzero(f: &Function, v: Value) -> bool {
-    fn go(f: &Function, v: Value, d: u32) -> bool {
+/// addresses with strong references, nonzero constants, and selects/extensions of those).
+pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
+    fn go(f: &Function, decls: &ModuleDecls, v: Value, d: u32) -> bool {
         match f.value_inst_data(f.resolve(v)) {
             Some(&InstData::Iconst { ty, imm }) => mask(ty, imm as i128 as u128) != 0,
             Some(InstData::Unary { op: UnaryOp::NonNull, .. })
             | Some(InstData::StackAddr { .. })
-            | Some(InstData::SymbolAddr { .. })
             | Some(InstData::TlsAddr { .. }) => true,
-            Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) if d < 4 => go(f, arg, d + 1),
-            Some(&InstData::Select { args: [a, b], .. }) if d < 4 => go(f, a, d + 1) && go(f, b, d + 1),
+            Some(&InstData::SymbolAddr { sym, .. }) => {
+                let linkage = match sym {
+                    Symbol::Func(id) => decls.func(id).linkage,
+                    Symbol::Data(id) => decls.data(id).linkage,
+                };
+                linkage != Linkage::WeakImport
+            }
+            Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) if d < 4 => go(f, decls, arg, d + 1),
+            Some(&InstData::Select { args: [a, b], .. }) if d < 4 => go(f, decls, a, d + 1) && go(f, decls, b, d + 1),
             // x + k with k != 0 that cannot wrap (niche-encoded enum
             // discriminants: `uext(tag - base) + 1`).
             Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) => {
@@ -56,11 +62,11 @@ pub fn known_nonzero(f: &Function, v: Value) -> bool {
                 };
                 no_wrap(a, b) || no_wrap(b, a)
             }
-            Some(&InstData::Binary { op: BinaryOp::Bor, args: [a, b] }) if d < 4 => go(f, a, d + 1) || go(f, b, d + 1),
+            Some(&InstData::Binary { op: BinaryOp::Bor, args: [a, b] }) if d < 4 => go(f, decls, a, d + 1) || go(f, decls, b, d + 1),
             _ => false,
         }
     }
-    go(f, v, 0)
+    go(f, decls, v, 0)
 }
 
 pub fn iconst_of(f: &Function, v: Value) -> Option<(Type, u128)> {

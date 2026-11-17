@@ -377,7 +377,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             if let Some(cv) = c.ic(cond) {
                 return Act::Rewrite(InstData::Jump { dest: if cv != 0 { then_dest } else { else_dest } });
             }
-            if known_nonzero(c.f, cond) {
+            if known_nonzero(c.f, c.decls, cond) {
                 return Act::Rewrite(InstData::Jump { dest: then_dest });
             }
             // brif on an Ordering: x != y.
@@ -402,7 +402,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
                     // (e.g. `Option<&T>` = select(done, null, nonnull(p))).
                     let truth = |c: &Cx, v: Value| match c.ic(v) {
                         Some(k) => Some(k != 0),
-                        None => known_nonzero(c.f, v).then_some(true),
+                        None => known_nonzero(c.f, c.decls, v).then_some(true),
                     };
                     match (truth(c, x), truth(c, y)) {
                         (Some(p), Some(q)) if p != q => {
@@ -690,7 +690,7 @@ fn fold_addr(c: &Cx, addr: Value, offset: i32) -> Option<(Value, i32)> {
 fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
     use UnaryOp::*;
     let from = c.ty(arg);
-    if op == NonNull && known_nonzero(c.f, arg) {
+    if op == NonNull && known_nonzero(c.f, c.decls, arg) {
         return Act::Replace(arg);
     }
     if let Some((_, x)) = const_of(c.f, arg) {
@@ -1755,7 +1755,7 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         return Act::Rewrite(InstData::Icmp { cc: cc.swap(), args: [b, a] });
     }
     let Some(k) = cb else { return Act::Keep };
-    if k == 0 && known_nonzero(c.f, a) {
+    if k == 0 && known_nonzero(c.f, c.decls, a) {
         match cc {
             IntCC::Eq | IntCC::Ule => return res(c, false),
             IntCC::Ne | IntCC::Ugt => return res(c, true),

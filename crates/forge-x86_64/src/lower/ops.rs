@@ -218,7 +218,7 @@ impl<'a> Lower<'a> {
     /// up in a shared object, so it goes through the GOT too (the linker
     /// relaxes the load to a `lea` when the symbol binds locally).
     fn through_got(&self, l: Linkage) -> bool {
-        matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && l == Linkage::Export)
+        matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && matches!(l, Linkage::Export | Linkage::WeakImport))
     }
 
     fn symbol_target(&self, sym: Symbol) -> R<(RelocTarget, bool)> {

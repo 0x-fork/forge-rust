@@ -48,6 +48,41 @@ int main() {
     assert_eq!(common::run("add", ir, c), "42 7 9 4950\n");
 }
 
+#[test]
+fn unresolved_weak_symbol_addresses_are_null() {
+    if !common::test_triple().contains("linux") {
+        return;
+    }
+    require_cc!();
+    let ir = r#"
+decl @forge_missing_fn() weak_import
+data @forge_missing_data weak_import data align 1 = ""
+func @weak_fn_is_null() -> i8 export {
+block0:
+  addr = symbol_addr @forge_missing_fn
+  zero = iconst.i64 0
+  result = icmp eq addr, zero
+  return result
+}
+func @weak_data_addr() -> i64 export {
+block0:
+  addr = symbol_addr @forge_missing_data
+  return addr
+}
+"#;
+    let c = r#"
+#include <stdint.h>
+uint8_t weak_fn_is_null(void);
+uintptr_t weak_data_addr(void);
+int main(void) {
+  return !weak_fn_is_null() || weak_data_addr() != 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("weak_address", ir, c, opt), "", "{opt:?}");
+    }
+}
+
 /// The moves of an inner loop's exit edge that goes back to the outer loop's
 /// header are emitted out of line: the inner loop's test falls through into
 /// its body instead of jumping over them every iteration. Nothing falls
