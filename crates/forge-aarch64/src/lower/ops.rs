@@ -309,6 +309,21 @@ impl<'a> Lower<'a> {
         Some((r, sh, k as u8))
     }
 
+    /// The factors of the multiplication `mul`, with the negation of one
+    /// of them taken off when it has no other use (`(-x) * y`): the
+    /// factors, and whether the product is the opposite of theirs.
+    pub(super) fn negated_factor(&mut self, mul: Inst, args: [Value; 2]) -> (Value, Value, bool) {
+        for k in 0..2 {
+            if let Some(n) = self.fusable(args[k], mul)
+                && let InstData::Unary { op: UnaryOp::Ineg, arg, .. } = *self.f.inst(n)
+            {
+                self.fuse(n);
+                return if k == 0 { (arg, args[1], true) } else { (args[0], arg, true) };
+            }
+        }
+        (args[0], args[1], false)
+    }
+
     /// A rotation by a constant that can be folded into the second operand
     /// of a logical instruction on `ty` (`eor x12, x10, x12, ror #47`: the
     /// `v1 = v1.rotate_left(13) ^ v0` of a SipHash round; not of an
@@ -956,10 +971,14 @@ impl<'a> Lower<'a> {
                 && let InstData::Binary { op: BinaryOp::Imul, args } = *self.f.inst(d)
             {
                 self.fuse(d);
-                let rn = self.reg(args[0]);
-                let rm = self.reg(args[1]);
+                // `base + (-i) * size` (what `ptr.sub(i)` is for an
+                // element that is not a power of two: a hash table's
+                // bucket) subtracts the product: no negation to make.
+                let (x, y, negated) = self.negated_factor(d, args);
+                let rn = self.reg(x);
+                let rm = self.reg(y);
                 let ra = self.reg(other);
-                let op = if is_add { Alu3Op::Madd } else { Alu3Op::Msub };
+                let op = if is_add != negated { Alu3Op::Madd } else { Alu3Op::Msub };
                 self.emit(MInst::AluRRRR { op, sz, rd, rn, rm, ra });
                 return;
             }

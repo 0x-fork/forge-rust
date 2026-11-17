@@ -310,6 +310,49 @@ int main() {
     }
 }
 
+/// `base.sub(index)` for 20-byte elements is `base + (-index) * 20`: a
+/// multiply-subtract, not a negation and a multiply-add.
+#[test]
+fn a_negated_factor_turns_madd_into_msub() {
+    require_cc!();
+    let ir = r#"
+func @bucket(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 20
+  v4 = ineg.i64 v1
+  v5 = imul v4, v3
+  v6 = iadd v0, v5
+  v7 = ineg.i64 v2
+  v8 = imul v1, v7
+  v9 = isub v6, v8
+  return v9
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint64_t bucket(uint64_t, uint64_t, uint64_t);
+int main() {
+  uint64_t xs[4] = {0, 7, 0x123456789abcULL, 0xfffffffffffffff0ULL};
+  int ok = 1;
+  for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++)
+    ok &= bucket(xs[i], xs[j], xs[k]) == xs[i] - xs[j] * 20 + xs[j] * xs[k];
+  printf("%d %llu\n", ok, (unsigned long long)bucket(1000, 7, 3));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("bucket", ir, c, opt), "1 881\n", "{opt:?}");
+    }
+    let obj = common::tmpdir().join(format!("bucket-dis-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    if !dis.is_empty() && cfg!(target_arch = "aarch64") && std::env::var_os("FORGE_TEST_TRIPLE").is_none() {
+        assert!(dis.contains("\tmsub\t") && dis.contains("\tmadd\t"), "msub then madd:\n{dis}");
+        assert!(!dis.contains("\tneg\t"), "no negation left:\n{dis}");
+    }
+}
+
 /// Adjacent 32-bit loads and stores off one base become `ldp w`/`stp w`.
 #[test]
 fn adjacent_32_bit_accesses_are_paired() {
