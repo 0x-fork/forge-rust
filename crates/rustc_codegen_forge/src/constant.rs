@@ -6,8 +6,8 @@ use rustc_attr_ir::Linkage as RLinkage;
 use rustc_const_eval::interpret::CTFE_ALLOC_SALT;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, Scalar, read_target_uint};
-use rustc_middle::mir::{ConstOperand, ConstValue};
+use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, InitChunk, Scalar, alloc_range, read_target_uint};
+use rustc_middle::mir::{ConstOperand, ConstValue, Operand};
 use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf};
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty};
 use rustc_hir::Mutability;
@@ -19,6 +19,69 @@ pub(crate) fn codegen_constant_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, 
     let cv = fx.monomorphize(constant.const_);
     let val = cv.eval(fx.tcx, fx.typing_env(), constant.span).expect("erroneous constant missed by mono item collection");
     codegen_const_value(fx, val, cv.ty())
+}
+
+/// Uninitialized bytes a constant kept in memory must hold before its copy
+/// is split into its initialized parts, and how many parts at most.
+const UNINIT_SPLIT_MIN: u64 = 32;
+const UNINIT_SPLIT_PARTS: usize = 4;
+
+/// Writes the constant `operand` to the memory place `lval` without its
+/// uninitialized bytes, when that saves a copy; `false` when the caller has
+/// to write it as any other value.
+///
+/// A constant with uninitialized bytes is a data object whose bytes there
+/// are arbitrary: copying them is work nothing can observe.
+/// `[const { MaybeUninit::uninit() }; N]`, an empty `heapless`-style vector
+/// (a length and `N` uninitialized elements) or `Option::<Big>::None` as a
+/// promoted constant are written field by field into a temporary, and the
+/// temporary is moved again: with the whole constant copied in, the
+/// optimizer sees a slot filled by a `memcpy` and keeps both copies; with
+/// only its initialized bytes, it sees a few stores it can send straight to
+/// the final destination. Nothing is written for a constant that has no
+/// initialized byte.
+pub(crate) fn write_const_without_uninit<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, operand: &Operand<'tcx>) -> bool {
+    let Operand::Constant(constant) = operand else { return false };
+    let Some(dst) = lval.try_to_ptr() else { return false };
+    let layout = lval.layout();
+    let size = layout.size;
+    if size == Size::ZERO {
+        return false;
+    }
+    let cv = fx.monomorphize(constant.const_);
+    let Ok(ConstValue::Indirect { alloc_id, offset }) = cv.eval(fx.tcx, fx.typing_env(), constant.span) else { return false };
+    let GlobalAlloc::Memory(alloc) = fx.tcx.global_alloc(alloc_id) else { return false };
+    let alloc = alloc.inner();
+    if offset + size > alloc.size() {
+        return false;
+    }
+    let mut parts: smallvec::SmallVec<[(u64, u64); UNINIT_SPLIT_PARTS]> = smallvec::SmallVec::new();
+    let mut init = 0;
+    for chunk in alloc.init_mask().range_as_init_chunks(alloc_range(offset, size)) {
+        if let InitChunk::Init(r) = chunk {
+            let (start, len) = (r.start.bytes() - offset.bytes(), r.end.bytes() - r.start.bytes());
+            init += len;
+            if parts.len() == UNINIT_SPLIT_PARTS {
+                return false;
+            }
+            parts.push((start, len));
+        }
+    }
+    if parts.is_empty() {
+        return true;
+    }
+    // The scalar representations are loaded and stored as values.
+    if !matches!(layout.backend_repr, rustc_abi::BackendRepr::Memory { .. }) || size.bytes() - init < UNINIT_SPLIT_MIN {
+        return false;
+    }
+    // A pointer is one initialized part or none.
+    let src = pointer_for_allocation(fx, alloc_id);
+    let src = Pointer::new(src).offset_i64(fx, offset.bytes() as i64);
+    for (start, len) in parts {
+        let (to, from) = (dst.offset_i64(fx, start as i64), src.offset_i64(fx, start as i64));
+        fx.emit_memcpy(to, from, len, 1);
+    }
+    true
 }
 
 pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const_val: ConstValue, ty: Ty<'tcx>) -> CValue<'tcx> {

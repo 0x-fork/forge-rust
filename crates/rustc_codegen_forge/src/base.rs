@@ -1156,6 +1156,9 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
     let dest_layout = lval.layout();
     match *rvalue {
         Rvalue::Use(ref operand, _) => {
+            if crate::constant::write_const_without_uninit(fx, lval, operand) {
+                return;
+            }
             let val = codegen_operand(fx, operand);
             lval.write_cvalue(fx, val);
         }
@@ -1378,14 +1381,26 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             };
             // Scalar-pair aggregates written to SSA vars: build the pair directly.
             for (i, operand) in operands.iter_enumerated() {
-                let operand = codegen_operand(fx, operand);
                 let field_index = active_field_index.unwrap_or(i);
-                let to = if let mir::AggregateKind::Array(_) = **kind {
-                    let index = fx.bcx.iconst(Type::PTR, field_index.as_u32() as i64);
-                    variant_dest.place_index(fx, index)
-                } else {
-                    variant_dest.place_field(fx, field_index)
+                let field = |fx: &mut FunctionCx<'_, '_, 'tcx>| {
+                    if let mir::AggregateKind::Array(_) = **kind {
+                        let index = fx.bcx.iconst(Type::PTR, field_index.as_u32() as i64);
+                        variant_dest.place_index(fx, index)
+                    } else {
+                        variant_dest.place_field(fx, field_index)
+                    }
                 };
+                if matches!(operand, Operand::Constant(_)) {
+                    let to = field(fx);
+                    if crate::constant::write_const_without_uninit(fx, to, operand) {
+                        continue;
+                    }
+                    let operand = codegen_operand(fx, operand);
+                    to.write_cvalue(fx, operand);
+                    continue;
+                }
+                let operand = codegen_operand(fx, operand);
+                let to = field(fx);
                 to.write_cvalue(fx, operand);
             }
             codegen_set_discriminant(fx, lval, variant_index);
