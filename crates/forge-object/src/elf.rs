@@ -30,7 +30,7 @@ fn scope_of(l: Linkage) -> (SymbolScope, bool) {
         Linkage::Export | Linkage::Import => (SymbolScope::Dynamic, false),
         Linkage::Hidden => (SymbolScope::Linkage, false),
         Linkage::Local => (SymbolScope::Compilation, false),
-        Linkage::Weak => (SymbolScope::Dynamic, true),
+        Linkage::Weak | Linkage::WeakImport => (SymbolScope::Dynamic, true),
     }
 }
 
@@ -93,7 +93,7 @@ pub(crate) fn write(
     // Data objects: one section each.
     let mut data_sec: Vec<Option<SectionId>> = vec![None; decls.datas.len()];
     for (i, d) in decls.datas.iter().enumerate() {
-        if d.linkage == Linkage::Import {
+        if !d.linkage.is_definition() {
             continue;
         }
         if dcanon[i] != i as u32 {
@@ -846,6 +846,35 @@ block0(v0: i64):
         let have = relocs(".text.f");
         assert_eq!(have.iter().map(|(o, t, n, a)| (*o, *t, n.as_str(), *a)).collect::<Vec<_>>(), got);
         assert_eq!(relocs(".data.rel.ro.tab"), vec![(0, elf::R_AARCH64_ABS64, "g".to_string(), 0)]);
+    }
+
+    #[test]
+    fn weak_import_pointer_relocations() {
+        let m = forge_ir::parse::parse_module(r#"
+decl @optional_fn() weak_import
+data @optional_data weak_import data align 1 = ""
+data @unused weak_import data align 1 = ""
+data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00" reloc 0 @optional_fn reloc 8 @optional_data
+"#).unwrap();
+        for (target, abs) in [("aarch64-linux-android", elf::R_AARCH64_ABS64), ("x86_64-unknown-linux-gnu", elf::R_X86_64_64)] {
+            let triple = Triple::parse(target).unwrap();
+            let bytes = crate::write_object(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            assert!(obj.symbol_by_name("unused").is_none());
+            let cells = obj.section_by_name(".data.cells").unwrap();
+            let relocs: Vec<_> = cells.relocations().map(|(off, r)| {
+                let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                let sym = obj.symbol_by_index(i).unwrap();
+                assert!(sym.is_undefined() && sym.is_weak());
+                assert_eq!(r.flags(), RF::Elf { r_type: abs });
+                (off, sym.name().unwrap(), r.addend())
+            }).collect();
+            assert_eq!(relocs, [(0, "optional_fn", 0), (8, "optional_data", 0)]);
+        }
+        for target in ["aarch64-apple-darwin", "aarch64-pc-windows-msvc"] {
+            let err = crate::write_object(&Triple::parse(target).unwrap(), &m.decls, &[], &ObjectOptions::default()).unwrap_err();
+            assert!(err.0.contains("weak imports require ELF"));
+        }
     }
 
     /// x86-64: relocation types (the 32-bit fields are relative to the end

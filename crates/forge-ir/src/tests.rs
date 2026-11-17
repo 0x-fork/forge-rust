@@ -287,3 +287,45 @@ fn debug_info_round_trip_and_merge() {
     // Without debug info nothing is printed.
     assert!(!module_to_string(&parse_module(SAMPLE).unwrap()).contains("\n  loc "));
 }
+
+#[test]
+fn weak_symbol_resolution_is_order_independent() {
+    let declaration = |linkage: Linkage, value: u8| {
+        let mut m = Module::new();
+        let f = m.declare_func("f", Signature::new(&[], &[Type::I64]), linkage);
+        let d = m.declare_data("d", linkage, DataKind::ReadOnly);
+        if linkage.is_definition() {
+            let mut body = Function::new("f", m.decls.func(f).sig.clone());
+            let mut ssa = SsaState::default();
+            let mut b = FunctionBuilder::new(&mut body, &mut ssa);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            b.seal_block(entry);
+            let v = b.iconst(Type::I64, value.into());
+            b.ret(&[v]);
+            b.finalize();
+            m.define_func(f, body);
+            m.decls.define_data(d, 1, vec![value], vec![]);
+        }
+        m
+    };
+    use Linkage::{Export, Import, Weak, WeakImport};
+    for (lower, higher) in [(WeakImport, Import), (WeakImport, Weak), (WeakImport, Export), (Import, Weak), (Weak, Export)] {
+        for reverse in [false, true] {
+            let mut mods = vec![declaration(lower, 1), declaration(higher, 2)];
+            if reverse {
+                mods.reverse();
+            }
+            let m = merge_modules(mods);
+            let f = m.decls.func_by_name("f").unwrap();
+            let d = m.decls.data(m.decls.data_by_name("d").unwrap());
+            assert_eq!((m.decls.func(f).linkage, d.linkage), (higher, higher));
+            if higher.is_definition() {
+                assert_eq!(d.bytes, [2]);
+                assert!(m.body(f).unwrap().insts.iter().any(|i| matches!(i, InstData::Iconst { imm: 2, .. })));
+            } else {
+                assert!(m.body(f).is_none() && d.bytes.is_empty());
+            }
+        }
+    }
+}

@@ -9,6 +9,8 @@ use crate::types::*;
 pub enum Linkage {
     /// Defined elsewhere.
     Import,
+    /// An ELF undefined symbol whose address is zero when unresolved.
+    WeakImport,
     /// Defined here, visible to other objects and dynamic linking.
     Export,
     /// Defined here, visible to other objects in the same link unit only.
@@ -21,11 +23,21 @@ pub enum Linkage {
 
 impl Linkage {
     pub fn is_definition(self) -> bool {
-        self != Linkage::Import
+        !matches!(self, Self::Import | Self::WeakImport)
+    }
+    /// Linker precedence for declarations with the same external name.
+    fn supersedes(self, old: Self) -> bool {
+        match old {
+            Self::WeakImport => self != Self::WeakImport,
+            Self::Import => self.is_definition(),
+            Self::Weak => self.is_definition() && self != Self::Weak,
+            _ => false,
+        }
     }
     pub fn name(self) -> &'static str {
         match self {
             Linkage::Import => "import",
+            Linkage::WeakImport => "weak_import",
             Linkage::Export => "export",
             Linkage::Hidden => "hidden",
             Linkage::Local => "local",
@@ -35,6 +47,7 @@ impl Linkage {
     pub fn from_name(s: &str) -> Option<Self> {
         Some(match s {
             "import" => Linkage::Import,
+            "weak_import" => Linkage::WeakImport,
             "export" => Linkage::Export,
             "hidden" => Linkage::Hidden,
             "local" => Linkage::Local,
@@ -218,7 +231,7 @@ impl ModuleDecls {
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage) -> FuncId {
         if let Some(&id) = self.func_names.get(name) {
             let d = &mut self.funcs[id.index()];
-            if d.linkage == Linkage::Import && linkage != Linkage::Import {
+            if linkage.supersedes(d.linkage) {
                 d.linkage = linkage;
                 d.sig = sig;
             }
@@ -242,7 +255,7 @@ impl ModuleDecls {
     pub fn declare_data(&mut self, name: &str, linkage: Linkage, kind: DataKind) -> DataId {
         if let Some(&id) = self.data_names.get(name) {
             let d = &mut self.datas[id.index()];
-            if d.linkage == Linkage::Import && linkage != Linkage::Import {
+            if linkage.supersedes(d.linkage) {
                 d.linkage = linkage;
                 d.kind = kind;
             }
@@ -452,25 +465,36 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         out.decls.rename_func(e, n);
                         keep[i] = defined;
                         out.decls.push_func(d.clone())
-                    } else if d.linkage == Linkage::Import {
+                    } else if !d.linkage.is_definition() {
+                        // A regular import makes an unresolved reference strong.
                         let ed = &mut out.decls.funcs[e.index()];
+                        if d.linkage.supersedes(el) {
+                            ed.linkage = d.linkage;
+                            ed.sig = d.sig.clone();
+                        }
                         ed.noreturn |= d.noreturn;
                         ed.nounwind |= d.nounwind;
                         ed.cold |= d.cold;
                         ed.drop_glue |= d.drop_glue;
                         e
-                    } else if el == Linkage::Import {
+                    } else if d.linkage.supersedes(el) {
                         let ed = &mut out.decls.funcs[e.index()];
-                        let (nr, nu, cold) = (ed.noreturn, ed.nounwind, ed.cold);
-                        *ed = d.clone();
-                        ed.noreturn |= nr;
-                        ed.nounwind |= nu;
-                        ed.cold |= cold;
+                        let mut replacement = d.clone();
+                        if !el.is_definition() {
+                            replacement.noreturn |= ed.noreturn;
+                            replacement.nounwind |= ed.nounwind;
+                            replacement.cold |= ed.cold;
+                            replacement.drop_glue |= ed.drop_glue;
+                        } else if let Some(debug) = out.decls.debug.as_deref_mut() {
+                            // The debug entry must describe the prevailing body.
+                            debug.funcs.retain(|df| df.func != e);
+                        }
+                        *ed = replacement;
                         keep[i] = defined;
                         e
                     } else {
                         // Already defined (weak duplicate): keep the first.
-                        if defined {
+                        if defined && el == d.linkage {
                             home[e.index()] = HOME_SHARED;
                         }
                         e
@@ -490,7 +514,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
         let mut dmap = Vec::with_capacity(decls.datas.len());
         let mut keep_data = vec![false; decls.datas.len()];
         for (i, d) in decls.datas.iter().enumerate() {
-            let defined = d.linkage != Linkage::Import;
+            let defined = d.linkage.is_definition();
             let id = match out.decls.data_by_name(&d.name) {
                 None => {
                     keep_data[i] = defined;
@@ -507,11 +531,11 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         out.decls.rename_data(e, n);
                         keep_data[i] = defined;
                         out.decls.push_data(DataDecl { bytes: Vec::new(), relocs: Vec::new(), ..d.clone() })
-                    } else if defined && el == Linkage::Import {
+                    } else if d.linkage.supersedes(el) {
                         let ed = &mut out.decls.datas[e.index()];
                         ed.linkage = d.linkage;
                         ed.kind = d.kind;
-                        keep_data[i] = true;
+                        keep_data[i] = defined;
                         e
                     } else {
                         e

@@ -17,6 +17,7 @@ fn scope_of(l: Linkage) -> (SymbolScope, bool) {
         Linkage::Export | Linkage::Import => (SymbolScope::Dynamic, false),
         Linkage::Hidden => (SymbolScope::Linkage, false),
         Linkage::Local => (SymbolScope::Compilation, false),
+        Linkage::WeakImport => unreachable!("weak imports require ELF"),
         Linkage::Weak => (SymbolScope::Dynamic, true),
     }
 }

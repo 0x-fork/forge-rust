@@ -39,6 +39,7 @@ pub(crate) struct ModuleCx<'tcx> {
     pub module: forge_ir::Module,
     pub instances: FxHashMap<Instance<'tcx>, FuncId>,
     pub anon_allocs: FxHashMap<AllocId, DataId>,
+    pub weak_import_cells: FxHashMap<IrSym, DataId>,
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
     pub ssa: SsaState,
@@ -90,6 +91,7 @@ impl<'tcx> ModuleCx<'tcx> {
             module,
             instances: FxHashMap::default(),
             anon_allocs: FxHashMap::default(),
+            weak_import_cells: FxHashMap::default(),
             todo: Vec::new(),
             done: FxHashSet::default(),
             ssa: SsaState::default(),
@@ -143,7 +145,9 @@ impl<'tcx> ModuleCx<'tcx> {
 
     /// Declares an external C function by name.
     pub fn lib_func(&mut self, name: &str, params: &[Type], returns: &[Type]) -> FuncId {
-        if let Some(id) = self.module.decls.func_by_name(name) {
+        if let Some(id) = self.module.decls.func_by_name(name)
+            && self.module.decls.func(id).linkage != Linkage::WeakImport
+        {
             return id;
         }
         let mut sig = Signature::new(params, returns);

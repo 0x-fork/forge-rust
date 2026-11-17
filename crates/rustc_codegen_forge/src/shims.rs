@@ -20,7 +20,7 @@ pub(crate) fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary_cgu:
         let instance = Instance::mono(tcx, main_def_id);
         let name = tcx.symbol_name(instance).name;
         match mcx.module.decls.func_by_name(name) {
-            Some(id) if mcx.module.decls.func(id).linkage != Linkage::Import => {}
+            Some(id) if mcx.module.decls.func(id).linkage.is_definition() => {}
             _ => return,
         }
     } else if !is_primary_cgu {

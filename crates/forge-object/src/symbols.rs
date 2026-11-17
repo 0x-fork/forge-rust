@@ -4,7 +4,7 @@
 //! fail.
 
 use forge_codegen::RelocTarget;
-use forge_ir::{DataId, DataKind, FuncId, ModuleDecls};
+use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls};
 use object::write::{Object, Symbol, SymbolId, SymbolSection};
 use object::{SymbolFlags, SymbolKind, SymbolScope};
 use rustc_hash::FxHashMap;
@@ -32,14 +32,14 @@ impl<'a> Symbols<'a> {
         }
     }
 
-    fn undefined(&self, name: &str, kind: SymbolKind) -> Symbol {
+    fn undefined(&self, name: &str, kind: SymbolKind, weak: bool) -> Symbol {
         Symbol {
             name: name.as_bytes().to_vec(),
             value: 0,
             size: 0,
             kind,
             scope: self.undefined_scope,
-            weak: false,
+            weak,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         }
@@ -49,7 +49,8 @@ impl<'a> Symbols<'a> {
         if let Some(s) = self.funcs[f.index()] {
             return s;
         }
-        let s = obj.add_symbol(self.undefined(&self.decls.func(f).name, SymbolKind::Text));
+        let decl = self.decls.func(f);
+        let s = obj.add_symbol(self.undefined(&decl.name, SymbolKind::Text, decl.linkage == Linkage::WeakImport));
         self.funcs[f.index()] = Some(s);
         s
     }
@@ -60,7 +61,7 @@ impl<'a> Symbols<'a> {
         }
         let decl = self.decls.data(d);
         let kind = if decl.kind == DataKind::ThreadLocal { SymbolKind::Tls } else { SymbolKind::Data };
-        let s = obj.add_symbol(self.undefined(&decl.name, kind));
+        let s = obj.add_symbol(self.undefined(&decl.name, kind, decl.linkage == Linkage::WeakImport));
         self.datas[d.index()] = Some(s);
         s
     }
@@ -72,16 +73,26 @@ impl<'a> Symbols<'a> {
             RelocTarget::LibCall(lc) => {
                 let n = lc.symbol_name();
                 if let Some(f) = self.decls.func_by_name(n) {
-                    return self.func(obj, f);
+                    let s = self.func(obj, f);
+                    // A compiler-generated libcall is a strong reference, even
+                    // when a source-level weak pointer also names this function.
+                    if self.decls.func(f).linkage == Linkage::WeakImport {
+                        obj.symbol_mut(s).weak = false;
+                    }
+                    return s;
                 }
                 if let Some(d) = self.decls.data_by_name(n) {
-                    return self.data(obj, d);
+                    let s = self.data(obj, d);
+                    if self.decls.data(d).linkage == Linkage::WeakImport {
+                        obj.symbol_mut(s).weak = false;
+                    }
+                    return s;
                 }
                 if let Some(&s) = self.extra.get(n) {
                     return s;
                 }
                 let kind = if lc == forge_codegen::LibCall::WinTlsIndex { SymbolKind::Data } else { SymbolKind::Text };
-                let s = obj.add_symbol(self.undefined(n, kind));
+                let s = obj.add_symbol(self.undefined(n, kind, false));
                 self.extra.insert(n, s);
                 s
             }

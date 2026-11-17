@@ -2,17 +2,17 @@
 
 use forge_ir::{DataId, DataKind, DataReloc, Linkage, Symbol as IrSym, Type, Value};
 use rustc_abi::Size;
-use rustc_attr_ir::Linkage as RLinkage;
+use rustc_attr_ir::{Linkage as RLinkage, lang_items::LangItem};
 use rustc_const_eval::interpret::CTFE_ALLOC_SALT;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, InitChunk, Scalar, alloc_range, read_target_uint};
 use rustc_middle::mir::{ConstOperand, ConstValue, Operand};
-use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf};
+use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, LayoutOf};
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty};
 use rustc_hir::Mutability;
 
-use crate::base::{FunctionCx, ModuleCx, TodoItem};
+use crate::base::{FullyMonomorphizedLayoutCx, FunctionCx, ModuleCx, TodoItem};
 use crate::place::{CPlace, CValue, Pointer};
 
 pub(crate) fn codegen_constant_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, constant: &ConstOperand<'tcx>) -> CValue<'tcx> {
@@ -205,11 +205,41 @@ fn static_linkage(tcx: ty::TyCtxt<'_>, def_id: DefId) -> Linkage {
     }
 }
 
+/// Rust gives the foreign static the address of a private pointer-sized cell.
+fn weak_import_cell<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, name: &str) -> DataId {
+    let tcx = mcx.tcx;
+    let ty = instance.ty(tcx, ty::TypingEnv::fully_monomorphized());
+    let target = if let ty::Adt(adt, args) = ty.kind()
+        && tcx.is_lang_item(adt.did(), LangItem::Option)
+        && let ty::FnPtr(sig, header) = args.type_at(0).kind()
+    {
+        let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_fn_ptr(sig.with(*header), ty::List::empty());
+        IrSym::Func(mcx.module.declare_func(name, crate::abi::sig_from_fn_abi(tcx, abi), Linkage::WeakImport))
+    } else {
+        IrSym::Data(mcx.module.declare_data(name, Linkage::WeakImport, DataKind::ReadOnly))
+    };
+    *mcx.weak_import_cells.entry(target).or_insert_with(|| {
+        // The loader initializes this slot to zero when the weak reference is unresolved.
+        let align = tcx.data_layout.pointer_align().bytes() as u32;
+        let bytes = vec![0; tcx.data_layout.pointer_size().bytes() as usize];
+        mcx.module.decls.anon_data(DataKind::Writable, align, bytes, vec![DataReloc { offset: 0, target, addend: 0 }])
+    })
+}
+
 pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definition: bool) -> DataId {
     let tcx = mcx.tcx;
     let attrs = tcx.codegen_fn_attrs(def_id);
     let instance = Instance::mono(tcx, def_id);
     let symbol_name = tcx.symbol_name(instance).name;
+    if attrs.import_linkage == Some(RLinkage::ExternalWeak) {
+        if tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
+            tcx.dcx().fatal(format!("extern_weak static `{symbol_name}` requires ELF in rustc_codegen_forge"));
+        }
+        if attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
+            tcx.dcx().fatal(format!("extern_weak thread-local static `{symbol_name}` is unsupported in rustc_codegen_forge"));
+        }
+        return weak_import_cell(mcx, instance, symbol_name);
+    }
     if attrs.import_linkage.is_some() {
         tcx.dcx().fatal(format!("static `{symbol_name}` with #[linkage] import is not supported by rustc_codegen_forge"));
     }
