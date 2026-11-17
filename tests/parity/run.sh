@@ -20,11 +20,13 @@
 # Exits 1 if any outcome differs.
 #
 # Tests that fail with cargo too (trybuild UI tests against a newer nightly)
-# count as SAME. Known difference, 2026-11-15:
+# count as SAME. No known difference. The one of 2026-11-15,
 #   memchr dev      memmem::tests::{forward,qc_fwd_matches_naive}: the crate's
-#                   test profile (opt-level 3 with debug assertions) makes
-#                   `Finder::new(b"ab").find(&[b'#'; 17])` return Some(0);
-#                   also with FORGE_OPT=0, so in lowering or object emission
+#                   test profile (opt-level 3 with debug assertions) made
+#                   `Finder::new(b"ab").find(&[b'#'; 17])` return Some(0),
+# was the emitter's `merge_jump_tails` sending a `b` that other code
+# branches to into a merged tail; fixed by 3eccb8a (found by bisecting with
+# a differential check of memmem against a naive search, 2026-11-17).
 
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
