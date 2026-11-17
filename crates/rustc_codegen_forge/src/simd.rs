@@ -41,6 +41,8 @@ fn lanes<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Lanes<'tcx> {
     let (count, lane_ty) = ty.simd_size_and_type(fx.tcx);
     let layout = fx.layout_of(lane_ty);
     let ir = match layout.backend_repr {
+        BackendRepr::Scalar(_) if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+            && matches!(lane_ty.kind(), ty::Float(ty::FloatTy::F16)) => Type::I16,
         BackendRepr::Scalar(s) => fx.scalar_ty(s),
         _ => panic!("non-scalar SIMD lane"),
     };
@@ -724,6 +726,37 @@ pub(crate) fn codegen_simd_intrinsic_call<'tcx>(
     span: Span,
 ) {
     let n = name.as_str();
+    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+        // Half lanes use i16 storage only for bit-preserving shuffles and
+        // explicit float conversions. Never feed their bits to integer math.
+        let half_lanes = |t: Ty<'tcx>| t.is_simd() && matches!(t.simd_size_and_type(fx.tcx).1.kind(), ty::Float(ty::FloatTy::F16));
+        let from = fx.monomorphize(args[0].node.ty(fx.mir, fx.tcx));
+        let half_in = half_lanes(from);
+        let half_out = half_lanes(ret.layout().ty);
+        if half_in || half_out {
+            if n == "simd_cast" || n == "simd_as" {
+                let other = if half_in { ret.layout().ty } else { from };
+                let (_, lane) = other.simd_size_and_type(fx.tcx);
+                if !half_in || half_out
+                    || !matches!(lane.kind(), ty::Float(ty::FloatTy::F32))
+                {
+                    fx.tcx.dcx().span_fatal(span, "half SIMD casts currently support x86-64 f16 to f32");
+                }
+                let x = codegen_operand(fx, &args[0].node);
+                let input = CPlace::new_stack_slot(fx, x.layout());
+                input.write_cvalue(fx, x);
+                let src = input.to_ptr().get_addr(fx);
+                let d = dest(fx, ret);
+                let dst = d.ptr.get_addr(fx);
+                crate::asm::x86_f16_convert(fx, half_in, from.simd_size_and_type(fx.tcx).0, 0, src, dst);
+                finish_dest(fx, d);
+                return;
+            }
+            if n != "simd_shuffle" {
+                fx.tcx.dcx().span_fatal(span, format!("{n} on half SIMD lanes is not supported"));
+            }
+        }
+    }
     if try_vector_intrinsic(fx, n, args, ret) {
         return;
     }
@@ -1751,6 +1784,27 @@ fn codegen_x86_intrinsic_call<'tcx>(
 ) {
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     let rest = name.strip_prefix("llvm.x86.").unwrap();
+    if matches!(rest, "vcvtps2ph.128" | "vcvtps2ph.256") {
+        let x = op(fx, 0);
+        let count = x.layout().ty.simd_size_and_type(fx.tcx).0;
+        let round = op(fx, 1).load_scalar(fx);
+        let Some(round) = fx.bcx.func.iconst_value(round).and_then(|r| u8::try_from(r).ok()) else {
+            fx.tcx.dcx().span_fatal(span, "F16C rounding mode must be an immediate byte");
+        };
+        let input = CPlace::new_stack_slot(fx, x.layout());
+        input.write_cvalue(fx, x);
+        let src = input.to_ptr().get_addr(fx);
+        let d = dest(fx, ret);
+        let dst = d.ptr.get_addr(fx);
+        // The 128-bit form returns four half lanes and clears the upper
+        // four lanes of its i16x8 result.
+        let z = fx.bcx.iconst(Type::I8, 0);
+        let len = fx.bcx.iconst(Type::PTR, ret.layout().size.bytes() as i64);
+        fx.bcx.memop(forge_ir::MemOpKind::Set, dst, z, len);
+        crate::asm::x86_f16_convert(fx, false, count, round, src, dst);
+        finish_dest(fx, d);
+        return;
+    }
     let (feature, base) = rest.split_once('.').unwrap_or((rest, ""));
     let base = base.trim_end_matches(".128").trim_end_matches(".256");
     if rest == "xgetbv" {

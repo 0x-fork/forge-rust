@@ -1174,7 +1174,9 @@ objects in `.debug_*` sections.
   and naked functions; see `crates/rustc_codegen_forge/src/asm.rs`.
 * Debug info beyond line tables (see "Debug info"): no variables, types
   or inlined-function records.
-* f16/f128, C-variadic function definitions. LTO is Forge's own
+* Scalar f16/f128 and half SIMD arithmetic. On x86-64, half SIMD
+  shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
+  C-variadic function definitions are not supported. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
 * Targets other than aarch64-apple-darwin and aarch64-unknown-linux-gnu

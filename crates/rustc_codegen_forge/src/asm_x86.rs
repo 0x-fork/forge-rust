@@ -448,3 +448,87 @@ mod tests {
         assert!(w.contains(".cfi_startproc") && w.contains(".cfi_endproc"));
     }
 }
+
+/// Conversion of contiguous half/float lanes. Extension needs baseline x86
+/// only; explicit F16C truncation uses packed chunks and a bounded scalar tail.
+fn f16_body(from_half: bool, lanes: u64, rounding: u8) -> String {
+    let mut s = String::from("\t.intel_syntax noprefix\n\t.cfi_startproc\n");
+    if from_half {
+        // Baseline x86-64: simd_cast does not itself promise F16C. Every
+        // binary16 value is exactly representable in f32; normalize the
+        // ten-bit subnormal significand with BSR and preserve NaN payloads.
+        let _ = writeln!(
+            s,
+            "\txor r9d, r9d\n2:\n\tmovzx eax, word ptr [rdi + r9*2]\n\tmov edx, eax\n\tand edx, 32768\n\tshl edx, 16\n\tand eax, 32767\n\tcmp eax, 31744\n\tjae 4f\n\tcmp eax, 1024\n\tjb 3f\n\tshl eax, 13\n\tadd eax, 939524096\n\tjmp 6f\n3:\n\ttest eax, eax\n\tjz 6f\n\tbsr ecx, eax\n\tlea r8d, [rcx + 103]\n\tshl r8d, 23\n\tneg ecx\n\tadd ecx, 23\n\tshl eax, cl\n\tand eax, 8388607\n\tor eax, r8d\n\tjmp 6f\n4:\n\tand eax, 1023\n\tshl eax, 13\n\tor eax, 2139095040\n6:\n\tor eax, edx\n\tmov dword ptr [rsi + r9*4], eax\n\tinc r9\n\tcmp r9, {lanes}\n\tjb 2b\n\tret\n\t.cfi_endproc\n\t.att_syntax prefix"
+        );
+        return s;
+    }
+    let mut i = 0;
+    while i + 4 <= lanes {
+        let _ = writeln!(s, "\tvmovups xmm0, xmmword ptr [rdi + {}]\n\tvcvtps2ph xmm0, xmm0, {rounding}\n\tvmovq qword ptr [rsi + {}], xmm0", i * 4, i * 2);
+        i += 4;
+    }
+    while i < lanes {
+        let _ = writeln!(s, "\tvmovss xmm0, dword ptr [rdi + {}]\n\tvcvtps2ph xmm0, xmm0, {rounding}\n\tvmovd eax, xmm0\n\tmov word ptr [rsi + {}], ax", i * 4, i * 2);
+        i += 1;
+    }
+    s.push_str("\tvzeroupper\n\tret\n\t.cfi_endproc\n\t.att_syntax prefix\n");
+    s
+}
+
+pub(crate) fn f16_convert(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    from_half: bool,
+    lanes: u64,
+    rounding: u8,
+    src: Value,
+    dst: Value,
+) {
+    let name = format!(
+        "__forge_f16_{}_{}_{rounding}",
+        if from_half { "extend" } else { "truncate" },
+        lanes
+    );
+    if !fx.mcx.asm.iter().any(|(n, _)| *n == name) {
+        let w = f16_body(from_half, lanes, rounding);
+        let darwin = fx.tcx.sess.target.is_like_darwin;
+        let sym = if darwin {
+            format!("_{name}")
+        } else {
+            name.clone()
+        };
+        let text = if darwin {
+            format!(
+                "\t.section __TEXT,__text,regular,pure_instructions\n\t.globl {sym}\n\t.private_extern {sym}\n\t.weak_definition {sym}\n\t.p2align 4\n{sym}:\n{w}"
+            )
+        } else {
+            format!(
+                "\t.section .text.{sym},\"axG\",@progbits,{sym},comdat\n\t.weak {sym}\n\t.hidden {sym}\n\t.type {sym},@function\n\t.p2align 4\n{sym}:\n{w}\t.size {sym}, .-{sym}\n"
+            )
+        };
+        fx.mcx.asm.push((name.clone(), text));
+    }
+    fx.lib_call(&name, &[Type::PTR, Type::PTR], &[], &[src, dst]);
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::*;
+    #[test]
+    fn half_conversion_chunks_tails_and_rounding() {
+        for lanes in 1..=9 {
+            let s = f16_body(true, lanes, 0);
+            assert!(!s.contains("vcvtph2ps"));
+            assert!(s.contains("word ptr [rdi + r9*2]"));
+            assert!(s.contains(&format!("cmp r9, {lanes}")));
+            let s = f16_body(false, lanes, 3);
+            assert_eq!(
+                s.matches("vcvtps2ph xmm0, xmm0, 3").count() as u64,
+                lanes / 4 + lanes % 4
+            );
+            if lanes % 4 != 0 {
+                assert!(s.contains(&format!("mov word ptr [rsi + {}], ax", (lanes - 1) * 2)));
+            }
+        }
+    }
+}
