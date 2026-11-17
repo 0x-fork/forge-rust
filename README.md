@@ -680,7 +680,27 @@ register moves, `__text` 10,269,232 → 10,256,624; whole-bench
 instructions 444-450 G → 439 G in two interleaved runs of three, inside
 the 2% that the sync scenario's timing moves them by; synbench and
 realworld: same instructions within 0.005%, `__text` −192 and −704
-bytes; compile time +0.1 to +0.2% instructions.) Tried and not kept: frequency
+bytes; compile time +0.1 to +0.2% instructions.)
+
+Two more from the same reading, in the search of a B-tree node (std's
+`BTreeMap` and loro's own trees, keys of two or three fields). The
+counter of the keys walked was kept twice, old and new, with a `mov` on
+the back edge, because the index is what the search leaves with in two
+places (found, passed): `bump` now recomputes the old value in each of
+those blocks when they are all out of the loop. And the `Ordering` of
+`(a, b).cmp(&(c, d))` was made from the flags on each way in (`cset`,
+`csinv`), then extended and tested twice by the `match`: a block that
+only switches on such a param is taken apart for its predecessors
+(`ord_switch_dup` in `jump_thread`), which compare and branch, and the
+one that already knows the first fields differ does not ask whether
+they are equal. One key costs 7 or 8 instructions instead of 14. A
+program that only searches (a slice of `(u64, u32)` keys, a
+`BTreeMap<(u64, i32), u64>`): 1,324 M instructions → 736 M, 417 M
+cycles → 260 M (LLVM with `target-cpu=native`: 1,265 M and 366 M);
+`BTreeMap::range` over three-field keys: 58.7 M → 48.1 M (LLVM 56.1 M).
+The bench executable: 290 `cset`/`csinv` pairs, 200 back-edge moves and
+150 branches fewer, `__text` 10,256,624 → 10,254,512. synbench: the same
+code; realworld: 10 moves and 14 branches fewer. Tried and not kept: frequency
 instead of depth for the allocator's block weights (same loop, same
 counts, +0.1% code); the spill store at the one place where a value
 leaves its register instead of after its definition, when there is

@@ -242,6 +242,20 @@ fn progen_differential_o2() {
     eprintln!("{total} cases matched");
 }
 
+/// The other two levels: O1 on the first half of the seeds, O3 on the
+/// second (`FORGE_PROGEN_SEEDS`, default 10, from 2000 + `FORGE_PROGEN_START`).
+#[test]
+fn progen_differential_o1_o3() {
+    require_cc!();
+    let n: u64 = std::env::var("FORGE_PROGEN_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
+    let mut total = 0;
+    for seed in 2000 + start()..2000 + start() + n {
+        let level = if seed - 2000 - start() < n / 2 { forge::OptLevel::O1 } else { forge::OptLevel::O3 };
+        total += run_seed(seed, level);
+    }
+    eprintln!("{total} cases matched");
+}
+
 /// The NaN an invalid operation makes is the target's: sign clear on
 /// AArch64, set on x86 (progen seed 95109 on x86_64: `copysign(inf, inf /
 /// inf)` is `-inf` there, and the reference said `+inf`). Neither the
