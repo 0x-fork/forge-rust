@@ -9402,3 +9402,28 @@ block0(v0: i64, v1: i64):
         }
     }
 }
+
+#[test]
+fn build_in_place_keeps_volatile_stores_at_their_original_address() {
+    // The volatile access itself is observable, even when nobody reads
+    // the temporary until the copy. Moving it to the copy changes its
+    // address and moves it past the other volatile access.
+    let src = r#"
+func @volatile_move(i64, i64, i64) export {
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store volatile v2, v3
+  store volatile v2, v1
+  v4 = iconst.i64 8
+  memcpy v0, v3, v4
+  return
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "volatile_move");
+    assert_has(&t, "store volatile v2, v3");
+    assert_eq!(count(&t, "store volatile"), 2, "{t}");
+    let (first, second) = (t.find("store volatile v2, v3").unwrap(), t.find("store volatile v2, v1").unwrap());
+    assert!(first < second, "volatile accesses retain their order:\n{t}");
+}

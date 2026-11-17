@@ -37,12 +37,18 @@ impl<'a> Lower<'a> {
                 self.cset(rd, c);
             }
             InstData::Select { cond, args } => self.lower_select(inst, cond, args[0], args[1])?,
-            InstData::Load { ty, addr, offset, .. } => {
+            InstData::Load { ty, flags, addr, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
+                if flags.contains(MemFlags::VOLATILE) {
+                    self.emit(MInst::CompilerBarrier);
+                }
                 self.emit(MInst::Load { op: load_op(ty), rd, mem });
+                if flags.contains(MemFlags::VOLATILE) {
+                    self.emit(MInst::CompilerBarrier);
+                }
             }
-            InstData::Store { value, addr, offset, .. } => {
+            InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
                 let rt = if ty.is_int() && self.iconst(value) == Some(0) {
                     self.consume(value);
@@ -51,7 +57,13 @@ impl<'a> Lower<'a> {
                     self.reg(value)
                 };
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
+                if flags.contains(MemFlags::VOLATILE) {
+                    self.emit(MInst::CompilerBarrier);
+                }
                 self.emit(MInst::Store { op: store_op(ty), rt, mem });
+                if flags.contains(MemFlags::VOLATILE) {
+                    self.emit(MInst::CompilerBarrier);
+                }
             }
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));

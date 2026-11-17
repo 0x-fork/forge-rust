@@ -1882,6 +1882,7 @@ pub(crate) fn mem_effect(mi: &MInst) -> u8 {
         | MInst::LoadAcquire { .. }
         | MInst::StoreRelease { .. }
         | MInst::Fence { .. }
+        | MInst::CompilerBarrier
         | MInst::TlsAddr { .. }
         | MInst::Call { .. }
         | MInst::CallInd { .. }

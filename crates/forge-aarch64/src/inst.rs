@@ -676,6 +676,8 @@ pub enum MInst {
     StoreRelease { size: u8, rt: Reg, rn: Reg },
     /// dmb ish (`ld == false`) / dmb ishld
     Fence { ld: bool },
+    /// Prevent memory-access pairing/reordering without a CPU fence.
+    CompilerBarrier,
 
     SymbolAddr { rd: Reg, target: RelocTarget, offset: i64, got: bool },
     /// x0 = address of the thread-local `target` (Mach-O TLV call).
@@ -892,7 +894,7 @@ impl MInst {
                 v(rt, Use);
                 v(rn, Use)
             }
-            MInst::Fence { .. } | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } => {}
+            MInst::Fence { .. } | MInst::CompilerBarrier | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::Trap { .. } => {}
             MInst::SymbolAddr { rd, .. } | MInst::StackAddr { rd, .. } => v(rd, Def),
             MInst::TlsAddr { info, .. } | MInst::Call { info, .. } | MInst::Ret { info } | MInst::TailCall { info, .. } => {
                 let ci = infos[*info as usize];

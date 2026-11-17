@@ -186,6 +186,14 @@ The wrapper is the only one that keeps every cargo feature working by
 construction, and it sees each unit, which is what allows choosing the
 backend per crate.
 
+The wrapper also records its compiler configuration in Cargo's dep-info.
+Changing the backend binary, switching `--llvm`, or changing a `FORGE_*`
+code-generation option rebuilds affected artifacts in an existing target
+directory. An unchanged configuration still gives a no-op build; store
+hits and `--no-store` builds record the same dependency.
+After upgrading from a version without this dependency, run `forge clean`
+once in an existing target directory to enable configuration tracking.
+
 **The key** of a unit is a SHA-256 over everything that determines rustc's
 output:
 
