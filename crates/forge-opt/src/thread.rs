@@ -384,7 +384,13 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
                 let a = arg_of(f, t, e);
                 let pblk = home[t.index()] as usize;
                 let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty, arg: a }, ty);
-                let pos = f.blocks[pblk].insts.len() - 1;
+                // An unwind edge needs its argument before the invoking
+                // call; a normal edge may compute it after the call.
+                let pos = if e == 1 && matches!(f.inst(t), InstData::Invoke { .. }) {
+                    f.end_insert_pos(Block::new(pblk))
+                } else {
+                    f.blocks[pblk].insts.len() - 1
+                };
                 f.blocks[pblk].insts.insert(pos, ti);
                 append_edge_args(f, t, e as usize, &[tv]);
             }
@@ -451,11 +457,16 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
             let kty = f.value_type(p);
             for &(t, e) in &edges {
                 let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
-                // The compare goes right before the predecessor's terminator.
+                // On an unwind edge the compare must precede the call,
+                // not just the predecessor's terminator.
                 let pblk = f.layout.iter().copied().find(|&bb| f.terminator(bb) == Some(t)).unwrap();
                 let (ki, kv) = make_const(f, kty, k).unwrap();
                 let (ci, cv) = make1(f, InstData::Icmp { cc, args: [a, kv] }, Type::I8);
-                let pos = f.blocks[pblk.index()].insts.len() - 1;
+                let pos = if e == 1 && matches!(f.inst(t), InstData::Invoke { .. }) {
+                    f.end_insert_pos(pblk)
+                } else {
+                    f.blocks[pblk.index()].insts.len() - 1
+                };
                 f.blocks[pblk.index()].insts.insert(pos, ki);
                 f.blocks[pblk.index()].insts.insert(pos + 1, ci);
                 append_edge_args(f, t, e as usize, &[cv]);
@@ -1333,7 +1344,8 @@ fn icmp_by_range(f: &Function, b: Block, args: &[Value], x: Value, cc: IntCC, k:
 }
 
 /// Moves the `iconst`s of `b` that other blocks use to the end of the
-/// entry block. Threading a block gives its successor a copy of the
+/// entry block, before its invoking call so cleanup code can use them too.
+/// Threading a block gives its successor a copy of the
 /// constants used below it (the `1` of every later `iadd`); the successor,
 /// a `switch` on a param that is a constant on every edge (serde's field
 /// index, then the match on it), could then not be threaded itself.

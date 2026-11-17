@@ -129,6 +129,7 @@ block2: cold
 "#;
     let cpp = r#"
 #include <cstdio>
+#include <cassert>
 #include <cstdint>
 #include <stdexcept>
 #include <unwind.h>
@@ -138,7 +139,12 @@ extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint
 }
 extern "C" int64_t cleanup(int64_t);
 extern "C" int64_t catcher(int64_t);
-extern "C" void note(int64_t v) { std::printf("note %lld\n", (long long)v); }
+extern "C" void note(int64_t v) {
+  // Bound cleanup activity so a repeated unwind cannot hang the test.
+  static int calls = 0;
+  assert(++calls <= 3);
+  std::printf("note %lld\n", (long long)v);
+}
 extern "C" int64_t thrower(int64_t a) {
   if (a == 13) throw std::runtime_error("boom");
   return a * 2;
@@ -155,8 +161,22 @@ int main() {
   return 0;
 }
 "#;
-    let out = common::run_cpp("landingpad", ir, cpp);
-    assert_eq!(out, "115\nnote 113\nnote 1013\n-1\nnote 113\ncaught boom\n118\n");
+    let want = "115\nnote 113\nnote 1013\n-1\nnote 113\ncaught boom\n118\n";
+    assert_eq!(common::run_cpp("landingpad", ir, cpp), want);
+    // Exercise scheduling across invokes without also inlining a cleanup
+    // into a catch handler (a separate inlining transform).
+    let noinline = ir.replace("-> i64 export {", "-> i64 export noinline {");
+    assert_eq!(common::run_lang("landingpad2", &noinline, cpp, forge::OptLevel::O2, "cpp"), want, "O2");
+    // Inlined cleanups must forward their exception to the local catcher
+    // instead of asking the unwinder to resume this frame again.
+    let inlined = ir.replace("-> i64 export {", "-> i64 export alwaysinline {");
+    for (tag, opt) in [
+        ("landinginline1", forge::OptLevel::O1),
+        ("landinginline2", forge::OptLevel::O2),
+        ("landinginline3", forge::OptLevel::O3),
+    ] {
+        assert_eq!(common::run_lang(tag, &inlined, cpp, opt, "cpp"), want, "{tag}");
+    }
 }
 
 /// With unwinding, a function that never returns may still unwind into its
@@ -244,5 +264,142 @@ int main() {
         // other call is followed by a trap, and none by a jump.
         assert!(dis.matches("brk").count() <= 1, "no trap after the calls:\n{dis}");
         assert_eq!(dis.matches("\tb\t").count(), 0, "no jump after the calls:\n{dis}");
+    }
+}
+
+#[test]
+fn promoted_stack_fields_keep_the_exception_on_shared_cleanup_edges() {
+    require_cc!();
+    let t = common::test_triple();
+    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || t.contains("windows") {
+        return;
+    }
+    // The first two calls need field store-backs on their unwind edges;
+    // the third follows an escape and enters the same pad directly.
+    let ir = r#"
+unwind
+decl @thrower(i64) -> i64 import
+decl @note_mem(ptr) import nounwind
+decl @_Unwind_Resume(ptr) import cold
+func @shared(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store v0, v2
+  v3 = call @thrower(v0)
+  invoke block1, unwind block3
+block1:
+  store v1, v2
+  v4 = call @thrower(v1)
+  invoke block2, unwind block3
+block2:
+  call @note_mem(v2)
+  v5 = call @thrower(v1)
+  invoke block4, unwind block3
+block4:
+  v6 = load.i64 v2
+  return v6
+block3: cold
+  v7 = landingpad
+  call @note_mem(v2)
+  call @_Unwind_Resume(v7)
+  trap 1
+}
+"#;
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+#include <unwind.h>
+extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, _Unwind_Exception *, _Unwind_Context *);
+extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint64_t c, _Unwind_Exception *e, _Unwind_Context *x) {
+  return __gxx_personality_v0(v, a, c, e, x);
+}
+extern "C" int64_t shared(int64_t, int64_t);
+extern "C" int64_t thrower(int64_t a) {
+  if (a & 1) throw std::runtime_error("boom");
+  return a;
+}
+extern "C" void note_mem(const int64_t *p) { std::printf("field %lld\n", (long long)*p); }
+int main() {
+  const int64_t args[][2] = {{13, 2}, {2, 17}, {2, 4}};
+  for (auto &a : args) {
+    try { std::printf("result %lld\n", (long long)shared(a[0], a[1])); }
+    catch (const std::exception &e) { std::printf("caught %s\n", e.what()); }
+  }
+}
+"#;
+    let want = "field 13\ncaught boom\nfield 17\ncaught boom\nfield 4\nresult 4\n";
+    for (tag, opt) in [("sharedpad0", forge::OptLevel::O0), ("sharedpad1", forge::OptLevel::O1),
+                       ("sharedpad2", forge::OptLevel::O2), ("sharedpad3", forge::OptLevel::O3)] {
+        assert_eq!(common::run_lang(tag, ir, cpp, opt, "cpp"), want, "{tag}");
+    }
+}
+
+#[test]
+fn outlined_cold_calls_unwind_with_the_callers_stack_storage() {
+    require_cc!();
+    let t = common::test_triple();
+    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || t.contains("windows") {
+        return;
+    }
+    let mut ir = String::from("unwind\ndecl @fail_mem(ptr) import cold\ndecl @note_mem(ptr) import nounwind\ndecl @_Unwind_Resume(ptr) import cold\n");
+    for n in 0..3 {
+        ir += &format!(r#"
+func @cold{n}(i64, i64, i64) -> i64 export {{
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  brif v0, block1, block2
+block1:
+  return v1
+block2: cold
+  v3 = stack_addr ss0
+  v4 = iconst.i64 11
+  v5 = iadd v1, v4
+  v6 = imul v1, v2
+  v7 = isub v2, v4
+  v8 = bxor v1, v2
+  store v5, v3
+  store v6, v3+8
+  store v7, v3+16
+  store v8, v3+24
+  call @fail_mem(v3)
+  invoke block3, unwind block4
+block3:
+  trap 1
+block4: cold
+  v9 = landingpad
+  call @note_mem(v3)
+  call @_Unwind_Resume(v9)
+  trap 1
+}}
+"#);
+    }
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+#include <unwind.h>
+extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, _Unwind_Exception *, _Unwind_Context *);
+extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint64_t c, _Unwind_Exception *e, _Unwind_Context *x) {
+  return __gxx_personality_v0(v, a, c, e, x);
+}
+extern "C" int64_t cold0(int64_t, int64_t, int64_t), cold1(int64_t, int64_t, int64_t), cold2(int64_t, int64_t, int64_t);
+extern "C" void note_mem(const int64_t *p) {
+  std::printf("fields %lld %lld %lld %lld\n", (long long)p[0], (long long)p[1], (long long)p[2], (long long)p[3]);
+}
+extern "C" void fail_mem(const int64_t *p) { note_mem(p); throw std::runtime_error("outlined"); }
+int main() {
+  int64_t (*fs[])(int64_t, int64_t, int64_t) = {cold0, cold1, cold2};
+  for (auto f : fs) {
+    std::printf("hot %lld\n", (long long)f(1, 5, 7));
+    try { f(0, 5, 7); }
+    catch (const std::exception &e) { std::printf("caught %s\n", e.what()); }
+  }
+}
+"#;
+    let want = "hot 5\nfields 16 35 -4 2\nfields 16 35 -4 2\ncaught outlined\n".repeat(3);
+    for (tag, opt) in [("coldoutline2", forge::OptLevel::O2), ("coldoutline3", forge::OptLevel::O3)] {
+        assert_eq!(common::run_lang(tag, &ir, cpp, opt, "cpp"), want, "{tag}");
     }
 }

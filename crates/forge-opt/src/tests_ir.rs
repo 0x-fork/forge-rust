@@ -4018,6 +4018,81 @@ block7(v10: i64):
 }
 
 #[test]
+fn threading_folds_cleanup_parameters_before_the_invoking_call() {
+    // Both edge transformations must materialize their replacement values
+    // before a call that can transfer directly to this cleanup.
+    for expr in ["v6 = trunc.i8 v4", "v7 = iconst.i64 150\n  v6 = icmp ult v4, v7"] {
+        let src = format!(r#"
+unwind
+decl @may_unwind() import
+func @f(i8) -> i8 export {{
+block0(v0: i8):
+  brif v0, block1, block2
+block1:
+  v1 = iconst.i64 101
+  call @may_unwind()
+  invoke block3, unwind block4(v1)
+block2:
+  v2 = iconst.i64 202
+  call @may_unwind()
+  invoke block3, unwind block4(v2)
+block3:
+  v3 = iconst.i8 0
+  return v3
+block4(v4: i64): cold
+  v5 = landingpad
+  {expr}
+  return v6
+}}
+"#);
+        let m = passes(&src, &["jump_thread"]);
+        assert_not(&text(&m, "f"), "trunc.i8");
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        assert!(!forge_ir::unwind::has_invoke_tail(f));
+    }
+}
+
+#[test]
+fn threading_lifts_cleanup_constants_before_the_entry_invoke() {
+    // A constant shared below a threaded cleanup must be available even
+    // when the entry call unwinds. Putting it just before `invoke` would
+    // make split_invoke_tails move it onto the normal edge only.
+    let src = r#"
+unwind
+decl @may_unwind() import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  call @may_unwind()
+  invoke block1, unwind block2
+block1:
+  return v0
+block2: cold
+  v1 = landingpad
+  v2 = iconst.i8 0
+  jump block3(v2)
+block3(v3: i8): cold
+  v4 = iconst.i64 1
+  switch v3, block6 [0: block4, 1: block5]
+block4: cold
+  v5 = iadd v0, v4
+  jump block7(v5)
+block5: cold
+  v6 = isub v0, v4
+  jump block7(v6)
+block6: cold
+  jump block7(v0)
+block7(v7: i64): cold
+  v8 = iadd v7, v4
+  return v8
+}
+"#;
+    let m = passes(src, &["jump_thread"]);
+    assert_not(&text(&m, "f"), "switch");
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert!(!forge_ir::unwind::has_invoke_tail(f));
+}
+
+#[test]
 fn single_store_slot_bytes_are_forwarded_past_memcmp() {
     // A searcher-like slot: the needle (offset 0) goes to memcmp, its
     // length (offset 8) is written once; the loop reloads the length.
@@ -4078,6 +4153,115 @@ block0(v0: i64):
 "#;
     let m = passes(src, &["sroa"]);
     assert_has(&text(&m, "f"), "load.i8");
+}
+
+#[test]
+fn inlined_resumes_forward_to_handlers_with_prefixes_and_parameters() {
+    for catch in [false, true] {
+        let edge = if catch { "catch" } else { "unwind" };
+        let finish = if catch { "return v3" } else { "call @_Unwind_Resume(v4)\n  trap 1" };
+        let src = format!(r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(ptr) import cold
+decl @sink(i64) import nounwind
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v10 = iconst.i64 1
+  v11 = band v0, v10
+  call @__forge_test_throw(v11)
+  invoke block1, {edge} block2
+block1:
+  v12 = iconst.i64 2
+  v13 = band v0, v12
+  v14 = ushr v13, v10
+  call @__forge_test_throw(v14)
+  invoke block7, {edge} block6
+block6: cold
+  v5 = landingpad
+  call @_Unwind_Resume(v5)
+  invoke block3, {edge} block4(v0)
+block7:
+  v15 = iconst.i64 4
+  v16 = band v0, v15
+  v17 = ushr v16, v12
+  call @__forge_test_throw(v17)
+  invoke block5, {edge} block4(v0)
+block5:
+  return v0
+block2: cold
+  v1 = landingpad
+  call @_Unwind_Resume(v1)
+  invoke block3, {edge} block4(v0)
+block3: cold
+  trap 1
+block4(v2: i64): cold
+  v3 = iadd v2, v2
+  v4 = landingpad
+  call @sink(v3)
+  {finish}
+}}
+"#);
+        let m = passes(&src, &["chain_resumes"]);
+        let runs: Vec<_> = (0..9).map(|x| ("f", vec![Val::i64(x)])).collect();
+        check_runs(&src, &m, &runs);
+        assert_eq!(text(&m, "f").matches("call @_Unwind_Resume").count(), usize::from(!catch));
+        // Repeating the pass must neither split again nor lose parameters.
+        let mut again = m.clone();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+        assert!(!crate::cfg_simplify::chain_resumes(again.bodies.iter_mut().flatten().next().unwrap(), &cx));
+    }
+}
+
+#[test]
+fn fsched_keeps_cleanup_values_before_the_invoking_call() {
+    let src = r#"
+unwind
+decl @may_unwind(i64) import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iadd v0, v1
+  call @may_unwind(v0)
+  invoke block1, unwind block2
+block1:
+  return v2
+block2: cold
+  v3 = landingpad
+  return v2
+}
+"#;
+    let m = passes(src, &["fsched"]);
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert!(!forge_ir::unwind::has_invoke_tail(f));
+}
+
+#[test]
+fn fsched_pressure_does_not_schedule_the_invoke_before_cleanup_values() {
+    let src = r#"
+unwind
+decl @may_unwind(f64, f64, f64, f64, f64, f64) import
+func @f(i64, f64) -> i64 export {
+block0(v0: i64, v1: f64):
+  v2 = iadd v0, v0
+  v3 = fdiv v1, v1
+  v4 = fdiv v1, v1
+  v5 = fdiv v1, v1
+  v6 = fdiv v1, v1
+  v7 = fdiv v1, v1
+  v8 = fdiv v1, v1
+  call @may_unwind(v3, v4, v5, v6, v7, v8)
+  invoke block1, unwind block2
+block1:
+  return v2
+block2: cold
+  v9 = landingpad
+  return v2
+}
+"#;
+    let m = passes(src, &["fsched"]);
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert!(!forge_ir::unwind::has_invoke_tail(f));
 }
 
 #[test]
@@ -8256,6 +8440,52 @@ fn a_pre_optimized_body_only_takes_its_new_single_callee() {
     assert_eq!(text(&m, "single"), "<removed>");
 }
 
+#[test]
+fn repeated_cold_blocks_share_code_and_keep_the_callers_stack() {
+    let mut src = String::from("decl @panic_bounds(i64, i64) import cold\n");
+    for n in 0..3 {
+        src += &format!(r#"
+func @cold{n}(i64, i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  return v1
+block2: cold
+  v2 = stack_addr ss0
+  v3 = iconst.i64 1
+  store v0, v2
+  store v3, v2+8
+  v4 = load.i64 v2
+  v5 = load.i64 v2+8
+  v6 = iadd v4, v5
+  v7 = iconst.i64 99
+  v8 = imul v6, v7
+  call @panic_bounds(v8, v1)
+  trap 1
+}}
+"#);
+    }
+    let unwind = format!("unwind\ndecl @sink_mem(i64, i64) import nounwind\ndecl @_Unwind_Resume(i64) import cold\n{}", src)
+        .replace("@panic_bounds", "@__forge_test_throw")
+        .replace("  trap 1\n}", "  invoke block3, unwind block4\nblock3:\n  trap 1\nblock4: cold\n  v9 = landingpad\n  v10 = iconst.i64 16\n  call @sink_mem(v2, v10)\n  call @_Unwind_Resume(v9)\n  trap 1\n}");
+    for src in [&src, &unwind] {
+        let mut m = parse(src);
+        assert!(crate::cold_outline::run(&mut m));
+        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        for n in 0..3 {
+            let name = format!("cold{n}");
+            let t = text(&m, &name);
+            assert_has(&t, "stack_addr");
+            assert_has(&t, "call @__forge_cold_");
+            assert_not(&t, "call @panic_bounds");
+            check_runs(src, &m, &[(&name, vec![Val::i64(0), Val::i64(17)]), (&name, vec![Val::i64(1), Val::i64(17)])]);
+        }
+        assert_eq!(m.defined_funcs().count(), 4);
+        assert!(!crate::cold_outline::run(&mut m));
+    }
+}
+
 /// In a whole program, a library's body calls a plain function of another
 /// crate: its own crate only had the declaration. A callee no larger than
 /// a few instructions moves in; of a check in front of a panic, the check
@@ -8401,4 +8631,52 @@ block6(v7: i64): cold
     for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
         opt(src, level, &runs);
     }
+fn ifconv_keeps_vector_load_swaps_in_pointer_form() {
+    // Hashbrown's x86 SSE probes use selected pointers to load both groups.
+    // Scalar Select cannot represent a v128 value (use VSelect for vectors).
+    let src = r#"
+func @f(i64) -> i32 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = stack_addr ss1
+  v3 = vconst 0x807f807f807f807f, 0xff00ff00ff00ff00
+  v4 = vconst 0x0101010101010101, 0x8080808080808080
+  store notrap stack v3, v1
+  store notrap stack v4, v2
+  v5 = iconst.i64 0
+  v6 = icmp ne v0, v5
+  v7 = select v6, v1, v2
+  v8 = select v6, v2, v1
+  v9 = load.v128 notrap v7
+  v10 = load.v128 notrap v8
+  v11 = vbitmask.i8x16 v9
+  v12 = vbitmask.i8x16 v10
+  v13 = iconst.i32 16
+  v14 = ishl v11, v13
+  v15 = bor v14, v12
+  return v15
+}
+"#;
+    let m = passes(src, &["ifconv"]);
+    assert_eq!(count(&text(&m, "f"), "select"), 2);
+    check_runs(src, &m, &[("f", vec![Val::u64(0)]), ("f", vec![Val::u64(1)]), ("f", vec![Val::u64(7)])]);
+
+    // Scalar pairs remain eligible for the optimization.
+    let scalar = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = icmp ne v0, v3
+  v5 = select v4, v1, v2
+  v6 = select v4, v2, v1
+  v7 = load.i64 notrap v5
+  v8 = load.i64 notrap v6
+  v9 = isub v7, v8
+  return v9
+}
+"#;
+    let m = passes(scalar, &["ifconv"]);
+    assert_eq!(count(&text(&m, "f"), "select"), 4);
 }

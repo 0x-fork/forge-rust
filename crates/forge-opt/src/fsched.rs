@@ -63,7 +63,9 @@ fn fp_heavy(f: &Function, b: Block) -> bool {
 
 fn schedule(f: &mut Function, b: Block) -> bool {
     let insts: Vec<Inst> = f.block_insts(b).to_vec();
-    let n = insts.len() - 1; // terminator excluded
+    // Keep the invoking call at the end: values defined before it can
+    // be needed by cleanup code, even when the call does not use them.
+    let n = f.end_insert_pos(b);
     let pos: FxHashMap<Inst, usize> = insts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
     // preds / users within the block.
     let mut preds: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
@@ -159,7 +161,7 @@ fn schedule(f: &mut Function, b: Block) -> bool {
         return false;
     }
     let mut out: Vec<Inst> = order.iter().map(|&k| insts[k]).collect();
-    out.push(insts[n]);
+    out.extend_from_slice(&insts[n..]);
     f.blocks[b.index()].insts = out;
     true
 }
@@ -244,6 +246,11 @@ fn sink_increments(f: &mut Function) -> bool {
                 {
                     last = j;
                 }
+            }
+            // Moving after an invoking call would make the result
+            // unavailable on its unwind edge.
+            if last >= f.end_insert_pos(b) {
+                continue;
             }
             let q = f.first_result(i);
             // `nonnull(q)` views move along; any other use of q before the

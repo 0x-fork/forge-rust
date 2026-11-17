@@ -280,6 +280,10 @@ pub mod sse {
     pub const MAXSD: SseOp = d(0x0F5F);
     pub const MAXPS: SseOp = n(0x0F5F);
     pub const MAXPD: SseOp = p(0x0F5F);
+    pub const RCPPS: SseOp = n(0x0F53);
+    pub const RCPSS: SseOp = s(0x0F53);
+    pub const RSQRTPS: SseOp = n(0x0F52);
+    pub const RSQRTSS: SseOp = s(0x0F52);
     pub const SQRTSS: SseOp = s(0x0F51);
     pub const SQRTSD: SseOp = d(0x0F51);
     pub const SQRTPS: SseOp = n(0x0F51);
@@ -309,10 +313,15 @@ pub mod sse {
     pub const ROUNDSD: SseOp = p(0x0F3A0B);
     pub const CMPPS: SseOp = n(0x0FC2);
     pub const CMPPD: SseOp = p(0x0FC2);
+    pub const CMPSS: SseOp = s(0x0FC2);
+    pub const CMPSD: SseOp = d(0x0FC2);
     pub const SHUFPS: SseOp = n(0x0FC6);
     pub const SHUFPD: SseOp = p(0x0FC6);
     pub const CVTDQ2PS: SseOp = n(0x0F5B);
     pub const CVTTPS2DQ: SseOp = s(0x0F5B);
+    pub const CVTPS2DQ: SseOp = p(0x0F5B);
+    pub const CVTPD2DQ: SseOp = d(0x0FE6);
+    pub const CVTTPD2DQ: SseOp = p(0x0FE6);
     pub const PXOR: SseOp = p(0x0FEF);
     pub const PAND: SseOp = p(0x0FDB);
     pub const PANDN: SseOp = p(0x0FDF);
@@ -363,6 +372,14 @@ pub mod sse {
     pub const PSADBW: SseOp = p(0x0FF6);
     pub const PALIGNR: SseOp = p(0x0F3A0F);
     /// Shift-by-immediate groups: `/n` goes in the ModRM reg field.
+    pub const PSLLW: SseOp = p(0x0FF1);
+    pub const PSLLD: SseOp = p(0x0FF2);
+    pub const PSLLQ: SseOp = p(0x0FF3);
+    pub const PSRLW: SseOp = p(0x0FD1);
+    pub const PSRLD: SseOp = p(0x0FD2);
+    pub const PSRLQ: SseOp = p(0x0FD3);
+    pub const PSRAW: SseOp = p(0x0FE1);
+    pub const PSRAD: SseOp = p(0x0FE2);
     pub const PSHIFTW: SseOp = p(0x0F71);
     pub const PSHIFTD: SseOp = p(0x0F72);
     pub const PSHIFTQ: SseOp = p(0x0F73);
@@ -516,6 +533,8 @@ pub enum MInst {
     /// `cmpxchg` loop.
     AtomicRmwLoop { op: RmwOp, sz: Sz, mem: AMode, rs: Reg },
     Mfence,
+    /// Non-faulting cache hint: ModRM extension 0=NTA, 1=T0, 2=T1, 3=T2.
+    Prefetch { hint: u8, mem: AMode },
 
     // -------------------------------------------------------- addresses
     SymbolAddr { rd: Reg, target: RelocTarget, offset: i32, got: bool },
@@ -620,7 +639,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } => v(rn, Use),
-            MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } => amode(mem, &mut v),
+            MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::CmpMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)
@@ -771,6 +790,7 @@ impl MInst {
                 | MInst::Load { .. }
                 | MInst::Store { .. }
                 | MInst::StoreImm { .. }
+                | MInst::Prefetch { .. }
                 | MInst::Setcc { .. }
                 | MInst::Cmov { .. }
                 | MInst::FMov { .. }

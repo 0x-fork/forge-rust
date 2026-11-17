@@ -76,7 +76,9 @@ fn swap_loads(f: &mut Function) -> bool {
                 k += 1;
                 continue;
             };
-            if flags.contains(MemFlags::VOLATILE) {
+            // This rewrite selects loaded scalar values. V128 requires a
+            // vector mask and VSelect, not the scalar Select formed below.
+            if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
                 k += 1;
                 continue;
             }

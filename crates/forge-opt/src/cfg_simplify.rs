@@ -30,8 +30,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 /// body(..)` (split that way when it is not), and the cleanup ends in
 /// `jump body(..)` with `e` in place of the pad's exception. One call, its
 /// entry in the call-site table and a trip through the unwinder less per
-/// level of inlined cleanups. Not under a catching call: the unwinder's
-/// search stops at such an edge.
+/// level of inlined cleanups. This also forwards into catch handlers:
+/// resuming a caught exception through the unwinder would enter the same
+/// cleanup again instead of reaching the handler in this frame.
 ///
 /// A pass of the late pipeline only (`chain_resumes`): a body is judged
 /// for inlining with its `_Unwind_Resume` calls. Without them the bodies
@@ -42,45 +43,47 @@ pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     // (block, the exception it resumes with, the pad)
-    let mut sites: SmallVec<[(Block, Value, Block); 8]> = SmallVec::new();
+    let mut sites: SmallVec<[(Block, Value, BlockCall); 8]> = SmallVec::new();
     for &b in &f.layout {
         let insts = f.block_insts(b);
         let n = insts.len();
         if n < 2 {
             continue;
         }
-        let InstData::Invoke { unwind, catch: false, .. } = f.insts[insts[n - 1].index()] else { continue };
+        let InstData::Invoke { unwind, .. } = f.insts[insts[n - 1].index()] else { continue };
         let InstData::Call { callee, args } = f.insts[insts[n - 2].index()] else { continue };
         if cx.decls.func(callee).name != "_Unwind_Resume" {
             continue;
         }
         let &[e] = f.list(args) else { continue };
         let pad = unwind.block;
-        if pad == b || !f.list(unwind.args).is_empty() || !f.block_params(pad).is_empty() {
+        if pad == b {
             continue;
         }
-        if !f.block_insts(pad).first().is_some_and(|&i| matches!(f.insts[i.index()], InstData::LandingPad)) {
+        if !f.block_insts(pad).iter().any(|&i| matches!(f.insts[i.index()], InstData::LandingPad)) {
             continue;
         }
-        sites.push((b, e, pad));
+        sites.push((b, e, unwind));
     }
     if sites.is_empty() {
         return false;
     }
     let mut split = false;
     for k in 0..sites.len() {
-        let (b, e, pad) = sites[k];
-        let lp = f.block_insts(pad)[0];
+        let (b, e, unwind) = sites[k];
+        let pad = unwind.block;
+        let lp = *f.block_insts(pad).iter().find(|&&i| matches!(f.inst(i), InstData::LandingPad)).unwrap();
         // Already `landingpad`, `jump body(..)`, the exception used by
         // that jump only (not by what the pad dominates).
         let shaped = match *f.block_insts(pad) {
-            [_, j] => {
-                let v = f.first_result(lp);
-                matches!(f.insts[j.index()], InstData::Jump { .. })
+            [first, j] => {
+                let mut vals = f.block_params(pad).to_vec();
+                vals.push(f.first_result(lp));
+                first == lp && matches!(f.insts[j.index()], InstData::Jump { .. })
                     && !f.layout_insts().any(|(_, i)| {
                         let mut used = false;
                         if i != j {
-                            f.for_each_arg(i, |a| used |= f.resolve(a) == v);
+                            f.for_each_arg(i, |a| used |= vals.contains(&f.resolve(a)));
                         }
                         used
                     })
@@ -91,15 +94,26 @@ pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
             // pad: v = landingpad; rest   =>   pad: v2 = landingpad; jump body(v2)
             //                                  body(p): rest, with p for v
             let v = f.first_result(lp);
-            let rest: Vec<Inst> = f.blocks[pad.index()].insts[1..].to_vec();
+            // Scheduling can put instructions before the landingpad.
+            // They belong to the shared body too, and its old parameters
+            // must remain available when a resume bypasses the pad.
+            let rest: Vec<Inst> = f.block_insts(pad).iter().copied().filter(|&i| i != lp).collect();
             let body = f.create_block();
             f.blocks[body.index()].cold = true;
+            let params = std::mem::take(&mut f.blocks[pad.index()].params);
+            let mut args = SmallVec::<[Value; 8]>::new();
+            for (k, &pv) in params.iter().enumerate() {
+                f.values[pv.index()].def = ValueDef::Param(body, k as u16);
+                args.push(f.append_block_param(pad, f.value_type(pv)));
+            }
+            f.blocks[body.index()].params = params;
             let p = f.append_block_param(body, Type::PTR);
             f.blocks[body.index()].insts = rest.into_iter().collect();
             f.replace_uses(v, p);
             let nlp = f.make_inst(InstData::LandingPad, &[Type::PTR]);
             let nv = f.first_result(nlp);
-            let dest = f.block_call(body, &[nv]);
+            args.push(nv);
+            let dest = f.block_call(body, &args);
             let j = f.make_inst(InstData::Jump { dest }, &[]);
             f.blocks[pad.index()].insts = [nlp, j].into_iter().collect();
             let at = f.layout.iter().position(|&x| x == pad).unwrap();
@@ -114,7 +128,16 @@ pub fn chain_resumes(f: &mut Function, cx: &PassCtx) -> bool {
         let InstData::Jump { dest } = f.insts[j.index()] else { unreachable!() };
         let v = f.first_result(lp);
         let e = f.resolve(e);
-        let args: SmallVec<[Value; 8]> = f.list(dest.args).iter().map(|&a| if f.resolve(a) == v { e } else { a }).collect();
+        let args: SmallVec<[Value; 8]> = f.list(dest.args).iter().map(|&a| {
+            let a = f.resolve(a);
+            if a == v {
+                e
+            } else if let Some(k) = f.block_params(pad).iter().position(|&p| p == a) {
+                f.resolve(f.list(unwind.args)[k])
+            } else {
+                a
+            }
+        }).collect();
         let dest = f.block_call(dest.block, &args);
         let jump = f.make_inst(InstData::Jump { dest }, &[]);
         let insts = &mut f.blocks[b.index()].insts;

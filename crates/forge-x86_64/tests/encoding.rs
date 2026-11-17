@@ -787,6 +787,24 @@ fn cases() -> Vec<Case> {
     t.c(MInst::FMov { rd: x(0), rn: x(1) }, "movaps xmm0, xmm1");
     t.c(MInst::FMov { rd: x(8), rn: x(3) }, "movaps xmm8, xmm3");
     t.c(MInst::FMov { rd: x(2), rn: x(14) }, "movaps xmm2, xmm14");
+    for (op, mnemonic) in [(sse::RCPPS, "rcpps"), (sse::RSQRTPS, "rsqrtps")] {
+        t.c(MInst::VUn { op, rd: x(9), rn: x(13) }, format!("{mnemonic} xmm9, xmm13"));
+    }
+    for (op, mnemonic) in [(sse::RCPSS, "rcpss"), (sse::RSQRTSS, "rsqrtss")] {
+        t.c(MInst::VAlu { op, comm: false, rd: x(9), rn: x(13), rm: x(13) },
+            format!("movaps xmm9, xmm13; {mnemonic} xmm9, xmm13"));
+    }
+    // Exact packed float-to-integer conversions, including MXCSR rounding.
+    for (op, mnemonic) in [(sse::CVTPS2DQ, "cvtps2dq"), (sse::CVTTPS2DQ, "cvttps2dq"),
+        (sse::CVTPD2DQ, "cvtpd2dq"), (sse::CVTTPD2DQ, "cvttpd2dq")] {
+        for (rd, rn) in [(x(0), x(1)), (x(9), x(13)), (x(12), x(12))] {
+            t.c(MInst::VUn { op, rd, rn }, format!("{mnemonic} {}, {}", xn(rd), xn(rn)));
+        }
+    }
+    for (hint, name) in [(0, "prefetchnta"), (1, "prefetcht0"), (2, "prefetcht1"), (3, "prefetcht2")] {
+        t.c(MInst::Prefetch { hint, mem: mb(g(13), 17) }, format!("{name} [r13 + 17]"));
+        t.c(MInst::Prefetch { hint, mem: mx(g(12), g(9), 2, -32) }, format!("{name} [r12 + r9*4 - 32]"));
+    }
     t.c(MInst::FMov { rd: x(5), rn: x(5) }, "");
     t.c(MInst::VMov { rd: x(13), rn: x(9) }, "movaps xmm13, xmm9");
     t.c(MInst::VMov { rd: x(7), rn: x(6) }, "movaps xmm7, xmm6");
@@ -841,6 +859,14 @@ fn cases() -> Vec<Case> {
         (PADDW, "paddw", true),
         (PADDD, "paddd", true),
         (PADDQ, "paddq", true),
+        (PSLLW, "psllw", false),
+        (PSLLD, "pslld", false),
+        (PSLLQ, "psllq", false),
+        (PSRLW, "psrlw", false),
+        (PSRLD, "psrld", false),
+        (PSRLQ, "psrlq", false),
+        (PSRAW, "psraw", false),
+        (PSRAD, "psrad", false),
         (PSUBB, "psubb", false),
         (PSUBW, "psubw", false),
         (PSUBD, "psubd", false),
@@ -904,6 +930,8 @@ fn cases() -> Vec<Case> {
     let valui: &[(SseOp, &str)] = &[
         (CMPPS, "cmpps"),
         (CMPPD, "cmppd"),
+        (CMPSS, "cmpss"),
+        (CMPSD, "cmpsd"),
         (SHUFPS, "shufps"),
         (SHUFPD, "shufpd"),
         (PALIGNR, "palignr"),
@@ -914,7 +942,7 @@ fn cases() -> Vec<Case> {
     for (k, &(op, m)) in valui.iter().enumerate() {
         let (ra, rb, rc) = (xm(3 * k), xm(3 * k + 4), xm(3 * k + 11));
         let (a, b_, c) = (xn(ra), xn(rb), xn(rc));
-        let imm = [1u8, 2, 0x4e, 3, 8, 0x30, 9, 0x0b][k];
+        let imm = [1u8, 2, 5, 7, 0x4e, 3, 8, 0x30, 9, 0x0b][k];
         t.c(MInst::VAluImm { op, rd: ra, rn: ra, rm: rb, imm }, format!("{m} {a}, {b_}, {imm}"));
         t.c(MInst::VAluImm { op, rd: ra, rn: rb, rm: rc, imm }, format!("movaps {a}, {b_}; {m} {a}, {c}, {imm}"));
         t.c(

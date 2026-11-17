@@ -1219,6 +1219,92 @@ impl<'a> Lower<'a> {
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
+        if let Ok(RelocTarget::Func(id)) = target
+            && self.decls.func(id).name == "__forge_x86_prefetch"
+        {
+            if args.len() != 4 || sig.params.iter().map(|p| p.ty).collect::<Vec<_>>() != [Type::PTR, Type::I32, Type::I32, Type::I32]
+                || !sig.returns.is_empty()
+            {
+                return unsupported("prefetch intrinsic signature");
+            }
+            // Hint expressions are normally constant after optimization.
+            // At O0 an unresolved hint may conservatively use T0: prefetch
+            // locality, read/write intent, and cache type are advisory.
+            let locality = self.iconst(args[2]).filter(|&k| k < 4).unwrap_or(3) as usize;
+            let instruction_cache = self.iconst(args[3]) == Some(0);
+            for &hint in &args[1..] { self.consume(hint); }
+            if instruction_cache {
+                self.consume(args[0]);
+            } else {
+                let base = self.reg(args[0]);
+                self.emit(MInst::Prefetch { hint: [0, 3, 2, 1][locality], mem: AMode::Base { base, disp: 0 } });
+            }
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some((op, imm)) = sse_compare(&self.decls.func(id).name)
+        {
+            if args.len() != 2 || sig.params.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE comparison intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some((op, scalar)) = sse_estimate(&self.decls.func(id).name)
+        {
+            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE estimate intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            if scalar {
+                // RCPSS/RSQRTSS leave the destination's upper lanes alone;
+                // LLVM requires the source's upper lanes in the result.
+                self.emit(MInst::VAlu { op, comm: false, rd, rn, rm: rn });
+            } else {
+                self.emit(MInst::VUn { op, rd, rn });
+            }
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some(op) = sse_convert(&self.decls.func(id).name)
+        {
+            if args.len() != 1 || sig.params.len() != 1 || sig.params[0].ty != Type::V128
+                || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE conversion intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            // Native conversion honors MXCSR and returns integer-indefinite
+            // on invalid inputs. The double forms also clear the upper lanes.
+            self.emit(MInst::VUn { op, rd, rn });
+            return Ok(());
+        }
+        if let Ok(RelocTarget::Func(id)) = target
+            && let Some(op) = sse_binary(&self.decls.func(id).name)
+        {
+            if args.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
+                || sig.params.len() != 2 || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
+            {
+                return unsupported("SSE binary intrinsic signature");
+            }
+            let rd = self.vreg(self.f.first_result(inst));
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            // Operand order matters for shifts, NaNs and signed zero. Scalar forms
+            // also retain the upper lanes of the first operand.
+            self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+            return Ok(());
+        }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
         let abi = classify(sig, &extra)?;
@@ -1420,5 +1506,207 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
         AMode::Slot { slot, off } => AMode::Slot { slot, off: off + d },
         AMode::OutArg { off } => AMode::OutArg { off: off + d },
         AMode::InArg { off } => AMode::InArg { off: off + d },
+    }
+}
+
+fn sse_compare(name: &str) -> Option<(SseOp, u8)> {
+    let (name, predicate) = name.strip_prefix(crate::X86_INTRINSIC_PREFIX)?.rsplit_once('_')?;
+    let imm = predicate.parse::<u8>().ok().filter(|&p| p < 8)?;
+    let op = match name {
+        "cmpps" => sse::CMPPS,
+        "cmpss" => sse::CMPSS,
+        "cmppd" => sse::CMPPD,
+        "cmpsd" => sse::CMPSD,
+        _ => return None,
+    };
+    Some((op, imm))
+}
+
+fn sse_estimate(name: &str) -> Option<(SseOp, bool)> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "rcpps" => (sse::RCPPS, false),
+        "rcpss" => (sse::RCPSS, true),
+        "rsqrtps" => (sse::RSQRTPS, false),
+        "rsqrtss" => (sse::RSQRTSS, true),
+        _ => return None,
+    })
+}
+
+fn sse_convert(name: &str) -> Option<SseOp> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "cvtps2dq" => sse::CVTPS2DQ,
+        "cvttps2dq" => sse::CVTTPS2DQ,
+        "cvtpd2dq" => sse::CVTPD2DQ,
+        "cvttpd2dq" => sse::CVTTPD2DQ,
+        _ => return None,
+    })
+}
+
+fn sse_binary(name: &str) -> Option<SseOp> {
+    Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "minps" => sse::MINPS,
+        "maxps" => sse::MAXPS,
+        "minss" => sse::MINSS,
+        "maxss" => sse::MAXSS,
+        "minpd" => sse::MINPD,
+        "maxpd" => sse::MAXPD,
+        "minsd" => sse::MINSD,
+        "maxsd" => sse::MAXSD,
+        "psllw" => sse::PSLLW,
+        "pslld" => sse::PSLLD,
+        "psllq" => sse::PSLLQ,
+        "psrlw" => sse::PSRLW,
+        "psrld" => sse::PSRLD,
+        "psrlq" => sse::PSRLQ,
+        "psraw" => sse::PSRAW,
+        "psrad" => sse::PSRAD,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_is_a_native_hint_without_call_or_flag_clobbers() {
+        for (locality, expected) in [(0, 0), (1, 3), (2, 2), (3, 1)] {
+            let sig = Signature::new(&[Type::PTR], &[]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func("__forge_x86_prefetch",
+                Signature::new(&[Type::PTR, Type::I32, Type::I32, Type::I32], &[]), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::PTR);
+            b.switch_to_block(entry);
+            let rw = b.iconst(Type::I32, 0);
+            let locality = b.iconst(Type::I32, locality);
+            let cache = b.iconst(Type::I32, 1);
+            b.call(callee, &[a, rw, locality, cache], &[]);
+            b.ret(&[]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            let hints: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Prefetch { hint, .. } if *hint == expected)).collect();
+            assert_eq!(hints.len(), 1);
+            assert!(hints[0].keeps_flags());
+        }
+    }
+
+    #[test]
+    fn sse_comparisons_keep_predicate_and_operand_order() {
+        for (name, expected) in [("cmpps", sse::CMPPS), ("cmpss", sse::CMPSS),
+            ("cmppd", sse::CMPPD), ("cmpsd", sse::CMPSD)] {
+            for predicate in 0..8 {
+                let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+                let mut decls = ModuleDecls::default();
+                let callee = decls.declare_func(&format!("__forge_x86_{name}_{predicate}"), sig.clone(), forge_ir::Linkage::Import);
+                let mut f = Function::new("test", sig);
+                let mut ssa = forge_ir::builder::SsaState::default();
+                let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+                let entry = b.create_block();
+                let a = b.append_block_param(entry, Type::V128);
+                let z = b.append_block_param(entry, Type::V128);
+                b.switch_to_block(entry);
+                let call = b.call(callee, &[a, z], &[Type::V128]);
+                let r = b.func.first_result(call);
+                b.ret(&[r]);
+                b.seal_all_blocks();
+                let mut c = super::super::LowerCtx::default();
+                Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+                assert!(!c.has_calls);
+                assert_eq!(c.insts.iter().filter(|i| matches!(i,
+                    MInst::VAluImm { op, imm, .. } if *op == expected && *imm == predicate)).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn sse_estimates_preserve_scalar_upper_lanes() {
+        for (name, expected, scalar) in [("rcpps", sse::RCPPS, false), ("rcpss", sse::RCPSS, true),
+            ("rsqrtps", sse::RSQRTPS, false), ("rsqrtss", sse::RSQRTSS, true)] {
+            let sig = Signature::new(&[Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            let native = c.insts.iter().filter(|i| match i {
+                MInst::VAlu { op, comm: false, rn, rm, .. } => scalar && *op == expected && rn == rm,
+                MInst::VUn { op, .. } => !scalar && *op == expected,
+                _ => false,
+            }).count();
+            assert_eq!(native, 1);
+        }
+    }
+
+    #[test]
+    fn sse_conversions_use_native_rounding_and_no_call_clobbers() {
+        for (name, expected) in [("cvtps2dq", sse::CVTPS2DQ), ("cvttps2dq", sse::CVTTPS2DQ),
+            ("cvtpd2dq", sse::CVTPD2DQ), ("cvttpd2dq", sse::CVTTPD2DQ)] {
+            let sig = Signature::new(&[Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::VUn { op, .. } if *op == expected)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn sse_binary_intrinsics_preserve_operand_order() {
+        for (name, expected) in [
+            ("minps", sse::MINPS), ("maxps", sse::MAXPS),
+            ("minss", sse::MINSS), ("maxss", sse::MAXSS),
+            ("minpd", sse::MINPD), ("maxpd", sse::MAXPD),
+            ("minsd", sse::MINSD), ("maxsd", sse::MAXSD),
+            ("psllw", sse::PSLLW), ("pslld", sse::PSLLD), ("psllq", sse::PSLLQ),
+            ("psrlw", sse::PSRLW), ("psrld", sse::PSRLD), ("psrlq", sse::PSRLQ),
+            ("psraw", sse::PSRAW), ("psrad", sse::PSRAD),
+        ] {
+            let sig = Signature::new(&[Type::V128, Type::V128], &[Type::V128]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let a = b.append_block_param(entry, Type::V128);
+            let z = b.append_block_param(entry, Type::V128);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[a, z], &[Type::V128]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            assert_eq!(c.insts.iter().filter(|i| matches!(i,
+                MInst::VAlu { op, comm: false, .. } if *op == expected)).count(), 1);
+        }
     }
 }

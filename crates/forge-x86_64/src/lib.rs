@@ -35,12 +35,24 @@
 //! `FORGE_LINUX_ARCH=amd64 scripts/linux/test-e2e.sh` (a container).
 
 /// Calls to functions with this prefix are single instructions the backend
-/// emits in place of the call (System V argument and result registers, the
-/// clobbers of a call):
+/// emits in place of the call. CPUID/XGETBV use System V argument/result
+/// registers and call clobbers; SSE min/max use ordinary vector operands:
 ///
 /// * `__forge_x86_cpuid(leaf: i32, subleaf: i32) -> (i64, i64)`: `cpuid`;
 ///   the results are `eax | ebx << 32` and `ecx | edx << 32`.
 /// * `__forge_x86_xgetbv(xcr: i32) -> i64`: `xgetbv`, `eax | edx << 32`.
+/// * `__forge_x86_{min,max}{ps,ss,pd,sd}(v128, v128) -> v128`: native SSE
+///   semantics, including second-operand NaNs/zeros and scalar upper lanes.
+/// * `__forge_x86_cvt{,t}{ps,pd}2dq(v128) -> v128`: packed float-to-i32
+///   conversions with native rounding, invalid-input and upper-lane behavior.
+/// * `__forge_x86_{rcp,rsqrt}{ps,ss}(v128) -> v128`: native estimates;
+///   scalar forms preserve the source vector's upper lanes.
+/// * `__forge_x86_cmp{ps,ss,pd,sd}_<predicate>(v128, v128) -> v128`:
+///   native legacy SSE comparisons (predicates 0 through 7).
+/// * `__forge_x86_ps{ll,rl,ra}{w,d,q}(v128, v128) -> v128`: SSE2 packed
+///   shifts using the low 64 bits of the count (no arithmetic qword form).
+/// * `__forge_x86_prefetch(i64, i32, i32, i32) -> ()`: non-faulting cache
+///   hint with LLVM's address, read/write intent, locality and cache type.
 pub const X86_INTRINSIC_PREFIX: &str = "__forge_x86_";
 
 pub mod abi;
