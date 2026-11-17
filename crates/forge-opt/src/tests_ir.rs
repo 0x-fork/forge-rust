@@ -1630,6 +1630,40 @@ block5: cold
     assert_has(&t, "sadd_overflow");
 }
 
+/// `len.checked_mul(16)`, `Layout::array::<T>(len)`: an unsigned
+/// multiplication by a power of two with its overflow flag is a shift and
+/// a test of the bits that leave at the top.
+#[test]
+fn overflow_checked_multiplication_by_a_power_of_two_is_a_shift() {
+    let src = r#"
+func @f(i64, i32) -> i64, i8, i32, i8, i64, i8, i64, i8 export {
+block0(v0: i64, v1: i32):
+  v2 = iconst.i64 16
+  v3, v4 = umul_overflow v0, v2
+  v5 = iconst.i32 8
+  v6, v7 = umul_overflow v5, v1
+  v8 = iconst.i64 24
+  v9, v10 = umul_overflow v0, v8
+  v11, v12 = smul_overflow v0, v2
+  return v3, v4, v6, v7, v9, v10, v11, v12
+}
+"#;
+    let w = |x: u32| Val::new(forge_ir::Type::I32, x as u128);
+    let runs: Vec<_> = [0u64, 1, 5, (1 << 60) - 1, 1 << 60, u64::MAX / 16, u64::MAX / 16 + 1, u64::MAX, u64::MAX / 24, u64::MAX / 24 + 1, 1 << 63]
+        .iter()
+        .flat_map(|&a| [0u32, 3, (1 << 29) - 1, 1 << 29, u32::MAX].map(move |b| ("f", vec![Val::u64(a), w(b)])))
+        .collect();
+    let m = passes(src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    check_runs(src, &m, &runs);
+    // The two unsigned ones by 16 and 8; 24 and the signed one stay.
+    assert_eq!(count(&t, "umul_overflow"), 1, "{t}");
+    assert_eq!(count(&t, "smul_overflow"), 1, "{t}");
+    assert_eq!(count(&t, "ishl"), 2, "{t}");
+    assert_eq!(count(&t, "ushr"), 2, "{t}");
+    opt(src, OptLevel::O3, &runs);
+}
+
 #[test]
 fn overflow_facts_respect_signedness_and_strictness() {
     // x <s 5 says nothing about unsigned overflow of x + 1 (x = -1);

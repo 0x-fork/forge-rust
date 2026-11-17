@@ -1548,6 +1548,20 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
                 return Act::Replace2(b, z);
             }
         }
+        // `x * 2^n`, unsigned (`Layout::array::<T>(len)`, a capacity times
+        // the size of an element): a shift, and it overflows when one of
+        // the top `n` bits of `x` is set. No multiplication, no high half.
+        if op == Umul && k.is_power_of_two() && ty.is_int() && ty.bits() <= 64 {
+            let (n, bits) = (k.trailing_zeros(), ty.bits());
+            if n >= 1
+                && n < bits
+                && let (Some(p), Some(hi), Some(z)) =
+                    (c.bin_imm(BinaryOp::Ishl, a, n as u128), c.bin_imm(BinaryOp::Ushr, a, (bits - n) as u128), c.konst(ty, 0))
+            {
+                let o = c.ins(InstData::Icmp { cc: IntCC::Ne, args: [hi, z] }, Type::I8);
+                return Act::Replace2(p, o);
+            }
+        }
     }
     Act::Keep
 }
