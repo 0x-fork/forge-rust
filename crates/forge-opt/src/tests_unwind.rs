@@ -9,6 +9,7 @@ use forge_interp::{Val, check_refines, run_outcome};
 use forge_ir::parse::parse_module;
 use forge_ir::print::function_to_string;
 use forge_ir::verify::verify_module;
+use forge_ir::InstData;
 
 use crate::*;
 
@@ -1067,5 +1068,67 @@ block10: cold
     for name in ["f", "g", "h"] {
         let t = text(&m, name);
         assert_eq!(t.matches("_Unwind_Resume").count(), 1, "{t}");
+    }
+}
+
+#[test]
+fn sroa_storebacks_preserve_shared_landingpad_exception() {
+    // The slot escapes only in cleanup. SROA stores its promoted field
+    // back on the two unwind edges. Splitting the shared pad afterwards
+    // must retain the exception from either call, not pass null to resume.
+    let src = format!(r#"{PRELUDE}{THROWER}
+decl @sink_mem(i64, i64) import nounwind
+func @f(i64, i64) -> i64 export {{
+  ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 8
+  store v0, v2
+  v4 = call @thrower(v0)
+  invoke block1, unwind block3
+block1:
+  store v1, v2
+  v5 = call @thrower(v1)
+  invoke block2, unwind block3
+block2:
+  call @sink_mem(v2, v3)
+  v6 = call @thrower(v1)
+  invoke block4, unwind block3
+block4:
+  v8 = load.i64 v2
+  return v8
+block3: cold
+  v7 = landingpad
+  call @sink_mem(v2, v3)
+  call @_Unwind_Resume(v7)
+  trap 1
+}}
+"#);
+    let private = src.replace("invoke block1, unwind block3", "invoke block1, unwind block5");
+    let end = private.rfind('}').unwrap();
+    let private = format!("{}block5: cold\n  v9 = landingpad\n  call @sink_mem(v2, v3)\n  call @_Unwind_Resume(v9)\n  trap 1\n}}\n", &private[..end]);
+    for src in [&src, &private] {
+        let orig = parse(src);
+        let mut m = orig.clone();
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(run_pass("sroa", f, &cx));
+        // Capture the incoming exception at the actual landing pad,
+        // before any store-back code can overwrite its ABI register.
+        for &b in &f.layout {
+            for &i in f.block_insts(b) {
+                if matches!(f.inst(i), InstData::LandingPad) {
+                    assert_eq!(f.block_insts(b)[0], i);
+                    assert!(f.layout.iter().any(|&p| matches!(f.terminator(p).map(|t| f.inst(t)),
+                        Some(InstData::Invoke { unwind, .. }) if unwind.block == b)));
+                }
+            }
+        }
+        forge_ir::unwind::split_unwind_edges(f);
+        let runs = [("f", vals(&[13, 2])), ("f", vals(&[2, 17])), ("f", vals(&[2, 4]))];
+        check(&orig, &m, &runs);
+        opt_all(src, &runs);
     }
 }

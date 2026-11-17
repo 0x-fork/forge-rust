@@ -235,7 +235,11 @@ pub fn sroa(f: &mut Function) -> bool {
     if f.slots.is_empty() {
         return false;
     }
-    let removed = remove_unreachable_blocks(f);
+    // Store-back edges must not turn a shared landingpad's unwind
+    // predecessors into ordinary jumps: a later pad split would lose
+    // their exception pointer. Capture it on private pads first.
+    let split = forge_ir::unwind::needs_unwind_split(f) && forge_ir::unwind::split_unwind_edges(f);
+    let removed = remove_unreachable_blocks(f) | split;
     let ana = crate::util::analyses_rpo(f);
     let cfg = &ana.cfg;
     let rpo = ana.rpo();
@@ -737,6 +741,17 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
                                 let sb = f.create_block();
                                 f.blocks[sb.index()].cold = f.blocks[s.index()].cold;
                                 f.layout.push(sb);
+                                // A unique pad may itself be the escaped
+                                // region. Capture its exception before the
+                                // stores, on the actual unwind destination.
+                                if matches!(f.inst(i), InstData::Invoke { unwind, .. } if unwind.block == s && e == 1) {
+                                    if let Some(lp) = f.blocks[s.index()].insts.iter().copied()
+                                        .find(|&i| matches!(f.inst(i), InstData::LandingPad))
+                                    {
+                                        f.blocks[s.index()].insts.retain(|&i| i != lp);
+                                        f.append_inst(sb, lp);
+                                    }
+                                }
                                 let mut addr: Option<(StackSlot, Value)> = None;
                                 for (slot, off, v) in back {
                                     let a = match addr {
