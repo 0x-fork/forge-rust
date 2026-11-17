@@ -1315,7 +1315,108 @@ fn reload_of_a_value_still_in_its_register_is_a_register_move() {
     let edits = vec![mv(1, p3, Loc::Stack(0)), mv(3, Loc::Stack(0), p1), mv(5, Loc::Stack(0), p2), mv(6, Loc::Stack(0), p3), mv(6, Loc::Stack(0), p3)];
     let mut o = RaOutput { allocs, edits, ..Default::default() };
     forward_reloads(&f, &env(5), &mut o);
-    // In B1 the register still holds the value; in B2 it was defined again;
-    // B3 does not know where it comes from, but reloads only once.
-    assert_eq!(o.edits, vec![mv(1, p3, Loc::Stack(0)), mv(3, p3, p1), mv(5, Loc::Stack(0), p2), mv(6, Loc::Stack(0), p3)]);
+    // In B1 the register still holds the value; in B2 it was defined again.
+    // B3 comes from B1 with the value in p3: only B2 needs the reload, and
+    // takes it, as a move from the register it has just reloaded.
+    assert_eq!(o.edits, vec![mv(1, p3, Loc::Stack(0)), mv(3, p3, p1), mv(5, Loc::Stack(0), p2), mv(5, p2, p3)]);
+}
+
+/// A function for the tests of the passes over the allocator's moves:
+/// `blocks[b]` lists the instructions of block `b` as (register defined,
+/// registers clobbered) and its successors. Returns the function and the
+/// operand allocations.
+fn edit_func(blocks: &[(&[(Option<u8>, &[u8])], &[u32])]) -> (RaFunc, Vec<PReg>) {
+    let mut f = RaFunc::default();
+    let mut allocs = Vec::new();
+    for (insts, succs) in blocks {
+        f.begin_block();
+        for (def, clobbers) in insts.iter() {
+            let s = f.operands.len() as u32;
+            if let Some(p) = def {
+                let v = f.new_vreg(RegClass::Int);
+                f.operands.push(Operand::new(Reg::vreg(v), OperandKind::Def));
+                allocs.push(PReg(*p));
+            }
+            let c = if clobbers.is_empty() {
+                NO_CLOBBER
+            } else {
+                let mut set = PRegSet::EMPTY;
+                clobbers.iter().for_each(|&r| set.insert(PReg(r)));
+                f.add_clobber_set(set)
+            };
+            f.add_inst(s, 0, c);
+        }
+        succs.iter().for_each(|&s| f.add_succ(s));
+    }
+    (f, allocs)
+}
+
+#[test]
+fn reload_at_a_loop_start_moves_to_the_way_in() {
+    // B0: v0 = .. (p3); [store p3 -> s0]; v1 = .. (p3); jump B1
+    // B1: [reload s0 -> p3]; ..; brif B2, B3       the loop
+    // B2: jump B1                                  an empty edge block: p3 still has it
+    // B3: ret
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[])];
+    let (f, allocs) = edit_func(&[(&[(Some(3), &[]), (Some(3), &[]), (None, &[])], &[1]), (&[(None, &[]), (None, &[])], &[2, 3]), (j, &[1]), (j, &[])]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let p3 = Loc::Reg(PReg(3));
+    let edits = vec![mv(1, p3, Loc::Stack(0)), mv(3, Loc::Stack(0), p3)];
+    let mut o = RaOutput { allocs: allocs.clone(), edits, ..Default::default() };
+    forward_reloads(&f, &env(5), &mut o);
+    // One reload before the loop (B0's jump is instruction 2), none per turn.
+    assert_eq!(o.edits, vec![mv(1, p3, Loc::Stack(0)), mv(2, Loc::Stack(0), p3)]);
+
+    // B1: ..; brif B2, B4    B4: v2 = .. (p3); brif B5, B3    B5: jump B1
+    // The long way around loses the register and comes back through an
+    // empty edge block: a reload there would cost a branch on that way, so
+    // the loop start keeps it.
+    let (f, allocs) = edit_func(&[
+        (&[(Some(3), &[]), (Some(3), &[]), (None, &[])], &[1]),
+        (&[(None, &[]), (None, &[])], &[2, 4]),
+        (j, &[1]),
+        (j, &[]),
+        (&[(Some(3), &[]), (None, &[])], &[5, 3]),
+        (j, &[1]),
+    ]);
+    let edits = vec![mv(1, p3, Loc::Stack(0)), mv(3, Loc::Stack(0), p3)];
+    let mut o = RaOutput { allocs, edits: edits.clone(), ..Default::default() };
+    forward_reloads(&f, &env(5), &mut o);
+    assert_eq!(o.edits, edits);
+}
+
+#[test]
+fn spill_store_moves_to_the_way_that_reloads() {
+    // B0: v0 = .. (p3); [store p3 -> s0]; brif B1, B2
+    // B1: call (clobbers p3); [reload s0 -> p3]; jump B3
+    // B2: jump B3                                     never reads the slot
+    // B3: ret
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[])];
+    let blocks: &[(&[(Option<u8>, &[u8])], &[u32])] = &[(&[(Some(3), &[]), (None, &[])], &[1, 2]), (&[(None, &[3]), (None, &[])], &[3]), (j, &[3]), (j, &[])];
+    let (f, allocs) = edit_func(blocks);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let p3 = Loc::Reg(PReg(3));
+    let edits = vec![mv(1, p3, Loc::Stack(0)), mv(3, Loc::Stack(0), p3)];
+    let mut o = RaOutput { allocs: allocs.clone(), edits, num_spill_slots: 1, ..Default::default() };
+    sink_spill_stores(&f, &env(5), &mut o);
+    // The store is at the start of B1 (instruction 2), before the call.
+    assert_eq!(o.edits, vec![mv(2, p3, Loc::Stack(0)), mv(3, Loc::Stack(0), p3)]);
+
+    // A store nothing reloads is dropped; one that is read on every way
+    // out, or whose register the rest of the block writes, stays.
+    let mut o = RaOutput { allocs: allocs.clone(), edits: vec![mv(1, p3, Loc::Stack(0))], num_spill_slots: 1, ..Default::default() };
+    sink_spill_stores(&f, &env(5), &mut o);
+    assert_eq!(o.edits, vec![]);
+    let both = vec![mv(1, p3, Loc::Stack(0)), mv(3, Loc::Stack(0), p3), mv(4, Loc::Stack(0), p3)];
+    let mut o = RaOutput { allocs, edits: both.clone(), num_spill_slots: 1, ..Default::default() };
+    sink_spill_stores(&f, &env(5), &mut o);
+    assert_eq!(o.edits, both);
+    // B0: v0 = .. (p3); [store p3 -> s0]; v1 = .. (p3); brif B1, B2
+    let blocks: &[(&[(Option<u8>, &[u8])], &[u32])] =
+        &[(&[(Some(3), &[]), (Some(3), &[]), (None, &[])], &[1, 2]), (&[(None, &[3]), (None, &[])], &[3]), (j, &[3]), (j, &[])];
+    let (f, allocs) = edit_func(blocks);
+    let edits = vec![mv(1, p3, Loc::Stack(0)), mv(4, Loc::Stack(0), p3)];
+    let mut o = RaOutput { allocs, edits: edits.clone(), num_spill_slots: 1, ..Default::default() };
+    sink_spill_stores(&f, &env(5), &mut o);
+    assert_eq!(o.edits, edits);
 }

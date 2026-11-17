@@ -236,6 +236,278 @@ fn forward_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_FORWARD").is_none())
 }
 
+/// (register, slot, class of the value): the register holds the slot's contents.
+type Holds = SmallVec<[(PReg, u32, RegClass); 16]>;
+
+fn kill_reg(holds: &mut Holds, r: PReg) {
+    holds.retain(|h| h.0 != r);
+}
+
+fn kill_slot(holds: &mut Holds, s: u32, class: RegClass) {
+    holds.retain(|h| h.1 + h.2.slot_units() <= s || s + class.slot_units() <= h.1);
+}
+
+fn add_hold(holds: &mut Holds, h: (PReg, u32, RegClass)) {
+    if holds.len() == 16 {
+        holds.remove(0);
+    }
+    holds.push(h);
+}
+
+/// The two sets hold the same facts.
+fn same_holds(a: &Holds, b: &Holds) -> bool {
+    a.len() == b.len() && a.iter().all(|h| b.contains(h))
+}
+
+/// What the move `e` does to `holds`, and what is left of it: nothing for a
+/// reload into the register that already mirrors the slot or a store of a
+/// register into the slot it mirrors, a register move for a reload of a
+/// slot that another register mirrors.
+fn forward_edit(holds: &mut Holds, mut e: Edit) -> Option<Edit> {
+    match (e.from, e.to) {
+        (Loc::Stack(s), Loc::Reg(q)) => {
+            let have = holds.iter().find(|h| h.1 == s && h.2 == e.class).map(|h| h.0);
+            match have {
+                Some(r) if r == q => return None,
+                Some(r) => e.from = Loc::Reg(r),
+                None => {}
+            }
+            kill_reg(holds, q);
+            add_hold(holds, (q, s, e.class));
+        }
+        (Loc::Reg(r), Loc::Stack(s)) => {
+            if holds.iter().any(|h| *h == (r, s, e.class)) {
+                return None;
+            }
+            kill_slot(holds, s, e.class);
+            add_hold(holds, (r, s, e.class));
+        }
+        (Loc::Reg(r), Loc::Reg(q)) => {
+            kill_reg(holds, q);
+            if let Some(h) = holds.iter().find(|h| h.0 == r && h.2 == e.class).copied() {
+                add_hold(holds, (q, h.1, h.2));
+            }
+        }
+        (_, Loc::Reg(q)) => kill_reg(holds, q),
+        (_, Loc::Stack(s)) => kill_slot(holds, s, e.class),
+        _ => {}
+    }
+    Some(e)
+}
+
+/// The registers instruction `i` writes stop mirroring their slots.
+fn forward_inst(f: &RaFunc, env: &RegEnv, allocs: &[PReg], holds: &mut Holds, i: u32) {
+    if holds.is_empty() {
+        return;
+    }
+    let inst = &f.insts[i as usize];
+    for k in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
+        if f.operands[k].kind != OperandKind::Use {
+            kill_reg(holds, allocs[k]);
+        }
+    }
+    if inst.clobber != NO_CLOBBER {
+        let c = f.clobbers[inst.clobber as usize].union(env.partially_saved);
+        holds.retain(|h| !c.contains(h.0));
+    }
+}
+
+/// The edits of each block (those in the gaps before its instructions), as
+/// index ranges of `edits`; what follows the last instruction goes to the
+/// last block.
+fn block_edits(f: &RaFunc, edits: &[Edit]) -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(f.blocks.len());
+    let mut ei = 0;
+    for (b, blk) in f.blocks.iter().enumerate() {
+        let start = ei;
+        while ei < edits.len() && (edits[ei].gap < blk.inst_end || b + 1 == f.blocks.len()) {
+            ei += 1;
+        }
+        out.push((start as u32, ei as u32));
+    }
+    out
+}
+
+/// What the registers mirror at the start of every block: what they mirror
+/// at the end of each of its predecessors (the entry block starts with
+/// nothing). `None` when the facts did not settle in a few rounds.
+fn mirrors_at_block_starts(
+    f: &RaFunc,
+    env: &RegEnv,
+    allocs: &[PReg],
+    edits: &[Edit],
+    ranges: &[(u32, u32)],
+    preds: &[u32],
+    pred_start: &[u32],
+    outs: &mut Vec<Option<Holds>>,
+) -> Option<Vec<Holds>> {
+    let nb = f.blocks.len();
+    outs.clear();
+    outs.resize(nb, None);
+    let mut ins: Vec<Holds> = vec![Holds::new(); nb];
+    let mut dirty = vec![true; nb];
+    for _ in 0..8 {
+        let mut again = false;
+        for b in 0..nb {
+            if !std::mem::replace(&mut dirty[b], false) {
+                continue;
+            }
+            // The facts every predecessor seen so far agrees on (a back
+            // edge not walked yet agrees with anything: it is checked on
+            // the next round).
+            let mut inb: Option<Holds> = None;
+            if b > 0 {
+                for &p in &preds[pred_start[b] as usize..pred_start[b + 1] as usize] {
+                    let Some(po) = &outs[p as usize] else { continue };
+                    match &mut inb {
+                        None => inb = Some(po.clone()),
+                        Some(cur) => cur.retain(|h| po.contains(h)),
+                    }
+                }
+            }
+            let inb = inb.unwrap_or_default();
+            if outs[b].is_some() && same_holds(&inb, &ins[b]) {
+                continue;
+            }
+            let mut holds = inb.clone();
+            ins[b] = inb;
+            let blk = &f.blocks[b];
+            let (mut ei, ee) = (ranges[b].0 as usize, ranges[b].1 as usize);
+            for i in blk.inst_start..blk.inst_end {
+                while ei < ee && edits[ei].gap <= i {
+                    forward_edit(&mut holds, edits[ei]);
+                    ei += 1;
+                }
+                forward_inst(f, env, allocs, &mut holds, i);
+            }
+            while ei < ee {
+                forward_edit(&mut holds, edits[ei]);
+                ei += 1;
+            }
+            if outs[b].as_ref().is_some_and(|o| same_holds(o, &holds)) {
+                continue;
+            }
+            outs[b] = Some(holds);
+            for &s in f.block_succs(b) {
+                dirty[s as usize] = true;
+                again |= s as usize <= b;
+            }
+        }
+        if !again {
+            return Some(ins);
+        }
+    }
+    None
+}
+
+/// Reloads in a block with several predecessors, before anything touches
+/// their register, that only some of the predecessors need: the others
+/// arrive with the register still mirroring the slot. Such a reload moves to the end of the predecessors that need
+/// it (each has this block for only successor: critical edges are split),
+/// where [`forward_reloads`] then finds it redundant in the block itself. A
+/// value that waits in its slot around a loop and is used at the loop's
+/// start is then loaded once, on the way in, and not on every turn of the
+/// short way around that never gave its register away.
+///
+/// A predecessor takes the reload when it costs no branch there: it has
+/// code of its own, it falls into the block, or it enters a loop whose
+/// back edge has the register (an empty edge block would otherwise stop
+/// being a conditional branch straight to the block). Returns whether
+/// `edits` changed.
+fn hoist_partial_reloads(
+    f: &RaFunc,
+    allocs: &[PReg],
+    edits: &mut Vec<Edit>,
+    ranges: &[(u32, u32)],
+    preds: &[u32],
+    pred_start: &[u32],
+    outs: &[Option<Holds>],
+    ins: &[Holds],
+) -> bool {
+    // (index in `edits` to insert before, the reload)
+    let mut inserts: Vec<(u32, Edit)> = Vec::new();
+    for (h, blk) in f.blocks.iter().enumerate() {
+        let ps = &preds[pred_start[h] as usize..pred_start[h + 1] as usize];
+        if h == 0 || ps.len() < 2 || ranges[h].0 == ranges[h].1 || ps.iter().any(|&p| outs[p as usize].is_none()) {
+            continue;
+        }
+        // The moves of the block, in order, up to its first call: a reload
+        // qualifies while nothing before it read or wrote its register or
+        // wrote its slot (it could as well be at the start of the block).
+        let mut regs = PRegSet::EMPTY;
+        let mut slots: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+        let all = &edits[ranges[h].0 as usize..ranges[h].1 as usize];
+        let mut i = blk.inst_start;
+        'block: for (k, e) in all.iter().enumerate() {
+            while i < e.gap.min(blk.inst_end) {
+                let inst = &f.insts[i as usize];
+                if inst.clobber != NO_CLOBBER {
+                    break 'block;
+                }
+                for o in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
+                    regs.insert(allocs[o]);
+                }
+                i += 1;
+            }
+            if let (Loc::Stack(s), Loc::Reg(q)) = (e.from, e.to) {
+                let fact = (q, s, e.class);
+                let written = slots.iter().any(|&(t, n)| t < s + e.class.slot_units() && s < t + n);
+                let mirrored = ins[h].iter().any(|m| m.1 == s && m.2 == e.class);
+                // One `ldp` with the reload next to it: half of it is no gain.
+                let pairs = |o: &Edit| {
+                    o.gap == e.gap
+                        && o.class != RegClass::Vector
+                        && e.class != RegClass::Vector
+                        && matches!((o.from, o.to), (Loc::Stack(t), Loc::Reg(_)) if t + 1 == s || s + 1 == t)
+                };
+                let paired = (k > 0 && pairs(&all[k - 1])) || all.get(k + 1).is_some_and(pairs);
+                if !regs.contains(q) && !written && !mirrored && !paired {
+                    let has = |p: u32| outs[p as usize].as_ref().is_some_and(|o| o.contains(&fact));
+                    let around = ps.iter().any(|&p| p as usize >= h && has(p));
+                    let takes = |p: u32| {
+                        let pb = &f.blocks[p as usize];
+                        let term = pb.inst_end - 1;
+                        let ops = f.insts[term as usize].op_start as usize;
+                        let free = (ops..ops + f.insts[term as usize].op_len as usize).all(|k| allocs[k] != q);
+                        let own_code = pb.inst_end - pb.inst_start > 1 || ranges[p as usize].0 != ranges[p as usize].1;
+                        pb.succ_len == 1 && free && (own_code || p as usize + 1 == h || ((p as usize) < h && around))
+                    };
+                    if ps.iter().any(|&p| has(p)) && ps.iter().all(|&p| has(p) || takes(p)) {
+                        for &p in ps.iter().filter(|&&p| !has(p)) {
+                            let gap = f.blocks[p as usize].inst_end - 1;
+                            inserts.push((ranges[p as usize].1, Edit { gap, from: e.from, to: e.to, class: e.class }));
+                        }
+                    }
+                }
+            }
+            for l in [e.from, e.to] {
+                if let Loc::Reg(r) = l {
+                    regs.insert(r);
+                }
+            }
+            if let Loc::Stack(t) = e.to {
+                slots.push((t, e.class.slot_units()));
+            }
+        }
+    }
+    if inserts.is_empty() {
+        return false;
+    }
+    inserts.sort_by_key(|i| i.0);
+    let old = std::mem::take(edits);
+    edits.reserve(old.len() + inserts.len());
+    let mut k = 0;
+    for (i, e) in old.into_iter().enumerate() {
+        while k < inserts.len() && inserts[k].0 as usize == i {
+            edits.push(inserts[k].1);
+            k += 1;
+        }
+        edits.push(e);
+    }
+    edits.extend(inserts[k..].iter().map(|i| i.1));
+    true
+}
+
 /// Reloads of values that are still in a register.
 ///
 /// A spilled value is stored once, right after its definition, and every
@@ -246,101 +518,251 @@ fn forward_enabled() -> bool {
 /// goes through memory on every turn (`str x28, [sp]; ..; ldr x20, [sp]`:
 /// the loop's dependency chain waits for the store to be forwarded).
 ///
-/// This walks the final code, block by block (and into a block from its
-/// only predecessor when that is the block right before it), with the
-/// registers known to hold what a slot holds: a reload from such a slot
-/// becomes a register move, or nothing when it is the same register, and a
-/// store of a register into the slot it mirrors is dropped. A register
-/// stops mirroring a slot at any definition, clobber or move into it, a
-/// slot at any move into it.
+/// This walks the final code with the registers known to hold what a slot
+/// holds: a reload from such a slot becomes a register move, or nothing
+/// when it is the same register, and a store of a register into the slot
+/// it mirrors is dropped. A register stops mirroring a slot at any
+/// definition, clobber or move into it, a slot at any move into it. A block
+/// starts with what all its predecessors end with
+/// ([`mirrors_at_block_starts`]), after the reloads that only some of them
+/// need have moved to those ([`hoist_partial_reloads`]).
 fn forward_reloads(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
     if !out.edits.iter().any(|e| matches!(e.from, Loc::Stack(_))) {
         return;
     }
-    // Per block: its predecessor when it has exactly one.
     let nb = f.blocks.len();
-    let mut pred: Vec<u32> = vec![NONE; nb];
-    let mut npred: Vec<u32> = vec![0; nb];
-    for (b, blk) in f.blocks.iter().enumerate() {
-        for &s in &f.succs[blk.succ_start as usize..(blk.succ_start + blk.succ_len) as usize] {
-            npred[s as usize] += 1;
-            pred[s as usize] = b as u32;
+    let mut pred_start: Vec<u32> = vec![0; nb + 1];
+    for &s in &f.succs {
+        pred_start[s as usize + 1] += 1;
+    }
+    for b in 0..nb {
+        pred_start[b + 1] += pred_start[b];
+    }
+    let mut preds: Vec<u32> = vec![0; f.succs.len()];
+    let mut fill = pred_start.clone();
+    for b in 0..nb {
+        for &s in f.block_succs(b) {
+            preds[fill[s as usize] as usize] = b as u32;
+            fill[s as usize] += 1;
         }
     }
-    // (register, slot, class of the value): the register holds the slot's contents.
-    let mut holds: SmallVec<[(PReg, u32, RegClass); 16]> = SmallVec::new();
-    fn kill_reg(holds: &mut SmallVec<[(PReg, u32, RegClass); 16]>, r: PReg) {
-        holds.retain(|h| h.0 != r);
-    }
-    fn kill_slot(holds: &mut SmallVec<[(PReg, u32, RegClass); 16]>, s: u32, class: RegClass) {
-        holds.retain(|h| h.1 + h.2.slot_units() <= s || s + class.slot_units() <= h.1);
-    }
-    fn add(holds: &mut SmallVec<[(PReg, u32, RegClass); 16]>, h: (PReg, u32, RegClass)) {
-        if holds.len() == 16 {
-            holds.remove(0);
-        }
-        holds.push(h);
+    let mut ranges = block_edits(f, &out.edits);
+    let mut outs: Vec<Option<Holds>> = Vec::new();
+    let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &out.edits, &ranges, &preds, &pred_start, &mut outs);
+    if let Some(i) = &ins
+        && hoist_partial_reloads(f, &out.allocs, &mut out.edits, &ranges, &preds, &pred_start, &outs, i)
+    {
+        ranges = block_edits(f, &out.edits);
+        ins = mirrors_at_block_starts(f, env, &out.allocs, &out.edits, &ranges, &preds, &pred_start, &mut outs);
     }
     let edits = std::mem::take(&mut out.edits);
     let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
-    let mut ei = 0;
-    let mut do_edits = |holds: &mut SmallVec<[(PReg, u32, RegClass); 16]>, kept: &mut Vec<Edit>, upto: u32| {
-        while ei < edits.len() && edits[ei].gap <= upto {
-            let mut e = edits[ei];
-            ei += 1;
-            match (e.from, e.to) {
-                (Loc::Stack(s), Loc::Reg(q)) => {
-                    let have = holds.iter().find(|h| h.1 == s && h.2 == e.class).map(|h| h.0);
-                    match have {
-                        Some(r) if r == q => continue,
-                        Some(r) => e.from = Loc::Reg(r),
-                        None => {}
-                    }
-                    kill_reg(holds, q);
-                    add(holds, (q, s, e.class));
-                }
-                (Loc::Reg(r), Loc::Stack(s)) => {
-                    if holds.iter().any(|h| *h == (r, s, e.class)) {
-                        continue;
-                    }
-                    kill_slot(holds, s, e.class);
-                    add(holds, (r, s, e.class));
-                }
-                (Loc::Reg(r), Loc::Reg(q)) => {
-                    kill_reg(holds, q);
-                    if let Some(h) = holds.iter().find(|h| h.0 == r && h.2 == e.class).copied() {
-                        add(holds, (q, h.1, h.2));
-                    }
-                }
-                (_, Loc::Reg(q)) => kill_reg(holds, q),
-                (_, Loc::Stack(s)) => kill_slot(holds, s, e.class),
-                _ => {}
-            }
-            kept.push(e);
-        }
-    };
+    let mut holds = Holds::new();
     for (b, blk) in f.blocks.iter().enumerate() {
-        if !(npred[b] == 1 && b > 0 && pred[b] == b as u32 - 1) {
-            holds.clear();
-        }
-        for i in blk.inst_start..blk.inst_end {
-            do_edits(&mut holds, &mut kept, i);
-            if holds.is_empty() {
-                continue;
-            }
-            let inst = &f.insts[i as usize];
-            for k in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
-                if f.operands[k].kind != OperandKind::Use {
-                    kill_reg(&mut holds, out.allocs[k]);
+        match &ins {
+            Some(ins) => holds.clone_from(&ins[b]),
+            // Unsettled: only what a block's single predecessor, the block
+            // right before it, leaves.
+            None => {
+                if !(b > 0 && pred_start[b + 1] - pred_start[b] == 1 && preds[pred_start[b] as usize] == b as u32 - 1) {
+                    holds.clear();
                 }
             }
-            if inst.clobber != NO_CLOBBER {
-                let c = f.clobbers[inst.clobber as usize].union(env.partially_saved);
-                holds.retain(|h| !c.contains(h.0));
+        }
+        let (mut ei, ee) = (ranges[b].0 as usize, ranges[b].1 as usize);
+        for i in blk.inst_start..blk.inst_end {
+            while ei < ee && edits[ei].gap <= i {
+                kept.extend(forward_edit(&mut holds, edits[ei]));
+                ei += 1;
+            }
+            forward_inst(f, env, &out.allocs, &mut holds, i);
+        }
+        while ei < ee {
+            kept.extend(forward_edit(&mut holds, edits[ei]));
+            ei += 1;
+        }
+    }
+    out.edits = kept;
+}
+
+/// Spill stores nothing reads, and stores only some ways out of their
+/// block read.
+///
+/// A spilled value is stored right after its definition, whatever happens
+/// to it next. Once [`forward_reloads`] has turned the reloads of a value
+/// still in a register into register moves, the slot of many a value is
+/// read on some paths only, or on none: a pointer that steps around a loop
+/// and waits in its slot on the long way around was stored on every turn
+/// of the short way too.
+///
+/// With the slots that a reload may still read at the start of every block
+/// (a backward data flow over the moves), a store whose slot no path reads
+/// before writing it again is dropped. A store whose slot is only read
+/// past the end of its block, in a block that ends in a branch, moves to
+/// the start of the successors that read it (the block is their only
+/// predecessor: critical edges are split) when its register is still
+/// intact there and at least one successor does not read it; from there
+/// it can move on. A successor only takes a store when it has code of its
+/// own (an empty edge block would stop being a conditional branch
+/// straight to its target), and a store that makes an `stp` with its
+/// neighbour stays.
+fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
+    let nslots = out.num_spill_slots as usize;
+    if nslots == 0 || !out.edits.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
+        return;
+    }
+    let nb = f.blocks.len();
+    let ranges = block_edits(f, &out.edits);
+    let edits = std::mem::take(&mut out.edits);
+    let w = nslots.div_ceil(64);
+    let units = |s: u32, c: RegClass| (s as usize..(s + c.slot_units()) as usize).filter(move |&u| u < nslots);
+    let get = |set: &[u64], u: usize| set[u / 64] >> (u % 64) & 1 != 0;
+    // Per block: the slots read before the block writes them, and written.
+    let mut live_in = vec![0u64; nb * w];
+    let mut defs = vec![0u64; nb * w];
+    let mut npred = vec![0u32; nb];
+    for b in 0..nb {
+        for &s in f.block_succs(b) {
+            npred[s as usize] += 1;
+        }
+        let (u, d) = (&mut live_in[b * w..(b + 1) * w], &mut defs[b * w..(b + 1) * w]);
+        for e in &edits[ranges[b].0 as usize..ranges[b].1 as usize] {
+            if let Loc::Stack(s) = e.from {
+                for x in units(s, e.class) {
+                    if !get(d, x) {
+                        u[x / 64] |= 1 << (x % 64);
+                    }
+                }
+            }
+            if let Loc::Stack(s) = e.to {
+                for x in units(s, e.class) {
+                    d[x / 64] |= 1 << (x % 64);
+                }
             }
         }
     }
-    do_edits(&mut holds, &mut kept, u32::MAX);
+    let mut live = vec![0u64; w];
+    let live_out = |live: &mut [u64], live_in: &[u64], b: usize| {
+        live.fill(0);
+        for &s in f.block_succs(b) {
+            for k in 0..w {
+                live[k] |= live_in[s as usize * w + k];
+            }
+        }
+    };
+    loop {
+        let mut changed = false;
+        for b in (0..nb).rev() {
+            live_out(&mut live, &live_in, b);
+            for k in 0..w {
+                let v = live_in[b * w + k] | (live[k] & !defs[b * w + k]);
+                changed |= v != live_in[b * w + k];
+                live_in[b * w + k] = v;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Stores that moved to the start of a block (a later one).
+    let mut fronts: Vec<Vec<Edit>> = Vec::new();
+    let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
+    let mut list: Vec<Edit> = Vec::new();
+    let mut keep: Vec<bool> = Vec::new();
+    let mut touched = vec![0u64; w];
+    for (b, blk) in f.blocks.iter().enumerate() {
+        list.clear();
+        if let Some(fr) = fronts.get_mut(b) {
+            list.append(fr);
+        }
+        list.extend_from_slice(&edits[ranges[b].0 as usize..ranges[b].1 as usize]);
+        if !list.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
+            kept.append(&mut list);
+            continue;
+        }
+        live_out(&mut live, &live_in, b);
+        touched.fill(0);
+        keep.clear();
+        keep.resize(list.len(), true);
+        // Registers written between a point and the end of the block.
+        let mut written = PRegSet::EMPTY;
+        let mut k = list.len();
+        let mut i = blk.inst_end;
+        loop {
+            // The moves after instruction `i - 1` (before `i`), last first.
+            while k > 0 && (i == blk.inst_start || list[k - 1].gap >= i) {
+                k -= 1;
+                let e = list[k];
+                if let Loc::Stack(s) = e.to {
+                    if !units(s, e.class).any(|x| get(&live, x)) {
+                        keep[k] = false;
+                        continue;
+                    }
+                    let pairs = |o: &Edit| {
+                        o.gap == e.gap
+                            && o.class != RegClass::Vector
+                            && e.class != RegClass::Vector
+                            && matches!((o.from, o.to), (Loc::Reg(_), Loc::Stack(t)) if t + 1 == s || s + 1 == t)
+                    };
+                    let succs = f.block_succs(b);
+                    let reads = |t: u32| units(s, e.class).any(|x| get(&live_in[t as usize * w..], x));
+                    let takes = |t: u32| {
+                        let tb = &f.blocks[t as usize];
+                        let own_code = tb.inst_end - tb.inst_start > 1
+                            || ranges[t as usize].0 != ranges[t as usize].1
+                            || fronts.get(t as usize).is_some_and(|fr| !fr.is_empty());
+                        t as usize > b && npred[t as usize] == 1 && own_code
+                    };
+                    if let Loc::Reg(r) = e.from
+                        && succs.len() >= 2
+                        && !written.contains(r)
+                        && !units(s, e.class).any(|x| get(&touched, x))
+                        && !(k > 0 && pairs(&list[k - 1]))
+                        && !(k + 1 < list.len() && keep[k + 1] && pairs(&list[k + 1]))
+                        && succs.iter().any(|&t| !reads(t))
+                        && succs.iter().all(|&t| !reads(t) || takes(t))
+                    {
+                        keep[k] = false;
+                        for &t in succs.iter().filter(|&&t| reads(t)) {
+                            if fronts.len() < nb {
+                                fronts.resize(nb, Vec::new());
+                            }
+                            // Before the moves of the edge, in the order the stores had.
+                            fronts[t as usize].insert(0, Edit { gap: f.blocks[t as usize].inst_start, ..e });
+                        }
+                        continue;
+                    }
+                    for x in units(s, e.class) {
+                        live[x / 64] &= !(1 << (x % 64));
+                        touched[x / 64] |= 1 << (x % 64);
+                    }
+                }
+                if let Loc::Stack(s) = e.from {
+                    for x in units(s, e.class) {
+                        live[x / 64] |= 1 << (x % 64);
+                        touched[x / 64] |= 1 << (x % 64);
+                    }
+                }
+                if let Loc::Reg(q) = e.to {
+                    written.insert(q);
+                }
+            }
+            if i == blk.inst_start {
+                break;
+            }
+            i -= 1;
+            let inst = &f.insts[i as usize];
+            for o in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
+                if f.operands[o].kind != OperandKind::Use {
+                    written.insert(out.allocs[o]);
+                }
+            }
+            if inst.clobber != NO_CLOBBER {
+                written = written.union(f.clobbers[inst.clobber as usize]).union(env.partially_saved);
+            }
+        }
+        kept.extend(list.iter().zip(&keep).filter(|(_, k)| **k).map(|(e, _)| *e));
+    }
     out.edits = kept;
 }
 
@@ -573,6 +995,7 @@ impl RegAllocator {
         self.resolve(f, env, out)?;
         if forward_enabled() {
             forward_reloads(f, env, out);
+            sink_spill_stores(f, env, out);
         }
         let t4 = now();
         if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {

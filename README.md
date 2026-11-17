@@ -38,7 +38,8 @@ through the `__rust_alloc` shim again instead of straight to `__rdl_alloc`),
 `FORGE_NO_ALLOC_FAST_PATH=1` (no direct `malloc`/`free`/`realloc` calls, in
 the executable or in its allocator shim; 64-bit Apple targets),
 `FORGE_NO_RELOAD_FORWARD=1` (the register allocator reloads a spilled value
-from its slot even where a register still holds it).
+from its slot even where a register still holds it, and stores it right
+after its definition whatever reads the slot).
 
 ## `forge`: cargo, faster, with a shared build store
 
@@ -668,7 +669,18 @@ after its increment and a reload of the container index at the header,
 on every turn (the spill store goes after the definition; a value sent
 back to its slot after its last use is reloaded where the loop begins).
 The B-tree searches and that loop are otherwise at par with cargo's
-best, instruction for instruction. Tried and not kept: frequency
+best, instruction for instruction. (Since then the allocator's pass over
+its own moves is a data flow over the whole function: a reload that only
+some predecessors of its block need moves to those, a spill store that
+only some ways out of its block read moves there, one that nothing reads
+is dropped. That loop went from 11 to 9 instructions per turn, none of
+them on the stack, where cargo's best has 11 with two reloads; the bench
+executable has 4,200 loads and 1,300 stores fewer, 2,100 of them now
+register moves, `__text` 10,269,232 → 10,256,624; whole-bench
+instructions 444-450 G → 439 G in two interleaved runs of three, inside
+the 2% that the sync scenario's timing moves them by; synbench and
+realworld: same instructions within 0.005%, `__text` −192 and −704
+bytes; compile time +0.1 to +0.2% instructions.) Tried and not kept: frequency
 instead of depth for the allocator's block weights (same loop, same
 counts, +0.1% code); the spill store at the one place where a value
 leaves its register instead of after its definition, when there is
