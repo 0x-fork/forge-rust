@@ -1175,12 +1175,19 @@ fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
 ///   moves into its caller, and nothing here says how deep in loops.
 ///
 /// And not when the callee holds one end of an allocation (see
-/// [`ends_meet`]). Callees with one call site and `Always` ones are taken
+/// [`ends_meet`]) and costs no more than `BIG_CALLER_MEET`, what a callee
+/// without a hint may cost anywhere: a constructor or a `clone` is that
+/// small, and what an `#[inline]` hint lets in above it is a whole
+/// operation that allocates on the way (`BTreeMap::insert`, 174, copied
+/// to 655 places of carnet's crates). carnet's perf bench: `__text`
+/// -0.5% for as many instructions, as on synbench and realworld.
+/// Callees with one call site and `Always` ones are taken
 /// as before; a callee turned down is still taken for its fast side
 /// (`partial_plan`) when that fits.
 const BIG_CALLER: usize = 150;
 const BIG_CALLER_THRESHOLD: usize = 45;
 const BIG_SINGLE_CALLER: usize = 500;
+const BIG_CALLER_MEET: usize = 110;
 
 /// What [`BIG_CALLER`] needs to know of the caller.
 struct CallerInfo {
@@ -1632,7 +1639,7 @@ fn inline_into(
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
                     let dn = done[callee.index()].get().unwrap();
-                    if ci.settled && !(ci.single && size <= BIG_SINGLE_CALLER) && !single && d.inline != InlineHint::Always && !ends_meet(dn, ci) {
+                    if ci.settled && !(ci.single && size <= BIG_SINGLE_CALLER) && !single && d.inline != InlineHint::Always && !(ends_meet(dn, ci) && choice.is_some_and(|(cost, _)| cost <= BIG_CALLER_MEET)) {
                         let limit = BIG_CALLER_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
                         choice = match choice {
                             Some((cost, false)) if cost > limit => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),

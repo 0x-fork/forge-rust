@@ -7641,8 +7641,27 @@ block0(v0: i64, v1: i64):
   call @fr(v0, v2)
   return
 }}
+func @mk_big(i64, i64) -> i64 local inlinehint {{
+block0(v0: i64, v1: i64):
+{hb}  v3 = iconst.i64 24
+  v4 = iconst.i64 8
+  v5 = call @__rust_alloc(v3, v4)
+  store v1, v5
+  return v5
+}}
+func @builds_big(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+{b}  v2 = call @mk_big(v0, v1)
+  return v2
+}}
+func @builds_little(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = call @mk_big(v0, v1)
+  return v2
+}}
 "#,
         h = stores(55, 200),
+        hb = stores(150, 200),
         b = stores(160, 0)
     );
     let m = opt(&src, OptLevel::O3, &[]);
@@ -7651,6 +7670,10 @@ block0(v0: i64, v1: i64):
     let t = text(&m, "both");
     assert_not(&t, "call @mk");
     assert_not(&t, "call @fr");
+    // An allocating callee that only its hint lets in (cost 155) is a
+    // whole operation: a small caller takes it, a large one calls it.
+    assert_has(&text(&m, "builds_big"), "call @mk_big");
+    assert_not(&text(&m, "builds_little"), "call @mk_big");
 }
 
 #[test]
