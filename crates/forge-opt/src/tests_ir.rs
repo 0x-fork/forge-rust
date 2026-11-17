@@ -8683,3 +8683,41 @@ block0(v0: i64, v1: i64, v2: i64):
     let m = passes(scalar, &["ifconv"]);
     assert_eq!(count(&text(&m, "f"), "select"), 4);
 }
+
+#[test]
+fn build_in_place_keeps_a_slot_with_an_atomic_access() {
+    // `let n = AtomicU64::new(a); n.fetch_add(b, ..); *out = Wrapper { n, .. }`:
+    // the update happens in the slot, between the stores and the copy. The
+    // stores do not describe what the copy moves.
+    let src = r#"
+func @atomic(i64, i64, i64) local {
+  ss0 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  store v1, v3
+  store v1, v3+8
+  store v1, v3+16
+  store v1, v3+24
+  v5 = stack_addr ss0+8
+  v6 = atomic_rmw.i64 add seqcst v5, v2
+  v4 = iconst.i64 32
+  memcpy v0, v3, v4
+  return
+}
+func @run(i64, i64) -> i64 export {
+  ss0 = slot 32 align 8
+block0(v1: i64, v2: i64):
+  v3 = stack_addr ss0
+  call @atomic(v3, v1, v2)
+  v6 = load.i64 v3+8
+  v7 = load.i64 v3+24
+  v8 = iconst.i64 1000
+  v9 = imul v6, v8
+  v10 = iadd v9, v7
+  return v10
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    assert_eq!(count(&text(&m, "atomic"), "memcpy v0, v3"), 1);
+    check_runs(src, &m, &[("run", vec![Val::i64(9), Val::i64(3)])]);
+}

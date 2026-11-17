@@ -201,7 +201,13 @@ fn build_in_place(f: &mut Function) -> bool {
                         }
                     }
                 }
-                _ => {}
+                InstData::StackAddr { .. } | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } => {}
+                // An atomic access reads or writes the slot where it is.
+                _ => f.for_each_arg(i, |v| {
+                    if let Some(s) = slot_of(f, v) {
+                        bad.insert(s.index());
+                    }
+                }),
             }
         }
     }
