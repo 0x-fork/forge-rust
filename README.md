@@ -604,9 +604,9 @@ version every other update), gives counts that repeat to 0.1% (0.3% for
 
 | driver scenario | best | before | now | now / best |
 |---|---:|---:|---:|---:|
-| sync path (`syncx`) | 79.96 G | 88.49 G | 86.42 G | 1.081× (was 1.107×) |
-| open a 5,000-block page (its setup included) | 4.56 G | 5.12 G | 4.86 G | 1.066× (was 1.122×) |
-| designs (open, 1,000 remote updates, local edits) | 55.06 G | 58.09 G | 58.05 G | 1.054× |
+| sync path (`syncx`) | 79.84 G | 88.56 G | 85.88 G | 1.076× (was 1.109×) |
+| open a 5,000-block page (its setup included) | 4.56 G | 5.11 G | 4.85 G | 1.062× (was 1.120×) |
+| designs (open, 1,000 remote updates, local edits) | 54.97 G | 58.04 G | 58.01 G | 1.055× |
 
 Without the snapshot at an earlier version the sync path was at 1.037×;
 that export alone (a checkout of loro's state: 35 G with cargo's best)
@@ -618,29 +618,31 @@ loro:
 | a call resolved late (the key comparison behind hashbrown's `&mut dyn FnMut(usize) -> bool`) takes a callee up to 60 instead of 30 when it is in a loop of the caller: the comparison of an enum of two indices costs 36, of loro's `ContainerID` 54, and 103 probe loops called it once per candidate bucket (cargo's best: none; 12 are left). `__text` +0.01% | −0.2% | |
 | in a whole program, a library's body takes the small callees of other crates: a plain function of another crate (not generic, not `#[inline]`) was a declaration when its caller's crate was compiled, so nobody had judged the call. Up to a cost of 8, or the fast side of a larger one: its partial plan, or the check in front of a panic, whose cold side calls the function itself and does not come back. generic_btree's `ArenaIndex::unwrap_leaf` and `unwrap_internal` (a tag test and a panic: 14) were called from 1,100 places of loro's B-trees, 4% of the page scenario's time. `__text` +0.69% on the bench (the code after the check is specialized for the tag), +64 bytes on synbench, none on realworld; at a cost of 20 synbench grows by 4% | −0.7% | −4.0% |
 | `bump`: what follows a pointer's increment in a loop reads through the new pointer (`load p+60` after `n = p + 64` is `load n-4`; a use of the address itself is `n - 64`, sunk to where it is needed; a counter the loop leaves with is recomputed on that exit edge). `slice::Iter::next` advances first and hands out the old element: both pointers were live, in two registers, with a `mov` on every back edge. The loop of `replay_container_ops_from_empty` that skips the operations of other containers (15% of the sync path's time) goes from 12 to 10 instructions per operation (cargo's best: 11), a B-tree's search of a node from 16 to 14 per key. `__text` −0.04% | −1.6% | −1.0% |
+| aarch64: the increment and the first access after it, when that one is at minus the step, are one post-index access (`add x1, x1, #16; ldur x9, [x1, #-16]` is `ldr x9, [x1], #16`, or `ldp` for two 64-bit fields), as the other order already was. 895 more of them in the bench, a B-tree's search at 13 per key. `__text` −0.03% | −0.5% | −0.8% |
 
-The bench itself: 454 G instructions (the median of five runs; 459 G
-before, 423.5 G for cargo's best), `__text` 11,622,768 → 11,698,736
-(+0.65%). Minimum of 14 interleaved rounds in two runs, under a load of
-5 to 55 (one run alone ranks the page and the sync scenarios either
-way, by 3 to 10%):
+The bench itself: 452 G instructions (the median of four interleaved
+runs: 449-465 G; 458 G before, 424 G for cargo's best), `__text`
+11,622,768 → 11,695,152 (+0.62%). Its times do not resolve differences
+of this size on a loaded machine. Minimum of 7 interleaved rounds under
+a load of 17 to 30 (two earlier runs of the same kind ranked the page
+and the sync scenarios either way, by 3 to 10%):
 
 | scenario | cargo best | before | now |
 |---|---:|---:|---:|
-| open a 5,000-block page | 22.28 ms | 23.23 | 22.34 |
-| typing in a 10,000-char block (per key) | 3.38 µs | 3.38 | 3.33 |
-| sync 1,000 updates between two devices | 6 333 ms | 6 846 | 6 454 |
-| compaction of 1,000 updates | 25.33 ms | 26.22 | 25.53 |
-| open a 10,000-node design | 56.77 ms | 58.22 | 57.53 |
-| import 1,000 remote updates into a design | 317.6 ms | 321.7 | 324.5 |
-| local edit of one design node (per op) | 13.50 µs | 14.96 | 14.58 |
+| open a 5,000-block page | 22.93 ms | 22.50 | 22.53 |
+| typing in a 10,000-char block (per key) | 3.33 µs | 3.38 | 3.50 |
+| sync 1,000 updates between two devices | 6 367 ms | 6 805 | 6 745 |
+| compaction of 1,000 updates | 25.15 ms | 26.19 | 26.17 |
+| open a 10,000-node design | 56.84 ms | 60.47 | 59.52 |
+| import 1,000 remote updates into a design | 314.3 ms | 328.2 | 326.7 |
+| local edit of one design node (per op) | 13.29 µs | 15.17 | 14.75 |
 
 synbench and realworld (`forge build --release`): `__text` 786,864 →
-786,864 and 923,568 → 922,288; instructions −0.1% and ±0.1%, cycles
+786,800 and 923,568 → 921,904; instructions −0.2% and −0.1%, cycles
 within the noise of an interleaved run (2.80-2.82 G and 31.2-31.4 M
 either way); compile time (instructions retired by every rustc of the
-build, twice each): 37.20-37.26 G → 37.31-37.34 G and 91.11-91.22 G →
-91.23-91.31 G.
+build, twice each, before the last change): 37.20-37.26 G →
+37.31-37.34 G and 91.11-91.22 G → 91.23-91.31 G.
 
 What is left is spread out. A dynamic mix estimated from the profiles
 (samples per basic block, before these changes) had Forge execute half
