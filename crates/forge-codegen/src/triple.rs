@@ -22,6 +22,7 @@ pub enum ApplePlatform {
     MacOS,
     IOS,
     IOSSimulator,
+    MacCatalyst,
     TvOS,
     TvOSSimulator,
     VisionOS,
@@ -34,6 +35,7 @@ impl ApplePlatform {
     fn parse(os: &str, environment: &[&str], arch: Arch) -> Option<Self> {
         let simulator = match environment {
             [] => arch == Arch::X86_64 && matches!(os, "ios" | "tvos" | "watchos"),
+            ["macabi"] if os == "ios" && arch == Arch::Aarch64 => return Some(Self::MacCatalyst),
             ["sim" | "simulator"] => true,
             _ => return None,
         };
@@ -54,7 +56,7 @@ impl ApplePlatform {
             Self::MacOS => (11, 0, 0),
             Self::IOS | Self::TvOS => (10, 0, 0),
             Self::IOSSimulator | Self::TvOSSimulator if arch == Arch::X86_64 => (10, 0, 0),
-            Self::IOSSimulator | Self::TvOSSimulator => (14, 0, 0),
+            Self::IOSSimulator | Self::TvOSSimulator | Self::MacCatalyst => (14, 0, 0),
             Self::WatchOS => (26, 0, 0),
             Self::WatchOSSimulator if arch == Arch::X86_64 => (5, 0, 0),
             Self::WatchOSSimulator => (7, 0, 0),
@@ -164,6 +166,18 @@ impl fmt::Display for Triple {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mac_catalyst() {
+        let raw = Triple::parse("aarch64-apple-ios-macabi").unwrap();
+        assert_eq!(raw.apple_platform, Some(ApplePlatform::MacCatalyst));
+        let versioned = Triple::parse("arm64-apple-ios17.2.1-macabi").unwrap();
+        assert_eq!(versioned.apple_platform, raw.apple_platform);
+        assert_eq!(versioned.os_version, Some((17, 2, 1)));
+        for target in ["x86_64-apple-ios-macabi", "arm64-apple-tvos-macabi", "arm64-apple-ios-sim-macabi"] {
+            assert!(Triple::parse(target).is_err(), "{target}");
+        }
+    }
+
     #[test]
     fn parse() {
         let t = Triple::parse("aarch64-apple-darwin").unwrap();

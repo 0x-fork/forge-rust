@@ -56,7 +56,7 @@ impl Aarch64Isa {
             // Apple Silicon Macs (including simulators) and Vision Pro have LSE.
             Err(_) => matches!(
                 triple.apple_platform,
-                Some(MacOS | IOSSimulator | TvOSSimulator | WatchOSSimulator | VisionOS | VisionOSSimulator)
+                Some(MacOS | MacCatalyst | IOSSimulator | TvOSSimulator | WatchOSSimulator | VisionOS | VisionOSSimulator)
             ),
         };
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");

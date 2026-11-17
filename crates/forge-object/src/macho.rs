@@ -47,6 +47,7 @@ pub(crate) fn write(
     let platform = triple.apple_platform.ok_or_else(|| ObjectError(format!("missing Mach-O platform for {triple}")))?;
     bv.platform = match platform {
         ApplePlatform::MacOS => macho::PLATFORM_MACOS,
+        ApplePlatform::MacCatalyst => macho::PLATFORM_MACCATALYST,
         ApplePlatform::IOS => macho::PLATFORM_IOS,
         ApplePlatform::IOSSimulator => macho::PLATFORM_IOSSIMULATOR,
         ApplePlatform::TvOS => macho::PLATFORM_TVOS,

@@ -5,7 +5,7 @@ A compiler backend for Rust, written in Rust, that replaces LLVM inside
 small: ~42k lines for the IR, optimizer, AArch64 code generator, Mach-O
 writer and the rustc plugin. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Forge targets Apple Arm64 (macOS, iOS, tvOS, visionOS and watchOS),
+Forge targets Apple Arm64 (macOS, Mac Catalyst, iOS, tvOS, visionOS and watchOS),
 Android Arm64, and Linux on Arm64 and x86-64. The IR, optimizer, register allocator
 and rustc frontend are target-independent; a new target is a new
 `forge-<isa>` crate implementing `TargetIsa` (+ an object format in
@@ -60,6 +60,11 @@ IPHONEOS_DEPLOYMENT_TARGET=17.2 forge build --release --target aarch64-apple-ios
 | `aarch64-apple-visionos` | `aarch64-apple-visionos-sim` | `XROS_DEPLOYMENT_TARGET` |
 | `aarch64-apple-watchos` | `aarch64-apple-watchos-sim` | `WATCHOS_DEPLOYMENT_TARGET` |
 
+For Mac Catalyst, install `aarch64-apple-ios-macabi` with rustup and pass
+`--target aarch64-apple-ios-macabi` to `forge build`. It links against
+the Catalyst libraries in Xcode's macOS SDK. Set `IPHONEOS_DEPLOYMENT_TARGET`
+to select the minimum Catalyst version (default 14.0 on Arm64).
+
 Cargo writes binaries to `target/<triple>/release/`. Device and simulator
 objects use distinct Mach-O platforms. Both use the Apple Arm64 calling
 convention. The watchOS device target uses 64-bit pointers and requires
@@ -69,7 +74,7 @@ watchOS 26 or later. Forge does not implement the `arm64_32` or `arm64e` ABI.
 `CARGO_BUILD_TARGET`. During cross-compilation, the host's build scripts and
 their dependencies use LLVM.
 
-With all eight targets installed, `tests/apple-arm64/check.sh` checks the
+With all nine targets installed, `tests/apple-arm64/check.sh` checks the
 object headers, atomics and C linkage against each SDK. It takes the release
 plugin and CLI from `FORGE_BIN_DIR` (default `target/release`). The check
 only compiles and links.

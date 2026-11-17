@@ -54,7 +54,7 @@ pub const HOST_TARGET: &str = "aarch64-apple-darwin";
 pub const FORGE_TARGETS: &[&str] = &[
     HOST_TARGET, "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
     "aarch64-linux-android",
-    "aarch64-apple-ios", "aarch64-apple-ios-sim",
+    "aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-ios-macabi",
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
     "aarch64-apple-visionos", "aarch64-apple-visionos-sim",

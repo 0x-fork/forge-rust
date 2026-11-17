@@ -25,7 +25,19 @@ version = "0.1.0"
 edition = "2024"
 TOML
 echo 'fn main() { println!("cargo::rerun-if-changed=build.rs"); }' > "$out/app/build.rs"
-echo 'fn main() { println!("{}", std::env::consts::OS); }' > "$out/app/src/main.rs"
+cat > "$out/app/src/main.rs" <<'RS'
+#[cfg(target_abi = "macabi")]
+#[link(name = "UIKit", kind = "framework")]
+unsafe extern "C" {
+    static UIContentSizeCategoryLarge: *const core::ffi::c_void;
+}
+
+fn main() {
+    #[cfg(target_abi = "macabi")]
+    assert!(!unsafe { UIContentSizeCategoryLarge }.is_null());
+    println!("{}", std::env::consts::OS);
+}
+RS
 "$bin/forge" gen "$out/sample.fir" 1
 while read -r name llvm sdk deployment version floor platform atomic; do
     target=aarch64-apple-$name
@@ -41,18 +53,28 @@ while read -r name llvm sdk deployment version floor platform atomic; do
     grep -wq "$atomic" disassembly
     xcrun --sdk "$sdk" clang -target "arm64-apple-$llvm" -Wl,-fatal_warnings \
         "$src/main.c" ./*.rcgu.o ./*.asm.o -o abi-smoke
-    check_version abi-smoke "$version" "$(xcrun --sdk "$sdk" --show-sdk-version)"
+    if [[ $platform == MACCATALYST ]]; then
+        sdk_version=$(xcodebuild -version -sdk macosx iOSSupportVersion)
+    else
+        sdk_version=$(xcrun --sdk "$sdk" --show-sdk-version)
+    fi
+    check_version abi-smoke "$version" "$sdk_version"
     xcrun otool -L abi-smoke | grep -Fq '/usr/lib/libSystem.B.dylib'
     # A panic in the host build script would expose accidental Forge routing.
     env "$deployment=$version" FORGE_TIME=1 FORGE_TEST_PANIC=build_script_build \
         "$bin/forge" build --release --target "$target" --manifest-path "$out/app/Cargo.toml" >cargo.log 2>&1 || { cat cargo.log; exit 1; }
     grep -Eq 'cgu apple_probe.*MIR->IR' cargo.log
     if grep -Eq 'Forge backend panicked|using LLVM for' cargo.log; then cat cargo.log; exit 1; fi
-    check_version "$CARGO_TARGET_DIR/$target/release/apple_probe" "$version" "$(xcrun --sdk "$sdk" --show-sdk-version)"
+    app="$CARGO_TARGET_DIR/$target/release/apple_probe"
+    check_version "$app" "$version" "$sdk_version"
+    if [[ $platform == MACCATALYST ]]; then
+        xcrun otool -L "$app" | grep -Fq '/System/iOSSupport/System/Library/Frameworks/UIKit.framework/'
+    fi
     echo "$target passed ($platform $version)"
 done <<'TARGETS'
 ios ios17.2 iphoneos IPHONEOS_DEPLOYMENT_TARGET 17.2 10.0 IOS ldxr
 ios-sim ios17.2-simulator iphonesimulator IPHONEOS_DEPLOYMENT_TARGET 17.2 14.0 IOSSIMULATOR ldadd
+ios-macabi ios17.2-macabi macosx IPHONEOS_DEPLOYMENT_TARGET 17.2 14.0 MACCATALYST ldadd
 tvos tvos17.2 appletvos TVOS_DEPLOYMENT_TARGET 17.2 10.0 TVOS ldxr
 tvos-sim tvos17.2-simulator appletvsimulator TVOS_DEPLOYMENT_TARGET 17.2 14.0 TVOSSIMULATOR ldadd
 visionos xros2.2 xros XROS_DEPLOYMENT_TARGET 2.2 1.0 VISIONOS ldadd
