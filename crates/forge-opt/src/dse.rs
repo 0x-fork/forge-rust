@@ -18,13 +18,72 @@ use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let merged = merge_half_stores(f);
+    let mut written_slots = BitSet::new(f.slots.len());
+    if !f.layout.iter().any(|&b| may_need_full_dse(f, b, &mut written_slots)) {
+        if written_slots.is_empty() {
+            return merged;
+        }
+        // Only writes to globally unread, non-escaping slots could be dead.
+        let (escaped, slot_of) = AliasInfo::slots(f);
+        if written_slots.iter().all(|s| escaped.contains(s)) {
+            return merged;
+        }
+        let read = read_slots(f, &slot_of);
+        if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
+            return merged;
+        }
+    }
     dse(f, cx, !merged) | merged
+}
+
+fn memop_size(f: &Function, len: Value) -> u64 {
+    iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64)
+}
+
+/// A possible overwrite or a slot write at an exit needs the full scan.
+/// Otherwise record the slots whose writes still need a global read check.
+fn may_need_full_dse(f: &Function, block: Block, written_slots: &mut BitSet) -> bool {
+    // Ignoring intervening reads and unwind edges only adds possible overwrites.
+    let mut later: SmallVec<[Loc; 8]> = SmallVec::new();
+    let insts = f.block_insts(block);
+    let exits = matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
+    for &i in insts.iter().rev() {
+        let l = match *f.inst(i) {
+            InstData::Store { flags, addr, value, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64)
+            }
+            InstData::MemOp { args: [dst, _, len], .. } => {
+                loc(f, dst, 0, memop_size(f, len))
+            }
+            _ => continue,
+        };
+        if let Base::Slot(slot) = l.base {
+            if exits {
+                return true;
+            }
+            written_slots.insert(slot.index());
+        }
+        if later.iter().any(|k| k.covers(&l)) {
+            return true;
+        }
+        if l.size != u64::MAX && l.base != Base::Unknown {
+            // Bound this preliminary search. The full scan accounts for reads.
+            if later.len() == later.inline_size() {
+                return true;
+            }
+            later.push(l);
+        }
+    }
+    false
 }
 
 /// `store lane0(v), p; store lane1(v), p+8` (64-bit lanes) is `store v, p`:
 /// a 16-byte copy out of a vector's stack slot, once its loads were
 /// forwarded. Nothing between the two stores may touch memory.
 fn merge_half_stores(f: &mut Function) -> bool {
+    if !f.insts.iter().any(|i| matches!(i, InstData::ExtractLane { lane: 0, shape, .. } if shape.lane_bits() == 64)) {
+        return false;
+    }
     let half = |f: &Function, v: Value| match f.value_inst_data(f.resolve(v)) {
         Some(&InstData::ExtractLane { shape, lane, arg }) if shape.lane_bits() == 64 => Some((f.resolve(arg), lane)),
         _ => None,
@@ -76,9 +135,6 @@ fn merge_half_stores(f: &mut Function) -> bool {
 
 /// `untouched`: the pass has not changed the function so far.
 fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
-    if f.layout.is_empty() || !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Store { .. } | InstData::MemOp { .. })) {
-        return false;
-    }
     let ana = crate::util::analyses_rpo(f);
     let alias = AliasInfo::shared(f, ana.rpo(), cx, untouched);
     drop(ana);
@@ -93,25 +149,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
         Base::Slot(s) if alias.is_private(l.base) => Some(s),
         _ => None,
     };
-    // Slots that are read somewhere (derived-address tracking has no depth limit).
-    let mut read = BitSet::new(nslots);
-    let slot_of = |v: Value| {
-        let s = alias.slot_of.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
-        s.is_valid().then_some(s)
-    };
-    for (_, i) in f.layout_insts() {
-        let a = match *f.inst(i) {
-            InstData::Load { addr, .. }
-            | InstData::AtomicLoad { addr, .. }
-            | InstData::AtomicRmw { addr, .. }
-            | InstData::AtomicCas { addr, .. } => Some(addr),
-            InstData::MemOp { kind, args: [_, src, _] } if kind != MemOpKind::Set => Some(src),
-            _ => None,
-        };
-        if let Some(s) = a.and_then(slot_of) {
-            read.insert(s.index());
-        }
-    }
+    let read = read_slots(f, &alias.slot_of);
     let mut changed = false;
     let mut killed: SmallVec<[Loc; 16]> = SmallVec::new();
     let mut read_after = BitSet::new(nslots);
@@ -150,7 +188,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                 }
                 InstData::MemOp { kind, args: [dst, src, len] } => {
                     // Backward scan: the write (dst) happens after the read (src).
-                    let size = iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64);
+                    let size = memop_size(f, len);
                     let ld = loc(f, dst, 0, size);
                     let never_read = local_slot(&ld).is_some_and(|s| !read.contains(s.index()));
                     let dead_at_exit = exit_dead && private_slot(&ld).is_some_and(|s| !read_after.contains(s.index()));
@@ -204,6 +242,32 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
         }
     }
     changed
+}
+
+/// Slots read anywhere, including through deeply derived addresses.
+fn read_slots(f: &Function, slots: &[StackSlot]) -> BitSet {
+    let mut read = BitSet::new(f.slots.len());
+    if f.slots.is_empty() {
+        return read;
+    }
+    let slot_of = |v: Value| {
+        let s = slots.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
+        s.is_valid().then_some(s)
+    };
+    for (_, i) in f.layout_insts() {
+        let a = match *f.inst(i) {
+            InstData::Load { addr, .. }
+            | InstData::AtomicLoad { addr, .. }
+            | InstData::AtomicRmw { addr, .. }
+            | InstData::AtomicCas { addr, .. } => Some(addr),
+            InstData::MemOp { kind, args: [_, src, _] } if kind != MemOpKind::Set => Some(src),
+            _ => None,
+        };
+        if let Some(s) = a.and_then(slot_of) {
+            read.insert(s.index());
+        }
+    }
+    read
 }
 
 fn mark_read(l: &Loc, read_after: &mut BitSet, nslots: usize) {
