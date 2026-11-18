@@ -19,7 +19,7 @@ use rustc_middle::ty::layout::{
     TyAndLayout,
 };
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable};
-use rustc_span::{Span, Spanned};
+use rustc_span::{BytePos, Span, Spanned};
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
 
@@ -44,6 +44,8 @@ pub(crate) struct ModuleCx<'tcx> {
     pub done: FxHashSet<TodoItem>,
     pub ssa: SsaState,
     pub dump_ir: Option<String>,
+    /// Source file start in rustc's source map to file index in this CGU's line table.
+    debug_files: FxHashMap<BytePos, u32>,
     /// Panics unwind (`-Cpanic=unwind`): calls get unwind edges to the MIR
     /// cleanup blocks. With `panic=abort` no call unwinds and cleanup
     /// blocks are dead.
@@ -96,6 +98,7 @@ impl<'tcx> ModuleCx<'tcx> {
             done: FxHashSet::default(),
             ssa: SsaState::default(),
             dump_ir,
+            debug_files: FxHashMap::default(),
         }
     }
 
@@ -584,17 +587,21 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32)
     if span.is_dummy() {
         return None;
     }
-    let loc = mcx.tcx.sess.source_map().lookup_char_pos(span.lo());
     let dbg = mcx.module.decls.debug.as_mut()?;
-    let name = loc.file.name.prefer_local_unconditionally().to_string();
-    let file = match dbg.files.iter().rposition(|f| *f == name) {
-        Some(i) => i,
-        None => {
+    // Forge records lines only. Computing the display column also scans the source text.
+    let (source, line) = match mcx.tcx.sess.source_map().lookup_line(span.lo()) {
+        Ok(loc) => (loc.sf, loc.line + 1),
+        Err(empty_file) => (empty_file, 0),
+    };
+    let file = mcx.debug_files.entry(source.start_pos).or_insert_with(|| {
+        let name = source.name.prefer_local_unconditionally().to_string();
+        // Different source files can have the same displayed name.
+        dbg.files.iter().rposition(|f| *f == name).unwrap_or_else(|| {
             dbg.files.push(name);
             dbg.files.len() - 1
-        }
-    };
-    Some((file as u32, loc.line as u32))
+        }) as u32
+    });
+    Some((*file, line as u32))
 }
 
 /// Gives the instructions created since the last call the location that
