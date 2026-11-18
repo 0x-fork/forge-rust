@@ -26,6 +26,10 @@ use crate::fold;
 use crate::util::*;
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+    // Every rewrite needs a distinct source and destination block.
+    if f.layout.len() < 2 {
+        return false;
+    }
     let a = branch_tail_dup(f);
     let b = eq_thread(f);
     let c = merge_range_checks(f) | bit_tests(f);
@@ -346,13 +350,15 @@ pub fn fact_thread(f: &mut Function) -> bool {
 pub fn sink_param_truncs(f: &mut Function) -> bool {
     let entry = f.entry_block();
     let mut changed = false;
+    let mut incoming = None;
     let mut uses: Option<Vec<u32>> = None;
-    for b in f.layout.clone() {
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
         if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
             continue;
         }
-        let insts = f.block_insts(b).to_vec();
-        for &i in &insts {
+        for pos in 0..f.block_insts(b).len() {
+            let i = f.block_insts(b)[pos];
             let InstData::Unary { op: UnaryOp::Trunc, ty, arg } = *f.inst(i) else { continue };
             let p = f.resolve(arg);
             let ValueDef::Param(pb, pi) = f.values[p.index()].def else { continue };
@@ -362,8 +368,8 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
             if uses.get_or_insert_with(|| use_counts(f))[p.index()] != 1 {
                 continue;
             }
-            let inc = incoming_edges(f);
-            let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&inc[b.index()]);
+            // These rewrites change edge arguments but preserve terminators and targets.
+            let edges = &incoming.get_or_insert_with(|| incoming_edges(f))[b.index()];
             let folds = |f: &Function, a: Value| {
                 iconst_of(f, a).is_some()
                     || matches!(
@@ -380,27 +386,21 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
             }
             let np = f.append_block_param(b, ty);
             let home = inst_blocks(f);
-            for &(t, e) in &edges {
+            for &(t, e) in edges {
                 let a = arg_of(f, t, e);
-                let pblk = home[t.index()] as usize;
+                let pblk = home[t.index()];
                 let (ti, tv) = make1(f, InstData::Unary { op: UnaryOp::Trunc, ty, arg: a }, ty);
                 // An unwind edge needs its argument before the invoking
                 // call; a normal edge may compute it after the call.
                 let pos = if e == 1 && matches!(f.inst(t), InstData::Invoke { .. }) {
-                    f.end_insert_pos(Block::new(pblk))
+                    f.end_insert_pos(pblk)
                 } else {
-                    f.blocks[pblk].insts.len() - 1
+                    f.blocks[pblk.index()].insts.len() - 1
                 };
-                f.blocks[pblk].insts.insert(pos, ti);
+                f.blocks[pblk.index()].insts.insert(pos, ti);
                 append_edge_args(f, t, e as usize, &[tv]);
             }
-            let r = f.first_result(i);
-            f.replace_uses(r, np);
-            f.blocks[b.index()].insts.retain(|&x| x != i);
-            let inc = incoming_edges(f);
-            let n = f.block_params(b).len();
-            let keep: Vec<bool> = (0..n).map(|j| j != pi as usize).collect();
-            remove_block_params(f, b, &keep, &inc[b.index()]);
+            replace_param_use(f, b, pi, i, np, edges);
             changed = true;
             uses = None;
             break;
@@ -421,15 +421,17 @@ pub fn sink_param_truncs(f: &mut Function) -> bool {
 pub fn sink_ord_compares(f: &mut Function) -> bool {
     let entry = f.entry_block();
     let mut changed = false;
+    let mut incoming = None;
     // Of the function as it was on entry: the first compare of a param
     // with a constant asks, and nothing is rewritten before one passed.
     let mut uses = None;
-    for b in f.layout.clone() {
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
         if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
             continue;
         }
-        let insts = f.block_insts(b).to_vec();
-        for &i in &insts {
+        for pos in 0..f.block_insts(b).len() {
+            let i = f.block_insts(b)[pos];
             let InstData::Icmp { cc, args: [x, y] } = *f.inst(i) else { continue };
             let (x, y) = (f.resolve(x), f.resolve(y));
             let (p, cc, k) = match (iconst_of(f, x), iconst_of(f, y)) {
@@ -441,8 +443,8 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
             if pb != b || uses.get_or_insert_with(|| use_counts(f))[p.index()] != 1 {
                 continue;
             }
-            let inc = incoming_edges(f);
-            let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&inc[b.index()]);
+            // These rewrites change edge arguments but preserve terminators and targets.
+            let edges = &incoming.get_or_insert_with(|| incoming_edges(f))[b.index()];
             if edges.is_empty() {
                 continue;
             }
@@ -455,7 +457,7 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
             }
             let np = f.append_block_param(b, Type::I8);
             let kty = f.value_type(p);
-            for &(t, e) in &edges {
+            for &(t, e) in edges {
                 let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi as usize]);
                 // On an unwind edge the compare must precede the call,
                 // not just the predecessor's terminator.
@@ -471,14 +473,7 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
                 f.blocks[pblk.index()].insts.insert(pos + 1, ci);
                 append_edge_args(f, t, e as usize, &[cv]);
             }
-            let r = f.first_result(i);
-            f.replace_uses(r, np);
-            f.blocks[b.index()].insts.retain(|&x| x != i);
-            // Drop the old param.
-            let inc = incoming_edges(f);
-            let n = f.block_params(b).len();
-            let keep: Vec<bool> = (0..n).map(|j| j != pi as usize).collect();
-            remove_block_params(f, b, &keep, &inc[b.index()]);
+            replace_param_use(f, b, pi, i, np, edges);
             changed = true;
             break;
         }
@@ -489,6 +484,15 @@ pub fn sink_ord_compares(f: &mut Function) -> bool {
     changed
 }
 
+/// The result of the sunk instruction now arrives as the new parameter.
+fn replace_param_use(f: &mut Function, b: Block, pi: u16, i: Inst, np: Value, edges: &[(Inst, u32)]) {
+    f.replace_uses(f.first_result(i), np);
+    f.blocks[b.index()].insts.retain(|&x| x != i);
+    let mut keep = vec![true; f.block_params(b).len()];
+    keep[pi as usize] = false;
+    remove_block_params(f, b, &keep, edges);
+}
+
 /// `icmp cc p, k` on a block param `p` whose every incoming argument decides
 /// the compare the same way (by its constant value or its range) becomes
 /// that constant: `p` is a decoded `char` or the `None` niche, and every edge
@@ -497,7 +501,8 @@ pub fn fold_param_compares(f: &mut Function) -> bool {
     let entry = f.entry_block();
     let mut incoming: Option<IncomingEdges> = None;
     let mut changed = false;
-    for b in f.layout.clone() {
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
         if Some(b) == entry || f.blocks[b.index()].params.is_empty() {
             continue;
         }
@@ -600,49 +605,16 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
         }
     };
     let mut changed = false;
-    // A candidate is a test of `x` that leads straight to another test of
-    // `x`: look for one (the conditions of the loop below that need no
-    // analysis) before paying for the CFG and the use scan.
-    let candidate = f.layout.iter().any(|&a| {
-        let Some(ta) = f.terminator(a) else { return false };
-        let InstData::Brif { cond: ca, then_dest: at, else_dest: ae } = *f.inst(ta) else { return false };
-        let Some((x, _, _)) = test(f, ca) else { return false };
-        let ty = f.value_type(x);
-        if !ty.is_int() || ty.bits() > 64 {
-            return false;
-        }
-        [at, ae].iter().any(|to_b| {
-            let b = to_b.block;
-            if b == a || !to_b.args.is_empty() || !f.block_params(b).is_empty() {
-                return false;
-            }
-            let Some(&tb) = f.block_insts(b).last() else { return false };
-            let InstData::Brif { cond: cb, .. } = *f.inst(tb) else { return false };
-            test(f, cb).is_some_and(|(xb, _, _)| xb == x)
-        })
-    });
-    if !candidate {
-        return false;
-    }
-    let ana = crate::util::analyses(f);
-    let cfg = &ana.cfg;
+    // Both analyses describe the original graph. Initialize each at its first
+    // qualifying pair, before the first edit, and reuse it for the round.
+    let mut ana = None;
     let mut dead: Vec<Block> = Vec::new();
     // Replaced conditions, with the block that tested them.
     let mut stale: Vec<(Block, Value)> = Vec::new();
     // Values used outside the block that defines them.
-    let mut used_outside = BitSet::new(f.values.len());
-    let home = inst_blocks(f);
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                if f.value_inst(v).is_some_and(|d| home[d.index()] != b.0) {
-                    used_outside.insert(v.index());
-                }
-            });
-        }
-    }
-    for &a in &f.layout.clone() {
+    let mut outside = None;
+    for bi in 0..f.layout.len() {
+        let a = f.layout[bi];
         if dead.contains(&a) {
             continue;
         }
@@ -655,7 +627,7 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
         }
         for (to_b, fail_a, b_on_true) in [(at, ae, true), (ae, at, false)] {
             let b = to_b.block;
-            if b == a || !to_b.args.is_empty() || cfg.preds(b) != [a] || dead.contains(&b) || !f.block_params(b).is_empty() {
+            if b == a || !to_b.args.is_empty() || dead.contains(&b) || !f.block_params(b).is_empty() {
                 continue;
             }
             let ins = f.block_insts(b);
@@ -665,12 +637,14 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
             if xb != x {
                 continue;
             }
-            let local: SmallVec<[Value; 4]> = ins.iter().flat_map(|&i| f.inst_results(i)).collect();
-            let pure = ins.iter().all(|&i| i == tb || matches!(f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. }));
-            let escapes = local.iter().any(|v| used_outside.contains(v.index()));
-            if !pure || escapes {
+            let cfg = &ana.get_or_insert_with(|| crate::util::analyses(f)).cfg;
+            if cfg.preds(b) != [a] {
                 continue;
             }
+            if !ins.iter().all(|&i| i == tb || matches!(f.inst(i), InstData::Iconst { .. } | InstData::Icmp { .. })) {
+                continue;
+            }
+            let local: SmallVec<[Value; 4]> = ins.iter().flat_map(|&i| f.inst_results(i)).collect();
             for (ok, fail_b, ok_on_true) in [(bt, be, true), (be, bt, false)] {
                 let same_fail = fail_b.block == fail_a.block && f.list(fail_b.args) == f.list(fail_a.args);
                 if !same_fail || f.list(ok.args).iter().any(|v| local.contains(&f.resolve(*v))) {
@@ -693,6 +667,10 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
                 let hi_v = if key(ha) <= key(hb) { ha } else { hb };
                 let _ = hi;
                 if key(lo) > key(hi_v) {
+                    continue;
+                }
+                let used = outside.get_or_insert_with(|| used_outside(f).set);
+                if local.iter().any(|v| used.contains(v.index())) {
                     continue;
                 }
                 let span = mask(ty, hi_v.wrapping_sub(lo));
@@ -785,8 +763,7 @@ fn small_set(f: &Function, cond: Value) -> Option<(Value, u128, u128)> {
 /// (`char::is_whitespace`'s ASCII part). Values above the largest member
 /// leave after one compare.
 pub fn bit_tests(f: &mut Function) -> bool {
-    let ana = crate::util::analyses(f);
-    let cfg = &ana.cfg;
+    let mut ana = None;
     // Of the function as it was on entry: the first chain link asks, and
     // nothing is rewritten before a chain has a link.
     let mut uo: Option<UsedOutside> = None;
@@ -804,7 +781,7 @@ pub fn bit_tests(f: &mut Function) -> bool {
         let mut cur = a;
         loop {
             let b = miss.block;
-            if b == a || chain.contains(&b) || !miss.args.is_empty() || cfg.preds(b) != [cur] || !f.block_params(b).is_empty() {
+            if b == a || chain.contains(&b) || !miss.args.is_empty() || !f.block_params(b).is_empty() {
                 break;
             }
             let ins = f.block_insts(b);
@@ -812,6 +789,9 @@ pub fn bit_tests(f: &mut Function) -> bool {
             let InstData::Brif { cond: cb, then_dest: bh, else_dest: bm } = *f.inst(tb) else { break };
             let Some((xb, lb, hb)) = small_set(f, cb) else { break };
             if xb != x || bh.block != hit.block || f.list(bh.args) != f.list(hit.args) {
+                break;
+            }
+            if ana.get_or_insert_with(|| crate::util::analyses(f)).cfg.preds(b) != [cur] {
                 break;
             }
             let used_outside = &uo.get_or_insert_with(|| used_outside(f)).set;
@@ -835,7 +815,7 @@ pub fn bit_tests(f: &mut Function) -> bool {
         // The final miss edge must not use values of the dropped blocks.
         let missv: SmallVec<[Value; 4]> = f.list(miss.args).iter().map(|&v| f.resolve(v)).collect();
         let home = &uo.as_ref().expect("a chain link asked").home;
-        if missv.iter().any(|&v| f.value_inst(v).is_some_and(|d| chain.iter().any(|c| home[d.index()] == c.0))) {
+        if missv.iter().any(|&v| f.value_inst(v).is_some_and(|d| chain.contains(&home[d.index()]))) {
             continue;
         }
         let ty = f.value_type(x);
@@ -883,35 +863,10 @@ pub fn bit_tests(f: &mut Function) -> bool {
     changed
 }
 
-/// Threading on known equalities.
-///
-/// ```text
-/// t1: (len == 2 known)  ... jump b      t1: ... jump t        (2 == 2)
-/// t3: (len == 5 known)  ... jump b  =>  t3: ... jump e        (5 != 2)
-/// b:  c = icmp eq len, 2 ; brif c, t, e
-/// ```
-/// `match s.as_str() { "as" | "fn" | "abstract" | .. }` tests the length
-/// before each arm; after an arm's content compare fails, the length is
-/// known, so the next length test is decided on that edge. A block `b`
-/// qualifies when it holds only `icmp eq/ne x, K` (and constants) feeding
-/// its `brif`, has no params, and its targets' arguments are not defined in
-/// `b`; a predecessor knows `x == C` when a dominator of it is the
-/// single-predecessor target of the `== C` edge of a `brif` or `switch`.
-/// The block of every placed instruction (`u32::MAX` if none).
-fn inst_blocks(f: &Function) -> Vec<u32> {
-    let mut home = vec![u32::MAX; f.insts.len()];
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
-            home[i.index()] = b.0;
-        }
-    }
-    home
-}
-
 /// [`inst_blocks`], and the values used outside the block that defines
 /// them. Walks every operand: computed when a candidate first asks.
 struct UsedOutside {
-    home: Vec<u32>,
+    home: Vec<Block>,
     set: BitSet,
 }
 
@@ -922,7 +877,7 @@ fn used_outside(f: &Function) -> UsedOutside {
         for &i in f.block_insts(b) {
             f.for_each_arg(i, |v| {
                 let v = f.resolve(v);
-                if f.value_inst(v).is_some_and(|d| home[d.index()] != b.0) {
+                if f.value_inst(v).is_some_and(|d| home[d.index()] != b) {
                     set.insert(v.index());
                 }
             });
@@ -931,18 +886,19 @@ fn used_outside(f: &Function) -> UsedOutside {
     UsedOutside { home, set }
 }
 
+const UNUSED_BLOCK: u32 = u32::MAX;
+
 /// Moves constants (`iconst`, `symbol_addr`) used in exactly one other
 /// block to the start of that block.
-fn sink_constants(f: &mut Function) {
-    // Per value: the one block using it, `MANY` for several, `UNUSED`.
-    const UNUSED: u32 = u32::MAX;
+fn sink_constants(f: &mut Function) -> Vec<u32> {
+    // Per value: the one block using it, `MANY` for several, `UNUSED_BLOCK`.
     const MANY: u32 = u32::MAX - 1;
-    let mut use_block = vec![UNUSED; f.values.len()];
+    let mut use_block = vec![UNUSED_BLOCK; f.values.len()];
     for &b in &f.layout {
         for &i in f.block_insts(b) {
             f.for_each_arg(i, |v| {
                 let u = &mut use_block[f.resolve(v).index()];
-                if *u == UNUSED {
+                if *u == UNUSED_BLOCK {
                     *u = b.0;
                 } else if *u != b.0 {
                     *u = MANY;
@@ -958,7 +914,7 @@ fn sink_constants(f: &mut Function) {
             }
             let r = f.first_result(i);
             let u = use_block[r.index()];
-            if u != UNUSED && u != MANY && u != b.0 {
+            if u != UNUSED_BLOCK && u != MANY && u != b.0 {
                 moves.push((b, i, Block(u)));
             }
         }
@@ -967,10 +923,26 @@ fn sink_constants(f: &mut Function) {
         f.blocks[b.index()].insts.retain(|&x| x != i);
         f.blocks[u.index()].insts.insert(0, i);
     }
+    use_block
 }
 
+/// Threading on known equalities.
+///
+/// ```text
+/// t1: (len == 2 known)  ... jump b      t1: ... jump t        (2 == 2)
+/// t3: (len == 5 known)  ... jump b  =>  t3: ... jump e        (5 != 2)
+/// b:  c = icmp eq len, 2 ; brif c, t, e
+/// ```
+/// `match s.as_str() { "as" | "fn" | "abstract" | .. }` tests the length
+/// before each arm; after an arm's content compare fails, the length is
+/// known, so the next length test is decided on that edge. A block `b`
+/// qualifies when it holds only `icmp eq/ne x, K` (and constants) feeding
+/// its `brif`, has no params, and its targets' arguments are not defined in
+/// `b`; a predecessor knows `x == C` when a dominator of it is the
+/// single-predecessor target of the `== C` edge of a `brif` or `switch`.
 pub fn eq_thread(f: &mut Function) -> bool {
-    sink_constants(f);
+    // Moving operand-free constants leaves the use blocks of every value unchanged.
+    let use_block = sink_constants(f);
     // `icmp eq/ne` of a value with a constant, either operand order.
     let eq_test = |f: &Function, c: Value| -> Option<(Value, IntCC, u128)> {
         let &InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] } = f.value_inst_data(c)? else { return None };
@@ -999,9 +971,11 @@ pub fn eq_thread(f: &mut Function) -> bool {
             }
             InstData::Switch { arg, table } => {
                 let sw = &f.switches[table.index()];
-                let hits: Vec<u64> = sw.cases.iter().filter(|(_, bc)| bc.block == b).map(|(k, _)| *k).collect();
-                if hits.len() == 1 && sw.default.block != b {
-                    fact[b.index()] = Some((f.resolve(arg), mask(f.value_type(arg), hits[0] as u128)));
+                if sw.default.block != b {
+                    let mut hits = sw.cases.iter().filter(|(_, bc)| bc.block == b);
+                    if let Some(&(k, _)) = hits.next() && hits.next().is_none() {
+                        fact[b.index()] = Some((f.resolve(arg), mask(f.value_type(arg), k as u128)));
+                    }
                 }
             }
             _ => {}
@@ -1031,7 +1005,6 @@ pub fn eq_thread(f: &mut Function) -> bool {
         return false;
     }
     let mut q: Vec<Option<(Value, IntCC, u128, BlockCall, BlockCall)>> = vec![None; nb];
-    let mut uo: Option<UsedOutside> = None;
     for &b in &f.layout {
         if !f.block_params(b).is_empty() {
             continue;
@@ -1040,16 +1013,21 @@ pub fn eq_thread(f: &mut Function) -> bool {
         let Some(&t) = ins.last() else { continue };
         let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { continue };
         // The compare may live here or (shared by CSE) in a dominator.
-        let Some(ci) = f.value_inst(f.resolve(cond)) else { continue };
+        let Some(ci) = f.value_inst(cond) else { continue };
         let Some((x, cc, k)) = eq_test(f, cond) else { continue };
-        let local: SmallVec<[Value; 4]> = ins.iter().flat_map(|&i| f.inst_results(i)).collect();
-        let pure = ins.iter().all(|&i| i == t || i == ci || matches!(f.inst(i), InstData::Iconst { .. }));
-        let leaks = f.list(then_dest.args).iter().chain(f.list(else_dest.args)).any(|v| local.contains(&f.resolve(*v)));
-        if !pure || local.contains(&x) || leaks {
+        if !ins.iter().all(|&i| i == t || i == ci || matches!(f.inst(i), InstData::Iconst { .. })) {
             continue;
         }
-        let used_outside = &uo.get_or_insert_with(|| used_outside(f)).set;
-        if local.iter().any(|v| used_outside.contains(v.index())) {
+        // Definitions in this block must be local to the test. In particular,
+        // bypassing the block cannot forward its own results as edge arguments.
+        let defined_here = |v| f.value_inst(v).is_some_and(|i| ins.contains(&i));
+        if defined_here(x) || f.list(then_dest.args).iter().chain(f.list(else_dest.args)).any(|&v| defined_here(v)) {
+            continue;
+        }
+        if ins.iter().any(|&i| f.inst_results(i).any(|v| {
+            let u = use_block[v.index()];
+            u != UNUSED_BLOCK && u != b.0
+        })) {
             continue;
         }
         q[b.index()] = Some((x, cc, k, then_dest, else_dest));
@@ -1179,6 +1157,7 @@ pub fn jump_thread(f: &mut Function) -> bool {
     let any = f.layout.iter().any(|&b| {
         Some(b) != entry
             && !f.blocks[b.index()].params.is_empty()
+            && f.block_insts(b).len() <= MAX_BODY + 1
             && f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. }))
     });
     if !any {
@@ -1422,12 +1401,12 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
         }
         let mut threads: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
         for &(pt, e) in &incoming[b.index()] {
-            let args: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(edge(f, pt, e as usize).args));
-            let c = match eval(f, b, body, cond, &args, 0) {
+            let args = f.list(edge(f, pt, e as usize).args);
+            let c = match eval(f, b, body, cond, args, 0) {
                 Some((_, c)) => c,
                 None => {
                     let ty = f.value_type(cond);
-                    let (known, val) = known_bits(f, cond, Some((b, body, &args)), 0);
+                    let (known, val) = known_bits(f, cond, Some((b, body, args)), 0);
                     if !ty.is_int() || known != mask(ty, u128::MAX) {
                         continue;
                     }
@@ -1454,7 +1433,7 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
                 let a = f.resolve(a);
                 match f.values[a.index()].def {
                     ValueDef::Result(i, _) if body.contains(&i) => {
-                        eval(f, b, body, a, &args, 0).is_some_and(|(t, c)| const_data(t, c).is_some())
+                        eval(f, b, body, a, args, 0).is_some_and(|(t, c)| const_data(t, c).is_some())
                     }
                     _ => true,
                 }
@@ -1475,14 +1454,6 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     let (&term, body) = insts.split_last().unwrap();
     let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
 
-    // Locate uses of b's values outside b.
-    let is_b_val = |f: &Function, v: Value| -> Option<usize> {
-        match f.values[v.index()].def {
-            ValueDef::Param(pb, i) if pb == b => Some(i as usize),
-            ValueDef::Result(i, _) if body.contains(&i) => Some(usize::MAX),
-            _ => None,
-        }
-    };
     // For each successor edge index: the B-only successor block owning uses.
     let nsucc = num_edges(f, term);
     let succ_blocks: SmallVec<[Block; 4]> = (0..nsucc).map(|k| edge(f, term, k).block).collect();
@@ -1499,28 +1470,36 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     // Body values used outside b (a `trunc` of a param that later blocks
     // test again) are recomputed at the top of the b-only successor
     // owning the use, from b's params (carried there below).
-    let mut outside: SmallVec<[(Block, Inst, Block); 4]> = SmallVec::new();
+    let mut outside: SmallVec<[(Inst, Block); 4]> = SmallVec::new();
+    // Only these blocks can use b's values after cloning: the original use
+    // sites and the successors into which their dependencies are copied.
+    let mut owners = vec![None; f.blocks.len()];
+    let can_clone = body.iter().all(|&i| f.num_results(i) == 1);
     let mut bad = false;
-    for &ub in &f.layout {
+    'uses: for &ub in &f.layout {
         if ub == b {
             continue;
         }
         for &i in f.block_insts(ub) {
             let (mut hit, mut param) = (false, false);
             f.for_each_arg(i, |v| match f.values[f.resolve(v).index()].def {
-                ValueDef::Result(d, _) if body.contains(&d) => {
-                    hit = true;
-                    // Copies (of it and of the body values it uses) have one result.
-                    bad |= !body.iter().all(|&bi| f.num_results(bi) == 1);
-                }
+                ValueDef::Result(d, _) if body.contains(&d) => hit = true,
                 ValueDef::Param(pb, _) if pb == b => param = true,
                 _ => {}
             });
             if hit || param {
-                match owner(ub) {
-                    Some(x) if hit => outside.push((ub, i, x)),
-                    Some(_) => {}
-                    None => bad = true,
+                let Some(x) = owners[ub.index()].or_else(|| owner(ub)) else {
+                    bad = true;
+                    break 'uses;
+                };
+                owners[ub.index()] = Some(x);
+                if hit {
+                    if !can_clone {
+                        bad = true;
+                        break 'uses;
+                    }
+                    owners[x.index()] = Some(x);
+                    outside.push((i, x));
                 }
             }
         }
@@ -1538,7 +1517,7 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     let untouched = outside.is_empty();
     if !outside.is_empty() {
         let mut clones: SmallVec<[(Block, Value, Value); 4]> = SmallVec::new();
-        for &(_, i, x) in &outside {
+        for &(i, x) in &outside {
             let mut vals: SmallVec<[Value; 2]> = SmallVec::new();
             f.for_each_arg(i, |v| {
                 let v = f.resolve(v);
@@ -1559,25 +1538,13 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     // needs[s_block] = params of b used in s's region
     let mut needs: Vec<(Block, SmallVec<[usize; 4]>)> = Vec::new();
     for &ub in &f.layout {
-        if ub == b {
-            continue;
-        }
+        let Some(x) = owners[ub.index()] else { continue };
         for &i in f.block_insts(ub) {
             f.for_each_arg(i, |v| {
-                let v = f.resolve(v);
-                match is_b_val(f, v) {
-                    None => {}
-                    Some(usize::MAX) => bad = true,
-                    Some(pi) => {
-                        // Child of b in the dominator tree that dominates ub.
-                        let mut x = ub;
-                        while dt.idom(x).is_some_and(|d| d != b) {
-                            x = dt.idom(x).unwrap();
-                        }
-                        if dt.idom(x) != Some(b) || !succ_blocks.contains(&x) || !b_only(x) {
-                            bad = true;
-                            return;
-                        }
+                match f.value_def(v) {
+                    ValueDef::Result(d, _) if body.contains(&d) => bad = true,
+                    ValueDef::Param(pb, pi) if pb == b => {
+                        let pi = pi as usize;
                         match needs.iter_mut().find(|(s, _)| *s == x) {
                             Some((_, l)) => {
                                 if !l.contains(&pi) {
@@ -1587,6 +1554,7 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
                             None => needs.push((x, SmallVec::from_slice(&[pi]))),
                         }
                     }
+                    _ => {}
                 }
             });
         }
@@ -1740,6 +1708,46 @@ pub(crate) fn clone_lists(f: &mut Function, i: Inst) {
                 let v: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
                 edge_mut(f, i, e).args = f.make_list(&v);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn cloned_body_introduces_first_param_use_in_successor() {
+        // Only block3 uses the sum. Its copy in block2 needs block1's second
+        // parameter even though block2 originally used neither value.
+        let src = r#"
+func @f(i8, i64) -> i64 export {
+block0(v0: i8, v1: i64):
+  v2 = iconst.i8 1
+  brif v0, block1(v2, v1), block1(v0, v1)
+block1(v3: i8, v4: i64):
+  v5 = iadd v4, v4
+  brif v3, block2, block4
+block2:
+  jump block3
+block3:
+  return v5
+block4:
+  return v1
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(jump_thread(f));
+        assert_eq!(f.block_params(Block::new(2)).len(), 1);
+        verify_module(&m).unwrap();
+        for cond in [0, 1] {
+            let args = [Val::new(Type::I8, cond), Val::i64(13)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
         }
     }
 }
