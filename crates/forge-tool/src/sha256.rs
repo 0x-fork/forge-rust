@@ -1,7 +1,7 @@
 //! SHA-256, used for every key and content address in the build store.
 //!
 //! No dependency: a portable implementation plus the ARMv8 SHA-2
-//! instructions when the CPU has them (about 2 GB/s on Apple silicon).
+//! instructions when the CPU has them.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -63,14 +63,21 @@ unsafe fn compress_hw(state: &mut [u32; 8], blocks: &[u8]) {
                 vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32)))),
                 vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48)))),
             ];
-            for i in 0..16 {
-                let wk = vaddq_u32(m[i % 4], vld1q_u32(K.as_ptr().add(4 * i)));
+            let mut round = |msg, k: &[u32; 4]| {
+                let wk = vaddq_u32(msg, vld1q_u32(k.as_ptr()));
                 let prev = abcd;
                 abcd = vsha256hq_u32(abcd, efgh, wk);
                 efgh = vsha256h2q_u32(efgh, prev, wk);
-                if i < 12 {
-                    m[i % 4] = vsha256su1q_u32(vsha256su0q_u32(m[i % 4], m[(i + 1) % 4]), m[(i + 2) % 4], m[(i + 3) % 4]);
-                }
+            };
+            // Each pair of SHA instructions consumes four words. The last 16 are already scheduled.
+            let (constants, _) = K.as_chunks::<4>();
+            for k in &constants[..12] {
+                round(m[0], k);
+                let next = vsha256su1q_u32(vsha256su0q_u32(m[0], m[1]), m[2], m[3]);
+                m = [m[1], m[2], m[3], next];
+            }
+            for (msg, k) in m.into_iter().zip(&constants[12..]) {
+                round(msg, k);
             }
             abcd = vaddq_u32(abcd, abcd0);
             efgh = vaddq_u32(efgh, efgh0);
@@ -123,12 +130,13 @@ impl Sha256 {
             if self.buf_len < 64 {
                 return;
             }
-            let buf = self.buf;
-            compress(&mut self.state, &buf, self.soft);
+            compress(&mut self.state, &self.buf, self.soft);
             self.buf_len = 0;
         }
         let whole = data.len() / 64 * 64;
-        compress(&mut self.state, &data[..whole], self.soft);
+        if whole != 0 {
+            compress(&mut self.state, &data[..whole], self.soft);
+        }
         let rest = &data[whole..];
         self.buf[..rest.len()].copy_from_slice(rest);
         self.buf_len = rest.len();
