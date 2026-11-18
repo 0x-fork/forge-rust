@@ -5,6 +5,7 @@ use smallvec::SmallVec;
 
 use crate::entity::*;
 use crate::function::Function;
+use crate::inst::{InstData, SwitchData};
 
 /// Predecessor/successor lists for the blocks in the layout.
 ///
@@ -44,14 +45,20 @@ impl Cfg {
                 continue;
             }
             let start = succ_data.len();
-            if let Some(t) = f.terminator(b) {
-                f.for_each_dest(t, |bc| {
-                    let s = bc.block;
-                    if !succ_data[start..].contains(&s) {
-                        succ_data.push(s);
-                        pred_start[s.index() + 2] += 1;
+            match Destinations::of(f, b) {
+                Destinations::None => {}
+                Destinations::One(s) => succ_data.push(s),
+                Destinations::Two(a, b) => succ_data.extend([a, b]),
+                Destinations::Switch(t) => {
+                    for s in switch_targets(t) {
+                        if !succ_data[start..].contains(&s) {
+                            succ_data.push(s);
+                        }
                     }
-                });
+                }
+            }
+            for &s in &succ_data[start..] {
+                pred_start[s.index() + 2] += 1;
             }
             succ_range[b.index()] = (start as u32, (succ_data.len() - start) as u32);
         }
@@ -94,22 +101,24 @@ impl Cfg {
                 return false;
             }
             let end = pos + len as usize;
-            let mut k = pos;
-            let mut same = true;
-            if let Some(t) = f.terminator(b) {
-                f.for_each_dest(t, |bc| {
-                    let s = bc.block;
-                    if !same || self.succ_data[pos..k].contains(&s) {
-                        return;
+            let expected = &self.succ_data[pos..end];
+            let same = match Destinations::of(f, b) {
+                Destinations::None => expected.is_empty(),
+                Destinations::One(s) => expected == [s],
+                Destinations::Two(a, b) => expected == [a, b],
+                Destinations::Switch(t) => {
+                    let mut matched = 0;
+                    for s in switch_targets(t) {
+                        if expected.get(matched) == Some(&s) {
+                            matched += 1;
+                        } else if !expected[..matched].contains(&s) {
+                            return false;
+                        }
                     }
-                    if k < end && self.succ_data[k] == s {
-                        k += 1;
-                    } else {
-                        same = false;
-                    }
-                });
-            }
-            if !same || k != end {
+                    matched == expected.len()
+                }
+            };
+            if !same {
                 return false;
             }
             pos = end;
@@ -125,6 +134,35 @@ impl Cfg {
         let (start, len) = self.succ_range[b.index()];
         &self.succ_data[start as usize..(start + len) as usize]
     }
+}
+
+/// Common terminators have at most two distinct destinations. Only a
+/// switch needs to search earlier destinations to eliminate duplicates.
+enum Destinations<'a> {
+    None,
+    One(Block),
+    Two(Block, Block),
+    Switch(&'a SwitchData),
+}
+
+impl<'a> Destinations<'a> {
+    #[inline]
+    fn of(f: &'a Function, b: Block) -> Self {
+        let Some(&last) = f.block_insts(b).last() else { return Self::None };
+        match &f.insts[last.index()] {
+            InstData::Jump { dest } => Self::One(dest.block),
+            InstData::Brif { then_dest: a, else_dest: b, .. }
+            | InstData::Invoke { normal: a, unwind: b, .. } => {
+                if a.block == b.block { Self::One(a.block) } else { Self::Two(a.block, b.block) }
+            }
+            InstData::Switch { table, .. } => Self::Switch(&f.switches[table.index()]),
+            _ => Self::None,
+        }
+    }
+}
+
+fn switch_targets(t: &SwitchData) -> impl Iterator<Item = Block> + '_ {
+    t.cases.iter().map(|(_, bc)| bc.block).chain(std::iter::once(t.default.block))
 }
 
 /// Per-block lists stored flat; indexing by block index gives the list.
@@ -263,46 +301,38 @@ impl DomTree {
                 break;
             }
         }
-        for (i, &b) in rpo.iter().enumerate().skip(1) {
-            idom[b.index()] = rpo[doms[i] as usize];
-        }
-        // Counting sort by parent, keeping RPO within each list (see `Cfg`).
+        // A dominator precedes its children in RPO. Count both the children
+        // of each parent and the DFS events in its subtrees, bottom up.
         start.clear();
         start.resize(n + 2, 0u32);
-        for &b in &rpo[1..] {
-            start[idom[b.index()].index() + 2] += 1;
+        for (i, &b) in rpo.iter().enumerate().skip(1).rev() {
+            let parent = rpo[doms[i] as usize];
+            idom[b.index()] = parent;
+            start[parent.index() + 2] += 1;
+            post[parent.index()] += post[b.index()] + 2;
         }
         for i in 1..n + 2 {
             start[i] += start[i - 1];
         }
         data.clear();
         data.resize(rpo.len() - 1, Block::INVALID);
+        // Insert siblings in RPO and assign the same pre/post numbers as a
+        // DFS in that order. Once a block has its entry number, post[block]
+        // is the next free event for its children, finally its exit number.
+        post[entry.index()] = 1;
         for &b in &rpo[1..] {
-            let at = &mut start[idom[b.index()].index() + 1];
+            let parent = idom[b.index()].index();
+            let at = &mut start[parent + 1];
             data[*at as usize] = b;
             *at += 1;
+
+            let enter = post[parent];
+            post[parent] += post[b.index()] + 2;
+            pre[b.index()] = enter;
+            post[b.index()] = enter + 1;
         }
         start.pop();
         let children = BlockLists { start, data };
-        // DFS numbering.
-        let mut counter = 0u32;
-        let mut stack: Vec<(Block, usize)> = Vec::with_capacity(rpo.len().min(32));
-        stack.push((entry, 0));
-        pre[entry.index()] = counter;
-        counter += 1;
-        while let Some(&mut (b, ref mut i)) = stack.last_mut() {
-            if *i < children[b.index()].len() {
-                let c = children[b.index()][*i];
-                *i += 1;
-                pre[c.index()] = counter;
-                counter += 1;
-                stack.push((c, 0));
-            } else {
-                post[b.index()] = counter;
-                counter += 1;
-                stack.pop();
-            }
-        }
         DomTree { idom, rpo_index, rpo, children, pre, post }
     }
 
@@ -422,5 +452,81 @@ impl LoopInfo {
 
     pub fn loop_depth(&self, b: Block) -> u32 {
         self.block_loop[b.index()].map_or(0, |l| self.loops[l as usize].depth)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlockCall, InstData, SwitchData, ValueList};
+
+    #[test]
+    fn cache_compares_ordered_distinct_destinations() {
+        let mut f = Function::default();
+        let entry = f.append_block();
+        let a = BlockCall { block: f.append_block(), args: ValueList::EMPTY };
+        let b = BlockCall { block: f.append_block(), args: ValueList::EMPTY };
+        f.switches.push(SwitchData { cases: vec![(0, a), (1, a), (2, b)], default: a });
+        let cond = f.append_block_param(entry, crate::Type::I32);
+        let terms = [
+            InstData::Return { args: ValueList::EMPTY },
+            InstData::Jump { dest: a },
+            InstData::Brif { cond, then_dest: a, else_dest: a },
+            InstData::Brif { cond, then_dest: b, else_dest: a },
+            InstData::Invoke { normal: a, unwind: b, catch: false },
+            InstData::Switch { arg: cond, table: SwitchRef(0) },
+        ];
+        let t = f.make_inst(terms[0], &[]);
+        f.append_inst(entry, t);
+        for old in terms {
+            f.insts[t.index()] = old;
+            let cfg = Cfg::compute(&f);
+            for new in terms {
+                f.insts[t.index()] = new;
+                let mut expected = Vec::new();
+                f.for_each_dest(t, |bc| {
+                    if !expected.contains(&bc.block) {
+                        expected.push(bc.block);
+                    }
+                });
+                assert_eq!(cfg.is_current(&f), cfg.succs(entry) == expected, "{old:?} -> {new:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dom_intervals_match_ordered_dfs() {
+        let m = crate::parse::parse_module(r#"
+func @f(i32) -> i32 export {
+block0(v0: i32):
+  brif v0, block1, block2
+block1:
+  brif v0, block3, block4
+block2:
+  jump block4
+block3:
+  brif v0, block1, block5
+block4:
+  jump block5
+block5:
+  return v0
+block6:
+  jump block4
+}
+"#).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let dt = DomTree::compute(f, &Cfg::compute(f));
+        fn walk(dt: &DomTree, b: Block, next: &mut u32) {
+            assert_eq!(dt.pre[b.index()], *next);
+            *next += 1;
+            for &c in &dt.children[b.index()] {
+                walk(dt, c, next);
+            }
+            assert_eq!(dt.post[b.index()], *next);
+            *next += 1;
+        }
+        let mut next = 0;
+        walk(&dt, dt.rpo[0], &mut next);
+        assert_eq!(next as usize, dt.rpo.len() * 2);
     }
 }
