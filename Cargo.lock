@@ -104,6 +104,7 @@ name = "forge-tool"
 version = "0.1.0"
 dependencies = [
  "forge",
+ "memchr",
  "toml_edit",
 ]
 

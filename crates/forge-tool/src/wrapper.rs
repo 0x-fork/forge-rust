@@ -682,15 +682,7 @@ fn json_string_field(line: &str, key: &str) -> Option<String> {
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    let Some(&first) = needle.first() else { return false };
-    let mut from = 0;
-    while let Some(p) = hay[from..].iter().position(|&b| b == first) {
-        if hay[from + p..].starts_with(needle) {
-            return true;
-        }
-        from += p + 1;
-    }
-    false
+    !needle.is_empty() && memchr::memmem::find(hay, needle).is_some()
 }
 
 /// The files rustc wrote for this unit: (path relative to `--out-dir`,
