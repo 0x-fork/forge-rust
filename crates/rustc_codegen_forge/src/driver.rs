@@ -558,10 +558,7 @@ fn emit_module(
     let cache = whole_program_cache(&module, &name);
     if let Some((object, hint)) = &cache {
         let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
-        // A copy is a clone where the filesystem has them (APFS): no data
-        // is read or written. The store only holds whole files (`cache_put`).
-        let _ = std::fs::remove_file(&tmp_file);
-        if let Ok(len) = std::fs::copy(object, &tmp_file) {
+        if let Some(len) = crate::lto::cache_get(object, &tmp_file) {
             // Its age is what `forge store gc` goes by.
             let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             crate::lto::cache_note(object, hint);
@@ -580,6 +577,8 @@ fn emit_module(
                 llvm_ir: None,
             });
         }
+        // A failed copy can leave a partial or read-only output behind.
+        let _ = std::fs::remove_file(&tmp_file);
     }
     whole_program(&mut module, &name)?;
     let t0 = Instant::now();

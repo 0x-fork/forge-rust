@@ -720,6 +720,37 @@ pub(crate) fn cache_note(object: &Path, hint: &Path) {
     }
 }
 
+/// Forge's object writer finishes ELF files with their section headers and
+/// Mach-O and COFF files with their symbol string table. The parser bounds
+/// checks the ELF headers. Its string tables are lazy: reading the first
+/// entry checks the range of the entire table against the mapped slice.
+fn complete_object(bytes: &[u8]) -> bool {
+    use object::{File, Object as _, ObjectKind};
+    let Ok(file) = File::parse(bytes) else { return false };
+    if file.kind() != ObjectKind::Relocatable {
+        return false;
+    }
+    match file {
+        File::Elf64(f) => !f.elf_section_table().is_empty(),
+        File::MachO64(f) => f.macho_symbol_table().strings().get(0).is_ok(),
+        File::Coff(f) => f.coff_symbol_table().strings().get(0).is_ok(),
+        _ => false,
+    }
+}
+
+/// Restore the object to rustc's private output and check that it is
+/// complete before handing it to the linker. A miss goes through codegen,
+/// which atomically replaces a damaged entry in the store.
+pub(crate) fn cache_get(object: &Path, out: &Path) -> Option<u64> {
+    let _ = std::fs::remove_file(out);
+    let len = std::fs::copy(object, out).ok()?;
+    let file = std::fs::File::open(out).ok()?;
+    // This copy belongs to the current CGU. Concurrent store writes and
+    // garbage collection leave it untouched.
+    let bytes = unsafe { rustc_data_structures::memmap::Mmap::map(file) }.ok()?;
+    complete_object(&bytes).then_some(len)
+}
+
 /// Keeps the file `from` at `object` (copied whole, a clone where the
 /// filesystem has them, then renamed), and leaves the hint. Errors are not
 /// errors of the build.
@@ -733,5 +764,30 @@ pub(crate) fn cache_put(object: &Path, hint: &Path, from: &Path) {
         cache_note(object, hint);
     } else {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[test]
+fn cached_object_requires_the_whole_file() {
+    use object::{Architecture, BinaryFormat, Endianness, write};
+    for format in [BinaryFormat::MachO, BinaryFormat::Elf, BinaryFormat::Coff] {
+        let mut obj = write::Object::new(format, Architecture::Aarch64, Endianness::Little);
+        let text = obj.section_id(write::StandardSection::Text);
+        obj.append_section_data(text, &[0; 16], 4);
+        obj.add_symbol(write::Symbol {
+            name: b"program_entry".to_vec(),
+            value: 0,
+            size: 16,
+            kind: object::SymbolKind::Text,
+            scope: object::SymbolScope::Dynamic,
+            weak: false,
+            section: write::SymbolSection::Section(text),
+            flags: object::SymbolFlags::None,
+        });
+        let bytes = obj.write().unwrap();
+        assert!(complete_object(&bytes), "{format:?}");
+        for end in 0..bytes.len() {
+            assert!(!complete_object(&bytes[..end]), "{format:?} accepted {end}/{} bytes", bytes.len());
+        }
     }
 }
