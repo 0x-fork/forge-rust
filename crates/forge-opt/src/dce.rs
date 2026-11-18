@@ -41,7 +41,10 @@ fn reader_call(f: &Function, decls: Option<&ModuleDecls>, b: Block, i: Inst) -> 
 
 fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     let Some(entry) = f.entry_block() else { return false };
-    let incoming = incoming_edges(f);
+    // For marking a live parameter, only the incoming argument lists matter.
+    // Each head is a one-based index so that zero denotes an empty chain.
+    let mut arg_heads = Vec::new();
+    let mut arg_lists = Vec::new();
     let mut live_val = BitSet::new(f.values.len());
     let mut live_inst = BitSet::new(f.insts.len());
     let mut work: Vec<Value> = Vec::new();
@@ -60,6 +63,16 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
             let d = f.inst(i);
             if d.is_terminator() {
                 live_inst.insert(i.index());
+                f.for_each_dest(i, |dest| {
+                    if !dest.args.is_empty() {
+                        if arg_heads.is_empty() {
+                            arg_heads.resize(f.blocks.len(), 0);
+                        }
+                        let head = &mut arg_heads[dest.block.index()];
+                        arg_lists.push((dest.args, *head));
+                        *head = arg_lists.len();
+                    }
+                });
                 match *d {
                     InstData::Brif { cond, .. } => mark!(cond),
                     InstData::Switch { arg, .. } => mark!(arg),
@@ -84,17 +97,24 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
                 }
             }
             ValueDef::Param(b, idx) => {
-                for &(t, e) in &incoming[b.index()] {
-                    let bc = edge(f, t, e as usize);
-                    if let Some(&a) = f.list(bc.args).get(idx as usize) {
+                let mut cursor = arg_heads.get(b.index()).copied().unwrap_or(0);
+                while cursor != 0 {
+                    let (args, next) = arg_lists[cursor - 1];
+                    if let Some(&a) = f.list(args).get(idx as usize) {
                         mark!(a);
                     }
+                    cursor = next;
                 }
             }
             ValueDef::Alias(_) => unreachable!(),
         }
     }
 
+    drop((arg_heads, arg_lists));
+
+    // Only a parameter deletion needs the terminators and edge indices.
+    // The sweep changes arguments but keeps every terminator and destination.
+    let mut incoming = None;
     let mut changed = false;
     let mut replaced = false;
     for bi in 0..f.layout.len() {
@@ -125,7 +145,8 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
             let params = &f.blocks[b.index()].params;
             if params.iter().any(|p| !live_val.contains(p.index())) {
                 let keep: SmallVec<[bool; 8]> = params.iter().map(|p| live_val.contains(p.index())).collect();
-                remove_block_params(f, b, &keep, &incoming[b.index()]);
+                let edges = incoming.get_or_insert_with(|| incoming_edges(f));
+                remove_block_params(f, b, &keep, &edges[b.index()]);
                 changed = true;
             }
         }
