@@ -90,6 +90,8 @@ pub enum DataKind {
     Writable,
     /// Zero-initialized writable data (contents bytes are ignored except length).
     Zeroed,
+    /// A pointer table consumed by the Mach-O loader before main.
+    MachOInitFuncs,
     /// Thread-local data (initialized from contents).
     ThreadLocal,
 }
@@ -100,6 +102,7 @@ impl DataKind {
             DataKind::ReadOnly => "rodata",
             DataKind::Writable => "data",
             DataKind::Zeroed => "bss",
+            DataKind::MachOInitFuncs => "macho_init_funcs",
             DataKind::ThreadLocal => "tls",
         }
     }
@@ -108,6 +111,7 @@ impl DataKind {
             "rodata" => DataKind::ReadOnly,
             "data" => DataKind::Writable,
             "bss" => DataKind::Zeroed,
+            "macho_init_funcs" => DataKind::MachOInitFuncs,
             "tls" => DataKind::ThreadLocal,
             _ => return None,
         })

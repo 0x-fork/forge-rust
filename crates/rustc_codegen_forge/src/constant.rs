@@ -250,6 +250,10 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
     let nested = matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::Static { nested: true, .. });
     let kind = if tls {
         DataKind::ThreadLocal
+    } else if tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::MachO
+        && attrs.link_section.is_some_and(|s| matches!(s.as_str(), "__DATA,__mod_init_func" | "__DATA,__mod_init_func,mod_init_funcs"))
+    {
+        DataKind::MachOInitFuncs
     } else if nested {
         if tcx.is_mutable_static(def_id) { DataKind::Writable } else { DataKind::ReadOnly }
     } else if tcx.is_mutable_static(def_id) || !tcx.type_of(def_id).skip_binder().is_freeze(tcx, ty::TypingEnv::fully_monomorphized()) {
@@ -301,10 +305,6 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
                 (data_id_for_alloc_id(mcx, alloc_id, alloc.inner().mutability), alloc)
             }
             TodoItem::Static(def_id) => {
-                let attrs = tcx.codegen_fn_attrs(def_id);
-                if attrs.link_section.is_some() {
-                    // Custom sections are not supported yet; emit in the default section.
-                }
                 let alloc = tcx.eval_static_initializer(def_id).unwrap();
                 let id = data_id_for_static(mcx, def_id, true);
                 if alloc.inner().mutability == Mutability::Mut

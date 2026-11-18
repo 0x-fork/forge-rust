@@ -2206,7 +2206,7 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
 
 /// What the module's roots reach: the functions and the data objects.
 /// The roots are everything another object can name (functions and data
-/// that are not local), and the personality routine. A body reaches the
+/// that are not local), loader initializers, and the personality routine. A body reaches the
 /// functions it calls or takes the address of and the data it names; a
 /// data object reaches the targets of its relocations.
 ///
@@ -2232,7 +2232,7 @@ fn reachable(m: &Module) -> (BitSet, BitSet) {
         }
     }
     for (i, d) in m.decls.datas.iter().enumerate() {
-        if d.linkage != Linkage::Local {
+        if d.linkage != Linkage::Local || d.kind == DataKind::MachOInitFuncs {
             live_d.insert(i);
             work_d.push(i);
         }

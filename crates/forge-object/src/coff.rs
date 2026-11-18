@@ -111,6 +111,7 @@ pub(crate) fn write(
         let align = d.align.max(1) as u64;
         let std = match d.kind {
             DataKind::ReadOnly => StandardSection::ReadOnlyData,
+            DataKind::MachOInitFuncs => return Err(ObjectError("Mach-O initializers require a Mach-O target".into())),
             DataKind::Writable => StandardSection::Data,
             DataKind::Zeroed => StandardSection::UninitializedData,
             // One `.tls$` section: the linker lays it out between the CRT's

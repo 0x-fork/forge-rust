@@ -317,11 +317,13 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
             }
         } else if let Some(r) = line.strip_prefix("data @") {
             let name = sym_at(r);
-            let link = linkage_of(&r[name.len()..]).ok_or_else(bad)?;
+            let mut fields = r[name.len()..].split_ascii_whitespace();
+            let link = fields.next().and_then(ir::Linkage::from_name).ok_or_else(bad)?;
+            let kind = fields.next().ok_or_else(bad)?;
             let id = intern(&mut table, syms, name);
             let s = &mut syms[id as usize];
             s.own = link == ir::Linkage::Local;
-            s.root = link.is_definition() && link != ir::Linkage::Local;
+            s.root = link.is_definition() && (link != ir::Linkage::Local || kind == ir::DataKind::MachOInitFuncs.name());
             if link.is_definition() {
                 // The relocations follow the contents (a string, with `\`
                 // escapes).
