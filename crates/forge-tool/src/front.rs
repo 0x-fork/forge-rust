@@ -1045,12 +1045,25 @@ fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
 fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim();
     let (num, mult) = match s.chars().last()?.to_ascii_uppercase() {
-        'K' => (&s[..s.len() - 1], 1e3),
-        'M' => (&s[..s.len() - 1], 1e6),
-        'G' => (&s[..s.len() - 1], 1e9),
-        _ => (s, 1.0),
+        'K' => (&s[..s.len() - 1], 1_000),
+        'M' => (&s[..s.len() - 1], 1_000_000),
+        'G' => (&s[..s.len() - 1], 1_000_000_000),
+        _ => (s, 1),
     };
-    Some((num.parse::<f64>().ok()? * mult) as u64)
+    if let Ok(n) = num.parse::<u64>() {
+        return n.checked_mul(mult);
+    }
+    let bytes = num.parse::<f64>().ok()? * mult as f64;
+    (!bytes.is_sign_negative() && bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
+fn parse_age(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let days: f64 = s.strip_suffix('d').unwrap_or(s).parse().ok()?;
+    if days.is_sign_negative() {
+        return None;
+    }
+    Duration::try_from_secs_f64(days * 86400.0).ok()
 }
 
 /// `forge store status | gc | path`.
@@ -1081,7 +1094,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
                         opts.all = true;
                         true
                     }
-                    "--older-than" => it.next().and_then(|d| d.trim_end_matches('d').parse::<f64>().ok()).map(|d| opts.older_than = Some(Duration::from_secs_f64(d * 86400.0))).is_some(),
+                    "--older-than" => it.next().and_then(|s| parse_age(s)).map(|age| opts.older_than = Some(age)).is_some(),
                     "--max-size" => it.next().and_then(|s| parse_size(s)).map(|b| opts.max_bytes = Some(b)).is_some(),
                     _ => false,
                 };
@@ -1196,6 +1209,22 @@ pub fn setup_cmd(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gc_limits_reject_invalid_numbers() {
+        assert_eq!(parse_size("0"), Some(0));
+        assert_eq!(parse_size("1.25M"), Some(1_250_000));
+        assert_eq!(parse_size("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_size("18446744073709551K"), Some(18_446_744_073_709_551_000));
+        for invalid in ["-1", "-1e-999", "NaN", "inf", "1e99G", "18446744073709551616", "18446744073709552K"] {
+            assert_eq!(parse_size(invalid), None, "{invalid}");
+        }
+        assert_eq!(parse_age("0"), Some(Duration::ZERO));
+        assert_eq!(parse_age("0.5d"), Some(Duration::from_secs(43200)));
+        for invalid in ["-1", "-1e-999", "NaN", "inf", "1e99", "1dd"] {
+            assert_eq!(parse_age(invalid), None, "{invalid}");
+        }
+    }
 
     fn parse(s: &str) -> CargoArgs {
         parse_cargo_args(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
