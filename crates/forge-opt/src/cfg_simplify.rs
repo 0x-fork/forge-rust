@@ -209,20 +209,20 @@ fn only_resumes(f: &Function, decls: &ModuleDecls, pad: Block) -> bool {
 pub fn simplify(f: &mut Function) -> bool {
     let mut changed = false;
     let mut replaced = false;
+    let mut round_changed = false;
     for _ in 0..6 {
-        let mut c = fold_branches(f);
-        c |= remove_unreachable_blocks(f);
-        c |= thread_and_merge(f, &mut replaced);
-        changed |= c;
-        if !c {
+        round_changed = fold_branches(f) | thread_and_merge(f, &mut replaced);
+        if !round_changed {
             break;
         }
+        changed = true;
     }
     if remove_trivial_params(f) {
         changed = true;
         replaced = true;
     }
-    if changed {
+    // At the iteration limit the last round may have stranded blocks.
+    if round_changed {
         remove_unreachable_blocks(f);
     }
     if replaced {
@@ -356,16 +356,43 @@ fn subst_params(f: &Function, b: Block, args: &[Value], vals: &[Value], out: &mu
     }
 }
 
-fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
-    let Some(entry) = f.entry_block() else { return false };
-    let mut changed = false;
-    // Incoming edge counts.
-    let mut npreds = vec![0u32; f.blocks.len()];
-    for &b in &f.layout {
+/// Count incoming edges while dropping blocks unreachable from the entry.
+fn reachable_predecessor_counts(f: &mut Function, entry: Block) -> (Vec<u32>, bool) {
+    let mut npreds = vec![0; f.blocks.len()];
+    let mut stack = SmallVec::<[Block; 32]>::new();
+    stack.push(entry);
+    // An extra predecessor marks the entry as visited, including on backedges.
+    npreds[entry.index()] = 1;
+    let mut reachable = 0;
+    let mut has_forwarder = false;
+    while let Some(b) = stack.pop() {
+        reachable += 1;
         if let Some(t) = f.terminator(b) {
-            f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
+            has_forwarder |= f.block_insts(b).len() == 1 && matches!(f.inst(t), InstData::Jump { .. });
+            f.for_each_dest(t, |bc| {
+                let n = &mut npreds[bc.block.index()];
+                if *n == 0 {
+                    stack.push(bc.block);
+                }
+                *n += 1;
+            });
         }
     }
+    if reachable != f.layout.len() {
+        f.layout.retain(|b| npreds[b.index()] != 0);
+    }
+    npreds[entry.index()] -= 1;
+    (npreds, has_forwarder)
+}
+
+fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
+    let before = f.layout.len();
+    if before <= 1 {
+        return false;
+    }
+    let entry = f.layout[0];
+    let (mut npreds, has_forwarder) = reachable_predecessor_counts(f, entry);
+    let mut changed = f.layout.len() != before;
     let mut buf: SmallVec<[Value; 8]> = SmallVec::new();
     let mut args_buf: SmallVec<[Value; 8]> = SmallVec::new();
     let mut uses: Option<Vec<u32>> = None;
@@ -374,7 +401,8 @@ fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
     for bi in 0..f.layout.len() {
         let p = f.layout[bi];
         let Some(t) = f.terminator(p) else { continue };
-        let n = num_edges(f, t);
+        // Rewriting an edge or duplicating a return/trap cannot create a forwarding block.
+        let n = if has_forwarder { num_edges(f, t) } else { 0 };
         for e in 0..n {
             let mut hops = 0;
             loop {
