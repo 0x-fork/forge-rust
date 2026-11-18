@@ -31,30 +31,31 @@ use crate::util::*;
 const MAX_REGION: usize = 400;
 const MAX_COPIES: usize = 2;
 
-/// Every edge of `edges` passes the result of a `__rust_alloc` (maybe as
-/// `nonnull`) to the block.
-fn edges_carry_alloc(f: &Function, decls: &ModuleDecls, edges: &[(Inst, usize)]) -> bool {
-    edges.iter().all(|&(term, e)| {
-        f.list(edge(f, term, e).args).iter().any(|&a| {
-            let mut a = f.resolve(a);
-            if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(a) {
-                a = f.resolve(arg);
-            }
-            matches!(f.value_inst_data(a), Some(&InstData::Call { callee, .. }) if crate::heapfwd::callee_is(decls, callee, "__rust_alloc"))
-        })
+/// The edge passes a `__rust_alloc` result, possibly wrapped in `nonnull`.
+fn edge_carries_alloc(f: &Function, decls: &ModuleDecls, args: ValueList) -> bool {
+    f.list(args).iter().any(|&a| {
+        let mut a = f.resolve(a);
+        if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(a) {
+            a = f.resolve(arg);
+        }
+        matches!(f.value_inst_data(a), Some(&InstData::Call { callee, .. }) if crate::heapfwd::callee_is(decls, callee, "__rust_alloc"))
     })
 }
 
 fn frees(f: &Function, decls: &ModuleDecls, blocks: &[Block]) -> bool {
-    blocks.iter().any(|&b| f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc"))))
+    blocks.iter().any(|&b| {
+        f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc")))
+    })
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    if !f.layout.iter().skip(1).any(|&b| !f.block_params(b).is_empty()) {
+        return false;
+    }
+    let limit = f.num_live_insts() * 3 / 2 + 200;
     let mut changed = false;
-    let size = |f: &Function| f.layout.iter().map(|&b| f.block_insts(b).len()).sum::<usize>();
-    let limit = size(f) * 3 / 2 + 200;
     for _ in 0..4 {
-        if size(f) > limit || !split_one(f, cx.decls) {
+        if (changed && f.num_live_insts() > limit) || !split_one(f, cx.decls) {
             break;
         }
         changed = true;
@@ -66,51 +67,80 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     changed
 }
 
-fn region(dt: &DomTree, b: Block) -> Vec<Block> {
-    let mut out = vec![b];
+/// Collect the subtree in clone order and its non-panic blocks in the same
+/// order. Only non-panic instructions other than invoke count toward the limit.
+fn collect_region(f: &Function, dt: &DomTree, root: Block, cleanup: &[bool], blocks: &mut Vec<Block>, hot: &mut Vec<Block>) -> bool {
+    blocks.clear();
+    hot.clear();
+    blocks.push(root);
+    let mut size = 0;
     let mut k = 0;
-    while k < out.len() {
-        let x = out[k];
-        out.extend(dt.children[x.index()].iter().copied());
+    while k < blocks.len() {
+        let b = blocks[k];
+        if cleanup.is_empty() || !cleanup[b.index()] {
+            size += f.block_insts(b).len() - usize::from(matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Invoke { .. })));
+            if size > MAX_REGION {
+                return false;
+            }
+            hot.push(b);
+        }
+        blocks.extend_from_slice(&dt.children[b.index()]);
         k += 1;
     }
-    out
+    true
 }
 
-/// Number of tests (compare with a constant, branch, switch) of `t` or of
-/// an extension/truncation of it inside `blocks`.
-fn tests_of(f: &Function, blocks: &[Block], t: Value) -> usize {
-    let mut views: SmallVec<[Value; 4]> = SmallVec::from_slice(&[t]);
-    let mut n = 0;
-    for _ in 0..2 {
-        for &b in blocks {
+/// Test operands and cast edges, in the same block/instruction order as the
+/// hot region. Reuse them when several parameters have constant inputs.
+#[derive(Default)]
+struct TagUses {
+    casts: Vec<(Value, Value)>,
+    tests: Vec<Value>,
+}
+
+impl TagUses {
+    fn collect(&mut self, f: &Function, hot: &[Block]) {
+        self.casts.clear();
+        self.tests.clear();
+        for &b in hot {
             for &i in f.block_insts(b) {
-                if let InstData::Unary { op: UnaryOp::Trunc | UnaryOp::Uext | UnaryOp::Sext, arg, .. } = *f.inst(i)
-                    && views.contains(&f.resolve(arg))
-                {
-                    let r = f.first_result(i);
-                    if !views.contains(&r) {
-                        views.push(r);
+                match *f.inst(i) {
+                    InstData::Unary { op: UnaryOp::Trunc | UnaryOp::Uext | UnaryOp::Sext, arg, .. } => {
+                        self.casts.push((f.resolve(arg), f.first_result(i)));
                     }
+                    InstData::Icmp { args: [x, y], .. } => {
+                        // A tag parameter or the result of a cast is never an iconst.
+                        if f.iconst_value(y).is_some() {
+                            self.tests.push(f.resolve(x));
+                        } else if f.iconst_value(x).is_some() {
+                            self.tests.push(f.resolve(y));
+                        }
+                    }
+                    InstData::Switch { arg, .. } | InstData::Brif { cond: arg, .. } => self.tests.push(f.resolve(arg)),
+                    _ => {}
                 }
             }
         }
     }
-    for &b in blocks {
-        for &i in f.block_insts(b) {
-            match *f.inst(i) {
-                InstData::Icmp { args: [x, y], .. } => {
-                    let (x, y) = (f.resolve(x), f.resolve(y));
-                    if (views.contains(&x) && iconst_of(f, y).is_some()) || (views.contains(&y) && iconst_of(f, x).is_some()) {
-                        n += 1;
-                    }
+
+    fn tested_twice(&self, tag: Value) -> bool {
+        if self.tests.len() < 2 {
+            return false;
+        }
+        let mut views = SmallVec::<[Value; 4]>::from_slice(&[tag]);
+        for _ in 0..2 {
+            let before = views.len();
+            for &(arg, result) in &self.casts {
+                if views.contains(&arg) && !views.contains(&result) {
+                    views.push(result);
                 }
-                InstData::Switch { arg, .. } | InstData::Brif { cond: arg, .. } if views.contains(&f.resolve(arg)) => n += 1,
-                _ => {}
+            }
+            if views.len() == before {
+                break;
             }
         }
+        self.tests.iter().filter(|v| views.contains(v)).nth(1).is_some()
     }
-    n
 }
 
 fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
@@ -120,8 +150,13 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
         Some(e) => e,
         None => return false,
     };
-    let cleanup = if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() };
-    for &b in &f.layout.clone() {
+    let mut cleanup = None;
+    let mut region = Vec::new();
+    let mut hot = Vec::new();
+    let mut uses = TagUses::default();
+    let mut incoming = SmallVec::<[_; 4]>::new();
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
         if b == entry || !dt.is_reachable(b) || cfg.preds(b).len() < 2 || f.block_params(b).is_empty() {
             continue;
         }
@@ -129,56 +164,70 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
         if cfg.preds(b).iter().any(|&p| dt.dominates(b, p)) {
             continue;
         }
-        let r = region(&dt, b);
-        // The part of the region that runs without a panic: cleanup code
-        // (and the `invoke`s that lead to it) neither counts against the
-        // size limit nor motivates a split by testing the tag or freeing.
-        let hot: Vec<Block> = r.iter().copied().filter(|x| !cleanup.get(x.index()).copied().unwrap_or(false)).collect();
-        let size: usize =
-            hot.iter().map(|&x| f.block_insts(x).len() - usize::from(matches!(f.terminator(x).map(|t| f.inst(t)), Some(InstData::Invoke { .. })))).sum();
-        if size > MAX_REGION {
-            continue;
-        }
-        let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
-        for (ti, &t) in params.iter().enumerate() {
-            // Constant incoming values, by edge.
-            let mut groups: Vec<(u128, Vec<(Inst, usize)>)> = Vec::new();
-            let mut nonconst = false;
-            for &p in cfg.preds(b) {
-                let Some(term) = f.terminator(p) else { continue };
-                for e in 0..num_edges(f, term) {
-                    let bc = edge(f, term, e);
-                    if bc.block != b {
-                        continue;
-                    }
-                    match iconst_of(f, f.list(bc.args)[ti]) {
-                        Some((_, c)) => match groups.iter_mut().find(|g| g.0 == c) {
-                            Some(g) => g.1.push((term, e)),
-                            None => groups.push((c, vec![(term, e)])),
-                        },
-                        None => nonconst = true,
-                    }
+        // Keep predecessor and edge order: the last all-constant group stays
+        // in the original region. Parallel edges can pass different arguments.
+        incoming.clear();
+        for &p in cfg.preds(b) {
+            let Some(term) = f.terminator(p) else { continue };
+            for e in 0..num_edges(f, term) {
+                let bc = edge(f, term, e);
+                if bc.block == b {
+                    incoming.push((term, e, bc.args));
                 }
             }
-            if groups.is_empty() || (!nonconst && groups.len() < 2) || groups.len() > MAX_COPIES + usize::from(!nonconst) {
+        }
+        let mut have_region = false;
+        let mut has_free = None;
+        'param: for (ti, &t) in f.block_params(b).iter().enumerate() {
+            let mut groups = SmallVec::<[u128; MAX_COPIES + 1]>::new();
+            let mut nonconst = false;
+            for &(_, _, args) in &incoming {
+                if let Some((_, c)) = iconst_of(f, f.list(args)[ti]) {
+                    if !groups.contains(&c) {
+                        groups.push(c);
+                    }
+                } else {
+                    nonconst = true;
+                }
+                if groups.len() > MAX_COPIES + usize::from(!nonconst) {
+                    continue 'param;
+                }
+            }
+            // Without non-constant edges, the original keeps the last group.
+            if !nonconst {
+                groups.pop();
+            }
+            if groups.is_empty() {
                 continue;
+            }
+            if !have_region {
+                let pads = cleanup.get_or_insert_with(|| if decls.unwind { forge_ir::unwind::cleanup_blocks(f) } else { Vec::new() });
+                if !collect_region(f, dt, b, pads, &mut region, &mut hot) {
+                    break;
+                }
+                uses.collect(f, &hot);
+                have_region = true;
             }
             // Tested again and again; or: these edges bring a fresh
             // allocation (the `Error` a constructor just built, with its
             // constant length) to a region that frees, where it meets
             // pointers of unknown origin. In its own copy `heap2stack`
             // sees the allocation and its deallocation alone.
-            let fresh = || nonconst && frees(f, decls, &hot) && groups.iter().all(|g| edges_carry_alloc(f, decls, &g.1));
-            if tests_of(f, &hot, t) < 2 && !fresh() {
+            let mut fresh = || {
+                nonconst
+                    && *has_free.get_or_insert_with(|| frees(f, decls, &hot))
+                    && incoming.iter().all(|&(_, _, args)| iconst_of(f, f.list(args)[ti]).is_none() || edge_carries_alloc(f, decls, args))
+            };
+            if !uses.tested_twice(t) && !fresh() {
                 continue;
             }
 
-            // Without non-constant edges, the original keeps the last group.
-            let ncopies = if nonconst { groups.len() } else { groups.len() - 1 };
-            for (_, edges) in groups.iter().take(ncopies) {
-                let nb = clone_region(f, &r);
-                for &(term, e) in edges {
-                    edge_mut(f, term, e).block = nb;
+            for c in groups {
+                let nb = clone_region(f, &region);
+                for &(term, e, args) in &incoming {
+                    if iconst_of(f, f.list(args)[ti]).is_some_and(|(_, v)| v == c) {
+                        edge_mut(f, term, e).block = nb;
+                    }
                 }
             }
             return true;
@@ -198,45 +247,104 @@ fn clone_region(f: &mut Function, r: &[Block]) -> Block {
 pub(crate) fn clone_blocks(f: &mut Function, r: &[Block]) -> FxHashMap<Block, Block> {
     let mut bmap: FxHashMap<Block, Block> = FxHashMap::default();
     let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
+    bmap.reserve(r.len());
+    vmap.reserve(r.iter().map(|&b| f.block_params(b).len() + f.block_insts(b).len()).sum());
     for &b in r {
         let nb = f.create_block();
         f.blocks[nb.index()].cold = f.blocks[b.index()].cold;
-        let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
-        for p in params {
+        for j in 0..f.block_params(b).len() {
+            let p = f.block_params(b)[j];
             let np = f.append_block_param(nb, f.value_type(p));
             vmap.insert(p, np);
         }
         bmap.insert(b, nb);
     }
-    let mut new: Vec<Inst> = Vec::new();
+    let first_copy = f.insts.len();
     for &b in r {
         let nb = bmap[&b];
-        let insts: Vec<Inst> = f.block_insts(b).to_vec();
-        for i in insts {
+        let len = f.block_insts(b).len();
+        f.blocks[nb.index()].insts.reserve(len);
+        for k in 0..len {
+            let i = f.block_insts(b)[k];
             let d = *f.inst(i);
-            let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
-            let ni = f.make_inst(d, &tys);
-            let olds: SmallVec<[Value; 2]> = f.inst_results(i).collect();
-            for (k, o) in olds.iter().enumerate() {
-                let nr = f.result(ni, k);
-                vmap.insert(*o, nr);
-            }
+            let ni = match f.num_results(i) {
+                0 => f.make_inst(d, &[]),
+                1 => {
+                    let old = f.first_result(i);
+                    let ni = f.make_inst(d, &[f.value_type(old)]);
+                    vmap.insert(old, f.first_result(ni));
+                    ni
+                }
+                _ => {
+                    let tys: SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
+                    let ni = f.make_inst(d, &tys);
+                    vmap.extend(f.inst_results(i).zip(f.inst_results(ni)));
+                    ni
+                }
+            };
             f.append_inst(nb, ni);
-            new.push(ni);
         }
     }
-    for ni in new {
+    for ni in (first_copy..f.insts.len()).map(Inst::new) {
         remap_inst(f, ni, &vmap);
         if f.inst(ni).is_terminator() {
-            for e in 0..num_edges(f, ni) {
-                let t = edge(f, ni, e).block;
-                if let Some(&c) = bmap.get(&t) {
-                    edge_mut(f, ni, e).block = c;
+            f.for_each_dest_mut(ni, |bc| {
+                if let Some(&dest) = bmap.get(&bc.block) {
+                    bc.block = dest;
                 }
-            }
+            });
         }
     }
-    let copies: Vec<Block> = r.iter().map(|b| bmap[b]).collect();
-    f.layout.extend(copies);
+    f.layout.extend(r.iter().map(|b| bmap[b]));
     bmap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_edges_keep_their_arguments_and_constant_group_order() {
+        let mut m = forge_ir::parse::parse_module(
+            r#"func @parallel(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 2
+  v3 = iconst.i64 3
+  v4 = iconst.i64 4
+  switch v0, block1 [0: block2(v1, v2), 1: block2(v0, v3), 2: block2(v0, v2)]
+block1:
+  jump block2(v1, v4)
+block2(v5: i64, v6: i64):
+  v7 = trunc.i32 v6
+  v8 = uext.i64 v7
+  v9 = icmp eq v2, v8
+  switch v8, block3 [0: block4]
+block3:
+  return v5
+block4:
+  return v6
+}
+"#,
+        )
+        .unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let term = f.terminator(f.layout[0]).unwrap();
+        let last = f.terminator(f.layout[1]).unwrap();
+        let root = edge(f, last, 0).block;
+        let old_args = (0..3).map(|e| edge(f, term, e).args).collect::<Vec<_>>();
+        let n = f.blocks.len();
+        assert!(split_one(f, &m.decls));
+        let first = edge(f, term, 0).block;
+        let second = edge(f, term, 1).block;
+        assert_eq!(first, Block::new(n));
+        assert_ne!(second, root);
+        assert!(second.index() > first.index());
+        assert_eq!(edge(f, term, 2).block, first);
+        assert_eq!(edge(f, last, 0).block, root);
+        for (e, args) in old_args.into_iter().enumerate() {
+            assert_eq!(edge(f, term, e).args, args);
+        }
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
 }
