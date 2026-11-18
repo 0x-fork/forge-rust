@@ -1699,7 +1699,9 @@ fn inline_into(
     let mut big: Option<CallerInfo> = None;
     // Copies taken per callee (see `REPEAT_MAX`).
     let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
-    let mut swept = level < OptLevel::O2;
+    // Only small callers can take a first dropped-result callee. A larger
+    // caller therefore has no nested dropped-result sites to revisit either.
+    let mut swept = level < OptLevel::O2 || orig_size > DROPPED_RESULT_CALLER;
     loop {
         let Some(b) = work.pop() else {
             if swept {
@@ -1995,22 +1997,22 @@ fn inline_call_ex(
     }
     let smap: Vec<StackSlot> = callee.slots.iter().map(|s| f.create_stack_slot(s.size, s.align)).collect();
     let sigmap: Vec<SigRef> = callee.sigs.iter().map(|s| f.import_signature(s.clone())).collect();
-    // Pass 1: create instructions and map results.
-    let mut pairs: Vec<(Inst, Inst)> = Vec::with_capacity(callee.insts.len());
-    for &cb in &callee.layout {
-        if skip(cb) {
-            continue;
-        }
-        let nb = bmap[cb.index()];
-        f.blocks[nb.index()].insts.reserve_exact(callee.block_insts(cb).len());
-        for &ci in callee.block_insts(cb) {
-            let tys: SmallVec<[Type; 2]> = callee.inst_results(ci).map(|v| callee.value_type(v)).collect();
-            let ni = f.make_inst(InstData::Trap { code: TrapCode(0) }, &tys);
-            for (k, r) in callee.inst_results(ci).enumerate() {
-                vmap[r.index()] = f.result(ni, k);
+    // Number the instructions and their results in layout order first:
+    // an operand can be defined in a block that follows its use in layout.
+    let cloned_blocks = || callee.layout.iter().copied().filter(|&cb| !skip(cb));
+    for cb in cloned_blocks() {
+        let dest = &mut f.blocks[bmap[cb.index()].index()].insts;
+        let insts = callee.block_insts(cb);
+        let first = f.results.len();
+        dest.extend((first..first + insts.len()).map(Inst::new));
+        for &ci in insts {
+            let ni = Inst::new(f.results.len());
+            let results = callee.results[ci.index()];
+            f.results.push(Results { first: f.values.len() as u32, len: results.len });
+            for k in 0..results.len {
+                let r = Value(results.first + u32::from(k));
+                vmap[r.index()] = f.make_value(callee.value_type(r), ValueDef::Result(ni, k));
             }
-            f.append_inst(nb, ni);
-            pairs.push((ci, ni));
         }
     }
     // Pass 2: remap operands.
@@ -2020,7 +2022,7 @@ fn inline_call_ex(
         r
     };
     let mut buf: SmallVec<[Value; 8]> = SmallVec::new();
-    for (ci, ni) in pairs {
+    for &ci in cloned_blocks().flat_map(|cb| callee.block_insts(cb)) {
         let list = |f: &mut Function, l: ValueList, buf: &mut SmallVec<[Value; 8]>| -> ValueList {
             buf.clear();
             buf.extend(callee.list(l).iter().map(|&v| mv(v)));
@@ -2069,7 +2071,7 @@ fn inline_call_ex(
                 d
             }
         };
-        f.insts[ni.index()] = d;
+        f.insts.push(d);
     }
     // Enter the inlined body.
     let entry_call = f.block_call(bmap[centry.index()], &[]);
