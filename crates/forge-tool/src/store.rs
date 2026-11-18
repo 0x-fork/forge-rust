@@ -175,6 +175,10 @@ fn unesc(s: &str) -> String {
     out
 }
 
+fn valid_blob_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
     /// Path relative to rustc's `--out-dir`.
@@ -235,23 +239,44 @@ impl Manifest {
         }
         let mut ended = false;
         for line in lines {
-            let f: Vec<&str> = line.split('\t').collect();
-            match (f[0], f.len()) {
-                ("crate", 2) => m.crate_name = unesc(f[1]),
-                ("created", 2) => m.created = f[1].parse().ok()?,
-                ("ms", 2) => m.compile_ms = f[1].parse().ok()?,
-                ("in", 3) => m.inputs.push((unesc(f[2]), f[1].to_string())),
-                ("env", 3) => m.env.push((unesc(f[1]), Some(unesc(f[2])))),
-                ("unset", 2) => m.env.push((unesc(f[1]), None)),
-                ("out", 5) => m.outputs.push(Output { sha: f[1].to_string(), size: f[2].parse().ok()?, exec: f[3] == "1", rel: unesc(f[4]) }),
-                ("dep", 3) => m.depinfo = Some((unesc(f[2]), f[1].to_string())),
-                ("stderr", 2) => m.stderr = f[1].to_string(),
-                ("stdout", 2) => m.stdout = f[1].to_string(),
-                ("end", 1) => ended = true,
+            let mut fields = line.split('\t');
+            match fields.next()? {
+                "crate" => m.crate_name = unesc(fields.next()?),
+                "created" => m.created = fields.next()?.parse().ok()?,
+                "ms" => m.compile_ms = fields.next()?.parse().ok()?,
+                "in" => {
+                    let sha = fields.next()?;
+                    m.inputs.push((unesc(fields.next()?), sha.to_string()));
+                }
+                "env" => m.env.push((unesc(fields.next()?), Some(unesc(fields.next()?)))),
+                "unset" => m.env.push((unesc(fields.next()?), None)),
+                "out" => {
+                    let sha = fields.next()?.to_string();
+                    let size = fields.next()?.parse().ok()?;
+                    let exec = match fields.next()? {
+                        "0" => false,
+                        "1" => true,
+                        _ => return None,
+                    };
+                    m.outputs.push(Output { sha, size, exec, rel: unesc(fields.next()?) });
+                }
+                "dep" => {
+                    let sha = fields.next()?;
+                    m.depinfo = Some((unesc(fields.next()?), sha.to_string()));
+                }
+                "stderr" => m.stderr = fields.next()?.to_string(),
+                "stdout" => m.stdout = fields.next()?.to_string(),
+                "end" => ended = true,
                 _ => return None,
             }
+            if fields.next().is_some() {
+                return None;
+            }
         }
-        ended.then_some(m)
+        (ended && m.outputs.iter().all(|o| valid_blob_id(&o.sha))
+            && valid_blob_id(&m.stderr) && (m.stdout.is_empty() || valid_blob_id(&m.stdout))
+            && m.depinfo.as_ref().is_none_or(|(_, sha)| valid_blob_id(sha)))
+            .then_some(m)
     }
 
     pub fn blobs(&self) -> impl Iterator<Item = (&str, u64)> {
@@ -742,6 +767,11 @@ mod tests {
         let text = m.to_text();
         assert_eq!(Manifest::parse(&text[..text.len() - 5]), None);
         assert_eq!(Manifest::parse(""), None);
+        let invalid = format!("aé{}", "0".repeat(61));
+        assert_eq!(invalid.len(), 64);
+        assert!(Manifest::parse(&text.replace(&m.outputs[0].sha, &invalid)).is_none());
+        assert!(Manifest::parse(&text.replace(&m.stderr, &"/".repeat(64))).is_none());
+        assert!(Manifest::parse(&text.replace("stdout\t\n", "stdout\tnot-a-digest\n")).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
