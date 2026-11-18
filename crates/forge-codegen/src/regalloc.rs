@@ -828,7 +828,8 @@ struct Interval {
     vreg: u32,
     class: RegClass,
     ranges: SmallVec<[Range; 2]>,
-    uses: SmallVec<[UsePos; 4]>,
+    /// This piece's part of the allocator's use-position table.
+    use_range: std::ops::Range<u32>,
     reg: u8,
     spilled: bool,
     /// Not 0: the piece starts at a loop header only to be reloaded outside
@@ -856,10 +857,14 @@ impl Interval {
         let k = self.ranges.partition_point(|r| r.to <= pos);
         k < self.ranges.len() && self.ranges[k].from <= pos
     }
+    #[inline]
+    fn uses<'a>(&self, uses: &'a [UsePos]) -> &'a [UsePos] {
+        &uses[self.use_range.start as usize..self.use_range.end as usize]
+    }
     /// First use needing a register at or after `from`.
     #[inline]
-    fn next_reg_use(&self, from: u32) -> Option<u32> {
-        self.uses.iter().find(|&&u| u & 1 != 0 && (u >> 1) >= from).map(|&u| u >> 1)
+    fn next_reg_use(&self, uses: &[UsePos], from: u32) -> Option<u32> {
+        self.uses(uses).iter().find(|&&u| u & 1 != 0 && (u >> 1) >= from).map(|&u| u >> 1)
     }
 }
 
@@ -1491,12 +1496,11 @@ impl RegAllocator {
                 }
                 ranges.push(Range { from, to });
             }
-            let uses: SmallVec<[UsePos; 4]> = uses_sorted.iter().copied().collect();
             self.intervals.push(Interval {
                 vreg: v as u32,
                 class: f.vreg_class[v],
                 ranges,
-                uses,
+                use_range: self.use_start[v]..self.use_start[v + 1],
                 reg: NO_REG,
                 spilled: false,
                 lazy_until: 0,
@@ -1849,7 +1853,7 @@ impl RegAllocator {
         }
         if lazy != 0 && !regs.iter().any(|r| free_until[r.index()] >= end.min(lazy)) {
             // No register is free through the loop: wait in the slot.
-            if let Some(fu) = cur.next_reg_use(start)
+            if let Some(fu) = cur.next_reg_use(&self.uses, start)
                 && (fu & !1) > start
             {
                 let (vreg, class) = (cur.vreg, cur.class);
@@ -1876,7 +1880,7 @@ impl RegAllocator {
         // A register for a prefix without any use only adds moves (and
         // reloads inside loops): let `alloc_blocked` spill or evict instead.
         let cur = &self.intervals[id as usize];
-        if cur.next_reg_use(start).is_none_or(|u| u >= eff) {
+        if cur.next_reg_use(&self.uses, start).is_none_or(|u| u >= eff) {
             return false;
         }
         // A split inside a loop that `cur` already lives at the entry of
@@ -1906,7 +1910,7 @@ impl RegAllocator {
     /// that a loop reads on every turn is the first one evicted in it, and
     /// every back edge reloads it.
     fn next_use_around(&self, it: &Interval, start: u32) -> u32 {
-        let u = it.next_reg_use(start).unwrap_or(u32::MAX);
+        let u = it.next_reg_use(&self.uses, start).unwrap_or(u32::MAX);
         let b = self.inst_block[(start / 2) as usize] as usize;
         let mut h = self.loop_inner[b];
         let mut back = if h != NONE { self.back_pos[b] } else { NONE };
@@ -1936,7 +1940,7 @@ impl RegAllocator {
         let mut block_pos = [u32::MAX; PREG_LIMIT as usize];
         let (start, end, first_use, vreg, class) = {
             let cur = &self.intervals[id as usize];
-            (cur.start(), cur.end(), cur.next_reg_use(cur.start()), cur.vreg, cur.class)
+            (cur.start(), cur.end(), cur.next_reg_use(&self.uses, cur.start()), cur.vreg, cur.class)
         };
         {
             let cur = &self.intervals[id as usize];
@@ -2052,7 +2056,7 @@ impl RegAllocator {
         let pe = pos & !1;
         let p = {
             let it = &self.intervals[id as usize];
-            match it.uses.iter().rev().filter(|&&u| u & 1 != 0).map(|&u| u >> 1).find(|&u| u < pe) {
+            match it.uses(&self.uses).iter().rev().filter(|&&u| u & 1 != 0).map(|&u| u >> 1).find(|&u| u < pe) {
                 // Not inside a loop that ends before `pos`: the blocks of
                 // that loop after the use (its header, when the body is
                 // laid out first) would find the value in its slot, and
@@ -2077,7 +2081,7 @@ impl RegAllocator {
         };
         let (rs, nu, vreg, class) = {
             let it = &self.intervals[rem as usize];
-            (it.start(), it.next_reg_use(it.start()), it.vreg, it.class)
+            (it.start(), it.next_reg_use(&self.uses, it.start()), it.vreg, it.class)
         };
         match nu {
             None => {
@@ -2122,14 +2126,15 @@ impl RegAllocator {
             child_ranges.extend_from_slice(&it.ranges[k..]);
             it.ranges.truncate(k);
         }
-        let u = it.uses.partition_point(|&u| (u >> 1) < at);
-        let child_uses: SmallVec<[UsePos; 4]> = it.uses[u..].iter().copied().collect();
-        it.uses.truncate(u);
+        let offset = it.uses(&self.uses).partition_point(|&u| (u >> 1) < at);
+        let split_use = it.use_range.start + offset as u32;
+        let child_uses = split_use..it.use_range.end;
+        it.use_range.end = split_use;
         let child = Interval {
             vreg: it.vreg,
             class: it.class,
             ranges: child_ranges,
-            uses: child_uses,
+            use_range: child_uses,
             reg: NO_REG,
             spilled: false,
             lazy_until: 0,
@@ -2255,7 +2260,7 @@ impl RegAllocator {
                 Some(x) => reg_at(x, if kind == OperandKind::Def { 2 * i + 1 } else { 2 * i }),
             }
         };
-        for &u in &it.uses {
+        for &u in it.uses(&self.uses) {
             let i = u >> 2;
             if u & 1 == 0 {
                 // A block argument.
@@ -2779,7 +2784,7 @@ impl RegAllocator {
             // register from the start of that block to the last of them
             // (`r..r2`), and waits in the slot before and after.
             let end = it.end();
-            let mut reads = it.uses.iter().filter(|&&u| u & 1 != 0).map(|&u| u >> 1);
+            let mut reads = it.uses(&self.uses).iter().filter(|&&u| u & 1 != 0).map(|&u| u >> 1);
             let (r, r2) = match reads.next() {
                 Some(u0) => {
                     let ub = self.inst_block[(u0 / 2) as usize];
@@ -2848,7 +2853,7 @@ impl RegAllocator {
                 }
             }
             // Parameters it is passed on to from there.
-            for &u in it.uses.iter().filter(|&&u| u & 1 == 0 && waits(u >> 1)) {
+            for &u in it.uses(&self.uses).iter().filter(|&&u| u & 1 == 0 && waits(u >> 1)) {
                 let b = self.inst_block[(u >> 2) as usize] as usize;
                 let bl = &f.blocks[b];
                 if bl.arg_len == 0 {
@@ -2954,8 +2959,7 @@ impl RegAllocator {
                     run_start = self.intervals[c as usize].start();
                 }
                 run_end = self.intervals[c as usize].end();
-                for ui in 0..self.intervals[c as usize].uses.len() {
-                    let u = self.intervals[c as usize].uses[ui];
+                for &u in self.intervals[c as usize].uses(&self.uses) {
                     let (p, pos) = (std::mem::replace(&mut prev, u >> 1), u >> 1);
                     if p == NONE || u & 1 == 0 {
                         continue;
@@ -3376,7 +3380,7 @@ impl RegAllocator {
                 it.ranges.iter().map(|r| (r.from, r.to)).collect::<Vec<_>>(),
                 it.reg,
                 it.spilled,
-                it.uses.iter().map(|u| (u >> 1, u & 1)).collect::<Vec<_>>()
+                it.uses(&self.uses).iter().map(|u| (u >> 1, u & 1)).collect::<Vec<_>>()
             );
         }
         for (p, f) in self.fixed.iter().enumerate() {
