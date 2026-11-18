@@ -51,6 +51,11 @@ fn implies(known: IntCC, q: IntCC) -> bool {
 struct State<'a> {
     dt: &'a DomTree,
     pure: FxHashMap<InstData, (Inst, Block)>,
+    /// A select must precede its uses in dominator order. If its condition
+    /// has never had a fact, scanning operands for that select cannot help.
+    /// Collisions in these bit sets only enable the ordinary scan earlier.
+    select_conditions: u64,
+    fact_conditions: u64,
     /// Known truth of condition values.
     facts: FxHashMap<Value, (bool, Block)>,
     /// Known relations `a cc b`.
@@ -59,11 +64,16 @@ struct State<'a> {
     upper: FxHashMap<Value, SmallVec<[(IntCC, Value, Block); 2]>>,
 }
 
+fn condition_bit(v: Value) -> u64 {
+    1 << (v.index() % 64)
+}
+
 impl State<'_> {
     fn fact(&self, v: Value, cur: Block) -> Option<bool> {
         self.facts.get(&v).filter(|(_, b)| self.dt.dominates(*b, cur)).map(|x| x.0)
     }
     fn set_fact(&mut self, v: Value, t: bool, at: Block) {
+        self.fact_conditions |= condition_bit(v);
         if self.fact(v, at).is_none() {
             self.facts.insert(v, (t, at));
         }
@@ -276,6 +286,8 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     let mut st = State {
         dt: &dt,
         pure: FxHashMap::with_capacity_and_hasher((live / 4).min(224), Default::default()),
+        select_conditions: 0,
+        fact_conditions: 0,
         facts: FxHashMap::default(),
         rel: FxHashMap::default(),
         upper: FxHashMap::default(),
@@ -942,7 +954,7 @@ fn process_block(
         // dominating branch) use the chosen arm directly, e.g. the
         // `select(done, null, p)` of an inlined `Iterator::next()` inside the
         // loop body where `done` is false.
-        if !st.facts.is_empty() {
+        if st.select_conditions & st.fact_conditions != 0 {
             let mut subst: SmallVec<[(Value, Value); 2]> = SmallVec::new();
             f.for_each_arg(inst, |v| {
                 let v = f.resolve(v);
@@ -979,6 +991,7 @@ fn process_block(
                         replaced = true;
                         continue;
                     }
+                    st.select_conditions |= condition_bit(f.resolve(cond));
                     None
                 }
                 _ => None,
@@ -1261,4 +1274,28 @@ fn push_fact(mem: &mut Vec<MemFact>, m: MemFact) {
         mem.remove(0);
     }
     mem.push(m);
+}
+
+#[test]
+fn select_operands_follow_branch_facts_after_condition_cse() {
+    let mut m = forge_ir::parse::parse_module(r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = icmp ult v0, v1
+  v3 = icmp ult v0, v1
+  v4 = select v3, v0, v1
+  brif v2, block1, block2
+block1:
+  return v4
+block2:
+  return v4
+}
+"#).unwrap();
+    let f = m.bodies[0].as_mut().unwrap();
+    let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+    assert!(cse(f, &cx));
+    for (&b, &expected) in f.layout[1..].iter().zip(f.block_params(f.layout[0])) {
+        let InstData::Return { args } = *f.inst(f.terminator(b).unwrap()) else { panic!("expected return") };
+        assert_eq!(f.list(args), &[expected]);
+    }
 }
