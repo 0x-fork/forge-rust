@@ -12,6 +12,8 @@ use crate::sha256::Sha256;
 const DRIVERS: &[&str] = &["cc", "c++", "clang", "clang++", "gcc", "g++"];
 const CHECK: &str = "forge-ccache-compiler-check";
 const WRAPPERS: &str = "__FORGE_NATIVE_WRAPPERS";
+const XCODE_DEVELOPER: &str = "__FORGE_NATIVE_DEVELOPER_DIR";
+const XCODE_SDK: &str = "__FORGE_NATIVE_SDKROOT";
 
 fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
     path.iter()
@@ -27,6 +29,7 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
         .collect();
     let path = std::env::join_paths(&dirs).unwrap_or(path);
     let check = format!("{CHECK} %compiler%");
+    cmd.env_remove(XCODE_DEVELOPER).env_remove(XCODE_SDK);
     if inherited.is_some() {
         cmd.env_remove(WRAPPERS);
         if std::env::var_os("CCACHE_COMPILERCHECK").as_deref() == Some(check.as_ref()) {
@@ -49,6 +52,9 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
             .env("CCACHE_NODIRECT", "1")
             .env_remove("CCACHE_DIRECT")
             .env("CCACHE_COMPILERCHECK", check);
+        if let Some((developer, sdk)) = pinned_xcode() {
+            cmd.env(XCODE_DEVELOPER, developer).env(XCODE_SDK, sdk);
+        }
         return;
     }
     cmd.env("PATH", path);
@@ -131,18 +137,51 @@ fn compiler_file(path: &Path) -> Option<fs::Metadata> {
     file.metadata().ok()
 }
 
+fn pinned_xcode() -> Option<(OsString, OsString)> {
+    if !cfg!(target_os = "macos")
+        || ["TOOLCHAINS", "xcrun_nocache", "xcrun_log", "xcrun_verbose"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+    {
+        return None;
+    }
+    let developer = std::env::var_os("DEVELOPER_DIR")?;
+    let sdk = std::env::var_os("SDKROOT")?;
+    (Path::new(&developer).is_absolute() && Path::new(&sdk).is_absolute())
+        .then_some((developer, sdk))
+}
+
+fn session_cc() -> Option<PathBuf> {
+    let (developer, sdk) = pinned_xcode()?;
+    // Cargo and build scripts can override the toolchain environment.
+    if std::env::var_os(XCODE_DEVELOPER).as_ref() != Some(&developer)
+        || std::env::var_os(XCODE_SDK).as_ref() != Some(&sdk)
+        || !Path::new(&sdk).is_dir()
+    {
+        return None;
+    }
+    let session = PathBuf::from(std::env::var_os("__FORGE_SESSION")?);
+    let tools = fs::read_to_string(crate::wrapper::link_tools_file(&session)).ok()?;
+    let cc = Path::new(&developer).join("Toolchains/XcodeDefault.xctoolchain/usr/bin/cc");
+    // The linker lookup runs in parallel with Cargo and may not be ready.
+    (Path::new(tools.lines().next()?) == cc)
+        .then(|| cc.canonicalize().ok())
+        .flatten()
+}
+
 fn compiler_identity(compiler: &Path) -> Option<String> {
     let resolved = if cfg!(target_os = "macos") && compiler.parent() == Some(Path::new("/usr/bin"))
     {
-        PathBuf::from(crate::front::xcrun(&[
-            "--find",
-            compiler.file_name()?.to_str()?,
-        ])?)
+        (compiler == Path::new("/usr/bin/cc"))
+            .then(session_cc)
+            .flatten()
+            .or_else(|| {
+                let driver = crate::front::xcrun(&["--find", compiler.file_name()?.to_str()?])?;
+                Path::new(&driver).canonicalize().ok()
+            })?
     } else {
-        compiler.to_owned()
-    }
-    .canonicalize()
-    .ok()?;
+        compiler.canonicalize().ok()?
+    };
     let metadata = compiler_file(&resolved)?;
     let mut hash = Sha256::new();
     hash.field("forge-native-compiler-v1");
