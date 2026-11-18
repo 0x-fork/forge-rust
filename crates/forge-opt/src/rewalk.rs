@@ -85,8 +85,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 fn clean_up(f: &mut Function, cx: &PassCtx) {
-    // Once a deterministic cleanup returns false, it will return false
-    // again until another cleanup changes the function.
+    // CSE may normalize operands even when it reports no change.
+    // Reuse no-op results only until the next CSE or reported mutation.
     #[derive(Clone, Copy)]
     enum Step {
         Dce,
@@ -101,8 +101,7 @@ fn clean_up(f: &mut Function, cx: &PassCtx) {
     for _ in 0..24 {
         let start = epoch;
         for step in [Dce, Cfg, Cse, Dce, Fact, Jump] {
-            let clean = &mut clean_at[step as usize];
-            if *clean == Some(epoch) {
+            if clean_at[step as usize] == Some(epoch) {
                 continue;
             }
             let changed = match step {
@@ -114,12 +113,15 @@ fn clean_up(f: &mut Function, cx: &PassCtx) {
             };
             if changed {
                 epoch += 1;
-            } else {
-                *clean = Some(epoch);
+            }
+            if matches!(step, Cse) {
+                clean_at.fill(None);
+            } else if !changed {
+                clean_at[step as usize] = Some(epoch);
             }
         }
         if epoch == start {
-            return;
+            break;
         }
     }
     crate::run_pass("cfg_simplify", f, cx);
@@ -525,4 +527,34 @@ fn replay_loops(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OptLevel;
+
+    #[test]
+    fn cleanup_revisits_cse_after_operand_normalization() {
+        let mut m = forge_ir::parse::parse_module(r#"
+func @f(i8) -> i8 export {
+block0(v0: i8):
+  v1 = iconst.i8 100
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block1:
+  v3 = iconst.i8 1
+  v4 = iadd v0, v3
+  v5, v6 = uadd_overflow v3, v0
+  return v6
+block2:
+  v7 = iconst.i8 0
+  return v7
+}
+"#).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        clean_up(f, &cx);
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Overflow { .. })), "{f}");
+    }
 }
