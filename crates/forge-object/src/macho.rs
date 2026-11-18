@@ -173,8 +173,21 @@ pub(crate) fn write(
         }
         let tls = d.kind == DataKind::ThreadLocal;
         let (scope, weak) = if d.linkage == Linkage::Import { (SymbolScope::Dynamic, false) } else { scope_of(d.linkage) };
+        // Only shorten names local to this object. The weak content-key
+        // names must also coalesce with constants from older objects.
+        let local_suffix = if keys[i].is_none()
+            && d.linkage == Linkage::Local
+            && d.kind == DataKind::ReadOnly
+            && decls.debug.is_none()
+        {
+            d.name.strip_prefix(ANON_DATA_PREFIX)
+        } else {
+            None
+        };
         let sym = obj.add_symbol(Symbol {
-            name: d.name.as_bytes().to_vec(),
+            // add_symbol mangles and indexes nonempty names. Skip that work
+            // when supplying a linker-private spelling below.
+            name: if keys[i].is_some() || local_suffix.is_some() { Vec::new() } else { d.name.as_bytes().to_vec() },
             value: 0,
             size: 0,
             kind: if tls { SymbolKind::Tls } else { SymbolKind::Data },
@@ -186,13 +199,18 @@ pub(crate) fn write(
         if let Some(k) = keys[i] {
             by_key.insert(k, i);
             let s = obj.symbol_mut(sym);
-            s.name.clear();
+            s.name.reserve_exact(10 + 22);
             s.name.extend_from_slice(b"l_forge.c.");
             // 22 digits of 6 bits: the object's string table is sorted.
             const DIGITS: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
             s.name.extend((0..22).map(|n| DIGITS[(k >> (6 * n)) as usize & 63]));
             s.scope = SymbolScope::Linkage;
             s.weak = true;
+        } else if let Some(suffix) = local_suffix {
+            let name = &mut obj.symbol_mut(sym).name;
+            name.reserve_exact(3 + suffix.len());
+            name.extend_from_slice(b"lA.");
+            name.extend_from_slice(suffix.as_bytes());
         } else if d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX) {
             obj.symbol_mut(sym).name.insert(0, b'l');
         }
@@ -597,9 +615,19 @@ block0(v0: i64):
         assert!(keyed.iter().all(|s| s.is_weak() && s.is_global()));
         assert_ne!(keyed[0].name(), keyed[1].name());
         assert!(addr("_named").is_some());
-        // Without folding they keep their own names.
+        // Without folding both allocations retain distinct local symbols.
         let addr = |n: &str| plain.symbols().find(|s| s.name() == Ok(n)).map(|s| s.address());
-        assert!(addr("l___forge_alloc.0").is_some() && addr("l___forge_alloc.1").is_some());
+        assert!(addr("lA.0").is_some() && addr("lA.1").is_some());
+    }
+
+    #[test]
+    fn debug_keeps_local_allocation_name() {
+        let mut m = forge_ir::parse::parse_module(r#"data @__forge_alloc.7 local rodata align 1 = "a""#).unwrap();
+        m.decls.debug = Some(Default::default());
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert!(obj.symbols().any(|s| s.name() == Ok("l___forge_alloc.7")));
     }
 
     // The names of the constants of a module with a path string, a
@@ -649,7 +677,7 @@ block0(v0: i64):
         };
         let mut syms: Vec<(bool, u64, String)> = obj
             .symbols()
-            .filter(|s| s.name().is_ok_and(|n| n.starts_with("l_")))
+            .filter(|s| s.name().is_ok_and(|n| n.starts_with("l_forge.c.") || n.starts_with("lA.")))
             .map(|s| (in_data(&s), s.address(), s.name().unwrap().to_string()))
             .collect();
         syms.sort();
@@ -682,7 +710,7 @@ data @u local rodata align 1 = "de"
         assert!(a[0].starts_with("l_forge.c.") && a[1].starts_with("l_forge.c."));
         assert!(a[0] != b[0] && a[1] != b[1] && a[0] != a[1]);
         // A local function is another one in another object.
-        assert_eq!(a[2], "l___forge_alloc.2");
+        assert_eq!(a[2], "lA.2");
         // A hidden one is the same everywhere.
         assert!(a[3].starts_with("l_forge.c."));
         assert_eq!(a[3], b[3]);
