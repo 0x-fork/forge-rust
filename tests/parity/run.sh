@@ -15,9 +15,9 @@
 #   FORGE_BACKEND  the plugin (default: target-plugin/release/librustc_codegen_forge.dylib)
 #
 # Prints one line per crate and mode:
-#   crate mode | cargo pass/fail/ignored | forge pass/fail/ignored | SAME or DIFF
-# and, for a DIFF, the tests whose outcome differs (in $PARITY_DIR/logs/*.diff).
-# Exits 1 if any outcome differs.
+#   crate mode | cargo pass/fail/ignored | forge pass/fail/ignored | SAME, DIFF or INCOMPLETE
+# Differences and incomplete runs are recorded in $PARITY_DIR/logs/*.diff.
+# Exits 1 for a difference or when either backend never reached a test summary.
 #
 # Tests that fail with cargo too (trybuild UI tests against a newer nightly)
 # count as SAME. No known difference. The one of 2026-11-15,
@@ -90,7 +90,17 @@ run_crate() {
     (cd "$src" && CARGO_TARGET_DIR=$DIR/target/$name.forge "$FORGE" test -j"$JOBS" $flag --no-fail-fast $extra) > "$fl" 2>&1
     fi
     outcomes "$cl" > "$cl.out"; outcomes "$fl" > "$fl.out"
-    if diff "$cl.out" "$fl.out" > "$DIR/logs/$name.$mode.diff" && [ "$(summary "$cl")" = "$(summary "$fl")" ]; then verdict=SAME; else verdict=DIFF; rc=1; fi
+    diagnostics="$DIR/logs/$name.$mode.diff"
+    if ! grep -q '^test result:' "$cl" || ! grep -q '^test result:' "$fl"; then
+      printf 'Expected a test summary from both backends. See %s and %s.\n' "$cl" "$fl" > "$diagnostics"
+      verdict=INCOMPLETE
+      rc=1
+    elif diff "$cl.out" "$fl.out" > "$diagnostics" && [ "$(summary "$cl")" = "$(summary "$fl")" ]; then
+      verdict=SAME
+    else
+      verdict=DIFF
+      rc=1
+    fi
     printf '%-22s %-8s | cargo %-22s | forge %-22s | %s\n' "$name" "$mode" "$(summary "$cl")" "$(summary "$fl")" "$verdict"
   done
   return $rc
@@ -107,5 +117,5 @@ else
   status=$?
   [ $status -eq 0 ] || status=1
 fi
-[ $status -eq 0 ] || echo "outcomes differ: see $DIR/logs/*.diff"
+[ $status -eq 0 ] || echo "See parity diagnostics in $DIR/logs/*.diff."
 exit $status
