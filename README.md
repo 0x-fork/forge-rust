@@ -313,7 +313,10 @@ lets a registry crate with a build script be shared between projects.
 one manifest per unit. Files enter and leave it with APFS `clonefile`:
 `target/` and the store share disk blocks, copy-on-write, so neither can
 corrupt the other and a hit costs no disk space. On other filesystems, or
-across volumes, it degrades to a copy. `forge store gc` drops units not
+across volumes, it degrades to a copy. On APFS, a rebuilt output that is
+byte-identical to an existing store blob can share its blocks too. Each
+worktree keeps its own Cargo fingerprints and incremental state.
+`forge store gc` drops units not
 used for 30 days (or the least recently used ones above `--max-size`) and
 then the files no unit refers to. A missing or truncated file is a miss,
 never an error.
@@ -491,8 +494,9 @@ Disk, for bench/realworld built in 6 directories:
 | **total** | **226.8 MB** | **45.5 MB (5.0× less)** |
 
 Each further project costs 37.8 MB with cargo and 0.93 MB with forge. `du`
-cannot see this (it reports 42 MB per `target/`: clones look like copies);
-`forge du` asks APFS how many bytes each file owns exclusively.
+cannot see this (it reports 42 MB per `target/`: clones look like copies).
+`forge du` asks APFS how many bytes each file owns exclusively. Shared
+blocks can also come from clones within a single `target/` directory.
 
 `tests/run_forge_cargo.sh` checks, end to end (68 checks): same program
 output as cargo's build; no stale hit after changing a source file, an

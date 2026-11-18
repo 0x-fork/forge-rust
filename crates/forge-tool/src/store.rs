@@ -60,6 +60,34 @@ fn try_clone(_src: &Path, _dst: &Path) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+fn can_replace_clone(path: &Path) -> bool {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn listxattr(path: *const c_char, names: *mut c_char, size: usize, options: c_int) -> isize;
+        fn acl_get_link_np(path: *const c_char, acl_type: c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+    const XATTR_NOFOLLOW: c_int = 1;
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else { return false };
+    // An output's path can carry attributes and access rules independently
+    // of its contents. Only reclone plain files.
+    // SAFETY: path is NUL-terminated and the query passes no output buffer.
+    unsafe {
+        if listxattr(path.as_ptr(), std::ptr::null_mut(), 0, XATTR_NOFOLLOW) != 0 {
+            return false;
+        }
+        let acl = acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED);
+        if acl.is_null() {
+            // Darwin reports ENOENT for an existing file without an ACL.
+            return io::Error::last_os_error().kind() == io::ErrorKind::NotFound;
+        }
+        acl_free(acl);
+        false
+    }
+}
+
 /// Copy-on-write clone of `src` at `dst` (which must not exist), or a plain
 /// copy where the filesystem cannot clone.
 pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<Method> {
@@ -271,15 +299,83 @@ impl Store {
     pub fn ingest_file(&self, file: &Path, sha: &str) -> io::Result<Method> {
         let blob = self.blob_path(sha);
         if blob.exists() {
-            // Keep it out of reach of a concurrent `gc` sweep.
-            let _ = fs::File::open(&blob).and_then(|f| f.set_modified(SystemTime::now()));
-            return Ok(Method::Clone);
+            return Ok(self.share_existing(file, &blob, sha));
         }
         fs::create_dir_all(blob.parent().unwrap())?;
         let tmp = self.tmp_path();
         let method = clone_or_copy(file, &tmp)?;
-        fs::rename(&tmp, &blob)?;
-        Ok(method)
+        // Two worktrees can produce the same bytes at once. Keep the first
+        // blob so their outputs can share one set of blocks.
+        match fs::hard_link(&tmp, &blob) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                Ok(method)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Ok(self.share_existing(file, &blob, sha))
+            }
+            Err(_) => fs::rename(&tmp, &blob).map(|()| method),
+        }
+    }
+
+    fn share_existing(&self, file: &Path, blob: &Path, sha: &str) -> Method {
+        // Keep it out of reach of a concurrent `gc` sweep.
+        let _ = fs::File::open(blob).and_then(|f| f.set_modified(SystemTime::now()));
+        #[cfg(target_os = "macos")]
+        if self.reclone_output(file, blob, sha).is_ok() {
+            return Method::Clone;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (file, sha);
+        Method::Copy
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reclone_output(&self, file: &Path, blob: &Path, sha: &str) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let md = fs::symlink_metadata(file)?;
+        let src = fs::symlink_metadata(blob)?;
+        if !md.is_file() || !src.is_file() || md.len() != src.len() || md.dev() != src.dev()
+            || md.nlink() != 1 || md.uid() != src.uid() || md.gid() != src.gid()
+            || std::os::macos::fs::MetadataExt::st_flags(&md) != 0
+            || std::os::macos::fs::MetadataExt::st_flags(&src) != 0
+            || !can_replace_clone(file) || !can_replace_clone(blob)
+        {
+            return Err(io::Error::other("file cannot be safely replaced with a clone"));
+        }
+        let tmp = self.tmp_path();
+        if !try_clone(blob, &tmp) {
+            return Err(io::Error::other("file could not be cloned"));
+        }
+        let result = (|| {
+            // A damaged store entry must never replace a successful compiler
+            // output. Verify the temporary clone before publishing it.
+            if sha256::hex_of(&fs::read(&tmp)?) != sha {
+                return Err(io::Error::other("stored blob does not match its hash"));
+            }
+            let clone = fs::File::options().write(true).open(&tmp)?;
+            let cloned = clone.metadata()?;
+            if cloned.uid() != md.uid() || cloned.gid() != md.gid()
+                || std::os::macos::fs::MetadataExt::st_flags(&cloned) != 0 || !can_replace_clone(&tmp)
+            {
+                return Err(io::Error::other("clone metadata differs"));
+            }
+            clone.set_permissions(md.permissions())?;
+            clone.set_times(fs::FileTimes::new().set_accessed(md.accessed()?).set_modified(md.modified()?))?;
+            let current = fs::symlink_metadata(file)?;
+            if (current.ino(), current.ctime(), current.ctime_nsec(), current.nlink()) !=
+                (md.ino(), md.ctime(), md.ctime_nsec(), md.nlink())
+            {
+                return Err(io::Error::other("compiler output changed"));
+            }
+            fs::rename(&tmp, file)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
@@ -647,6 +743,41 @@ mod tests {
         put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "two", b"same");
         let st = store.status();
         assert_eq!((st.units, st.blobs), (2, 2), "one output blob + one stderr blob");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn independent_outputs_share_the_existing_blob() {
+        let dir = test_dir("reclone");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let bytes = vec![b'a'; 64 * 1024];
+        let sha = sha256::hex_of(&bytes);
+        let first = dir.join("first");
+        let second = dir.join("second");
+        fs::write(&first, &bytes).unwrap();
+        fs::write(&second, &bytes).unwrap();
+        let expected_mode = fs::Permissions::from_mode(0o750);
+        fs::set_permissions(&second, expected_mode.clone()).unwrap();
+        let time = fs::metadata(&second).unwrap().modified().unwrap();
+        if store.ingest_file(&first, &sha).unwrap() == Method::Clone {
+            assert_eq!(store.ingest_file(&second, &sha).unwrap(), Method::Clone);
+            let metadata = fs::metadata(&second).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, expected_mode.mode());
+            assert_eq!(metadata.modified().unwrap(), time);
+            if let Some(bytes) = private_size(&second) {
+                assert_eq!(bytes, 0);
+            }
+            // These are clones, so a caller may write to its own file.
+            fs::write(&second, b"edited").unwrap();
+            assert_eq!(fs::read(&first).unwrap(), bytes);
+
+            // Even same-sized corruption cannot overwrite a fresh output.
+            fs::write(store.blob_path(&sha), vec![b'b'; bytes.len()]).unwrap();
+            fs::write(&second, &bytes).unwrap();
+            assert_eq!(store.ingest_file(&second, &sha).unwrap(), Method::Copy);
+            assert_eq!(fs::read(&second).unwrap(), bytes);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

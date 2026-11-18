@@ -1048,7 +1048,7 @@ pub fn du_cmd(args: &[String]) -> i32 {
     for dir in dirs {
         let mut total = (0, 0, false);
         walk(&dir, &mut HashSet::new(), &mut total);
-        println!("{}: {} on disk, {} of it shared with clones (the store), {} its own", dir.display(), human(total.0), human(total.0 - total.1), human(total.1));
+        println!("{}: {} allocated across files, {} shared with clones, {} exclusive to individual files", dir.display(), human(total.0), human(total.0 - total.1), human(total.1));
         if total.2 {
             println!("  (this filesystem does not report shared blocks)");
         }
