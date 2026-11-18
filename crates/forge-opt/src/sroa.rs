@@ -21,7 +21,17 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let c = crate::slotfwd::const_copies(f, cx);
+    if f.slots.is_empty() {
+        return false;
+    }
+    // Only a copy from a data symbol can initialize a slot to constant
+    // data. Other copies need no whole-function constant-copy analysis.
+    let c = f.layout_insts().any(|(_, i)| match *f.inst(i) {
+        InstData::MemOp { kind: MemOpKind::Copy, args: [_, src, _] } => {
+            matches!(f.value_inst_data(src), Some(InstData::SymbolAddr { sym: Symbol::Data(_), .. }))
+        }
+        _ => false,
+    }) && crate::slotfwd::const_copies(f, cx);
     let a = crate::slotfwd::run(f, cx);
     sroa(f) | a | c
 }
@@ -239,10 +249,18 @@ pub fn sroa(f: &mut Function) -> bool {
     // predecessors into ordinary jumps: a later pad split would lose
     // their exception pointer. Capture it on private pads first.
     let split = forge_ir::unwind::needs_unwind_split(f) && forge_ir::unwind::split_unwind_edges(f);
-    let removed = remove_unreachable_blocks(f) | split;
-    let ana = crate::util::analyses_rpo(f);
+    // Slot forwarding normally leaves the dominator tree cached. Its RPO
+    // already identifies all reachable blocks. If the layout shrinks,
+    // refresh the CFG to drop the removed blocks' outgoing edges.
+    let mut ana = crate::util::analyses_dom(f);
+    let pruned = ana.dt().rpo.len() != f.layout.len();
+    if pruned {
+        f.layout.retain(|b| ana.dt().is_reachable(*b));
+        ana = crate::util::analyses_dom(f);
+    }
+    let removed = pruned || split;
     let cfg = &ana.cfg;
-    let rpo = ana.rpo();
+    let rpo = &ana.dt().rpo;
     let mut an = analyze(f, rpo);
     let mut regions = restrict(f, cfg, &mut an);
     if an.slots.iter().all(|s| s.bad || (s.accesses.is_empty() && s.memops.is_empty())) {
@@ -256,7 +274,7 @@ pub fn sroa(f: &mut Function) -> bool {
             regions = restrict(f, cfg, &mut an);
         }
     }
-    changed |= promote(f, &an, &cfg, &regions);
+    changed |= promote(f, &an, cfg, ana.dt(), &regions);
     if changed {
         crate::dce::dce(f);
     }
@@ -453,7 +471,7 @@ fn partition(accs: &[Access]) -> Option<(Vec<Field>, Vec<(usize, u32)>)> {
     Some((fields, map))
 }
 
-fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>]) -> bool {
+fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[Option<BitSet>]) -> bool {
     let mut var_ty: Vec<Type> = Vec::new();
     let mut acc_of: Vec<u32> = vec![u32::MAX; f.insts.len()];
     let mut accs: Vec<AccInfo> = Vec::new();
@@ -528,16 +546,6 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, regions: &[Option<BitSet>
         return false;
     }
     let nvars = var_ty.len();
-    // `cfg` is the cached one unless the function changed since: the
-    // dominator tree then comes with it, and stays for the next pass.
-    let ana = crate::util::analyses_dom(f);
-    let own;
-    let dt: &DomTree = if std::ptr::eq(&ana.cfg, cfg) {
-        ana.dt()
-    } else {
-        own = DomTree::compute(f, cfg);
-        &own
-    };
     let nb = f.blocks.len();
 
     // Per-var def blocks and upward-exposed use blocks.
@@ -884,4 +892,35 @@ fn insert_bits(f: &mut Function, out: &mut Vec<Inst>, old: Value, val: Value, sh
     out.push(ki);
     let cleared = push1(f, out, InstData::Binary { op: BinaryOp::Band, args: [old, kv] }, fty);
     push1(f, out, InstData::Binary { op: BinaryOp::Bor, args: [cleared, x] }, fty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_unreachable_predecessor_with_slots() {
+        let mut module = forge_ir::parse::parse_module(
+            r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store v0, v1
+  jump block2
+block1:
+  jump block2
+block2:
+  v2 = load.i64 v1
+  return v2
+}
+"#,
+        ).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let dead = f.layout[1];
+        assert!(sroa(f));
+        assert!(!f.layout.contains(&dead));
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+        assert!(!sroa(f));
+    }
 }
