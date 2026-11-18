@@ -323,7 +323,8 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
             let id = intern(&mut table, syms, name);
             let s = &mut syms[id as usize];
             s.own = link == ir::Linkage::Local;
-            s.root = link.is_definition() && (link != ir::Linkage::Local || kind == ir::DataKind::MachOInitFuncs.name());
+            s.root = link.is_definition()
+                && (link != ir::Linkage::Local || [ir::DataKind::MachOInitFuncs.name(), ir::DataKind::MachOConstInitFuncs.name()].contains(&kind));
             if link.is_definition() {
                 // The relocations follow the contents (a string, with `\`
                 // escapes).

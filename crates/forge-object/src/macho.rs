@@ -252,6 +252,7 @@ pub(crate) fn write(
     // the next string.
     let mut const_secs: Vec<(u64, SectionId)> = Vec::new();
     let mut init_funcs = None;
+    let mut const_init_funcs = None;
     for i in order {
         let d = &decls.datas[i];
         if d.linkage == Linkage::Import || dcanon[i] != i as u32 || same_key[i] {
@@ -260,9 +261,14 @@ pub(crate) fn write(
         let align = d.align.max(1) as u64;
         let all_zero = d.relocs.is_empty() && d.bytes.iter().all(|&b| b == 0);
         let sec = match d.kind {
-            DataKind::MachOInitFuncs => {
-                let sec = *init_funcs.get_or_insert_with(|| {
-                    let id = obj.add_section(b"__DATA".to_vec(), b"__mod_init_func".to_vec(), SectionKind::Data);
+            DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => {
+                let (slot, segment): (_, &[u8]) = if d.kind == DataKind::MachOConstInitFuncs {
+                    (&mut const_init_funcs, b"__DATA_CONST")
+                } else {
+                    (&mut init_funcs, b"__DATA")
+                };
+                let sec = *slot.get_or_insert_with(|| {
+                    let id = obj.add_section(segment.to_vec(), b"__mod_init_func".to_vec(), SectionKind::Data);
                     obj.section_mut(id).flags = object::SectionFlags::MachO { flags: macho::S_MOD_INIT_FUNC_POINTERS };
                     id
                 });

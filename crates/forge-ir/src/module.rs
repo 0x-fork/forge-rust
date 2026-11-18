@@ -92,17 +92,24 @@ pub enum DataKind {
     Zeroed,
     /// A pointer table consumed by the Mach-O loader before main.
     MachOInitFuncs,
+    /// An initializer table placed in __DATA_CONST.
+    MachOConstInitFuncs,
     /// Thread-local data (initialized from contents).
     ThreadLocal,
 }
 
 impl DataKind {
+    pub const fn is_macho_initializer(self) -> bool {
+        matches!(self, Self::MachOInitFuncs | Self::MachOConstInitFuncs)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             DataKind::ReadOnly => "rodata",
             DataKind::Writable => "data",
             DataKind::Zeroed => "bss",
             DataKind::MachOInitFuncs => "macho_init_funcs",
+            DataKind::MachOConstInitFuncs => "macho_const_init_funcs",
             DataKind::ThreadLocal => "tls",
         }
     }
@@ -112,6 +119,7 @@ impl DataKind {
             "data" => DataKind::Writable,
             "bss" => DataKind::Zeroed,
             "macho_init_funcs" => DataKind::MachOInitFuncs,
+            "macho_const_init_funcs" => DataKind::MachOConstInitFuncs,
             "tls" => DataKind::ThreadLocal,
             _ => return None,
         })

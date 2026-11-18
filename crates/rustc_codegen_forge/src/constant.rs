@@ -226,6 +226,20 @@ fn weak_import_cell<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, na
     })
 }
 
+fn macho_initializer(section: &str) -> Option<DataKind> {
+    let mut fields = section.split(',').map(str::trim);
+    let segment = fields.next()?;
+    if fields.next()? != "__mod_init_func" {
+        return None;
+    }
+    match (segment, fields.next(), fields.next(), fields.next()) {
+        ("__DATA", None, None, None) => Some(DataKind::MachOInitFuncs),
+        ("__DATA", Some("mod_init_funcs"), None | Some("" | "none"), None) => Some(DataKind::MachOInitFuncs),
+        ("__DATA_CONST", Some("mod_init_funcs"), None | Some("" | "none"), None) => Some(DataKind::MachOConstInitFuncs),
+        _ => None,
+    }
+}
+
 pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definition: bool) -> DataId {
     let tcx = mcx.tcx;
     let attrs = tcx.codegen_fn_attrs(def_id);
@@ -251,9 +265,9 @@ pub(crate) fn data_id_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId, definiti
     let kind = if tls {
         DataKind::ThreadLocal
     } else if tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::MachO
-        && attrs.link_section.is_some_and(|s| matches!(s.as_str(), "__DATA,__mod_init_func" | "__DATA,__mod_init_func,mod_init_funcs"))
+        && let Some(kind) = attrs.link_section.and_then(|s| macho_initializer(s.as_str()))
     {
-        DataKind::MachOInitFuncs
+        kind
     } else if nested {
         if tcx.is_mutable_static(def_id) { DataKind::Writable } else { DataKind::ReadOnly }
     } else if tcx.is_mutable_static(def_id) || !tcx.type_of(def_id).skip_binder().is_freeze(tcx, ty::TypingEnv::fully_monomorphized()) {

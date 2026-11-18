@@ -23,11 +23,18 @@ static FIRST: extern "C" fn() = increment;
 #[unsafe(link_section = "__DATA,__mod_init_func")]
 static SECOND: extern "C" fn() = increment;
 
+#[used]
+#[unsafe(link_section = "__DATA, __mod_init_func, mod_init_funcs,none")]
+static THIRD: extern "C" fn() = increment;
+#[used]
+#[unsafe(link_section = "__DATA_CONST,__mod_init_func,mod_init_funcs")]
+static FOURTH: extern "C" fn() = increment;
+
 pub fn count() -> usize {
     COUNT.load(Ordering::Relaxed)
 }
 RS
-echo 'fn main() { assert_eq!(hooks::count(), 2); }' >main.rs
+echo 'fn main() { assert_eq!(hooks::count(), 4); }' >main.rs
 
 for mode in llvm off on; do
     mkdir "$mode"

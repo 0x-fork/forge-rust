@@ -137,7 +137,7 @@ pub(crate) fn write(
         let std = match d.kind {
             DataKind::ReadOnly if d.relocs.is_empty() => StandardSection::ReadOnlyData,
             DataKind::ReadOnly => StandardSection::ReadOnlyDataWithRel,
-            DataKind::MachOInitFuncs => return Err(ObjectError("Mach-O initializers require a Mach-O target".into())),
+            DataKind::MachOInitFuncs | DataKind::MachOConstInitFuncs => return Err(ObjectError("Mach-O initializers require a Mach-O target".into())),
             DataKind::Writable => StandardSection::Data,
             DataKind::Zeroed => StandardSection::UninitializedData,
             DataKind::ThreadLocal if all_zero => StandardSection::UninitializedTls,
