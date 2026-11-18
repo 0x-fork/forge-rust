@@ -31,8 +31,46 @@ use crate::util::*;
 const MAX_LOOP: usize = 48;
 const MAX_REGION: usize = 4096;
 
+fn walk_inst(d: &InstData) -> bool {
+    match d {
+        InstData::Load { flags, .. } => !flags.contains(MemFlags::VOLATILE),
+        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => true,
+        d => d.is_pure(),
+    }
+}
+
+/// Each of the two disjoint loops needs a non-forward edge in any block
+/// order. Both endpoints must fit in the loop and contain only walk
+/// instructions. Block IDs give us an order without building a layout map.
+fn may_have_two_walks(f: &Function) -> bool {
+    let mut found = false;
+    for &b in &f.layout {
+        let insts = f.block_insts(b);
+        let Some(&t) = insts.last() else { continue };
+        if insts.len() > MAX_LOOP {
+            continue;
+        }
+        let mut back = false;
+        f.for_each_dest(t, |d| {
+            if d.block == b {
+                back = true;
+            } else if !back && d.block < b {
+                let dest = f.block_insts(d.block);
+                back = insts.len() + dest.len() <= MAX_LOOP && dest.iter().all(|&i| walk_inst(f.inst(i)));
+            }
+        });
+        if back && insts.iter().all(|&i| walk_inst(f.inst(i))) {
+            if found {
+                return true;
+            }
+            found = true;
+        }
+    }
+    false
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    if !may_have_loops(f) {
+    if !may_have_two_walks(f) {
         return false;
     }
     let mut changed = false;
@@ -41,20 +79,50 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             break;
         }
         changed = true;
-        for _ in 0..24 {
-            // A block must hold nothing but its `brif` to be threaded over.
-            let mut c = crate::run_pass("dce", f, cx);
-            c |= crate::run_pass("cfg_simplify", f, cx);
-            c |= crate::run_pass("cse", f, cx);
-            c |= crate::run_pass("dce", f, cx);
-            let t = crate::thread::fact_thread(f) | crate::thread::jump_thread(f);
-            if !c && !t {
-                break;
-            }
-        }
-        crate::run_pass("cfg_simplify", f, cx);
+        clean_up(f, cx);
     }
     changed
+}
+
+fn clean_up(f: &mut Function, cx: &PassCtx) {
+    // Once a deterministic cleanup returns false, it will return false
+    // again until another cleanup changes the function.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Dce,
+        Cfg,
+        Cse,
+        Fact,
+        Jump,
+    }
+    use Step::*;
+    let mut epoch = 0;
+    let mut clean_at = [None; 5];
+    for _ in 0..24 {
+        let start = epoch;
+        for step in [Dce, Cfg, Cse, Dce, Fact, Jump] {
+            let clean = &mut clean_at[step as usize];
+            if *clean == Some(epoch) {
+                continue;
+            }
+            let changed = match step {
+                Dce => crate::run_pass("dce", f, cx),
+                Cfg => crate::run_pass("cfg_simplify", f, cx),
+                Cse => crate::run_pass("cse", f, cx),
+                Fact => crate::thread::fact_thread(f),
+                Jump => crate::thread::jump_thread(f),
+            };
+            if changed {
+                epoch += 1;
+            } else {
+                *clean = Some(epoch);
+            }
+        }
+        if epoch == start {
+            return;
+        }
+    }
+    crate::run_pass("cfg_simplify", f, cx);
 }
 
 struct Cand {
@@ -81,15 +149,8 @@ fn candidate(f: &Function, cfg: &Cfg, l: &forge_ir::analysis::Loop) -> Option<Ca
         if size > MAX_LOOP {
             return None;
         }
-        for &i in f.block_insts(b) {
-            let ok = match f.inst(i) {
-                InstData::Load { flags, .. } => !flags.contains(MemFlags::VOLATILE),
-                InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => true,
-                d => d.is_pure(),
-            };
-            if !ok {
-                return None;
-            }
+        if !f.block_insts(b).iter().all(|&i| walk_inst(f.inst(i))) {
+            return None;
         }
     }
     let mut in_loop = BitSet::new(f.blocks.len());
