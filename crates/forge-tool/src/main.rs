@@ -22,6 +22,7 @@
 
 mod front;
 mod install;
+mod native_cache;
 mod sha256;
 mod store;
 mod wrapper;
@@ -56,7 +57,8 @@ fn usage() -> ExitCode {
          \x20 forge du [DIR]                     real disk use of a target dir\n\
          \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\n\
          environment: FORGE_STORE (default ~/.forge/store), FORGE_HOME, FORGE_BACKEND, FORGE_THREADS,\n\
-         \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\n\
+         \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\
+         \x20 FORGE_NATIVE_CACHE=0 (disable automatic ccache for C/C++ dependencies)\n\n\
          IR tools:\n  forge compile in.fir -o out.o [-O0..-O3] [--verify] [--target T] [-j N]\n  forge disasm in.fir [-O..]\n  forge opt in.fir [-O..]          (print optimized IR)\n  forge bench in.fir [-O..] [-n ITERS] [-j N]\n  forge gen out.fir [NUM_FUNCS] [--big]"
     );
     ExitCode::from(2)
@@ -325,6 +327,9 @@ fn gen_big(n: usize) -> String {
 fn main() -> ExitCode {
     let code = |c: i32| ExitCode::from(c.clamp(0, 255) as u8);
     let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(status) = native_cache::run(&os_args) {
+        return ExitCode::from(status);
+    }
     let Some(argv) = os_args.iter().map(|a| a.to_str().map(str::to_string)).collect::<Option<Vec<String>>>() else {
         // An argument that is not Unicode: nothing here can parse or key
         // it. Run what we stand in for (rustc as a wrapper, cargo otherwise).

@@ -1,0 +1,189 @@
+//! Let ccache intercept compiler names resolved through Cargo's PATH.
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::sha256::Sha256;
+
+const DRIVERS: &[&str] = &["cc", "c++", "clang", "clang++", "gcc", "g++"];
+const CHECK: &str = "forge-ccache-compiler-check";
+const WRAPPERS: &str = "__FORGE_NATIVE_WRAPPERS";
+
+fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
+    path.iter()
+        .map(|dir| dir.join(name))
+        .find(|file| fs::metadata(file).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
+        .and_then(|file| std::path::absolute(file).ok())
+}
+
+pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
+    let inherited = std::env::var_os(WRAPPERS);
+    let dirs: Vec<_> = std::env::split_paths(&path)
+        .filter(|dir| Some(dir.as_os_str()) != inherited.as_deref())
+        .collect();
+    let path = std::env::join_paths(&dirs).unwrap_or(path);
+    let check = format!("{CHECK} %compiler%");
+    if inherited.is_some() {
+        cmd.env_remove(WRAPPERS);
+        if std::env::var_os("CCACHE_COMPILERCHECK").as_deref() == Some(check.as_ref()) {
+            cmd.env_remove("CCACHE_COMPILERCHECK")
+                .env_remove("CCACHE_NODIRECT");
+        }
+    }
+    if !no_store
+        && std::env::var_os("FORGE_NATIVE_CACHE").as_deref() != Some(OsStr::new("0"))
+        && let Some(cache) = find(&dirs, OsStr::new("ccache"))
+        && respects_path(&cache, &path)
+        && let Some(wrappers) = make_wrappers(&dirs, &cache)
+        && let Ok(path) = std::env::join_paths(std::iter::once(&wrappers).chain(&dirs))
+    {
+        // Preprocess even on hits so the appearance of a previously absent
+        // header affects the result. The check identifies the Xcode compiler
+        // behind /usr/bin/cc without bypassing that launcher's SDK selection.
+        cmd.env(WRAPPERS, wrappers)
+            .env("PATH", path)
+            .env("CCACHE_NODIRECT", "1")
+            .env_remove("CCACHE_DIRECT")
+            .env("CCACHE_COMPILERCHECK", check);
+        return;
+    }
+    cmd.env("PATH", path);
+}
+
+fn respects_path(cache: &Path, path: &OsStr) -> bool {
+    // These settings override standard ccache compiler lookup. Keep explicit
+    // ccache configurations in charge instead of installing aliases.
+    Command::new(cache)
+        .env("PATH", path)
+        .args(["--get-config=compiler", "--get-config=path"])
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout == b"\n\n")
+}
+
+fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let cache_binary = cache.canonicalize().ok()?;
+    let drivers: Vec<_> = DRIVERS
+        .iter()
+        .copied()
+        .filter(|name| {
+            let Some(compiler) = find(path, name.as_ref()).and_then(|p| p.canonicalize().ok())
+            else {
+                return false;
+            };
+            compiler != cache_binary && compiler_file(&compiler).is_some()
+        })
+        .collect();
+    if drivers.is_empty() {
+        return None;
+    }
+    // Stable paths keep PATH lookups reproducible across runs. ccache can
+    // recognize its own symlinks and skip them when explicitly invoked.
+    let mut hash = Sha256::new();
+    hash.field(executable.as_os_str().as_encoded_bytes());
+    hash.field(cache.as_os_str().as_encoded_bytes());
+    for driver in &drivers {
+        hash.field(driver);
+    }
+    let dir = std::path::absolute(crate::store::forge_home())
+        .ok()?
+        .join("cache")
+        .join("native-wrappers")
+        .join(hash.hex());
+    fs::create_dir_all(dir.parent()?).ok()?;
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    for (name, target) in drivers
+        .into_iter()
+        .map(|name| (name, cache))
+        .chain([(CHECK, executable.as_path())])
+    {
+        let link = dir.join(name);
+        if symlink(target, &link).is_err() && fs::read_link(link).ok().as_deref() != Some(target) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Script-based launchers can dispatch to a compiler whose identity we
+/// cannot check. Keep them in charge.
+fn compiler_file(path: &Path) -> Option<fs::Metadata> {
+    if matches!(
+        path.file_name()?.to_str()?,
+        "ccache" | "sccache" | "distcc" | "icecc" | "cachepot" | "buildcache" | "kache"
+    ) {
+        return None;
+    }
+    let mut magic = [0; 2];
+    let mut file = fs::File::open(path).ok()?;
+    file.read_exact(&mut magic).ok()?;
+    if &magic == b"#!" {
+        return None;
+    }
+    file.metadata().ok()
+}
+
+fn compiler_identity(compiler: &Path) -> Option<String> {
+    let resolved = if cfg!(target_os = "macos") && compiler.parent() == Some(Path::new("/usr/bin"))
+    {
+        PathBuf::from(crate::front::xcrun(&[
+            "--find",
+            compiler.file_name()?.to_str()?,
+        ])?)
+    } else {
+        compiler.to_owned()
+    }
+    .canonicalize()
+    .ok()?;
+    let metadata = compiler_file(&resolved)?;
+    let mut hash = Sha256::new();
+    hash.field("forge-native-compiler-v1");
+    hash.field(resolved.as_os_str().as_encoded_bytes());
+    for value in [
+        metadata.dev(),
+        metadata.ino(),
+        metadata.size(),
+        metadata.mtime() as u64,
+        metadata.mtime_nsec() as u64,
+        metadata.ctime() as u64,
+        metadata.ctime_nsec() as u64,
+    ] {
+        hash.field(value.to_le_bytes());
+    }
+    for &name in crate::wrapper::APPLE_TOOL_ENV
+        .iter()
+        .chain(&["TOOLCHAINS", "DRIVERKIT_DEPLOYMENT_TARGET"])
+    {
+        hash.field(name);
+        hash.field(
+            std::env::var_os(name)
+                .unwrap_or_default()
+                .as_encoded_bytes(),
+        );
+    }
+    Some(hash.hex())
+}
+
+/// Called by ccache with the original compiler path. A failed check makes
+/// ccache run the compiler without using the cache.
+pub(super) fn run(argv: &[OsString]) -> Option<u8> {
+    if Path::new(argv.first()?).file_name()? != CHECK || std::env::var_os(WRAPPERS).is_none() {
+        return None;
+    }
+    let identity = argv
+        .get(1)
+        .and_then(|path| compiler_identity(Path::new(path)));
+    let Some(identity) = identity else {
+        return Some(1);
+    };
+    println!("{identity}");
+    Some(0)
+}

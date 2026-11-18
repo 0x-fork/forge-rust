@@ -345,7 +345,7 @@ fn plain_path(s: &str) -> bool {
 
 /// Inputs to Apple's object writer and linker. Cargo can set them via [env]
 /// after the Forge front-end starts.
-const APPLE_TOOL_ENV: &[&str] = &[
+pub(super) const APPLE_TOOL_ENV: &[&str] = &[
     "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
 ];
@@ -361,7 +361,7 @@ pub fn tracked_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<Str
     // The front-end's own settings (FORGE_THREADS reaches the key as the
     // flag it becomes).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE"];
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE"];
     vars.filter(|(k, _)| (EXACT.contains(&k.as_str()) || APPLE_TOOL_ENV.contains(&k.as_str()) || PREFIX.iter().any(|p| k.starts_with(p))) && !NOT.contains(&k.as_str())).collect()
 }
 

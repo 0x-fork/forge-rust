@@ -128,6 +128,27 @@ was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
 `FORGE_NO_PROBE_CACHE=1` (cargo's questions to rustc, `-vV` and
 `--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`).
 
+Forge automatically uses `ccache` when it is on `PATH` to cache C and C++
+objects produced by Cargo build scripts. This covers compiler calls that
+resolve `cc`, `c++`, `clang`, `clang++`, `gcc` or `g++` through `PATH`.
+Cargo still runs build scripts in a fresh target directory. A script
+building bundled SQLite, for example, can reuse its previous object file.
+Forge checks the selected compiler and preprocesses sources before reuse so
+new headers invalidate cached objects.
+Use `FORGE_NATIVE_CACHE=0` or `--no-store` to bypass Forge's automatic
+native cache. `ccache --show-stats` reports native cache hits independently
+of Forge's Rust store summary.
+
+Projects that call a compiler by absolute path can configure `ccache`
+explicitly. This example selects Xcode's Clang for Apple silicon builds.
+
+```sh
+CC_aarch64_apple_darwin="ccache $(xcrun --find clang)" \
+CXX_aarch64_apple_darwin="ccache $(xcrun --find clang++)" \
+CCACHE_COMPILERCHECK=content CCACHE_NODIRECT=1 FORGE_NATIVE_CACHE=0 \
+forge build --release
+```
+
 `FORGE_BUILD_STD=1 forge build` (or `run`) also compiles the standard library
 with Forge (`cargo -Zbuild-std`; needs the `rust-src` component), with the
 profile of the build. The store keeps it like any dependency: it is built

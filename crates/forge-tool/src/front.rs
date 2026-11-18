@@ -309,7 +309,7 @@ fn proxy(tool: &str) -> PathBuf {
 }
 
 /// One line printed by `xcrun <args>`, an existing absolute path.
-fn xcrun(args: &[&str]) -> Option<String> {
+pub(super) fn xcrun(args: &[&str]) -> Option<String> {
     let out = Command::new("/usr/bin/xcrun").args(args).stderr(Stdio::null()).output().ok()?;
     let line = String::from_utf8(out.stdout).ok()?.trim_end().to_string();
     (out.status.success() && line.starts_with('/') && !line.contains('\n') && Path::new(&line).exists()).then_some(line)
@@ -732,7 +732,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
         cmd.env("RUSTUP_TOOLCHAIN", name);
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    cmd.env("PATH", std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path));
+    let path = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
+    crate::native_cache::configure(&mut cmd, path, parsed.no_store);
     if let Some(lib) = bin.parent().map(|t| t.join("lib")) {
         let old = std::env::var("DYLD_FALLBACK_LIBRARY_PATH").ok().filter(|v| !v.is_empty());
         let old = old.unwrap_or_else(|| format!("{}/lib:/usr/local/lib:/usr/lib", home().display()));
@@ -1156,7 +1157,10 @@ mod tests {
             assert_ne!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }
         assert_ne!(key(&base), key(&[("FORGE_LTO", "auto")]));
-        for extra in [("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"), ("FORGE_VERBOSE", "1")] {
+        for extra in [
+            ("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"),
+            ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"),
+        ] {
             assert_eq!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }
     }
