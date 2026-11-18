@@ -257,7 +257,7 @@ fn linkage_of(after_name: &str) -> Option<ir::Linkage> {
     after_name.split_ascii_whitespace().find_map(ir::Linkage::from_name)
 }
 
-fn scan(path: &Path) -> Result<Scan, String> {
+fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
@@ -274,13 +274,16 @@ fn scan(path: &Path) -> Result<Scan, String> {
     let private = names;
     let ir = text.len() - rest.len();
 
+    let mut scan = Scan { text, ir, private, asm_syms, level: level as u8, syms: Vec::new(), funcs: Vec::new(), datas: Vec::new() };
+    if eager {
+        return Ok(scan);
+    }
+    let text = &scan.text;
     // The names this module's functions keep for other objects.
-    let internal: rustc_hash::FxHashSet<&str> = private.iter().map(|n| n.as_str()).collect();
-    let asm: rustc_hash::FxHashSet<&str> = asm_syms.iter().map(|n| n.as_str()).collect();
+    let internal: rustc_hash::FxHashSet<&str> = scan.private.iter().map(|n| n.as_str()).collect();
+    let asm: rustc_hash::FxHashSet<&str> = scan.asm_syms.iter().map(|n| n.as_str()).collect();
     let mut table: rustc_hash::FxHashMap<&str, u32> = Default::default();
-    let mut syms: Vec<Sym> = Vec::new();
-    let mut funcs: Vec<FuncItem> = Vec::new();
-    let mut datas: Vec<(u32, Vec<u32>)> = Vec::new();
+    let syms = &mut scan.syms;
     let mut cur: Option<FuncItem> = None;
     let mut pos = ir;
     while pos < text.len() {
@@ -292,14 +295,14 @@ fn scan(path: &Path) -> Result<Scan, String> {
                 f.end = next;
                 f.refs.sort_unstable();
                 f.refs.dedup();
-                funcs.push(cur.take().unwrap());
+                scan.funcs.push(cur.take().unwrap());
             } else {
-                refs_in(&mut table, &mut syms, line, &mut f.refs);
+                refs_in(&mut table, syms, line, &mut f.refs);
             }
         } else if let Some(r) = line.strip_prefix("func @").or_else(|| line.strip_prefix("decl @")) {
             let name = sym_at(r);
             let link = linkage_of(&r[name.len()..]).ok_or_else(bad)?;
-            let id = intern(&mut table, &mut syms, name);
+            let id = intern(&mut table, syms, name);
             let defined = line.starts_with("func");
             let s = &mut syms[id as usize];
             s.own = link == ir::Linkage::Local && !is_mangled(name);
@@ -315,7 +318,7 @@ fn scan(path: &Path) -> Result<Scan, String> {
         } else if let Some(r) = line.strip_prefix("data @") {
             let name = sym_at(r);
             let link = linkage_of(&r[name.len()..]).ok_or_else(bad)?;
-            let id = intern(&mut table, &mut syms, name);
+            let id = intern(&mut table, syms, name);
             let s = &mut syms[id as usize];
             s.own = link == ir::Linkage::Local;
             s.root = link.is_definition() && link != ir::Linkage::Local;
@@ -332,11 +335,11 @@ fn scan(path: &Path) -> Result<Scan, String> {
                     tail = tail.get(i..).unwrap_or("");
                 }
                 let mut refs = Vec::new();
-                refs_in(&mut table, &mut syms, tail, &mut refs);
-                datas.push((id, refs));
+                refs_in(&mut table, syms, tail, &mut refs);
+                scan.datas.push((id, refs));
             }
         } else if let Some(r) = line.strip_prefix("personality @") {
-            let id = intern(&mut table, &mut syms, sym_at(r));
+            let id = intern(&mut table, syms, sym_at(r));
             syms[id as usize].root = true;
         }
         pos = next;
@@ -344,7 +347,7 @@ fn scan(path: &Path) -> Result<Scan, String> {
     if cur.is_some() {
         return Err(bad());
     }
-    Ok(Scan { text, ir, private, asm_syms, level: level as u8, syms, funcs, datas })
+    Ok(scan)
 }
 
 /// The modules of a program's dependencies, scanned.
@@ -361,9 +364,9 @@ pub(crate) struct Scans {
 
 use smallvec::SmallVec;
 
-fn scan_all(paths: &[PathBuf]) -> Result<Scans, String> {
+fn scan_all(paths: &[PathBuf], eager: bool) -> Result<Scans, String> {
     let files: Vec<Scan> = std::thread::scope(|s| {
-        let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || scan(p))).collect();
+        let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || scan(p, eager))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()))).collect::<Result<_, _>>()
     })?;
     let mut by_name: rustc_hash::FxHashMap<u64, u32> = Default::default();
@@ -495,13 +498,21 @@ enum Deps {
 /// collection), where parsing what is reached afterwards is not (half of
 /// those 105 ms). Above, there is more to skip than that work hides
 /// (carnet's perf bench: 636 MB, two thirds of it not reached).
-const EAGER_MAX: usize = 64 << 20;
+const EAGER_MAX: u64 = 64 << 20;
 
 /// Reads the modules at `paths` for [`prefetch`].
 fn fetch(paths: &[PathBuf]) -> Result<Deps, String> {
-    let scans = scan_all(paths)?;
-    let size: usize = scans.files.iter().map(|f| f.text.len()).sum();
-    if size <= EAGER_MAX && !crate::env_flag("FORGE_LTO_PRUNE") { Ok(Deps::Parsed(scans.parse(None)?)) } else { Ok(Deps::Scanned(scans)) }
+    // Decide before scanning: the eager parser never queries the graph.
+    // If a length is unavailable, use the ordinary reachability path.
+    let mut size = 0;
+    let eager = !crate::env_flag("FORGE_LTO_PRUNE") && paths.iter().all(|p| {
+        p.metadata().is_ok_and(|m| {
+            size = u64::saturating_add(size, m.len());
+            size <= EAGER_MAX
+        })
+    });
+    let scans = scan_all(paths, eager)?;
+    if eager { Ok(Deps::Parsed(scans.parse(None)?)) } else { Ok(Deps::Scanned(scans)) }
 }
 
 /// What the prefetch thread found.
@@ -579,7 +590,7 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
             }
         }
     }
-    scan_all(paths)?.load(own)
+    scan_all(paths, false)?.load(own)
 }
 
 // ---- the cache of the whole-program step ----
