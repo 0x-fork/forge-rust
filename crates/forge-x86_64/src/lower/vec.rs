@@ -12,6 +12,8 @@ fn size_of(shape: VecShape) -> u8 {
     shape.lane_bits().trailing_zeros() as u8 - 3
 }
 
+type LaneOp<'a, 'op> = dyn FnMut(&mut Lower<'a>, Reg, Reg, Option<Reg>) -> R<()> + 'op;
+
 impl<'a> Lower<'a> {
     pub(super) fn lower_vector(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
@@ -485,7 +487,7 @@ impl<'a> Lower<'a> {
         rd: Reg,
         a: Reg,
         b: Option<Reg>,
-        body: &mut dyn FnMut(&mut Self, Reg, Reg, Option<Reg>) -> R<()>,
+        body: &mut LaneOp<'a, '_>,
     ) -> R<()> {
         let sa = self.scratch_slot(16, 16);
         let sb = self.scratch_slot(16, 16);

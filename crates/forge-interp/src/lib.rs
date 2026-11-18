@@ -595,7 +595,7 @@ impl<'m> Interpreter<'m> {
                     }
                     InstData::CallIndirect { callee, args, .. } => {
                         let addr = get!(callee) as u64;
-                        let id = if addr >= FUNC_BASE && (addr - FUNC_BASE) % FUNC_STRIDE == 0 {
+                        let id = if addr >= FUNC_BASE && (addr - FUNC_BASE).is_multiple_of(FUNC_STRIDE) {
                             let i = (addr - FUNC_BASE) / FUNC_STRIDE;
                             if (i as usize) < self.module.decls.funcs.len() { Some(FuncId(i as u32)) } else { None }
                         } else {
@@ -736,10 +736,10 @@ pub fn run_outcome(m: &Module, func: FuncId, args: &[Val], step_limit: u64) -> O
 /// Returns `Ok` when the original hit UB / the step limit (anything goes) or
 /// the outcomes match.
 pub fn check_refines(orig: &Outcome, new: &Outcome) -> Result<(), String> {
-    if let Err(t) = &orig.result {
-        if t.is_ub() || matches!(t, Trap::StepLimit | Trap::StackOverflow) {
-            return Ok(());
-        }
+    if let Err(t) = &orig.result
+        && (t.is_ub() || matches!(t, Trap::StepLimit | Trap::StackOverflow))
+    {
+        return Ok(());
     }
     if orig.result != new.result {
         return Err(format!("result differs: original {:?}, optimized {:?}", orig.result, new.result));

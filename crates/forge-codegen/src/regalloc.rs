@@ -280,7 +280,7 @@ fn forward_edit(holds: &mut Holds, mut e: Edit) -> Option<Edit> {
             add_hold(holds, (q, s, e.class));
         }
         (Loc::Reg(r), Loc::Stack(s)) => {
-            if holds.iter().any(|h| *h == (r, s, e.class)) {
+            if holds.contains(&(r, s, e.class)) {
                 return None;
             }
             kill_slot(holds, s, e.class);
@@ -343,6 +343,18 @@ fn block_edits(f: &RaFunc, edits: &[Edit]) -> Vec<(u32, u32)> {
     out
 }
 
+#[derive(Clone, Copy)]
+struct BlockPredecessors<'a> {
+    blocks: &'a [u32],
+    offsets: &'a [u32],
+}
+
+impl BlockPredecessors<'_> {
+    fn at(&self, block: usize) -> &[u32] {
+        &self.blocks[self.offsets[block] as usize..self.offsets[block + 1] as usize]
+    }
+}
+
 /// What the registers mirror at the start of every block: what they mirror
 /// at the end of each of its predecessors (the entry block starts with
 /// nothing). `None` when the facts did not settle in a few rounds.
@@ -352,8 +364,7 @@ fn mirrors_at_block_starts(
     allocs: &[PReg],
     edits: &[Edit],
     ranges: &[(u32, u32)],
-    preds: &[u32],
-    pred_start: &[u32],
+    predecessors: BlockPredecessors<'_>,
     outs: &mut Vec<Option<Holds>>,
 ) -> Option<Vec<Holds>> {
     let nb = f.blocks.len();
@@ -372,7 +383,7 @@ fn mirrors_at_block_starts(
             // the next round).
             let mut inb: Option<Holds> = None;
             if b > 0 {
-                for &p in &preds[pred_start[b] as usize..pred_start[b + 1] as usize] {
+                for &p in predecessors.at(b) {
                     let Some(po) = &outs[p as usize] else { continue };
                     match &mut inb {
                         None => inb = Some(po.clone()),
@@ -445,15 +456,14 @@ fn hoist_partial_reloads(
     allocs: &[PReg],
     edits: &mut Vec<Edit>,
     ranges: &[(u32, u32)],
-    preds: &[u32],
-    pred_start: &[u32],
+    predecessors: BlockPredecessors<'_>,
     outs: &[Option<Holds>],
     ins: &[Holds],
 ) -> bool {
     // (index in `edits` to insert before, the reload)
     let mut inserts: Vec<(u32, Edit)> = Vec::new();
     for (h, blk) in f.blocks.iter().enumerate() {
-        let ps = &preds[pred_start[h] as usize..pred_start[h + 1] as usize];
+        let ps = predecessors.at(h);
         if h == 0 || ps.len() < 2 || ranges[h].0 == ranges[h].1 || ps.iter().any(|&p| outs[p as usize].is_none()) {
             continue;
         }
@@ -470,8 +480,9 @@ fn hoist_partial_reloads(
                 if inst.clobber != NO_CLOBBER {
                     break 'block;
                 }
-                for o in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {
-                    regs.insert(allocs[o]);
+                let start = inst.op_start as usize;
+                for &reg in &allocs[start..start + inst.op_len as usize] {
+                    regs.insert(reg);
                 }
                 i += 1;
             }
@@ -576,12 +587,13 @@ fn forward_reloads(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
     }
     let mut ranges = block_edits(f, &out.edits);
     let mut outs: Vec<Option<Holds>> = Vec::new();
-    let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &out.edits, &ranges, &preds, &pred_start, &mut outs);
+    let predecessors = BlockPredecessors { blocks: &preds, offsets: &pred_start };
+    let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &out.edits, &ranges, predecessors, &mut outs);
     if let Some(i) = &ins
-        && hoist_partial_reloads(f, &out.allocs, &mut out.edits, &ranges, &preds, &pred_start, &outs, i)
+        && hoist_partial_reloads(f, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, i)
     {
         ranges = block_edits(f, &out.edits);
-        ins = mirrors_at_block_starts(f, env, &out.allocs, &out.edits, &ranges, &preds, &pred_start, &mut outs);
+        ins = mirrors_at_block_starts(f, env, &out.allocs, &out.edits, &ranges, predecessors, &mut outs);
     }
     let edits = std::mem::take(&mut out.edits);
     let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
@@ -1327,10 +1339,8 @@ impl RegAllocator {
                                 self.hint_preg[dv.index()] = s.to_preg().0;
                             }
                         }
-                        (None, Some(sv)) => {
-                            if self.hint_preg[sv.index()] == NO_REG {
-                                self.hint_preg[sv.index()] = d.to_preg().0;
-                            }
+                        (None, Some(sv)) if self.hint_preg[sv.index()] == NO_REG => {
+                            self.hint_preg[sv.index()] = d.to_preg().0;
                         }
                         _ => {}
                     }
@@ -1462,7 +1472,7 @@ impl RegAllocator {
                     }
                 }
             }
-            if self.tmp_blocks.iter().any(|&b| b == db) {
+            if self.tmp_blocks.contains(&db) {
                 return Err(format!("vreg %{v} live-in at its own definition block"));
             }
             // Ranges.
@@ -1488,11 +1498,11 @@ impl RegAllocator {
             for &b in &self.tmp_blocks {
                 let from = if b == db { dp } else { Self::block_start_pos(f, b) };
                 let to = if live_out(b) { Self::block_end_pos(f, b) } else { last_use_in(b).unwrap_or(from).max(from) + 1 };
-                if let Some(last) = ranges.last_mut() {
-                    if last.to >= from {
-                        last.to = last.to.max(to);
-                        continue;
-                    }
+                if let Some(last) = ranges.last_mut()
+                    && last.to >= from
+                {
+                    last.to = last.to.max(to);
+                    continue;
                 }
                 ranges.push(Range { from, to });
             }
@@ -2829,15 +2839,14 @@ impl RegAllocator {
                 1
             };
             // The next piece, when it goes on in a register inside a block.
-            if r2 < end || r == end {
-                if let Some(&nx) = self.child_order[s..e].iter().find(|&&c| self.intervals[c as usize].start() >= end) {
+            if (r2 < end || r == end)
+                && let Some(&nx) = self.child_order[s..e].iter().find(|&&c| self.intervals[c as usize].start() >= end) {
                     let n = &self.intervals[nx as usize];
                     let nb = self.inst_block[(n.start() / 2) as usize];
                     if n.start() == end && n.reg != NO_REG && self.block_start[nb as usize] != n.start() {
                         new = (new.0 + 1, new.1 + weight_at(nb as usize, self.block_weight[nb as usize]));
                     }
                 }
-            }
             // Blocks entered from where it waits with the value in a register.
             for &sb in &self.livein[self.livein_start[v] as usize..self.livein_start[v + 1] as usize] {
                 let ss = self.block_start[sb as usize];
@@ -2947,7 +2956,7 @@ impl RegAllocator {
                         let k2 = k + li[k..].partition_point(|&b| self.block_start[b as usize] < run_end);
                         if k < k2 && tries < MAX_TRIES {
                             tries += 1;
-                            if self.cut_saves_reloads(f, v as u32, cut, run_end, true, &li[k..k2], &cuts[first..]) {
+                            if self.cut_saves_reloads(f, v as u32, cut..run_end, true, &li[k..k2], &cuts[first..]) {
                                 cuts.push((v as u32, cut, run_end));
                             }
                         }
@@ -2993,7 +3002,7 @@ impl RegAllocator {
                     if tries > MAX_TRIES {
                         break 'pieces;
                     }
-                    if self.cut_saves_reloads(f, v as u32, cut, r, false, &li[k..k2], &cuts[first..]) {
+                    if self.cut_saves_reloads(f, v as u32, cut..r, false, &li[k..k2], &cuts[first..]) {
                         cuts.push((v as u32, cut, r));
                     }
                 }
@@ -3002,8 +3011,7 @@ impl RegAllocator {
         // The pieces in registers of the vreg being cut.
         let mut list: SmallVec<[u32; 8]> = SmallVec::new();
         let mut cur = NONE;
-        for ci in 0..cuts.len() {
-            let (v, cut, r) = cuts[ci];
+        for &(v, cut, r) in &cuts {
             if v != cur {
                 cur = v;
                 list.clear();
@@ -3064,7 +3072,7 @@ impl RegAllocator {
                 return false;
             }
         }
-        all || (header && back >= 2 && back < u32::MAX / 2)
+        all || (header && (2..u32::MAX / 2).contains(&back))
     }
 
     /// Would `v`, waiting in the slot over `[cut, r)` and reloaded at `r`,
@@ -3075,7 +3083,8 @@ impl RegAllocator {
     /// them for a block where `v` is in a register now do.
     /// (`tail`: nothing follows in a register, and nothing is reloaded at
     /// `r`.)
-    fn cut_saves_reloads(&self, f: &RaFunc, v: u32, cut: u32, r: u32, tail: bool, gap: &[u32], holes: &[(u32, u32, u32)]) -> bool {
+    fn cut_saves_reloads(&self, f: &RaFunc, v: u32, cut_range: std::ops::Range<u32>, tail: bool, gap: &[u32], holes: &[(u32, u32, u32)]) -> bool {
+        let (cut, r) = (cut_range.start, cut_range.end);
         let in_slot = |pos: u32| -> bool {
             if cut <= pos && pos < r {
                 return false;

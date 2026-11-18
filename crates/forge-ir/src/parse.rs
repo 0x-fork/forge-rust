@@ -293,7 +293,7 @@ impl<'a> P<'a> {
     }
     fn ty(&mut self) -> R<Type> {
         let s = self.ident()?;
-        Type::from_name(&s).map_or_else(|| self.err(format!("unknown type {s}")), Ok)
+        Type::from_name(s).map_or_else(|| self.err(format!("unknown type {s}")), Ok)
     }
     fn sig(&mut self) -> R<Signature> {
         self.expect_punct('(')?;
@@ -378,7 +378,7 @@ pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseE
     let name = p.sym()?;
     p.sig()?;
     p.ident()?;
-    let id = decls.func_by_name(&name).map_or_else(|| p.err(format!("unknown function @{name}")), Ok)?;
+    let id = decls.func_by_name(name).map_or_else(|| p.err(format!("unknown function @{name}")), Ok)?;
     let mut attrs = decls.funcs[id.index()].clone();
     p.func_attrs(&mut attrs);
     p.expect_punct('{')?;
@@ -426,8 +426,8 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     let name = p.sym()?;
                     let sig = p.sig()?;
                     let linkage_s = p.ident()?;
-                    let linkage = Linkage::from_name(&linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
-                    let id = m.declare_func(&name, sig, linkage);
+                    let linkage = Linkage::from_name(linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
+                    let id = m.declare_func(name, sig, linkage);
                     let mut d = m.decls.funcs[id.index()].clone();
                     p.func_attrs(&mut d);
                     m.decls.funcs[id.index()] = d;
@@ -448,10 +448,10 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "data" => {
                     let name = p.sym()?;
                     let linkage_s = p.ident()?;
-                    let linkage = Linkage::from_name(&linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
+                    let linkage = Linkage::from_name(linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
                     let kind_s = p.ident()?;
-                    let kind = DataKind::from_name(&kind_s).map_or_else(|| p.err("bad data kind"), Ok)?;
-                    let id = m.declare_data(&name, linkage, kind);
+                    let kind = DataKind::from_name(kind_s).map_or_else(|| p.err("bad data kind"), Ok)?;
+                    let id = m.declare_data(name, linkage, kind);
                     datas.push((id, ci, p.pos));
                     while !p.at_eol() {
                         p.pos += 1
@@ -491,7 +491,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         while p.eat_ident("reloc") {
             let offset = p.int()? as u32;
             let name = p.sym()?;
-            let target = lookup_sym(&m, &name).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)?;
+            let target = lookup_sym(&m, name).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)?;
             let addend = p.offset()?;
             relocs.push(DataReloc { offset, target, addend });
         }
@@ -609,7 +609,7 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             continue;
         }
         if first.starts_with("block") && matches!(p.peek(), Some(Tok::Punct('(')) | Some(Tok::Punct(':'))) {
-            let b = cx.block(&mut f, &first);
+            let b = cx.block(&mut f, first);
             if f.layout.contains(&b) {
                 return p.err(format!("block {first} defined twice"));
             }
@@ -647,7 +647,7 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         } else {
             first
         };
-        let inst = parse_inst(p, &mut f, &mut cx, decls, &opname)?;
+        let inst = parse_inst(p, &mut f, &mut cx, decls, opname)?;
         if f.num_results(inst) != results.len() {
             return p.err(format!("{opname}: expected {} results, got {}", f.num_results(inst), results.len()));
         }
@@ -748,10 +748,10 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
     };
     let symref = |p: &mut P<'_>| -> R<Symbol> {
         let name = p.sym()?;
-        if let Some(fid) = decls.func_by_name(&name) {
+        if let Some(fid) = decls.func_by_name(name) {
             return Ok(Symbol::Func(fid));
         }
-        decls.data_by_name(&name).map(Symbol::Data).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)
+        decls.data_by_name(name).map(Symbol::Data).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)
     };
 
     if let Some(shape) = suffix.and_then(VecShape::from_name) {
@@ -1087,7 +1087,7 @@ fn parse_args<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>) -> R<Vec<
     }
     loop {
         let n = p.ident()?;
-        v.push(cx.use_val(f, &n));
+        v.push(cx.use_val(f, n));
         if p.eat_punct(')') {
             return Ok(v);
         }
@@ -1097,7 +1097,7 @@ fn parse_args<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>) -> R<Vec<
 
 fn parse_bc<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>) -> R<BlockCall> {
     let name = p.ident()?;
-    let block = cx.block(f, &name);
+    let block = cx.block(f, name);
     let args = if p.peek() == Some(&Tok::Punct('(')) { parse_args(p, f, cx)? } else { Vec::new() };
     Ok(f.block_call(block, &args))
 }

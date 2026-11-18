@@ -638,10 +638,9 @@ fn codegen_float_intrinsic<'tcx>(
         (name, t)
     } else if let Some(b) = name.strip_suffix("f32") {
         (b, Type::F32)
-    } else if let Some(b) = name.strip_suffix("f64") {
-        (b, Type::F64)
     } else {
-        return None;
+        let b = name.strip_suffix("f64")?;
+        (b, Type::F64)
     };
     let base = base.trim_end_matches('_');
     let f32 = ty == Type::F32;

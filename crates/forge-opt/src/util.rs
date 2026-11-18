@@ -26,7 +26,7 @@ pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
     match *d {
         InstData::Iconst { ty, imm } => Some((ty, mask(ty, imm as i128 as u128))),
         InstData::Fconst { ty, bits } => {
-            Some((ty, if ty == Type::F32 { bits as u32 as u128 } else { bits as u64 as u128 }))
+            Some((ty, if ty == Type::F32 { bits as u32 as u128 } else { bits as u128 }))
         }
         _ => None,
     }
@@ -392,14 +392,13 @@ thread_local! {
 pub fn analyses(f: &Function) -> Rc<Analyses> {
     ANALYSES.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(a) = &*c {
-            if a.nblocks == f.blocks.len() && a.entry == f.entry_block() && a.cfg.is_current(f) {
+        if let Some(a) = &*c
+            && a.nblocks == f.blocks.len() && a.entry == f.entry_block() && a.cfg.is_current(f) {
                 if crate::options().verify_each {
                     a.verify(f);
                 }
                 return a.clone();
             }
-        }
         // The analyses of the graph as it was are computed again in their
         // own vectors, if no pass still holds them.
         let (old_cfg, old_dt) = match c.take().map(Rc::try_unwrap) {
@@ -640,10 +639,11 @@ pub fn mark_ro_arg_loads(f: &mut Function) -> bool {
             }
             let (base, off) = crate::alias::decompose(f, addr, offset as i64);
             let crate::alias::Base::Val(v) = base else { continue };
-            if let Some(&(_, n)) = ro.iter().find(|(p, _)| *p == v) {
-                if off >= 0 && off + ty.bytes() as i64 <= n {
-                    changed = true;
-                }
+            if let Some(&(_, n)) = ro.iter().find(|(p, _)| *p == v)
+                && off >= 0
+                && off + ty.bytes() as i64 <= n
+            {
+                changed = true;
             }
         }
     }
@@ -660,11 +660,12 @@ pub fn mark_ro_arg_loads(f: &mut Function) -> bool {
             }
             let (base, off) = crate::alias::decompose(f, addr, offset as i64);
             let crate::alias::Base::Val(v) = base else { continue };
-            if let Some(&(_, n)) = ro.iter().find(|(p, _)| *p == v) {
-                if off >= 0 && off + ty.bytes() as i64 <= n {
-                    let fl = flags.with(MemFlags::READONLY).with(MemFlags::NOTRAP).with(MemFlags::SCOPED);
-                    *f.inst_mut(i) = InstData::Load { ty, flags: fl, addr, offset };
-                }
+            if let Some(&(_, n)) = ro.iter().find(|(p, _)| *p == v)
+                && off >= 0
+                && off + ty.bytes() as i64 <= n
+            {
+                let fl = flags.with(MemFlags::READONLY).with(MemFlags::NOTRAP).with(MemFlags::SCOPED);
+                *f.inst_mut(i) = InstData::Load { ty, flags: fl, addr, offset };
             }
         }
     }

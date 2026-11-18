@@ -34,10 +34,19 @@ mod stub {
         pub system_alloc: Option<SystemAlloc>,
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub(crate) struct SystemAlloc {
         pub names: [String; 3],
         pub malloc_align: u64,
+    }
+
+    impl std::fmt::Debug for SystemAlloc {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SystemAlloc")
+                .field("names", &self.names)
+                .field("malloc_align", &self.malloc_align)
+                .finish()
+        }
     }
 
     pub(crate) fn check_target(_triple: &str) -> Result<(), String> {

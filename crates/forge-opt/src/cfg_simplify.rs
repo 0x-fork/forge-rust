@@ -458,8 +458,7 @@ fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
         if removed.contains(p.index()) {
             continue;
         }
-        loop {
-            let Some(t) = f.terminator(p) else { break };
+        while let Some(t) = f.terminator(p) {
             let InstData::Jump { dest } = f.insts[t.index()] else { break };
             let b = dest.block;
             if b == p || b == entry || npreds[b.index()] != 1 || removed.contains(b.index()) {
@@ -531,11 +530,9 @@ pub fn remove_trivial_params(f: &mut Function) -> bool {
                     }
                     same = Some(a);
                 }
-                if trivial {
-                    if let Some(s) = same {
-                        f.replace_uses(p, s);
-                        keep[pi] = false;
-                    }
+                if trivial && let Some(s) = same {
+                    f.replace_uses(p, s);
+                    keep[pi] = false;
                 }
             }
             // Two params fed the same value on every edge are one (a slot

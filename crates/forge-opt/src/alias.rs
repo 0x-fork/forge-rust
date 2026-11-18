@@ -561,12 +561,19 @@ fn noalias_taint(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (V
     (taint, captured)
 }
 
+struct SlotFacts {
+    escaped: BitSet,
+    captured: BitSet,
+    slot_of: Vec<StackSlot>,
+    fresh: Vec<(Value, u32, Block)>,
+}
+
 /// The first walk of [`AliasInfo::compute_with_order_cx`]: the slots whose
 /// address escapes, those of them that may be kept, the slot each value
 /// points into, and the results of allocation calls (with their definition
 /// number and block, unsorted). The escaped slots and the slot of a value
 /// are the same with and without function attributes (`cx`).
-fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (BitSet, BitSet, Vec<StackSlot>, Vec<(Value, u32, Block)>) {
+fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> SlotFacts {
     let mut escaped = BitSet::new(f.slots.len());
     let mut captured = BitSet::new(f.slots.len());
     let mut fresh: Vec<(Value, u32, Block)> = Vec::new();
@@ -649,7 +656,7 @@ fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (BitS
             }
         }
     }
-    (escaped, captured, slot_of, fresh)
+    SlotFacts { escaped, captured, slot_of, fresh }
 }
 
 /// Per-function alias facts.
@@ -768,7 +775,7 @@ impl AliasInfo {
     /// function attributes), for a pass that asks nothing else.
     pub fn slots(f: &Function) -> (BitSet, Vec<StackSlot>) {
         let ana = crate::util::analyses_rpo(f);
-        let (escaped, _, slot_of, _) = slot_facts(f, ana.rpo(), None);
+        let SlotFacts { escaped, slot_of, .. } = slot_facts(f, ana.rpo(), None);
         (escaped, slot_of)
     }
 
@@ -785,7 +792,7 @@ impl AliasInfo {
 
     pub fn compute_with_order_cx(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> AliasInfo {
         let cx = cx.filter(|c| c.attrs.is_some());
-        let (escaped, captured, slot_of, mut fresh) = slot_facts(f, rpo, cx);
+        let SlotFacts { escaped, captured, slot_of, mut fresh } = slot_facts(f, rpo, cx);
         // Definition numbers, only if they will be asked for.
         let mut seq: Vec<(u32, Block)> = Vec::new();
         if !fresh.is_empty() {

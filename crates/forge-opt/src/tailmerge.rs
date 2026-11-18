@@ -336,9 +336,10 @@ fn round(f: &mut Function) -> bool {
             if lens.is_empty() {
                 continue;
             }
-            lens.sort_by(|a, b| b.0.cmp(&a.0));
+            lens.sort_by_key(|entry| std::cmp::Reverse(entry.0));
             // Best group: the candidates matching at least `lens[n-1].0`.
-            let mut best: Option<(isize, usize, usize, Vec<Src>, Vec<SmallVec<[Value; 8]>>)> = None;
+            type TailCandidate = (isize, usize, usize, Vec<Src>, Vec<SmallVec<[Value; 8]>>);
+            let mut best: Option<TailCandidate> = None;
             for n in 1..=lens.len() {
                 if n < lens.len() && lens[n].0 == lens[n - 1].0 {
                     continue;

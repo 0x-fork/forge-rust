@@ -13,9 +13,11 @@
 //! corrupt the other. Off APFS (or across volumes) it degrades to a copy.
 
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

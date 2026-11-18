@@ -906,7 +906,7 @@ impl<'a> Lower<'a> {
             let mut ok = true;
             for j in 0..n {
                 let k = idx[j * es] as usize;
-                if k % es != 0 || (0..es).any(|t| idx[j * es + t] as usize != k + t) {
+                if !k.is_multiple_of(es) || (0..es).any(|t| idx[j * es + t] as usize != k + t) {
                     ok = false;
                     break;
                 }

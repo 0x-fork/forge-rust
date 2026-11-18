@@ -495,8 +495,8 @@ impl Function {
         }
         // Resolve the alias table itself once (path compression).
         let mut resolved: Vec<Value> = (0..self.values.len()).map(Value::new).collect();
-        for i in 0..self.values.len() {
-            resolved[i] = self.resolve(Value::new(i));
+        for (i, value) in resolved.iter_mut().enumerate() {
+            *value = self.resolve(Value::new(i));
         }
         // Pool entries cover all list operands; fixed operands are rewritten per inst.
         for v in self.pool.iter_mut() {

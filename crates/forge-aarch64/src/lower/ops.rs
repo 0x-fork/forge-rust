@@ -1277,7 +1277,7 @@ impl<'a> Lower<'a> {
         let sz = size_of(ty);
         let val_used = self.c.uses[val.index()] > 0;
         let vd = if val_used { self.vreg(val) } else { self.new_int() };
-        let cond = match (op, bits) {
+        match (op, bits) {
             (OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Usub | OverflowOp::Ssub, 32 | 64) => {
                 let add = matches!(op, OverflowOp::Uadd | OverflowOp::Sadd);
                 let o = if add { AluOp::Adds } else { AluOp::Subs };
@@ -1371,8 +1371,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-        };
-        cond
+        }
     }
 
     // ------------------------------------------------------------ select

@@ -1046,8 +1046,6 @@ impl FnGen<'_, '_> {
         self.b.seal_block(after);
     }
 
-    /// An address into a stack slot valid for an access of `bytes` bytes,
-    /// returned as (base value, immediate offset).
     // ---------------------------------------------------------- vectors
 
     /// A random 128-bit constant built from interesting lane values.

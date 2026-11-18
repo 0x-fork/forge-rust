@@ -47,7 +47,6 @@ enum Class {
 /// One operand of the `asm!` block.
 enum Slot<'tcx> {
     Reg {
-        class: Class,
         /// Type the value travels in: i32/i64 in general registers,
         /// f32/f64/v128 in vector registers.
         carrier: Type,
@@ -55,7 +54,7 @@ enum Slot<'tcx> {
         value: Option<Value>,
         out: Option<CPlace<'tcx>>,
     },
-    Const(i64),
+    Ignored,
 }
 
 /// One parsed operand of an instruction.
@@ -166,18 +165,18 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
     let mut slots: Vec<Slot<'tcx>> = Vec::new();
     for (i, op) in operands.iter().enumerate() {
         let slot = match op {
-            _ if kinds[i].is_none() => Slot::Const(0),
-            InlineAsmOperand::Const { .. } => Slot::Const(consts[i].unwrap()),
+            _ if kinds[i].is_none() => Slot::Ignored,
+            InlineAsmOperand::Const { .. } => Slot::Ignored,
             InlineAsmOperand::In { value, .. } => {
                 let v = codegen_operand(fx, value);
                 let Some((carrier, v)) = to_carrier(fx, v, class_of(i).unwrap()) else { return false };
-                Slot::Reg { class: class_of(i).unwrap(), carrier, value: Some(v), out: None }
+                Slot::Reg { carrier, value: Some(v), out: None }
             }
             InlineAsmOperand::InOut { in_value, out_place, .. } => {
                 let v = codegen_operand(fx, in_value);
                 let Some((carrier, v)) = to_carrier(fx, v, class_of(i).unwrap()) else { return false };
                 let out = out_place.map(|p| codegen_place(fx, p));
-                Slot::Reg { class: class_of(i).unwrap(), carrier, value: Some(v), out }
+                Slot::Reg { carrier, value: Some(v), out }
             }
             InlineAsmOperand::Out { place, .. } => {
                 let class = class_of(i).unwrap();
@@ -190,7 +189,7 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
                     None if class == Class::Gpr => Type::I64,
                     None => Type::V128,
                 };
-                Slot::Reg { class, carrier, value: None, out }
+                Slot::Reg { carrier, value: None, out }
             }
             _ => unreachable!(),
         };

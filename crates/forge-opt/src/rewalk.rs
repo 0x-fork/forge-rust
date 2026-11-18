@@ -439,10 +439,10 @@ fn replay(f: &mut Function, a: &Cand, b: &Cand) -> bool {
     let live: Vec<Block> = b.blocks.iter().copied().filter(|x| alive.contains(x.index())).collect();
     for &x in &live {
         let Some(t) = f.terminator(x) else { return false };
-        if let InstData::Switch { table, .. } = *f.inst(t) {
-            if !taken(&f.switches[table.index()].default) {
-                return false;
-            }
+        if let InstData::Switch { table, .. } = *f.inst(t)
+            && !taken(&f.switches[table.index()].default)
+        {
+            return false;
         }
     }
     for &x in &live {
@@ -481,7 +481,7 @@ fn replay_loops(f: &mut Function, cx: &PassCtx) -> bool {
     }
     // Candidates in reverse postorder of their headers: a loop comes after
     // the loops whose header dominates it.
-    let mut cands: Vec<Cand> = li.loops.iter().filter_map(|l| candidate(f, &cfg, l)).collect();
+    let mut cands: Vec<Cand> = li.loops.iter().filter_map(|l| candidate(f, cfg, l)).collect();
     if cands.len() < 2 {
         return false;
     }
@@ -512,7 +512,7 @@ fn replay_loops(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 _ => false,
             };
-            if !same_entry || !isomorphic(f, a, b) || !b.entries.iter().all(|&(_, p)| clean_from(f, cx, &cfg, a, p)) {
+            if !same_entry || !isomorphic(f, a, b) || !b.entries.iter().all(|&(_, p)| clean_from(f, cx, cfg, a, p)) {
                 continue;
             }
             if replay(f, a, b) {

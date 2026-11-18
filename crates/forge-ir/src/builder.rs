@@ -532,11 +532,9 @@ pub fn remove_trivial_params(func: &mut Function) {
                     }
                     same = Some(a);
                 }
-                if trivial {
-                    if let Some(s) = same {
-                        func.replace_uses(p, s);
-                        keep[pi] = false;
-                    }
+                if trivial && let Some(s) = same {
+                    func.replace_uses(p, s);
+                    keep[pi] = false;
                 }
             }
             if keep.iter().all(|&k| k) {

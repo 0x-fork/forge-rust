@@ -267,6 +267,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     })
 }
 
+type EmittedCallSites = Vec<(u32, u32, u32, bool)>;
+
 /// Emits the function, relaxes its branches and resolves them.
 fn emit_relaxed(
     lc: &LowerCtx,
@@ -275,7 +277,7 @@ fn emit_relaxed(
     slot_off: &[u32],
     short_br: &mut Vec<bool>,
     darwin: bool,
-) -> R<(u32, Vec<(u32, u32, u32, bool)>)> {
+) -> R<(u32, EmittedCallSites)> {
     let (num_insts, mut call_sites, num_branches) = emit_once(lc, ec, frame, slot_off, &[], darwin)?;
     if !relax_env().0 {
         relax(ec, &mut call_sites);
@@ -326,7 +328,7 @@ fn emit_once(
     slot_off: &[u32],
     short_br: &[bool],
     darwin: bool,
-) -> R<(u32, Vec<(u32, u32, u32, bool)>, u32)> {
+) -> R<(u32, EmittedCallSites, u32)> {
     ec.code.clear();
     ec.fixups.clear();
     ec.relocs.clear();
@@ -790,10 +792,10 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let slots: Vec<(u32, u32)> = f.slots.iter().map(|s| (s.size, s.align)).chain(lc.extra_slots.iter().copied()).collect();
     let mut scount = vec![0u32; slots.len()];
     for mi in &lc.insts {
-        if let Some(sl) = slot_of(mi) {
-            if let Some(c) = scount.get_mut(sl as usize) {
-                *c += 1;
-            }
+        if let Some(sl) = slot_of(mi)
+            && let Some(c) = scount.get_mut(sl as usize)
+        {
+            *c += 1;
         }
     }
     // Items: (accesses, size, align, spill group start or slot).
@@ -937,7 +939,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
             direct[mb.id as usize] = target;
         }
     }
-    for id in 0..n {
+    for (id, forward) in ec.forward[..n].iter_mut().enumerate() {
         let mut t = id as u32;
         let mut steps = 0;
         while direct[t as usize] != NONE && steps < 64 {
@@ -945,7 +947,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
             steps += 1;
         }
         if steps < 64 {
-            ec.forward[id] = t;
+            *forward = t;
         }
     }
     // Blocks that only move (the allocator's edge moves on a split
@@ -996,12 +998,12 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
         }
     }
     if merged {
-        for id in 0..n {
-            let t = ec.forward[id] as usize;
+        for forward in &mut ec.forward[..n] {
+            let t = *forward as usize;
             // (Set by the merge: its target is a kept block, which
             // forwards nowhere.)
             if direct[t] != NONE && direct[direct[t] as usize] == NONE {
-                ec.forward[id] = direct[t];
+                *forward = direct[t];
             }
         }
     }

@@ -258,14 +258,13 @@ impl<'a> Graph<'a> {
             return None;
         }
         // Param bundle (in order; lanes may mix ints and floats of one width).
-        if let Some(lp) = self.lp {
-            if let Some(&(b, 0)) = lp.param_lane.get(&lanes[0]) {
+        if let Some(lp) = self.lp
+            && let Some(&(b, 0)) = lp.param_lane.get(&lanes[0]) {
                 let ok = lanes.iter().enumerate().all(|(k, v)| lp.param_lane.get(v) == Some(&(b, k as u8)));
                 if ok && lp.bundles[b].len() == lanes.len() {
                     return self.memo.get(&lanes).copied();
                 }
             }
-        }
         let ty = f.value_type(lanes[0]);
         if !(ty.is_int() || ty.is_float()) || ty.bits() * lanes.len() as u32 != 128 || lanes.iter().any(|&v| f.value_type(v) != ty) {
             return None;
@@ -528,10 +527,10 @@ fn schedule(g: &mut Graph, alias: &AliasInfo, ext: &[(Value, ExtractAt, SmallVec
                 let ps: SmallVec<[u32; 4]> = n.lanes.iter().map(|&v| g.pos[&f.value_inst(v).unwrap()]).collect();
                 let lo = *ps.iter().min().unwrap();
                 let hi = *ps.iter().max().unwrap();
-                if let Some(ai) = g.local(*addr) {
-                    if g.pos[&ai] >= lo {
-                        return false;
-                    }
+                if let Some(ai) = g.local(*addr)
+                    && g.pos[&ai] >= lo
+                {
+                    return false;
                 }
                 let loc = crate::alias::loc(f, *addr, *offset as i64, 16);
                 let own: SmallVec<[Inst; 4]> = n.lanes.iter().map(|&v| f.value_inst(v).unwrap()).collect();
@@ -971,7 +970,7 @@ fn slp_stores(f: &mut Function) -> bool {
     for b in cand_blocks {
         // Group stores by (base, lane type), groups in order of appearance.
         let mut gidx: FxHashMap<(Base, Type), usize> = FxHashMap::default();
-        let mut groups: Vec<((Base, Type), Vec<(i64, Inst)>)> = Vec::new();
+        let mut groups = Vec::new();
         for &i in f.block_insts(b) {
             if let InstData::Store { flags, value, addr, offset } = *f.inst(i) {
                 let ty = f.value_type(value);
@@ -1305,14 +1304,13 @@ fn retype_float_params(f: &mut Function, loops: &[(Block, Block)]) -> bool {
     let mut casts: Vec<(Value, Value)> = Vec::new();
     for (_, i) in f.layout_insts() {
         let d = f.inst(i);
-        if let InstData::Unary { op: UnaryOp::Bitcast, ty, arg } = *d {
-            if let Some(e) = cand.get_mut(&arg) {
-                if ty == float_of(f.value_type(arg)) {
-                    *e = Some(ty);
-                    casts.push((arg, f.first_result(i)));
-                    continue;
-                }
-            }
+        if let InstData::Unary { op: UnaryOp::Bitcast, ty, arg } = *d
+            && let Some(e) = cand.get_mut(&arg)
+            && ty == float_of(f.value_type(arg))
+        {
+            *e = Some(ty);
+            casts.push((arg, f.first_result(i)));
+            continue;
         }
         if d.is_terminator() {
             // Branch args are checked per edge below; other operands

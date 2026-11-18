@@ -5,6 +5,8 @@ use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbo
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 
+type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, UnwindInfo, &'a [u8], u32);
+
 /// Name prefix of the anonymous constant allocations made by the rustc
 /// frontend (string literals, vtables, promoted constants). Their address
 /// is not significant, so identical ones are merged, and their symbols are
@@ -60,8 +62,7 @@ fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32
     {
         let blank_f = RelocTarget::Func(FuncId::new(0));
         let blank_d = RelocTarget::Data(DataId::new(0));
-        let mut seen: FxHashMap<(&[u8], Vec<forge_codegen::Reloc>, UnwindInfo, &[u8], u32), u32> =
-            FxHashMap::with_capacity_and_hasher(nf, Default::default());
+        let mut seen: FxHashMap<FunctionKey<'_>, u32> = FxHashMap::with_capacity_and_hasher(nf, Default::default());
         for (k, (_, cf)) in funcs.iter().enumerate() {
             if !f_ok[k] {
                 continue;
@@ -167,8 +168,7 @@ fn fixed_point(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: 
         {
             // Sized for every function: a table that grows hashes the code
             // of all its keys again, each time.
-            let mut seen: FxHashMap<(&[u8], Vec<forge_codegen::Reloc>, UnwindInfo, &[u8], u32), u32> =
-                FxHashMap::with_capacity_and_hasher(funcs.len(), Default::default());
+            let mut seen: FxHashMap<FunctionKey<'_>, u32> = FxHashMap::with_capacity_and_hasher(funcs.len(), Default::default());
             for (k, (_, cf)) in funcs.iter().enumerate() {
                 if !f_ok[k] || fcanon[k] != k as u32 {
                     continue;

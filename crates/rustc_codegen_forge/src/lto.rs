@@ -418,10 +418,10 @@ impl Scans {
             }
         }
         for name in own {
-            if let Some(&r) = self.by_name.get(&name_hash(name)) {
-                if !std::mem::replace(&mut live[r as usize], true) {
-                    work.push(r);
-                }
+            if let Some(&r) = self.by_name.get(&name_hash(name))
+                && !std::mem::replace(&mut live[r as usize], true)
+            {
+                work.push(r);
             }
         }
         while let Some(x) = work.pop() {
@@ -582,8 +582,8 @@ pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
 /// names `own`.
 pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str>) -> Result<Vec<Loaded>, String> {
     let pending = PREFETCH.lock().unwrap().take();
-    if let Some((p, f)) = pending {
-        if p == paths {
+    if let Some((p, f)) = pending
+        && p == paths {
             match f.wait().loaded {
                 Some(Ok(Deps::Parsed(loaded))) => return Ok(loaded),
                 Some(Ok(Deps::Scanned(scans))) => return scans.load(own),
@@ -591,7 +591,6 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
                 None => {}
             }
         }
-    }
     scan_all(paths, false)?.load(own)
 }
 

@@ -323,7 +323,7 @@ impl Paths {
         Some(t.replace(&self.target_dir, "$FORGE{TARGET}"))
     }
 
-    fn from_template(&self, text: &str) -> String {
+    fn expand_template(&self, text: &str) -> String {
         let mut t = text.replace("$FORGE{OUT}", &self.out_dir);
         if let Some((real, _)) = &self.build_out {
             t = t.replace("$FORGE{BUILD_OUT}", real);
@@ -465,12 +465,11 @@ fn write_id(artifact: &Path, id: &str, complete: bool) {
 /// object code of everything below it.
 fn extern_id(artifact: &Path) -> (String, bool) {
     let Ok(md) = fs::metadata(artifact) else { return ("missing".into(), false) };
-    if let Ok(text) = fs::read_to_string(id_file(artifact)) {
-        if let Some(rest) = text.trim_end().strip_prefix(&format!("1\t{}\t", stamp(&md))) {
-            if let Some((id, complete)) = rest.split_once('\t') {
-                return (id.to_string(), complete == "1");
-            }
-        }
+    if let Ok(text) = fs::read_to_string(id_file(artifact))
+        && let Some(rest) = text.trim_end().strip_prefix(&format!("1\t{}\t", stamp(&md)))
+        && let Some((id, complete)) = rest.split_once('\t')
+    {
+        return (id.to_string(), complete == "1");
     }
     (format!("raw:{}", file_sha(artifact).unwrap_or_default()), false)
 }
@@ -885,13 +884,13 @@ impl Unit<'_> {
             bytes += o.size;
         }
         if let Some((name, text)) = dep {
-            fs::write(self.inv.out_dir.join(name), self.paths.from_template(&text))?;
+            fs::write(self.inv.out_dir.join(name), self.paths.expand_template(&text))?;
         }
         self.store.touch(manifest);
         self.store.log_stat("hit", bytes, m.compile_ms, method);
         session_log(self.ctx, "hit", self.inv, bytes, m.compile_ms, method.name());
         let _ = io::stdout().write_all(&stdout);
-        let _ = io::stderr().write_all(self.paths.from_template(&stderr).as_bytes());
+        let _ = io::stderr().write_all(self.paths.expand_template(&stderr).as_bytes());
         Ok(())
     }
 
@@ -903,12 +902,12 @@ impl Unit<'_> {
         // With pipelining, cargo starts the dependents as soon as it sees
         // the metadata: its id must be on disk before that.
         let on_line = |line: &[u8]| {
-            if contains(line, b"\"$message_type\":\"artifact\"") && contains(line, b"\"emit\":\"metadata\"") {
-                if let Some(path) = std::str::from_utf8(line).ok().and_then(|l| json_string_field(l, "artifact")) {
-                    if let Some(sha) = file_sha(Path::new(&path)) {
-                        write_id(Path::new(&path), &unit_id(&self.k1, &sha), self.complete);
-                    }
-                }
+            if contains(line, b"\"$message_type\":\"artifact\"")
+                && contains(line, b"\"emit\":\"metadata\"")
+                && let Some(path) = std::str::from_utf8(line).ok().and_then(|l| json_string_field(l, "artifact"))
+                && let Some(sha) = file_sha(Path::new(&path))
+            {
+                write_id(Path::new(&path), &unit_id(&self.k1, &sha), self.complete);
             }
         };
         let (code, stderr_all, stdout_all) = match run_rustc(rustc, args, extra, self.sdkroot, on_line) {
@@ -950,7 +949,10 @@ impl Unit<'_> {
         if recorded.len() != outputs.len() {
             why_not = why_not.or(Some("unreadable outputs"));
         }
-        let stored = why_not.is_none().then(|| self.put(started, ms, &recorded, &stderr_all, &stdout_all)).unwrap_or(Err(why_not.unwrap_or("")));
+        let stored = match why_not {
+            Some(reason) => Err(reason),
+            None => self.put(started, ms, &recorded, &stderr_all, &stdout_all),
+        };
         match stored {
             Ok(method) => {
                 self.store.log_stat("put", bytes, ms, method);
@@ -1101,12 +1103,12 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
         let n: usize = std::str::from_utf8(&data[..nl]).ok()?.parse().ok()?;
         (nl + 1 + n <= data.len()).then_some((nl + 1, nl + 1 + n))
     };
-    if let Ok(data) = fs::read(&file) {
-        if let Some((start, end)) = split(&data) {
-            let _ = io::stdout().write_all(&data[start..end]);
-            let _ = io::stderr().write_all(&data[end..]);
-            return Some(0);
-        }
+    if let Ok(data) = fs::read(&file)
+        && let Some((start, end)) = split(&data)
+    {
+        let _ = io::stdout().write_all(&data[start..end]);
+        let _ = io::stderr().write_all(&data[end..]);
+        return Some(0);
     }
     let out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
     if out.status.success() {
@@ -1200,10 +1202,10 @@ fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String]) -> i
     // diagnostics instead, and is simply not shared if the path leaks.
     let build_out = env.get("OUT_DIR").map(|real| (real.clone(), format!("/forge-out-dir/{}", inv.crate_name)));
     let remap = !ctx.no_store && !env.contains_key("CARGO_PRIMARY_PACKAGE");
-    if let (Some((real, remapped)), true) = (&build_out, remap) {
-        if plain_path(real) {
-            extra.push(format!("--remap-path-prefix={real}={remapped}"));
-        }
+    if let (Some((real, remapped)), true) = (&build_out, remap)
+        && plain_path(real)
+    {
+        extra.push(format!("--remap-path-prefix={real}={remapped}"));
     }
     // A dylib records its own path as its install name. rustc loads a
     // proc-macro by path and nothing links against it, so give it a fixed
@@ -1624,8 +1626,8 @@ mod tests {
         let text = "/a/target/release/deps/libx.rmeta: /reg/x/lib.rs /a/target/release/build/x/out/gen.rs\n";
         let t = p.to_template(text).unwrap();
         assert!(!t.contains("/a/"));
-        assert_eq!(p.from_template(&t), text);
-        assert_eq!(q.from_template(&t), "/b/t/release/deps/libx.rmeta: /reg/x/lib.rs /b/t/release/build/x/out/gen.rs\n");
+        assert_eq!(p.expand_template(&t), text);
+        assert_eq!(q.expand_template(&t), "/b/t/release/deps/libx.rmeta: /reg/x/lib.rs /b/t/release/build/x/out/gen.rs\n");
         assert_eq!(p.norm_input("/a/target/release/build/x/out/gen.rs"), "$OUT_DIR/gen.rs");
         assert_eq!(p.norm_input("/forge-out-dir/x/gen.rs"), "$OUT_DIR/gen.rs");
         assert_eq!(q.resolve_input("$OUT_DIR/gen.rs").unwrap(), Path::new("/b/t/release/build/x/out/gen.rs"));
@@ -1652,7 +1654,7 @@ mod tests {
         assert_eq!(step(&f, &bin), (String::new(), None));
         assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S".to_string(), None));
         fs::write(link_tools_file(&session), "/tools/cc\n/sdks/MacOSX.sdk\n").unwrap();
-        let sdk = Some("/sdks/MacOSX.sdk".to_string()).filter(|_| std::env::var_os("SDKROOT").is_none());
+        let sdk = std::env::var_os("SDKROOT").is_none().then(|| "/sdks/MacOSX.sdk".to_string());
         // A library does not link; an executable keeps its `strip`.
         assert_eq!(step(&f, &lib), (String::new(), None));
         assert_eq!(step(&f, &bin), ("-Clinker=/tools/cc".to_string(), sdk.clone()));

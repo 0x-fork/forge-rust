@@ -114,9 +114,9 @@ impl Pointer {
 
 #[derive(Copy, Clone, Debug)]
 enum CValueInner {
-    ByRef(Pointer, Option<Value>),
-    ByVal(Value),
-    ByValPair(Value, Value),
+    Ref(Pointer, Option<Value>),
+    Scalar(Value),
+    ScalarPair(Value, Value),
 }
 
 /// A read-only value.
@@ -125,16 +125,16 @@ pub(crate) struct CValue<'tcx>(CValueInner, TyAndLayout<'tcx>);
 
 impl<'tcx> CValue<'tcx> {
     pub fn by_ref(ptr: Pointer, layout: TyAndLayout<'tcx>) -> Self {
-        CValue(CValueInner::ByRef(ptr, None), layout)
+        CValue(CValueInner::Ref(ptr, None), layout)
     }
     pub fn by_ref_unsized(ptr: Pointer, meta: Value, layout: TyAndLayout<'tcx>) -> Self {
-        CValue(CValueInner::ByRef(ptr, Some(meta)), layout)
+        CValue(CValueInner::Ref(ptr, Some(meta)), layout)
     }
     pub fn by_val(v: Value, layout: TyAndLayout<'tcx>) -> Self {
-        CValue(CValueInner::ByVal(v), layout)
+        CValue(CValueInner::Scalar(v), layout)
     }
     pub fn by_val_pair(a: Value, b: Value, layout: TyAndLayout<'tcx>) -> Self {
-        CValue(CValueInner::ByValPair(a, b), layout)
+        CValue(CValueInner::ScalarPair(a, b), layout)
     }
     pub fn zst(layout: TyAndLayout<'tcx>) -> Self {
         debug_assert!(layout.is_zst());
@@ -153,8 +153,8 @@ impl<'tcx> CValue<'tcx> {
     /// Ensures the value lives in memory and returns its address.
     pub fn force_stack(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> (Pointer, Option<Value>) {
         match self.0 {
-            CValueInner::ByRef(ptr, meta) => (ptr, meta),
-            CValueInner::ByVal(_) | CValueInner::ByValPair(..) => {
+            CValueInner::Ref(ptr, meta) => (ptr, meta),
+            CValueInner::Scalar(_) | CValueInner::ScalarPair(..) => {
                 let place = CPlace::new_stack_slot(fx, self.1);
                 place.write_cvalue(fx, self);
                 (place.to_ptr(), None)
@@ -164,21 +164,21 @@ impl<'tcx> CValue<'tcx> {
 
     pub fn try_to_ptr(self) -> Option<(Pointer, Option<Value>)> {
         match self.0 {
-            CValueInner::ByRef(p, m) => Some((p, m)),
+            CValueInner::Ref(p, m) => Some((p, m)),
             _ => None,
         }
     }
 
     pub fn try_scalar(self) -> Option<Value> {
         match self.0 {
-            CValueInner::ByVal(v) => Some(v),
+            CValueInner::Scalar(v) => Some(v),
             _ => None,
         }
     }
 
     pub fn try_scalar_pair(self) -> Option<(Value, Value)> {
         match self.0 {
-            CValueInner::ByValPair(a, b) => Some((a, b)),
+            CValueInner::ScalarPair(a, b) => Some((a, b)),
             _ => None,
         }
     }
@@ -187,8 +187,8 @@ impl<'tcx> CValue<'tcx> {
     pub fn load_scalar(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> Value {
         let layout = self.1;
         match self.0 {
-            CValueInner::ByVal(v) => v,
-            CValueInner::ByRef(ptr, None) => {
+            CValueInner::Scalar(v) => v,
+            CValueInner::Ref(ptr, None) => {
                 match layout.backend_repr {
                     BackendRepr::Scalar(s) => {
                         let ty = fx.scalar_ty(s);
@@ -203,8 +203,8 @@ impl<'tcx> CValue<'tcx> {
                     _ => bug(format_args!("load_scalar on non-scalar layout {:?}", layout.ty)),
                 }
             }
-            CValueInner::ByRef(_, Some(_)) => bug(format_args!("load_scalar of unsized value")),
-            CValueInner::ByValPair(..) => bug(format_args!("load_scalar of a pair ({:?})", layout.ty)),
+            CValueInner::Ref(_, Some(_)) => bug(format_args!("load_scalar of unsized value")),
+            CValueInner::ScalarPair(..) => bug(format_args!("load_scalar of a pair ({:?})", layout.ty)),
         }
     }
 
@@ -212,8 +212,8 @@ impl<'tcx> CValue<'tcx> {
     pub fn load_scalar_pair(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> (Value, Value) {
         let layout = self.1;
         match self.0 {
-            CValueInner::ByValPair(a, b) => (a, b),
-            CValueInner::ByRef(ptr, None) => {
+            CValueInner::ScalarPair(a, b) => (a, b),
+            CValueInner::Ref(ptr, None) => {
                 let BackendRepr::ScalarPair { a, b, b_offset } = layout.backend_repr else {
                     bug(format_args!("load_scalar_pair on non-pair layout {:?}", layout.ty))
                 };
@@ -230,7 +230,7 @@ impl<'tcx> CValue<'tcx> {
     pub fn value_field(self, fx: &mut FunctionCx<'_, '_, 'tcx>, field: FieldIdx) -> CValue<'tcx> {
         let layout = self.1;
         match self.0 {
-            CValueInner::ByVal(v) => {
+            CValueInner::Scalar(v) => {
                 let fl = layout.field(fx, field.index());
                 if fl.is_zst() {
                     return CValue::zst(fl);
@@ -243,7 +243,7 @@ impl<'tcx> CValue<'tcx> {
                     }
                 }
             }
-            CValueInner::ByValPair(a, b) => {
+            CValueInner::ScalarPair(a, b) => {
                 let fl = layout.field(fx, field.index());
                 if fl.is_zst() {
                     return CValue::zst(fl);
@@ -258,11 +258,11 @@ impl<'tcx> CValue<'tcx> {
                     }
                 }
             }
-            CValueInner::ByRef(ptr, None) => {
+            CValueInner::Ref(ptr, None) => {
                 let (fptr, fl) = codegen_field(fx, ptr, None, layout, field);
                 CValue::by_ref(fptr, fl)
             }
-            CValueInner::ByRef(_, Some(_)) => bug(format_args!("value_field of unsized by-ref value")),
+            CValueInner::Ref(_, Some(_)) => bug(format_args!("value_field of unsized by-ref value")),
         }
     }
 
@@ -330,10 +330,6 @@ impl<'tcx> CPlace<'tcx> {
         CPlace { inner: CPlaceInner::Addr(ptr, Some(extra)), layout }
     }
 
-    pub fn is_var(&self) -> bool {
-        !matches!(self.inner, CPlaceInner::Addr(..))
-    }
-
     pub fn to_cvalue(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> CValue<'tcx> {
         match self.inner {
             CPlaceInner::Var(var) => CValue::by_val(fx.bcx.use_var(var), self.layout),
@@ -390,7 +386,7 @@ impl<'tcx> CPlace<'tcx> {
         match self.inner {
             CPlaceInner::Var(var) => {
                 let data = match (from.0, from.1.backend_repr) {
-                    (CValueInner::ByVal(v), _) => v,
+                    (CValueInner::Scalar(v), _) => v,
                     (_, BackendRepr::Scalar(_)) => from.load_scalar(fx),
                     _ => {
                         let (ptr, _) = from.force_stack(fx);
@@ -403,7 +399,7 @@ impl<'tcx> CPlace<'tcx> {
             }
             CPlaceInner::VarPair(va, vb) => {
                 let (a, b) = match (from.0, from.1.backend_repr) {
-                    (CValueInner::ByValPair(a, b), _) => (a, b),
+                    (CValueInner::ScalarPair(a, b), _) => (a, b),
                     (_, BackendRepr::ScalarPair { .. }) => from.load_scalar_pair(fx),
                     _ => {
                         let (ptr, _) = from.force_stack(fx);
@@ -422,8 +418,8 @@ impl<'tcx> CPlace<'tcx> {
                     return;
                 }
                 match from.0 {
-                    CValueInner::ByVal(v) => to_ptr.store(fx, v, MemFlags::default()),
-                    CValueInner::ByValPair(a, b) => {
+                    CValueInner::Scalar(v) => to_ptr.store(fx, v, MemFlags::default()),
+                    CValueInner::ScalarPair(a, b) => {
                         let b_off = match from.1.backend_repr {
                             BackendRepr::ScalarPair { b_offset, .. } => b_offset,
                             _ => match dst_layout.backend_repr {
@@ -434,7 +430,7 @@ impl<'tcx> CPlace<'tcx> {
                         to_ptr.store(fx, a, MemFlags::default());
                         to_ptr.offset_i64(fx, b_off.bytes() as i64).store(fx, b, MemFlags::default());
                     }
-                    CValueInner::ByRef(from_ptr, None) => {
+                    CValueInner::Ref(from_ptr, None) => {
                         match from.1.backend_repr {
                             BackendRepr::Scalar(_) => {
                                 let v = from.load_scalar(fx);
@@ -459,7 +455,7 @@ impl<'tcx> CPlace<'tcx> {
                         let align = dst_layout.align.bytes().min(from.1.align.bytes());
                         fx.emit_memcpy(to_ptr, from_ptr, dst_layout.size.bytes(), align);
                     }
-                    CValueInner::ByRef(_, Some(_)) => bug(format_args!("write of unsized by-ref value")),
+                    CValueInner::Ref(_, Some(_)) => bug(format_args!("write of unsized by-ref value")),
                 }
             }
         }

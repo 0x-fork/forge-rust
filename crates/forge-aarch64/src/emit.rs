@@ -540,7 +540,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         // The `b` is a block of its own that other code branches to (a
         // return after the first one is a `b` to the epilogue; a landing
         // pad that only jumps): those paths do not run the tail.
-        if ec.label_off.iter().any(|&l| l == a) && branched_to(ec, i, a) {
+        if ec.label_off.contains(&a) && branched_to(ec, i, a) {
             continue;
         }
         let start = a - 4 * k;
@@ -554,7 +554,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             let w = word(&ec.code, start - 4);
             w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
         };
-        if closed && !ec.label_off.iter().any(|&l| l == a) {
+        if closed && !ec.label_off.contains(&a) {
             state[a as usize / 4] = 1;
             ec.fixups[i].kind = FixKind::Gone;
             merges.push((start, a + 4, a, t));
@@ -583,7 +583,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         if word(&ec.code, j.at) & 0xfc00_0000 != 0x1400_0000
             || ec.label_off[ec.forward[c.label as usize] as usize] != j.at + 4
             || dest == NONE
-            || ec.label_off.iter().any(|&l| l == j.at)
+            || ec.label_off.contains(&j.at)
         {
             continue;
         }
@@ -701,13 +701,13 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     // Run starts (word indices), in order.
     let mut starts: Vec<u32> = Vec::new();
     let mut ended = true;
-    for i in 0..n {
-        if state[i] & TABLE != 0 {
+    for (i, word_state) in state.iter_mut().enumerate() {
+        if *word_state & TABLE != 0 {
             ended = true;
             continue;
         }
         if ended {
-            state[i] |= START;
+            *word_state |= START;
             starts.push(i as u32);
         }
         ended = uncond(word(&ec.code, i));
@@ -1090,8 +1090,8 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
             l.0 = shift(l.0);
         }
         let mut to = 0;
-        for i in 0..state.len() {
-            if state[i] != 1 {
+        for (i, &word_state) in state.iter().enumerate() {
+            if word_state != 1 {
                 if to != i {
                     ec.code.copy_within(4 * i..4 * i + 4, 4 * to);
                 }
@@ -1459,7 +1459,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
             direct[mb.id as usize] = target;
         }
     }
-    for id in 0..n {
+    for (id, forward) in ec.forward[..n].iter_mut().enumerate() {
         let mut t = id as u32;
         let mut steps = 0;
         while direct[t as usize] != NONE && steps < 64 {
@@ -1467,7 +1467,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
             steps += 1;
         }
         if steps < 64 {
-            ec.forward[id] = t;
+            *forward = t;
         }
     }
     // Blocks that only move (the allocator's edge moves on a split
@@ -1555,10 +1555,10 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
         }
     }
     if merged {
-        for id in 0..n {
-            let t = ec.forward[id] as usize;
+        for forward in &mut ec.forward[..n] {
+            let t = *forward as usize;
             if direct[t] != NONE && lc_is_merged(direct, t) {
-                ec.forward[id] = direct[t];
+                *forward = direct[t];
             }
         }
     }
@@ -2179,9 +2179,9 @@ impl Emitter<'_> {
             let (a, _) = fr.pairs[n - 1];
             let (lo, hi) = order(fr.pairs[n - 1]);
             self.put(enc_ldp_stp(false, is_fpr(a), 3, hw(lo), hw(hi), 31, -((16 + cs) as i32)));
-            for k in 0..n - 1 {
-                let (a, _) = fr.pairs[k];
-                let (lo, hi) = order(fr.pairs[k]);
+            for (k, &pair) in fr.pairs[..n - 1].iter().enumerate() {
+                let (a, _) = pair;
+                let (lo, hi) = order(pair);
                 self.put(enc_ldp_stp(false, is_fpr(a), 2, hw(lo), hw(hi), 31, (cs - 16 * (k as u32 + 1)) as i32));
             }
             self.put(enc_ldp_stp(false, false, 2, 29, 30, 31, cs as i32));
@@ -2248,9 +2248,9 @@ impl Emitter<'_> {
         } else {
             self.put(enc_ldp_stp(true, false, 2, 29, 30, 31, cs as i32));
             let order = |(a, b): (PReg, PReg)| if fr.ms { (a, b) } else { (b, a) };
-            for k in 0..n - 1 {
-                let (a, _) = fr.pairs[k];
-                let (lo, hi) = order(fr.pairs[k]);
+            for (k, &pair) in fr.pairs[..n - 1].iter().enumerate() {
+                let (a, _) = pair;
+                let (lo, hi) = order(pair);
                 self.put(enc_ldp_stp(true, is_fpr(a), 2, hw(lo), hw(hi), 31, (cs - 16 * (k as u32 + 1)) as i32));
             }
             let (a, _) = fr.pairs[n - 1];
@@ -2364,7 +2364,7 @@ impl Emitter<'_> {
             (31, off)
         } else {
             match self.fp_dist(off) {
-                Some(d) if d <= 512 && d >= 1 => (29, -d),
+                Some(d) if (1..=512).contains(&d) => (29, -d),
                 _ => {
                     let scratch = gap.iter().any(|e| matches!(e.from, Loc::Scratch) || matches!(e.to, Loc::Scratch));
                     let d = self.far_disp(off, 8, |em, b| {
@@ -2482,8 +2482,8 @@ impl Emitter<'_> {
                 match to {
                     Loc::Reg(p) if is_fpr(p) => self.vec_const(hw(p), b),
                     Loc::Stack(s) => {
-                        for k in 0..2 {
-                            materialize_const(17, bits[k], Size::X, |w| self.put(w));
+                        for (k, bits) in bits.into_iter().enumerate() {
+                            materialize_const(17, bits, Size::X, |w| self.put(w));
                             let off = self.spill_off(s) + 8 * k as i64;
                             self.store(StoreOp::X64, 17, 31, off)?;
                         }
@@ -3133,20 +3133,18 @@ impl Emitter<'_> {
                     self.cond_branch(kind, t);
                 } else if t == next {
                     self.cond_branch(kind.invert(), nt);
-                } else if {
+                } else {
                     // Prefer the nearest backward target (innermost loop).
                     let at = |l: u32| self.bound.get(l as usize).copied().unwrap_or(NONE);
                     let (pt, pn) = (at(t), at(nt));
-                    pn != NONE && (pt == NONE || pn > pt)
-                } {
-                    // The backward target (a loop latch going back to its
-                    // header) gets the conditional branch, so each iteration
-                    // runs one taken branch instead of two.
-                    self.cond_branch(kind.invert(), nt);
-                    self.branch(enc_b(0), t, FixKind::B26);
-                } else {
-                    self.cond_branch(kind, t);
-                    self.branch(enc_b(0), nt, FixKind::B26);
+                    if pn != NONE && (pt == NONE || pn > pt) {
+                        // This loop latch can take one branch per iteration.
+                        self.cond_branch(kind.invert(), nt);
+                        self.branch(enc_b(0), t, FixKind::B26);
+                    } else {
+                        self.cond_branch(kind, t);
+                        self.branch(enc_b(0), nt, FixKind::B26);
+                    }
                 }
             }
             MInst::JumpTable { idx, start, len } => {

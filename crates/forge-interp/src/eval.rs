@@ -29,6 +29,7 @@ pub fn sext(ty: Type, bits: u128) -> i128 {
 ///   x86 ("real indefinite");
 /// * of two NaN operands AArch64 returns a signaling one first, x86 always
 ///   the first operand (quieted either way).
+///
 /// The sign and payload of such a NaN are observable (`fcopysign`,
 /// `bitcast`, vector lanes read as integers). Process-wide: a test binary
 /// checks one target.
@@ -356,9 +357,6 @@ pub fn overflow(op: OverflowOp, ty: Type, a: u128, b: u128) -> (u128, bool) {
             if w == 128 {
                 let (r, o) = a.overflowing_mul(b);
                 (r, o)
-            } else if w == 64 {
-                let r = a * b;
-                (mask(ty, r), r > ty_mask(ty))
             } else {
                 let r = a * b;
                 (mask(ty, r), r > ty_mask(ty))
@@ -565,7 +563,7 @@ mod nan_tests {
         // Invalid operations: the default NaN, sign set.
         assert_eq!(x86_nan64(inf / inf, inf, Some(inf)).to_bits(), 0xfff8_0000_0000_0000);
         assert_eq!(x86_nan64((-1.0f64).sqrt(), -1.0, None).to_bits(), 0xfff8_0000_0000_0000);
-        assert_eq!(x86_nan32(0.0f32 / 0.0, 0.0, Some(0.0)).to_bits(), 0xffc0_0000);
+        assert_eq!(x86_nan32(f32::NAN, 0.0, Some(0.0)).to_bits(), 0xffc0_0000);
         // NaN operands: the first one, quieted.
         let (q, s) = (f64::from_bits(0x7ff8_0000_0000_0001), f64::from_bits(0xfff0_0000_0000_0002));
         assert_eq!(x86_nan64(q + s, q, Some(s)).to_bits(), q.to_bits());

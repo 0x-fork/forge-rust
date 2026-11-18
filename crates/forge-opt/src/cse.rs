@@ -44,6 +44,9 @@ fn implies(known: IntCC, q: IntCC) -> bool {
         )
 }
 
+type RelationFacts = SmallVec<[(IntCC, Block); 2]>;
+type UpperBounds = SmallVec<[(IntCC, Value, Block); 2]>;
+
 /// Scoped tables without undo logs: every entry remembers the block that
 /// established it and is only valid where that block dominates (O(1) check).
 /// Visiting blocks in dominator-tree pre-order and overwriting only invalid
@@ -59,9 +62,9 @@ struct State<'a> {
     /// Known truth of condition values.
     facts: FxHashMap<Value, (bool, Block)>,
     /// Known relations `a cc b`.
-    rel: FxHashMap<(Value, Value), SmallVec<[(IntCC, Block); 2]>>,
+    rel: FxHashMap<(Value, Value), RelationFacts>,
     /// Upper bounds by value: `x cc y` with cc in {ult, ule, slt, sle}.
-    upper: FxHashMap<Value, SmallVec<[(IntCC, Value, Block); 2]>>,
+    upper: FxHashMap<Value, UpperBounds>,
 }
 
 fn condition_bit(v: Value) -> u64 {
@@ -178,25 +181,23 @@ fn plus_one_bound(f: &Function, st: &State, cc: IntCC, x: Value, y: Value, b: Bl
     };
     let (x, y) = (f.resolve(x), f.resolve(y));
     // y = z + 1 with z <u x  =>  y <=u x.
-    if let Some(z) = plus_one(y) {
-        if st.query(IntCC::Ult, z, x, b) == Some(true) {
+    if let Some(z) = plus_one(y)
+        && st.query(IntCC::Ult, z, x, b) == Some(true) {
             match cc {
                 IntCC::Ult => return Some(false), // x < y
                 IntCC::Uge => return Some(true),  // x >= y
                 _ => {}
             }
         }
-    }
     // x = z + 1 with z <u y  =>  x <=u y.
-    if let Some(z) = plus_one(x) {
-        if st.query(IntCC::Ult, z, y, b) == Some(true) {
+    if let Some(z) = plus_one(x)
+        && st.query(IntCC::Ult, z, y, b) == Some(true) {
             match cc {
                 IntCC::Ugt => return Some(false),
                 IntCC::Ule => return Some(true),
                 _ => {}
             }
         }
-    }
     None
 }
 
@@ -284,7 +285,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     // (and rehashing) through every power of two up to there.
     let live: usize = f.layout.iter().map(|&b| f.blocks[b.index()].insts.len()).sum();
     let mut st = State {
-        dt: &dt,
+        dt,
         pure: FxHashMap::with_capacity_and_hasher((live / 4).min(224), Default::default()),
         select_conditions: 0,
         fact_conditions: 0,
@@ -315,29 +316,27 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             if let Some(pi) = parent {
                 let p = stack[pi].block;
                 // Facts from the dominating branch.
-                if npreds[b.index()] == 1 {
-                    if let Some(t) = f.terminator(p) {
-                        if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) {
-                            if then_dest.block != else_dest.block {
-                                let cond = f.resolve(cond);
-                                let truth = then_dest.block == b;
-                                st.set_fact(cond, truth, b);
-                                if let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) {
-                                    let (x, y) = (f.resolve(x), f.resolve(y));
-                                    let cc = if truth { cc } else { cc.inverse() };
-                                    st.add_rel(cc, x, y, b);
-                                    // An unsigned lower bound above zero makes the value
-                                    // itself a true condition (`len >= 2`, then `len != 0`).
-                                    let (kx, ky) = (iconst_of(f, x).map(|c| c.1), iconst_of(f, y).map(|c| c.1));
-                                    match (cc, kx, ky) {
-                                        (IntCC::Ugt, None, Some(_)) => st.set_fact(x, true, b),
-                                        (IntCC::Uge, None, Some(k)) if k >= 1 => st.set_fact(x, true, b),
-                                        (IntCC::Ult, Some(_), None) => st.set_fact(y, true, b),
-                                        (IntCC::Ule, Some(k), None) if k >= 1 => st.set_fact(y, true, b),
-                                        _ => {}
-                                    }
-                                }
-                            }
+                if npreds[b.index()] == 1
+                    && let Some(t) = f.terminator(p)
+                    && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
+                    && then_dest.block != else_dest.block
+                {
+                    let cond = f.resolve(cond);
+                    let truth = then_dest.block == b;
+                    st.set_fact(cond, truth, b);
+                    if let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) {
+                        let (x, y) = (f.resolve(x), f.resolve(y));
+                        let cc = if truth { cc } else { cc.inverse() };
+                        st.add_rel(cc, x, y, b);
+                        // An unsigned lower bound above zero makes the value
+                        // itself a true condition (`len >= 2`, then `len != 0`).
+                        let (kx, ky) = (iconst_of(f, x).map(|c| c.1), iconst_of(f, y).map(|c| c.1));
+                        match (cc, kx, ky) {
+                            (IntCC::Ugt, None, Some(_)) => st.set_fact(x, true, b),
+                            (IntCC::Uge, None, Some(k)) if k >= 1 => st.set_fact(x, true, b),
+                            (IntCC::Ult, Some(_), None) => st.set_fact(y, true, b),
+                            (IntCC::Ule, Some(k), None) if k >= 1 => st.set_fact(y, true, b),
+                            _ => {}
                         }
                     }
                 }
@@ -345,7 +344,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     let pmem = &stack[pi].mem_out;
                     if !pmem.is_empty() {
                         let single = npreds[b.index()] == 1 && cfg.preds(b) == [p];
-                        let inherit = single || region_clean(&cfg, &dt, b, &clobbers, &mut clean, 0);
+                        let inherit = single || region_clean(cfg, dt, b, &clobbers, &mut clean, 0);
                         if inherit {
                             // Room for the block's own facts.
                             mem.reserve(pmem.len() + 4);
@@ -361,8 +360,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                             // given: each keeps its contents if nothing in
                             // between writes it or passes it on to be
                             // written (checked for the first few).
-                            let local_ok = pmem.iter().any(|m| alias.is_local(m.loc.base))
-                                && region_clean(&cfg, &dt, b, &clobbers_local, &mut clean_local, 0);
+                            let local_ok = pmem.iter().any(|m| alias.is_local(m.loc.base)) && region_clean(cfg, dt, b, &clobbers_local, &mut clean_local, 0);
                             let mut known: SmallVec<[(StackSlot, bool); 4]> = SmallVec::new();
                             for m in pmem {
                                 let keep = m.readonly
@@ -371,7 +369,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                                         Base::Slot(s) if alias.is_exposed(m.loc.base) => match known.iter().find(|k| k.0 == s) {
                                             Some(k) => k.1,
                                             None if known.len() < 4 => {
-                                                let ok = slot_region_clean(&cfg, &dt, b, s, &slot_writes);
+                                                let ok = slot_region_clean(cfg, dt, b, s, &slot_writes);
                                                 known.push((s, ok));
                                                 ok
                                             }
@@ -385,7 +383,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                             }
                         } else if let Some(alias) = &alias
                             && pmem.iter().any(|m| alias.is_local(m.loc.base))
-                            && region_clean(&cfg, &dt, b, &clobbers_local, &mut clean_local, 0)
+                            && region_clean(cfg, dt, b, &clobbers_local, &mut clean_local, 0)
                         {
                             // Only calls and stores elsewhere in between:
                             // non-escaping slots keep their contents.
@@ -394,11 +392,11 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                             mem.extend(pmem.iter().filter(|m| m.readonly));
                         }
                         if !inherit && let Some(alias) = &alias {
-                            changed |= merge_loads(f, cx, alias, &cfg, &dt, b, p, pmem, &mut mem, &clobbers, &mut clean);
+                            changed |= merge_loads(f, cx, alias, cfg, dt, b, p, pmem, &mut mem, &clobbers, &mut clean);
                         }
                     }
                     if npreds[b.index()] >= 2 && let Some(alias) = &alias {
-                        changed |= header_loads(f, cx, alias, &cfg, &dt, b, &mut mem);
+                        changed |= header_loads(f, cx, alias, cfg, dt, b, &mut mem);
                     }
                 }
             }
@@ -945,8 +943,7 @@ fn process_block(
     out.clear();
     // `out` is the buffer of an earlier block: grow it once.
     out.reserve(insts.len());
-    for k in 0..insts.len() {
-        let inst = insts[k];
+    for &inst in &insts {
         if replaced_before || replaced {
             resolve_args(f, inst);
         }
@@ -1084,11 +1081,11 @@ fn process_block(
             continue;
         }
         let Some(alias) = alias else {
-            if let InstData::Brif { cond, then_dest, else_dest } = d {
-                if let Some(t) = st.fact(cond, b) {
-                    f.insts[inst.index()] = InstData::Jump { dest: if t { then_dest } else { else_dest } };
-                    changed = true;
-                }
+            if let InstData::Brif { cond, then_dest, else_dest } = d
+                && let Some(t) = st.fact(cond, b)
+            {
+                f.insts[inst.index()] = InstData::Jump { dest: if t { then_dest } else { else_dest } };
+                changed = true;
             }
             out.push(inst);
             continue;

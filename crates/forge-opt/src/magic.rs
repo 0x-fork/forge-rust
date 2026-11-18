@@ -45,10 +45,10 @@ pub fn unsigned(d: u64, n: u32, input_bits: u32) -> UMagic {
         return UMagic::Simple { pre: 0, m, post: s };
     }
     let tz = d.trailing_zeros();
-    if tz > 0 {
-        if let Some((m, s)) = find_simple(d >> tz, n, input_bits.saturating_sub(tz)) {
-            return UMagic::Simple { pre: tz, m, post: s };
-        }
+    if tz > 0
+        && let Some((m, s)) = find_simple(d >> tz, n, input_bits.saturating_sub(tz))
+    {
+        return UMagic::Simple { pre: tz, m, post: s };
     }
     let l = ceil_log2(d);
     let m = (1u128 << (n + l)).div_ceil(d) - (1u128 << n);

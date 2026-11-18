@@ -62,12 +62,12 @@ fn candidate(f: &Function, b: Block, decls: &ModuleDecls, outside: &[bool]) -> O
         }
         for a in f.inst_args(i) {
             let a = f.resolve(a);
-            if !map.contains_key(&a) {
+            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(a) {
                 if args.len() == 4 {
                     return None;
                 }
                 let p = helper.append_block_param(entry, f.value_type(a));
-                map.insert(a, p);
+                e.insert(p);
                 args.push(a);
             }
         }

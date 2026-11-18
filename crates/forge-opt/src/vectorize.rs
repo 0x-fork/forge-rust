@@ -81,10 +81,10 @@ pub(crate) fn two_block_loops(f: &Function) -> Vec<(Block, Block)> {
     for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
             f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
-            if let InstData::Jump { dest } = *f.inst(t) {
-                if dest.block != b {
-                    cands.push((dest.block, b));
-                }
+            if let InstData::Jump { dest } = *f.inst(t)
+                && dest.block != b
+            {
+                cands.push((dest.block, b));
             }
         }
     }
@@ -480,11 +480,11 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
             } else {
                 None
             };
-            if let Some(o) = other {
-                if let Some((_, s)) = iconst_of(f, o) {
-                    params.push(ParamKind::Ind { step: sext(ty, s) as i64 });
-                    continue;
-                }
+            if let Some(o) = other
+                && let Some((_, s)) = iconst_of(f, o)
+            {
+                params.push(ParamKind::Ind { step: sext(ty, s) as i64 });
+                continue;
             }
         }
         let other = match op {

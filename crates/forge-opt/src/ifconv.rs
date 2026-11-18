@@ -37,14 +37,12 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     a | b
 }
 
-/// A conditional swap through pointers, `x = *(c ? q : p); y = *(c ? p : q)`
-/// (sorting networks: `swap_if_less`), loads both `p` and `q` either way:
-/// load them first and select the values, so the loads do not wait for the
-/// compare.
+type Address = (Value, i64);
+
 /// `addr` as `c ? p : q` with `p`, `q` as (base, constant offset): a select
 /// of pointers, or a base plus a select of constants (what instcombine makes
 /// of `c ? base + k1 : base + k2`).
-fn select_addr(f: &Function, addr: Value) -> Option<(Value, (Value, i64), (Value, i64))> {
+fn select_addr(f: &Function, addr: Value) -> Option<(Value, Address, Address)> {
     match *f.value_inst_data(addr)? {
         InstData::Select { cond, args: [p, q] } => Some((f.resolve(cond), (f.resolve(p), 0), (f.resolve(q), 0))),
         InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
@@ -62,6 +60,10 @@ fn select_addr(f: &Function, addr: Value) -> Option<(Value, (Value, i64), (Value
     }
 }
 
+/// A conditional swap through pointers, `x = *(c ? q : p); y = *(c ? p : q)`
+/// (sorting networks: `swap_if_less`), loads both `p` and `q` either way:
+/// load them first and select the values, so the loads do not wait for the
+/// compare.
 fn swap_loads(f: &mut Function) -> bool {
     let mut changed = false;
     for b in f.layout.clone() {
@@ -386,7 +388,7 @@ pub fn ifconv(f: &mut Function) -> bool {
         let ts = side_block(f, tb, &npreds, h, &mut an);
         let es = side_block(f, eb, &npreds, h, &mut an);
         // (then side, else side, join call args from each side)
-        let (join, targs, eargs, t_side, e_side): (Block, SmallVec<[Value; 4]>, SmallVec<[Value; 4]>, Option<Block>, Option<Block>) =
+        let (join, targs, eargs, t_side, e_side) =
             match (ts, es) {
                 (Some(tj), Some(ej)) if tj.block == ej.block => (
                     tj.block,

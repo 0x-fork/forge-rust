@@ -126,7 +126,6 @@ pub(crate) fn gen_loop_kernel(seed: u64) -> String {
     src.push_str(&g.out.replace("VONE", "v99"));
     if src.contains("v99") {
         // Constant 1 for the inverted test, defined in the entry block.
-        src = src.replacen("block0(v0: i64, v1: i64, v2: i64, v3: i64, ", "block0(v0: i64, v1: i64, v2: i64, v3: i64, ", 1);
         src = src.replacen("jump block1(", "v99 = iconst.i8 1\n  jump block1(", 1);
     }
     g.out.clear();
@@ -388,10 +387,10 @@ pub(crate) fn fuzz_loop_kernels(seeds: std::ops::Range<u64>) -> (usize, usize) {
         let decls = t.decls.clone();
         let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
         let kid = m.decls.func_by_name("kern").unwrap();
-        if let Some(b) = t.bodies[kid.index()].as_mut() {
-            if run_pass("loop_vectorize", b, &cx) {
-                vectorized += 1;
-            }
+        if let Some(b) = t.bodies[kid.index()].as_mut()
+            && run_pass("loop_vectorize", b, &cx)
+        {
+            vectorized += 1;
         }
         check_program(seed, &src, &["loop_vectorize"], &cases);
         if seed % 4 == 0 {

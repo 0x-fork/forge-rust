@@ -213,10 +213,11 @@ pub fn profile_is_release(manifest: &str, profile: &str) -> bool {
             let line = line.split('#').next().unwrap_or("").trim();
             if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 here = header.trim().replace(['"', '\'', ' '], "") == section;
-            } else if let Some((k, v)) = line.split_once('=') {
-                if here && k.trim() == "inherits" {
-                    parent = Some(v.trim().trim_matches(['"', '\'']).to_string());
-                }
+            } else if let Some((k, v)) = line.split_once('=')
+                && here
+                && k.trim() == "inherits"
+            {
+                parent = Some(v.trim().trim_matches(['"', '\'']).to_string());
             }
         }
         match parent {
@@ -356,11 +357,11 @@ impl LinkTools {
     /// The build is over. Does not wait for `xcrun` (a build with nothing
     /// to do is over before it answers).
     fn remove(self) {
-        if let Some((file, over)) = self.0 {
-            if let Ok(mut over) = over.lock() {
-                *over = true;
-                let _ = fs::remove_file(file);
-            }
+        if let Some((file, over)) = self.0
+            && let Ok(mut over) = over.lock()
+        {
+            *over = true;
+            let _ = fs::remove_file(file);
         }
     }
 }
@@ -565,11 +566,11 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
     let plugin = find_plugin().ok_or_else(|| format!("Forge backend plugin not found (set FORGE_BACKEND=<path to {PLUGIN}> or run `forge setup`)"))?;
     // The plugin links against rustc's internals: it only loads into the
     // exact rustc it was built for.
-    if let Ok(built_for) = fs::read_to_string(version_marker(&plugin)) {
-        if built_for != tc.version {
-            let line = |v: &str| v.lines().next().unwrap_or("?").to_string();
-            return Err(format!("the Forge plugin was built for `{}`, not `{}` (rebuild it and run `forge setup`)", line(&built_for), line(&tc.version)));
-        }
+    if let Ok(built_for) = fs::read_to_string(version_marker(&plugin))
+        && built_for != tc.version
+    {
+        let line = |v: &str| v.lines().next().unwrap_or("?").to_string();
+        return Err(format!("the Forge plugin was built for `{}`, not `{}` (rebuild it and run `forge setup`)", line(&built_for), line(&tc.version)));
     }
     Ok((plugin, targets))
 }
@@ -931,10 +932,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             eprintln!("forge:   {}", line.replace('\t', " "));
         }
     }
-    if !parsed.quiet && !run {
-        if let Some(s) = summarize(&session) {
-            eprintln!("{s}");
-        }
+    if !parsed.quiet
+        && !run
+        && let Some(s) = summarize(&session)
+    {
+        eprintln!("{s}");
     }
     let _ = fs::remove_file(&session);
     link_tools.remove();

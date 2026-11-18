@@ -462,10 +462,10 @@ impl Tracking {
         let installs = self.installs();
         installs.retain_mut(|(k, entry)| {
             let Some(owned) = v1.get(k) else { return false };
-            if let Json::Obj(fields) = entry {
-                if let Some(f) = fields.iter_mut().find(|f| f.0 == "bins") {
-                    f.1 = Json::Arr(owned.iter().cloned().map(Json::Str).collect());
-                }
+            if let Json::Obj(fields) = entry
+                && let Some(f) = fields.iter_mut().find(|f| f.0 == "bins")
+            {
+                f.1 = Json::Arr(owned.iter().cloned().map(Json::Str).collect());
             }
             k != key
         });

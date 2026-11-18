@@ -125,20 +125,20 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
         // Overflow ops whose flag is dead become plain arithmetic.
         for k in 0..f.blocks[b.index()].insts.len() {
             let i = f.blocks[b.index()].insts[k];
-            if let InstData::Overflow { op, args } = *f.inst(i) {
-                if !live_val.contains(f.result(i, 1).index()) {
-                    let bop = match op {
-                        OverflowOp::Uadd | OverflowOp::Sadd => BinaryOp::Iadd,
-                        OverflowOp::Usub | OverflowOp::Ssub => BinaryOp::Isub,
-                        OverflowOp::Umul | OverflowOp::Smul => BinaryOp::Imul,
-                    };
-                    let r0 = f.result(i, 0);
-                    let (ni, nv) = make1(f, InstData::Binary { op: bop, args }, f.value_type(r0));
-                    f.replace_uses(r0, nv);
-                    f.blocks[b.index()].insts[k] = ni;
-                    changed = true;
-                    replaced = true;
-                }
+            if let InstData::Overflow { op, args } = *f.inst(i)
+                && !live_val.contains(f.result(i, 1).index())
+            {
+                let bop = match op {
+                    OverflowOp::Uadd | OverflowOp::Sadd => BinaryOp::Iadd,
+                    OverflowOp::Usub | OverflowOp::Ssub => BinaryOp::Isub,
+                    OverflowOp::Umul | OverflowOp::Smul => BinaryOp::Imul,
+                };
+                let r0 = f.result(i, 0);
+                let (ni, nv) = make1(f, InstData::Binary { op: bop, args }, f.value_type(r0));
+                f.replace_uses(r0, nv);
+                f.blocks[b.index()].insts[k] = ni;
+                changed = true;
+                replaced = true;
             }
         }
         if b != entry {

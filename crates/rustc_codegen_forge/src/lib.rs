@@ -145,8 +145,8 @@ impl CodegenBackend for ForgeCodegenBackend {
         if std::env::var("FORGE_TEST_PANIC").is_ok_and(|c| c == tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str()) {
             panic!("FORGE_TEST_PANIC: asked to panic in this crate");
         }
-        if let lto::Role::Link(paths) = driver::lto_role(tcx) {
-            if std::env::var_os("FORGE_LTO_ONLY").is_none() {
+        if let lto::Role::Link(paths) = driver::lto_role(tcx)
+            && std::env::var_os("FORGE_LTO_ONLY").is_none() {
                 // The crate's source, as rustc hashed it while reading: all
                 // the cache needs to guess that nothing changed.
                 let mut hint = lto::Key::new();
@@ -155,7 +155,6 @@ impl CodegenBackend for ForgeCodegenBackend {
                 }
                 lto::prefetch(&paths, hint.hex());
             }
-        }
         driver::lower_ahead(tcx);
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx))
     }

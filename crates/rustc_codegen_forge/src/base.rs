@@ -576,10 +576,6 @@ impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
     }
 }
 
-fn local_is_ssa_candidate(layout: TyAndLayout<'_>) -> bool {
-    matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. }) && layout.is_sized()
-}
-
 // =================================================================== codegen_fn
 
 /// Index of the file of `span` in the module's debug info, and its line.
@@ -679,11 +675,11 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     {
         eprintln!("{}", forge_ir::print::function_to_string(&func, Some(&mcx.module.decls)));
     }
-    if cfg!(debug_assertions) || crate::env_flag("FORGE_VERIFY") {
-        if let Err(e) = forge_ir::verify::verify_function(&func, Some(&mcx.module.decls)) {
-            eprintln!("{}", forge_ir::print::function_to_string(&func, Some(&mcx.module.decls)));
-            tcx.dcx().fatal(format!("{e}"));
-        }
+    if (cfg!(debug_assertions) || crate::env_flag("FORGE_VERIFY"))
+        && let Err(e) = forge_ir::verify::verify_function(&func, Some(&mcx.module.decls))
+    {
+        eprintln!("{}", forge_ir::print::function_to_string(&func, Some(&mcx.module.decls)));
+        tcx.dcx().fatal(format!("{e}"));
     }
     mcx.module.define_func(func_id, func);
 }
@@ -742,10 +738,12 @@ fn mark_readonly_arg_loads<'tcx>(
             // may be null (LLVM's `dereferenceable_or_null`): a load from it
             // can fault, so it must stay behind its null check.
             let ro_attrs = ArgAttribute::NoAlias | ArgAttribute::ReadOnly | ArgAttribute::NonNull;
-            if attrs.regular.contains(ro_attrs) && size > 0 && n == 1 {
-                if let Some(&p) = params.get(idx) {
-                    ro.push((p, size));
-                }
+            if attrs.regular.contains(ro_attrs)
+                && size > 0
+                && n == 1
+                && let Some(&p) = params.get(idx)
+            {
+                ro.push((p, size));
             }
         }
         idx += n;

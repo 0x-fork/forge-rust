@@ -72,7 +72,9 @@ impl Users {
     }
 }
 
-fn users(f: &Function) -> (Users, Vec<SmallVec<[(Inst, usize); 2]>>) {
+type IncomingEdges = Vec<SmallVec<[(Inst, usize); 2]>>;
+
+fn users(f: &Function) -> (Users, IncomingEdges) {
     let mut users = Users { head: vec![usize::MAX; f.values.len()], entries: Vec::new() };
     let mut incoming: Vec<SmallVec<[(Inst, usize); 2]>> = vec![SmallVec::new(); f.blocks.len()];
     // Prepend in reverse layout order so each chain retains forward use order.
@@ -328,10 +330,10 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
                 }
                 let len = iconst_of(f, n).map(|(_, n)| n as u64);
                 for a in [dst, src] {
-                    if let Some(o) = off_of(f, a) {
-                        if !in_bounds(o, len.unwrap_or(0)) {
-                            return false;
-                        }
+                    if let Some(o) = off_of(f, a)
+                        && !in_bounds(o, len.unwrap_or(0))
+                    {
+                        return false;
                     }
                 }
                 if kind != MemOpKind::Set && in_set(f, src) {

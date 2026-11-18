@@ -267,12 +267,10 @@ pub fn sroa(f: &mut Function) -> bool {
         return removed;
     }
     let mut changed = removed;
-    if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) {
-        if expand_memops(f, &an) {
-            changed = true;
-            an = analyze(f, rpo);
-            regions = restrict(f, cfg, &mut an);
-        }
+    if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an) {
+        changed = true;
+        an = analyze(f, rpo);
+        regions = restrict(f, cfg, &mut an);
     }
     changed |= promote(f, &an, cfg, ana.dt(), &regions);
     if changed {
@@ -306,8 +304,8 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
         let old = std::mem::take(&mut f.blocks[b.index()].insts);
         let mut out = Vec::with_capacity(old.len() + 8);
         for i in old {
-            if todo.contains(i.index()) {
-                if let InstData::MemOp { kind, args: [dst, src, len] } = *f.inst(i) {
+            if todo.contains(i.index())
+                && let InstData::MemOp { kind, args: [dst, src, len] } = *f.inst(i) {
                     let len = iconst_of(f, len).unwrap().1 as u64;
                     // Breakpoints from the field layouts of the slots involved.
                     let mut cuts: Vec<i64> = vec![0, len as i64];
@@ -374,7 +372,7 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                                         cv
                                     }
                                     None => {
-                                        let x = if ty == Type::I8 {
+                                        if ty == Type::I8 {
                                             byte
                                         } else {
                                             let (ei, ev) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty, arg: byte }, ty);
@@ -384,8 +382,7 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                                             let (mi, mv) = make1(f, InstData::Binary { op: BinaryOp::Imul, args: [ev, cv] }, ty);
                                             out.push(mi);
                                             mv
-                                        };
-                                        x
+                                        }
                                     }
                                 };
                                 let si = f.make_inst(InstData::Store { flags: fl, value: v, addr: dst, offset: off as i32 }, &[]);
@@ -410,7 +407,6 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
                     changed = true;
                     continue;
                 }
-            }
             out.push(i);
         }
         f.blocks[b.index()].insts = out;
@@ -435,8 +431,10 @@ struct AccInfo {
     store: bool,
 }
 
+type AccessFields = Vec<(usize, u32)>;
+
 /// Partitions a slot's accesses into fields. Returns `None` if impossible.
-fn partition(accs: &[Access]) -> Option<(Vec<Field>, Vec<(usize, u32)>)> {
+fn partition(accs: &[Access]) -> Option<(Vec<Field>, AccessFields)> {
     let mut idx: Vec<usize> = (0..accs.len()).collect();
     idx.sort_by_key(|&i| (accs[i].off, accs[i].ty.bytes()));
     let mut fields: Vec<Field> = Vec::new();
@@ -667,8 +665,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let mut zero_of: [Option<Value>; 8] = [None; 8];
     let mut entry_prefix: Vec<Inst> = Vec::new();
     let mut cur: Vec<Value> = Vec::with_capacity(nvars);
-    for v in 0..nvars {
-        let ty = var_ty[v];
+    for &ty in &var_ty {
         let slot = &mut zero_of[ty as usize];
         if slot.is_none() {
             let z = if ty.is_vector() {
@@ -710,7 +707,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             out.clear();
             out.reserve(old.len() + if b == entry { entry_prefix.len() } else { 0 });
             if b == entry {
-                out.extend(entry_prefix.drain(..));
+                out.append(&mut entry_prefix);
             }
             for &i in &old {
                 let ai = acc_of[i.index()];
@@ -752,13 +749,11 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                                 // A unique pad may itself be the escaped
                                 // region. Capture its exception before the
                                 // stores, on the actual unwind destination.
-                                if matches!(f.inst(i), InstData::Invoke { unwind, .. } if unwind.block == s && e == 1) {
-                                    if let Some(lp) = f.blocks[s.index()].insts.iter().copied()
-                                        .find(|&i| matches!(f.inst(i), InstData::LandingPad))
-                                    {
-                                        f.blocks[s.index()].insts.retain(|&i| i != lp);
-                                        f.append_inst(sb, lp);
-                                    }
+                                if matches!(f.inst(i), InstData::Invoke { unwind, .. } if unwind.block == s && e == 1)
+                                    && let Some(lp) = f.blocks[s.index()].insts.iter().copied().find(|&i| matches!(f.inst(i), InstData::LandingPad))
+                                {
+                                    f.blocks[s.index()].insts.retain(|&i| i != lp);
+                                    f.append_inst(sb, lp);
                                 }
                                 let mut addr: Option<(StackSlot, Value)> = None;
                                 for (slot, off, v) in back {

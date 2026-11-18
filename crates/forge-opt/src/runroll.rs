@@ -125,10 +125,7 @@ fn find(f: &Function, done: &[Block]) -> Option<Plan> {
         }
         // Exit test: stay while `p != end` (or exit when `p == end`).
         let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) else { continue };
-        let stay_ne = match (cc, stay_then) {
-            (IntCC::Ne, true) | (IntCC::Eq, false) => true,
-            _ => false,
-        };
+        let stay_ne = matches!((cc, stay_then), (IntCC::Ne, true) | (IntCC::Eq, false));
         if !stay_ne {
             continue;
         }
@@ -218,10 +215,9 @@ fn find_self_loop(f: &Function, h: Block) -> Option<Plan> {
     let (xs, ys) = (strip(x), strip(y));
     let (iv, end) = if let Some(k) = args.iter().position(|&a| a == xs) {
         (k, f.resolve(y))
-    } else if let Some(k) = args.iter().position(|&a| a == ys) {
-        (k, f.resolve(x))
     } else {
-        return None;
+        let k = args.iter().position(|&a| a == ys)?;
+        (k, f.resolve(x))
     };
     if f.value_inst(end).is_some_and(|ei| f.block_insts(h).contains(&ei)) || params.contains(&end) {
         return None;
@@ -253,10 +249,10 @@ fn reductions(f: &Function, p: &Plan, body: &[Inst], back: &[Value], exit_args: 
         f.for_each_arg(i, |v| count(v, &mut uses));
     }
     for &blk in [p.h, p.b].iter() {
-        if let Some(t) = f.terminator(blk) {
-            if let InstData::Brif { cond, .. } = *f.inst(t) {
-                count(cond, &mut uses);
-            }
+        if let Some(t) = f.terminator(blk)
+            && let InstData::Brif { cond, .. } = *f.inst(t)
+        {
+            count(cond, &mut uses);
         }
     }
     let mut out = Vec::new();

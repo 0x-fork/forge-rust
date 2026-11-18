@@ -181,7 +181,7 @@ fn rotate_one(f: &mut Function, skip: &mut Vec<Block>) -> bool {
                 continue;
             }
             let args: SmallVec<[Value; 8]> = SmallVec::from_slice(f.list(bc.args));
-            let c = decided_chain(f, &cfg, &in_loop, h, &args);
+            let c = decided_chain(f, cfg, &in_loop, h, &args);
             chain = Some(match chain {
                 Some(prev) if prev.len() <= c.len() => prev,
                 _ => c,

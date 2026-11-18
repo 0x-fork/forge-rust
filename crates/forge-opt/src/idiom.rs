@@ -542,7 +542,7 @@ fn few_values(f: &Function, v: Value, cfg: &mut Option<forge_ir::analysis::Cfg>,
 /// - of a block parameter that only receives three-way comparisons and
 ///   constants: its outcome, when it is the same for all of them (never
 ///   `None`'s tag);
-/// and the `select`s on a condition that became constant.
+/// - selects whose condition became constant.
 fn fold_ordering_tests(f: &mut Function) -> bool {
     let mut changed = false;
     let mut cfg = None;

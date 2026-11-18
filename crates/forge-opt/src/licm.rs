@@ -57,10 +57,10 @@ fn make_preheaders(f: &mut Function, cfg: &Cfg, li: &LoopInfo) -> bool {
         let outside: SmallVec<[Block; 4]> = cfg.preds(h).iter().copied().filter(|p| !in_loop.contains(p.index())).collect();
         if outside.len() == 1 {
             let p = outside[0];
-            if let Some(t) = f.terminator(p) {
-                if matches!(f.inst(t), InstData::Jump { .. }) {
-                    continue;
-                }
+            if let Some(t) = f.terminator(p)
+                && matches!(f.inst(t), InstData::Jump { .. })
+            {
+                continue;
             }
         }
         if outside.is_empty() {
@@ -181,7 +181,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 let crate::alias::Base::Val(v) = base else { return false };
                 !ty.is_vector() && deref.iter().any(|&(p, n)| p == v && off >= 0 && off + ty.bytes() as i64 <= n)
             };
-            in_arg() || crate::ifconv::loaded_before_in(f, &cfg, &dt, i, ph)
+            in_arg() || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph)
         };
         // Blocks with an edge out of the loop: a block dominating all of
         // them runs whenever the loop is entered.

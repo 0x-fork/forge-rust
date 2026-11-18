@@ -756,7 +756,7 @@ int main(void) {
         assert!(!dis.contains(bad), "`{bad}`: an extension that is not needed:\n{dis}");
     }
     assert!(!dis.lines().any(|l| l.contains("mov\tw") && !l.contains('#')), "a 32-bit selector is not extended:\n{dis}");
-    let dis = common::disasm_ir(&format!("{wrap}"));
+    let dis = common::disasm_ir(&wrap.to_string());
     if !dis.is_empty() {
         assert!(dis.contains("uxtb") || dis.contains("and\tw"), "a wrapping range is tested on 8 bits:\n{dis}");
     }

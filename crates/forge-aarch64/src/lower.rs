@@ -1968,8 +1968,8 @@ fn reuse_consts(
         }
     };
     for (k, mb) in mblocks.iter().enumerate() {
-        for i in mb.start as usize..mb.end as usize {
-            insts[i].visit_operands(infos, &mut |r, kind| {
+        for inst in &mut insts[mb.start as usize..mb.end as usize] {
+            inst.visit_operands(infos, &mut |r, kind| {
                 if matches!(kind, OperandKind::Use) {
                     note(*r, k)
                 }

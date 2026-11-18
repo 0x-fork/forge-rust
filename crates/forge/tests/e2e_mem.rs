@@ -1171,9 +1171,10 @@ fn long_branches() {
         for k in 1..n {
             ir += &format!("  x{k} = iadd x{}, a\n", k - 1);
         }
-        ir += &format!("  jump block2\nblock2:\n  r = iadd a, b\n  return r\n}}\n");
+        ir += "  jump block2\nblock2:\n  r = iadd a, b\n  return r\n}\n";
         // make block1's work observable: return it through a store-free path
-        ir = ir.replace(&format!("  jump block2\nblock2:\n  r = iadd a, b\n  return r\n}}\n"), &format!("  return x{}\nblock2:\n  r = iadd a, b\n  return r\n}}\n", n - 1));
+        ir =
+            ir.replace("  jump block2\nblock2:\n  r = iadd a, b\n  return r\n}\n", &format!("  return x{}\nblock2:\n  r = iadd a, b\n  return r\n}}\n", n - 1));
     }
     // A bit test and a compare over ~48 KiB in one function: only the bit
     // test needs the long form.

@@ -402,8 +402,8 @@ fn break_cycles(
             count[c as usize] += 1;
         }
         let big: Vec<bool> = (0..nf).map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL && !(single[f] && sizes[f] <= SINGLE)).collect();
-        for f in 0..nf {
-            if big[f] {
+        for (f, &is_big) in big.iter().enumerate() {
+            if is_big {
                 head.insert(f);
             }
         }
@@ -1088,7 +1088,7 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
     if threads <= 1 {
         work.into_iter().for_each(one);
     } else {
-        let slots: Vec<Mutex<Option<(FuncId, &[FuncId], &mut Function)>>> = work.into_iter().map(|w| Mutex::new(Some(w))).collect();
+        let slots: Vec<_> = work.into_iter().map(|w| Mutex::new(Some(w))).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads {
@@ -1176,12 +1176,12 @@ pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
         let b = f.layout[bi];
         for k in 0..f.blocks[b.index()].insts.len() {
             let i = f.blocks[b.index()].insts[k];
-            if let InstData::CallIndirect { sig, callee, args } = *f.inst(i) {
-                if let Some(&InstData::SymbolAddr { sym: Symbol::Func(g), offset: 0 }) = f.value_inst_data(callee) {
-                    if g.index() < decls.funcs.len() && decls.func(g).sig == f.sigs[sig.index()] {
-                        f.insts[i.index()] = InstData::Call { callee: g, args };
-                    }
-                }
+            if let InstData::CallIndirect { sig, callee, args } = *f.inst(i)
+                && let Some(&InstData::SymbolAddr { sym: Symbol::Func(g), offset: 0 }) = f.value_inst_data(callee)
+                && g.index() < decls.funcs.len()
+                && decls.func(g).sig == f.sigs[sig.index()]
+            {
+                f.insts[i.index()] = InstData::Call { callee: g, args };
             }
         }
     }
@@ -1344,10 +1344,7 @@ fn is_cold_block(f: &Function, b: Block, decls: &ModuleDecls) -> bool {
         return true;
     }
     let insts = f.block_insts(b);
-    match insts.last().map(|&i| f.inst(i)) {
-        Some(InstData::Trap { .. }) => return true,
-        _ => {}
-    }
+    if let Some(InstData::Trap { .. }) = insts.last().map(|&i| f.inst(i)) { return true }
     insts.iter().any(|&i| match f.inst(i) {
         InstData::Call { callee, .. } => {
             let d = decls.func(*callee);
@@ -1384,9 +1381,7 @@ fn should_inline(
     if d.inline == InlineHint::Never || cd.body.sig.variadic_from.is_some() || cd.body.sig != d.sig {
         return None;
     }
-    if cd.body.entry_block().is_none() {
-        return None;
-    }
+    cd.body.entry_block()?;
     if d.inline == InlineHint::Always && !pruned_only {
         return Some((cd.cost, false));
     }
@@ -1484,10 +1479,10 @@ fn loaded_slots(f: &Function, srcs: &FxHashMap<Value, SmallVec<[Value; 2]>>, v: 
     for _ in 0..4 {
         match f.value_inst_data(v) {
             Some(&InstData::Load { addr, .. }) => {
-                if let Some(s) = slot_of(f, addr) {
-                    if !out.contains(&s) {
-                        out.push(s);
-                    }
+                if let Some(s) = slot_of(f, addr)
+                    && !out.contains(&s)
+                {
+                    out.push(s);
                 }
                 return;
             }
@@ -1541,10 +1536,11 @@ fn drop_info(f: &Function, decls: &ModuleDecls) -> DropInfo {
                 }
             }
             InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [dst, src, _] } => {
-                if let (Some(x), Some(y)) = (slot_of(f, src), slot_of(f, dst)) {
-                    if x != y && !info.flows.contains(&(x, y)) {
-                        info.flows.push((x, y));
-                    }
+                if let (Some(x), Some(y)) = (slot_of(f, src), slot_of(f, dst))
+                    && x != y
+                    && !info.flows.contains(&(x, y))
+                {
+                    info.flows.push((x, y));
                 }
             }
             InstData::Call { callee, args } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc") => {
@@ -2226,10 +2222,10 @@ fn reachable(m: &Module) -> (BitSet, BitSet) {
             work_f.push(i);
         }
     }
-    if let Some(p) = m.decls.personality {
-        if live_f.insert(p.index()) {
-            work_f.push(p.index());
-        }
+    if let Some(p) = m.decls.personality
+        && live_f.insert(p.index())
+    {
+        work_f.push(p.index());
     }
     for (i, d) in m.decls.datas.iter().enumerate() {
         if d.linkage != Linkage::Local || d.kind == DataKind::MachOInitFuncs {

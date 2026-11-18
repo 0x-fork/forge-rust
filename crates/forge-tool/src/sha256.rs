@@ -15,7 +15,7 @@ const K: [u32; 64] = [
 ];
 
 fn compress_soft(state: &mut [u32; 8], blocks: &[u8]) {
-    for block in blocks.chunks_exact(64) {
+    for block in blocks.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
@@ -55,7 +55,7 @@ unsafe fn compress_hw(state: &mut [u32; 8], blocks: &[u8]) {
     unsafe {
         let mut abcd = vld1q_u32(state.as_ptr());
         let mut efgh = vld1q_u32(state.as_ptr().add(4));
-        for block in blocks.chunks_exact(64) {
+        for block in blocks.as_chunks::<64>().0 {
             let (abcd0, efgh0) = (abcd, efgh);
             let mut m = [
                 vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr()))),

@@ -202,7 +202,7 @@ fn wide_ty<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, ty: Ty<'tcx>) -> Option<(VecTy, 
     }
     let lane = fx.layout_of(lane_ty);
     let bytes = fx.layout_of(ty).size.bytes();
-    if bytes < 32 || bytes > 1024 || bytes % 16 != 0 || count * lane.size.bytes() != bytes {
+    if !(32..=1024).contains(&bytes) || bytes % 16 != 0 || count * lane.size.bytes() != bytes {
         return None;
     }
     let BackendRepr::Scalar(s) = lane.backend_repr else { return None };

@@ -689,7 +689,8 @@ pub fn merge_identical_consts(m: &mut Module) -> usize {
         let mut changed = false;
         {
             let datas = &m.decls.datas;
-            let mut seen: FxHashMap<(u32, &[u8], Vec<(u32, Symbol, i64)>), u32> = FxHashMap::default();
+            type DataMergeKey<'a> = (u32, &'a [u8], Vec<(u32, Symbol, i64)>);
+            let mut seen: FxHashMap<DataMergeKey<'_>, u32> = FxHashMap::default();
             for i in 0..n {
                 let d = &datas[i];
                 // After the first round only objects with pointers can

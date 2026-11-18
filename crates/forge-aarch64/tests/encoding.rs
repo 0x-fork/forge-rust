@@ -544,8 +544,8 @@ fn materialized_constants_have_their_value() {
     let mut vals: Vec<u64> = vec![0, 1, u64::MAX, 0x5c5c_5c5c_5c5c_5c5c, 0xfefe_fefe_fefe_feff, 0xdfdf_dfdf_dfdf_dfe0, 0x0101_0101_0101_0101, 0x8080_8080_8080_8080];
     for b in 0..=255u64 {
         vals.push(b * 0x0101_0101_0101_0101);
-        vals.push(b * 0x0101_0101_0101_0101 ^ 0x1f);
-        vals.push(b * 0x0001_0001_0001_0001 ^ (b << 40));
+        vals.push((b * 0x0101_0101_0101_0101) ^ 0x1f);
+        vals.push((b * 0x0001_0001_0001_0001) ^ (b << 40));
     }
     let mut s = 0x9e37_79b9_7f4a_7c15u64;
     for _ in 0..20000 {
@@ -556,7 +556,7 @@ fn materialized_constants_have_their_value() {
         vals.push(s & 0xffff_ffff);
         vals.push(0xffff_0000 | (s & 0xffff));
         vals.push(s & 0xffff_0000_ffff_0000);
-        vals.push((s & 0xffff) * 0x0001_0001_0001_0001 ^ (s >> 48) << 32);
+        vals.push(((s & 0xffff) * 0x0001_0001_0001_0001) ^ ((s >> 48) << 32));
     }
     for v in vals {
         let mut w = Vec::new();

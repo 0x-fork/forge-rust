@@ -88,7 +88,7 @@ fn strip(f: &Function, v: Value) -> Value {
 fn analyze(f: &Function, cx: &PassCtx, h: Block) -> Option<(Vec<Block>, Inst, usize, usize)> {
     let ana = crate::util::analyses_loops(f);
     let (cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
-    analyze_in(f, cx, h, &cfg, &li)
+    analyze_in(f, cx, h, cfg, li)
 }
 
 /// [`analyze`] with the CFG and loops of `f` at hand.
@@ -201,18 +201,13 @@ fn outside_uses(f: &Function, blocks: &[Block], in_loop: &BitSet) -> Vec<Value> 
 fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Option<bool> {
     let ana = crate::util::analyses_loops(f);
     let (cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
-    let h = li
-        .loops
-        .iter()
-        .rev()
-        .map(|l| l.header)
-        .find(|&h| !tried.contains(&h) && analyze_in(f, cx, h, &cfg, &li).is_some())?;
+    let h = li.loops.iter().rev().map(|l| l.header).find(|&h| !tried.contains(&h) && analyze_in(f, cx, h, cfg, li).is_some())?;
     tried.push(h);
     let backup = f.clone();
     // Constants of the loop used after it move to the entry block, so they
     // dominate those uses whichever copy runs.
     {
-        let (blocks, ..) = analyze_in(f, cx, h, &cfg, &li)?;
+        let (blocks, ..) = analyze_in(f, cx, h, cfg, li)?;
         let mut in_loop = BitSet::new(f.blocks.len());
         for &b in &blocks {
             in_loop.insert(b.index());
@@ -257,7 +252,7 @@ fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Opt
             if !dt.is_reachable(h) {
                 return Some(true);
             }
-            if !ch || analyze_in(f, cx, h, &cfg, &LoopInfo::compute(f, &cfg, &dt)).is_some() {
+            if !ch || analyze_in(f, cx, h, cfg, &LoopInfo::compute(f, cfg, dt)).is_some() {
                 break;
             }
         }

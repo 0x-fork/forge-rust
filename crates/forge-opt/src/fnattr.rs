@@ -59,7 +59,7 @@ impl Summary {
     }
     fn decode(x: u64) -> Option<Summary> {
         let m = (1u64 << MAX_ARGS) - 1;
-        (x & VALID != 0).then(|| Summary {
+        (x & VALID != 0).then_some(Summary {
             no_write: x >> 62 & 1 != 0,
             ret_fresh: x >> 61 & 1 != 0,
             nocapture: (x & m) as u32,

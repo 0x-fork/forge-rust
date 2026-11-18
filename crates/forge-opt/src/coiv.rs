@@ -66,7 +66,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         let params: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(b));
         let edges: SmallVec<[(Inst, u32); 4]> = SmallVec::from_slice(&inc[b.index()]);
         let n = params.len();
-        if n < 2 || n > 32 || edges.is_empty() || edges.len() > 16 {
+        if !(2..=32).contains(&n) || edges.is_empty() || edges.len() > 16 {
             bi += 1;
             continue;
         }

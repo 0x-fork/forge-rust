@@ -99,8 +99,8 @@ fn schedule(f: &mut Function, b: Block) -> bool {
     }
     // Effects chain: successors of each effect for readiness counting.
     let mut succs: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
-    for k in 0..n {
-        for &p in &preds[k] {
+    for (k, predecessors) in preds.iter().enumerate() {
+        for &p in predecessors {
             succs[p].push(k);
         }
     }
@@ -182,9 +182,7 @@ fn sink_increments(f: &mut Function) -> bool {
                 if e.0 != b {
                     e.1 = u32::MAX;
                 }
-                if e.1 != u32::MAX {
-                    e.1 += 1;
-                }
+                e.1 = e.1.saturating_add(1);
             });
         }
     }
@@ -258,16 +256,16 @@ fn sink_increments(f: &mut Function) -> bool {
             let mut group: Vec<usize> = vec![pos];
             let mut vals: Vec<Value> = vec![q];
             let mut blocked = false;
-            for j in pos + 1..=last {
+            for (j, &inst) in insts.iter().enumerate().take(last + 1).skip(pos + 1) {
                 let mut u = false;
-                f.for_each_arg(insts[j], |v| u |= vals.contains(&f.resolve(v)));
+                f.for_each_arg(inst, |v| u |= vals.contains(&f.resolve(v)));
                 if !u {
                     continue;
                 }
-                match *f.inst(insts[j]) {
+                match *f.inst(inst) {
                     InstData::Unary { op: UnaryOp::NonNull, .. } if j != last => {
                         group.push(j);
-                        vals.push(f.first_result(insts[j]));
+                        vals.push(f.first_result(inst));
                     }
                     _ => {
                         blocked = true;

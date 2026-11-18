@@ -633,7 +633,8 @@ fn cases() -> Vec<Case> {
     t.c(ext(true, L, Q, rdi, rdi), "movsxd rdi, edi");
 
     // ------------------------------------------------- Load / Store
-    let loads: [(LoadOp, fn(usize) -> String); 12] = [
+    type MemoryEncoding<Op> = (Op, fn(usize) -> String);
+    let loads: [MemoryEncoding<LoadOp>; 12] = [
         (LoadOp::U8, |k| format!("movzx {}, byte ptr", N32[k])),
         (LoadOp::U16, |k| format!("movzx {}, word ptr", N32[k])),
         (LoadOp::U32, |k| format!("mov {}, dword ptr", N32[k])),
@@ -654,7 +655,7 @@ fn cases() -> Vec<Case> {
             t.c(MInst::Load { op, rd, mem }, format!("{} {text}", head(hwn(rd))));
         }
     }
-    let stores: [(StoreOp, fn(usize) -> String); 7] = [
+    let stores: [MemoryEncoding<StoreOp>; 7] = [
         (StoreOp::B8, |k| format!("byte ptr {{}}, {}", N8[k])),
         (StoreOp::W16, |k| format!("word ptr {{}}, {}", N16[k])),
         (StoreOp::L32, |k| format!("dword ptr {{}}, {}", N32[k])),

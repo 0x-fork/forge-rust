@@ -137,7 +137,7 @@ fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::a
     // Every back edge advances iv by the same constant.
     let mut step: Option<u128> = None;
     for &b in &l.blocks {
-        let Some(bt) = f.terminator(b) else { return None };
+        let bt = f.terminator(b)?;
         for e in 0..num_edges(f, bt) {
             let bc = edge(f, bt, e);
             if bc.block != h {
@@ -188,10 +188,10 @@ fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::a
             return None;
         }
         // N must be defined outside the loop.
-        if let Some(ni) = f.value_inst(n) {
-            if l.blocks.iter().any(|&b| f.block_insts(b).contains(&ni)) {
-                return None;
-            }
+        if let Some(ni) = f.value_inst(n)
+            && l.blocks.iter().any(|&b| f.block_insts(b).contains(&ni))
+        {
+            return None;
         }
         let (bi, mut x) = affine(f, init_v);
         let (bn, nk) = affine(f, n);
@@ -432,7 +432,7 @@ pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
         if l.blocks.iter().any(|b| taken.contains(b.index())) {
             continue;
         }
-        if let Some(p) = analyze(f, &cfg, &dt, &li, l, max_trips, budget) {
+        if let Some(p) = analyze(f, cfg, dt, li, l, max_trips, budget) {
             for &b in &p.blocks {
                 taken.insert(b.index());
             }
@@ -444,10 +444,10 @@ pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
     }
     // (Before any copy is made: the dominator tree is of this function.)
     for p in &plans {
-        carry_exit_values(f, p, &dt);
+        carry_exit_values(f, p, dt);
     }
     for p in &plans {
-        apply(f, p, &dt);
+        apply(f, p, dt);
     }
     crate::util::resolve_aliases(f);
     remove_unreachable_blocks(f);
@@ -570,9 +570,9 @@ fn apply(f: &mut Function, p: &Plan, dt: &DomTree) {
     let mut layout = Vec::with_capacity(f.layout.len() + (k + 1) * order.len());
     for &b in &f.layout {
         if b == h {
-            for j in 0..=k {
+            for copy in &copies[..=k] {
                 for &ob in &order {
-                    if let Some(&c) = copies[j].get(&ob) {
+                    if let Some(&c) = copy.get(&ob) {
                         layout.push(c);
                     }
                 }

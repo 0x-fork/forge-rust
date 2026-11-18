@@ -258,11 +258,11 @@ pub fn fact_thread(f: &mut Function) -> bool {
         if b == entry || !f.block_params(b).is_empty() || f.block_insts(b).len() != 1 {
             continue;
         }
-        if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(f.block_insts(b)[0]) {
-            if then_dest.block != else_dest.block {
-                test[b.index()] = Some((f.resolve(cond), then_dest, else_dest));
-                any = true;
-            }
+        if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(f.block_insts(b)[0])
+            && then_dest.block != else_dest.block
+        {
+            test[b.index()] = Some((f.resolve(cond), then_dest, else_dest));
+            any = true;
         }
     }
     if !any {
@@ -288,10 +288,10 @@ pub fn fact_thread(f: &mut Function) -> bool {
     let known = |p: Block, c: Value| -> Option<bool> {
         let mut d = p;
         for _ in 0..64 {
-            if let Some((c2, t)) = fact[d.index()] {
-                if c2 == c {
-                    return Some(t);
-                }
+            if let Some((c2, t)) = fact[d.index()]
+                && c2 == c
+            {
+                return Some(t);
             }
             d = dt.idom(d)?;
         }
@@ -713,10 +713,10 @@ fn merge_range_checks_once(f: &mut Function) -> bool {
         // The old compares are usually dead now.
         let uses = use_counts(f);
         for (a, c) in stale {
-            if uses[c.index()] == 0 {
-                if let Some(i) = f.value_inst(c) {
-                    f.blocks[a.index()].insts.retain(|&x| x != i);
-                }
+            if uses[c.index()] == 0
+                && let Some(i) = f.value_inst(c)
+            {
+                f.blocks[a.index()].insts.retain(|&x| x != i);
             }
         }
     }
@@ -1004,7 +1004,7 @@ pub fn eq_thread(f: &mut Function) -> bool {
     if fact.iter().all(|x| x.is_none()) {
         return false;
     }
-    let mut q: Vec<Option<(Value, IntCC, u128, BlockCall, BlockCall)>> = vec![None; nb];
+    let mut q = vec![None; nb];
     for &b in &f.layout {
         if !f.block_params(b).is_empty() {
             continue;
@@ -1086,12 +1086,13 @@ pub fn branch_tail_dup(f: &mut Function) -> bool {
             continue;
         }
         let insts = f.block_insts(b);
-        if let [t] = insts {
-            if let InstData::Brif { cond, then_dest, else_dest } = *f.inst(*t) {
-                if f.block_params(b).contains(&cond) && then_dest.block != b && else_dest.block != b {
-                    cands.push(b);
-                }
-            }
+        if let [t] = insts
+            && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(*t)
+            && f.block_params(b).contains(&cond)
+            && then_dest.block != b
+            && else_dest.block != b
+        {
+            cands.push(b);
         }
     }
     if cands.is_empty() {
@@ -1108,10 +1109,10 @@ pub fn branch_tail_dup(f: &mut Function) -> bool {
     for &blk in &f.layout {
         for &i in f.block_insts(blk) {
             f.for_each_arg(i, |v| {
-                if let Some(&o) = owner.get(&f.resolve(v)) {
-                    if o != blk {
-                        bad.insert(o.index());
-                    }
+                if let Some(&o) = owner.get(&f.resolve(v))
+                    && o != blk
+                {
+                    bad.insert(o.index());
                 }
             });
         }
@@ -1203,8 +1204,8 @@ fn eval(f: &Function, b: Block, body: &[Inst], v: Value, args: &[Value], depth: 
                 InstData::Icmp { cc, args: [x, y] } => {
                     match (eval(f, b, body, x, args, depth + 1), eval(f, b, body, y, args, depth + 1)) {
                         (Some((t, a)), Some((_, c))) => Some((Type::I8, fold::icmp(cc, t, a, c) as u128)),
-                        (None, Some((t, c))) => Some((Type::I8, icmp_by_bits(f, b, body, args, x, cc, c, t)? as u128)),
-                        (Some((t, c)), None) => Some((Type::I8, icmp_by_bits(f, b, body, args, y, cc.swap(), c, t)? as u128)),
+                        (None, Some((t, c))) => Some((Type::I8, icmp_by_bits(f, b, body, args, x, cc, (t, c))? as u128)),
+                        (Some((t, c)), None) => Some((Type::I8, icmp_by_bits(f, b, body, args, y, cc.swap(), (t, c))? as u128)),
                         _ => None,
                     }
                 }
@@ -1284,7 +1285,7 @@ fn known_bits(f: &Function, v: Value, sub: Option<(Block, &[Inst], &[Value])>, d
 /// `icmp cc x, k` decided by the known bits of `x` at the end of `b`
 /// entered with `args` (`None` tags written into the low half of a word
 /// that keeps its other bits), else by its unsigned range.
-fn icmp_by_bits(f: &Function, b: Block, body: &[Inst], args: &[Value], x: Value, cc: IntCC, k: u128, ty: Type) -> Option<bool> {
+fn icmp_by_bits(f: &Function, b: Block, body: &[Inst], args: &[Value], x: Value, cc: IntCC, (ty, k): (Type, u128)) -> Option<bool> {
     if ty.is_int() {
         let (known, val) = known_bits(f, x, Some((b, body, args)), 0);
         let all = mask(ty, u128::MAX);
@@ -1341,10 +1342,11 @@ fn lift_constants(f: &mut Function, b: Block, entry: Block) -> bool {
         }
         for &i in f.block_insts(ub) {
             f.for_each_arg(i, |v| {
-                if let ValueDef::Result(d, _) = f.values[f.resolve(v).index()].def {
-                    if consts.contains(&d) && !used.contains(&d) {
-                        used.push(d);
-                    }
+                if let ValueDef::Result(d, _) = f.values[f.resolve(v).index()].def
+                    && consts.contains(&d)
+                    && !used.contains(&d)
+                {
+                    used.push(d);
                 }
             });
         }
@@ -1375,7 +1377,8 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     let (ana, incoming) = analyses.take().unwrap_or_else(|| (crate::util::analyses_dom(f), incoming_edges(f)));
     let (cfg, dt) = (&ana.cfg, ana.dt());
     // Find a candidate.
-    let mut cand: Option<(Block, SmallVec<[(Inst, u32, usize); 4]>)> = None;
+    type TaggedLoads = SmallVec<[(Inst, u32, usize); 4]>;
+    let mut cand: Option<(Block, TaggedLoads)> = None;
     for &b in &dt.rpo {
         if b == entry || skip.contains(b.index()) || f.blocks[b.index()].params.is_empty() {
             continue;
@@ -1567,7 +1570,7 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
         return Some(false);
     }
     // Successors receiving threaded edges get params for the b values they use.
-    let mut new_params: Vec<(Block, SmallVec<[(usize, Value); 4]>)> = Vec::new();
+    let mut new_params = Vec::new();
     for &(_, _, k) in &threads {
         let s = succ_blocks[k];
         if new_params.iter().any(|(x, _)| *x == s) {

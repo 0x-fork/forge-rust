@@ -296,10 +296,10 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     for &(i, s) in &addrs {
-        if let (Filled::By(_, at), &InstData::StackAddr { offset, .. }) = (state[s as usize], f.inst(i)) {
-            if at.checked_add(offset).is_none() {
-                state[s as usize] = Filled::Bad;
-            }
+        if let (Filled::By(_, at), &InstData::StackAddr { offset, .. }) = (state[s as usize], f.inst(i))
+            && at.checked_add(offset).is_none()
+        {
+            state[s as usize] = Filled::Bad;
         }
     }
     let mut changed = false;

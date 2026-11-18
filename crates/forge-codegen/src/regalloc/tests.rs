@@ -114,13 +114,13 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
         f.add_inst(s, flags, clob);
         insts.push(t);
     };
-    for b in 0..nmain {
+    for (b, block_params) in params[..nmain].iter().enumerate() {
         f.begin_block();
-        for &p in &params[b] {
+        for &p in block_params {
             f.add_param(p);
         }
         let mut avail: Vec<VReg> = globals.clone();
-        avail.extend_from_slice(&params[b]);
+        avail.extend_from_slice(block_params);
         if b == 0 {
             for _ in 0..nglob {
                 let v = f.new_vreg(RegClass::Int);
@@ -134,7 +134,7 @@ fn gen_prog(seed: u64, nregs: usize) -> Prog {
             emit(&mut f, &mut insts, TI::Const(v, 3 + rng.below(25)));
             v
         } else {
-            params[b][0]
+            block_params[0]
         };
         if avail.is_empty() {
             let v = f.new_vreg(RegClass::Int);
@@ -1321,11 +1321,13 @@ fn reload_of_a_value_still_in_its_register_is_a_register_move() {
     assert_eq!(o.edits, vec![mv(1, p3, Loc::Stack(0)), mv(3, p3, p1), mv(5, Loc::Stack(0), p2), mv(5, p2, p3)]);
 }
 
+type EditTestBlock<'a> = (&'a [(Option<u8>, &'a [u8])], &'a [u32]);
+
 /// A function for the tests of the passes over the allocator's moves:
 /// `blocks[b]` lists the instructions of block `b` as (register defined,
 /// registers clobbered) and its successors. Returns the function and the
 /// operand allocations.
-fn edit_func(blocks: &[(&[(Option<u8>, &[u8])], &[u32])]) -> (RaFunc, Vec<PReg>) {
+fn edit_func(blocks: &[EditTestBlock<'_>]) -> (RaFunc, Vec<PReg>) {
     let mut f = RaFunc::default();
     let mut allocs = Vec::new();
     for (insts, succs) in blocks {
@@ -1392,7 +1394,7 @@ fn spill_store_moves_to_the_way_that_reloads() {
     // B2: jump B3                                     never reads the slot
     // B3: ret
     let j: &[(Option<u8>, &[u8])] = &[(None, &[])];
-    let blocks: &[(&[(Option<u8>, &[u8])], &[u32])] = &[(&[(Some(3), &[]), (None, &[])], &[1, 2]), (&[(None, &[3]), (None, &[])], &[3]), (j, &[3]), (j, &[])];
+    let blocks: &[EditTestBlock<'_>] = &[(&[(Some(3), &[]), (None, &[])], &[1, 2]), (&[(None, &[3]), (None, &[])], &[3]), (j, &[3]), (j, &[])];
     let (f, allocs) = edit_func(blocks);
     let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
     let p3 = Loc::Reg(PReg(3));
@@ -1412,8 +1414,7 @@ fn spill_store_moves_to_the_way_that_reloads() {
     sink_spill_stores(&f, &env(5), &mut o);
     assert_eq!(o.edits, both);
     // B0: v0 = .. (p3); [store p3 -> s0]; v1 = .. (p3); brif B1, B2
-    let blocks: &[(&[(Option<u8>, &[u8])], &[u32])] =
-        &[(&[(Some(3), &[]), (Some(3), &[]), (None, &[])], &[1, 2]), (&[(None, &[3]), (None, &[])], &[3]), (j, &[3]), (j, &[])];
+    let blocks: &[EditTestBlock<'_>] = &[(&[(Some(3), &[]), (Some(3), &[]), (None, &[])], &[1, 2]), (&[(None, &[3]), (None, &[])], &[3]), (j, &[3]), (j, &[])];
     let (f, allocs) = edit_func(blocks);
     let edits = vec![mv(1, p3, Loc::Stack(0)), mv(4, Loc::Stack(0), p3)];
     let mut o = RaOutput { allocs, edits: edits.clone(), num_spill_slots: 1, ..Default::default() };
@@ -1430,7 +1431,7 @@ fn moves_after_a_call_that_ends_a_block_are_not_made_on_its_unwind_edge() {
     // (The backends put nothing between an invoking call and the end of
     // its block; if something is there, it only runs when the call returns.)
     let j: &[(Option<u8>, &[u8])] = &[(None, &[]), (None, &[])];
-    let blocks: &[(&[(Option<u8>, &[u8])], &[u32])] =
+    let blocks: &[EditTestBlock<'_>] =
         &[(&[(Some(3), &[]), (Some(4), &[]), (None, &[0, 1, 2]), (None, &[])], &[1, 2]), (j, &[3]), (j, &[3]), (&[(None, &[])], &[])];
     let (mut f, allocs) = edit_func(blocks);
     f.insts[3].flags = INST_UNWINDS;

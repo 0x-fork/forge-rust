@@ -183,7 +183,7 @@ fn float_values(ty: Type) -> Vec<u64> {
     let xs: &[f64] = &[
         0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, 2.5, -2.5, 3.5, 0.1, 100.25, -127.5, 127.9, 128.0, -128.0, -129.0, 255.5,
         256.0, 32767.5, -32769.0, 65535.9, 65536.0, 2147483647.0, 2147483648.0, -2147483649.0, 4294967295.5, 4294967296.0,
-        9.2233720368547758e18, -9.2233720368547758e18, 1.8446744073709552e19, 3.0e19, -3.0e19, 1e300, -1e-300, 1e-40,
+        9.223_372_036_854_776e18, -9.223_372_036_854_776e18, 1.8446744073709552e19, 3.0e19, -3.0e19, 1e300, -1e-300, 1e-40,
         f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MAX, f64::MIN_POSITIVE,
     ];
     xs.iter().map(|&x| rf::fbits_of(ty, x)).collect()
@@ -242,7 +242,7 @@ fn cases() -> Vec<Case> {
         for op in BinaryOp::ALL.iter().copied().filter(|o| !o.is_float() && !o.is_vector_only()) {
             v.push(Case::Binary(op, t, None));
         }
-        let consts: &[u64] = &[0, 1, 3, 5, 8, 31, 255, 4095, 4096, 0x1000_000, 0xff00, u64::MAX, (-4095i64) as u64, 0x5555_5555_5555_5555, 0x0000_0000_ffff_0000, 0x1234_5678_9abc_def0];
+        let consts: &[u64] = &[0, 1, 3, 5, 8, 31, 255, 4095, 4096, 0x0100_0000, 0xff00, u64::MAX, (-4095i64) as u64, 0x5555_5555_5555_5555, 0x0000_0000_ffff_0000, 0x1234_5678_9abc_def0];
         for &c in consts {
             for op in [Iadd, Isub, Imul, Band, Bor, Bxor, Ishl, Ushr, Sshr, Rotl, Rotr, Udiv, Sdiv, Urem, Srem, Smin, Umax] {
                 v.push(Case::Binary(op, t, Some(c)));
