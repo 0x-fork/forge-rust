@@ -3114,6 +3114,12 @@ impl RegAllocator {
         let (mut gone, mut new) = ((0u32, 0u32), (0u32, 0u32));
         let rb = if tail { NONE } else { self.inst_block[(r / 2) as usize] };
         let at_block_start = !tail && self.block_start[rb as usize] == r;
+        let live = &self.livein[self.livein_start[v as usize] as usize..self.livein_start[v as usize + 1] as usize];
+        // A resume at a block start needs the value on every incoming edge.
+        // A layout-based loop header can precede the value's definition.
+        if at_block_start && live.binary_search(&rb).is_err() {
+            return false;
+        }
         if tail {
             // Nothing to reload at the end.
         } else if at_block_start {
@@ -3129,7 +3135,6 @@ impl RegAllocator {
         if gone.0 == 0 {
             return false;
         }
-        let live = &self.livein[self.livein_start[v as usize] as usize..self.livein_start[v as usize + 1] as usize];
         let cb = self.inst_block[(cut / 2) as usize];
         for &p in std::iter::once(&cb).chain(gap.iter().filter(|&&b| b != cb)) {
             let pend = 2 * (f.blocks[p as usize].inst_end - 1);
