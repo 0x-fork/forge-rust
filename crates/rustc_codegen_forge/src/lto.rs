@@ -257,6 +257,11 @@ fn linkage_of(after_name: &str) -> Option<ir::Linkage> {
     after_name.split_ascii_whitespace().find_map(ir::Linkage::from_name)
 }
 
+fn name_count(private: usize, asm: usize, remaining_bytes: usize) -> Option<usize> {
+    // Each declared name needs at least its newline.
+    private.checked_add(asm).filter(|&count| count <= remaining_bytes)
+}
+
 fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let bad = || format!("{}: not a Forge LTO module", path.display());
@@ -264,8 +269,10 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
     let counts = header.strip_prefix(MAGIC).ok_or_else(bad)?;
     let counts: Vec<usize> = counts.split_whitespace().map(|c| c.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
     let [np, na, level] = counts[..] else { return Err(bad()) };
-    let mut names = Vec::with_capacity(np + na);
-    for _ in 0..np + na {
+    let count = name_count(np, na, rest.len()).ok_or_else(bad)?;
+    // Grow from the names actually read instead of reserving a count from disk.
+    let mut names = Vec::new();
+    for _ in 0..count {
         let (n, r) = rest.split_once('\n').ok_or_else(bad)?;
         names.push(n.to_string());
         rest = r;
@@ -790,4 +797,11 @@ fn cached_object_requires_the_whole_file() {
             assert!(!complete_object(&bytes[..end]), "{format:?} accepted {end}/{} bytes", bytes.len());
         }
     }
+}
+
+#[test]
+fn sidecar_name_counts_fit_the_remaining_file() {
+    assert_eq!(name_count(usize::MAX, 1, 100), None);
+    assert_eq!(name_count(2, 2, 3), None);
+    assert_eq!(name_count(2, 2, 4), Some(4));
 }
