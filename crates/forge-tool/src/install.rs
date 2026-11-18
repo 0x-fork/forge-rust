@@ -555,6 +555,7 @@ pub fn run(parsed: &CargoArgs) -> Option<i32> {
         llvm: parsed.llvm,
         unwind: parsed.unwind,
         no_store: parsed.no_store,
+        host_macros: parsed.host_macros,
         quiet: parsed.quiet,
         profile: plan.profile.clone(),
         targets: plan.target.iter().cloned().collect(),

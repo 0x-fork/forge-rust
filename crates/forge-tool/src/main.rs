@@ -3,7 +3,7 @@
 //! Cargo front-end (see `front.rs`, `wrapper.rs`, `store.rs`):
 //!
 //! ```text
-//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store]
+//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--host-macros]
 //! forge <any other cargo command>    # passed to cargo unchanged
 //! forge store status | gc | path     # the shared build store
 //! forge du [DIR]                     # real disk use of a target dir
@@ -52,6 +52,8 @@ fn usage() -> ExitCode {
          \x20     --unwind     compile the units without panic=abort with Forge too (the default\n\
          \x20                  unless the profile says panic = \"abort\")\n\
          \x20     --no-store   do not read or write the shared store\n\
+         \x20     --host-macros  compile proc-macros and host libraries with Forge too (Apple Arm64\n\
+         \x20                  hosts; also FORGE_HOST_MACROS=1; one that rustc cannot load goes back to LLVM)\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
          \x20 forge store status | gc [--older-than DAYS] [--max-size N[K|M|G]] [--all] | path\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\

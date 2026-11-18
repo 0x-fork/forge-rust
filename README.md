@@ -120,7 +120,9 @@ forge store gc [--older-than DAYS] [--max-size 5G] [--all]
 forge du                          # what ./target really costs on disk
 ```
 
-`forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`. Environment: `FORGE_STORE`
+`forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
+`--host-macros` (opt-in: proc-macros and host libraries through Forge too,
+see below). Environment: `FORGE_STORE`
 (store location), `FORGE_HOME` (default `~/.forge`), `FORGE_BACKEND` (path
 of the plugin), `FORGE_THREADS` (`1` turns the parallel frontend off),
 `FORGE_VERBOSE=1` (one line per rustc invocation: hit or miss, and why a unit
@@ -250,6 +252,54 @@ forge-opt: pass `jump_thread` produced invalid IR: ..): using LLVM for
 that crate and continuing the build``. (`FORGE_TEST_PANIC=<crate>` makes
 the plugin panic in a crate, for the test of this in
 `tests/run_forge_cargo.sh`.)
+
+**Proc-macros and host libraries with Forge (`--host-macros`, opt-in).**
+`forge build --host-macros` (or `FORGE_HOST_MACROS=1`) also gives the Forge
+backend the proc-macros and the libraries of the host side: what a
+proc-macro or a build script links (`proc-macro2`, `quote`, `syn`, ...).
+Build scripts themselves stay on LLVM. Only on an Apple Arm64 host with the
+plugin in use (`build`, `run`, `test`...; not `check`, not `--llvm`). Host
+code has no `--target`: it is code for the machine that builds whatever the
+build's target, and a cross build compiles the very units of a native one.
+Without the option nothing changes: the same command lines, store keys and
+cargo fingerprints as before, and no extra file is read or written.
+
+The option is in cargo's fingerprints and in the keys of the units it
+routes, and nowhere else: turning it on or off compiles the host code again
+(or takes it from the store, which keeps both) with what depends on it, and
+the target code that uses no proc-macro is the same unit either way. The
+program is the same file with and without it (checked on the two below).
+
+Cold `forge build --release -j4` on an M4 Pro, minimum of 6 interleaved
+runs, wall / CPU: realworld (serde's derive) 2.41 s / 10.30 s without,
+2.31 s / 9.90 s with; a program with nine proc-macros (clap, serde,
+thiserror, strum, tokio, async-trait, derive_more, tracing, paste) 4.14 s /
+17.4 s without, 3.77 s / 15.8 s with. Builds from the store and no-op
+builds are the same either way.
+
+It is opt-in because a proc-macro does not fail where it is compiled: rustc
+loads it and runs it while compiling another crate. What `forge` does then:
+
+| what happens | what `forge` does |
+|---|---|
+| the plugin cannot compile the proc-macro or a host library | as for any crate: LLVM for that crate, one warning line |
+| rustc cannot load the proc-macro (`can't find crate`, `invalid metadata files` for a file that is there), or the proc-macro does not link | LLVM for that proc-macro and for the host libraries Forge compiled for it; cargo runs again |
+| rustc crashes (a signal, an ICE) before macro expansion is over, with such proc-macros to load | rustc runs once more; if it compiles, a note and nothing else; if it crashes again, LLVM for the proc-macros its backtrace names, or for all it could load, and cargo runs again |
+| the proc-macro panics, or expands to code that does not compile | nothing: rustc's diagnostics as they are (an LLVM-compiled macro says the same of the same input); when the build fails on a macro's panic, one `forge: note:` names the option |
+
+A fallback is a suspicion until the next attempt on the crate that failed.
+If that crate then gets further with LLVM's proc-macros, the fallback is
+remembered (in the store, per compiler, plugin and command line; a new
+plugin gets another try), and every later build says so: ``forge: warning:
+the proc-macro `mac`, compiled by the Forge backend, could not be loaded by
+rustc (..) in an earlier build: `mac` and the host libraries it links are
+compiled with LLVM``. If it fails the same way, Forge was not to blame: the
+markers are removed, a note says so, and rustc's failure is the build's.
+What nothing detects is a proc-macro that quietly expands to other tokens.
+Doc tests are compiled by rustdoc, outside all of this: a proc-macro that
+fails there fails the doc test. `tests/run_forge_host_macros.sh` covers the
+routing, the caches, a macro's own panic, each of the fallbacks and both
+ways out of one, and a cross build.
 
 ### Design
 

@@ -65,6 +65,9 @@ pub struct CargoArgs {
     pub llvm: bool,
     pub unwind: bool,
     pub no_store: bool,
+    /// `--host-macros`: compile proc-macros and host libraries with Forge
+    /// too (also `FORGE_HOST_MACROS=1`).
+    pub host_macros: bool,
     pub quiet: bool,
     pub profile: String,
     pub targets: Vec<String>,
@@ -112,6 +115,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             "--llvm" => out.llvm = true,
             "--unwind" => out.unwind = true,
             "--no-store" => out.no_store = true,
+            "--host-macros" => out.host_macros = true,
             _ => {
                 let before = i;
                 if let Some(v) = value_of("--config", &mut i) {
@@ -610,6 +614,16 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String]) -> Res
 /// backend failed on it: now (`earlier` false) or in a build before this
 /// one. A panic of the plugin is named as such, with its message.
 fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
+    // A proc-macro compiled by Forge (`--host-macros`) that rustc could
+    // not load or run: it goes back to LLVM with its host libraries.
+    if let Some(what) = reason.strip_prefix(crate::wrapper::HOST_REASON) {
+        let what = format!("the proc-macro `{krate}`, compiled by the Forge backend, {what}");
+        return if earlier {
+            format!("forge: warning: {what} in an earlier build: `{krate}` and the host libraries it links are compiled with LLVM")
+        } else {
+            format!("forge: warning: {what}: using LLVM for it and for the host libraries it links, and continuing the build")
+        };
+    }
     let what = match reason.strip_prefix(crate::wrapper::PANIC_REASON) {
         Some(p) => format!("the Forge backend panicked on `{krate}` ({p})"),
         None => format!("the Forge backend cannot compile `{krate}` yet ({reason})"),
@@ -694,11 +708,32 @@ fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
         h.field(name);
         h.field(vars.get(name).map_or("", String::as_str));
     }
+    // Only when the option is on: the id of a build without it is what it
+    // always was.
+    if let Some(generation) = vars.get("__FORGE_HOST_MACROS") {
+        h.field("__FORGE_HOST_MACROS");
+        h.field(generation);
+    }
     for (name, value) in crate::wrapper::tracked_env(vars.into_iter()).into_iter().filter(|(name, _)| name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) {
         h.field(name);
         h.field(value);
     }
     h.hex()
+}
+
+/// The configuration id of the build `cmd` runs: from the effective
+/// settings, such as the automatic FORGE_LTO value, rather than just the
+/// environment that launched this process.
+fn config_id(cmd: &Command) -> String {
+    let mut vars: BTreeMap<_, _> = std::env::vars_os().collect();
+    for (name, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            vars.insert(name.to_owned(), value.to_owned());
+        } else {
+            vars.remove(name);
+        }
+    }
+    compilation_config(vars.into_iter().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))))
 }
 
 /// Runs the cargo command `parsed` with the backend, the store and the
@@ -759,8 +794,18 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     let mut rustc_id = Sha256::new();
     rustc_id.field(&tc.version);
     rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
-    cmd.env("__FORGE_RUSTC_ID", rustc_id.hex());
+    let rustc_id = rustc_id.hex();
+    cmd.env("__FORGE_RUSTC_ID", &rustc_id);
     cmd.env_remove("__FORGE_CROSS");
+    // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
+    // libraries through Forge too (see `wrapper.rs`, "Host code"). The
+    // wrapper is told with `__FORGE_HOST_MACROS`; the variable itself is
+    // the front-end's, and the plugin never sees it.
+    let host_macros = parsed.host_macros || std::env::var("FORGE_HOST_MACROS").is_ok_and(|v| !v.is_empty() && v != "0");
+    cmd.env_remove("FORGE_HOST_MACROS").env_remove("__FORGE_HOST_MACROS");
+    // The store, the compiler and the plugin whose host code can go back
+    // to LLVM during the build (`wrapper::host_generation`).
+    let mut host_state = None;
     match choose_backend(parsed, kind, &tc) {
         Ok((plugin, targets)) => {
             // Cargo omits --target for build scripts and their host dependencies.
@@ -823,7 +868,17 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
                 cmd.env_remove("__FORGE_UNWIND");
             }
             let hash = fs::read(&plugin).map(|d| sha256::hex_of(&d)).unwrap_or_default();
-            cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", format!("forge:{hash}"));
+            let backend_id = format!("forge:{hash}");
+            cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", &backend_id);
+            // Host code is compiled for the machine that builds: the one
+            // the plugin runs on (`choose_backend` checked the toolchain's).
+            if host_macros && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                let state = (Store::default_root(), rustc_id.clone(), backend_id);
+                cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(&state.0, &state.1, &state.2));
+                host_state = Some(state);
+            } else if host_macros {
+                note("--host-macros needs an Apple Arm64 host: proc-macros and host libraries are compiled with LLVM");
+            }
             // Doc tests: rustdoc compiles them itself, without the wrapper.
             if kind == Kind::Tests {
                 let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -861,17 +916,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     } else {
         cmd.env_remove("__FORGE_THREADS");
     }
-    // Include the effective settings, such as the automatic FORGE_LTO value,
-    // rather than just the environment that launched this process.
-    let mut vars: BTreeMap<_, _> = std::env::vars_os().collect();
-    for (name, value) in cmd.get_envs() {
-        if let Some(value) = value {
-            vars.insert(name.to_owned(), value.to_owned());
-        } else {
-            vars.remove(name);
-        }
-    }
-    let config = compilation_config(vars.into_iter().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))));
+    let config = config_id(&cmd);
     cmd.env("__FORGE_CONFIG_ID", config);
     match std::env::current_exe() {
         Ok(exe) => {
@@ -914,16 +959,56 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             warned.push(f[1].to_string());
         }
         fallbacks += new.len();
+        // Host code that went back to LLVM did compile: cargo only
+        // compiles it again under another configuration id.
+        if let Some((store, rustc_id, backend_id)) = &host_state {
+            cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(store, rustc_id, backend_id));
+            let config = config_id(&cmd);
+            cmd.env("__FORGE_CONFIG_ID", config);
+        }
         status = spawn(&mut cmd);
     }
     // The units an earlier build gave up on are compiled with LLVM without
     // another attempt: say it in every build that has them.
     for line in fs::read_to_string(&session).unwrap_or_default().lines().filter(|l| l.starts_with("llvm\t")) {
         let f: Vec<&str> = line.split('\t').collect();
+        // A host library that went back to LLVM with a proc-macro: the
+        // proc-macro's line says it.
+        if f.get(4).is_some_and(|r| r.starts_with(crate::wrapper::HOST_LIB_REASON)) {
+            continue;
+        }
         if !warned.iter().any(|w| w == f[1]) {
             eprintln!("{}", fallback_warning(f[1], f.get(4).unwrap_or(&""), true));
             warned.push(f[1].to_string());
         }
+    }
+    // What `--host-macros` saw and did not act on (see `wrapper.rs`, "Host
+    // code"), once per crate.
+    let failed = !status.as_ref().is_ok_and(|s| s.success());
+    let mut noted: Vec<String> = Vec::new();
+    for line in fs::read_to_string(&session).unwrap_or_default().lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 5 || noted.iter().any(|n| n == line) {
+            continue;
+        }
+        match f[0] {
+            // rustc died once: something else may have killed it.
+            "hostretry" => eprintln!("forge: note: rustc {} while compiling `{}`, and compiled it when run again: nothing is blamed", f[4], f[1]),
+            // The crate fails the same way whoever compiled its proc-macros.
+            "hostclear" => eprintln!(
+                "forge: note: `{}` fails the same way with proc-macros compiled by LLVM: the Forge backend was not to blame, and the fallback is not remembered",
+                f[1]
+            ),
+            // A proc-macro that panics says what its author made it say,
+            // whoever compiled it; a build that fails on one names the
+            // option.
+            "hostnote" if failed => eprintln!(
+                "forge: note: a proc-macro panicked while compiling `{}`; with --host-macros the Forge backend compiled the proc-macros it can load ({}). If the panic is not the macro's own, build without the option to compare.",
+                f[1], f[4]
+            ),
+            _ => continue,
+        }
+        noted.push(line.to_string());
     }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
     if std::env::var_os("FORGE_VERBOSE").is_some() {
@@ -1161,10 +1246,28 @@ mod tests {
         assert_ne!(key(&base), key(&[("FORGE_LTO", "auto")]));
         for extra in [
             ("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"),
-            ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"),
+            ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"),
         ] {
             assert_eq!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }
+        // `--host-macros` reaches cargo as what the wrapper is told: on or
+        // off, and again when host code goes back to LLVM.
+        let host = |generation| key(&[base[0], base[1], ("__FORGE_HOST_MACROS", generation)]);
+        assert_ne!(key(&base), host("1"));
+        assert_ne!(host("1"), host("1-0123456789abcdef"));
+    }
+
+    #[test]
+    fn fallbacks_say_what_failed_and_what_forge_does() {
+        let plain = fallback_warning("crc", "inline assembly", false);
+        assert_eq!(plain, "forge: warning: the Forge backend cannot compile `crc` yet (inline assembly): using LLVM for that crate and continuing the build");
+        let reason = format!("{}could not be loaded by rustc (can't find crate for `mac`, compiling `app`)", crate::wrapper::HOST_REASON);
+        assert_eq!(
+            fallback_warning("mac", &reason, false),
+            "forge: warning: the proc-macro `mac`, compiled by the Forge backend, could not be loaded by rustc (can't find crate for `mac`, compiling `app`): \
+             using LLVM for it and for the host libraries it links, and continuing the build"
+        );
+        assert!(fallback_warning("mac", &reason, true).ends_with("in an earlier build: `mac` and the host libraries it links are compiled with LLVM"));
     }
 
     #[test]
@@ -1184,7 +1287,10 @@ mod tests {
     fn forge_flags_are_removed_and_the_rest_is_cargo_s() {
         let a = parse("build --release --llvm -p foo --features a,b");
         assert_eq!(a.cargo, ["build", "--release", "-p", "foo", "--features", "a,b"]);
-        assert!(a.llvm && !a.unwind && a.profile == "release");
+        assert!(a.llvm && !a.unwind && !a.host_macros && a.profile == "release");
+        let a = parse("build --host-macros --release -- --host-macros");
+        assert_eq!(a.cargo, ["build", "--release", "--", "--host-macros"]);
+        assert!(a.host_macros);
         assert_eq!(a.subcommand.as_deref(), Some("build"));
 
         let a = parse("+stable -Z unstable-options --config x=1 test --profile=ci --target wasm32-wasip1 -q -- --llvm --nocapture");
