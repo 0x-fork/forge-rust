@@ -52,16 +52,29 @@ use crate::alias::{AliasInfo, Base, Loc, decompose, loc};
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })) {
+    // Each transformation starts from a copy with a known, nonzero length.
+    if !f.layout_insts().any(|(_, i)| {
+        matches!(*f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, args: [_, _, n] } if const_len(f, n).is_some())
+    }) {
         return false;
     }
     // Building in place first: forwarding would turn reads of the final
     // destination into reads of the temporary and keep it alive.
     let mut changed = merge_slots(f);
-    changed |= build_in_place(f, cx);
-    changed |= forward(f, cx, !changed);
-    changed |= narrow_copies(f);
-    changed
+    let ana = crate::util::analyses_dom(f);
+    let mut alias = AliasInfo::shared(f, ana.rpo(), cx, !changed);
+    if build_in_place(f, cx, &alias, &ana) {
+        changed = true;
+        alias = AliasInfo::shared(f, ana.rpo(), cx, false);
+    }
+    // Only reuse the slot facts while the instructions that produced them
+    // are unchanged. Forwarding can introduce a new address or remove a copy.
+    if forward(f, cx, &alias, &ana) {
+        let (escaped, slots) = AliasInfo::slots(f);
+        narrow_copies(f, &escaped, &slots);
+        return true;
+    }
+    narrow_copies(f, &alias.escaped, &alias.slot_of) || changed
 }
 
 #[derive(Copy, Clone)]
@@ -79,12 +92,9 @@ fn const_len(f: &Function, v: Value) -> Option<u64> {
     iconst_of(f, v).map(|(_, k)| k as u64).filter(|&n| n > 0 && n < (1 << 30))
 }
 
-/// `untouched`: the pass has not changed the function so far.
-fn forward(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
-    let ana = crate::util::analyses_rpo(f);
+fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) -> bool {
     let cfg = &ana.cfg;
     let rpo = ana.rpo();
-    let alias = AliasInfo::shared(f, rpo, cx, untouched);
     let mut end_facts: Vec<Option<Vec<Fact>>> = vec![None; f.blocks.len()];
     let mut changed = false;
     for &b in rpo {
@@ -97,7 +107,7 @@ fn forward(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
         while idx < f.blocks[b.index()].insts.len() {
             let i = f.blocks[b.index()].insts[idx];
             match *f.inst(i) {
-                InstData::Load { ty, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                InstData::Load { ty, flags, addr, offset } if !facts.is_empty() && !flags.contains(MemFlags::VOLATILE) => {
                     let l = loc(f, addr, offset as i64, ty.bytes() as u64);
                     if let Some(fa) = facts.iter().find(|fa| fa.dst.covers(&l)) {
                         let k = l.off - fa.dst.off;
@@ -113,9 +123,8 @@ fn forward(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                         }
                     }
                 }
-                InstData::Store { flags, addr, offset, value } => {
+                InstData::Store { addr, offset, value, .. } if !facts.is_empty() => {
                     let l = loc(f, addr, offset as i64, f.value_type(value).bytes() as u64);
-                    let _ = flags;
                     facts.retain(|fa| !alias.may_alias(&l, &fa.dst) && !alias.may_alias(&l, &fa.src_loc));
                 }
                 InstData::MemOp { kind, args: [d, s, n] } => {
@@ -252,9 +261,8 @@ fn source_kept(
 }
 
 /// See the module docs ("build in place").
-fn build_in_place(f: &mut Function, cx: &PassCtx) -> bool {
-    let (escaped, slots) = AliasInfo::slots(f);
-    let ana = crate::util::analyses_dom(f);
+fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) -> bool {
+    let (escaped, slots) = (&alias.escaped, &alias.slot_of);
     let dt = ana.dt();
     let ns = f.slots.len();
     // Per slot: the single copy out of it, and whether it is otherwise read;
@@ -372,8 +380,9 @@ fn build_in_place(f: &mut Function, cx: &PassCtx) -> bool {
             // that now write the destination: no byte of the destination
             // may be one of its bytes. (Computed for the function as it is
             // now: the rewrites below add values.)
-            let alias = AliasInfo::compute_cx(f, cx);
-            if alias.may_alias(&dl, &src_loc) || !source_kept(f, cx, &alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos)) {
+            let fresh = changed.then(|| AliasInfo::compute_cx(f, cx));
+            let alias = fresh.as_ref().unwrap_or(alias);
+            if alias.may_alias(&dl, &src_loc) || !source_kept(f, cx, alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos)) {
                 continue;
             }
             stores.push((dt.rpo_index[ob.index()], k, mi, ob));
@@ -443,8 +452,7 @@ const NARROW_INLINE: i64 = 64;
 const NARROW_CALL: i64 = 256;
 
 /// See the module docs ("narrow copies").
-fn narrow_copies(f: &mut Function) -> bool {
-    let (escaped, slots) = AliasInfo::slots(f);
+fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> bool {
     let slot_of = |f: &Function, v: Value| {
         let s = slots.get(f.resolve(v).index()).copied().unwrap_or(StackSlot::INVALID);
         (s.is_valid() && !escaped.contains(s.index())).then_some(s)
