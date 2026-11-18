@@ -635,8 +635,7 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
     }
 }
 
-fn summarize(session: &Path) -> Option<String> {
-    let text = fs::read_to_string(session).ok()?;
+fn summarize(text: &str) -> Option<String> {
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored, mut copied) = (0u64, 0u64, 0u64, 0u64, 0u64, false);
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
@@ -947,8 +946,8 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     let mut status = spawn(&mut cmd);
     let mut fallbacks = 0;
     let mut warned: Vec<String> = Vec::new();
+    let mut log = fs::read_to_string(&session).unwrap_or_default();
     for _ in 0..100 {
-        let log = fs::read_to_string(&session).unwrap_or_default();
         let new: Vec<&str> = log.lines().filter(|l| l.starts_with("fallback\t")).skip(fallbacks).collect();
         if new.is_empty() || status.as_ref().is_ok_and(|s| s.success()) {
             break;
@@ -967,10 +966,11 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             cmd.env("__FORGE_CONFIG_ID", config);
         }
         status = spawn(&mut cmd);
+        log = fs::read_to_string(&session).unwrap_or_default();
     }
     // The units an earlier build gave up on are compiled with LLVM without
     // another attempt: say it in every build that has them.
-    for line in fs::read_to_string(&session).unwrap_or_default().lines().filter(|l| l.starts_with("llvm\t")) {
+    for line in log.lines().filter(|l| l.starts_with("llvm\t")) {
         let f: Vec<&str> = line.split('\t').collect();
         // A host library that went back to LLVM with a proc-macro: the
         // proc-macro's line says it.
@@ -984,42 +984,44 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     }
     // What `--host-macros` saw and did not act on (see `wrapper.rs`, "Host
     // code"), once per crate.
-    let failed = !status.as_ref().is_ok_and(|s| s.success());
-    let mut noted: Vec<String> = Vec::new();
-    for line in fs::read_to_string(&session).unwrap_or_default().lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 5 || noted.iter().any(|n| n == line) {
-            continue;
+    if host_state.is_some() {
+        let failed = !status.as_ref().is_ok_and(|s| s.success());
+        let mut noted: Vec<String> = Vec::new();
+        for line in log.lines().filter(|line| line.starts_with("host")) {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() != 5 || noted.iter().any(|n| n == line) {
+                continue;
+            }
+            match f[0] {
+                // rustc died once: something else may have killed it.
+                "hostretry" => eprintln!("forge: note: rustc {} while compiling `{}`, and compiled it when run again: nothing is blamed", f[4], f[1]),
+                // The crate fails the same way whoever compiled its proc-macros.
+                "hostclear" => eprintln!(
+                    "forge: note: `{}` fails the same way with proc-macros compiled by LLVM: the Forge backend was not to blame, and the fallback is not remembered",
+                    f[1]
+                ),
+                // A proc-macro that panics says what its author made it say,
+                // whoever compiled it; a build that fails on one names the
+                // option.
+                "hostnote" if failed => eprintln!(
+                    "forge: note: a proc-macro panicked while compiling `{}`; with --host-macros the Forge backend compiled the proc-macros it can load ({}). If the panic is not the macro's own, build without the option to compare.",
+                    f[1], f[4]
+                ),
+                _ => continue,
+            }
+            noted.push(line.to_string());
         }
-        match f[0] {
-            // rustc died once: something else may have killed it.
-            "hostretry" => eprintln!("forge: note: rustc {} while compiling `{}`, and compiled it when run again: nothing is blamed", f[4], f[1]),
-            // The crate fails the same way whoever compiled its proc-macros.
-            "hostclear" => eprintln!(
-                "forge: note: `{}` fails the same way with proc-macros compiled by LLVM: the Forge backend was not to blame, and the fallback is not remembered",
-                f[1]
-            ),
-            // A proc-macro that panics says what its author made it say,
-            // whoever compiled it; a build that fails on one names the
-            // option.
-            "hostnote" if failed => eprintln!(
-                "forge: note: a proc-macro panicked while compiling `{}`; with --host-macros the Forge backend compiled the proc-macros it can load ({}). If the panic is not the macro's own, build without the option to compare.",
-                f[1], f[4]
-            ),
-            _ => continue,
-        }
-        noted.push(line.to_string());
     }
     let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
     if std::env::var_os("FORGE_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.
-        for line in fs::read_to_string(&session).unwrap_or_default().lines() {
+        for line in log.lines() {
             eprintln!("forge:   {}", line.replace('\t', " "));
         }
     }
     if !parsed.quiet
         && !run
-        && let Some(s) = summarize(&session)
+        && let Some(s) = summarize(&log)
     {
         eprintln!("{s}");
     }
