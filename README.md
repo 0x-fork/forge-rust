@@ -330,7 +330,8 @@ does not have (its key holds the project's path) and rustc runs for it,
 but the optimizer and the code generator do not: the copy of
 bench/realworld costs 0.61 s of CPU instead of 1.63 s (bench/compile/synbench:
 0.41 s instead of 1.28 s; 0.39 s and 0.33 s of wall time). A change in any
-dependency is a new key. `forge store gc` drops these objects by age.
+dependency is a new key. `forge store gc` drops these objects by age and
+includes their bytes in the same `--max-size` budget as compiled units.
 
 ### Numbers
 
