@@ -46,81 +46,117 @@ pub(crate) fn callee_is(decls: &ModuleDecls, callee: FuncId, name: &str) -> bool
 
 /// Per-function index, rebuilt after each rewrite.
 struct Index {
-    /// Placed instructions using each value (resolved), with their block.
-    users: rustc_hash::FxHashMap<Value, SmallVec<[(Block, Inst); 4]>>,
+    /// Linked lists of placed users, one head per resolved value.
+    first_use: Vec<usize>,
+    uses: Vec<(Block, Inst, usize)>,
     /// Edges entering each block: (terminator, edge index).
     incoming: Vec<SmallVec<[(Inst, usize); 2]>>,
-    /// Resolved lengths of constant-or-not `memcpy`s.
-    copy_lens: rustc_hash::FxHashSet<Value>,
+}
+
+impl Index {
+    fn users(&self, v: Value) -> impl Iterator<Item = (Block, Inst)> + '_ {
+        let mut next = self.first_use[v.index()];
+        std::iter::from_fn(move || {
+            let &(b, i, tail) = self.uses.get(next)?;
+            next = tail;
+            Some((b, i))
+        })
+    }
 }
 
 fn index(f: &Function) -> Index {
-    let mut users: rustc_hash::FxHashMap<Value, SmallVec<[(Block, Inst); 4]>> = Default::default();
+    let mut first_use = vec![usize::MAX; f.values.len()];
+    let mut uses = Vec::new();
     let mut incoming: Vec<SmallVec<[(Inst, usize); 2]>> = vec![SmallVec::new(); f.blocks.len()];
-    let mut copy_lens = rustc_hash::FxHashSet::default();
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
+    // Prepend in reverse layout order, so users are visited in layout order.
+    for &b in f.layout.iter().rev() {
+        for &i in f.block_insts(b).iter().rev() {
             f.for_each_arg(i, |v| {
-                let e = users.entry(f.resolve(v)).or_default();
-                if e.last() != Some(&(b, i)) {
-                    e.push((b, i));
+                let head = &mut first_use[f.resolve(v).index()];
+                if !matches!(uses.get(*head), Some(&(_, prev, _)) if prev == i) {
+                    let next = *head;
+                    *head = uses.len();
+                    uses.push((b, i, next));
                 }
             });
-            if let InstData::MemOp { kind: MemOpKind::Copy, args: [_, _, n] } = *f.inst(i) {
-                copy_lens.insert(f.resolve(n));
+        }
+        if let Some(t) = f.terminator(b) {
+            for e in 0..num_edges(f, t) {
+                incoming[edge(f, t, e).block.index()].push((t, e));
             }
-            if f.inst(i).is_terminator() {
-                for e in 0..num_edges(f, i) {
-                    incoming[edge(f, i, e).block.index()].push((i, e));
+        }
+    }
+    Index { first_use, uses, incoming }
+}
+
+/// A copy destination must be able to join the pointer set in `try_one`.
+/// Keep nonnull chains and non-entry parameters for the full analysis.
+fn possible_copies(f: &Function, decls: &ModuleDecls) -> SmallVec<[(Value, Value); 4]> {
+    let mut copies = SmallVec::new();
+    for (_, i) in f.layout_insts() {
+        let InstData::MemOp { kind: MemOpKind::Copy, args: [dst, _, n] } = *f.inst(i) else { continue };
+        let dst = f.resolve(dst);
+        let possible = match f.values[dst.index()].def {
+            ValueDef::Param(b, _) => Some(b) != f.entry_block(),
+            ValueDef::Result(i, _) => match *f.inst(i) {
+                InstData::Call { callee, .. } => callee_is(decls, callee, "__rust_alloc"),
+                InstData::Unary { op: UnaryOp::NonNull, .. } => true,
+                _ => false,
+            },
+            ValueDef::Alias(_) => unreachable!(),
+        };
+        if possible {
+            copies.push((dst, f.resolve(n)));
+        }
+    }
+    copies
+}
+
+/// A store of or through the destination (or a nonnull view of it) rules
+/// out that copy. Check this before indexing the uses of the whole function.
+fn candidate_lengths(f: &Function, copies: &[(Value, Value)]) -> rustc_hash::FxHashSet<Value> {
+    let mut stored = vec![false; f.values.len()];
+    for (_, i) in f.layout_insts() {
+        if let InstData::Store { value, addr, .. } = *f.inst(i) {
+            for v in [value, addr] {
+                let v = f.resolve(v);
+                stored[v.index()] = true;
+                if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
+                    stored[f.resolve(arg).index()] = true;
                 }
             }
         }
     }
-    Index { users, incoming, copy_lens }
+    copies.iter().filter_map(|&(dst, n)| (!stored[dst.index()]).then_some(n)).collect()
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    // Every allocation must pass the filter below (a `memcpy` of its
-    // size): without a `memcpy` there is no need to look the callees up.
-    if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })) {
+    let mut copies = possible_copies(f, cx.decls);
+    if copies.is_empty() {
         return false;
     }
-    let allocs: Vec<(Block, Inst)> = f
-        .layout
-        .iter()
-        .flat_map(|&b| f.block_insts(b).iter().map(move |&i| (b, i)))
-        .filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee_is(cx.decls, callee, "__rust_alloc")))
-        .collect();
-    if allocs.is_empty() {
-        return false;
-    }
-    // The filter of the loop below, before the uses are indexed: most
-    // functions have no `memcpy` of an allocation's size.
-    let mut lens = rustc_hash::FxHashSet::default();
-    for (_, i) in f.layout_insts() {
-        if let InstData::MemOp { kind: MemOpKind::Copy, args: [_, _, n] } = *f.inst(i) {
-            lens.insert(f.resolve(n));
-        }
-    }
-    let sized = |&(_, ai): &(Block, Inst)| match *f.inst(ai) {
-        InstData::Call { args, .. } => f.list(args).first().is_some_and(|&size| lens.contains(&f.resolve(size))),
-        _ => false,
-    };
-    if !allocs.iter().any(sized) {
-        return false;
-    }
-    let mut ix = index(f);
+    let allocs: SmallVec<[(Block, Inst); 4]> = f.layout_insts().filter(|&(_, i)| {
+        matches!(*f.inst(i), InstData::Call { callee, .. } if callee_is(cx.decls, callee, "__rust_alloc"))
+    }).collect();
+    let mut allocs = allocs.into_iter();
     let mut changed = false;
-    for (ab, ai) in allocs {
-        // Cheap filter: some memcpy has the allocation's size as length.
-        let InstData::Call { args, .. } = *f.inst(ai) else { continue };
-        let Some(&size) = f.list(args).first() else { continue };
-        if !ix.copy_lens.contains(&f.resolve(size)) {
-            continue;
+    while allocs.len() > 0 {
+        let lens = candidate_lengths(f, &copies);
+        if lens.is_empty() {
+            break;
         }
-        if try_one(f, cx, &ix, ab, ai) {
-            changed = true;
-            ix = index(f);
+        let mut ix = None;
+        let rewritten = allocs.any(|(ab, ai)| {
+            let InstData::Call { args, .. } = *f.inst(ai) else { return false };
+            f.list(args).first().is_some_and(|&n| lens.contains(&f.resolve(n)))
+                && try_one(f, cx, ix.get_or_insert_with(|| index(f)), ab, ai)
+        });
+        if !rewritten {
+            break;
+        }
+        changed = true;
+        if allocs.len() > 0 {
+            copies = possible_copies(f, cx.decls);
         }
     }
     changed
@@ -129,20 +165,20 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> bool {
     let decls = cx.decls;
     let InstData::Call { args, .. } = *f.inst(ai) else { return false };
-    let aargs: SmallVec<[Value; 2]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
-    if aargs.len() != 2 || !f.block_insts(ab).contains(&ai) {
+    let [size, _] = *f.list(args) else { return false };
+    if !f.block_insts(ab).contains(&ai) {
         return false;
     }
     let p = f.first_result(ai);
-    let size = aargs[0];
+    let size = f.resolve(size);
     // The copy-pointer set: p, nonnull views of it, and block params whose
     // incoming values are all in the set or constants.
     let mut set: Vec<Value> = vec![p];
     let mut work: Vec<Value> = vec![p];
-    let mut cand: Vec<Value> = Vec::new();
+    let mut cand: Vec<(Block, usize, Value)> = Vec::new();
     loop {
         while let Some(v) = work.pop() {
-            for &(_, i) in ix.users.get(&v).map(|u| u.as_slice()).unwrap_or(&[]) {
+            for (_, i) in ix.users(v) {
                 match *f.inst(i) {
                     InstData::Unary { op: UnaryOp::NonNull, .. } => {
                         let r = f.first_result(i);
@@ -157,8 +193,8 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
                             for (k, &a) in f.list(bc.args).iter().enumerate() {
                                 if f.resolve(a) == v {
                                     let pv = f.block_params(bc.block)[k];
-                                    if !set.contains(&pv) && !cand.contains(&pv) {
-                                        cand.push(pv);
+                                    if !set.contains(&pv) && !cand.contains(&(bc.block, k, pv)) {
+                                        cand.push((bc.block, k, pv));
                                     }
                                 }
                             }
@@ -169,9 +205,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
             }
         }
         let mut grew = false;
-        cand.retain(|&pv| {
-            let Some(b) = f.layout.iter().copied().find(|&b| f.block_params(b).contains(&pv)) else { return false };
-            let k = f.block_params(b).iter().position(|&x| x == pv).unwrap();
+        cand.retain(|&(b, k, pv)| {
             let ok = ix.incoming[b.index()].iter().all(|&(t, e)| {
                 let a = f.resolve(f.list(edge(f, t, e).args)[k]);
                 set.contains(&a) || iconst_of(f, a).is_some()
@@ -194,7 +228,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
     let mut deallocs: Vec<(Block, Inst)> = Vec::new();
     let mut seen_users: Vec<(Block, Inst)> = Vec::new();
     for v in &set {
-        for &u in ix.users.get(v).map(|u| u.as_slice()).unwrap_or(&[]) {
+        for u in ix.users(*v) {
             if !seen_users.contains(&u) {
                 seen_users.push(u);
             }
@@ -206,11 +240,6 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
                 continue;
             }
             let d = *f.inst(i);
-            let mut uses = 0;
-            f.for_each_arg(i, |v| uses += usize::from(set.contains(&f.resolve(v))));
-            if uses == 0 {
-                continue;
-            }
             match d {
                 InstData::Unary { op: UnaryOp::NonNull, .. } => {}
                 InstData::MemOp { kind: MemOpKind::Copy, args: [dst, src, n] } if in_set(f, dst) && !in_set(f, src) && f.resolve(n) == size => {
@@ -221,14 +250,14 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
                 }
                 InstData::Load { addr, .. } if in_set(f, addr) => reads.push((b, i)),
                 InstData::Call { callee, args } if callee_is(decls, callee, "memcmp") || callee_is(decls, callee, "bcmp") => {
-                    let a: SmallVec<[Value; 3]> = f.list(args).iter().copied().collect();
+                    let a = f.list(args);
                     if a.len() == 3 && in_set(f, a[2]) {
                         return false;
                     }
                     reads.push((b, i));
                 }
                 InstData::Call { callee, args } if callee_is(decls, callee, "__rust_dealloc") => {
-                    let a: SmallVec<[Value; 3]> = f.list(args).iter().copied().collect();
+                    let a = f.list(args);
                     if !in_set(f, a[0]) || a[1..].iter().any(|&v| in_set(f, v)) {
                         return false;
                     }
@@ -368,15 +397,14 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
     // Operands may still name aliases of the set: resolve them first.
     crate::util::resolve_aliases(f);
     let src = f.resolve(src);
-    let layout = f.layout.clone();
-    for b in layout {
-        let ins: Vec<Inst> = f.block_insts(b).to_vec();
-        for i in ins {
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        for k in 0..f.block_insts(b).len() {
+            let i = f.block_insts(b)[k];
             let mut hit = false;
             f.for_each_arg(i, |v| hit |= set.contains(&f.resolve(v)));
             if hit {
-                let m: Vec<Value> = set.clone();
-                f.map_args(i, |v| if m.contains(&v) { src } else { v });
+                f.map_args(i, |v| if set.contains(&v) { src } else { v });
             }
         }
     }
