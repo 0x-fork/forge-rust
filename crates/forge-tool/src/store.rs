@@ -458,35 +458,33 @@ impl Store {
         }
     }
 
-    fn all_manifests(&self) -> Vec<(PathBuf, SystemTime, Option<Manifest>)> {
-        let mut out = Vec::new();
-        for shard in read_dir_paths(&self.root.join("units")) {
-            for k1 in read_dir_paths(&shard) {
-                for path in read_dir_paths(&k1) {
-                    let mtime = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
-                    let m = fs::read_to_string(&path).ok().and_then(|t| Manifest::parse(&t));
-                    out.push((path, mtime, m));
-                }
-            }
-        }
-        out
+    fn manifest_paths(&self) -> impl Iterator<Item = PathBuf> {
+        shard_paths(&self.root.join("units")).flat_map(|k1| read_dir_paths(&k1))
     }
 
-    fn all_blobs(&self) -> Vec<(PathBuf, u64, SystemTime)> {
-        let mut out = Vec::new();
-        for shard in read_dir_paths(&self.root.join("blobs")) {
-            for path in read_dir_paths(&shard) {
-                if let Ok(md) = fs::metadata(&path) {
-                    out.push((path, md.len(), md.modified().unwrap_or(UNIX_EPOCH)));
-                }
-            }
-        }
-        out
+    fn all_manifests(&self) -> Vec<(PathBuf, SystemTime, Option<Manifest>)> {
+        self.manifest_paths()
+            .map(|path| {
+                let mtime = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+                let m = fs::read_to_string(&path).ok().and_then(|t| Manifest::parse(&t));
+                (path, mtime, m)
+            })
+            .collect()
+    }
+
+    fn all_blobs(&self) -> impl Iterator<Item = (PathBuf, u64, SystemTime)> {
+        shard_paths(&self.root.join("blobs")).filter_map(cache_file)
+    }
+
+    fn lto_objects(&self) -> impl Iterator<Item = (PathBuf, u64, SystemTime)> {
+        shard_paths(&self.lto_dir())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "o"))
+            .filter_map(cache_file)
     }
 
     pub fn status(&self) -> Status {
-        let mut st = Status { units: self.all_manifests().len() as u64, ..Status::default() };
-        for (_, len, _) in self.all_blobs() {
+        let mut st = Status { units: self.manifest_paths().count() as u64, ..Status::default() };
+        for (_, len, _) in self.all_blobs().chain(self.lto_objects()) {
             st.blobs += 1;
             st.blob_bytes += len;
         }
@@ -527,46 +525,70 @@ impl Store {
         let mut report = GcReport::default();
         let mut units = self.all_manifests();
         units.sort_by_key(|u| u.1);
-        let mut kept: Vec<(PathBuf, Manifest)> = Vec::new();
+        let mut kept = Vec::new();
         for (path, mtime, manifest) in units {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             let expired = opts.all || opts.older_than.is_some_and(|limit| age >= limit);
             match manifest {
-                Some(m) if !expired => kept.push((path, m)),
+                Some(m) if !expired => kept.push((path, mtime, m)),
                 _ => {
                     let _ = fs::remove_file(&path);
                     report.units_removed += 1;
                 }
             }
         }
+        let mut lto = Vec::new();
+        for (path, len, mtime) in self.lto_objects() {
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&path).is_ok() {
+                report.blobs_removed += 1;
+                report.bytes_freed += len;
+            } else {
+                lto.push((path, len, mtime));
+            }
+        }
         if let Some(max) = opts.max_bytes {
-            // `kept` is oldest first: drop from the front until it fits.
+            // Evict units and whole-program objects in the same LRU order.
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let sizes: HashMap<String, u64> =
-                self.all_blobs().into_iter().filter_map(|(p, len, _)| Some((p.file_name()?.to_str()?.to_string(), len))).collect();
-            for (_, m) in &kept {
+                self.all_blobs().filter_map(|(p, len, _)| Some((p.file_name()?.to_str()?.to_string(), len))).collect();
+            for (_, _, m) in &kept {
                 for (sha, _) in m.blobs() {
                     refs.entry(sha.to_string()).or_insert((0, sizes.get(sha).copied().unwrap_or(0))).0 += 1;
                 }
             }
-            let mut total: u64 = refs.values().map(|r| r.1).sum();
-            let mut drop = 0;
-            while total > max && drop < kept.len() {
-                for (sha, _) in kept[drop].1.blobs() {
+            let mut total = refs.values().map(|r| r.1).sum::<u64>() + lto.iter().map(|(_, len, _)| len).sum::<u64>();
+            lto.sort_by_key(|entry| entry.2);
+            let mut objects = lto.into_iter().peekable();
+            let mut units = std::mem::take(&mut kept).into_iter().peekable();
+            while total > max {
+                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| object.2 <= unit.1)) {
+                    let (path, len, _) = objects.next().unwrap();
+                    if fs::remove_file(&path).is_ok() {
+                        total -= len;
+                        report.blobs_removed += 1;
+                        report.bytes_freed += len;
+                    }
+                    continue;
+                }
+                let Some((path, mtime, manifest)) = units.next() else { break };
+                if fs::remove_file(&path).is_err() {
+                    kept.push((path, mtime, manifest));
+                    continue;
+                }
+                for (sha, _) in manifest.blobs() {
                     let r = refs.get_mut(sha).unwrap();
                     r.0 -= 1;
                     if r.0 == 0 {
                         total -= r.1;
                     }
                 }
-                let _ = fs::remove_file(&kept[drop].0);
                 report.units_removed += 1;
-                drop += 1;
             }
-            kept.drain(..drop);
+            kept.extend(units);
         }
         report.units_kept = kept.len() as u64;
-        let live: std::collections::HashSet<&str> = kept.iter().flat_map(|(_, m)| m.blobs().map(|b| b.0)).collect();
+        let live: std::collections::HashSet<&str> = kept.iter().flat_map(|(_, _, m)| m.blobs().map(|b| b.0)).collect();
         for (path, len, mtime) in self.all_blobs() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let young = now.duration_since(mtime).unwrap_or(Duration::ZERO) < opts.blob_grace;
@@ -590,9 +612,12 @@ impl Store {
                 let _ = fs::remove_file(&tmp);
             }
         }
-        // Whole-program objects: by age (a hit renews it), like the units.
+        // Clean up LTO hints and temporary files by age.
         for dir in read_dir_paths(&self.lto_dir()) {
             for path in read_dir_paths(&dir) {
+                if path.extension().is_some_and(|ext| ext == "o") {
+                    continue;
+                }
                 let age = fs::metadata(&path).and_then(|m| m.modified()).map_or(Duration::ZERO, |t| now.duration_since(t).unwrap_or(Duration::ZERO));
                 if opts.all || opts.older_than.is_some_and(|limit| age >= limit) {
                     let len = fs::metadata(&path).map_or(0, |m| m.len());
@@ -613,6 +638,15 @@ impl Store {
 
 fn read_dir_paths(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+fn shard_paths(root: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    read_dir_paths(root).into_iter().flat_map(|shard| read_dir_paths(&shard))
+}
+
+fn cache_file(path: PathBuf) -> Option<(PathBuf, u64, SystemTime)> {
+    let md = fs::metadata(&path).ok()?;
+    md.is_file().then(|| (path, md.len(), md.modified().unwrap_or(UNIX_EPOCH)))
 }
 
 pub fn forge_home() -> PathBuf {
@@ -821,6 +855,42 @@ mod tests {
         let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true, blob_grace: Duration::ZERO });
         assert_eq!(r.units_kept, 0);
         assert_eq!(store.status().blobs, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lto_objects_share_the_size_budget_with_units() {
+        let dir = test_dir("gc-lto");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let unit = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "lib", &[7; 64]);
+        let unit_path = store.unit_dir(&"a".repeat(64)).join("1".repeat(64));
+        let objects = store.lto_dir().join("deps-key");
+        fs::create_dir_all(&objects).unwrap();
+        let old = objects.join("old.o");
+        let recent = objects.join("recent.o");
+        fs::write(&old, [0; 150]).unwrap();
+        fs::write(&recent, [0; 40]).unwrap();
+        let now = SystemTime::now();
+        for (path, seconds_ago) in [(&old, 30), (&unit_path, 20), (&recent, 10)] {
+            fs::File::options().write(true).open(path).unwrap()
+                .set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
+        }
+
+        // Status includes objects and ordinary blobs, including diagnostics.
+        assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 40);
+        let mut opts = GcOpts { older_than: None, max_bytes: Some(112), all: false, blob_grace: Duration::ZERO };
+        let report = store.gc(&opts);
+        assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 1, 150));
+        assert!(store.read_blob(&unit.outputs[0].sha).is_ok());
+        assert!(!old.exists());
+        assert!(recent.exists());
+        assert_eq!(store.status().blob_bytes, 112);
+
+        opts.max_bytes = Some(40);
+        let report = store.gc(&opts);
+        assert_eq!((report.units_removed, report.blobs_removed), (1, 2));
+        assert_eq!(store.status().blob_bytes, 40);
+        assert!(recent.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
