@@ -9,6 +9,7 @@
 //! untouched.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -431,7 +432,7 @@ fn version_marker(plugin: &Path) -> PathBuf {
 }
 
 /// Cargo resolves config from its invocation directory, regardless of --manifest-path.
-/// Read the common scalar case in-process. Cargo handles merged arrays, includes
+/// Read simple target settings in-process. Cargo handles merged arrays, includes
 /// and --config overrides, which can themselves be paths or TOML expressions.
 fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, String> {
     if !args.targets.is_empty() {
@@ -453,26 +454,50 @@ fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, St
         return query();
     }
 
-    let env_target = std::env::var("CARGO_BUILD_TARGET").ok();
+    let env_target = std::env::var_os("CARGO_BUILD_TARGET");
     let dirs = start.iter().flat_map(|p| p.ancestors().map(|d| d.join(".cargo"))).chain(std::iter::once(cargo_home.clone()));
+    match read_targets(dirs, env_target.as_deref())? {
+        Some(targets) => Ok(targets),
+        None => query(),
+    }
+}
+
+/// `None` leaves resolution to Cargo. A list may have more entries in a
+/// lower-priority config, so finish walking the hierarchy before using it.
+fn read_targets(dirs: impl Iterator<Item = PathBuf>, env_target: Option<&OsStr>) -> Result<Option<Vec<String>>, String> {
+    let mut array_targets = None;
     for dir in dirs {
         let legacy = dir.join("config");
         let path = if legacy.exists() { legacy } else { dir.join("config.toml") };
         let data = match fs::read_to_string(&path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if array_targets.is_some() => return Ok(None),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let doc = toml_edit::Document::parse(data).map_err(|e| format!("{}: {e}", path.display()))?;
+        let doc = match toml_edit::Document::parse(data) {
+            Ok(doc) => doc,
+            Err(_) if array_targets.is_some() => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
         let target = doc.get("build").and_then(|b| b.get("target"));
-        if let Some(target) = target.and_then(|t| t.as_str()) {
-            return Ok(vec![env_target.unwrap_or_else(|| target.to_owned())]);
+        if array_targets.is_none() && let Some(target) = target.and_then(|t| t.as_str()) {
+            return Ok(Some(vec![env_target.and_then(OsStr::to_str).unwrap_or(target).to_owned()]));
         }
-        if target.is_some() || doc.contains_key("include") {
-            return query();
+        if doc.contains_key("include") {
+            return Ok(None);
+        }
+        if let Some(target) = target {
+            if array_targets.is_some() || env_target.is_some() {
+                return Ok(None);
+            }
+            let Some(array) = target.as_array() else { return Ok(None) };
+            let Some(values) = array.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+            array_targets = Some(values);
         }
     }
-    Ok(env_target.into_iter().collect())
+    let targets = array_targets.unwrap_or_else(|| env_target.and_then(OsStr::to_str).into_iter().map(str::to_owned).collect());
+    Ok(Some(targets))
 }
 
 fn query_targets(tc: &Toolchain, opts: &ConfigArgs, cwd: &Path, start: Option<&Path>, cargo_home: &Path) -> Result<Vec<String>, String> {
@@ -1086,6 +1111,34 @@ mod tests {
 
     fn parse(s: &str) -> CargoArgs {
         parse_cargo_args(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn target_list_needs_cargo_only_when_resolution_is_ambiguous() {
+        let root = std::env::temp_dir().join(format!("forge-config-list-{}", std::process::id()));
+        let local = root.join("local");
+        let parent = root.join("parent");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&parent).unwrap();
+        let read = |env| read_targets([local.clone(), parent.clone()].into_iter(), env).unwrap();
+
+        let config = root.join("targets.toml");
+        fs::write(&config, "build.target = ['one', 'two']").unwrap();
+        std::os::unix::fs::symlink(&config, parent.join("config.toml")).unwrap();
+        assert_eq!(read(None).unwrap(), ["one", "two"]);
+        assert!(read(Some(OsStr::new("three"))).is_none());
+
+        fs::write(local.join("config"), "build.target = ['local']").unwrap();
+        assert!(read(None).is_none());
+        fs::write(&config, "include = ['other.toml']").unwrap();
+        assert!(read(None).is_none());
+        fs::write(&config, "build.target = 'scalar'").unwrap();
+        assert!(read(None).is_none());
+        fs::write(&config, "invalid = [").unwrap();
+        assert!(read(None).is_none());
+        fs::write(&config, "net.offline = true").unwrap();
+        assert_eq!(read(None).unwrap(), ["local"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
