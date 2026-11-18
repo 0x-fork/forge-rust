@@ -55,23 +55,42 @@ pub const MAX_ONE: u32 = 512;
 /// Bytes of allocations moved to the stack per function.
 pub const MAX_TOTAL: u32 = 4096;
 
-type Users = FxHashMap<Value, SmallVec<[(Block, Inst); 4]>>;
+/// A dense head per SSA value and one shared buffer for the use chains.
+struct Users {
+    head: Vec<usize>,
+    entries: Vec<(Block, Inst, usize)>,
+}
+
+impl Users {
+    fn get(&self, v: Value) -> impl Iterator<Item = (Block, Inst)> + '_ {
+        let mut next = self.head[v.index()];
+        std::iter::from_fn(move || {
+            let &(b, i, tail) = self.entries.get(next)?;
+            next = tail;
+            Some((b, i))
+        })
+    }
+}
 
 fn users(f: &Function) -> (Users, Vec<SmallVec<[(Inst, usize); 2]>>) {
-    let mut users: Users = Default::default();
+    let mut users = Users { head: vec![usize::MAX; f.values.len()], entries: Vec::new() };
     let mut incoming: Vec<SmallVec<[(Inst, usize); 2]>> = vec![SmallVec::new(); f.blocks.len()];
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
+    // Prepend in reverse layout order so each chain retains forward use order.
+    for &b in f.layout.iter().rev() {
+        for &i in f.block_insts(b).iter().rev() {
             f.for_each_arg(i, |v| {
-                let e = users.entry(f.resolve(v)).or_default();
-                if e.last() != Some(&(b, i)) {
-                    e.push((b, i));
+                let head = &mut users.head[f.resolve(v).index()];
+                if !matches!(users.entries.get(*head), Some(&(ub, ui, _)) if (ub, ui) == (b, i)) {
+                    users.entries.push((b, i, *head));
+                    *head = users.entries.len() - 1;
                 }
             });
-            if f.inst(i).is_terminator() {
-                for e in 0..num_edges(f, i) {
-                    incoming[edge(f, i, e).block.index()].push((i, e));
-                }
+        }
+    }
+    for &b in &f.layout {
+        if let Some(i) = f.terminator(b) {
+            for e in 0..num_edges(f, i) {
+                incoming[edge(f, i, e).block.index()].push((i, e));
             }
         }
     }
@@ -93,27 +112,32 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 pub(crate) fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
-    let allocs: Vec<(Block, Inst)> = f
-        .layout
-        .iter()
-        .flat_map(|&b| f.block_insts(b).iter().map(move |&i| (b, i)))
-        // Two arguments and one result, as `try_one` requires: the name is
-        // looked up for those calls only.
-        .filter(|&(_, i)| {
-            matches!(*f.inst(i), InstData::Call { callee, args } if args.len == 2 && f.num_results(i) == 1 && callee_is(cx.decls, callee, "__rust_alloc"))
-        })
-        .collect();
-    // Without any deallocation in the function its allocations are handed
-    // on (constructors): not worth indexing the uses.
-    if allocs.is_empty() || !f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee_is(cx.decls, callee, "__rust_dealloc"))) {
+    let mut allocs = SmallVec::<[(Block, Inst); 4]>::new();
+    let mut has_dealloc = false;
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            let InstData::Call { callee, args } = *f.inst(i) else { continue };
+            if args.len == 2 && f.num_results(i) == 1 && callee_is(cx.decls, callee, "__rust_alloc") {
+                allocs.push((b, i));
+            } else if !has_dealloc && callee_is(cx.decls, callee, "__rust_dealloc") {
+                has_dealloc = true;
+            }
+        }
+    }
+    if allocs.is_empty() || !has_dealloc {
         return false;
     }
-    let (mut us, mut incoming) = users(f);
+    let mut index = None;
     let mut changed = false;
     for (ab, ai) in allocs {
-        if try_one(f, cx, &us, &incoming, ab, ai) {
+        // A previous rewrite may have promoted this allocation in a group.
+        if changed && !f.block_insts(ab).contains(&ai) {
+            continue;
+        }
+        let (us, incoming) = index.get_or_insert_with(|| users(f));
+        if try_one(f, cx, us, incoming, ab, ai) {
             changed = true;
-            (us, incoming) = users(f);
+            index = None;
         }
     }
     changed
@@ -123,7 +147,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
     let decls = cx.decls;
     let InstData::Call { args, .. } = *f.inst(ai) else { return false };
     let aargs: SmallVec<[Value; 2]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
-    if aargs.len() != 2 || f.num_results(ai) != 1 || !f.block_insts(ab).contains(&ai) {
+    if aargs.len() != 2 || f.num_results(ai) != 1 {
         return false;
     }
     let p = f.first_result(ai);
@@ -144,7 +168,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
     loop {
         while let Some(v) = work.pop() {
             let off = set[&v];
-            for &(_, i) in us.get(&v).map(|u| u.as_slice()).unwrap_or(&[]) {
+            for (_, i) in us.get(v) {
                 match *f.inst(i) {
                     InstData::Unary { op: UnaryOp::NonNull, .. } => {
                         let r = f.first_result(i);
@@ -267,7 +291,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &[SmallVec<[(In
     let mut deallocs: Vec<(Block, Inst)> = Vec::new();
     let mut seen: Vec<(Block, Inst)> = Vec::new();
     for v in set.keys() {
-        for &u in us.get(v).map(|u| u.as_slice()).unwrap_or(&[]) {
+        for u in us.get(*v) {
             if !seen.contains(&u) {
                 seen.push(u);
             }
@@ -458,7 +482,7 @@ fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, i64>, par
         let mut live_out_def = false;
         let mut last_use_in_def = None::<usize>;
         let mut work: Vec<Block> = Vec::new();
-        for &(ub, ui) in us.get(&v).map(|u| u.as_slice()).unwrap_or(&[]) {
+        for (ub, ui) in us.get(v) {
             let Some(&(_, uk)) = pos.get(&ui) else { return false };
             if ub == db && after_def(uk) {
                 last_use_in_def = Some(last_use_in_def.map_or(uk, |x: usize| x.max(uk)));
