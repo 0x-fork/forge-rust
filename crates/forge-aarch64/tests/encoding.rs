@@ -419,6 +419,9 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     seq("mov x7, #0x12340000", 0x1234_0000, Size::X);
     seq("mov x7, #-2", (-2i64) as u64, Size::X);
     seq("mov x7, #0x5555555555555555", 0x5555_5555_5555_5555, Size::X);
+    seq("movn w7, #0x1234", 0xffff_edcb, Size::X);
+    seq("movn w7, #0x1234, lsl #16", 0xedcb_ffff, Size::X);
+    seq("orr w7, wzr, #0x55555555", 0x5555_5555, Size::X);
     seq("movz x7, #0x5678\nmovk x7, #0x1234, lsl #16", 0x1234_5678, Size::X);
     seq("movn x7, #0xa987\nmovk x7, #0xedcc, lsl #16", 0xffff_ffff_edcc_5678, Size::X);
     seq("movz x7, #0xdef0\nmovk x7, #0x9abc, lsl #16\nmovk x7, #0x5678, lsl #32\nmovk x7, #0x1234, lsl #48", 0x1234_5678_9abc_def0, Size::X);
@@ -516,7 +519,6 @@ fn materialized_constants_have_their_value() {
     fn run(words: &[u32]) -> u64 {
         let mut x = 0xdead_beef_dead_beefu64;
         for &w in words {
-            assert_eq!(w >> 31, 1, "64-bit forms only");
             assert_eq!(w & 31, 7);
             if (w >> 23) & 0x3f == 0b100101 {
                 let (opc, hw, imm) = ((w >> 29) & 3, (w >> 21) & 3, ((w >> 5) & 0xffff) as u64);
@@ -533,6 +535,9 @@ fn materialized_constants_have_their_value() {
                 let rn = (w >> 5) & 31;
                 x = if rn == 31 { m } else { assert_eq!(rn, 7); x | m };
             }
+            if w >> 31 == 0 {
+                x &= u32::MAX as u64;
+            }
         }
         x
     }
@@ -548,6 +553,8 @@ fn materialized_constants_have_their_value() {
         s ^= s >> 7;
         s ^= s << 17;
         vals.push(s);
+        vals.push(s & 0xffff_ffff);
+        vals.push(0xffff_0000 | (s & 0xffff));
         vals.push(s & 0xffff_0000_ffff_0000);
         vals.push((s & 0xffff) * 0x0001_0001_0001_0001 ^ (s >> 48) << 32);
     }

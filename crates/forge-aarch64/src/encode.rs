@@ -107,6 +107,11 @@ pub fn const_cost(value: u64, sz: Size) -> u32 {
 
 /// Emits the shortest movz/movn/movk (or orr #imm) sequence for `value`.
 pub fn materialize_const(rd: u32, value: u64, sz: Size, mut emit: impl FnMut(u32)) {
+    // The common small constants need no search over halfwords.
+    if value <= 0xffff {
+        emit(enc_movwide(2, sz, rd, value as u32, 0));
+        return;
+    }
     let (value, halves) = match sz {
         Size::W => (value & 0xffff_ffff, 2u32),
         Size::X => (value, 4u32),
@@ -116,12 +121,26 @@ pub fn materialize_const(rd: u32, value: u64, sz: Size, mut emit: impl FnMut(u32
     let ones = (0..halves).filter(|&i| hw(i) == 0xffff).count() as u32;
     let use_movn = ones > zeros;
     let fill = if use_movn { 0xffff } else { 0 };
-    let needed = (0..halves).filter(|&i| hw(i) != fill).count() as u32;
+    let needed = halves - zeros.max(ones);
     if needed > 1
         && let Some(bits) = logical_imm(value, sz.bits())
     {
         emit(enc_logic_imm(AluOp::Orr, sz, rd, 31, bits));
         return;
+    }
+    // A W write clears the high half of X. If the X form would take two
+    // moves, try a single W instruction for a zero-extended word.
+    if needed == 2 && sz == Size::X && value <= u32::MAX as u64 {
+        for i in 0..2 {
+            if hw(1 - i) == 0xffff {
+                emit(enc_movwide(0, Size::W, rd, !hw(i) & 0xffff, i));
+                return;
+            }
+        }
+        if let Some(bits) = logical_imm(value, 32) {
+            emit(enc_logic_imm(AluOp::Orr, Size::W, rd, 31, bits));
+            return;
+        }
     }
     if needed == 0 {
         emit(enc_movwide(if use_movn { 0 } else { 2 }, sz, rd, 0, 0));
