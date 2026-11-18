@@ -13,7 +13,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 }
 
 pub fn compact(f: &mut Function) {
-    let mut g = Function::new(std::mem::take(&mut f.name), f.sig.clone());
+    let mut g = Function::new(std::mem::take(&mut f.name), std::mem::take(&mut f.sig));
     g.ro_args = std::mem::take(&mut f.ro_args);
     g.noalias_args = std::mem::take(&mut f.noalias_args);
     g.deref_args = std::mem::take(&mut f.deref_args);
@@ -23,56 +23,61 @@ pub fn compact(f: &mut Function) {
     let nb = f.blocks.len();
     // The new function's tables are filled to known sizes: allocate once.
     let ninsts: usize = f.layout.iter().map(|&b| f.block_insts(b).len()).sum();
-    g.blocks.reserve(f.layout.len());
+    let mut blocks = Vec::with_capacity(f.layout.len());
     g.layout.reserve(f.layout.len());
     g.insts.reserve(ninsts);
     g.results.reserve(ninsts);
     g.values.reserve(ninsts);
     let mut bmap = vec![Block::INVALID; nb];
-    for &b in &f.layout {
-        bmap[b.index()] = g.create_block();
-        g.layout.push(bmap[b.index()]);
-        g.blocks[bmap[b.index()].index()].cold = f.blocks[b.index()].cold;
-    }
-    g.emit_order = f.emit_order.iter().filter(|b| bmap[b.index()] != Block::INVALID).map(|b| bmap[b.index()]).collect();
     let mut vmap = vec![Value::INVALID; f.values.len()];
     let mut smap = vec![StackSlot::INVALID; f.slots.len()];
     let mut sigmap = vec![SigRef::INVALID; f.sigs.len()];
-    // Values: params and results in layout order.
-    let mut new_insts: Vec<(Inst, Inst)> = Vec::with_capacity(ninsts);
-    for k in 0..f.layout.len() {
-        let b = f.layout[k];
-        let nbk = g.layout[k];
-        for &p in f.block_params(b) {
-            vmap[p.index()] = g.append_block_param(nbk, f.value_type(p));
+
+    // Assign every value before remapping uses, including forward references.
+    // Keep the old instruction IDs in the live blocks until that second pass.
+    for &b in &f.layout {
+        let new_block = Block::new(blocks.len());
+        bmap[b.index()] = new_block;
+        g.layout.push(new_block);
+        let mut block = std::mem::take(&mut f.blocks[b.index()]);
+        for (idx, p) in block.params.iter_mut().enumerate() {
+            let param = g.make_value(f.value_type(*p), ValueDef::Param(new_block, idx as u16));
+            vmap[p.index()] = param;
+            *p = param;
         }
-        // The block's list goes over to the new function, renumbered in
-        // place (nothing below reads the old one).
-        let mut list = std::mem::take(&mut f.blocks[b.index()].insts);
-        for slot in list.iter_mut() {
-            let i = *slot;
-            let tys: smallvec::SmallVec<[Type; 2]> = f.inst_results(i).map(|v| f.value_type(v)).collect();
-            let ni = g.make_inst(f.insts[i.index()], &tys);
-            for (k, r) in f.inst_results(i).enumerate() {
-                vmap[r.index()] = g.result(ni, k);
+        for &i in &block.insts {
+            let ni = Inst::new(g.results.len());
+            let results = f.results[i.index()];
+            g.results.push(Results { first: g.values.len() as u32, len: results.len });
+            for k in 0..results.len {
+                let old = Value(results.first + u32::from(k));
+                vmap[old.index()] = g.make_value(f.value_type(old), ValueDef::Result(ni, k));
             }
-            *slot = ni;
-            new_insts.push((i, ni));
         }
-        g.blocks[nbk.index()].insts = list;
+        blocks.push(block);
     }
+    g.emit_order = f.emit_order.iter().filter(|b| bmap[b.index()] != Block::INVALID).map(|b| bmap[b.index()]).collect();
     if !f.locs.is_empty() {
-        g.locs = new_insts.iter().map(|(oi, _)| f.locs.get(oi.index()).copied().unwrap_or(0)).collect();
+        g.locs.reserve(ninsts);
     }
     let mv = |v: Value| -> Value {
         let r = vmap[f.resolve(v).index()];
         debug_assert!(r.is_valid(), "compact: dangling value {v}");
         r
     };
-    for (oi, ni) in new_insts {
+    for slot in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        let oi = *slot;
+        *slot = Inst::new(g.insts.len());
+        if !f.locs.is_empty() {
+            g.locs.push(f.locs.get(oi.index()).copied().unwrap_or(0));
+        }
         let list = |g: &mut Function, l: ValueList| -> ValueList {
-            let vals: smallvec::SmallVec<[Value; 8]> = f.list(l).iter().map(|&v| mv(v)).collect();
-            g.make_list(&vals)
+            if l.is_empty() {
+                return ValueList::EMPTY;
+            }
+            let start = g.pool.len() as u32;
+            g.pool.extend(f.list(l).iter().copied().map(mv));
+            ValueList { start, len: l.len }
         };
         let bc = |g: &mut Function, b: &BlockCall| BlockCall { block: bmap[b.block.index()], args: list(g, b.args) };
         let d = match f.insts[oi.index()] {
@@ -111,8 +116,9 @@ pub fn compact(f: &mut Function) {
                 d
             }
         };
-        g.insts[ni.index()] = d;
+        g.insts.push(d);
     }
+    g.blocks = blocks;
     *f = g;
 }
 
