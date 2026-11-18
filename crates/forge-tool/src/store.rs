@@ -331,17 +331,13 @@ impl Store {
         self.root.join("units").join(&k1[..2]).join(k1)
     }
 
-    /// Every manifest recorded for the first-level key `k1`.
-    pub fn manifests(&self, k1: &str) -> Vec<(PathBuf, Manifest)> {
-        let Ok(rd) = fs::read_dir(self.unit_dir(k1)) else { return Vec::new() };
-        let mut out = Vec::new();
-        for e in rd.flatten() {
-            let path = e.path();
-            if let Some(m) = fs::read_to_string(&path).ok().and_then(|t| Manifest::parse(&t)) {
-                out.push((path, m));
-            }
-        }
-        out
+    /// Read one manifest at a time so a hit stops I/O on older source revisions.
+    pub fn manifests(&self, k1: &str) -> impl Iterator<Item = (PathBuf, Manifest)> {
+        fs::read_dir(self.unit_dir(k1)).into_iter().flatten().filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let manifest = Manifest::parse(&fs::read_to_string(&path).ok()?)?;
+            Some((path, manifest))
+        })
     }
 
     pub fn write_manifest(&self, k1: &str, k2: &str, m: &Manifest) -> io::Result<()> {
@@ -609,7 +605,7 @@ mod tests {
         let store = Store::open(&dir.join("store")).unwrap();
         let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "libx.rlib", b"hello");
         assert_eq!(Manifest::parse(&m.to_text()), Some(m.clone()));
-        assert_eq!(store.manifests(&"a".repeat(64)), vec![(store.unit_dir(&"a".repeat(64)).join("b".repeat(64)), m.clone())]);
+        assert_eq!(store.manifests(&"a".repeat(64)).collect::<Vec<_>>(), vec![(store.unit_dir(&"a".repeat(64)).join("b".repeat(64)), m.clone())]);
         // A truncated manifest (interrupted write) is not a manifest.
         let text = m.to_text();
         assert_eq!(Manifest::parse(&text[..text.len() - 5]), None);
@@ -673,8 +669,8 @@ mod tests {
         assert!(store.read_blob(&old.outputs[0].sha).is_err());
         assert_eq!(store.read_blob(&new.outputs[0].sha).unwrap(), b"new output");
         assert_eq!(shared.outputs[0].sha, new.outputs[0].sha);
-        assert!(store.manifests(&"a".repeat(64)).is_empty());
-        assert_eq!(store.manifests(&"b".repeat(64)).len(), 1);
+        assert!(store.manifests(&"a".repeat(64)).next().is_none());
+        assert_eq!(store.manifests(&"b".repeat(64)).count(), 1);
         // Nothing to do the second time.
         let r = store.gc(&opts);
         assert_eq!((r.units_removed, r.blobs_removed), (0, 0));
