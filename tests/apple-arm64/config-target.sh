@@ -105,6 +105,16 @@ echo "build.target = '$host'" > ../.cargo/config
 run_case legacy "$host" "${build[@]}"
 rm ../.cargo/config.toml ../.cargo/config
 CARGO_BUILD_TARGET=$sim run_case env "$sim" "${build[@]}"
+
+echo "build.target = ['$sim']" > ../.cargo/config.toml
+run_case inherited-array "$sim" "${build[@]}"
+test "$(wc -l < "$TRACE/cargo")" -eq 1
+echo "build.target = ['$host']" > "$CARGO_HOME/config.toml"
+run_case merged-inherited-arrays "$sim" "${build[@]}"
+test "$(wc -l < "$TRACE/cargo")" -eq 2
+test -x "$CARGO_TARGET_DIR/$host/release/app"
+rm ../.cargo/config.toml "$CARGO_HOME/config.toml"
+
 echo "build.target = ['$sim']" > target-config.toml
 run_case config-file "$sim" "${build[@]}" --config=target-config.toml
 CARGO_BUILD_TARGET=$host run_case merged-array "$sim" "${build[@]}" --config target-config.toml
