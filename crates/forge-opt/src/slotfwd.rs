@@ -19,13 +19,20 @@ use forge_ir::*;
 use crate::PassCtx;
 use crate::util::*;
 
-#[derive(Default, Clone)]
+struct Access {
+    /// Result of the load or value written by the store.
+    value: Value,
+    block: Block,
+    pos: usize,
+    offset: i64,
+    size: i64,
+}
+
+#[derive(Default)]
 struct Slot {
     bad: bool,
-    /// (store, offset, size); nothing is recorded once the slot is bad.
-    stores: smallvec::SmallVec<[(Inst, i64, i64); 4]>,
-    /// (load, offset, size)
-    loads: smallvec::SmallVec<[(Inst, i64, i64); 4]>,
+    stores: smallvec::SmallVec<[Access; 4]>,
+    loads: smallvec::SmallVec<[Access; 4]>,
 }
 
 fn is_mem_read_call(decls: &ModuleDecls, callee: FuncId) -> bool {
@@ -33,131 +40,115 @@ fn is_mem_read_call(decls: &ModuleDecls, callee: FuncId) -> bool {
     d.linkage == Linkage::Import && matches!(d.name.as_str(), "memcmp" | "bcmp")
 }
 
-pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    if f.slots.is_empty() {
-        return false;
-    }
-    let ana = crate::util::analyses_dom(f);
-    let (_cfg, dt) = (&ana.cfg, ana.dt());
+fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block]) -> Vec<Slot> {
     // Derived addresses: value -> (slot, offset if constant).
     let mut der = Derived { index: vec![u32::MAX; f.values.len()], data: Vec::new() };
-    let mut slots = vec![Slot::default(); f.slots.len()];
-    // Block and position of every instruction (dense: looked up by index).
-    let mut pos: Vec<(Block, usize)> = vec![(Block::INVALID, 0); f.insts.len()];
-    for &b in &dt.rpo {
+    let mut slots: Vec<Slot> = (0..f.slots.len()).map(|_| Slot::default()).collect();
+    for &b in rpo {
         for (k, &i) in f.block_insts(b).iter().enumerate() {
-            pos[i.index()] = (b, k);
-            let d = *f.inst(i);
-            match d {
+            let access = |value, offset, size| Access { value, block: b, pos: k, offset, size };
+            match *f.inst(i) {
                 InstData::StackAddr { slot, offset } => {
                     der.insert(f.first_result(i), (slot.0, Some(offset as i64)));
-                    continue;
                 }
                 InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
                     let (x, y) = (f.resolve(x), f.resolve(y));
-                    match (der.get(x), der.get(y)) {
-                        (Some((s, o)), None) | (None, Some((s, o))) => {
-                            let other = if der.get(x).is_some() { y } else { x };
-                            let off = match (o, iconst_of(f, other)) {
-                                (Some(o), Some((_, c))) => Some(o + c as i64),
-                                _ => None,
-                            };
-                            der.insert(f.first_result(i), (s, off));
-                        }
+                    let ((slot, base), other) = match (der.get(x), der.get(y)) {
+                        (Some(base), None) => (base, y),
+                        (None, Some(base)) => (base, x),
                         (Some((s, _)), Some((t, _))) => {
                             slots[s as usize].bad = true;
                             slots[t as usize].bad = true;
+                            continue;
                         }
-                        _ => {}
-                    }
-                    continue;
+                        (None, None) => continue,
+                    };
+                    let offset = base.and_then(|o| iconst_of(f, other).map(|(_, c)| o + c as i64));
+                    der.insert(f.first_result(i), (slot, offset));
                 }
                 InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
                     if let Some(dv) = der.get(f.resolve(arg)) {
                         der.insert(f.first_result(i), dv);
                     }
-                    continue;
                 }
-                _ => {}
-            }
-            let mut uses: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
-            f.for_each_arg(i, |v| uses.push(f.resolve(v)));
-            for v in uses {
-                let Some((s, o)) = der.get(v) else { continue };
-                let sl = &mut slots[s as usize];
-                if sl.bad {
-                    continue;
-                }
-                match d {
-                    InstData::Load { ty, flags, offset, .. } if !flags.contains(MemFlags::VOLATILE) => {
-                        if let Some(o) = o {
-                            sl.loads.push((i, o + offset as i64, ty.bytes() as i64));
+                InstData::Load { addr, ty, flags, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                    if let Some((s, Some(base))) = der.get(f.resolve(addr)) {
+                        let sl = &mut slots[s as usize];
+                        if !sl.bad {
+                            sl.loads.push(access(f.first_result(i), base + offset as i64, ty.bytes() as i64));
                         }
                     }
-                    InstData::Store { flags, value, offset, .. } if !flags.contains(MemFlags::VOLATILE) && f.resolve(value) != v => {
-                        match o {
-                            Some(o) => sl.stores.push((i, o + offset as i64, f.value_type(value).bytes() as i64)),
-                            None => sl.bad = true,
+                }
+                InstData::Store { value, addr, flags, offset } if !flags.contains(MemFlags::VOLATILE) => {
+                    // Storing a slot address escapes it, including when it is stored into itself.
+                    if let Some((s, _)) = der.get(f.resolve(value)) {
+                        slots[s as usize].bad = true;
+                    }
+                    if let Some((s, base)) = der.get(f.resolve(addr)) {
+                        let sl = &mut slots[s as usize];
+                        if !sl.bad {
+                            match base {
+                                Some(base) => sl.stores.push(access(value, base + offset as i64, f.value_type(value).bytes() as i64)),
+                                None => sl.bad = true,
+                            }
                         }
                     }
-                    InstData::Icmp { .. } => {}
-                    InstData::Call { callee, .. } if is_mem_read_call(cx.decls, callee) => {}
-                    InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args } if f.resolve(args[0]) != v => {}
-                    _ => sl.bad = true,
                 }
+                InstData::Icmp { .. } => {}
+                InstData::Call { callee, .. } if is_mem_read_call(decls, callee) => {}
+                InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [dst, _, _] } => {
+                    if let Some((s, _)) = der.get(f.resolve(dst)) {
+                        slots[s as usize].bad = true;
+                    }
+                }
+                _ => f.for_each_arg(i, |v| {
+                    if let Some((s, _)) = der.get(f.resolve(v)) {
+                        slots[s as usize].bad = true;
+                    }
+                }),
             }
         }
     }
+    slots
+}
+
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    if f.slots.is_empty() {
+        return false;
+    }
+    let ana = crate::util::analyses_dom(f);
+    let dt = ana.dt();
+    let slots = slot_accesses(f, cx.decls, &dt.rpo);
     let mut changed = false;
     for sl in &slots {
-        if sl.bad || (sl.stores.is_empty() && sl.loads.is_empty()) {
+        if sl.bad {
             continue;
         }
-        for &(l, lo, ls) in &sl.loads {
-            // Bytes that nothing ever writes are uninitialized: any value
-            // will do (the padding of a value copied word by word).
-            if !sl.stores.iter().any(|&(_, so, ss)| so < lo + ls && lo < so + ss) {
-                let ty = f.value_type(f.first_result(l));
-                let (lb, lk) = pos[l.index()];
-                if !lb.is_valid() {
-                    continue;
+        for load in &sl.loads {
+            let mut writers = sl.stores.iter().filter(|s| s.offset < load.offset + load.size && load.offset < s.offset + s.size);
+            let ty = f.value_type(load.value);
+            let replacement = match writers.next() {
+                Some(store) => {
+                    if store.offset > load.offset || load.offset + load.size > store.offset + store.size || writers.next().is_some() {
+                        continue;
+                    }
+                    let Some((_, bits)) = const_of(f, store.value) else { continue };
+                    let dominates = if store.block == load.block { store.pos < load.pos } else { dt.dominates(store.block, load.block) };
+                    if !dominates {
+                        continue;
+                    }
+                    let shift = (load.offset - store.offset) * 8;
+                    let v = (bits >> shift) & (u128::MAX >> (128 - load.size * 8));
+                    const_data(ty, v)
                 }
-                let (ci, cv) = if ty == Type::V128 { make_vconst(f, 0) } else if let Some(c) = make_const(f, ty, 0) { c } else { continue };
-                let old = f.first_result(l);
-                f.blocks[lb.index()].insts[lk] = ci;
-                f.replace_uses(old, cv);
-                changed = true;
-                continue;
-            }
-            let mut writer = None;
-            let mut n = 0;
-            for &(s, so, ss) in &sl.stores {
-                if so < lo + ls && lo < so + ss {
-                    n += 1;
-                    writer = Some((s, so, ss));
-                }
-            }
-            let (1, Some((s, so, ss))) = (n, writer) else { continue };
-            if so > lo || lo + ls > so + ss {
-                continue;
-            }
-            let InstData::Store { value, .. } = *f.inst(s) else { continue };
-            let Some((_, bits)) = const_of(f, value) else { continue };
-            let ((sb, sk), (lb, lk)) = (pos[s.index()], pos[l.index()]);
-            if !sb.is_valid() || !lb.is_valid() {
-                continue;
-            }
-            if !(if sb == lb { sk < lk } else { dt.dominates(sb, lb) }) {
-                continue;
-            }
-            let ty = f.value_type(f.first_result(l));
-            let shift = (lo - so) * 8;
-            let v = (bits >> shift) & (u128::MAX >> (128 - ls * 8));
-            let Some((ci, cv)) = make_const(f, ty, v) else { continue };
-            let old = f.first_result(l);
-            let insts = &mut f.blocks[lb.index()].insts;
-            insts[lk] = ci;
-            f.replace_uses(old, cv);
+                // Unwritten bytes, including padding, can be replaced with zero.
+                None if ty == Type::V128 => Some(vconst_data(0)),
+                None => const_data(ty, 0),
+            };
+            let Some(data) = replacement else { continue };
+            let (ci, cv) = make1(f, data, ty);
+            f.blocks[load.block.index()].insts[load.pos] = ci;
+            f.replace_uses(load.value, cv);
             changed = true;
         }
     }
@@ -168,7 +159,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 /// Derived addresses, `value -> (slot, offset if constant)`, as a dense
-/// index into the few entries there are (every operand is looked up).
+/// index for operand lookups with offsets stored only for derived values.
 struct Derived {
     index: Vec<u32>,
     data: Vec<(u32, Option<i64>)>,
@@ -182,13 +173,8 @@ impl Derived {
     }
 
     fn insert(&mut self, v: Value, d: (u32, Option<i64>)) {
-        let k = self.index[v.index()];
-        if k == u32::MAX {
-            self.index[v.index()] = self.data.len() as u32;
-            self.data.push(d);
-        } else {
-            self.data[k as usize] = d;
-        }
+        self.index[v.index()] = self.data.len() as u32;
+        self.data.push(d);
     }
 }
 
@@ -260,12 +246,11 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 _ => {}
             }
-            let mut uses: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
-            f.for_each_arg(i, |v| uses.push(f.resolve(v)));
-            for (n, &v) in uses.iter().enumerate() {
+            f.for_each_arg(i, |arg| {
+                let v = f.resolve(arg);
                 let s = der[v.index()];
                 if s == u32::MAX {
-                    continue;
+                    return;
                 }
                 let ok = match d {
                     InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE) => {
@@ -275,9 +260,9 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
                     InstData::MemOp { kind: MemOpKind::Copy, args } => {
                         let [dst, src, len] = args.map(|a| f.resolve(a));
                         if dst == v {
-                            // The whole slot, from defined read-only data.
-                            let whole = n == 0
-                                && matches!(f.value_inst_data(v), Some(InstData::StackAddr { offset: 0, .. }))
+                            // A qualifying copy has three distinct operands: a stack
+                            // address, a data symbol and an integer constant.
+                            let whole = matches!(f.value_inst_data(v), Some(InstData::StackAddr { offset: 0, .. }))
                                 && iconst_of(f, len).is_some_and(|(_, k)| k == f.slots[s as usize].size as u128);
                             let from = match f.value_inst_data(src) {
                                 Some(&InstData::SymbolAddr { sym: Symbol::Data(g), offset }) if offset >= 0 => cx.decls.datas.get(g.index()).and_then(|dd| {
@@ -307,7 +292,7 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
                 if !ok {
                     state[s as usize] = Filled::Bad;
                 }
-            }
+            });
         }
     }
     for &(i, s) in &addrs {
@@ -342,4 +327,65 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_unique_dominating_store_can_supply_written_bytes() {
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f() -> i64 export {
+  ss0 = slot 16 align 8
+block0:
+  v0 = stack_addr ss0
+  v1 = iconst.i64 7
+  store v1, v0
+  jump block1
+block1:
+  v2 = load.i8 v0
+  v3 = load.i8 v0+4
+  v4 = load.i8 v0+8
+  v5 = iconst.i8 9
+  store v5, v0+4
+  store v5, v0+8
+  v6 = iadd v2, v3
+  v7 = iadd v6, v4
+  v8 = uext.i64 v7
+  return v8
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(run(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+        let remaining: Vec<_> = f.layout_insts().filter_map(|(_, i)| match f.inst(i) {
+            InstData::Load { offset, .. } => Some(*offset),
+            _ => None,
+        }).collect();
+        // Offset 4 has two writers. At offset 8 the store follows the load.
+        assert_eq!(remaining, [4, 8]);
+        assert!(!run(f, &cx));
+    }
+
+    #[test]
+    fn storing_a_slot_address_into_itself_escapes_the_slot() {
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f() -> i64 export {
+  ss0 = slot 16 align 8
+block0:
+  v0 = stack_addr ss0
+  v1 = iconst.i64 42
+  store v1, v0
+  store v0, v0+8
+  v2 = load.i64 v0
+  return v2
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+        assert!(!run(f, &cx));
+    }
 }
