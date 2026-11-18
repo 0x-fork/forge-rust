@@ -360,16 +360,34 @@ pub(crate) static PIPELINE_INSTS: AtomicU64 = AtomicU64::new(0);
 
 /// Runs one named pass with the debugging hooks (verify / print / timing).
 pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
-    if options().disabled.iter().any(|d| d == name) {
+    let opts = options();
+    if opts.disabled.iter().any(|d| d == name) {
         return false;
     }
-    let idx = PASSES.iter().position(|p| p.name == name).unwrap_or_else(|| panic!("unknown pass {name}"));
-    run_pass_at(idx, func, cx)
+    run_pass_at(pass_index(name), func, cx, opts)
+}
+
+fn pass_index(name: &str) -> usize {
+    PASSES.iter().position(|p| p.name == name).unwrap_or_else(|| panic!("unknown pass {name}"))
+}
+
+/// Resolve the built-in plans once per process, rather than looking up each
+/// pass name for every function.
+pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [usize]) {
+    type Plans = [(Vec<usize>, Vec<usize>); 4];
+    static PLANS: OnceLock<Plans> = OnceLock::new();
+    let plans = PLANS.get_or_init(|| {
+        [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3].map(|level| {
+            let indices = |names: &[&str]| names.iter().map(|name| pass_index(name)).collect();
+            (indices(pipeline_early(level)), indices(pipeline_late(level)))
+        })
+    });
+    let (early, late) = &plans[level as usize];
+    (early, late)
 }
 
 /// [`run_pass`] of `PASSES[idx]`, known to be enabled.
-fn run_pass_at(idx: usize, func: &mut Function, cx: &PassCtx) -> bool {
-    let opts = options();
+fn run_pass_at(idx: usize, func: &mut Function, cx: &PassCtx, opts: &Options) -> bool {
     let name = PASSES[idx].name;
     let t0 = opts.time.then(Instant::now);
     let mut changed = (PASSES[idx].run)(func, cx);
@@ -409,13 +427,18 @@ fn run_pass_at(idx: usize, func: &mut Function, cx: &PassCtx) -> bool {
 /// without changing anything and no pass changed the function since
 /// (passes are deterministic, so this is exactly equivalent).
 pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
-    if options().time {
+    run_pass_indices(names.iter().map(|name| pass_index(name)), func, cx);
+}
+
+pub(crate) fn run_pass_indices(indices: impl IntoIterator<Item = usize>, func: &mut Function, cx: &PassCtx) {
+    let opts = options();
+    if opts.time {
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
     let mut epoch = 0u32;
     let mut clean_at = [u32::MAX; 40];
-    let disabled = &options().disabled;
-    let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(options().vectorize);
+    let disabled = &opts.disabled;
+    let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
     // Alias facts are shared between steps of this pipeline only.
     struct Sharing;
     impl Drop for Sharing {
@@ -424,21 +447,21 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
         }
     }
     let _sharing = Sharing;
-    for n in names {
-        if !vectorize && VECTORIZERS.contains(n) {
+    for idx in indices {
+        let name = PASSES[idx].name;
+        if !vectorize && VECTORIZERS.contains(&name) {
             continue;
         }
-        let Some(idx) = PASSES.iter().position(|p| p.name == *n) else { panic!("unknown pass {n}") };
         if clean_at[idx] == epoch {
             continue;
         }
-        if !disabled.is_empty() && disabled.iter().any(|d| d == n) {
+        if !disabled.is_empty() && disabled.iter().any(|d| d == name) {
             clean_at[idx] = epoch;
             continue;
         }
-        alias::share(alias::SHARING.contains(n));
+        alias::share(alias::SHARING.contains(&name));
         let made = (func.values.len(), func.insts.len());
-        if run_pass_at(idx, func, cx) {
+        if run_pass_at(idx, func, cx, opts) {
             epoch += 1;
             alias::share(false);
         } else {
@@ -518,7 +541,8 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
 /// Runs the per-function pipeline on one function.
 pub fn optimize_function(func: &mut Function, decls: &ModuleDecls, level: OptLevel) {
     let cx = PassCtx { decls, level, attrs: None };
-    run_passes(&pipeline(level), func, &cx);
+    let (early, late) = pipeline_indices(level);
+    run_pass_indices(early.iter().chain(late).copied(), func, &cx);
 }
 
 #[cfg(test)]

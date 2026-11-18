@@ -671,7 +671,8 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
             let watch = level >= OptLevel::O2 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
             let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
-            run_passes(crate::pipeline_early(level), &mut body, &cx);
+            let (early, _) = crate::pipeline_indices(level);
+            crate::run_pass_indices(early.iter().copied(), &mut body, &cx);
             if watch {
                 for g in direct_callees(&body) {
                     if g != fid && info.addr_taken.contains(g.index()) && !before.contains(&g) && !late.contains(&g) {
@@ -851,7 +852,7 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
     // which settles the recursive families.
-    let late = crate::pipeline_late(level);
+    let (_, late) = crate::pipeline_indices(level);
     let decls = &m.decls;
     let t0 = Instant::now();
     let summaries = if no_attrs { summaries } else { crate::fnattr::solve_module(&m.bodies, decls).unwrap_or(summaries) };
@@ -880,9 +881,10 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         if f.opt_cap != 0 {
             let lv = crate::capped(level, f);
-            run_passes(crate::pipeline_late(lv), f, &PassCtx { level: lv, ..cx });
+            let (_, late) = crate::pipeline_indices(lv);
+            crate::run_pass_indices(late.iter().copied(), f, &PassCtx { level: lv, ..cx });
         } else {
-            run_passes(late, f, &cx);
+            crate::run_pass_indices(late.iter().copied(), f, &cx);
         }
     };
     if threads <= 1 || total < 20_000 {
