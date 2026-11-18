@@ -393,6 +393,31 @@ fn tree_hash(dir: &Path) -> String {
     h.hex()
 }
 
+fn build_script_directives(text: &str) -> String {
+    let mut directives = String::new();
+    let mut rerun = Vec::new();
+    for line in text.lines() {
+        let Some(directive) = line.trim_ascii_start().strip_prefix("cargo:") else { continue };
+        let instruction = directive.strip_prefix(':').unwrap_or(directive);
+        if instruction.starts_with("rerun-if-changed=") || instruction.starts_with("rerun-if-env-changed=") {
+            rerun.push(line);
+        } else {
+            // Linker arguments and other directives can depend on their order.
+            directives.push_str(line);
+            directives.push('\n');
+        }
+    }
+    // Cargo watches a set of inputs. Parallel build helpers can report the
+    // same watches in different orders, interleaved with diagnostic text.
+    rerun.sort_unstable();
+    rerun.dedup();
+    for line in rerun {
+        directives.push_str(line);
+        directives.push('\n');
+    }
+    directives
+}
+
 /// Existing files named in a flag's value (`link-arg=-Wl,-T,script.ld`,
 /// `profile-use=/x/merged.profdata`, ...).
 fn mentioned_files(value: &str) -> Vec<PathBuf> {
@@ -526,12 +551,13 @@ pub fn level1_key(
         if k == "OUT_DIR" {
             // What the build script generated, and what it told cargo
             // (`cargo:rustc-env=...` reaches rustc as an environment
-            // variable that only this output identifies).
+            // variable that only this output identifies). If rustc consumes
+            // a transcript as a source file, dep-info tracks its raw bytes.
             h.field(tree_hash(Path::new(v)));
             let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
             for output in ["run/stdout", "output"] {
                 let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
-                h.field(paths.norm(&text));
+                h.field(paths.norm(&build_script_directives(&text)));
             }
         } else {
             h.field(paths.norm(v));
@@ -1331,6 +1357,30 @@ mod tests {
             let forge = inv.uses_forge(&self.ctx);
             level1_key(&self.ctx, &inv, "/reg/foo-1.2.3", &self.paths, &self.env, &[], forge).0
         }
+    }
+
+    #[test]
+    fn build_script_key_ignores_log_order_but_tracks_link_order_and_generated_files() {
+        let mut f = Fixture::new("build-script-directives");
+        let unit = f.dir.join("proj/target/release/build/foo");
+        let output = unit.join("out");
+        let run = unit.join("run");
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        f.env.insert("OUT_DIR".into(), output.to_str().unwrap().into());
+        let stdout = run.join("stdout");
+        let script = "first diagnostic\ncargo:rerun-if-env-changed=CC\ncargo::rustc-link-lib=alpha\ncargo:rerun-if-changed=src/a.c\ncargo:rustc-link-lib=beta\n";
+        fs::write(&stdout, script).unwrap();
+        let key = f.key_of(&f.cmdline());
+        let reordered = "cargo:rerun-if-changed=src/a.c\nsecond diagnostic\ncargo::rustc-link-lib=alpha\ncargo:rerun-if-env-changed=CC\ncargo:rerun-if-env-changed=CC\ncargo:rustc-link-lib=beta\n";
+        fs::write(&stdout, reordered).unwrap();
+        assert_eq!(key, f.key_of(&f.cmdline()));
+        fs::write(&stdout, script.replace("=alpha", "=beta").replace("cargo:rustc-link-lib=beta", "cargo:rustc-link-lib=alpha")).unwrap();
+        assert_ne!(key, f.key_of(&f.cmdline()));
+        fs::write(&stdout, script).unwrap();
+        fs::write(output.join("generated.rs"), "const ANSWER: u32 = 42;").unwrap();
+        assert_ne!(key, f.key_of(&f.cmdline()));
+        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[test]
