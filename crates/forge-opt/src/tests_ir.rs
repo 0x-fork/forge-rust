@@ -10808,6 +10808,13 @@ block3:
         check_runs(&src, &m, &runs);
         assert_eq!(!text(&m, "f").contains("select"), fold);
     }
+    let exhaustive = format!("unreachable_traps\n{}", src.replace("return v5", "trap 1")
+        .replace("CASES", "0: block2, 1: block3, 2: block3, 3: block3"));
+    let m = passes(&exhaustive, &["switch_branches", "dce"]);
+    assert_not(&text(&m, "f"), "select");
+    let runs = (0..256).map(|k| ("f", vec![Val::new(forge_ir::Type::I8, k)])).collect::<Vec<_>>();
+    check_runs(&exhaustive, &m, &runs);
+
 }
 
 #[test]

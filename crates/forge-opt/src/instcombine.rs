@@ -402,7 +402,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
                     // (e.g. `Option<&T>` = select(done, null, nonnull(p))).
                     let truth = |c: &Cx, v: Value, on_true: bool| match c.ic(v) {
                         Some(k) => Some(k != 0),
-                        None => (known_nonzero(c.f, c.decls, v) || compare_at(c, sc, v, 0) == Some(!on_true)).then_some(true),
+                        None => (known_nonzero(c.f, c.decls, v) || compare_at(c.f, sc, v, 0) == Some(!on_true)).then_some(true),
                     };
                     match (truth(c, x, true), truth(c, y, false)) {
                         (Some(p), Some(q)) if p != q => {
@@ -647,6 +647,35 @@ fn fold_const_load(c: &mut Cx, ty: Type, addr: Value, offset: i32) -> Option<Val
     c.konst(ty, u128::from_le_bytes(buf))
 }
 
+/// A switch can consume the guard or the unguarded value directly when
+/// the constant arm and every live case agree on the default destination.
+pub(crate) fn guarded_switch(f: &Function, arg: Value, table: SwitchRef) -> Option<InstData> {
+    if let Some(InstData::Select { cond, args: arms }) = f.value_inst_data(arg).copied() {
+        for (v, other, on_true) in [(arms[0], arms[1], true), (arms[1], arms[0], false)] {
+            let Some((_, other)) = iconst_of(f, other) else { continue };
+            let t = &f.switches[table.index()];
+            // If only the constant arm can hit the single case, the
+            // range check itself selects the destination.
+            if let [(key, dest)] = t.cases.as_slice()
+                && u128::from(*key) == other
+                && compare_at(f, cond, v, other) == Some(!on_true)
+            {
+                let (then_dest, else_dest) = if on_true { (t.default, *dest) } else { (*dest, t.default) };
+                return Some(InstData::Brif { cond, then_dest, else_dest });
+            }
+            // Outside the range the select gives the default. Switching
+            // directly on v also gives the default there if every case
+            // value implies the guard of the variable arm.
+            if t.cases.len() <= 16
+                && t.cases.iter().all(|&(k, _)| u128::from(k) != other && compare_at(f, cond, v, u128::from(k)) == Some(on_true))
+            {
+                return Some(InstData::Switch { arg: v, table });
+            }
+        }
+    }
+    None
+}
+
 fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
     let dest_for = |c: &Cx, k: u128| -> BlockCall {
         let t = &c.f.switches[table.index()];
@@ -658,28 +687,8 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
         let (t, e) = (dest_for(c, kx), dest_for(c, ky));
         return Act::Rewrite(InstData::Brif { cond, then_dest: t, else_dest: e });
     }
-    if let Some(InstData::Select { cond, args: arms }) = c.def(arg) {
-        for (v, other, on_true) in [(arms[0], arms[1], true), (arms[1], arms[0], false)] {
-            let Some(other) = c.ic(other) else { continue };
-            let t = &c.f.switches[table.index()];
-            // If only the constant arm can hit the single case, the
-            // range check itself selects the destination.
-            if let [(key, dest)] = t.cases.as_slice()
-                && u128::from(*key) == other
-                && compare_at(c, cond, v, other) == Some(!on_true)
-            {
-                let (then_dest, else_dest) = if on_true { (t.default, *dest) } else { (*dest, t.default) };
-                return Act::Rewrite(InstData::Brif { cond, then_dest, else_dest });
-            }
-            // Outside the range the select gives the default. Switching
-            // directly on v also gives the default there if every case
-            // value implies the guard of the variable arm.
-            if t.cases.len() <= 16
-                && t.cases.iter().all(|&(k, _)| u128::from(k) != other && compare_at(c, cond, v, u128::from(k)) == Some(on_true))
-            {
-                return Act::Rewrite(InstData::Switch { arg: v, table });
-            }
-        }
+    if let Some(term) = guarded_switch(c.f, arg, table) {
+        return Act::Rewrite(term);
     }
     if umax_of(c.f, arg, 0) <= 1 {
         let (t, e) = (dest_for(c, 1), dest_for(c, 0));
@@ -1938,20 +1947,20 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
 /// of the same integer, the substitution holds modulo that integer's width.
 /// In a decoded niche tag, e.g. `(x-9 <= 2) ? x-8 : 0`, substituting 8
 /// proves that the true arm cannot be zero.
-fn compare_at(c: &Cx, cmp: Value, v: Value, k: u128) -> Option<bool> {
-    let InstData::Icmp { cc, args: [x, y] } = c.def(cmp)? else { return None };
-    let (x, cc, bound) = match c.ic(y) {
-        Some(k) => (x, cc, k),
-        None => (y, cc.swap(), c.ic(x)?),
+fn compare_at(f: &Function, cmp: Value, v: Value, k: u128) -> Option<bool> {
+    let InstData::Icmp { cc, args: [x, y] } = *f.value_inst_data(cmp)? else { return None };
+    let (x, cc, bound) = match iconst_of(f, y) {
+        Some((_, k)) => (x, cc, k),
+        None => (y, cc.swap(), iconst_of(f, x)?.1),
     };
-    let split = |v| match c.def(v) {
-        Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) => c.ic(q).map_or((v, 0), |off| (p, off)),
+    let split = |v| match f.value_inst_data(v).copied() {
+        Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) => iconst_of(f, q).map_or((v, 0), |(_, off)| (p, off)),
         _ => (v, 0),
     };
     let (xb, xo) = split(x);
     let (vb, vo) = if xb == v { (v, 0) } else { split(v) };
     if vb != xb { return None; }
-    let ty = c.ty(x);
+    let ty = f.value_type(x);
     Some(fold::icmp(cc, ty, mask(ty, k.wrapping_sub(vo).wrapping_add(xo)), bound))
 }
 
@@ -1968,7 +1977,7 @@ fn band_of_compares(c: &mut Cx, a: Value, b: Value) -> Option<Act> {
             continue;
         }
         let cmp = if keep == a { b } else { a };
-        if let Some(matches) = compare_at(c, cmp, x1, k1) {
+        if let Some(matches) = compare_at(c.f, cmp, x1, k1) {
             return Some(if matches {
                 Act::Replace(keep)
             } else {
