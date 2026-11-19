@@ -1084,6 +1084,14 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
             }
         }
     }
+    // `FORGE_NO_COLD_CHAINS=1`: cold runs keep to `MAX_DIST` too.
+    static NO_COLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cold_far = !*NO_COLD.get_or_init(|| std::env::var_os("FORGE_NO_COLD_CHAINS").is_some());
+    let block_cold = &ec.block_cold;
+    let is_cold = |at: u32| {
+        let b = block_cold.partition_point(|x| x.0 <= at);
+        b > 0 && block_cold[b - 1].1
+    };
     // Chains: `succ[k]` is the run placed after run `k`; `parent` (union
     // find) keeps them free of cycles.
     let mut parent: Vec<u32> = (0..nr as u32).collect();
@@ -1110,7 +1118,8 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         if ti == 0 || state[ti] & START == 0 || state[ti] & (FIXED | MOVED) != 0 {
             continue;
         }
-        if (t as i64 - f.at as i64).abs() > MAX_DIST {
+        // (Cold code to cold code: any distance.)
+        if (t as i64 - f.at as i64).abs() > MAX_DIST && !(cold_far && is_cold(f.at) && is_cold(t as u32)) {
             continue;
         }
         let (k, r) = (run_of(&starts, a), run_of(&starts, ti));
@@ -1460,6 +1469,9 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
         ec.dead_ends.retain(|&d| merges.get(merges.partition_point(|m| m.1 < d)).is_none_or(|m| m.0 >= d));
         for d in ec.dead_ends.iter_mut() {
             *d = shift(*d);
+        }
+        for b in ec.block_cold.iter_mut() {
+            b.0 = shift(b.0);
         }
         let mut to = 0;
         for (i, &word_state) in state.iter().enumerate() {
