@@ -85,6 +85,9 @@ pub struct EmitCtx {
     dce_uses: Vec<u32>,
     /// vreg -> index of its constant-materializing definition (or NONE).
     remat_def: Vec<u32>,
+    /// vreg -> it is an integer constant read only as a block argument of
+    /// the block that defines it (see `const_arg_forward`).
+    arg_only: Vec<bool>,
     scratch_u32: Vec<u32>,
     scratch_bool: Vec<bool>,
     live_blocks: Vec<usize>,
@@ -128,6 +131,7 @@ struct Emitter<'a> {
     lines: &'a mut Vec<(u32, u32)>,
     win_epilogues: &'a mut Vec<u32>,
     remat_def: &'a [u32],
+    arg_only: &'a [bool],
     /// Copy tracking inside a block: `copies[r]` is the register whose value
     /// `r` currently duplicates (NO_COPY if unknown).
     copies: [u8; 64],
@@ -154,6 +158,8 @@ struct Emitter<'a> {
     bound: Vec<u32>,
     /// `FORGE_NO_BUMPED_ACCESS=1`: keep `add rn, rn, #k; ldur rt, [rn, #-k]`.
     no_bumped: bool,
+    /// `FORGE_NO_CONST_FORWARD=1`: keep `mov x9, #c; mov x21, x9; b`.
+    no_const_forward: bool,
     /// The last compare emitted in this block, while its flags hold.
     last_cmp: Option<MInst>,
     /// Offset of the call instruction emitted last.
@@ -289,6 +295,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             lines: &mut ec.lines,
             win_epilogues: &mut ec.win_epilogues,
             remat_def: &ec.remat_def,
+            arg_only: &ec.arg_only,
             copies: [NO_COPY; 64],
             removed_moves: 0,
             code: &mut ec.code,
@@ -307,6 +314,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             no_bumped: {
                 static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *OFF.get_or_init(|| std::env::var_os("FORGE_NO_BUMPED_ACCESS").is_some())
+            },
+            no_const_forward: {
+                static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *OFF.get_or_init(|| std::env::var_os("FORGE_NO_CONST_FORWARD").is_some())
             },
             last_cmp: None,
             last_call: NONE,
@@ -1295,14 +1306,18 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     ra.remat.resize(nv, false);
     ec.remat_def.clear();
     ec.remat_def.resize(nv, NONE);
+    ec.arg_only.clear();
+    ec.arg_only.resize(nv, false);
     for (i, mi) in lc.insts.iter().enumerate() {
         if let MInst::LoadConst { rd, .. } | MInst::FpuLoadConst { rd, .. } | MInst::VecLoadConst { rd, .. } | MInst::StackAddr { rd, .. } = *mi
             && let Some(v) = rd.as_vreg()
         {
             ra.remat[v.index()] = true;
             ec.remat_def[v.index()] = i as u32;
+            ec.arg_only[v.index()] = matches!(mi, MInst::LoadConst { .. });
         }
     }
+    let arg_only = &mut ec.arg_only;
     ec.id_to_index.clear();
     ec.id_to_index.resize(lc.num_mblock_ids as usize, NONE);
     for (li, mb) in lc.mblocks.iter().enumerate() {
@@ -1318,7 +1333,14 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
         for i in mb.start..mb.end {
             let op_start = ra.operands.len() as u32;
             let mi = &mut lc.insts[i as usize];
-            mi.visit_operands(&infos, &mut |r, k| ra.operands.push(Operand::new(*r, k)));
+            mi.visit_operands(&infos, &mut |r, k| {
+                if k == forge_codegen::OperandKind::Use
+                    && let Some(v) = r.as_vreg()
+                {
+                    arg_only[v.index()] = false;
+                }
+                ra.operands.push(Operand::new(*r, k))
+            });
             let flags = if mi.is_move() {
                 INST_IS_MOVE_FLAG
             } else if mi.wants_reuse() {
@@ -1348,6 +1370,10 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
             ra.add_succ(li);
         }
         for &a in &lc.args_pool[mb.args.0 as usize..mb.args.1 as usize] {
+            let d = ec.remat_def[a.index()];
+            if !(mb.start..mb.end).contains(&d) {
+                arg_only[a.index()] = false;
+            }
             ra.add_arg(a);
         }
     }
@@ -1715,6 +1741,10 @@ fn emit_body(
         // An increment held back for the access that absorbs it (see
         // `bumped_access_at`): its position, the access's, the word.
         let mut bumped: Option<(u32, u32, u32)> = None;
+        // Constants materialized straight into the registers of the block
+        // parameters they are passed to (see `const_arg_forward`): the
+        // register the allocator gave them, their vreg.
+        let mut fwd: smallvec::SmallVec<[(PReg, u32); 4]> = smallvec::SmallVec::new();
         for i in mb.start..mb.end {
             em.at = i;
             while ek < edits.len() && edits[ek].gap < i {
@@ -1726,6 +1756,17 @@ fn emit_body(
                 em.last_cmp = None;
                 let e = edits[ek];
                 let vec = e.class == RegClass::Vector;
+                if i + 1 == mb.end
+                    && let Loc::Reg(a) = e.from
+                    && let Some(&(_, v)) = fwd.iter().find(|x| x.0 == a)
+                {
+                    if let Loc::Reg(b) = e.to {
+                        em.cp_def(b);
+                    }
+                    em.remat(v, e.to)?;
+                    ek += 1;
+                    continue;
+                }
                 // Two reloads from, or two stores to, neighbouring spill
                 // slots: one ldp / stp.
                 if ek + 1 < gap_end
@@ -1775,6 +1816,13 @@ fn emit_body(
             if let MInst::LoadConst { rd, .. } = mi
                 && const_is_dead(lc, edits, i, mb.end, rd.to_preg(), em.infos)
             {
+                continue;
+            }
+            if let MInst::LoadConst { rd, value, .. } = mi
+                && !em.no_const_forward
+                && let Some(v) = const_arg_forward(lc, em.remat_def, em.arg_only, edits, i, mb, rd.to_preg(), value, em.infos)
+            {
+                fwd.push((rd.to_preg(), v));
                 continue;
             }
             // `ldr/str rt, [rn]; ...; add rn, rn, #k`: post-index access,
@@ -1897,6 +1945,71 @@ fn const_is_dead(lc: &LowerCtx, edits: &[forge_codegen::Edit], i: u32, end: u32,
         }
     }
     false
+}
+
+/// The constant defined into `r` by instruction `i` of block `mb` is only
+/// read by the allocator's moves before the block's final jump (it is
+/// passed to block parameters and nothing else): the vreg of the constant.
+/// Those moves then materialize the constant in their destinations and
+/// the definition is dropped: `mov x9, #0; mov x21, x9; b` is
+/// `mov x21, #0; b`.
+#[allow(clippy::too_many_arguments)]
+fn const_arg_forward(
+    lc: &LowerCtx,
+    remat_def: &[u32],
+    arg_only: &[bool],
+    edits: &[forge_codegen::Edit],
+    i: u32,
+    mb: &crate::lower::MBlock,
+    r: PReg,
+    value: u64,
+    infos: &[CallInfo],
+) -> Option<u32> {
+    const WINDOW: u32 = 16;
+    let last = mb.end - 1;
+    if i >= last || last - i > WINDOW || !matches!(lc.insts[last as usize], MInst::Jump { .. }) {
+        return None;
+    }
+    let (mut v, mut n) = (NONE, 0);
+    for &a in &lc.args_pool[mb.args.0 as usize..mb.args.1 as usize] {
+        if remat_def[a.index()] == i {
+            v = a.0;
+            n += 1;
+        }
+    }
+    // (Several destinations: only when one instruction loads the constant.)
+    if n == 0 || !arg_only[v as usize] || (n > 1 && value > 0xffff) {
+        return None;
+    }
+    // Nothing between the definition and the jump touches the register.
+    for j in i + 1..last {
+        let mut mi = lc.insts[j as usize];
+        if mi.clobbers(infos).is_some() {
+            return None;
+        }
+        let mut hit = false;
+        mi.visit_operands(infos, &mut |x, _| hit |= x.to_preg() == r);
+        if hit {
+            return None;
+        }
+    }
+    // Its only readers are the moves at the jump, one per argument, each
+    // into a register.
+    let mut k = edits.partition_point(|e| e.gap <= i);
+    let mut reads = 0;
+    while k < edits.len() && edits[k].gap <= last {
+        let e = edits[k];
+        if e.from == Loc::Reg(r) {
+            if e.gap != last || e.class != RegClass::Int || !matches!(e.to, Loc::Reg(_) | Loc::Scratch) {
+                return None;
+            }
+            reads += 1;
+        } else if e.to == Loc::Reg(r) && reads < n {
+            return None;
+        }
+        k += 1;
+    }
+    (reads == n).then_some(v)
 }
 
 /// Window searched after a load/store for the increment of its base.
