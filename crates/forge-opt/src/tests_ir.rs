@@ -10609,3 +10609,38 @@ block3:
         check_runs(source, &m, &runs);
     }
 }
+
+#[test]
+fn record_shift_indices_wrap_when_decomposing_a_stack_address() {
+    // The index crosses i64::MAX when its stack offset is included.
+    // Subtract the scaled index from the base so the move stays in the slot.
+    let src = r#"
+func @shift(i64) -> i64 export {
+  ss0 = slot 64 align 16
+block0(count: i64):
+  buf = stack_addr ss0
+  addr = stack_addr ss0+8
+  max = iconst.i64 9223372036854775807
+  index = iadd addr, max
+  one = iconst.i64 1
+  next = iadd index, one
+  bits = iconst.i64 4
+  from = ishl index, bits
+  to = ishl next, bits
+  base = isub buf, from
+  source = iadd base, from
+  dest = iadd base, to
+  len = ishl count, bits
+  value = iconst.i64 37
+  zero = iconst.i64 0
+  store value, buf
+  store zero, buf+8
+  store zero, buf+16
+  memmove dest, source, len
+  probe = load.i64 buf+16
+  return probe
+}"#;
+    let m = passes(src, &["small_copy"]);
+    assert_has(&text(&m, "shift"), "switch");
+    check_runs(src, &m, &[("shift", vec![Val::u64(0)]), ("shift", vec![Val::u64(1)])]);
+}
