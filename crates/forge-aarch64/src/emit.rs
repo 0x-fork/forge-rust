@@ -495,6 +495,40 @@ fn position_independent(w: u32) -> bool {
         || w >> 16 == 0) // udf
 }
 
+/// `merge_jump_tails`: the words that are not comparable (state 3).
+fn init_word_state(ec: &EmitCtx, state: &mut Vec<u8>) {
+    state.clear();
+    state.resize(ec.code.len() / 4, 0);
+    for f in ec.fixups.iter() {
+        state[f.at as usize / 4] = 3;
+    }
+    for r in ec.relocs.iter() {
+        state[r.offset as usize / 4] = 3;
+    }
+    // An asynchronous stack walk can observe every instruction in
+    // a Windows epilogue. Keep its restore sequence contiguous.
+    for &start in &ec.win_epilogues {
+        let first = start as usize / 4;
+        state[first..first + ec.win_epilogue_words].fill(3);
+    }
+    for &(at, _) in ec.pool_fix.iter() {
+        state[at as usize / 4] = 3;
+    }
+    for &(at, _, _) in ec.call_sites.iter() {
+        if at != NONE {
+            state[at as usize / 4] = 3;
+        }
+    }
+}
+
+/// Shortest tail two jumps to one target share for one of them to become
+/// a jump into the other's (`FORGE_SIBLING_TAIL=<n>`, tuning; 0: never).
+/// The path of the removed copy takes one more jump.
+fn sibling_tail_min() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_SIBLING_TAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
+}
+
 /// Cross-jumping on the emitted code, for what the optimizer's tail
 /// merging cannot see (instructions that are the same only once registers
 /// are assigned, the allocator's moves, single instructions):
@@ -533,28 +567,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         }
         if !ready {
             ready = true;
-            state.clear();
-            state.resize(ec.code.len() / 4, 0);
-            for f in ec.fixups.iter() {
-                state[f.at as usize / 4] = 3;
-            }
-            for r in ec.relocs.iter() {
-                state[r.offset as usize / 4] = 3;
-            }
-            // An asynchronous stack walk can observe every instruction in
-            // a Windows epilogue. Keep its restore sequence contiguous.
-            for &start in &ec.win_epilogues {
-                let first = start as usize / 4;
-                state[first..first + ec.win_epilogue_words].fill(3);
-            }
-            for &(at, _) in ec.pool_fix.iter() {
-                state[at as usize / 4] = 3;
-            }
-            for &(at, _, _) in ec.call_sites.iter() {
-                if at != NONE {
-                    state[at as usize / 4] = 3;
-                }
-            }
+            init_word_state(ec, &mut state);
         }
         let mut k = 0;
         while k < MAX_TAIL {
@@ -598,6 +611,88 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             ec.fixups[i].kind = FixKind::B26At;
             ec.fixups[i].label = t - 4 * k;
             merges.push((start, a, a, t));
+        }
+    }
+    // Two jumps to one target after the same instructions (neither tail
+    // falls into the target): the later one jumps into the earlier one's.
+    //         ldr x0, [x19]              2:  ldr x0, [x19]
+    //         mov x1, x20                    mov x1, x20
+    //         add x2, sp, #16                add x2, sp, #16
+    //         b 1f                           b 1f
+    //         ...                            ...
+    //         ldr x0, [x19]                  b 2b
+    //         mov x1, x20
+    //         add x2, sp, #16
+    //         b 1f
+    let min = sibling_tail_min();
+    if min != 0 && ec.fixups.len() >= 2 {
+        // (target, word before the jump, jump, fixup)
+        let mut cand: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (i, fx) in ec.fixups.iter().enumerate() {
+            let a = fx.at;
+            if !matches!(fx.kind, FixKind::B26) || a < 4 * min || word(&ec.code, a) & 0xfc00_0000 != 0x1400_0000 {
+                continue;
+            }
+            let t = ec.label_off[ec.forward[fx.label as usize] as usize];
+            let w = word(&ec.code, a - 4);
+            if t != NONE && t != a && position_independent(w) {
+                cand.push((t, w, a, i as u32));
+            }
+        }
+        cand.sort_unstable();
+        let mut any = false;
+        let mut g = 0;
+        while g < cand.len() {
+            let mut e = g + 1;
+            while e < cand.len() && cand[e].0 == cand[g].0 && cand[e].1 == cand[g].1 {
+                e += 1;
+            }
+            let a0 = cand[g].2;
+            for &(_, _, a, i) in &cand[g + 1..e] {
+                if !ready {
+                    ready = true;
+                    init_word_state(ec, &mut state);
+                }
+                let mut k = 0;
+                while k < MAX_TAIL {
+                    let d = 4 * (k + 1);
+                    if a < d || a0 < d {
+                        break;
+                    }
+                    let (xa, ya) = (a - d, a0 - d);
+                    let w = word(&ec.code, xa);
+                    if w != word(&ec.code, ya) || !position_independent(w) || state[xa as usize / 4] != 0 || !matches!(state[ya as usize / 4], 0 | 2) {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k < min || (ec.label_off.contains(&a) && branched_to(ec, i as usize, a)) {
+                    continue;
+                }
+                let start = a - 4 * k;
+                for j in 1..=k {
+                    state[(a - 4 * j) as usize / 4] = 1;
+                    state[(a0 - 4 * j) as usize / 4] = 2;
+                }
+                let closed = start >= 4 && {
+                    let w = word(&ec.code, start - 4);
+                    w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
+                };
+                if closed && !ec.label_off.contains(&a) {
+                    state[a as usize / 4] = 1;
+                    ec.fixups[i as usize].kind = FixKind::Gone;
+                    merges.push((start, a + 4, a, a0));
+                } else {
+                    ec.fixups[i as usize].kind = FixKind::B26At;
+                    ec.fixups[i as usize].label = a0 - 4 * k;
+                    merges.push((start, a, a, a0));
+                }
+                any = true;
+            }
+            g = e;
+        }
+        if any {
+            merges.sort_unstable();
         }
     }
     let mut removed = remove_code(ec, &merges, &state);
