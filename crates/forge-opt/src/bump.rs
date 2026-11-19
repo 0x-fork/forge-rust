@@ -38,6 +38,8 @@
 //! the loop (`return base + i` where the key is found, `base * 3 + i`
 //! where it is passed), each get their `q` where they are.
 
+pub(crate) mod field;
+
 use forge_ir::*;
 use smallvec::SmallVec;
 
