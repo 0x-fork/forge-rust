@@ -10524,16 +10524,16 @@ block0(x: i8, index: i8):
 
 #[test]
 fn short_record_shifts_preserve_overlapping_bytes() {
-    // Read every word after sliding in each direction. The first two lengths
-    // take the inline paths. Zero, longer and wrapping counts use memmove.
-    let init: String = (0..24).map(|n| format!(
+    // Read every word after sliding in each direction. Counts one through four
+    // share inline copies. Zero, longer and wrapping counts use memmove.
+    let init: String = (0..32).map(|n| format!(
         "  word{n} = iconst.i64 {}\n  store word{n}, base+{}\n", (n + 1) * 0x0102_0304_0506i64, n * 8
     )).collect();
     for (bytes, scale, factor) in [(16u64, "ishl", 4), (24, "imul", 24), (32, "ishl", 5)] {
         for step in [-1, 1, 2] {
             let src = format!("
 func @shift(i64, i64, i64) -> i64 export {{
-  ss0 = slot 192 align 16
+  ss0 = slot 256 align 16
 block0(index: i64, count: i64, read: i64):
   base = stack_addr ss0
 {init}  step = iconst.i64 {step}
@@ -10550,10 +10550,14 @@ block0(index: i64, count: i64, read: i64):
   return word
 }}");
             let m = passes(&src, &["small_copy"]);
-            assert_eq!(text(&m, "shift").contains("switch"), step != 2);
+            let f = m.body(m.decls.func_by_name("shift").unwrap()).unwrap();
+            let cases: Vec<_> = f.switches.iter().flat_map(|t| t.cases.iter().map(|entry| entry.0)).collect();
+            let expected: &[u64] = if step == 2 { &[] } else { &[1, 2, 3, 4] };
+            assert_eq!(cases, expected);
             let mut runs = Vec::new();
-            for count in [0u64, 1, 2, 3, 1u64 << (64 - bytes.trailing_zeros())] {
-                for offset in (0..192).step_by(8) {
+            let wrap = 1u64 << (64 - bytes.trailing_zeros());
+            for count in [0u64, 1, 2, 3, 4, 5, wrap, wrap + 1] {
+                for offset in (0..256).step_by(8) {
                     runs.push(("shift", vec![Val::u64(1), Val::u64(count), Val::u64(offset)]));
                 }
             }

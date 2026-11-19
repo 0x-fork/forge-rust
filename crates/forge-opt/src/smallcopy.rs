@@ -19,7 +19,7 @@
 //! (serde_json deserializing short strings: 6% of the time spent there).
 //!
 //! A shift within an array (inserting or removing a key in a B-tree node)
-//! often moves just one or two records. For records of 16 to 32 bytes in
+//! often moves only a few records. For records of 16 to 32 bytes in
 //! whole 8-byte words, dispatch on the element count and copy those cases
 //! inline. Other scaled lengths and cold blocks keep the library call.
 
@@ -169,13 +169,13 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
     let tail = f.blocks[b.index()].insts.split_off(pos + 1);
     let move_inst = f.blocks[b.index()].insts.pop().unwrap();
     let InstData::MemOp { args: [_, src, len], .. } = *f.inst(move_inst) else { unreachable!() };
-    let [one, two, fallback, cont] = [(); 4].map(|_| f.create_block());
-    f.layout.splice(at..at, [one, two, fallback, cont]);
+    let [one, two, three, four, fallback, cont] = [(); 6].map(|_| f.create_block());
+    f.layout.splice(at..at, [fallback, four, three, two, one, cont]);
     f.emit_order.clear();
     f.blocks[cont.index()].insts = tail;
-    let end = f.block_call(cont, &[]);
-    let jump = |f: &mut Function, b| {
-        let i = f.make_inst(InstData::Jump { dest: end }, &[]);
+    let jump = |f: &mut Function, b, target| {
+        let dest = f.block_call(target, &[]);
+        let i = f.make_inst(InstData::Jump { dest }, &[]);
         f.append_inst(b, i);
     };
     // Derive the other end of the shift from its source. Only the
@@ -189,24 +189,35 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
     f.append_inst(fallback, li);
     f.insts[move_inst.index()] = InstData::MemOp { kind: MemOpKind::Move, args: [dest, src, new_len] };
     f.append_inst(fallback, move_inst);
-    jump(f, fallback);
+    jump(f, fallback, cont);
+    let origin = if delta > 0 {
+        src
+    } else {
+        let (i, end) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, len] }, Type::I64);
+        f.append_inst(b, i);
+        end
+    };
     let mut cases = Vec::new();
-    for (n, fast) in [(1, one), (2, two)] {
+    let mut next = cont;
+    for (n, fast) in [(1, one), (2, two), (3, three), (4, four)] {
         cases.push((n, f.block_call(fast, &[])));
-        // Snapshot the entire source before the first overlapping store.
-        let mut loads = smallvec::SmallVec::<[(Value, i32); 4]>::new();
-        let len = delta.abs() * n as i32;
-        for offset in (0..len).step_by(16) {
-            let ty = if len - offset < 16 { Type::I64 } else { Type::V128 };
-            let (i, value) = make1(f, InstData::Load { ty, flags: MemFlags::default(), addr: src, offset }, ty);
+        // Right shifts start at the last record, left shifts at the first.
+        // Fall through one shared copy per remaining record.
+        let start = if delta > 0 { (n as i32 - 1) * delta } else { n as i32 * delta };
+        let end = start + delta.abs();
+        let mut loads = smallvec::SmallVec::<[(Value, i32); 2]>::new();
+        for offset in (start..end).step_by(16) {
+            let ty = if end - offset < 16 { Type::I64 } else { Type::V128 };
+            let (i, value) = make1(f, InstData::Load { ty, flags: MemFlags::default(), addr: origin, offset }, ty);
             f.append_inst(fast, i);
             loads.push((value, offset));
         }
         for (value, offset) in loads {
-            let i = f.make_inst(InstData::Store { flags: MemFlags::default(), value, addr: src, offset: offset + delta }, &[]);
+            let i = f.make_inst(InstData::Store { flags: MemFlags::default(), value, addr: origin, offset: offset + delta }, &[]);
             f.append_inst(fast, i);
         }
-        jump(f, fast);
+        jump(f, fast, next);
+        next = fast;
     }
     let default = f.block_call(fallback, &[]);
     let table = f.create_switch(SwitchData { cases, default });
