@@ -265,7 +265,9 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let p = ptr.load_scalar(fx);
             let layout = fx.layout_of(generic_args.type_at(0));
             let ty = atomic_ty(fx, layout, source_info);
-            let v = if ty == Type::I128 {
+            let v = if ty == Type::I128 && outlined_atomics(fx) {
+                outlined_update(fx, p, |_, old| old)
+            } else if ty == Type::I128 {
                 let out = wide_slot(fx);
                 wide_atomic_call(fx, "__atomic_load", &[p, out]);
                 fx.bcx.load(Type::I128, MemFlags::NOTRAP, out, 0)
@@ -279,7 +281,9 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let p = ptr.load_scalar(fx);
             let ty = atomic_ty(fx, val.layout(), source_info);
             let v = val.load_scalar(fx);
-            if ty == Type::I128 {
+            if ty == Type::I128 && outlined_atomics(fx) {
+                outlined_update(fx, p, |_, _| v);
+            } else if ty == Type::I128 {
                 let src = wide_slot(fx);
                 fx.bcx.store(MemFlags::NOTRAP, v, src, 0);
                 wide_atomic_call(fx, "__atomic_store", &[p, src]);
@@ -331,7 +335,12 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let ty = atomic_ty(fx, new.layout(), source_info);
             let t = test_old.load_scalar(fx);
             let n = new.load_scalar(fx);
-            let old = if ty == Type::I128 {
+            let old = if ty == Type::I128 && outlined_atomics(fx) {
+                outlined_update(fx, p, |fx, old| {
+                    let matches = fx.bcx.icmp(IntCC::Eq, old, t);
+                    fx.bcx.select(matches, n, old)
+                })
+            } else if ty == Type::I128 {
                 let (exp, new) = (wide_slot(fx), wide_slot(fx));
                 fx.bcx.store(MemFlags::NOTRAP, t, exp, 0);
                 fx.bcx.store(MemFlags::NOTRAP, n, new, 0);
@@ -573,8 +582,44 @@ fn wide_atomic_cas(fx: &mut FunctionCx<'_, '_, '_>, p: Value, expected: Value, n
     fx.lib_call("__atomic_compare_exchange", &tys, &[Type::I32], &[size, p, expected, new, order, order])[0]
 }
 
+/// Rust's AArch64 ELF sysroot provides the outlined CAS, including on
+/// Android where the generic libatomic functions are absent from a normal link.
+fn outlined_atomics(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    use rustc_target::spec::{Arch, Os};
+    let target = &fx.tcx.sess.target;
+    target.arch == Arch::AArch64 && matches!(target.os, Os::Linux | Os::Android)
+}
+
+/// Compute the value from an observation confirmed by a successful CAS.
+/// On pre-LSE machines the builtin can return an LDXP pair on mismatch
+/// without a successful STXP. Retry even loads and failed Rust CAS with
+/// an unchanged pair, so neither can return halves from different stores.
+fn outlined_update<'m, 'f, 'tcx>(
+    fx: &mut FunctionCx<'m, 'f, 'tcx>,
+    p: Value,
+    update: impl FnOnce(&mut FunctionCx<'m, 'f, 'tcx>, Value) -> Value,
+) -> Value {
+    let retry = fx.bcx.create_block();
+    let done = fx.bcx.create_block();
+    let old = fx.bcx.append_block_param(retry, Type::I128);
+    let zero = fx.bcx.iconst(Type::I128, 0);
+    fx.bcx.jump(retry, &[zero]);
+    fx.bcx.switch_to_block(retry);
+    let new = update(fx, old);
+    let observed = fx.lib_call("__aarch64_cas16_acq_rel", &[Type::I128, Type::I128, Type::PTR], &[Type::I128], &[old, new, p])[0];
+    let ok = fx.bcx.icmp(IntCC::Eq, observed, old);
+    fx.bcx.brif(ok, done, &[], retry, &[observed]);
+    fx.bcx.seal_block(retry);
+    fx.bcx.seal_block(done);
+    fx.bcx.switch_to_block(done);
+    old
+}
+
 /// Read-modify-write of a 128-bit value: exchange, or a compare-exchange loop.
 fn wide_atomic_rmw(fx: &mut FunctionCx<'_, '_, '_>, intrinsic: rustc_span::Symbol, p: Value, v: Value) -> Value {
+    if outlined_atomics(fx) {
+        return outlined_update(fx, p, |fx, old| wide_rmw_value(fx, intrinsic, old, v));
+    }
     let (old_slot, new_slot) = (wide_slot(fx), wide_slot(fx));
     if intrinsic == sym::atomic_xchg {
         fx.bcx.store(MemFlags::NOTRAP, v, new_slot, 0);
@@ -586,11 +631,24 @@ fn wide_atomic_rmw(fx: &mut FunctionCx<'_, '_, '_>, intrinsic: rustc_span::Symbo
     fx.bcx.jump(retry, &[]);
     fx.bcx.switch_to_block(retry);
     let old = fx.bcx.load(Type::I128, MemFlags::NOTRAP, old_slot, 0);
+    let new = wide_rmw_value(fx, intrinsic, old, v);
+    fx.bcx.store(MemFlags::NOTRAP, new, new_slot, 0);
+    let ok = wide_atomic_cas(fx, p, old_slot, new_slot);
+    let ok = fx.bcx.icmp_imm(IntCC::Ne, ok, 0);
+    fx.bcx.brif(ok, done, &[], retry, &[]);
+    fx.bcx.seal_block(retry);
+    fx.bcx.seal_block(done);
+    fx.bcx.switch_to_block(done);
+    fx.bcx.load(Type::I128, MemFlags::NOTRAP, old_slot, 0)
+}
+
+fn wide_rmw_value(fx: &mut FunctionCx<'_, '_, '_>, intrinsic: rustc_span::Symbol, old: Value, v: Value) -> Value {
     let pick = |fx: &mut FunctionCx<'_, '_, '_>, cc: IntCC| {
         let c = fx.bcx.icmp(cc, old, v);
         fx.bcx.select(c, old, v)
     };
-    let new = match intrinsic {
+    match intrinsic {
+        sym::atomic_xchg => v,
         sym::atomic_xadd => fx.bcx.binary(BinaryOp::Iadd, old, v),
         sym::atomic_xsub => fx.bcx.binary(BinaryOp::Isub, old, v),
         sym::atomic_and => fx.bcx.binary(BinaryOp::Band, old, v),
@@ -605,15 +663,7 @@ fn wide_atomic_rmw(fx: &mut FunctionCx<'_, '_, '_>, intrinsic: rustc_span::Symbo
         sym::atomic_min => pick(fx, IntCC::Slt),
         sym::atomic_umax => pick(fx, IntCC::Ugt),
         _ => pick(fx, IntCC::Ult),
-    };
-    fx.bcx.store(MemFlags::NOTRAP, new, new_slot, 0);
-    let ok = wide_atomic_cas(fx, p, old_slot, new_slot);
-    let ok = fx.bcx.icmp_imm(IntCC::Ne, ok, 0);
-    fx.bcx.brif(ok, done, &[], retry, &[]);
-    fx.bcx.seal_block(retry);
-    fx.bcx.seal_block(done);
-    fx.bcx.switch_to_block(done);
-    fx.bcx.load(Type::I128, MemFlags::NOTRAP, old_slot, 0)
+    }
 }
 
 /// Float intrinsics; returns `None` if `name` isn't one of them.
