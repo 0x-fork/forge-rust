@@ -478,21 +478,27 @@ pub(crate) fn write(
                 encoding: RelocationEncoding::Generic,
                 size: 64,
             };
-            for (n, (at, k)) in lsda_relocs.into_iter().enumerate() {
-                // One local symbol per table: its own atom for the linker.
-                let sym = obj.add_symbol(Symbol {
-                    name: format!("GCC_except_table{n}").into_bytes(),
-                    value: 0,
-                    size: 0,
-                    kind: SymbolKind::Data,
-                    scope: SymbolScope::Compilation,
-                    weak: false,
-                    section: SymbolSection::Undefined,
-                    flags: SymbolFlags::None,
+            // Call-site and landing-pad offsets are relative to each function.
+            // Equal tables can use one atom even when their functions differ.
+            let mut tables = FxHashMap::default();
+            for (at, k) in lsda_relocs {
+                let table = funcs[k].1.lsda.as_slice();
+                let sym = *tables.entry(table).or_insert_with(|| {
+                    let sym = obj.add_symbol(Symbol {
+                        name: format!("GCC_except_table{k}").into_bytes(),
+                        value: 0,
+                        size: 0,
+                        kind: SymbolKind::Data,
+                        scope: SymbolScope::Compilation,
+                        weak: false,
+                        section: SymbolSection::Undefined,
+                        flags: SymbolFlags::None,
+                    });
+                    // Linker-private: not in the linked symbol table.
+                    obj.symbol_mut(sym).name = format!("lGCC_except_table{k}").into_bytes();
+                    obj.add_symbol_data(sym, et, table, 4);
+                    sym
                 });
-                // Linker-private: not in the linked symbol table.
-                obj.symbol_mut(sym).name = format!("lGCC_except_table{n}").into_bytes();
-                obj.add_symbol_data(sym, et, &funcs[k].1.lsda, 4);
                 obj.add_relocation(cu, Relocation { offset: at, symbol: sym, addend: 0, flags: abs })
                     .map_err(|e| ObjectError(e.to_string()))?;
             }
@@ -616,6 +622,31 @@ block0(v0: i64):
         ];
         let triple = Triple::parse("aarch64-apple-darwin").unwrap();
         write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: fold }).unwrap()
+    }
+
+    #[test]
+    fn distinct_functions_share_identical_exception_tables() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let table = forge_codegen::build_lsda(&mut [forge_codegen::CallSite { start: 0, len: 4, pad: 4, catch: false }], 8);
+        let function = |name, word: u32| {
+            let cf = CompiledFunction {
+                code: [word, 0xd65f03c0].into_iter().flat_map(u32::to_le_bytes).collect(),
+                align: 4,
+                unwind: UnwindInfo::CompactUnwind(0x0400_0000),
+                lsda: table.clone(),
+                ..Default::default()
+            };
+            (m.decls.func_by_name(name).unwrap(), cf)
+        };
+        let funcs = [function("a", 0xd63f0000), function("b", 0xd63f0020)];
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!(obj.section_by_name("__gcc_except_tab").unwrap().data().unwrap(), table);
+        let unwind = obj.section_by_name("__compact_unwind").unwrap();
+        let refs: Vec<_> = unwind.relocations().filter(|(at, _)| at % 32 == 24).map(|(_, r)| (r.target(), r.addend())).collect();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0], refs[1]);
     }
 
     #[test]
