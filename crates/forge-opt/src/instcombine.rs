@@ -400,11 +400,11 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
                 Some(InstData::Select { cond: sc, args: [x, y] }) => {
                     // Truthiness of each arm: constants, or provably nonzero
                     // (e.g. `Option<&T>` = select(done, null, nonnull(p))).
-                    let truth = |c: &Cx, v: Value| match c.ic(v) {
+                    let truth = |c: &Cx, v: Value, on_true: bool| match c.ic(v) {
                         Some(k) => Some(k != 0),
-                        None => known_nonzero(c.f, c.decls, v).then_some(true),
+                        None => (known_nonzero(c.f, c.decls, v) || compare_at(c, sc, v, 0) == Some(!on_true)).then_some(true),
                     };
-                    match (truth(c, x), truth(c, y)) {
+                    match (truth(c, x, true), truth(c, y, false)) {
                         (Some(p), Some(q)) if p != q => {
                             let (t, e) = if p { (then_dest, else_dest) } else { (else_dest, then_dest) };
                             Act::Rewrite(InstData::Brif { cond: sc, then_dest: t, else_dest: e })
@@ -657,6 +657,29 @@ fn simplify_switch(c: &mut Cx, arg: Value, table: SwitchRef) -> Act {
     {
         let (t, e) = (dest_for(c, kx), dest_for(c, ky));
         return Act::Rewrite(InstData::Brif { cond, then_dest: t, else_dest: e });
+    }
+    if let Some(InstData::Select { cond, args: arms }) = c.def(arg) {
+        for (v, other, on_true) in [(arms[0], arms[1], true), (arms[1], arms[0], false)] {
+            let Some(other) = c.ic(other) else { continue };
+            let t = &c.f.switches[table.index()];
+            // If only the constant arm can hit the single case, the
+            // range check itself selects the destination.
+            if let [(key, dest)] = t.cases.as_slice()
+                && u128::from(*key) == other
+                && compare_at(c, cond, v, other) == Some(!on_true)
+            {
+                let (then_dest, else_dest) = if on_true { (t.default, *dest) } else { (*dest, t.default) };
+                return Act::Rewrite(InstData::Brif { cond, then_dest, else_dest });
+            }
+            // Outside the range the select gives the default. Switching
+            // directly on v also gives the default there if every case
+            // value implies the guard of the variable arm.
+            if t.cases.len() <= 16
+                && t.cases.iter().all(|&(k, _)| u128::from(k) != other && compare_at(c, cond, v, u128::from(k)) == Some(on_true))
+            {
+                return Act::Rewrite(InstData::Switch { arg: v, table });
+            }
+        }
     }
     if umax_of(c.f, arg, 0) <= 1 {
         let (t, e) = (dest_for(c, 1), dest_for(c, 0));
@@ -1911,6 +1934,27 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     Act::Keep
 }
 
+/// Evaluate a comparison when `v == k`. If both expressions are offsets
+/// of the same integer, the substitution holds modulo that integer's width.
+/// In a decoded niche tag, e.g. `(x-9 <= 2) ? x-8 : 0`, substituting 8
+/// proves that the true arm cannot be zero.
+fn compare_at(c: &Cx, cmp: Value, v: Value, k: u128) -> Option<bool> {
+    let InstData::Icmp { cc, args: [x, y] } = c.def(cmp)? else { return None };
+    let (x, cc, bound) = match c.ic(y) {
+        Some(k) => (x, cc, k),
+        None => (y, cc.swap(), c.ic(x)?),
+    };
+    let split = |v| match c.def(v) {
+        Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) => c.ic(q).map_or((v, 0), |off| (p, off)),
+        _ => (v, 0),
+    };
+    let (xb, xo) = split(x);
+    let (vb, vo) = if xb == v { (v, 0) } else { split(v) };
+    if vb != xb { return None; }
+    let ty = c.ty(x);
+    Some(fold::icmp(cc, ty, mask(ty, k.wrapping_sub(vo).wrapping_add(xo)), bound))
+}
+
 /// `x == k` and-ed with another compare of `x` (or of `x + k1`) against a
 /// constant: the other compare is decided by `x == k`.
 fn band_of_compares(c: &mut Cx, a: Value, b: Value) -> Option<Act> {
@@ -1919,22 +1963,13 @@ fn band_of_compares(c: &mut Cx, a: Value, b: Value) -> Option<Act> {
         _ => None,
     };
     let (ea, eb) = (cmp(c, a)?, cmp(c, b)?);
-    for ((cc1, x1, k1), (cc2, x2, k2), keep) in [(ea, eb, a), (eb, ea, b)] {
+    for ((cc1, x1, k1), keep) in [(ea, a), (eb, b)] {
         if cc1 != IntCC::Eq {
             continue;
         }
-        // Value of x2 when x1 == k1.
-        let ty2 = c.ty(x2);
-        let at = if x2 == x1 {
-            Some(k1)
-        } else {
-            match c.def(x2) {
-                Some(InstData::Binary { op: BinaryOp::Iadd, args: [t, d] }) if t == x1 => c.ic(d).map(|d| mask(ty2, k1.wrapping_add(d))),
-                _ => None,
-            }
-        };
-        if let Some(v) = at {
-            return Some(if fold::icmp(cc2, ty2, v, k2) {
+        let cmp = if keep == a { b } else { a };
+        if let Some(matches) = compare_at(c, cmp, x1, k1) {
+            return Some(if matches {
                 Act::Replace(keep)
             } else {
                 c.konst(Type::I8, 0).map_or(Act::Keep, Act::Replace)
