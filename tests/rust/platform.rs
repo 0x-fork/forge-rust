@@ -7,8 +7,14 @@ use std::ffi::{c_char, c_double, c_int, c_long, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::*};
 
+// The UCRT implements snprintf inline for C callers. Its compatibility
+// archive supplies the external function used by this Rust declaration.
+#[cfg_attr(target_env = "msvc", link(name = "legacy_stdio_definitions", kind = "static", modifiers = "-bundle"))]
 unsafe extern "C" {
     fn snprintf(buf: *mut c_char, n: usize, fmt: *const c_char, ...) -> c_int;
+}
+
+unsafe extern "C" {
     fn qsort(base: *mut c_void, n: usize, size: usize, cmp: extern "C" fn(*const c_void, *const c_void) -> c_int);
     fn strtol(s: *const c_char, end: *mut *mut c_char, base: c_int) -> c_long;
 }
