@@ -64,6 +64,9 @@ fn write_param(s: &mut String, p: &AbiParam) {
     match p.purpose {
         ArgPurpose::Normal => {}
         ArgPurpose::StructReturn => s.push_str(" sret"),
+        ArgPurpose::Aggregate { members, stride } => {
+            let _ = write!(s, " aggregate {members} {stride}");
+        }
         ArgPurpose::ByRef => s.push_str(" byref"),
     }
 }

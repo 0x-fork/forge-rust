@@ -18,6 +18,14 @@ int c_variadic(int tag, ...) {
     return tag + x;
 }
 
+struct LargePair { uint64_t a, b; };
+extern uint64_t forge_spilled_pair(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, struct LargePair, uint64_t);
+extern double forge_calls_spilled_pair(void);
+
+double c_spilled_pair(double a, double b, double c, double d, double e, double f, double g, struct Pair pair, double tail) {
+    return a + b + c + d + e + f + g + 2 * pair.a + 3 * pair.b + 7 * tail;
+}
+
 int main(void) {
     _Atomic unsigned n = 9;
     struct Large value = forge_large(6, 3);
@@ -25,5 +33,6 @@ int main(void) {
              forge_pair((struct Pair){1.0, 2.5}) == 3.5 &&
              forge_stack(0, 0, 0, 0, 0, 0, 0, 0, 4, 9) == 13 &&
              forge_variadic(41) == 42 && forge_atomic(&n) == 9 && n == 10 &&
-             forge_asm() == 7);
+             forge_spilled_pair(1, 2, 3, 4, 5, 6, 7, (struct LargePair){8, 9}, 10) == 141 &&
+             forge_calls_spilled_pair() == 141 && forge_asm() == 7);
 }

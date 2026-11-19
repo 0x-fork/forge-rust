@@ -126,7 +126,22 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
     }
     let (ret_ptr, returns) = ret_abi_params(tcx, &fn_abi.ret);
     let mut params: Vec<AbiParam> = ret_ptr.into_iter().collect();
-    let mut args = fn_abi.args.iter().map(|arg| arg_abi_params(tcx, arg));
+    let groups = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        && !(tcx.sess.target.is_like_windows && fn_abi.c_variadic);
+    let mut args = fn_abi.args.iter().map(|arg| {
+        let mut parts = arg_abi_params(tcx, arg);
+        if groups
+            && let PassMode::Cast { ref cast, pad_i32_count: 0 } = arg.mode
+            && cast.prefix.is_empty()
+            && !parts.is_empty()
+        {
+            let stride = cast.rest.unit.size.bytes() as u8;
+            if parts.len() > 1 || parts[0].ty.bytes() < u32::from(stride) {
+                parts[0].purpose = forge_ir::ArgPurpose::Aggregate { members: parts.len() as u8, stride };
+            }
+        }
+        parts
+    });
     for fixed in args.by_ref().take(fn_abi.fixed_count as usize) {
         params.extend(fixed);
     }

@@ -138,6 +138,9 @@ pub enum ArgPurpose {
     Normal,
     /// Pointer to caller-allocated return storage (x8 on AArch64, first arg on x86-64 SysV).
     StructReturn,
+    /// The first register-sized piece of an AArch64 by-value composite.
+    /// All pieces travel in consecutive registers or in one stack slot.
+    Aggregate { members: u8, stride: u8 },
     /// Pointer to a value passed by reference under the ABI (too large for
     /// registers): the callee may read and write it during the call but
     /// keeps no usable pointer to it (rustc's `captures(address)` on

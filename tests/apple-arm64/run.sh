@@ -44,6 +44,9 @@ export FORGE_PROGEN_SEEDS=${FORGE_PROGEN_SEEDS:-2}
 for backend in llvm forge; do
     flags=()
     if [[ $backend == forge ]]; then flags=("-Zcodegen-backend=$plugin"); fi
+    "${rustc[@]}" --edition=2021 -O --target "$target" "${flags[@]}" --crate-type=rlib tests/apple-arm64/abi.rs -o "$out/libabi.rlib"
+    xcrun --sdk "$sdk" clang -target "$clang_target" tests/apple-arm64/main.c "$out/libabi.rlib" -o "$out/abi"
+    "${runner[@]}" "$out/abi"
     "${rustc[@]}" --edition=2021 -O --target "$target" "${flags[@]}" tests/rust/platform.rs -o "$out/platform"
     "${runner[@]}" "$out/platform" > "$out/$backend.platform"
     CARGO_ENCODED_RUSTFLAGS="${flags[*]}" "${cargo[@]}" test --locked -j4 --release --target "$target" \

@@ -38,3 +38,22 @@ pub extern "C" fn forge_atomic(p: &AtomicU32) -> u32 {
 }
 
 core::arch::global_asm!(".globl _forge_asm", ".p2align 2", "_forge_asm:", "mov w0, #7", "ret");
+
+// Only one FP register remains for Pair and one GPR remains for LargePair.
+// Each aggregate must move to the stack intact in both call directions.
+#[repr(C)]
+pub struct LargePair(pub u64, pub u64);
+
+unsafe extern "C" {
+    fn c_spilled_pair(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, pair: Pair, tail: f64) -> f64;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn forge_spilled_pair(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, pair: LargePair, tail: u64) -> u64 {
+    a + b + c + d + e + f + g + 2 * pair.0 + 3 * pair.1 + 7 * tail
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn forge_calls_spilled_pair() -> f64 {
+    unsafe { c_spilled_pair(1., 2., 3., 4., 5., 6., 7., Pair(8., 9.), 10.) }
+}

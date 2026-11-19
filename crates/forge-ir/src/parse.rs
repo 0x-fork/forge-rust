@@ -339,6 +339,13 @@ impl<'a> P<'a> {
                 p.ext = ArgExt::Sext
             } else if self.eat_ident("sret") {
                 p.purpose = ArgPurpose::StructReturn
+            } else if self.eat_ident("aggregate") {
+                let members = self.int()?;
+                let stride = self.int()?;
+                if !(1..=4).contains(&members) || !matches!(stride, 4 | 8 | 16) {
+                    return self.err("invalid aggregate parameter layout");
+                }
+                p.purpose = ArgPurpose::Aggregate { members: members as u8, stride: stride as u8 };
             } else if self.eat_ident("byref") {
                 p.purpose = ArgPurpose::ByRef
             } else {
