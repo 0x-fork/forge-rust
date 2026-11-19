@@ -2016,11 +2016,23 @@ fn extract(mi: MInst) -> Option<(Reg, Reg, Size, bool, u8, u8)> {
 fn combine_extracts(c: &mut LowerCtx) {
     for b in &c.mblocks {
         for i in b.start as usize..b.end as usize {
-            let Some((rd, rn, sz, signed, lo, hi)) = extract(c.insts[i]) else { continue };
+            let (rd, rn, sz, signed, lo, hi) = match c.insts[i] {
+                MInst::Bfm { rd, rn, sz, signed: false, immr, imms } if immr > imms => (rd, rn, sz, false, immr, imms),
+                other => match extract(other) { Some(field) => field, None => continue },
+            };
             if !rn.is_virtual() { continue; }
             for j in ((b.start as usize).max(i.saturating_sub(8))..i).rev() {
                 let Some((mid, src, _, inner_signed, a, z)) = extract(c.insts[j]) else { continue };
                 if mid != rn || !src.is_virtual() { continue; }
+                if lo > hi {
+                    // UBFIZ inserts the low (hi + 1) source bits. A
+                    // preceding low mask or zero extension can be read
+                    // straight from its source, including across W/X.
+                    if a == 0 && !inner_signed {
+                        c.insts[i] = MInst::Bfm { signed: false, sz, rd, rn: src, immr: lo, imms: hi.min(z) };
+                    }
+                    break;
+                }
                 let last = z - a;
                 if lo > last || (inner_signed && hi > last) { break; }
                 let signed = signed && hi <= last;

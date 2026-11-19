@@ -569,6 +569,29 @@ fn materialized_constants_have_their_value() {
 }
 
 #[test]
+fn shifted_low_field_uses_one_bitfield_insert() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (arg_ty, narrow, k, width, single) in [
+        ("i8", "v2 = uext.i64 v0", 56, 8, true),
+        ("i16", "v2 = uext.i64 v0", 12, 16, true),
+        ("i8", "v2 = sext.i64 v0", 12, 52, false),
+        ("i64", "v1 = iconst.i64 31\n  v2 = band v1, v0", 3, 5, true),
+        ("i64", "v1 = iconst.i64 247\n  v2 = band v0, v1", 12, 52, false),
+    ] {
+        let m = parse_module(&format!("func @pack({arg_ty}) -> i64 export {{\nblock0(v0: {arg_ty}):\n  {narrow}\n  v3 = iconst.i64 {k}\n  v4 = ishl v2, v3\n  return v4\n}}")).unwrap();
+        let f = m.body(m.decls.func_by_name("pack").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let field = enc_bfm(false, Size::X, 0, 0, 64-k, width-1);
+        let registers = (31 << 5) | 31;
+        assert!(code.chunks_exact(4).any(|w| u32::from_le_bytes(w.try_into().unwrap()) & !registers == field));
+        assert_eq!(code.len() == 8, single, "{code:02x?}"); // UBFIZ and RET.
+    }
+}
+
+#[test]
 fn masked_shift_selects_a_bitfield_extract() {
     use forge_aarch64::abi::Platform;
     use forge_aarch64::lower::{Lower, LowerCtx};
