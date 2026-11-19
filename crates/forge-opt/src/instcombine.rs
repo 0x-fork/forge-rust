@@ -1744,6 +1744,25 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
             return res(c, (oa == ob) == (cc == IntCC::Eq));
         }
     }
+    // `x - k > x` holds only when the subtraction wraps: `x < k` (the
+    // start `len - k` of a slice tested against `len`: a test of `len`
+    // above then decides it). Not the wrap test of a sum, `x + k < x`:
+    // that one is an `adds` and a branch.
+    if ca.is_none() && cb.is_none() && ty.is_int() && ty != Type::I128 && matches!(cc, IntCC::Ugt | IntCC::Ule | IntCC::Ult | IntCC::Uge) {
+        for (sum, x, cc) in [(a, b, cc), (b, a, cc.swap())] {
+            if let Some(InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) = c.def(c.f.resolve(sum))
+                && c.f.resolve(p) == c.f.resolve(x)
+                && let Some(k) = c.ic(q)
+                && k > fold::signed_max_bits(ty)
+            {
+                // No wrap is `x >= -k`; with it the "sum" is above `x`.
+                let wraps = matches!(cc, IntCC::Ugt | IntCC::Uge);
+                if let Some(kv) = c.konst(ty, mask(ty, k.wrapping_neg())) {
+                    return Act::Rewrite(InstData::Icmp { cc: if wraps { IntCC::Ult } else { IntCC::Uge }, args: [x, kv] });
+                }
+            }
+        }
+    }
     if ca.is_some() {
         return Act::Rewrite(InstData::Icmp { cc: cc.swap(), args: [b, a] });
     }

@@ -10168,3 +10168,76 @@ block2:
     let runs: Vec<(&str, Vec<Val>)> = [(3, 4), (big, 2), (0, 0), (5, big), (-7, 9)].iter().flat_map(|&(a, b)| [("f", vec![Val::i64(a), Val::i64(b)]), ("g", vec![Val::i64(a), Val::i64(b)])]).collect();
     check_runs(src, &m, &runs);
 }
+
+/// `&s[len - 4..]` tests its start against `len`: `len - 4 > len` only
+/// when the subtraction wraps, `len < 4`, and a test of `len` above
+/// decides that. The wrap test of a sum stays as it is.
+#[test]
+fn a_difference_above_its_minuend_is_a_wrap_test() {
+    use forge_interp::Val;
+    let src = "func @tail(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 4
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block1:
+  return v1
+block2:
+  v3 = iconst.i64 -4
+  v4 = iadd v0, v3
+  v5 = icmp ugt v4, v0
+  brif v5, block3, block4
+block3: cold
+  trap 2
+block4:
+  v6 = icmp ule v4, v0
+  v7 = uext.i64 v6
+  v8 = iadd v4, v7
+  return v8
+}
+func @raw(i64, i32) -> i64 export {
+block0(v0: i64, v1: i32):
+  v2 = iconst.i64 -9
+  v3 = iadd v0, v2
+  v4 = icmp ult v0, v3
+  v5 = icmp uge v0, v3
+  v6 = iconst.i32 -1
+  v7 = iadd v1, v6
+  v8 = icmp ule v7, v1
+  v9 = iconst.i64 9
+  v10 = iadd v0, v9
+  v11 = icmp ult v10, v0
+  v12 = uext.i64 v4
+  v13 = uext.i64 v5
+  v14 = uext.i64 v8
+  v15 = uext.i64 v11
+  v16 = iconst.i64 10
+  v17 = imul v12, v16
+  v18 = iadd v17, v13
+  v19 = imul v18, v16
+  v20 = iadd v19, v14
+  v21 = imul v20, v16
+  v22 = iadd v21, v15
+  return v22
+}
+";
+    let m = passes(src, &["instcombine", "cse", "dce", "cfg_simplify"]);
+    let t = text(&m, "tail");
+    assert_not(&t, "trap");
+    assert_not(&t, "icmp ugt");
+    let t = text(&m, "raw");
+    assert_has(&t, "icmp ult v0, ");
+    assert_has(&t, "icmp uge v0, ");
+    // `v1 - 1 <= v1` unless `v1` is 0.
+    assert_has(&t, "icmp ne v1, ");
+    // The wrap test of the sum is kept.
+    assert_has(&t, "icmp ugt v0, v10");
+    let big = u64::MAX as i64;
+    let mut runs: Vec<(&str, Vec<Val>)> = [0, 3, 4, 5, 8, 9, 10, big, big - 8, big - 9].iter().map(|&x| ("tail", vec![Val::i64(x)])).collect();
+    for x in [0, 8, 9, 10, big - 8, big - 9, big] {
+        for y in [0, 1, -1] {
+            runs.push(("raw", vec![Val::i64(x), Val::i32(y)]));
+        }
+    }
+    check_runs(src, &m, &runs);
+}
