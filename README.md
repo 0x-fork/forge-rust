@@ -79,6 +79,18 @@ object headers, atomics and C linkage against each SDK. It takes the release
 plugin and CLI from `FORGE_BIN_DIR` (default `target/release`). The check
 only compiles and links.
 
+To execute the ABI and generated-program tests, compare threaded Rust and C ABI
+output with LLVM, and run the full `forge-opt` unit suite with both backends:
+
+```sh
+tests/apple-arm64/run.sh aarch64-apple-ios-sim "$UDID"  # booted simulator
+tests/apple-arm64/run.sh aarch64-apple-ios-macabi       # runs directly on the Mac
+```
+
+The same runner takes the tvOS, visionOS and watchOS simulator triples and
+a matching booted simulator UDID. It reads the plugin from `FORGE_BIN_DIR`
+(default `target-plugin/release`).
+
 ### Cross-compile for Android Arm64
 
 Install the Android NDK on the build host and set `ANDROID_NDK_BIN` to the
@@ -1383,5 +1395,5 @@ objects in `.debug_*` sections.
   C-variadic function definitions are not supported. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
-* The Apple mobile targets above have SDK link coverage. Runtime support
-  depends on the target OS and hardware. Windows Arm64 MSVC remains experimental.
+* Apple device binaries have SDK link coverage. Simulator and Mac Catalyst
+  binaries also have execution tests. Windows Arm64 MSVC remains experimental.

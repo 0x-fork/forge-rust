@@ -144,6 +144,32 @@ fn run_seed(seed: u64, opt: forge::OptLevel) -> usize {
     if cases.is_empty() {
         return 0;
     }
+    if std::env::var_os("FORGE_PROGEN_TRACE").is_some() {
+        eprintln!("progen seed {seed} {opt:?}");
+    }
+    if let Some(dir) = std::env::var_os("FORGE_PROGEN_DUMP") {
+        std::fs::write(std::path::Path::new(&dir).join(format!("progen{seed}.fir")), &ir).unwrap();
+    }
+    // tvOS and watchOS prohibit fork. Launch each case in a fresh process
+    // there so mutations of generated globals cannot leak between cases.
+    if std::env::var_os("FORGE_PROGEN_NO_FORK").is_some() {
+        for (ci, expected) in &cases {
+            let driver = format!(r#"{DRIVER_HEAD}
+#include <signal.h>
+void case{ci}(void);
+static void trap(int signo) {{ write(1, "T\n", 2); _exit(0); }}
+int main(void) {{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    signal(SIGILL, trap); signal(SIGTRAP, trap);
+    case{ci}();
+    return 0;
+}}
+"#);
+            let got = common::run_opt(&format!("progen{seed}-{ci}"), &ir, &driver, opt);
+            assert!(same_output(expected, &got), "seed {seed} opt {opt:?} case {ci}: expected {expected:?}, got {got:?}");
+        }
+        return cases.len();
+    }
     let mut c = String::from(DRIVER_HEAD);
     for (ci, _) in &cases {
         c += &format!("void case{ci}(void);\n");
@@ -156,12 +182,6 @@ fn run_seed(seed: u64, opt: forge::OptLevel) -> usize {
     }
     c += "  return 0;\n}\n";
     let c = c.replace("#include <sys/wait.h>", "#include <sys/wait.h>\n#include <signal.h>");
-    if std::env::var_os("FORGE_PROGEN_TRACE").is_some() {
-        eprintln!("progen seed {seed} {opt:?}");
-    }
-    if let Some(dir) = std::env::var_os("FORGE_PROGEN_DUMP") {
-        std::fs::write(std::path::Path::new(&dir).join(format!("progen{seed}.fir")), &ir).unwrap();
-    }
     let out = common::run_opt(&format!("progen{seed}"), &ir, &c, opt);
     // Split native output per case.
     let mut got: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
