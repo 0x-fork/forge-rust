@@ -303,6 +303,9 @@ impl<'a> P<'a> {
                 if matches!(self.peek(), Some(Tok::Ellipsis)) {
                     self.pos += 1;
                     sig.variadic_from = Some(sig.params.len() as u16);
+                    if self.eat_punct(')') {
+                        break;
+                    }
                 }
                 sig.params.push(self.abi_param()?);
                 if self.eat_punct(')') {

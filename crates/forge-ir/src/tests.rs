@@ -329,3 +329,14 @@ fn weak_symbol_resolution_is_order_independent() {
         }
     }
 }
+
+#[test]
+fn variadic_signature_with_no_optional_arguments_round_trips() {
+    for text in ["(...)", "(f64, i32, ...)"] {
+        let src = format!("decl @c_variadic{text} import\n");
+        let module = parse_module(&src).unwrap();
+        let sig = &module.decls.funcs[0].sig;
+        assert_eq!(sig.variadic_from, Some(sig.params.len() as u16));
+        assert_eq!(crate::print::sig_to_string(sig), text);
+    }
+}

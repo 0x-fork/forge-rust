@@ -42,7 +42,7 @@ done
 lld=$("${rustc[@]}" --print sysroot)/lib/rustlib/$host/bin/rust-lld
 flags=(--edition=2021 --target "$target" --crate-type=lib --emit=obj -Cpanic=abort -O)
 "${rustc[@]}" "${flags[@]}" "$root/tests/windows-arm64/provider.rs" -o "$out/provider.obj"
-"$lld" -flavor link /dll /noentry /nodefaultlib /export:forge_shared,DATA /export:check_shared \
+"$lld" -flavor link /dll /noentry /nodefaultlib /export:forge_shared,DATA /export:check_shared /export:check_variadic \
     "$out/provider.obj" "/out:$out/provider.dll" "/implib:$out/provider.lib"
 libdir=$("${rustc[@]}" --target "$target" --print target-libdir)
 for backend in llvm forge; do
@@ -51,7 +51,7 @@ for backend in llvm forge; do
     "${rustc[@]}" "${flags[@]}" "${backend_flags[@]}" "$root/tests/windows-arm64/consumer.rs" -o "$out/consumer.obj"
     "$lld" -flavor link /subsystem:console /entry:mainCRTStartup /nodefaultlib "$out/consumer.obj" "$out/provider.lib" "/out:$out/consumer.exe"
     "${runner[@]}" "$out/consumer.exe"
-    echo "$target: $backend read and updated the exported DLL data"
+    echo "$target: $backend checked native DLL data and C variadic calls"
 
     # A cross-linker may bring its own libatomic. Link an atomic workload
     # against only the Rust sysroot to check the ordinary MSVC dependency.

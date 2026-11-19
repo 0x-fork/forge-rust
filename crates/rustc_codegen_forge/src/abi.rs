@@ -126,12 +126,15 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
     }
     let (ret_ptr, returns) = ret_abi_params(tcx, &fn_abi.ret);
     let mut params: Vec<AbiParam> = ret_ptr.into_iter().collect();
-    let mut variadic_from = None;
-    for (i, arg) in fn_abi.args.iter().enumerate() {
-        if fn_abi.c_variadic && i == fn_abi.fixed_count as usize {
-            variadic_from = Some(params.len() as u16);
-        }
-        params.extend(arg_abi_params(tcx, arg));
+    let mut args = fn_abi.args.iter().map(|arg| arg_abi_params(tcx, arg));
+    for fixed in args.by_ref().take(fn_abi.fixed_count as usize) {
+        params.extend(fixed);
+    }
+    // The calling convention still applies to named arguments when the
+    // caller supplies no optional arguments (notably floats on WinARM64).
+    let variadic_from = fn_abi.c_variadic.then_some(params.len() as u16);
+    for rest in args {
+        params.extend(rest);
     }
     Signature { params, returns, call_conv: Default::default(), variadic_from }
 }

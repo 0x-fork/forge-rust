@@ -30,6 +30,12 @@ pub fn sig_to_string(sig: &Signature) -> String {
         }
         write_param(&mut s, p);
     }
+    if sig.variadic_from.map(usize::from) == Some(sig.params.len()) {
+        if !sig.params.is_empty() {
+            s.push_str(", ");
+        }
+        s.push_str("...");
+    }
     s.push(')');
     if !sig.returns.is_empty() {
         s.push_str(" -> ");
