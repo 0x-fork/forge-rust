@@ -526,6 +526,14 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         if regions[si].is_some() && ((over_budget && store_backs[si] > MAX_SLOT_STORE_BACKS) || pad_backs[si] > MAX_PAD_STORE_BACKS) {
             continue;
         }
+        // A write-once aggregate consumed by address on the normal path
+        // already needs its stores there. Promoting it would duplicate them
+        // on unwind edges and keep the initializer values live across calls.
+        if pad_backs[si] != 0 && pad_backs[si] < store_backs[si]
+            && fields.len() == su.accesses.len() && su.accesses.iter().all(|a| a.store)
+        {
+            continue;
+        }
         let base = var_ty.len() as u32;
         var_ty.extend(fields.iter().map(|fl| fl.ty));
         if regions[si].is_some() {

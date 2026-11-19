@@ -1197,3 +1197,36 @@ block3: cold
         opt_all(src, &runs);
     }
 }
+
+#[test]
+fn write_once_initializer_stays_in_memory_across_an_invoke() {
+    let src = r#"
+unwind
+decl @work() import
+decl @consume(ptr) import nounwind
+decl @_Unwind_Resume(ptr) import cold
+func @f(i64, i64) export {
+  ss0 = slot 16 align 8
+block0(x: i64, y: i64):
+  p = stack_addr ss0
+  store x, p
+  store y, p+8
+  call @work()
+  invoke block1, unwind block2
+block1:
+  call @consume(p)
+  return
+block2: cold
+  e = landingpad
+  call @consume(p)
+  call @_Unwind_Resume(e)
+  trap 1
+}
+"#;
+    let mut m = forge_ir::parse::parse_module(src).unwrap();
+    let f = m.bodies.iter_mut().flatten().next().unwrap();
+    crate::sroa::sroa(f);
+    let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), forge_ir::InstData::Store { .. })).count();
+    assert_eq!(stores, 2);
+    forge_ir::verify::verify_module(&m).unwrap();
+}
