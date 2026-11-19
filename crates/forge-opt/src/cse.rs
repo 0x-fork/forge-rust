@@ -970,6 +970,34 @@ fn process_block(
         }
         let d = *f.inst(inst);
         if d.is_pure() {
+            // An operation on what the facts made constants is its value
+            // (`!locked` under the branch that knows `locked`): no later
+            // pass of the late pipeline would fold it.
+            if replaced_before || replaced {
+                let folded = match d {
+                    InstData::Unary { op, ty, arg } if ty.is_int() => const_of(f, arg).and_then(|(at, x)| Some((ty, crate::fold::unary(op, at, ty, x)?))),
+                    InstData::Binary { op, args: [x, y] } if f.value_type(x).is_int() => match (const_of(f, x), const_of(f, y)) {
+                        (Some((ty, a)), Some((_, c))) => crate::fold::binary(op, ty, a, c).map(|v| (ty, v)),
+                        _ => None,
+                    },
+                    InstData::Icmp { cc, args: [x, y] } => match (const_of(f, x), const_of(f, y)) {
+                        (Some((ty, a)), Some((_, c))) if ty.is_int() => Some((Type::I8, crate::fold::icmp(cc, ty, a, c) as u128)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((ty, bits)) = folded
+                    && f.value_type(f.first_result(inst)) == ty
+                    && let Some((ci, cv)) = make_const(f, ty, bits)
+                {
+                    out.push(ci);
+                    let r = f.first_result(inst);
+                    f.replace_uses(r, cv);
+                    changed = true;
+                    replaced = true;
+                    continue;
+                }
+            }
             // Conditions implied by dominating branches.
             let known = match d {
                 InstData::Icmp { cc, args: [x, y] } => st.query(cc, x, y, b).or_else(|| plus_one_bound(f, st, cc, x, y, b)).or_else(|| {

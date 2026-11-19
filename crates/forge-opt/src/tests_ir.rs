@@ -10241,3 +10241,36 @@ block0(v0: i64, v1: i32):
     }
     check_runs(src, &m, &runs);
 }
+
+/// Under the branch that decides a compare, what is computed from it is a
+/// constant too: `cse` folds the operations its own facts made constant
+/// (no `instcombine` follows it in the late pipeline).
+#[test]
+fn cse_folds_what_its_facts_made_constant() {
+    use forge_interp::Val;
+    let src = "func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp eq v0, v2
+  brif v3, block1, block2
+block1:
+  v4 = icmp eq v0, v2
+  v5 = iconst.i8 1
+  v6 = bxor v4, v5
+  v7 = uext.i64 v6
+  v8 = iadd v7, v1
+  v9 = icmp ne v6, v5
+  v10 = uext.i64 v9
+  v11 = iadd v8, v10
+  return v11
+block2:
+  return v1
+}
+";
+    let m = passes(src, &["cse", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "bxor");
+    assert_not(&t, "uext");
+    assert_eq!(count(&t, "icmp"), 1, "{t}");
+    check_runs(src, &m, &[("f", vec![Val::i64(0), Val::i64(5)]), ("f", vec![Val::i64(3), Val::i64(5)])]);
+}
