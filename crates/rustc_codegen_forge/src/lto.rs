@@ -374,11 +374,47 @@ pub(crate) struct Scans {
 
 use smallvec::SmallVec;
 
+/// `f(index, item)` for every item, on at most one thread per core, the
+/// results in the order of the items (`None`: `f` panicked). The items are
+/// the dependencies' modules, one file each: a thread per file was three
+/// times 370 threads for carnet's bench, each one new to the allocator.
+fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + Sync) -> Vec<Option<R>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let n = items.len();
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(n);
+    let items: Vec<Mutex<Option<T>>> = items.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    let out: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            if k >= n {
+                break;
+            }
+            let Some(item) = items[k].lock().unwrap().take() else { continue };
+            if let Ok(r) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(k, item))) {
+                *out[k].lock().unwrap() = Some(r);
+            }
+        }
+    };
+    if threads <= 1 {
+        work();
+    } else {
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(&work);
+            }
+        });
+    }
+    out.into_iter().map(|m| m.into_inner().ok().flatten()).collect()
+}
+
 fn scan_all(paths: &[PathBuf], eager: bool) -> Result<Scans, String> {
-    let files: Vec<Scan> = std::thread::scope(|s| {
-        let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || scan(p, eager))).collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()))).collect::<Result<_, _>>()
-    })?;
+    let files: Vec<Scan> = par_map(paths.iter().collect(), |_, p| scan(p, eager))
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
+        .collect::<Result<_, _>>()?;
     let mut by_name: rustc_hash::FxHashMap<u64, u32> = Default::default();
     let mut nodes: Vec<Vec<u32>> = Vec::with_capacity(files.len());
     let mut n = 0u32;
@@ -460,13 +496,11 @@ impl Scans {
     /// [`Scans::load`], given the nodes that are reached (`None`: all).
     fn parse(self, live: Option<Vec<bool>>) -> Result<Vec<Loaded>, String> {
         let (live, nodes) = (&live, &self.nodes);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = self
-                .files
-                .into_iter()
-                .enumerate()
-                .map(|(fi, f)| {
-                    s.spawn(move || {
+        par_map(self.files, |fi, f| {
+            {
+                {
+                    {
+                    {
                         let dead = |item: &FuncItem| live.as_ref().is_some_and(|l| !l[nodes[fi][item.sym as usize] as usize]);
                         let module = if f.funcs.iter().any(dead) {
                             let mut text = String::with_capacity(f.text.len() - f.ir);
@@ -485,11 +519,14 @@ impl Scans {
                         };
                         let module = module.map_err(|e| format!("a Forge LTO module: {e}"))?;
                         Ok(Loaded { module, private: f.private, asm_syms: f.asm_syms, level: f.level })
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("reading a Forge LTO module panicked".into()))).collect()
+                    }
+                    }
+                }
+            }
         })
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
+        .collect()
     }
 }
 
@@ -664,19 +701,14 @@ impl Key {
 /// The key of the modules at `paths`: their contents, in this order (the
 /// order they are linked in). `None` if one cannot be read.
 fn deps_key_of(paths: &[PathBuf]) -> Option<String> {
-    let hashes: Vec<Option<String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = paths
-            .iter()
-            .map(|p| {
-                s.spawn(move || {
-                    let mut k = Key::new();
-                    k.field(&std::fs::read(p).ok()?);
-                    Some(k.hex())
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
-    });
+    let hashes: Vec<Option<String>> = par_map(paths.iter().collect(), |_, p| {
+        let mut k = Key::new();
+        k.field(&std::fs::read(p).ok()?);
+        Some(k.hex())
+    })
+    .into_iter()
+    .map(|h| h.flatten())
+    .collect();
     let mut k = Key::new();
     k.field(MAGIC.as_bytes());
     for h in hashes {

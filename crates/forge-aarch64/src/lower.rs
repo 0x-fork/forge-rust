@@ -523,7 +523,9 @@ impl<'a> Lower<'a> {
             })
             .collect();
         self.c.loop_has_call.extend(has_call.iter().copied());
-        let call_aware = std::env::var_os("FORGE_HOIST_OUTERMOST").is_none();
+        // (Per function: the environment is read once.)
+        static CALL_AWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let call_aware = *CALL_AWARE.get_or_init(|| std::env::var_os("FORGE_HOIST_OUTERMOST").is_none());
         // Uses as arguments of a block call. A cheap constant that is only
         // passed to block params stays where it is: the edge then sets the
         // param with one `mov #imm`, where the hoisted constant costs the
