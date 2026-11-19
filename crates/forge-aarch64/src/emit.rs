@@ -102,6 +102,9 @@ pub struct EmitCtx {
     /// Windows ARM64 epilogue offsets. The extent includes the final branch.
     win_epilogues: Vec<u32>,
     win_epilogue_words: usize,
+    /// (code offset, is cold) of each emitted block, by offset (see
+    /// `LowerCtx::cold_ids`).
+    block_cold: Vec<(u32, bool)>,
     /// `merge_jump_tails`: per code word, 1 = removed, 2 = kept as the
     /// copy others jump into, 3 = not comparable (fixup, relocation).
     word_state: Vec<u8>,
@@ -172,6 +175,7 @@ struct Emitter<'a> {
     /// return), or NONE.
     dead_end: u32,
     call_sites: &'a mut Vec<(u32, u32, bool)>,
+    block_cold: &'a mut Vec<(u32, bool)>,
     /// `Some(b)`: x16 holds `sp + b` (see [`Emitter::far_disp`]).
     far_base: Option<i64>,
     /// The instruction being emitted and the end of its block.
@@ -282,6 +286,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         ec.pool.clear();
         ec.pool_fix.clear();
         ec.call_sites.clear();
+        ec.block_cold.clear();
         ec.lines.clear();
         ec.win_epilogues.clear();
         ec.win_epilogue_words = 2 + frame.pairs.len() + usize::from(frame.locals > 0 || frame.realign > 0);
@@ -325,6 +330,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             trap_at: NONE,
             dead_end: NONE,
             call_sites: &mut ec.call_sites,
+            block_cold: &mut ec.block_cold,
             far_base: None,
             at: 0,
             blk_end: 0,
@@ -529,6 +535,13 @@ fn sibling_tail_min() -> u32 {
     *V.get_or_init(|| std::env::var("FORGE_SIBLING_TAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
 
+/// `FORGE_SIBLING_COLD=<n>` (tuning): the minimum length in cold blocks
+/// (0: the general one).
+fn cold_min() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_SIBLING_COLD").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
 /// `FORGE_SIBLING_WHOLE=0` (tuning): a tail that is only reached by
 /// branches needs the minimum length too.
 fn whole_min() -> u32 {
@@ -691,6 +704,15 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                     let w = word(&ec.code, start - 4);
                     w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
                 } && !ec.label_off.contains(&a);
+                // In a cold block the extra jump does not count.
+                let min = if cold_min() != 0 && {
+                    let b = ec.block_cold.partition_point(|x| x.0 <= a);
+                    b > 0 && ec.block_cold[b - 1].1
+                } {
+                    cold_min()
+                } else {
+                    min
+                };
                 if k == 0 || (!closed && (k < min || (ec.label_off.contains(&a) && branched_to(ec, i as usize, a)))) {
                     if kept.len() < 8 {
                         kept.push(a);
@@ -1840,6 +1862,7 @@ fn emit_body(
             continue;
         }
         label_off[mb.id as usize] = em.code.len() as u32;
+        em.block_cold.push((em.code.len() as u32, lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)));
         em.bound[mb.id as usize] = em.code.len() as u32;
         // A line-table row where the block starts (the entry block keeps
         // the function's line up to its first call: the prologue).
