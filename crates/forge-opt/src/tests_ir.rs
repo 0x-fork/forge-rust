@@ -10274,3 +10274,38 @@ block2:
     assert_eq!(count(&t, "icmp"), 1, "{t}");
     check_runs(src, &m, &[("f", vec![Val::i64(0), Val::i64(5)]), ("f", vec![Val::i64(3), Val::i64(5)])]);
 }
+
+/// More parameters than registers: the copy only gets the ones the rest
+/// reads, and those are plain values there (a by-reference pointer keeps
+/// no promise about parameters that stayed behind); a struct-return
+/// pointer stays one.
+#[test]
+fn fastpath_trims_the_parameters_the_rest_does_not_read() {
+    let src = format!(
+        "{FASTPATH_WORK}func @many(i64 sret, i64 byref, i64, i64, i64, i64, i64, i64, i64, i64) export {{
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64):
+  v10 = iadd v2, v3
+  v11 = iadd v10, v4
+  v12 = iadd v11, v5
+  v13 = iadd v12, v6
+  v14 = iadd v13, v7
+  brif v8, block1, block2
+block1:
+  store v14, v0
+  return
+block2:
+  v15 = load.i64 v1
+  v16 = call @work(v15)
+  v17 = iadd v16, v9
+  store v17, v0
+  return
+}}
+"
+    );
+    let (m, changed) = fastpath(&src, 8);
+    assert!(changed);
+    assert_not(&text(&m, "many"), "call @work");
+    let sig = &m.decls.func(m.decls.func_by_name("many.slow").unwrap()).sig;
+    let purposes: Vec<_> = sig.params.iter().map(|p| p.purpose).collect();
+    assert_eq!(purposes, [forge_ir::ArgPurpose::StructReturn, forge_ir::ArgPurpose::Normal, forge_ir::ArgPurpose::Normal], "{sig:?}");
+}

@@ -405,7 +405,11 @@ fn plan_in(f: &Function, entry: Block, max_cost: usize, addresses: &mut bool) ->
         for (j, p) in params.iter().enumerate() {
             if bound[j] {
                 renum[j] = kept.len();
-                kept.push(p.clone());
+                // What a parameter's purpose says of its neighbours (or of
+                // the caller's memory) no longer holds in a signature some
+                // of them left: but for a struct-return pointer, plain.
+                let purpose = if p.purpose == ArgPurpose::StructReturn { p.purpose } else { ArgPurpose::Normal };
+                kept.push(AbiParam { purpose, ..p.clone() });
             }
         }
         if !fits(&kept) {
