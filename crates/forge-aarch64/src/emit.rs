@@ -460,6 +460,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                     }
                     sites.push(forge_codegen::CallSite { start, len: 4, pad, catch });
                 }
+                coalesce_call_sites(&mut sites, &ec.code);
                 lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
             }
             let mut lines = std::mem::take(&mut ec.lines);
@@ -504,6 +505,39 @@ fn position_independent(w: u32) -> bool {
         || w & 0xfe00_0000 == 0xd600_0000 // br, blr, ret
         || w & 0xff00_0000 == 0xd400_0000 // brk, svc
         || w >> 16 == 0) // udf
+}
+
+/// A synchronous exception can enter the personality at a call, never at a
+/// register operation or a load/store between calls. Include such gaps in
+/// the following call's range, so they need no separate no-pad LSDA row.
+fn coalesce_call_sites(sites: &mut Vec<forge_codegen::CallSite>, code: &[u8]) {
+    sites.sort_unstable_by_key(|s| s.start);
+    let mut kept = 0;
+    let mut end = 0;
+    for i in 0..sites.len() {
+        let mut site = sites[i];
+        let next_end = site.start + site.len;
+        let gap = &code[end as usize..site.start as usize];
+        if gap.chunks_exact(4).all(|bytes| {
+            // A64 top-level encoding groups: load/store, data processing
+            // (immediate/register), SIMD/FP. Excludes branches, system
+            // instructions, exceptions and unallocated encoding groups.
+            let word = u32::from_le_bytes(bytes.try_into().unwrap());
+            matches!((word >> 25) & 15, 4..=9 | 12..=15)
+        }) {
+            if kept > 0 && (sites[kept - 1].pad, sites[kept - 1].catch) == (site.pad, site.catch) {
+                sites[kept - 1].len = next_end - sites[kept - 1].start;
+                end = next_end;
+                continue;
+            }
+            site.start = end;
+            site.len = next_end - end;
+        }
+        sites[kept] = site;
+        kept += 1;
+        end = next_end;
+    }
+    sites.truncate(kept);
 }
 
 /// Nothing falls into the instruction at `at`: an unconditional branch, a
@@ -3840,5 +3874,24 @@ impl Emitter<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lsda_tests {
+    use super::coalesce_call_sites;
+    use forge_codegen::CallSite;
+
+    #[test]
+    fn coalesce_only_across_non_call_instructions() {
+        const BL: u32 = 0x9400_0000;
+        const BLR: u32 = 0xd63f_0000;
+        const ADD: u32 = 0x9100_0400;
+        let code: Vec<_> = [ADD, BL, ADD, BL, BLR, BL, ADD, BL].into_iter()
+            .flat_map(u32::to_le_bytes).collect();
+        let site = |start, len, catch| CallSite { start, len, pad: 32, catch };
+        let mut sites = vec![site(28, 4, true), site(4, 4, false), site(12, 4, false), site(20, 4, false)];
+        coalesce_call_sites(&mut sites, &code);
+        assert_eq!(sites, [site(0, 16, false), site(20, 4, false), site(24, 8, true)]);
     }
 }
