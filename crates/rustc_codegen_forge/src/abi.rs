@@ -24,7 +24,10 @@ fn reg_to_types(reg: Reg) -> SmallVec<[Type; 2]> {
         (RegKind::Integer, 5..=8) => smallvec![Type::I64],
         (RegKind::Integer, 9..=16) => smallvec![Type::I128],
         (RegKind::Float, 4) => smallvec![Type::F32],
-        (RegKind::Float, 8) => smallvec![Type::F64],
+        // Short vector members use the same FP-register carriers as a
+        // standalone SIMD argument. No floating-point conversion takes place.
+        (RegKind::Float, 8) | (RegKind::Vector { .. }, 8) => smallvec![Type::F64],
+        (RegKind::Vector { .. }, 16) => smallvec![Type::V128],
         _ => panic!("rustc_codegen_forge: unsupported ABI register {reg:?}"),
     }
 }

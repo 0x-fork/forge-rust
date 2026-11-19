@@ -57,3 +57,28 @@ pub extern "C" fn forge_spilled_pair(a: u64, b: u64, c: u64, d: u64, e: u64, f: 
 pub extern "C" fn forge_calls_spilled_pair() -> f64 {
     unsafe { c_spilled_pair(1., 2., 3., 4., 5., 6., 7., Pair(8., 9.), 10.) }
 }
+
+// AAPCS64 passes homogeneous short-vector aggregates in SIMD registers.
+// At v7 a two-member aggregate moves to the stack as a unit.
+use core::arch::aarch64::{uint32x2_t, uint32x4_t};
+
+#[repr(C)]
+pub struct SmallVectors(pub uint32x2_t, pub uint32x2_t);
+
+#[repr(C)]
+pub struct LargeVectors(pub uint32x4_t, pub uint32x4_t);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn forge_swap_large_vectors(pair: LargeVectors) -> LargeVectors {
+    LargeVectors(pair.1, pair.0)
+}
+
+unsafe extern "C" {
+    fn c_vector_sum(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, pair: SmallVectors, tail: u32) -> u32;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn forge_calls_vector_sum() -> u32 {
+    let vectors = unsafe { core::mem::transmute::<[[u32; 2]; 2], SmallVectors>([[2, 5], [7, 13]]) };
+    unsafe { c_vector_sum(1., 2., 3., 4., 5., 6., 7., vectors, 29) }
+}
