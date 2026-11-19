@@ -18,13 +18,15 @@
 //! allocator returns, that branch chain costs more than it saves
 //! (serde_json deserializing short strings: 6% of the time spent there).
 //!
-//! Left alone: constant lengths (expanded by `instcombine` and the
-//! backend), lengths that are a multiple of 16 or more (`len * 32`: arrays
-//! of large elements are either empty or long), and cold blocks.
+//! A shift within an array (inserting or removing a key in a B-tree node)
+//! often moves just one or two records. For records of 16 to 32 bytes in
+//! whole 8-byte words, dispatch on the element count and copy those cases
+//! inline. Other scaled lengths and cold blocks keep the library call.
 
 use forge_ir::*;
 
 use crate::PassCtx;
+use crate::alias::{Base, decompose};
 use crate::util::*;
 
 /// Lengths up to this are copied inline.
@@ -32,7 +34,7 @@ const INLINE_MAX: u128 = 16;
 /// Expansions per function (code size).
 const MAX_SITES: usize = 24;
 
-/// `n` is `x << k` or `x * c` with a factor of at least 16.
+/// The byte count is scaled in multiples of at least four.
 fn is_coarse(f: &Function, n: Value) -> bool {
     match f.value_inst_data(f.resolve(n)) {
         Some(&InstData::Binary { op: BinaryOp::Ishl, args: [_, k] }) => iconst_of(f, k).is_some_and(|(_, k)| k >= 2),
@@ -40,6 +42,49 @@ fn is_coarse(f: &Function, n: Value) -> bool {
             [a, b].iter().any(|&x| iconst_of(f, x).is_some_and(|(_, c)| c != 0 && c % 4 == 0))
         }
         _ => false,
+    }
+}
+
+/// Number and size of the elements in a move of medium-sized records.
+fn element_count(f: &Function, n: Value) -> Option<(Value, i32)> {
+    let &InstData::Binary { op, args: [x, y] } = f.value_inst_data(n)? else { return None };
+    let (count, bytes) = match op {
+        BinaryOp::Ishl => (x, match f.iconst_value(y)? { 4 => 16, 5 => 32, _ => return None }),
+        BinaryOp::Imul => match (iconst_of(f, x), iconst_of(f, y)) {
+            (None, Some((_, bytes))) => (x, bytes),
+            (Some((_, bytes)), None) => (y, bytes),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    matches!(bytes, 16 | 24 | 32).then_some((count, bytes as i32))
+}
+
+/// A shift starts and ends one array element apart. Recover that byte
+/// displacement from the two indices so the inline stores use the same
+/// base register as the loads.
+struct ArrayShift {
+    count: Value,
+    displacement: i32,
+}
+
+fn array_shift(f: &Function, dst: Value, src: Value, len: Value) -> Option<ArrayShift> {
+    let (count, stride) = element_count(f, len)?;
+    let element = |addr| {
+        let &InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = f.value_inst_data(addr)? else { return None };
+        [(a, b), (b, a)].into_iter().find_map(|(base, scaled)| {
+            let (index, scale) = element_count(f, scaled)?;
+            let (root, offset) = decompose(f, index, 0);
+            (scale == stride && root != Base::Unknown).then_some((base, root, offset))
+        })
+    };
+    let (base, index, from) = element(src)?;
+    let (other, next, to) = element(dst)?;
+    let step = to.wrapping_sub(from);
+    if base == other && index == next && matches!(step, -1 | 1) {
+        Some(ArrayShift { count, displacement: step as i32 * stride })
+    } else {
+        None
     }
 }
 
@@ -91,21 +136,82 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         if f.blocks[b.index()].cold {
             continue;
         }
-        let found = f.block_insts(b).iter().position(|&i| match *f.inst(i) {
-            InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, _, n] } => {
-                !done.contains(&i) && iconst_of(f, n).is_none() && f.value_type(n) == Type::I64 && !is_coarse(f, n)
+        let found = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| {
+            let InstData::MemOp { kind: kind @ (MemOpKind::Copy | MemOpKind::Move), args: [dst, src, len] } = *f.inst(i) else {
+                return None;
+            };
+            if done.contains(&i) || iconst_of(f, len).is_some() || f.value_type(len) != Type::I64 {
+                return None;
             }
-            _ => false,
+            if !is_coarse(f, len) {
+                return Some((pos, i, None));
+            }
+            if kind != MemOpKind::Move {
+                return None;
+            }
+            Some((pos, i, Some(array_shift(f, dst, src, len)?)))
         });
-        let Some(pos) = found else { continue };
-        let m = f.block_insts(b)[pos];
+        let Some((pos, m, shift)) = found else { continue };
         done.push(m);
-        let InstData::MemOp { args: [dst, ..], .. } = *f.inst(m) else { unreachable!() };
-        let tiny = !into_call_result(f, dst);
-        expand(f, b, k, pos, tiny);
+        if let Some(shift) = shift {
+            expand_shift(f, b, k, pos, shift);
+        } else {
+            let InstData::MemOp { args: [dst, ..], .. } = *f.inst(m) else { unreachable!() };
+            let tiny = !into_call_result(f, dst);
+            expand(f, b, k, pos, tiny);
+        }
         sites += 1;
     }
     sites > 0
+}
+
+fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayShift) {
+    let tail = f.blocks[b.index()].insts.split_off(pos + 1);
+    let move_inst = f.blocks[b.index()].insts.pop().unwrap();
+    let InstData::MemOp { args: [_, src, len], .. } = *f.inst(move_inst) else { unreachable!() };
+    let [one, two, fallback, cont] = [(); 4].map(|_| f.create_block());
+    f.layout.splice(at..at, [one, two, fallback, cont]);
+    f.emit_order.clear();
+    f.blocks[cont.index()].insts = tail;
+    let end = f.block_call(cont, &[]);
+    let jump = |f: &mut Function, b| {
+        let i = f.make_inst(InstData::Jump { dest: end }, &[]);
+        f.append_inst(b, i);
+    };
+    // Derive the other end of the shift from its source. Only the
+    // library path needs addresses and sizes as separate values.
+    let delta = shift.displacement;
+    let (ki, off) = make_const(f, Type::I64, delta as u64 as u128).unwrap();
+    f.append_inst(fallback, ki);
+    let (ai, dest) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [src, off] }, Type::I64);
+    f.append_inst(fallback, ai);
+    let (li, new_len) = make1(f, *f.value_inst_data(len).unwrap(), Type::I64);
+    f.append_inst(fallback, li);
+    f.insts[move_inst.index()] = InstData::MemOp { kind: MemOpKind::Move, args: [dest, src, new_len] };
+    f.append_inst(fallback, move_inst);
+    jump(f, fallback);
+    let mut cases = Vec::new();
+    for (n, fast) in [(1, one), (2, two)] {
+        cases.push((n, f.block_call(fast, &[])));
+        // Snapshot the entire source before the first overlapping store.
+        let mut loads = smallvec::SmallVec::<[(Value, i32); 4]>::new();
+        let len = delta.abs() * n as i32;
+        for offset in (0..len).step_by(16) {
+            let ty = if len - offset < 16 { Type::I64 } else { Type::V128 };
+            let (i, value) = make1(f, InstData::Load { ty, flags: MemFlags::default(), addr: src, offset }, ty);
+            f.append_inst(fast, i);
+            loads.push((value, offset));
+        }
+        for (value, offset) in loads {
+            let i = f.make_inst(InstData::Store { flags: MemFlags::default(), value, addr: src, offset: offset + delta }, &[]);
+            f.append_inst(fast, i);
+        }
+        jump(f, fast);
+    }
+    let default = f.block_call(fallback, &[]);
+    let table = f.create_switch(SwitchData { cases, default });
+    let sw = f.make_inst(InstData::Switch { arg: shift.count, table }, &[]);
+    f.append_inst(b, sw);
 }
 
 /// Expands the copy at `pos` of `b`; the new blocks go to `layout[at..]`.
