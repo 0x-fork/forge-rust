@@ -1853,11 +1853,11 @@ fn codegen_inline_asm<'tcx>(
     }
     let code = code.to_ascii_lowercase();
     // `brk #imm` that does not return (std's `__fastfail` on Windows on ARM
-    // is `brk 0xF003`): a trap carrying that immediate. Register inputs
-    // (the fast-fail code in x0) are not set up: the process dies with the
-    // same exception but an unspecified subcode.
+    // is `brk 0xF003`): use the trap instruction directly only without
+    // operands. Exception handlers can observe input registers, so pass
+    // operand-bearing templates through the assembler wrapper.
     if targets.is_empty()
-        && operands.iter().all(|op| matches!(op, InlineAsmOperand::In { .. }))
+        && operands.is_empty()
         && fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
         && let Some(imm) = code.strip_prefix("brk")
     {

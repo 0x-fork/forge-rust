@@ -21,10 +21,10 @@ if [[ -n ${WINDOWS_LINKER:-} ]]; then
     linker=("-Clinker=$WINDOWS_LINKER")
 fi
 export FORGE_EXPERIMENTAL_WINDOWS=1
-for name in hello arith semantics regress simd platform collections atomic128 unwind asm; do
+for name in hello arith semantics regress simd platform collections atomic128 unwind asm brk; do
     src="$root/tests/rust/$name.rs"
     case "$name" in
-        unwind|asm) src="$root/tests/windows-arm64/$name.rs" ;;
+        unwind|asm|brk) src="$root/tests/windows-arm64/$name.rs" ;;
     esac
     for backend in llvm forge; do
         flags=()
