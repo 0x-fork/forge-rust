@@ -850,7 +850,7 @@ impl<'a> Lower<'a> {
             }
             BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => self.lower_logic(inst, op, rd, a, b, ty),
             BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr => {
-                self.lower_shift(op, rd, a, b, ty)
+                self.lower_shift(inst, op, rd, a, b, ty)
             }
             BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
                 let signed = matches!(op, BinaryOp::Smin | BinaryOp::Smax);
@@ -1169,7 +1169,7 @@ impl<'a> Lower<'a> {
         self.emit(MInst::AluRRR { op: aop, sz, rd, rn, rm });
     }
 
-    fn lower_shift(&mut self, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
+    fn lower_shift(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
         let bits = ty.bits();
         let sz = size_of(ty);
         let size = sz.bits();
@@ -1180,6 +1180,24 @@ impl<'a> Lower<'a> {
                 BinaryOp::Rotl => (bits - k) % bits,
                 _ => k,
             };
+            // (x & mask) >> k extracts a bitfield when the surviving
+            // mask bits form a run starting at k. Lower bits fall out.
+            if op == BinaryOp::Ushr
+                && let Some(d) = self.fusable(a, inst)
+                && let InstData::Binary { op: BinaryOp::Band, args: [x, y] } = *self.f.inst(d)
+            {
+                for (src, mask) in [(x, y), (y, x)] {
+                    if let Some(field) = self.iconst(mask).map(|m| m >> k)
+                        && field != 0 && field & field.wrapping_add(1) == 0
+                    {
+                        self.fuse(d);
+                        self.consume(mask);
+                        let rn = self.reg(src);
+                        self.emit(MInst::Bfm { signed: false, sz, rd, rn, immr: k as u8, imms: (k + field.trailing_ones() - 1) as u8 });
+                        return;
+                    }
+                }
+            }
             let rn = self.reg(a);
             if k == 0 {
                 self.emit(MInst::Mov { rd, rm: rn });

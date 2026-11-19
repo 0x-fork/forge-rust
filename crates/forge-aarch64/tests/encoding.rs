@@ -567,3 +567,22 @@ fn materialized_constants_have_their_value() {
     let n = |v: u64| const_cost(v, Size::X);
     assert_eq!((n(0x5c5c_5c5c_5c5c_5c5c), n(0xfefe_fefe_fefe_feff), n(0xdfdf_dfdf_dfdf_dfe0)), (2, 2, 2));
 }
+
+#[test]
+fn masked_shift_selects_a_bitfield_extract() {
+    use forge_aarch64::abi::Platform;
+    use forge_aarch64::lower::{Lower, LowerCtx};
+    use forge_ir::parse::parse_module;
+
+    // The high nibble is the inline string length. Lower bits of the
+    // mask do not survive the shift, but a hole inside the field does.
+    for (mask, extract) in [(0xf0, true), (0xf3, true), (0xd0, false)] {
+        let m = parse_module(&format!(
+            "func @length(i64) -> i64 export {{\nblock0(v0: i64):\n  v1 = iconst.i64 {mask}\n  v2 = band v0, v1\n  v3 = iconst.i64 4\n  v4 = ushr v2, v3\n  return v4\n}}"
+        )).unwrap();
+        let f = m.body(m.decls.func_by_name("length").unwrap()).unwrap();
+        let mut c = LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, x18: false, cur_block: 0 }.run().unwrap();
+        assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::Bfm { signed: false, sz: Size::X, immr: 4, imms: 7, .. })), extract);
+    }
+}
