@@ -1010,11 +1010,19 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
         _ => label_off[forward[f.label as usize] as usize],
     };
+    // (A call that does not return ends a run like an unconditional
+    // branch: `FORGE_NO_DEAD_END_RUNS=1` turns that off.)
+    static NO_DEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dead: &[u32] = if *NO_DEAD.get_or_init(|| std::env::var_os("FORGE_NO_DEAD_END_RUNS").is_some()) || !ec.dead_ends.windows(2).all(|w| w[0] < w[1]) {
+        &[]
+    } else {
+        &ec.dead_ends
+    };
     // Some `b` goes to an instruction that follows an unconditional one?
     let any = ec.fixups.iter().any(|f| {
         matches!(f.kind, FixKind::B26 | FixKind::B26At) && {
             let t = dest(&ec.label_off, &ec.forward, f) as usize;
-            t >= 4 && t < len && t % 4 == 0 && uncond(word(&ec.code, t / 4 - 1))
+            t >= 4 && t < len && t % 4 == 0 && (uncond(word(&ec.code, t / 4 - 1)) || dead.binary_search(&(t as u32)).is_ok())
         }
     });
     if !any {
@@ -1031,6 +1039,7 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     // Run starts (word indices), in order.
     let mut starts: Vec<u32> = Vec::new();
     let mut ended = true;
+    let mut next_dead = 0;
     for (i, word_state) in state.iter_mut().enumerate() {
         if *word_state & TABLE != 0 {
             ended = true;
@@ -1040,7 +1049,10 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
             *word_state |= START;
             starts.push(i as u32);
         }
-        ended = uncond(word(&ec.code, i));
+        while next_dead < dead.len() && (dead[next_dead] as usize) < 4 * (i + 1) {
+            next_dead += 1;
+        }
+        ended = uncond(word(&ec.code, i)) || (next_dead < dead.len() && dead[next_dead] as usize == 4 * (i + 1));
     }
     let nr = starts.len();
     let run_of = |starts: &[u32], i: usize| starts.partition_point(|&s| s as usize <= i) - 1;
@@ -1424,6 +1436,12 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
         }
         for pos in &mut ec.win_epilogues {
             *pos = shift(*pos);
+        }
+        // A dead end whose call went away is none: the code after it now
+        // follows whatever stood before the removed words.
+        ec.dead_ends.retain(|&d| merges.get(merges.partition_point(|m| m.1 < d)).is_none_or(|m| m.0 >= d));
+        for d in ec.dead_ends.iter_mut() {
+            *d = shift(*d);
         }
         let mut to = 0;
         for (i, &word_state) in state.iter().enumerate() {
