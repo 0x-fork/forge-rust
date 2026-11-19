@@ -44,6 +44,7 @@ flags=(--edition=2021 --target "$target" --crate-type=lib --emit=obj -Cpanic=abo
 "${rustc[@]}" "${flags[@]}" "$root/tests/windows-arm64/provider.rs" -o "$out/provider.obj"
 "$lld" -flavor link /dll /noentry /nodefaultlib /export:forge_shared,DATA /export:check_shared \
     "$out/provider.obj" "/out:$out/provider.dll" "/implib:$out/provider.lib"
+libdir=$("${rustc[@]}" --target "$target" --print target-libdir)
 for backend in llvm forge; do
     backend_flags=()
     if [[ $backend == forge ]]; then backend_flags=("-Zcodegen-backend=$plugin"); fi
@@ -51,4 +52,12 @@ for backend in llvm forge; do
     "$lld" -flavor link /subsystem:console /entry:mainCRTStartup /nodefaultlib "$out/consumer.obj" "$out/provider.lib" "/out:$out/consumer.exe"
     "${runner[@]}" "$out/consumer.exe"
     echo "$target: $backend read and updated the exported DLL data"
+
+    # A cross-linker may bring its own libatomic. Link an atomic workload
+    # against only the Rust sysroot to check the ordinary MSVC dependency.
+    "${rustc[@]}" "${flags[@]}" "${backend_flags[@]}" "$root/tests/windows-arm64/atomic.rs" -o "$out/atomic.obj"
+    "$lld" -flavor link /entry:mainCRTStartup /subsystem:console /nodefaultlib \
+        "$out/atomic.obj" "$libdir"/libcompiler_builtins-*.rlib "/out:$out/atomic.exe"
+    "${runner[@]}" "$out/atomic.exe"
+    echo "$target: $backend 128-bit atomics ran with only Rust compiler-builtins"
 done

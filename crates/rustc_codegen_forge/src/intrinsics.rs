@@ -582,12 +582,12 @@ fn wide_atomic_cas(fx: &mut FunctionCx<'_, '_, '_>, p: Value, expected: Value, n
     fx.lib_call("__atomic_compare_exchange", &tys, &[Type::I32], &[size, p, expected, new, order, order])[0]
 }
 
-/// Rust's AArch64 ELF sysroot provides the outlined CAS, including on
-/// Android where the generic libatomic functions are absent from a normal link.
+/// These Rust AArch64 sysroots provide the outlined CAS. Neither Android's
+/// NDK nor Microsoft's CRT supplies the generic libatomic calls.
 fn outlined_atomics(fx: &FunctionCx<'_, '_, '_>) -> bool {
     use rustc_target::spec::{Arch, Os};
     let target = &fx.tcx.sess.target;
-    target.arch == Arch::AArch64 && matches!(target.os, Os::Linux | Os::Android)
+    target.arch == Arch::AArch64 && (matches!(target.os, Os::Linux | Os::Android) || (target.os == Os::Windows && target.is_like_msvc))
 }
 
 /// Compute the value from an observation confirmed by a successful CAS.
