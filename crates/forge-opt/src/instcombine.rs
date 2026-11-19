@@ -1085,6 +1085,18 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 return Act::Rewrite(InstData::Binary { op: Iadd, args: [x, v] });
             }
             if let Some(InstData::Binary { op: Isub, args: [x, y] }) = da {
+                // ((x + c) - y) - c and (x - (y + c)) + c both give
+                // x - y, also when an increment of a slice index wraps.
+                if let Some(InstData::Binary { op: Iadd, args: [base, offset] }) = c.def(x)
+                    && c.ic(offset) == Some(mask(ty, k.wrapping_neg()))
+                {
+                    return Act::Rewrite(InstData::Binary { op: Isub, args: [base, y] });
+                }
+                if let Some(InstData::Binary { op: Iadd, args: [base, offset] }) = c.def(y)
+                    && c.ic(offset) == Some(k)
+                {
+                    return Act::Rewrite(InstData::Binary { op: Isub, args: [x, base] });
+                }
                 // (k1 - y) + k  =>  (k1 + k) - y
                 if let Some(k1) = c.ic(x)
                     && let Some(v) = c.konst(ty, k.wrapping_add(k1))

@@ -1191,10 +1191,10 @@ pub fn devirtualize(f: &mut Function, decls: &ModuleDecls) {
 
 /// A call site that runs in at most one call of its function out of
 /// `1 << RARE_SHIFT` (as [`rare_blocks`] estimates it) takes callees up
-/// to `RARE_THRESHOLD` only, the O2 threshold: what an inlined body saves
+/// to `O2_THRESHOLD` only, the O2 threshold: what an inlined body saves
 /// there is that much less often, what it costs in size is the same.
 const RARE_SHIFT: u32 = 3;
-const RARE_THRESHOLD: usize = 45;
+const O2_THRESHOLD: usize = 45;
 
 /// The blocks of `f` that run in at most one call of `f` out of
 /// `1 << RARE_SHIFT`, by a static estimate: every `switch` (a `match` on
@@ -1300,6 +1300,7 @@ const BIG_CALLER: usize = 150;
 /// functions; at 8, by 64 bytes). `FORGE_XCRATE_INLINE` overrides it
 /// (0: none).
 const XCRATE_THRESHOLD: usize = 8;
+
 const BIG_CALLER_THRESHOLD: usize = 45;
 const BIG_SINGLE_CALLER: usize = 500;
 const BIG_CALLER_MEET: usize = 110;
@@ -1393,7 +1394,7 @@ fn should_inline(
     let base = match level {
         OptLevel::O0 => return None,
         OptLevel::O1 => 6,
-        OptLevel::O2 => 45,
+        OptLevel::O2 => O2_THRESHOLD,
         OptLevel::O3 => 110,
     };
     let base = crate::options().inline_threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
@@ -1472,6 +1473,32 @@ fn slot_of(f: &Function, v: Value) -> Option<u32> {
         }
     }
     None
+}
+
+/// At a loop call with a borrowed search key, use the regular O2 loop
+/// budget. Inlining lets SROA see a key built on the stack and lets LICM
+/// lift its loads out of the scan. Keep the smaller cross-crate limit for
+/// calls that compare two elements fetched during the iteration.
+fn loop_key_predicate(f: &Function, args: ValueList, body: &Function, depth: &[u32], call_depth: u32, home: &mut Option<Vec<Block>>) -> bool {
+    let [a, b] = f.list(args) else { return false };
+    if body.ro_args.len() != 2 || !matches!(body.sig.returns.as_slice(), [r] if r.ty == Type::I8) {
+        return false;
+    }
+    [*a, *b].iter().any(|&v| {
+        if slot_of(f, v).is_some() {
+            return true;
+        }
+        let block = match f.value_def(f.resolve(v)) {
+            ValueDef::Param(b, _) => b,
+            ValueDef::Result(i, _) => {
+                let blocks = home.get_or_insert_with(|| crate::util::inst_blocks(f));
+                let Some(&b) = blocks.get(i.index()) else { return false };
+                b
+            }
+            ValueDef::Alias(_) => unreachable!(),
+        };
+        depth.get(block.index()).is_some_and(|&d| d < call_depth)
+    })
 }
 
 /// The stack slots `v` (or the pointer it is an offset of) was loaded
@@ -1649,7 +1676,8 @@ fn inline_into(
     // shows is a callee that became local with this one call site: it
     // moves here.
     let pre = f.pre_opt;
-    let xlimit = crate::options().xcrate_inline.unwrap_or(XCRATE_THRESHOLD);
+    let xoverride = crate::options().xcrate_inline;
+    let xlimit = xoverride.unwrap_or(XCRATE_THRESHOLD);
     let xcrate = |g: FuncId| pre && xlimit > 0 && decls.from_another_module(fid, g);
     let judged = |g: FuncId| pre && !(decls.func(g).linkage == Linkage::Local && info.call_sites[g.index()] == 1 && !info.addr_taken.contains(g.index())) && !xcrate(g);
     let any = direct_callees(f).any(|g| {
@@ -1694,6 +1722,7 @@ fn inline_into(
     // has constant arguments that cut its callee down (`pruned_cost`).
     let mut pruned_only: rustc_hash::FxHashSet<Block> = Default::default();
     let mut dinfo: Option<DropInfo> = None;
+    let mut key_home = None;
     let mut big: Option<CallerInfo> = None;
     // Copies taken per callee (see `REPEAT_MAX`).
     let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
@@ -1747,7 +1776,7 @@ fn inline_into(
                 if lvl_depth == 0 && rare.get(b.index()).copied().unwrap_or(false) {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
-                    let limit = RARE_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
+                    let limit = O2_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
                     choice = choice.filter(|&(cost, _)| cost <= limit || single || d.inline == InlineHint::Always);
                 }
                 // A large caller, outside its loops (see `BIG_CALLER`).
@@ -1772,6 +1801,11 @@ fn inline_into(
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     if !single {
                         let dn = done[callee.index()].get().unwrap();
+                        let xlimit = if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, &dn.body, &depth, lvl_depth, &mut key_home) {
+                            O2_THRESHOLD + O2_THRESHOLD / 2
+                        } else {
+                            xlimit
+                        };
                         choice = match choice {
                             Some((cost, false)) if cost > xlimit => {
                                 let plan = dn.partial.as_ref().filter(|p| p.fast_cost <= xlimit);

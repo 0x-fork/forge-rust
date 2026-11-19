@@ -10331,3 +10331,316 @@ block0(x: i64):
     let m = opt(src, OptLevel::O2, &[("test", vec![Val::i64(37)])]);
     assert_not(&text(&m, "test"), "call @change");
 }
+
+#[test]
+fn slice_compare_tests_first_byte_only_for_nonempty_prefix() {
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import nounwind
+func @compare(i64, i64, i64, i64) -> i32 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = stack_addr ss0
+  v5 = stack_addr ss1
+  store v0, v4
+  store v1, v5
+  v6 = icmp ult v2, v3
+  v7 = select v6, v2, v3
+  v8 = call @memcmp(v4, v5, v7)
+  return v8
+}
+"#;
+    let m = passes(src, &["slice_cmp"]);
+    let t = text(&m, "compare");
+    assert_has(&t, "brif v7");
+    assert_eq!(count(&t, "load.i8"), 2);
+    let mut runs = Vec::new();
+    for (a, b) in [(0xff, 0), (0, 0xff), (0xff00, 0x0100), (0x1234, 0x1234)] {
+        for (n, k) in [(0, 8), (8, 0), (1, 8), (8, 2), (8, 8)] {
+            runs.push(("compare", vec![Val::u64(a), Val::u64(b), Val::u64(n), Val::u64(k)]));
+        }
+    }
+    check_runs(src, &m, &runs);
+}
+
+#[test]
+fn slice_order_uses_the_length_tie_break_only_on_equal_prefixes() {
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import nounwind
+func @order(i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(a: i64, b: i64, n: i64, k: i64):
+  left = stack_addr ss0
+  right = stack_addr ss1
+  store a, left
+  store b, right
+  diff = isub n, k
+  len = umin n, k
+  raw = call @memcmp(left, right, len)
+  wide = sext.i64 raw
+  order = select wide, wide, diff
+  return order
+}"#;
+    let mut runs = Vec::new();
+    for (a, b) in [(0, 255), (255, 0), (0xaa55, 0x1155), (0xcafe, 0xcafe)] {
+        for (n, k) in [(0, 0), (0, 8), (8, 0), (1, 8), (8, 2), (8, 8)] {
+            runs.push(("order", vec![Val::u64(a), Val::u64(b), Val::u64(n), Val::u64(k)]));
+        }
+    }
+    let live = src.replace("return order", "both = bxor wide, order\n  return both");
+    for (source, folded) in [(src, true), (live.as_str(), false)] {
+        let m = passes(source, &["slice_cmp"]);
+        check_runs(source, &m, &runs);
+        let f = m.body(m.decls.func_by_name("order").unwrap()).unwrap();
+        let block_with = |op: &str| f.layout_insts().find(|&(_, i)| f.inst(i).opcode_name() == op).unwrap().0;
+        assert_eq!(block_with("call") == block_with("select"), folded);
+    }
+}
+
+#[test]
+fn cross_crate_scan_inlines_a_predicate_on_a_borrowed_key() {
+    let scan = r#"
+decl @matches(i64, i64) -> i8 import
+func @scan(i64, i64, i64) -> i8 export {
+  pre_opt 0
+block0(v0: i64, v1: i64, v2: i64):
+  jump block1(v1)
+block1(v3: i64):
+  v4 = call @matches(v0, v3)
+  brif v4, block3, block2
+block2:
+  v5 = iconst.i64 32
+  v6 = iadd v3, v5
+  v7 = icmp ne v6, v2
+  brif v7, block1(v6), block3
+block3:
+  return v4
+}
+func @preloaded(i64, i64, i64) -> i8 export {
+  pre_opt 0
+block0(key_addr: i64, start: i64, end: i64):
+  key = load.i64 key_addr
+  jump block1(start)
+block1(element: i64):
+  found = call @matches(key, element)
+  brif found, block2, block3
+block3:
+  step = iconst.i64 32
+  next = iadd element, step
+  more = icmp ne next, end
+  brif more, block1(next), block2
+block2:
+  return found
+}
+func @varying(i64, i64) -> i8 export {
+  pre_opt 0
+block0(start: i64, end: i64):
+  jump block1(start)
+block1(element: i64):
+  key = load.i64 element
+  found = call @matches(key, element)
+  brif found, block2, block3
+block3:
+  step = iconst.i64 32
+  next = iadd element, step
+  more = icmp ne next, end
+  brif more, block1(next), block2
+block2:
+  return found
+}
+func @predicate_address() -> i64 export {
+block0:
+  v0 = symbol_addr @matches
+  return v0
+}
+func @once(i64, i64) -> i8 export {
+  pre_opt 0
+block0(v0: i64, v1: i64):
+  v2 = call @matches(v0, v1)
+  return v2
+}
+"#;
+    let predicate = r#"
+func @matches(i64, i64) -> i8 hidden {
+  pre_opt 0
+  ro_args 0 32 1 32
+block0(v0: i64, v1: i64):
+  v2 = load.i64 v0
+  v3 = load.i64 v1
+  v4 = bxor v2, v3
+  v5 = load.i64 v0+8
+  v6 = load.i64 v1+8
+  v7 = bxor v5, v6
+  v8 = bor v4, v7
+  v9 = load.i64 v0+16
+  v10 = load.i64 v1+16
+  v11 = bxor v9, v10
+  v12 = bor v8, v11
+  v13 = iconst.i64 0
+  v14 = icmp eq v12, v13
+  return v14
+}
+"#;
+    let mut m = forge_ir::merge_modules(vec![parse(scan), parse(predicate)]);
+    m.decls.whole_program = true;
+    optimize_module(&mut m, OptLevel::O2);
+    verify_module(&m).unwrap();
+    assert_not(&whole(&m, "scan"), "call @matches");
+    assert_not(&whole(&m, "preloaded"), "call @matches");
+    assert_has(&whole(&m, "varying"), "call @matches");
+    assert_has(&whole(&m, "once"), "call @matches");
+}
+
+#[test]
+fn opposite_constant_offsets_cancel_across_subtraction() {
+    let src = r#"
+func @remaining(i8, i8) -> i8 export {
+block0(x: i8, index: i8):
+  one = iconst.i8 1
+  end = iadd x, one
+  count = isub end, index
+  result = isub count, one
+  return result
+}
+func @offset_index(i8, i8) -> i8 export {
+block0(x: i8, index: i8):
+  one = iconst.i8 1
+  next = iadd index, one
+  count = isub x, next
+  result = iadd count, one
+  return result
+}"#;
+    let runs: Vec<_> = ["remaining", "offset_index"].into_iter()
+        .flat_map(|f| [(0, 0), (0, 255), (255, 0), (128, 127), (17, 29)].map(|(x, y)| (f, vec![Val::i8(x as i8), Val::i8(y as i8)])))
+        .collect();
+    let m = opt(src, OptLevel::O2, &runs);
+    for f in ["remaining", "offset_index"] {
+        let ir = text(&m, f);
+        assert_eq!(count(&ir, "isub"), 1, "{ir}");
+        assert_not(&ir, "iadd");
+    }
+}
+
+#[test]
+fn short_record_shifts_preserve_overlapping_bytes() {
+    // Read every word after sliding in each direction. Counts one through four
+    // share inline copies. Zero, longer and wrapping counts use memmove.
+    let init: String = (0..32).map(|n| format!(
+        "  word{n} = iconst.i64 {}\n  store word{n}, base+{}\n", (n + 1) * 0x0102_0304_0506i64, n * 8
+    )).collect();
+    for (bytes, scale, factor) in [(16u64, "ishl", 4), (24, "imul", 24), (32, "ishl", 5)] {
+        for step in [-1, 1, 2] {
+            let src = format!("
+func @shift(i64, i64, i64) -> i64 export {{
+  ss0 = slot 256 align 16
+block0(index: i64, count: i64, read: i64):
+  base = stack_addr ss0
+{init}  step = iconst.i64 {step}
+  next = iadd index, step
+  factor = iconst.i64 {factor}
+  from = {scale} index, factor
+  to = {scale} next, factor
+  source = iadd base, from
+  dest = iadd to, base
+  len = {scale} count, factor
+  memmove dest, source, len
+  probe = iadd base, read
+  word = load.i64 probe
+  return word
+}}");
+            let m = passes(&src, &["small_copy"]);
+            let f = m.body(m.decls.func_by_name("shift").unwrap()).unwrap();
+            let cases: Vec<_> = f.switches.iter().flat_map(|t| t.cases.iter().map(|entry| entry.0)).collect();
+            let expected: &[u64] = if step == 2 { &[] } else { &[1, 2, 3, 4] };
+            assert_eq!(cases, expected);
+            let mut runs = Vec::new();
+            let wrap = 1u64 << (64 - bytes.trailing_zeros());
+            for count in [0u64, 1, 2, 3, 4, 5, wrap, wrap + 1] {
+                for offset in (0..256).step_by(8) {
+                    runs.push(("shift", vec![Val::u64(1), Val::u64(count), Val::u64(offset)]));
+                }
+            }
+            check_runs(&src, &m, &runs);
+        }
+    }
+}
+
+#[test]
+fn slice_order_branches_directly_on_unequal_unsigned_bytes() {
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import nounwind
+func @compare(i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(a: i64, b: i64, n: i64, k: i64):
+  left = stack_addr ss0
+  right = stack_addr ss1
+  store a, left
+  store b, right
+  diff = isub n, k
+  len = umin n, k
+  zero = iconst.i64 0
+  raw = call @memcmp(left, right, len)
+  wide = sext.i64 raw
+  order = select wide, wide, diff
+  pos = icmp slt zero, order
+  neg = icmp sgt zero, order
+  tag = isub pos, neg
+  switch tag, block3 [255: block1(a), 0: block2, 1: block1(b)]
+block1(v: i64):
+  return v
+block2:
+  return zero
+block3:
+  trap 1
+}"#;
+    let mut runs = Vec::new();
+    for (a, b) in [(0, 255), (255, 0), (0xaa55, 0x1155), (0xcafe, 0xcafe)] {
+        for (n, k) in [(0, 0), (0, 8), (8, 0), (1, 8), (8, 2), (8, 8)] {
+            runs.push(("compare", vec![Val::u64(a), Val::u64(b), Val::u64(n), Val::u64(k)]));
+        }
+    }
+    let live = src.replace("block1(a)", "block1(order)");
+    let reversed = src.replace("zero, order", "order, zero");
+    for (source, direct) in [(src, true), (reversed.as_str(), true), (live.as_str(), false)] {
+        let m = passes(source, &["slice_cmp"]);
+        assert_eq!(text(&m, "compare").contains("icmp ult"), direct);
+        check_runs(source, &m, &runs);
+    }
+}
+
+#[test]
+fn record_shift_indices_wrap_when_decomposing_a_stack_address() {
+    // The index crosses i64::MAX when its stack offset is included.
+    // Subtract the scaled index from the base so the move stays in the slot.
+    let src = r#"
+func @shift(i64) -> i64 export {
+  ss0 = slot 64 align 16
+block0(count: i64):
+  buf = stack_addr ss0
+  addr = stack_addr ss0+8
+  max = iconst.i64 9223372036854775807
+  index = iadd addr, max
+  one = iconst.i64 1
+  next = iadd index, one
+  bits = iconst.i64 4
+  from = ishl index, bits
+  to = ishl next, bits
+  base = isub buf, from
+  source = iadd base, from
+  dest = iadd base, to
+  len = ishl count, bits
+  value = iconst.i64 37
+  zero = iconst.i64 0
+  store value, buf
+  store zero, buf+8
+  store zero, buf+16
+  memmove dest, source, len
+  probe = load.i64 buf+16
+  return probe
+}"#;
+    let m = passes(src, &["small_copy"]);
+    assert_has(&text(&m, "shift"), "switch");
+    check_runs(src, &m, &[("shift", vec![Val::u64(0)]), ("shift", vec![Val::u64(1)])]);
+}

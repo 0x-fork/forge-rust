@@ -63,8 +63,8 @@ pub fn decompose(f: &Function, addr: Value, off: i64) -> (Base, i64) {
             return (Base::Unknown, 0);
         }
         match f.value_inst_data(v) {
-            Some(&InstData::StackAddr { slot, offset }) => return (Base::Slot(slot), off + offset as i64),
-            Some(&InstData::SymbolAddr { sym, offset }) => return (Base::Sym(sym), off + offset as i64),
+            Some(&InstData::StackAddr { slot, offset }) => return (Base::Slot(slot), off.wrapping_add(i64::from(offset))),
+            Some(&InstData::SymbolAddr { sym, offset }) => return (Base::Sym(sym), off.wrapping_add(i64::from(offset))),
             Some(&InstData::TlsAddr { data }) => return (Base::Tls(data), off),
             Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => v = f.resolve(arg),
             Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {

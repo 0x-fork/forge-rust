@@ -2181,6 +2181,18 @@ fn emit_body(
                 skip_at = j;
                 continue;
             }
+            // Slice ordering needs both the length difference and the shorter
+            // length. SUBS provides the difference and sets the flags for CSEL.
+            if skip_at == NONE && bumped.is_none() && i + 1 < mb.end
+                && edits.get(ek).is_none_or(|e| e.gap != i + 1)
+                && let Some(fused) = sub_with_compare(mi, lc.insts[i as usize + 1])
+            {
+                em.emit_inst(&fused, next, forward, &lc.jt_targets)?;
+                em.cp_after(&mi);
+                em.last_cmp = Some(lc.insts[i as usize + 1]);
+                skip_at = i + 1;
+                continue;
+            }
             // A compare identical to the last one, with neither the flags
             // nor its registers changed since, is redundant (`a < b` then
             // `a == b` on the same operands, as in tuple comparisons).
@@ -2483,6 +2495,16 @@ fn post_index(a: &MInst, b: &MInst) -> Option<u32> {
         return None;
     }
     Some(enc_ldst_simm9(base, h(rt), h(rn), k) | 0x400)
+}
+
+/// A subtraction and an adjacent comparison of the same original operands.
+fn sub_with_compare(sub: MInst, cmp: MInst) -> Option<MInst> {
+    let MInst::AluRRR { op: AluOp::Sub, sz, rd, rn, rm } = sub else { return None };
+    if rd == rn || rd == rm || rd == zr() {
+        return None;
+    }
+    let expected = MInst::AluRRR { op: AluOp::Subs, sz, rd: zr(), rn, rm };
+    (cmp == expected).then_some(MInst::AluRRR { op: AluOp::Subs, sz, rd, rn, rm })
 }
 
 /// A flag-setting compare with no other effect.

@@ -51,6 +51,7 @@ pub mod sink;
 pub mod slp;
 pub mod runroll;
 pub mod slotfwd;
+pub mod slicecmp;
 pub mod smallcopy;
 pub mod vecload;
 pub mod fsched;
@@ -133,6 +134,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "tagsplit", run: tagsplit::run },
     Pass { name: "heapfwd", run: heapfwd::run },
     Pass { name: "heap2stack", run: heap2stack::run },
+    Pass { name: "slice_cmp", run: slicecmp::run },
     Pass { name: "small_copy", run: smallcopy::run },
     Pass { name: "peel", run: peel::run },
     Pass { name: "rewalk", run: rewalk::run },
@@ -237,6 +239,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "cfg_simplify",
             // Allocations that threading left alone with their free.
             "heap2stack",
+            "slice_cmp",
             "small_copy",
             "fsched",
             "switch_branches",
@@ -290,6 +293,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "cfg_simplify",
             // Allocations that threading left alone with their free.
             "heap2stack",
+            "slice_cmp",
             "small_copy",
             "fsched",
             "switch_branches",
@@ -348,12 +352,12 @@ pub(crate) fn options() -> &'static Options {
     })
 }
 
-static PASS_NANOS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
-static PASS_RUNS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+static PASS_NANOS: [AtomicU64; PASSES.len()] = [const { AtomicU64::new(0) }; PASSES.len()];
+static PASS_RUNS: [AtomicU64; PASSES.len()] = [const { AtomicU64::new(0) }; PASSES.len()];
 /// Time and count of the runs that changed nothing (what a cheaper
 /// "nothing to do" check could save).
-static PASS_IDLE_NANOS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
-static PASS_IDLE_RUNS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+static PASS_IDLE_NANOS: [AtomicU64; PASSES.len()] = [const { AtomicU64::new(0) }; PASSES.len()];
+static PASS_IDLE_RUNS: [AtomicU64; PASSES.len()] = [const { AtomicU64::new(0) }; PASSES.len()];
 pub(crate) static INLINE_NANOS: AtomicU64 = AtomicU64::new(0);
 /// Time in `fnattr`: per-function summaries, and the module-wide solve.
 pub(crate) static FNATTR_NANOS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -437,7 +441,7 @@ pub(crate) fn run_pass_indices(indices: impl IntoIterator<Item = usize>, func: &
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
     let mut epoch = 0u32;
-    let mut clean_at = [u32::MAX; 40];
+    let mut clean_at = [u32::MAX; PASSES.len()];
     let disabled = &opts.disabled;
     let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
     // Alias facts are shared between steps of this pipeline only.
