@@ -449,16 +449,18 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
         out.decls.unwind |= decls.unwind;
         out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
         out.decls.unreachable_traps |= decls.unreachable_traps;
-        bodies.resize_with(decls.funcs.len(), || None);
-        // Function declarations.
-        let mut fmap = Vec::with_capacity(decls.funcs.len());
-        let mut keep = vec![false; decls.funcs.len()];
-        for (i, d) in decls.funcs.iter().enumerate() {
+        // Function declarations: moved into the result, not copied (a
+        // whole program is half a million of them, most seen first here).
+        let funcs = std::mem::take(&mut decls.funcs);
+        bodies.resize_with(funcs.len(), || None);
+        let mut fmap = Vec::with_capacity(funcs.len());
+        let mut keep = vec![false; funcs.len()];
+        for (i, d) in funcs.into_iter().enumerate() {
             let defined = bodies[i].is_some();
             let id = match out.decls.func_by_name(&d.name) {
                 None => {
                     keep[i] = defined;
-                    out.decls.push_func(d.clone())
+                    out.decls.push_func(d)
                 }
                 Some(e) => {
                     let ed = &out.decls.funcs[e.index()];
@@ -467,8 +469,9 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         home[e.index()] = HOME_SHARED;
                         e
                     } else if d.linkage == Linkage::Local {
-                        let mut nd = d.clone();
-                        nd.name = out.decls.fresh_name(&d.name, true);
+                        let name = out.decls.fresh_name(&d.name, true);
+                        let mut nd = d;
+                        nd.name = name;
                         keep[i] = defined;
                         out.decls.push_func(nd)
                     } else if el == Linkage::Local {
@@ -476,7 +479,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         let n = out.decls.fresh_name(&d.name, true);
                         out.decls.rename_func(e, n);
                         keep[i] = defined;
-                        out.decls.push_func(d.clone())
+                        out.decls.push_func(d)
                     } else if !d.linkage.is_definition() {
                         // A regular import makes an unresolved reference strong.
                         let ed = &mut out.decls.funcs[e.index()];
@@ -491,7 +494,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         e
                     } else if d.linkage.supersedes(el) {
                         let ed = &mut out.decls.funcs[e.index()];
-                        let mut replacement = d.clone();
+                        let mut replacement = d;
                         if !el.is_definition() {
                             replacement.noreturn |= ed.noreturn;
                             replacement.nounwind |= ed.nounwind;
@@ -525,8 +528,10 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
         // Data declarations (contents are copied once all ids are known).
         let mut dmap = Vec::with_capacity(decls.datas.len());
         let mut keep_data = vec![false; decls.datas.len()];
-        for (i, d) in decls.datas.iter().enumerate() {
+        for (i, d) in decls.datas.iter_mut().enumerate() {
             let defined = d.linkage.is_definition();
+            // (The declaration is copied without its contents.)
+            let contents = (std::mem::take(&mut d.bytes), std::mem::take(&mut d.relocs));
             let id = match out.decls.data_by_name(&d.name) {
                 None => {
                     keep_data[i] = defined;
@@ -554,6 +559,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                     }
                 }
             };
+            (d.bytes, d.relocs) = contents;
             dmap.push(id);
         }
         let map_sym = |s: Symbol| match s {

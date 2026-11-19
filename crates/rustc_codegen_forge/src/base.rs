@@ -675,7 +675,9 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     {
         eprintln!("{}", forge_ir::print::function_to_string(&func, Some(&mcx.module.decls)));
     }
-    if (cfg!(debug_assertions) || crate::env_flag("FORGE_VERIFY"))
+    // (Per function: the environment is read once.)
+    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if (cfg!(debug_assertions) || *VERIFY.get_or_init(|| crate::env_flag("FORGE_VERIFY")))
         && let Err(e) = forge_ir::verify::verify_function(&func, Some(&mcx.module.decls))
     {
         eprintln!("{}", forge_ir::print::function_to_string(&func, Some(&mcx.module.decls)));

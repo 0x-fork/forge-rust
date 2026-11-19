@@ -174,9 +174,17 @@ pub fn compile_module_hooked(
         .map_err(|e| Error(e.to_string()))?;
     lap("object");
     stats.code_bytes = funcs.iter().map(|(_, f)| f.code.len()).sum();
-    if time {
+    // The object is written: a large module and its code are freed on
+    // another thread (55 ms for carnet's bench executable, on the thread
+    // the link waits for). If the thread cannot be started, the closure
+    // is dropped here.
+    if funcs.len() >= 2048 {
+        let _ = std::thread::Builder::new().spawn(move || drop((funcs, module)));
+    } else {
         drop(funcs);
         drop(module);
+    }
+    if time {
         lap("free");
         let text: Vec<String> = phases.iter().map(|(n, d)| format!("{n} {:.1}", d.as_secs_f64() * 1e3)).collect();
         eprintln!("[forge] phases (ms): {}", text.join(", "));

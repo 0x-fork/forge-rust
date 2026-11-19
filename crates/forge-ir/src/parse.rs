@@ -92,7 +92,10 @@ fn lex(src: &str, first_line: u32) -> Result<Lexed<'_>, ParseError> {
     let b = src.as_bytes();
     let mut i = 0;
     let mut line = first_line;
-    let mut toks = Vec::new();
+    // About one token per 5.6 bytes of a crate's module (loro_internal):
+    // sized ahead, the tokens (48 bytes each) are not copied again and
+    // again as the vector grows.
+    let mut toks = Vec::with_capacity(src.len() / 5 + 16);
     let err = |line, msg: String| ParseError { line, msg };
     while i < b.len() {
         let c = b[i];

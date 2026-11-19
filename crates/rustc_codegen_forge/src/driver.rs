@@ -489,8 +489,10 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
                 crate::backend::ir::merge_identical_consts(&mut m);
             }
             let mut internalized = 0;
+            // (Read once: the lookup was 2% of this step for carnet's bench.)
+            let internalize = !crate::env_flag("FORGE_LTO_NO_INTERNALIZE");
             for (i, d) in m.decls.funcs.iter_mut().enumerate() {
-                if !crate::env_flag("FORGE_LTO_NO_INTERNALIZE") && matches!(d.linkage, Linkage::Hidden | Linkage::Export)
+                if internalize && matches!(d.linkage, Linkage::Hidden | Linkage::Export)
                     && m.bodies.get(i).is_some_and(|b| b.is_some())
                     && private.contains(&d.name)
                     && !asm_syms.contains(&d.name)
