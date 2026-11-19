@@ -136,12 +136,15 @@ pub struct Reloc {
 }
 
 /// Unwind information for one function.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum UnwindInfo {
     #[default]
     None,
     /// Mach-O compact unwind encoding (`__LD,__compact_unwind`).
     CompactUnwind(u32),
+    /// Windows ARM64 frame encoding and byte offsets of return/tail-call
+    /// epilogues in the final code. Each restores the same set of registers.
+    WindowsArm64 { frame: u32, reset_sp: bool, epilogues: Box<[u32]> },
 }
 
 /// The output of compiling one function.

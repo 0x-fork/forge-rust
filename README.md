@@ -1240,9 +1240,10 @@ records using stub system libraries and needs no runtime.
 
 The run check also reads and updates exported native DLL data through a Rust
 foreign static. Known gaps include Rust-to-Rust dynamic data linkage,
-the fast-fail code of `__fastfail`,
-epilogue unwind codes, objects needing more than 2^16 sections lose
-per-function garbage collection.
+the fast-fail code of `__fastfail`, and reduced function-level garbage
+collection in objects needing more than 2^16 sections. Generated framed
+functions describe returns and tail-call epilogues in `.xdata`. The runtime
+check uses `RtlVirtualUnwind` at a return to verify the caller’s registers.
 
 ## Unwinding
 

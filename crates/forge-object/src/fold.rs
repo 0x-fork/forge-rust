@@ -5,7 +5,7 @@ use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbo
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 
-type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, UnwindInfo, &'a [u8], u32);
+type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32);
 
 /// Name prefix of the anonymous constant allocations made by the rustc
 /// frontend (string literals, vtables, promoted constants). Their address
@@ -80,7 +80,7 @@ fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32
                     r
                 })
                 .collect();
-            class[k] = *seen.entry((&cf.code[..], relocs, cf.unwind, &cf.lsda[..], cf.align)).or_insert(k as u32);
+            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align)).or_insert(k as u32);
         }
         let blank_f = IrSymbol::Func(FuncId::new(0));
         let blank_d = IrSymbol::Data(DataId::new(0));
@@ -188,7 +188,7 @@ fn fixed_point(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: 
                         r
                     })
                     .collect();
-                match seen.entry((&cf.code[..], relocs, cf.unwind, &cf.lsda[..], cf.align)) {
+                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align)) {
                     Entry::Occupied(e) => {
                         fcanon[k] = *e.get();
                         changed = true;

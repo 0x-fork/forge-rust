@@ -96,6 +96,9 @@ pub struct EmitCtx {
     call_sites: Vec<(u32, u32, bool)>,
     /// (offset of the call, packed source location): line-table rows.
     lines: Vec<(u32, u32)>,
+    /// Windows ARM64 epilogue offsets. The extent includes the final branch.
+    win_epilogues: Vec<u32>,
+    win_epilogue_words: usize,
     /// `merge_jump_tails`: per code word, 1 = removed, 2 = kept as the
     /// copy others jump into, 3 = not comparable (fixup, relocation).
     word_state: Vec<u8>,
@@ -122,6 +125,7 @@ struct Emitter<'a> {
     infos: &'a [CallInfo],
     call_locs: &'a [u32],
     lines: &'a mut Vec<(u32, u32)>,
+    win_epilogues: &'a mut Vec<u32>,
     remat_def: &'a [u32],
     /// Copy tracking inside a block: `copies[r]` is the register whose value
     /// `r` currently duplicates (NO_COPY if unknown).
@@ -272,6 +276,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         ec.pool_fix.clear();
         ec.call_sites.clear();
         ec.lines.clear();
+        ec.win_epilogues.clear();
+        ec.win_epilogue_words = 2 + frame.pairs.len() + usize::from(frame.locals > 0 || frame.realign > 0);
         ec.label_off.clear();
         ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
         let slot_off = std::mem::take(&mut ec.slot_off);
@@ -280,6 +286,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             infos: &lc.call_infos,
             call_locs: &lc.call_locs,
             lines: &mut ec.lines,
+            win_epilogues: &mut ec.win_epilogues,
             remat_def: &ec.remat_def,
             copies: [NO_COPY; 64],
             removed_moves: 0,
@@ -407,7 +414,17 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             }
         }
         if ok {
-            let unwind = compact_unwind(&frame);
+            let frame_code = compact_unwind(&frame);
+            let unwind = if frame.ms && frame.needs_frame {
+                ec.win_epilogues.sort_unstable();
+                UnwindInfo::WindowsArm64 {
+                    frame: frame_code,
+                    reset_sp: frame.locals > 0 || frame.realign > 0,
+                    epilogues: ec.win_epilogues.as_slice().into(),
+                }
+            } else {
+                UnwindInfo::CompactUnwind(frame_code)
+            };
             let align = if ec.pool.is_empty() { 4 } else { 16 };
             let mut lsda = Vec::new();
             if !ec.call_sites.is_empty() {
@@ -510,6 +527,12 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             }
             for r in ec.relocs.iter() {
                 state[r.offset as usize / 4] = 3;
+            }
+            // An asynchronous stack walk can observe every instruction in
+            // a Windows epilogue. Keep its restore sequence contiguous.
+            for &start in &ec.win_epilogues {
+                let first = start as usize / 4;
+                state[first..first + ec.win_epilogue_words].fill(3);
             }
             for &(at, _) in ec.pool_fix.iter() {
                 state[at as usize / 4] = 3;
@@ -826,6 +849,9 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     for l in ec.lines.iter_mut() {
         l.0 = map(l.0);
     }
+    for pos in &mut ec.win_epilogues {
+        *pos = map(*pos);
+    }
     ec.code = out;
     4 * chained
 }
@@ -1088,6 +1114,9 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
         }
         for l in ec.lines.iter_mut() {
             l.0 = shift(l.0);
+        }
+        for pos in &mut ec.win_epilogues {
+            *pos = shift(*pos);
         }
         let mut to = 0;
         for (i, &word_state) in state.iter().enumerate() {
@@ -1406,9 +1435,9 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     Frame { ms: lc.ms_frame, needs_frame, pairs, cs_size, locals, realign, spill_base }
 }
 
-fn compact_unwind(fr: &Frame) -> UnwindInfo {
+fn compact_unwind(fr: &Frame) -> u32 {
     if !fr.needs_frame {
-        return UnwindInfo::CompactUnwind(0x0200_0000);
+        return 0x0200_0000;
     }
     let mut enc = 0x0400_0000;
     for &(a, _) in &fr.pairs {
@@ -1425,7 +1454,7 @@ fn compact_unwind(fr: &Frame) -> UnwindInfo {
             _ => 0,
         };
     }
-    UnwindInfo::CompactUnwind(enc)
+    enc
 }
 
 /// Blocks consisting of a lone jump with no allocator moves are skipped;
@@ -2236,6 +2265,9 @@ impl Emitter<'_> {
         let fr = self.frame;
         if !fr.needs_frame {
             return;
+        }
+        if fr.ms {
+            self.win_epilogues.push(self.pos());
         }
         let cs = fr.cs_size;
         if fr.locals > 0 || fr.realign > 0 {
