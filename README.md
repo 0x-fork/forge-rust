@@ -1244,6 +1244,9 @@ the fast-fail code of `__fastfail`, and reduced function-level garbage
 collection in objects needing more than 2^16 sections. Generated framed
 functions describe returns and tail-call epilogues in `.xdata`. The runtime
 check uses `RtlVirtualUnwind` at a return to verify the caller’s registers.
+Out-of-line AArch64 assembly uses COFF sections with SEH annotations for
+the wrapper’s frame and saved registers. The execution test looks up an
+instruction inside the assembly block with `RtlLookupFunctionEntry`.
 
 ## Unwinding
 

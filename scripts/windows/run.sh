@@ -21,9 +21,11 @@ if [[ -n ${WINDOWS_LINKER:-} ]]; then
     linker=("-Clinker=$WINDOWS_LINKER")
 fi
 export FORGE_EXPERIMENTAL_WINDOWS=1
-for name in hello arith semantics regress simd platform collections atomic128 unwind; do
+for name in hello arith semantics regress simd platform collections atomic128 unwind asm; do
     src="$root/tests/rust/$name.rs"
-    if [[ $name == unwind ]]; then src="$root/tests/windows-arm64/unwind.rs"; fi
+    case "$name" in
+        unwind|asm) src="$root/tests/windows-arm64/$name.rs" ;;
+    esac
     for backend in llvm forge; do
         flags=()
         if [[ $backend == forge ]]; then flags=("-Zcodegen-backend=$plugin"); fi
