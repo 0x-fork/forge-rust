@@ -586,3 +586,30 @@ fn masked_shift_selects_a_bitfield_extract() {
         assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::Bfm { signed: false, sz: Size::X, immr: 4, imms: 7, .. })), extract);
     }
 }
+
+#[test]
+fn subtraction_and_comparison_share_flags() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (ty, size) in [("i32", Size::W), ("i64", Size::X)] {
+        for (left, right, fuse) in [("v0", "v1", true), ("v1", "v0", false), ("v2", "v1", false)] {
+            let source = format!("func @diff({ty}, {ty}) -> {ty} export {{
+block0(v0: {ty}, v1: {ty}):
+  v2 = isub v0, v1
+  v3 = icmp ult {left}, {right}
+  v4 = select v3, v2, v1
+  return v4
+}}");
+            let m = parse_module(&source).unwrap();
+            let f = m.body(m.decls.func_by_name("diff").unwrap()).unwrap();
+            let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+            let subs = enc_alu_rrr(AluOp::Subs, size, 0, 0, 0);
+            let regs = (31 << 16) | (31 << 5) | 31;
+            let fused = code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                .any(|w| w & !regs == subs && w & 31 != 31);
+            assert_eq!(fused, fuse, "{source} {code:02x?}");
+        }
+    }
+}
