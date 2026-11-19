@@ -1448,9 +1448,33 @@ fn should_inline(
 /// (functions that allocate themselves) follow, up to
 /// `DROPPED_RESULT_NESTED`. Without the caller limit every `?` in a large
 /// parser qualifies and the code grows by a tenth for nothing.
+///
+/// The callee taken first must allocate itself as well. What the caller
+/// frees is otherwise not something this call built: `set.remove(k)` hands
+/// back what was in the set and the caller drops it, and `BTreeMap::remove`
+/// (995, no allocation in it) went into 25 small functions of carnet's
+/// perf bench, a `MapAccess::next_value` of 457 into 32, where no
+/// allocation met its release. A limit on the callee's call sites (32)
+/// took `BTreeMap::insert` (170, 110 to 1 000 call sites) out of 500
+/// `serialize_field` and `serialize_entry` instances as well, for 0.5% of
+/// carnet's code. It was not kept: the local edit of a design node
+/// serializes its patch through them, and over 16 runs at a machine load
+/// of 50 to 200 its median was 1 to 2.5% above that of two builds without
+/// the limit (which are 1.2% apart themselves): not shown to be free.
 const DROPPED_RESULT_THRESHOLD: usize = 1500;
 const DROPPED_RESULT_CALLER: usize = 80;
 const DROPPED_RESULT_NESTED: usize = 400;
+
+/// A callee with at least `MANY_SITES` call sites is taken outside loops
+/// up to `MANY_SITES_THRESHOLD` only (and its fast side when that fits):
+/// above it, what brings it in is `#[inline]` doubling the threshold, and
+/// each of its callers gets a body of 130 to 220 where a call does
+/// (pdf_writer's `Dict::insert` and `Dict::pair` at 190 and 130 places).
+/// The limit sits above the helpers that are hot at the default threshold
+/// (syn's and quote's token functions, 100 to 112): with 45 from 8 sites
+/// on, synbench ran 7% more instructions.
+const MANY_SITES: u32 = 16;
+const MANY_SITES_THRESHOLD: usize = 125;
 
 /// What [`dropped_at_once`] needs of a function (rebuilt after every inlining).
 struct DropInfo {
@@ -1816,9 +1840,19 @@ fn inline_into(
                         };
                     }
                 }
+                // A callee with many call sites (see `MANY_SITES`).
+                if lvl_depth == 0 && info.call_sites[callee.index()] >= MANY_SITES && decls.func(callee).inline != InlineHint::Always {
+                    choice = choice.filter(|&(cost, _)| cost <= MANY_SITES_THRESHOLD + 4 * nconst);
+                }
                 let mut dropped = false;
                 let inner = nested.contains(&b);
-                let fits = done.get(callee.index()).and_then(|d| d.get()).is_some_and(|d| if inner { d.allocs && d.cost <= DROPPED_RESULT_NESTED } else { orig_size <= DROPPED_RESULT_CALLER });
+                let fits = done.get(callee.index()).and_then(|d| d.get()).is_some_and(|d| {
+                    if inner {
+                        d.allocs && d.cost <= DROPPED_RESULT_NESTED
+                    } else {
+                        orig_size <= DROPPED_RESULT_CALLER && d.allocs
+                    }
+                });
                 if choice.is_none() && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
