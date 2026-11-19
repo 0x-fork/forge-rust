@@ -508,8 +508,17 @@ impl<'m> Interpreter<'m> {
             self.mem.stack.resize(at + size, 0);
             self.mem.store(arg, STACK_BASE + at as u64)?;
         }
-        for (&p, a) in params.iter().zip(args) {
-            regs[p.index()] = Val::new(f.value_type(p), a.bits).bits;
+        for ((&p, a), param) in params.iter().zip(args).zip(&f.sig.params) {
+            regs[p.index()] = if let ArgPurpose::ByVal { size, align } = param.purpose {
+                let at = align_up(self.mem.stack.len(), align as usize);
+                let end = at.checked_add(size as usize).filter(|&end| end <= MAX_STACK).ok_or(Trap::StackOverflow)?;
+                let bytes = self.mem.slice(a.bits as u64, u64::from(size))?.to_vec();
+                self.mem.stack.resize(end, 0);
+                self.mem.stack[at..end].copy_from_slice(&bytes);
+                u128::from(STACK_BASE + at as u64)
+            } else {
+                Val::new(f.value_type(p), a.bits).bits
+            };
         }
         let mut block = entry;
         let mut tmp: Vec<u128> = Vec::new();

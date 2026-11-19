@@ -818,7 +818,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     for (i, &(size, align)) in slots.iter().enumerate() {
         items.push((scount[i], size, align.max(1), It::Slot(i)));
     }
-    let max_align = slots.iter().map(|s| s.1.max(1)).fold(16, u32::max);
+    let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
     let realign = if max_align > 16 { max_align } else { 0 };
     // 0: bottom window, 1: middle, 2: top window.
     let mut place = vec![1u8; items.len()];

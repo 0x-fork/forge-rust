@@ -70,6 +70,9 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
     let tys = sig.params.iter().map(|p| (p.ty, p.purpose)).chain(extra_tys.iter().map(|&t| (t, ArgPurpose::Normal)));
     let mut args = tys.enumerate();
     while let Some((i, (ty, purpose))) = args.next() {
+        if matches!(purpose, ArgPurpose::ByVal { .. }) {
+            return Err(CodegenError::Abi("stack by-value parameters require SysV x86-64".into()));
+        }
         if let ArgPurpose::Aggregate { members, stride } = purpose {
             let n = usize::from(members);
             let stride = u32::from(stride);

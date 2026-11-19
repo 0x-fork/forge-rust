@@ -1312,6 +1312,7 @@ impl<'a> Lower<'a> {
         let tail = self.c.tail_call == Some(inst);
         self.c.has_calls |= !tail;
         self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
+        self.c.outgoing_align = self.c.outgoing_align.max(abi.stack_align);
         // Expand pair locations: (location, value, param index).
         let mut locs: SmallVec<[(ArgLoc, Value, usize); 12]> = SmallVec::new();
         let mut ai = 0;
@@ -1343,7 +1344,17 @@ impl<'a> Lower<'a> {
         };
         // Stack arguments (8-byte slots; integers are stored whole).
         for &(loc, a, k) in &locs {
-            if let ArgLoc::Stack(off) = loc {
+            if let ArgLoc::StackValue { off, size } = loc {
+                let dst = self.new_int();
+                self.emit(MInst::Lea { sz: Sz::Q, rd: dst, mem: AMode::OutArg { off: off as i32 } });
+                let src = self.reg(a);
+                if size <= 64 {
+                    self.emit(MInst::MemInline { kind: MemKind::Copy, dst, src, len: size });
+                } else {
+                    let len = self.load_const(Sz::Q, u64::from(size));
+                    self.mem_libcall(LibCall::Memcpy, dst, src, len);
+                }
+            } else if let ArgLoc::Stack(off) = loc {
                 let ty = self.ty(a);
                 let mem = AMode::OutArg { off: off as i32 };
                 let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
@@ -1488,6 +1499,11 @@ impl<'a> Lower<'a> {
         let d = self.reg(dst);
         let s = if kind == MemOpKind::Set { self.ext32(src, false) } else { self.reg(src) };
         let l = self.reg(len);
+        self.mem_libcall(lc, d, s, l);
+        Ok(())
+    }
+
+    fn mem_libcall(&mut self, lc: LibCall, d: Reg, s: Reg, l: Reg) {
         self.emit(MInst::Mov { rd: rr(RDI), rm: d });
         self.emit(MInst::Mov { rd: rr(RSI), rm: s });
         self.emit(MInst::Mov { rd: rr(RDX), rm: l });
@@ -1495,7 +1511,6 @@ impl<'a> Lower<'a> {
         let uses = PRegSet::EMPTY.with(RDI).with(RSI).with(RDX);
         let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: caller_saved(), vararg_xmm: None });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
-        Ok(())
     }
 }
 

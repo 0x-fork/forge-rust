@@ -1982,8 +1982,19 @@ fn inline_call_ex(
     }
     let mut vmap = vec![Value::INVALID; callee.values.len()];
     let centry = callee.layout[0];
-    for (&p, &a) in callee.block_params(centry).iter().zip(&args) {
-        vmap[p.index()] = a;
+    for ((&p, &a), param) in callee.block_params(centry).iter().zip(&args).zip(&callee.sig.params) {
+        vmap[p.index()] = if let ArgPurpose::ByVal { size, align } = param.purpose {
+            let slot = f.create_stack_slot(size, align);
+            let mut state = forge_ir::builder::SsaState::default();
+            let mut builder = forge_ir::builder::FunctionBuilder::new(f, &mut state);
+            builder.switch_to_block(b);
+            let copy = builder.stack_addr(slot, 0);
+            let len = builder.iconst(Type::PTR, i64::from(size));
+            builder.memop(MemOpKind::Copy, copy, a, len);
+            copy
+        } else {
+            a
+        };
     }
     for &cb in &callee.layout[1..] {
         if skip(cb) {

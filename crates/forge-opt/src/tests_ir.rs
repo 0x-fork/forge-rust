@@ -9842,3 +9842,25 @@ block6:
         opt(src, level, &runs);
     }
 }
+
+#[test]
+fn inline_byval_callee_modifies_only_its_copy() {
+    let src = "
+func @change(i64 byval 24 8, i64) -> i64 local {
+block0(copy: i64, original: i64):
+  ten = iconst.i64 10
+  store ten, copy+16
+  observed = load.i64 original+16
+  return observed
+}
+func @test(i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(x: i64):
+  object = stack_addr ss0
+  store x, object+16
+  result = call @change(object, object)
+  return result
+}";
+    let m = opt(src, OptLevel::O2, &[("test", vec![Val::i64(37)])]);
+    assert_not(&text(&m, "test"), "call @change");
+}

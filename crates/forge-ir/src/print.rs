@@ -67,6 +67,7 @@ fn write_param(s: &mut String, p: &AbiParam) {
         ArgPurpose::Aggregate { members, stride } => {
             let _ = write!(s, " aggregate {members} {stride}");
         }
+        ArgPurpose::ByVal { size, align } => { let _ = write!(s, " byval {size} {align}"); }
         ArgPurpose::ByRef => s.push_str(" byref"),
     }
 }

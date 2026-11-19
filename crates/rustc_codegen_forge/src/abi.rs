@@ -93,7 +93,12 @@ pub(crate) fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx
         }
         PassMode::Indirect { attrs, mode, .. } => {
             if mode == IndirectMode::OnStack {
-                tcx.dcx().fatal("rustc_codegen_forge: byval (on-stack) arguments are not supported");
+                if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || tcx.sess.target.is_like_windows {
+                    tcx.dcx().fatal("rustc_codegen_forge: byval arguments require a SysV x86-64 target");
+                }
+                let size = u32::try_from(arg.layout.size.bytes()).unwrap_or_else(|_| tcx.dcx().fatal("byval argument too large"));
+                let align = attrs.pointee_align.unwrap_or(arg.layout.align).bytes() as u32;
+                return smallvec![AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: forge_ir::ArgPurpose::ByVal { size, align } }];
             }
             // rustc: the callee "can capture the address of the argument,
             // but not the provenance".
@@ -383,6 +388,11 @@ fn adjust_arg_for_abi<'tcx>(
             let mut v: SmallVec<[Value; 2]> = (0..pad_i32_count).map(|_| fx.bcx.iconst(Type::I32, 0)).collect();
             v.extend(to_casted_value(fx, arg, cast));
             v
+        }
+        PassMode::Indirect { mode: IndirectMode::OnStack, .. } => {
+            // The native caller copies these bytes to its outgoing frame.
+            let (ptr, _) = arg.force_stack(fx);
+            smallvec![ptr.get_addr(fx)]
         }
         PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
             if is_owned {

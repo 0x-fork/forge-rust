@@ -147,6 +147,9 @@ pub enum ArgPurpose {
     /// indirect arguments; the same holds for `StructReturn`). An ordinary
     /// pointer argument for the backends.
     ByRef,
+    /// Pointer to a value copied into an aligned outgoing stack slot. The
+    /// callee receives the address of that private, by-value copy.
+    ByVal { size: u32, align: u32 },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]

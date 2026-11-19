@@ -37,6 +37,11 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
         return err(format!("entry block has {} params, signature has {}", ep.len(), f.sig.params.len()));
     }
     for (i, (&v, p)) in ep.iter().zip(&f.sig.params).enumerate() {
+        if let ArgPurpose::ByVal { size, align } = p.purpose
+            && (p.ty != Type::PTR || size == 0 || !align.is_power_of_two())
+        {
+            return err(format!("invalid byval layout on entry parameter {i}"));
+        }
         if f.value_type(v) != p.ty {
             return err(format!("entry param {i} type {} != signature {}", f.value_type(v), p.ty));
         }
