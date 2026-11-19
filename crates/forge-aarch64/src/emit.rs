@@ -506,6 +506,31 @@ fn position_independent(w: u32) -> bool {
         || w >> 16 == 0) // udf
 }
 
+/// Nothing falls into the instruction at `at`: an unconditional branch, a
+/// return or a trap stands before it, and it is not where a long
+/// conditional branch (`b.cc +8; b far`, see `Emitter::cond_branch`)
+/// continues: that one comes here without a label. (Branches with a label
+/// still have a zero offset at this point.)
+fn starts_run(code: &[u8], at: u32) -> bool {
+    let word = |p: u32| u32::from_le_bytes(code[p as usize..p as usize + 4].try_into().unwrap());
+    if at < 4 {
+        return false;
+    }
+    let w = word(at - 4);
+    if !(w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000) {
+        return false;
+    }
+    if at >= 8 && w & 0xfc00_0000 == 0x1400_0000 {
+        let c = word(at - 8);
+        let hop = ((c & 0xff00_0010 == 0x5400_0000 || c & 0x7e00_0000 == 0x3400_0000) && (c >> 5) & 0x7ffff == 2)
+            || (c & 0x7e00_0000 == 0x3600_0000 && (c >> 5) & 0x3fff == 2);
+        if hop {
+            return false;
+        }
+    }
+    true
+}
+
 /// `merge_jump_tails`: the words that are not comparable (state 3).
 fn init_word_state(ec: &EmitCtx, state: &mut Vec<u8>) {
     state.clear();
@@ -685,10 +710,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         }
         // Nothing falls into the tail and no block starts at the `b`:
         // only the labels of the tail led to it.
-        let closed = start >= 4 && {
-            let w = word(&ec.code, start - 4);
-            w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
-        };
+        let closed = starts_run(&ec.code, start);
         if closed && !ec.label_off.contains(&a) {
             state[a as usize / 4] = 1;
             ec.fixups[i].kind = FixKind::Gone;
@@ -764,10 +786,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                 // Nothing falls into the tail and no block starts at the
                 // `b`: the tail is only reached by branches, which go to
                 // the copy instead at no cost, whatever its length.
-                let closed = k != 0 && start >= 4 && whole_min() != 0 && {
-                    let w = word(&ec.code, start - 4);
-                    w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
-                } && !ec.label_off.contains(&a);
+                let closed = k != 0 && whole_min() != 0 && starts_run(&ec.code, start) && !ec.label_off.contains(&a);
                 // In a cold block the extra jump does not count.
                 let min = if cold_min() != 0 && {
                     let b = ec.block_cold.partition_point(|x| x.0 <= a);
@@ -814,7 +833,6 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             ready = true;
             init_word_state(ec, &mut state);
         }
-        let is_end = |w: u32| w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000;
         // Jump-table targets stay where the table reaches them.
         let mut jt: Vec<u32> = Vec::new();
         for f in ec.fixups.iter() {
@@ -847,7 +865,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                 if at < 4 {
                     break;
                 }
-                if is_end(word(&ec.code, at - 4)) || ec.dead_ends.binary_search(&at).is_ok() {
+                if starts_run(&ec.code, at) || ec.dead_ends.binary_search(&at).is_ok() {
                     len = j;
                     break;
                 }
