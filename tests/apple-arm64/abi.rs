@@ -38,7 +38,8 @@ pub extern "C" fn forge_atomic(p: &AtomicU32) -> u32 {
     p.fetch_add(1, Ordering::Relaxed)
 }
 
-core::arch::global_asm!(".globl _forge_asm", ".p2align 2", "_forge_asm:", "mov w0, #7", "ret");
+// The C executable must still resolve this private external in a standalone object.
+core::arch::global_asm!(".globl _forge_asm", ".private_extern _forge_asm", ".p2align 2", "_forge_asm:", "mov w0, #7", "ret");
 
 // Only one FP register remains for Pair and one GPR remains for LargePair.
 // Each aggregate must move to the stack intact in both call directions.
