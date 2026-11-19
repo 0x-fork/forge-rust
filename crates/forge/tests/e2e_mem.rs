@@ -903,6 +903,51 @@ int main(void) {
     }
 }
 
+/// A call is part of a shared tail when the other copy calls the same
+/// function (same relocation, same landing pad); in a cold block one
+/// shared instruction is enough.
+#[test]
+fn sibling_jump_tails_share_calls() {
+    require_cc!();
+    let ir = r#"
+decl @c_side(i64) -> i64 import
+func @calltail(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  brif a, block1, block2
+block1:
+  x = iadd a, b
+  r1 = call @c_side(x)
+  jump block4(r1)
+block2:
+  brif b, block3, block5
+block3: cold
+  y = isub b, a
+  r3 = call @c_side(y)
+  jump block4(r3)
+block5:
+  k = iconst.i64 5
+  jump block4(k)
+block4(r: i64):
+  s = iadd r, a
+  return s
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t calltail(int64_t, int64_t);
+int64_t c_side(int64_t x) { return x * 3 + 1; }
+int main(void) { printf("%lld %lld %lld\n", calltail(2, 3), calltail(0, 4), calltail(0, 0)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("calltail", ir, c, opt), "18 13 5\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("\tbl\t").count(), 1, "one call for both blocks:\n{dis}");
+    }
+}
+
 /// `fetch_sub` and `fetch_and` of a constant add the negated constant
 /// and clear the inverted one: no `neg` / `mvn` at run time.
 #[test]

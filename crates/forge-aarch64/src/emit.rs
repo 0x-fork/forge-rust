@@ -505,11 +505,25 @@ fn position_independent(w: u32) -> bool {
 fn init_word_state(ec: &EmitCtx, state: &mut Vec<u8>) {
     state.clear();
     state.resize(ec.code.len() / 4, 0);
+    // A call or a symbol address is the same wherever it stands when its
+    // relocation and its landing pad are (state 4; `same_word` looks them
+    // up by offset).
+    let word = |at: u32| u32::from_le_bytes(ec.code[at as usize..at as usize + 4].try_into().unwrap());
+    let sorted = reloc_tails()
+        && ec.relocs.windows(2).all(|w| w[0].offset < w[1].offset)
+        && ec.call_sites.windows(2).all(|w| w[0].0 < w[1].0)
+        && ec.call_sites.last().is_none_or(|c| c.0 != NONE);
+    for r in ec.relocs.iter() {
+        let same_anywhere = sorted
+            && match r.kind {
+                RelocKind::Arm64Call26 => word(r.offset) & 0xfc00_0000 == 0x9400_0000,
+                RelocKind::Arm64Page21 | RelocKind::Arm64PageOff12 => true,
+                _ => false,
+            };
+        state[r.offset as usize / 4] = if same_anywhere { 4 } else { 3 };
+    }
     for f in ec.fixups.iter() {
         state[f.at as usize / 4] = 3;
-    }
-    for r in ec.relocs.iter() {
-        state[r.offset as usize / 4] = 3;
     }
     // An asynchronous stack walk can observe every instruction in
     // a Windows epilogue. Keep its restore sequence contiguous.
@@ -521,10 +535,52 @@ fn init_word_state(ec: &EmitCtx, state: &mut Vec<u8>) {
         state[at as usize / 4] = 3;
     }
     for &(at, _, _) in ec.call_sites.iter() {
-        if at != NONE {
+        if at != NONE && state[at as usize / 4] != 4 {
             state[at as usize / 4] = 3;
         }
     }
+}
+
+/// `FORGE_NO_RELOC_TAILS=1`: calls and symbol addresses end a shared tail.
+fn reloc_tails() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_NO_RELOC_TAILS").is_none())
+}
+
+/// `merge_jump_tails`: the word at `xa` (to remove) does what the one at
+/// `ya` (to keep) does: the same position-independent instruction, or the
+/// same instruction with the same relocation and, for a call, the same
+/// landing pad.
+fn same_word(ec: &EmitCtx, state: &[u8], xa: u32, ya: u32) -> bool {
+    let word = |at: u32| u32::from_le_bytes(ec.code[at as usize..at as usize + 4].try_into().unwrap());
+    let w = word(xa);
+    if w != word(ya) {
+        return false;
+    }
+    match (state[xa as usize / 4], state[ya as usize / 4]) {
+        (0, 0 | 2) => position_independent(w),
+        (4, 4 | 5) => {
+            let reloc = |at: u32| ec.relocs.binary_search_by_key(&at, |r| r.offset).ok().map(|k| ec.relocs[k]);
+            let (Some(rx), Some(ry)) = (reloc(xa), reloc(ya)) else { return false };
+            if rx.kind != ry.kind || rx.target != ry.target || rx.addend != ry.addend {
+                return false;
+            }
+            let pad = |at: u32| {
+                ec.call_sites.binary_search_by_key(&at, |c| c.0).ok().map(|k| {
+                    let c = ec.call_sites[k];
+                    (ec.label_off[ec.forward[c.1 as usize] as usize], c.2)
+                })
+            };
+            pad(xa) == pad(ya)
+        }
+        _ => false,
+    }
+}
+
+/// `merge_jump_tails`: the word at `ya` is the copy others jump into.
+fn keep_word(state: &mut [u8], ya: u32) {
+    let s = &mut state[ya as usize / 4];
+    *s = if *s >= 4 { 5 } else { 2 };
 }
 
 /// Shortest tail two jumps to one target share for one of them to become
@@ -596,9 +652,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             if a < d || t < d || (if t > a { t - a <= d } else { a - t < d }) {
                 break;
             }
-            let (xa, ya) = (a - d, t - d);
-            let w = word(&ec.code, xa);
-            if w != word(&ec.code, ya) || !position_independent(w) || state[xa as usize / 4] != 0 || !matches!(state[ya as usize / 4], 0 | 2) {
+            if !same_word(ec, &state, a - d, t - d) {
                 break;
             }
             k += 1;
@@ -615,7 +669,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         let start = a - 4 * k;
         for j in 1..=k {
             state[(a - 4 * j) as usize / 4] = 1;
-            state[(t - 4 * j) as usize / 4] = 2;
+            keep_word(&mut state, t - 4 * j);
         }
         // Nothing falls into the tail and no block starts at the `b`:
         // only the labels of the tail led to it.
@@ -655,7 +709,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             }
             let t = ec.label_off[ec.forward[fx.label as usize] as usize];
             let w = word(&ec.code, a - 4);
-            if t != NONE && t != a && position_independent(w) {
+            if t != NONE && t != a {
                 cand.push((t, w, a, i as u32));
             }
         }
@@ -685,9 +739,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                         if a < d || b < d {
                             break;
                         }
-                        let (xa, ya) = (a - d, b - d);
-                        let w = word(&ec.code, xa);
-                        if w != word(&ec.code, ya) || !position_independent(w) || state[xa as usize / 4] != 0 || !matches!(state[ya as usize / 4], 0 | 2) {
+                        if !same_word(ec, &state, a - d, b - d) {
                             break;
                         }
                         n += 1;
@@ -721,7 +773,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                 }
                 for j in 1..=k {
                     state[(a - 4 * j) as usize / 4] = 1;
-                    state[(a0 - 4 * j) as usize / 4] = 2;
+                    keep_word(&mut state, a0 - 4 * j);
                 }
                 if closed {
                     state[a as usize / 4] = 1;
@@ -739,6 +791,11 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         if any {
             merges.sort_unstable();
         }
+    }
+    // The relocations and landing pads of removed calls go with them.
+    if ready && !merges.is_empty() {
+        ec.relocs.retain(|r| state[r.offset as usize / 4] != 1);
+        ec.call_sites.retain(|c| c.0 == NONE || state[c.0 as usize / 4] != 1);
     }
     let mut removed = remove_code(ec, &merges, &state);
     // A conditional branch over a `b`, to the instruction after it (the
