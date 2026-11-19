@@ -69,6 +69,26 @@ struct Fixup {
     kind: FixKind,
 }
 
+/// A literal shared by all loads of its low bits, at their widest width.
+struct Literal {
+    bits: u128,
+    size: u32,
+    offset: u32,
+}
+
+fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal]) -> u32 {
+    let align = pool.iter().map(|c| c.size).max().unwrap_or(4);
+    code.resize(code.len().next_multiple_of(align as usize), 0);
+    // Widest first keeps every narrower entry naturally aligned.
+    for size in [16, 8, 4] {
+        for c in pool.iter_mut().filter(|c| c.size == size) {
+            c.offset = code.len() as u32;
+            code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
+        }
+    }
+    align
+}
+
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
@@ -91,9 +111,9 @@ pub struct EmitCtx {
     scratch_u32: Vec<u32>,
     scratch_bool: Vec<bool>,
     live_blocks: Vec<usize>,
-    /// Literal pool of 128-bit constants (appended after the code).
-    pool: Vec<u128>,
-    /// (offset of the `ldr q` literal, pool index)
+    /// Literal pool appended after the code.
+    pool: Vec<Literal>,
+    /// (offset of the literal load, pool index)
     pool_fix: Vec<(u32, u32)>,
     /// (offset of the call, landing pad label, catch) per unwind edge.
     call_sites: Vec<(u32, u32, bool)>,
@@ -154,7 +174,7 @@ struct Emitter<'a> {
     /// two bytes, 2 = four.
     jt_wide: &'a [(u32, u8)],
     num_insts: u32,
-    pool: &'a mut Vec<u128>,
+    pool: &'a mut Vec<Literal>,
     pool_fix: &'a mut Vec<(u32, u32)>,
     /// Build 128-bit constants from GPRs instead of the literal pool (the
     /// pool would be out of `ldr` literal range).
@@ -408,20 +428,13 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             }
             continue;
         }
+        let mut align = 4;
         if ok && !ec.pool.is_empty() {
-            // Literal pool: 16-byte aligned after the code (never executed:
-            // the code ends with a return or a branch).
-            while ec.code.len() % 16 != 0 {
-                ec.code.extend_from_slice(&0u32.to_le_bytes());
-            }
-            let base = ec.code.len() as i64;
-            for c in ec.pool.iter() {
-                ec.code.extend_from_slice(&c.to_le_bytes());
-            }
+            align = append_literals(&mut ec.code, &mut ec.pool);
             for &(at, idx) in ec.pool_fix.iter() {
                 let at = at as usize;
                 let word = u32::from_le_bytes(ec.code[at..at + 4].try_into().unwrap());
-                match patch_literal(word, base + 16 * idx as i64 - at as i64) {
+                match patch_literal(word, ec.pool[idx as usize].offset as i64 - at as i64) {
                     Some(w) => ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes()),
                     None => {
                         if no_pool {
@@ -449,7 +462,6 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             } else {
                 UnwindInfo::CompactUnwind(frame_code)
             };
-            let align = if ec.pool.is_empty() { 4 } else { 16 };
             let mut lsda = Vec::new();
             if !ec.call_sites.is_empty() {
                 let mut sites = Vec::with_capacity(ec.call_sites.len());
@@ -460,6 +472,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                     }
                     sites.push(forge_codegen::CallSite { start, len: 4, pad, catch });
                 }
+                coalesce_call_sites(&mut sites, &ec.code);
                 lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
             }
             let mut lines = std::mem::take(&mut ec.lines);
@@ -504,6 +517,52 @@ fn position_independent(w: u32) -> bool {
         || w & 0xfe00_0000 == 0xd600_0000 // br, blr, ret
         || w & 0xff00_0000 == 0xd400_0000 // brk, svc
         || w >> 16 == 0) // udf
+}
+
+/// A64 data processing, loads/stores, and branches that do not set LR
+/// cannot be the call site of a synchronous exception. Keep calls,
+/// system instructions, traps and unknown encodings as range boundaries.
+fn non_call_gap(code: &[u8]) -> bool {
+    code.chunks_exact(4).all(|bytes| {
+        let w = u32::from_le_bytes(bytes.try_into().unwrap());
+        matches!((w >> 25) & 15, 4..=9 | 12..=15)
+            || w & 0xfc00_0000 == 0x1400_0000 // B
+            || w & 0xff00_0010 == 0x5400_0000 // B.cond
+            || w & 0x7e00_0000 == 0x3400_0000 // CBZ / CBNZ
+            || w & 0x7e00_0000 == 0x3600_0000 // TBZ / TBNZ
+            || w & 0xffff_fc1f == 0xd61f_0000 // BR
+            || w & 0xffff_fc1f == 0xd65f_0000 // RET
+    })
+}
+
+/// Include a gap that cannot unwind in a neighbouring call site's range.
+fn coalesce_call_sites(sites: &mut Vec<forge_codegen::CallSite>, code: &[u8]) {
+    sites.sort_unstable_by_key(|s| s.start);
+    let mut kept = 0;
+    let mut end = 0;
+    for i in 0..sites.len() {
+        let mut site = sites[i];
+        let next_end = site.start + site.len;
+        let gap = &code[end as usize..site.start as usize];
+        if non_call_gap(gap) {
+            if kept > 0 && (sites[kept - 1].pad, sites[kept - 1].catch) == (site.pad, site.catch) {
+                sites[kept - 1].len = next_end - sites[kept - 1].start;
+                end = next_end;
+                continue;
+            }
+            site.start = end;
+            site.len = next_end - end;
+        }
+        sites[kept] = site;
+        kept += 1;
+        end = next_end;
+    }
+    sites.truncate(kept);
+    if let Some(last) = sites.last_mut()
+        && non_call_gap(&code[end as usize..])
+    {
+        last.len = code.len() as u32 - last.start;
+    }
 }
 
 /// Nothing falls into the instruction at `at`: an unconditional branch, a
@@ -3065,10 +3124,14 @@ impl Emitter<'_> {
 
     /// `ldr` (s/d/q per `log2`) of `bits` from the literal pool.
     fn literal(&mut self, rd: u32, bits: u128, log2: u32) {
-        let idx = match self.pool.iter().position(|&c| c == bits) {
-            Some(i) => i,
+        let size = 1 << log2;
+        let idx = match self.pool.iter().position(|c| c.bits == bits) {
+            Some(i) => {
+                self.pool[i].size = self.pool[i].size.max(size);
+                i
+            }
             None => {
-                self.pool.push(bits);
+                self.pool.push(Literal { bits, size, offset: 0 });
                 self.pool.len() - 1
             }
         };
@@ -3840,5 +3903,91 @@ impl Emitter<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lsda_tests {
+    use super::coalesce_call_sites;
+    use forge_codegen::CallSite;
+
+    #[test]
+    fn non_linking_branches_and_returns_need_no_exception_rows() {
+        let words = [0x9400_0000u32, 0x5400_0000, 0x3400_0000, 0x3600_0000, 0x1400_0000, 0xd61f_0200, 0x9400_0000, 0xd65f_03c0];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let site = |start, len| CallSite { start, len, pad: 28, catch: false };
+        let mut sites = vec![site(0, 4), site(24, 4)];
+        coalesce_call_sites(&mut sites, &code);
+        assert_eq!(sites, [site(0, 32)]);
+        for barrier in [0x9400_0000u32, 0xd63f_0200, 0xd400_0001, 0xd420_0000] {
+            let mut sites = vec![site(0, 4)];
+            let code: Vec<_> = [words[0], barrier, words[7]].into_iter().flat_map(u32::to_le_bytes).collect();
+            coalesce_call_sites(&mut sites, &code);
+            assert_eq!(sites, [site(0, 4)]);
+        }
+    }
+
+    #[test]
+    fn coalesce_only_across_non_call_instructions() {
+        const BL: u32 = 0x9400_0000;
+        const BLR: u32 = 0xd63f_0000;
+        const ADD: u32 = 0x9100_0400;
+        let code: Vec<_> = [ADD, BL, ADD, BL, BLR, BL, ADD, BL].into_iter()
+            .flat_map(u32::to_le_bytes).collect();
+        let site = |start, len, catch| CallSite { start, len, pad: 32, catch };
+        let mut sites = vec![site(28, 4, true), site(4, 4, false), site(12, 4, false), site(20, 4, false)];
+        coalesce_call_sites(&mut sites, &code);
+        assert_eq!(sites, [site(0, 16, false), site(20, 4, false), site(24, 8, true)]);
+    }
+}
+
+#[cfg(test)]
+mod literal_tests {
+    use super::{append_literals, Literal};
+
+    #[test]
+    fn loads_of_shared_bits_use_the_widest_literal() {
+        let m = forge_ir::parse::parse_module(r#"
+func @write(ptr) export {
+block0(p: ptr):
+  s = fconst.f32 0x12345678
+  store s, p
+  d = fconst.f64 0x12345678
+  store d, p+8
+  return
+}
+"#).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
+        let code = isa.compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
+        let mut loads = Vec::new();
+        for (i, bytes) in code.code.chunks_exact(4).enumerate() {
+            let w = u32::from_le_bytes(bytes.try_into().unwrap());
+            if w & 0x3f00_0000 == 0x1c00_0000 {
+                let displacement = ((w << 8) as i32 >> 13) * 4;
+                loads.push((w >> 30, (4 * i as i32 + displacement) as usize));
+            }
+        }
+        assert_eq!(code.align, 8);
+        assert_eq!(loads.len(), 2);
+        let at = loads[0].1;
+        loads.sort_unstable();
+        assert_eq!(loads, [(0, at), (1, at)]);
+        assert_eq!(&code.code[at..at + 8], &0x1234_5678u64.to_le_bytes());
+    }
+
+    #[test]
+    fn scalar_and_vector_literals_keep_their_width_and_alignment() {
+        let entry = |size| Literal { bits: u128::MAX, size, offset: 0 };
+        let mut entries = [entry(4), entry(16), entry(8), entry(4)];
+        let mut code = vec![0; 12];
+        assert_eq!(append_literals(&mut code, &mut entries), 16);
+        assert_eq!(entries.map(|c| c.offset), [40, 16, 32, 44]);
+        assert_eq!(code.len(), 48);
+        let mut entries = [entry(4)];
+        let mut code = vec![0; 12];
+        assert_eq!(append_literals(&mut code, &mut entries), 4);
+        assert_eq!(code.len(), 16);
+        assert_eq!(&code[12..], &[255; 4]);
     }
 }

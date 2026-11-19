@@ -1197,3 +1197,47 @@ block3: cold
         opt_all(src, &runs);
     }
 }
+
+#[test]
+fn write_once_initializer_stays_in_memory_across_an_invoke() {
+    let src = r#"
+unwind
+decl @work() import
+decl @consume(ptr) import nounwind
+decl @_Unwind_Resume(ptr) import cold
+func @f(i64, i64) export {
+  ss0 = slot 16 align 8
+block0(x: i64, y: i64):
+  p = stack_addr ss0
+  store x, p
+  store y, p+8
+  call @work()
+  invoke block1, unwind block2
+block1:
+  call @consume(p)
+  return
+block2: cold
+  e = landingpad
+  call @consume(p)
+  call @_Unwind_Resume(e)
+  trap 1
+}
+"#;
+    let mut m = forge_ir::parse::parse_module(src).unwrap();
+    let f = m.bodies.iter_mut().flatten().next().unwrap();
+    crate::sroa::sroa(f);
+    let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), forge_ir::InstData::Store { .. })).count();
+    assert_eq!(stores, 2);
+    forge_ir::verify::verify_module(&m).unwrap();
+
+    // One static store inside a loop can execute repeatedly. Keep the
+    // fields promoted there and write them on the exit edges instead.
+    let looping = src.replace("  store x, p", "  jump block3(x)\nblock3(n: i64):\n  store n, p")
+        .replace("  call @work()", "  one = iconst.i64 1\n  more = isub n, one\n  brif more, block3(more), block4\nblock4:\n  call @work()");
+    let mut m = forge_ir::parse::parse_module(&looping).unwrap();
+    let f = m.bodies.iter_mut().flatten().next().unwrap();
+    let header = f.layout[1];
+    crate::sroa::sroa(f);
+    assert!(!f.block_insts(header).iter().any(|&i| matches!(f.inst(i), forge_ir::InstData::Store { .. })));
+    forge_ir::verify::verify_module(&m).unwrap();
+}

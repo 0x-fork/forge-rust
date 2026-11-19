@@ -491,6 +491,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     // Those on unwind edges (see `MAX_PAD_STORE_BACKS`).
     let mut pad_backs: Vec<usize> = vec![0; an.slots.len()];
     let mut pads: Option<Vec<bool>> = None;
+    let mut loops = None;
     let mut total = 0usize;
     // Every edge of the function (source, target), listed once for all
     // the slots with a region.
@@ -525,6 +526,19 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         let Some((fields, map)) = partition(&su.accesses) else { continue };
         if regions[si].is_some() && ((over_budget && store_backs[si] > MAX_SLOT_STORE_BACKS) || pad_backs[si] > MAX_PAD_STORE_BACKS) {
             continue;
+        }
+        // A write-once aggregate consumed by address on the normal path
+        // already needs its stores there. Promoting it would duplicate them
+        // on unwind edges and keep the initializer values live across calls.
+        if pad_backs[si] != 0
+            && pad_backs[si] < store_backs[si]
+            && fields.len() == su.accesses.len()
+            && su.accesses.iter().all(|a| a.store)
+        {
+            let analysis = loops.get_or_insert_with(|| crate::util::analyses_loops(f));
+            if su.accesses.iter().all(|a| analysis.li().block_loop[a.block.index()].is_none()) {
+                continue;
+            }
         }
         let base = var_ty.len() as u32;
         var_ty.extend(fields.iter().map(|fl| fl.ty));
