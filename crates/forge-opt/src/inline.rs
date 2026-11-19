@@ -1457,8 +1457,10 @@ fn should_inline(
 /// allocation met its release. A limit on the callee's call sites (32)
 /// took `BTreeMap::insert` (170, 110 to 1 000 call sites) out of 500
 /// `serialize_field` and `serialize_entry` instances as well, for 0.5% of
-/// carnet's code, but the local edit of a design node, which serializes
-/// its patch through them, then took 3% longer.
+/// carnet's code. It was not kept: the local edit of a design node
+/// serializes its patch through them, and over 16 runs at a machine load
+/// of 50 to 200 its median was 1 to 2.5% above that of two builds without
+/// the limit (which are 1.2% apart themselves): not shown to be free.
 const DROPPED_RESULT_THRESHOLD: usize = 1500;
 const DROPPED_RESULT_CALLER: usize = 80;
 const DROPPED_RESULT_NESTED: usize = 400;
