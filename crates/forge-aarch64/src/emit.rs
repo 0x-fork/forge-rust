@@ -710,7 +710,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         }
         // Nothing falls into the tail and no block starts at the `b`:
         // only the labels of the tail led to it.
-        let closed = starts_run(&ec.code, start);
+        let closed = starts_run(&ec.code, start) || ec.dead_ends.binary_search(&start).is_ok();
         if closed && !ec.label_off.contains(&a) {
             state[a as usize / 4] = 1;
             ec.fixups[i].kind = FixKind::Gone;
@@ -786,7 +786,10 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                 // Nothing falls into the tail and no block starts at the
                 // `b`: the tail is only reached by branches, which go to
                 // the copy instead at no cost, whatever its length.
-                let closed = k != 0 && whole_min() != 0 && starts_run(&ec.code, start) && !ec.label_off.contains(&a);
+                let closed = k != 0
+                    && whole_min() != 0
+                    && (starts_run(&ec.code, start) || ec.dead_ends.binary_search(&start).is_ok())
+                    && !ec.label_off.contains(&a);
                 // In a cold block the extra jump does not count.
                 let min = if cold_min() != 0 && {
                     let b = ec.block_cold.partition_point(|x| x.0 <= a);
