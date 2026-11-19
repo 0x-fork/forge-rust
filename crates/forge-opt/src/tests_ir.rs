@@ -6942,6 +6942,96 @@ block0(v0: i64, v1: i64):
     assert_has(&text(&m, "keep"), "call @make");
 }
 
+/// `peek` drops what `make` hands back at once. `make` is far above the
+/// inlining threshold and has `callers` other callers; it allocates what
+/// `peek` frees itself, or (`own` false) gets it from `fresh`.
+fn dropped_result_src(own: bool, callers: usize) -> String {
+    let mut chain = String::new();
+    for k in 0..160 {
+        chain.push_str(&format!("  v{} = imul v{}, v9\n  v{} = iadd v{}, v1\n", 20 + 2 * k, 18 + 2 * k + 1, 21 + 2 * k, 20 + 2 * k));
+    }
+    let last = 21 + 2 * 159;
+    let alloc = if own { "v5 = call @__rust_alloc(v3, v4)" } else { "v5 = call @fresh(v3, v4)" };
+    let mut src = format!(
+        r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+func @fresh(i64, i64) -> i64 local noinline {{
+block0(v0: i64, v1: i64):
+  v2 = call @__rust_alloc(v0, v1)
+  return v2
+}}
+func @make(i64, i64) local {{
+block0(v0: i64, v1: i64):
+  v9 = iconst.i64 31
+  v19 = iadd v1, v9
+  brif v1, block1, block2
+block1:
+{chain}  v2 = iconst.i64 0
+  store v2, v0
+  store v{last}, v0+8
+  return
+block2:
+  v3 = iconst.i64 24
+  v4 = iconst.i64 8
+  {alloc}
+  store v9, v5
+  v6 = iconst.i64 1
+  store v6, v0
+  store v5, v0+8
+  return
+}}
+func @peek(i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  call @make(v1, v0)
+  v2 = load.i64 v1
+  brif v2, block1, block2
+block1:
+  v3 = load.i64 v1+8
+  v4 = iconst.i64 24
+  v5 = iconst.i64 8
+  call @__rust_dealloc(v3, v4, v5)
+  v6 = iconst.i64 0
+  return v6
+block2:
+  v7 = load.i64 v1+8
+  return v7
+}}
+"#
+    );
+    for k in 0..callers {
+        src.push_str(&format!("func @keep{k}(i64, i64) export {{\nblock0(v0: i64, v1: i64):\n  call @make(v0, v1)\n  return\n}}\n"));
+    }
+    src
+}
+
+#[test]
+fn dropped_result_callee_that_does_not_allocate_stays_a_call() {
+    // What `peek` frees was not built by `make` (`map.insert` handing back
+    // the old value): no allocation meets its release with `make` inlined.
+    use forge_interp::Val;
+    let runs = [("peek", vec![Val::u64(0)]), ("peek", vec![Val::u64(5)])];
+    let m = opt(&dropped_result_src(false, 1), OptLevel::O3, &runs);
+    assert_has(&text(&m, "peek"), "call @make");
+    // The same with the allocation in `make`: inlined, and removed.
+    let m = opt(&dropped_result_src(true, 1), OptLevel::O3, &runs);
+    let t = text(&m, "peek");
+    assert_not(&t, "call @make");
+    assert_not(&t, "__rust_alloc");
+}
+
+#[test]
+fn dropped_result_callee_with_many_call_sites_stays_a_call() {
+    use forge_interp::Val;
+    let runs = [("peek", vec![Val::u64(0)]), ("peek", vec![Val::u64(5)])];
+    let m = opt(&dropped_result_src(true, 31), OptLevel::O3, &runs);
+    assert_not(&text(&m, "peek"), "call @make");
+    let m = opt(&dropped_result_src(true, 32), OptLevel::O3, &runs);
+    assert_has(&text(&m, "peek"), "call @make");
+}
+
 #[test]
 fn fresh_allocation_meeting_unknown_pointers_gets_its_own_drop() {
     // m(p, len): frees p. One edge brings a fresh allocation with a

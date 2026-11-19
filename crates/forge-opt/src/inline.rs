@@ -1448,9 +1448,21 @@ fn should_inline(
 /// (functions that allocate themselves) follow, up to
 /// `DROPPED_RESULT_NESTED`. Without the caller limit every `?` in a large
 /// parser qualifies and the code grows by a tenth for nothing.
+///
+/// The callee taken first must allocate itself as well, and have at most
+/// `DROPPED_RESULT_SITES` call sites. What the caller frees is otherwise
+/// not something this call built: `map.insert(k, v)` hands back the value
+/// that was in the map and the caller drops it. `BTreeMap::insert` (170,
+/// 110 to 1 000 call sites per instance) went into the `serialize_entry`
+/// instances and the other small functions that call it, 500 copies in
+/// carnet's perf bench, and `BTreeMap::remove` (995, no allocation in it)
+/// into 25, where no allocation met its release. A parser that is asked
+/// "is there one" has a handful of callers (with 32, synbench's code is
+/// what it was).
 const DROPPED_RESULT_THRESHOLD: usize = 1500;
 const DROPPED_RESULT_CALLER: usize = 80;
 const DROPPED_RESULT_NESTED: usize = 400;
+const DROPPED_RESULT_SITES: u32 = 32;
 
 /// What [`dropped_at_once`] needs of a function (rebuilt after every inlining).
 struct DropInfo {
@@ -1818,7 +1830,13 @@ fn inline_into(
                 }
                 let mut dropped = false;
                 let inner = nested.contains(&b);
-                let fits = done.get(callee.index()).and_then(|d| d.get()).is_some_and(|d| if inner { d.allocs && d.cost <= DROPPED_RESULT_NESTED } else { orig_size <= DROPPED_RESULT_CALLER });
+                let fits = done.get(callee.index()).and_then(|d| d.get()).is_some_and(|d| {
+                    if inner {
+                        d.allocs && d.cost <= DROPPED_RESULT_NESTED
+                    } else {
+                        orig_size <= DROPPED_RESULT_CALLER && d.allocs && info.call_sites[callee.index()] <= DROPPED_RESULT_SITES
+                    }
+                });
                 if choice.is_none() && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
