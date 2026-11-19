@@ -1321,13 +1321,14 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     };
     let env = ty::TypingEnv::fully_monomorphized();
     let darwin = tcx.sess.target.is_like_darwin;
-    if !darwin && tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
+    let coff = tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Coff;
+    if !darwin && !coff && tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
         tcx.dcx().fatal("naked functions are not supported by rustc_codegen_forge on this target yet");
     }
     let prefix = if darwin { "_" } else { "" };
     let sym = format!("{prefix}{}", tcx.symbol_name(instance).name);
     let attrs = tcx.codegen_instance_attrs(instance.def);
-    let align = attrs.alignment.map_or(4, |a| a.bytes()).max(4);
+    let align = attrs.alignment.map_or(if coff { 16 } else { 4 }, |a| a.bytes()).max(4);
     let weak = matches!(linkage, Linkage::WeakAny | Linkage::WeakODR | Linkage::LinkOnceAny | Linkage::LinkOnceODR);
     let hidden = linkage == Linkage::Internal || visibility == rustc_middle::mono::Visibility::Hidden;
     let mut text = String::new();
@@ -1339,6 +1340,20 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         if weak {
             let _ = writeln!(text, "\t.weak_definition {sym}");
         }
+    } else if coff {
+        let _ = writeln!(text, "\t.def {sym}\n\t.scl 2\n\t.type 32\n\t.endef");
+        let function_sections = tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections);
+        if let Some(section) = attrs.link_section {
+            let _ = writeln!(text, "\t.section {},\"xr\"", section.as_str());
+        } else if function_sections {
+            // Each function owns its COMDAT. A weak definition may occur in
+            // several codegen units, while a strong duplicate is a link error.
+            let selection = if weak { "discard" } else { "one_only" };
+            let _ = writeln!(text, "\t.section .text${sym},\"xr\",{selection},{sym}");
+        } else {
+            text.push_str("\t.text\n");
+        }
+        let _ = writeln!(text, "\t.{} {sym}", if weak { "weak" } else { "globl" });
     } else {
         let _ = writeln!(text, "\t.pushsection .text.{sym},\"ax\",%progbits\n\t.{} {sym}", if weak { "weak" } else { "globl" });
         if hidden {
@@ -1381,7 +1396,7 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         }
     }
     text.push('\n');
-    if !darwin {
+    if !darwin && !coff {
         let _ = writeln!(text, "\t.size {sym}, . - {sym}\n\t.popsection");
     }
     mcx.asm.push((String::new(), text));

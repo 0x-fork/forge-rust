@@ -23,10 +23,10 @@ fi
 export FORGE_EXPERIMENTAL_WINDOWS=1
 "${rustc[@]}" --edition=2021 -O -Cpanic=abort --target "$target" --crate-type=lib --emit=obj \
     "$root/tests/windows-arm64/variadic_bridge.rs" -o "$out/llvm-variadic-bridge.obj"
-for name in hello arith semantics regress simd platform collections atomic128 unwind asm brk variadic; do
+for name in hello arith semantics regress simd platform collections atomic128 unwind asm brk variadic naked; do
     src="$root/tests/rust/$name.rs"
     case "$name" in
-        unwind|asm|brk|variadic) src="$root/tests/windows-arm64/$name.rs" ;;
+        unwind|asm|brk|variadic|naked) src="$root/tests/windows-arm64/$name.rs" ;;
     esac
     for backend in llvm forge; do
         flags=()
