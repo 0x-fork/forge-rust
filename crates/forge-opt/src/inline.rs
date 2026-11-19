@@ -1464,6 +1464,17 @@ const DROPPED_RESULT_CALLER: usize = 80;
 const DROPPED_RESULT_NESTED: usize = 400;
 const DROPPED_RESULT_SITES: u32 = 32;
 
+/// A callee with at least `MANY_SITES` call sites is taken outside loops
+/// up to `MANY_SITES_THRESHOLD` only (and its fast side when that fits):
+/// above it, what brings it in is `#[inline]` doubling the threshold, and
+/// each of its callers gets a body of 130 to 220 where a call does
+/// (pdf_writer's `Dict::insert` and `Dict::pair` at 190 and 130 places).
+/// The limit sits above the helpers that are hot at the default threshold
+/// (syn's and quote's token functions, 100 to 112): with 45 from 8 sites
+/// on, synbench ran 7% more instructions.
+const MANY_SITES: u32 = 16;
+const MANY_SITES_THRESHOLD: usize = 125;
+
 /// What [`dropped_at_once`] needs of a function (rebuilt after every inlining).
 struct DropInfo {
     /// `(from, to)`: a value loaded from slot `from` is stored into slot
@@ -1827,6 +1838,10 @@ fn inline_into(
                             c => c.filter(|&(cost, _)| cost <= xlimit),
                         };
                     }
+                }
+                // A callee with many call sites (see `MANY_SITES`).
+                if lvl_depth == 0 && info.call_sites[callee.index()] >= MANY_SITES && decls.func(callee).inline != InlineHint::Always {
+                    choice = choice.filter(|&(cost, _)| cost <= MANY_SITES_THRESHOLD + 4 * nconst);
                 }
                 let mut dropped = false;
                 let inner = nested.contains(&b);

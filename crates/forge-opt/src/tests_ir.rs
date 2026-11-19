@@ -7033,6 +7033,31 @@ fn dropped_result_callee_with_many_call_sites_stays_a_call() {
 }
 
 #[test]
+fn hinted_callee_with_many_call_sites_stays_a_call_above_the_plain_threshold() {
+    // `mid` costs 160: `inlinehint` brings it into its three callers, not
+    // into sixteen.
+    use forge_interp::Val;
+    let module = |callers: usize| {
+        let mut chain = String::new();
+        for k in 0..80 {
+            chain.push_str(&format!("  v{} = imul v{}, v0\n  v{} = iadd v{}, v1\n", 20 + 2 * k, 18 + 2 * k + 1, 21 + 2 * k, 20 + 2 * k));
+        }
+        let last = 21 + 2 * 79;
+        let mut src = format!("func @mid(i64, i64) -> i64 local inlinehint {{\nblock0(v0: i64, v1: i64):\n  v19 = iadd v0, v1\n{chain}  return v{last}\n}}\n");
+        for k in 0..callers {
+            src.push_str(&format!("func @c{k}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 {k}\n  v3 = iadd v1, v2\n  v4 = call @mid(v0, v3)\n  return v4\n}}\n"));
+        }
+        src
+    };
+    let runs = [("c0", vec![Val::u64(3), Val::u64(7)]), ("c2", vec![Val::u64(5), Val::u64(1)])];
+    let m = opt(&module(3), OptLevel::O3, &runs);
+    assert_not(&text(&m, "c0"), "call @mid");
+    let m = opt(&module(16), OptLevel::O3, &runs);
+    assert_has(&text(&m, "c0"), "call @mid");
+    assert_has(&text(&m, "c15"), "call @mid");
+}
+
+#[test]
 fn fresh_allocation_meeting_unknown_pointers_gets_its_own_drop() {
     // m(p, len): frees p. One edge brings a fresh allocation with a
     // constant length, the other a pointer of unknown origin: the region is
