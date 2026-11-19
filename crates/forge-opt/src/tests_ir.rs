@@ -10362,3 +10362,63 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64):
     }
     check_runs(src, &m, &runs);
 }
+
+#[test]
+fn cross_crate_scan_inlines_a_predicate_on_a_borrowed_key() {
+    let scan = r#"
+decl @matches(i64, i64) -> i8 import
+func @scan(i64, i64, i64) -> i8 export {
+  pre_opt 0
+block0(v0: i64, v1: i64, v2: i64):
+  jump block1(v1)
+block1(v3: i64):
+  v4 = call @matches(v0, v3)
+  brif v4, block3, block2
+block2:
+  v5 = iconst.i64 32
+  v6 = iadd v3, v5
+  v7 = icmp ne v6, v2
+  brif v7, block1(v6), block3
+block3:
+  return v4
+}
+func @predicate_address() -> i64 export {
+block0:
+  v0 = symbol_addr @matches
+  return v0
+}
+func @once(i64, i64) -> i8 export {
+  pre_opt 0
+block0(v0: i64, v1: i64):
+  v2 = call @matches(v0, v1)
+  return v2
+}
+"#;
+    let predicate = r#"
+func @matches(i64, i64) -> i8 hidden {
+  pre_opt 0
+  ro_args 0 32 1 32
+block0(v0: i64, v1: i64):
+  v2 = load.i64 v0
+  v3 = load.i64 v1
+  v4 = bxor v2, v3
+  v5 = load.i64 v0+8
+  v6 = load.i64 v1+8
+  v7 = bxor v5, v6
+  v8 = bor v4, v7
+  v9 = load.i64 v0+16
+  v10 = load.i64 v1+16
+  v11 = bxor v9, v10
+  v12 = bor v8, v11
+  v13 = iconst.i64 0
+  v14 = icmp eq v12, v13
+  return v14
+}
+"#;
+    let mut m = forge_ir::merge_modules(vec![parse(scan), parse(predicate)]);
+    m.decls.whole_program = true;
+    optimize_module(&mut m, OptLevel::O2);
+    verify_module(&m).unwrap();
+    assert_not(&whole(&m, "scan"), "call @matches");
+    assert_has(&whole(&m, "once"), "call @matches");
+}
