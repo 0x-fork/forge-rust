@@ -10331,3 +10331,34 @@ block0(x: i64):
     let m = opt(src, OptLevel::O2, &[("test", vec![Val::i64(37)])]);
     assert_not(&text(&m, "test"), "call @change");
 }
+
+#[test]
+fn slice_compare_tests_first_byte_only_for_nonempty_prefix() {
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import nounwind
+func @compare(i64, i64, i64, i64) -> i32 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = stack_addr ss0
+  v5 = stack_addr ss1
+  store v0, v4
+  store v1, v5
+  v6 = icmp ult v2, v3
+  v7 = select v6, v2, v3
+  v8 = call @memcmp(v4, v5, v7)
+  return v8
+}
+"#;
+    let m = passes(src, &["slice_cmp"]);
+    let t = text(&m, "compare");
+    assert_has(&t, "brif v7");
+    assert_eq!(count(&t, "load.i8"), 2);
+    let mut runs = Vec::new();
+    for (a, b) in [(0xff, 0), (0, 0xff), (0xff00, 0x0100), (0x1234, 0x1234)] {
+        for (n, k) in [(0, 8), (8, 0), (1, 8), (8, 2), (8, 8)] {
+            runs.push(("compare", vec![Val::u64(a), Val::u64(b), Val::u64(n), Val::u64(k)]));
+        }
+    }
+    check_runs(src, &m, &runs);
+}
