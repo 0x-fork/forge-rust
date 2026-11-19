@@ -31,6 +31,7 @@ pub struct Aarch64Isa {
     /// LSE atomics (ARMv8.1): every Apple arm64 CPU has them; the baseline
     /// of the other targets is ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
     lse: bool,
+    crc: bool,
     /// x18 is free for the program: Linux, but not Android (shadow call
     /// stack); Darwin and Windows reserve it.
     x18: bool,
@@ -50,17 +51,15 @@ impl Aarch64Isa {
             forge_codegen::OperatingSystem::Windows => abi::Platform::Windows,
             _ => abi::Platform::Linux,
         };
+        let apple_silicon = matches!(triple.apple_platform, Some(MacOS | MacCatalyst | IOSSimulator | TvOSSimulator | WatchOSSimulator | VisionOS | VisionOSSimulator));
         let lse = match std::env::var("FORGE_AARCH64_LSE") {
             Ok(v) => v != "0",
             // iOS, tvOS and watchOS device targets have an Armv8.0 baseline.
             // Apple Silicon Macs (including simulators) and Vision Pro have LSE.
-            Err(_) => matches!(
-                triple.apple_platform,
-                Some(MacOS | MacCatalyst | IOSSimulator | TvOSSimulator | WatchOSSimulator | VisionOS | VisionOSSimulator)
-            ),
+            Err(_) => apple_silicon,
         };
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
-        Aarch64Isa { triple, env: regs::reg_env(x18), platform, lse, x18 }
+        Aarch64Isa { triple, env: regs::reg_env(x18), platform, lse, crc: apple_silicon, x18 }
     }
 }
 
@@ -90,7 +89,7 @@ impl TargetIsa for Aarch64Isa {
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
-            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, x18: self.x18, cur_block: 0 };
+            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, x18: self.x18, cur_block: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func)
         })();

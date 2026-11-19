@@ -22,6 +22,7 @@ use crate::encode::{const_cost, fp_imm8, imm12, logical_imm};
 use crate::inst::*;
 use crate::regs::*;
 
+mod crc;
 mod ops;
 mod vec;
 
@@ -138,6 +139,8 @@ pub struct Lower<'a> {
     pub platform: Platform,
     /// The target has the LSE atomic instructions (ARMv8.1).
     pub lse: bool,
+    /// Hardware CRC32 is part of the target baseline.
+    pub crc: bool,
     /// x18 is an ordinary caller-saved register (not reserved by the platform).
     pub x18: bool,
     /// IR block being lowered (index).
