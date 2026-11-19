@@ -1282,6 +1282,9 @@ impl<'a> Lower<'a> {
                 let add = matches!(op, OverflowOp::Uadd | OverflowOp::Sadd);
                 let o = if add { AluOp::Adds } else { AluOp::Subs };
                 let rd = if val_used { vd } else { zr() };
+                // A sum's constant goes second, where it can be an
+                // immediate (`cse` orders the operands by value number).
+                let (a, b) = if add && self.iconst(a).is_some() && self.iconst(b).is_none() { (b, a) } else { (a, b) };
                 // A small constant is an immediate (`len + 1` that must not
                 // wrap): no register for it.
                 if let Some((imm, lsl12)) = self.iconst(b).and_then(imm12) {

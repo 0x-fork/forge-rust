@@ -569,6 +569,17 @@ block1:
 block2:
   return p
 }
+func @add9(i64) -> i64 export {
+block0(n: i64):
+  k = iconst.i64 9
+  p, o = uadd_overflow k, n
+  brif o, block1, block2
+block1:
+  m = iconst.i64 321
+  return m
+block2:
+  return p
+}
 "#;
     let c = r#"
 #include <stdio.h>
@@ -576,19 +587,23 @@ block2:
 int64_t add7(uint64_t);
 int32_t dec(uint32_t);
 int64_t sadd(int64_t);
+int64_t add9(uint64_t);
 int main(void) {
   printf("%lld %lld %lld %lld\n", add7(0), add7(~0ull - 7), add7(~0ull - 6), add7(~0ull));
   printf("%d %d %d\n", dec(0), dec(1), dec(0x80000000u));
   printf("%lld %lld %lld\n", sadd(-4096), sadd(INT64_MAX - 4096), sadd(INT64_MAX - 4095));
+  printf("%lld %lld %lld\n", add9(1), add9(~0ull - 9), add9(~0ull - 8));
   return 0;
 }
 "#;
     for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
-        assert_eq!(common::run_opt("add7", ir, c, opt), "7 -1 123 123\n77 0 2147483647\n0 9223372036854775807 5\n", "{opt:?}");
+        assert_eq!(common::run_opt("add7", ir, c, opt), "7 -1 123 123\n77 0 2147483647\n0 9223372036854775807 5\n10 -1 321\n", "{opt:?}");
     }
     let dis = common::disasm_ir(ir);
     if dis.contains("x29") || dis.contains("adds") {
         assert!(dis.contains("adds\tx0, x0, #0x7") || dis.contains("adds\tx0, x0, #7"), "{dis}");
+        // The constant of a sum is an immediate on either side.
+        assert!(dis.contains("adds\tx0, x0, #0x9") || dis.contains("adds\tx0, x0, #9"), "{dis}");
         assert!(dis.contains("subs\tw0, w0, #0x1") || dis.contains("subs\tw0, w0, #1"), "{dis}");
         assert!(dis.contains("lsl #12"), "{dis}");
     }
