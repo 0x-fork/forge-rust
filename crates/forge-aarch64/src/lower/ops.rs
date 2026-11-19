@@ -414,6 +414,22 @@ impl<'a> Lower<'a> {
         }
         if let Some(d) = self.f.value_inst(addr) {
             match *self.f.inst(d) {
+                InstData::SymbolAddr { sym: Symbol::Data(data), offset: o }
+                    if self.platform == Platform::Darwin && self.fusable(addr, user) == Some(d) =>
+                {
+                    let decl = self.decls.data(data);
+                    let off = i64::from(o) + offset;
+                    // PAGEOFF12 on a load/store is scaled by its access size.
+                    if !self.through_got(decl.linkage)
+                        && decl.kind != DataKind::ThreadLocal
+                        && decl.align >= size
+                        && off % i64::from(size) == 0
+                        && (-(1 << 23)..1 << 23).contains(&off)
+                    {
+                        self.fuse(d);
+                        return AMode::Symbol { data, off };
+                    }
+                }
                 InstData::StackAddr { slot, offset: o } => {
                     self.consume(addr);
                     return AMode::Slot { slot: slot.0, off: o as i64 + offset };
