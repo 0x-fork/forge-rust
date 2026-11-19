@@ -21,14 +21,17 @@ if [[ -n ${WINDOWS_LINKER:-} ]]; then
     linker=("-Clinker=$WINDOWS_LINKER")
 fi
 export FORGE_EXPERIMENTAL_WINDOWS=1
-for name in hello arith semantics regress simd platform collections atomic128 unwind asm brk; do
+"${rustc[@]}" --edition=2021 -O -Cpanic=abort --target "$target" --crate-type=lib --emit=obj \
+    "$root/tests/windows-arm64/variadic_bridge.rs" -o "$out/llvm-variadic-bridge.obj"
+for name in hello arith semantics regress simd platform collections atomic128 unwind asm brk variadic; do
     src="$root/tests/rust/$name.rs"
     case "$name" in
-        unwind|asm|brk) src="$root/tests/windows-arm64/$name.rs" ;;
+        unwind|asm|brk|variadic) src="$root/tests/windows-arm64/$name.rs" ;;
     esac
     for backend in llvm forge; do
         flags=()
         if [[ $backend == forge ]]; then flags=("-Zcodegen-backend=$plugin"); fi
+        if [[ $name == variadic ]]; then flags+=("-Clink-arg=$out/llvm-variadic-bridge.obj"); fi
         "${rustc[@]}" --edition=2021 --target "$target" -O -Cpanic=abort \
             "${linker[@]}" "${flags[@]}" "$src" -o "$out/$name-$backend.exe"
         "${runner[@]}" "$out/$name-$backend.exe" > "$out/$backend.out"

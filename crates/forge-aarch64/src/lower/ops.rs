@@ -66,16 +66,19 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::VariadicStart => {
-                if self.platform != Platform::Darwin {
+                if self.platform == Platform::Linux {
                     return unsupported("initializing a native variadic argument list on this target");
                 }
                 // Ask the call classifier for the start of an ordinary
                 // eight-byte optional slot. Named stack arguments on Darwin
                 // may end at a smaller alignment.
                 let abi = classify(&f.sig, &[Type::I64], self.platform)?;
-                let Some(ArgLoc::Stack(off)) = abi.args.last() else { return unsupported("invalid variadic function signature") };
+                let offset = match abi.args.last() {
+                    Some(ArgLoc::Reg(p)) if self.c.varargs_home && p.0 < 8 => 8 * u64::from(p.0),
+                    Some(ArgLoc::Stack(off)) => u64::from(*off) + if self.c.varargs_home { 64 } else { 0 },
+                    _ => return unsupported("invalid variadic function signature"),
+                } + 16; // saved fp and lr separate the cursor from fp
                 self.c.uses_incoming_stack = true;
-                let offset = u64::from(*off) + 16; // caller sp = fp + saved fp/lr
                 let rd = self.vreg(f.first_result(inst));
                 if let Some((imm, lsl12)) = imm12(offset) {
                     self.emit(MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd, rn: xr(29), imm, lsl12 });
@@ -1817,7 +1820,7 @@ impl<'a> Lower<'a> {
     }
 }
 
-fn fsize(ty: Type) -> FSize {
+pub(super) fn fsize(ty: Type) -> FSize {
     if ty == Type::F32 { FSize::S } else { FSize::D }
 }
 

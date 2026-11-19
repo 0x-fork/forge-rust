@@ -144,7 +144,7 @@ pub enum UnwindInfo {
     CompactUnwind(u32),
     /// Windows ARM64 frame encoding and byte offsets of return/tail-call
     /// epilogues in the final code. Each restores the same set of registers.
-    WindowsArm64 { frame: u32, reset_sp: bool, epilogues: Box<[u32]> },
+    WindowsArm64 { frame: u32, varargs_home: bool, reset_sp: bool, epilogues: Box<[u32]> },
 }
 
 /// The output of compiling one function.

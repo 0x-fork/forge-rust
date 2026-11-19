@@ -220,7 +220,7 @@ fn cvalue_for_param<'tcx>(
 }
 
 pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
-    tcx.sess.target.is_like_darwin && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+    (tcx.sess.target.is_like_darwin || tcx.sess.target.is_like_windows) && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }
 
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, not_ssa: &IndexVec<Local, bool>) {
@@ -264,7 +264,8 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
             func_params.push((local, ArgKind::Spread(vals), arg_ty));
         } else {
             let arg_abi = arg_abis.next().unwrap();
-            let v = cvalue_for_param(fx, arg_abi, &mut params);
+            let arg_abi = call_arg_abi(fx.tcx, fn_abi.c_variadic, arg_abi);
+            let v = cvalue_for_param(fx, &arg_abi, &mut params);
             func_params.push((local, ArgKind::Normal(v), arg_ty));
         }
     }

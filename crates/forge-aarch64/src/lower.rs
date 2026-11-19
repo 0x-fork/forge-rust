@@ -103,6 +103,9 @@ pub struct LowerCtx {
     /// already in the block of the normal edge.
     pub invoke_call: Option<Inst>,
     pub uses_incoming_stack: bool,
+    /// Register save area between the frame record and the caller's stack
+    /// on Windows ARM64. With it the va_list cursor can cross x7 in memory.
+    pub varargs_home: bool,
     /// Callee-saved pairs are stored lower register first (the order
     /// Windows unwind codes describe); the other platforms use the order
     /// of Mach-O compact unwind.
@@ -267,6 +270,8 @@ impl<'a> Lower<'a> {
         c.outgoing_size = 0;
         c.has_calls = false;
         c.uses_incoming_stack = false;
+        c.varargs_home = self.platform == Platform::Windows && f.sig.variadic_from.is_some()
+            && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart));
         c.tail_call = None;
         c.invoke_call = None;
         c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart));
@@ -1086,9 +1091,6 @@ impl<'a> Lower<'a> {
     fn lower_params(&mut self) -> R<()> {
         let f = self.f;
         let abi = classify(&f.sig, &[], self.platform)?;
-        if self.platform == Platform::Windows && f.sig.variadic_from.is_some() {
-            return Err(CodegenError::Unsupported("defining a variadic function".into()));
-        }
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
         let mut pi = 0;
@@ -1106,6 +1108,9 @@ impl<'a> Lower<'a> {
                 let ty = self.ty(p);
                 let rd = self.vreg(p);
                 match l {
+                    ArgLoc::Reg(preg) if !is_fpr(preg) && ty.is_float() => {
+                        self.emit(MInst::MovToFpu { sz: ops::fsize(ty), rd, rn: Reg::preg(preg) });
+                    }
                     ArgLoc::Reg(preg) => self.emit(copy_inst(ty, rd, Reg::preg(preg))),
                     ArgLoc::Stack(off) => {
                         self.c.uses_incoming_stack = true;

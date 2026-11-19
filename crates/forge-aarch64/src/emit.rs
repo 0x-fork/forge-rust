@@ -110,6 +110,7 @@ pub struct EmitCtx {
 struct Frame {
     /// Pairs are stored lower register first (see `LowerCtx::ms_frame`).
     ms: bool,
+    varargs_home: u32,
     needs_frame: bool,
     /// Callee-saved pairs in canonical order (first at fp-16).
     pairs: Vec<(PReg, PReg)>,
@@ -419,6 +420,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                 ec.win_epilogues.sort_unstable();
                 UnwindInfo::WindowsArm64 {
                     frame: frame_code,
+                    varargs_home: frame.varargs_home != 0,
                     reset_sp: frame.locals > 0 || frame.realign > 0,
                     epilogues: ec.win_epilogues.as_slice().into(),
                 }
@@ -1432,7 +1434,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let locals = align_up(off, 16);
     let realign = if max_align > 16 && !f.slots.is_empty() { max_align } else { 0 };
     let needs_frame = lc.has_calls || locals > 0 || cs_size > 0 || lc.uses_incoming_stack;
-    Frame { ms: lc.ms_frame, needs_frame, pairs, cs_size, locals, realign, spill_base }
+    Frame { ms: lc.ms_frame, varargs_home: if lc.varargs_home { 64 } else { 0 }, needs_frame, pairs, cs_size, locals, realign, spill_base }
 }
 
 fn compact_unwind(fr: &Frame) -> u32 {
@@ -2202,12 +2204,12 @@ impl Emitter<'_> {
         let cs = fr.cs_size;
         let n = fr.pairs.len();
         if n == 0 {
-            self.put(enc_ldp_stp(false, false, 3, 29, 30, 31, -16));
+            self.put(enc_ldp_stp(false, false, 3, 29, 30, 31, -((16 + fr.varargs_home) as i32)));
         } else {
             let order = |(a, b): (PReg, PReg)| if fr.ms { (a, b) } else { (b, a) };
             let (a, _) = fr.pairs[n - 1];
             let (lo, hi) = order(fr.pairs[n - 1]);
-            self.put(enc_ldp_stp(false, is_fpr(a), 3, hw(lo), hw(hi), 31, -((16 + cs) as i32)));
+            self.put(enc_ldp_stp(false, is_fpr(a), 3, hw(lo), hw(hi), 31, -((16 + cs + fr.varargs_home) as i32)));
             for (k, &pair) in fr.pairs[..n - 1].iter().enumerate() {
                 let (a, _) = pair;
                 let (lo, hi) = order(pair);
@@ -2217,6 +2219,13 @@ impl Emitter<'_> {
         }
         // add x29, sp, #cs
         self.put(enc_alu_imm12(AluOp::Add, Size::X, 29, 31, cs as u16, false));
+        // The save area is immediately below the caller's stack arguments.
+        // x0-x7 are volatile, so these stores need no unwind operations.
+        if fr.varargs_home != 0 {
+            for reg in (0..8).step_by(2) {
+                self.put(enc_ldp_stp(false, false, 2, reg, reg + 1, 29, (16 + 8 * reg) as i32));
+            }
+        }
         let l = fr.locals;
         if l > 0 {
             // `sub sp, sp, #imm12` only reaches 4095: exactly 4096 takes the
@@ -2276,7 +2285,7 @@ impl Emitter<'_> {
         }
         let n = fr.pairs.len();
         if n == 0 {
-            self.put(enc_ldp_stp(true, false, 1, 29, 30, 31, 16));
+            self.put(enc_ldp_stp(true, false, 1, 29, 30, 31, (16 + fr.varargs_home) as i32));
         } else {
             self.put(enc_ldp_stp(true, false, 2, 29, 30, 31, cs as i32));
             let order = |(a, b): (PReg, PReg)| if fr.ms { (a, b) } else { (b, a) };
@@ -2287,7 +2296,7 @@ impl Emitter<'_> {
             }
             let (a, _) = fr.pairs[n - 1];
             let (lo, hi) = order(fr.pairs[n - 1]);
-            self.put(enc_ldp_stp(true, is_fpr(a), 1, hw(lo), hw(hi), 31, (16 + cs) as i32));
+            self.put(enc_ldp_stp(true, is_fpr(a), 1, hw(lo), hw(hi), 31, (16 + cs + fr.varargs_home) as i32));
         }
     }
 
@@ -2686,7 +2695,7 @@ impl Emitter<'_> {
                 self.access(base_word, log2, rt, 31, o)
             }
             AMode::OutArg { off } => self.access(base_word, log2, rt, 31, off),
-            AMode::InArg { off } => self.access(base_word, log2, rt, 29, 16 + off),
+            AMode::InArg { off } => self.access(base_word, log2, rt, 29, 16 + i64::from(self.frame.varargs_home) + off),
             AMode::RegReg { rn, rm, scaled } => {
                 self.put(enc_ldst_reg(base_word, rt, hw(rn.to_preg()), hw(rm.to_preg()), 3, scaled && log2 > 0));
                 Ok(())
@@ -2707,7 +2716,7 @@ impl Emitter<'_> {
             AMode::RegOff { rn, off } => (hw(rn.to_preg()), off),
             AMode::Slot { slot, off } => (31, self.slot_off[slot as usize] as i64 + off),
             AMode::OutArg { off } => (31, off),
-            AMode::InArg { off } => (29, 16 + off),
+            AMode::InArg { off } => (29, 16 + i64::from(self.frame.varargs_home) + off),
             _ => return err("internal: register-offset load/store pair"),
         };
         let size = 1i64 << log2;

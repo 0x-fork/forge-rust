@@ -1242,6 +1242,15 @@ wrapper (defaults to `wine`). The script uses the release backend from
 `scripts/windows/link-check.sh` separately checks the PE and unwind
 records using stub system libraries and needs no runtime.
 
+Forge follows the Microsoft ARM64 layout for homogeneous float structs in
+variadic calls. On the tested Rust nightly, LLVM uses a different layout
+for **named** float-struct parameters of a variadic callee. A Forge caller
+can pass incorrect values to such an LLVM-built Rust function. Expose a
+fixed-signature wrapper compiled with the callee's backend, taking scalars
+or a pointer. The runtime suite exercises both wrapper forms. Unnamed float
+structs passed by Forge through `...` can be read by MSVC's `va_arg` from
+a `va_list` forwarded by an LLVM-built Rust callee.
+
 To execute the IR ABI and generated-program suites, set
 `FORGE_EXPERIMENTAL_WINDOWS=1`, `FORGE_TEST_TRIPLE=aarch64-pc-windows-msvc`, `FORGE_TEST_CC` to a Clang
 command that links Windows ARM64 C programs, and `FORGE_TEST_RUNNER` to
@@ -1422,7 +1431,7 @@ objects in `.debug_*` sections.
   or inlined-function records.
 * Scalar f16/f128 and half SIMD arithmetic. On x86-64, half SIMD
   shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
-  Apple AArch64 supports C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
+  Apple and Windows AArch64 support C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
 * Apple device binaries have SDK link coverage. Simulator and Mac Catalyst
