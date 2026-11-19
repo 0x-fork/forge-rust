@@ -10527,3 +10527,47 @@ block0(index: i64, count: i64, read: i64):
         }
     }
 }
+
+#[test]
+fn slice_order_branches_directly_on_unequal_unsigned_bytes() {
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import nounwind
+func @compare(i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(a: i64, b: i64, n: i64, k: i64):
+  left = stack_addr ss0
+  right = stack_addr ss1
+  store a, left
+  store b, right
+  diff = isub n, k
+  len = umin n, k
+  zero = iconst.i64 0
+  raw = call @memcmp(left, right, len)
+  wide = sext.i64 raw
+  order = select wide, wide, diff
+  pos = icmp slt zero, order
+  neg = icmp sgt zero, order
+  tag = isub pos, neg
+  switch tag, block3 [255: block1(a), 0: block2, 1: block1(b)]
+block1(v: i64):
+  return v
+block2:
+  return zero
+block3:
+  trap 1
+}"#;
+    let mut runs = Vec::new();
+    for (a, b) in [(0, 255), (255, 0), (0xaa55, 0x1155), (0xcafe, 0xcafe)] {
+        for (n, k) in [(0, 0), (0, 8), (8, 0), (1, 8), (8, 2), (8, 8)] {
+            runs.push(("compare", vec![Val::u64(a), Val::u64(b), Val::u64(n), Val::u64(k)]));
+        }
+    }
+    let live = src.replace("block1(a)", "block1(order)");
+    let reversed = src.replace("zero, order", "order, zero");
+    for (source, direct) in [(src, true), (reversed.as_str(), true), (live.as_str(), false)] {
+        let m = passes(source, &["slice_cmp"]);
+        assert_eq!(text(&m, "compare").contains("icmp ult"), direct);
+        check_runs(source, &m, &runs);
+    }
+}

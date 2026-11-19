@@ -83,13 +83,46 @@ fn tie_break(f: &Function, after: &[Inst], cmp: Value, uses: &[u32]) -> Option<T
         .then_some(TieBreak { extend, select, equal })
 }
 
+/// A match on the sign of the comparison can branch directly on the
+/// unsigned bytes. The join still handles empty slices and equal bytes.
+fn ordering_targets(f: &Function, after: &[Inst], cmp: Value, uses: &[u32]) -> Option<[BlockCall; 2]> {
+    let &[left, right, order, term] = after else { return None };
+    if ![left, right].iter().all(|&i| matches!(f.inst(i), InstData::Icmp { .. })) {
+        return None;
+    }
+    let [l, r] = [left, right].map(|i| f.first_result(i));
+    let InstData::Binary { op: BinaryOp::Isub, args } = *f.inst(order) else { return None };
+    let InstData::Switch { arg, table } = *f.inst(term) else { return None };
+    // A direct edge skips all four instructions. None of their results,
+    // or the comparison itself, may be used in a successor.
+    if (args != [l, r] && args != [r, l])
+        || arg != f.first_result(order)
+        || uses[cmp.index()] != 2
+        || [l, r, arg].iter().any(|v| uses[v.index()] != 1)
+    {
+        return None;
+    }
+    let (x, y, true, vals) = crate::instcombine::ord3(f, arg, 0)? else { return None };
+    let outcomes = if x == cmp && f.iconst_value(y) == Some(0) {
+        [vals[0], vals[2]]
+    } else if y == cmp && f.iconst_value(x) == Some(0) {
+        [vals[2], vals[0]]
+    } else {
+        return None;
+    };
+    let table = &f.switches[table.index()];
+    Some(outcomes.map(|v| table.cases.iter().find(|(k, _)| *k as u128 == v).map_or(table.default, |c| c.1)))
+}
+
 fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], uses: &[u32]) {
     let pos = f.block_insts(b).iter().position(|&i| i == call).unwrap();
     let tie = tie_break(f, &f.block_insts(b)[pos + 1..], f.first_result(call), uses);
     let last = tie.map_or(call, |t| t.select);
     let old = f.first_result(last);
+    let after = pos + if tie.is_some() { 3 } else { 1 };
+    let targets = ordering_targets(f, &f.block_insts(b)[after..], old, uses);
     let ty = f.value_type(old);
-    let tail = f.blocks[b.index()].insts.split_off(pos + if tie.is_some() { 3 } else { 1 });
+    let tail = f.blocks[b.index()].insts.split_off(after);
     f.blocks[b.index()].insts.truncate(pos);
     let [first, fallback, cont] = [(); 3].map(|_| f.create_block());
     let at = f.layout.iter().position(|&blk| blk == b).unwrap() + 1;
@@ -125,22 +158,27 @@ fn expand(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3], use
             ty,
         )
     });
-    let diff = emit(
-        f,
-        first,
-        InstData::Binary {
-            op: BinaryOp::Isub,
-            args: [x, y],
-        },
-        ty,
-    );
-    let then_dest = f.block_call(cont, &[diff]);
+    let (cond, then_dest) = if let Some(targets) = targets {
+        let unequal = f.create_block();
+        f.layout.insert(at + 1, unequal);
+        let less = emit(f, unequal, InstData::Icmp { cc: IntCC::Ult, args: [x, y] }, Type::I8);
+        let [then_dest, else_dest] = targets.map(|edge| {
+            let args: smallvec::SmallVec<[Value; 4]> = f.list(edge.args).iter().copied().collect();
+            f.block_call(edge.block, &args)
+        });
+        finish(f, unequal, InstData::Brif { cond: less, then_dest, else_dest });
+        let ne = emit(f, first, InstData::Icmp { cc: IntCC::Ne, args: [x, y] }, Type::I8);
+        (ne, f.block_call(unequal, &[]))
+    } else {
+        let diff = emit(f, first, InstData::Binary { op: BinaryOp::Isub, args: [x, y] }, ty);
+        (diff, f.block_call(cont, &[diff]))
+    };
     let else_dest = f.block_call(fallback, &[]);
     finish(
         f,
         first,
         InstData::Brif {
-            cond: diff,
+            cond,
             then_dest,
             else_dest,
         },
