@@ -529,6 +529,13 @@ fn sibling_tail_min() -> u32 {
     *V.get_or_init(|| std::env::var("FORGE_SIBLING_TAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
 
+/// `FORGE_SIBLING_WHOLE=0` (tuning): a tail that is only reached by
+/// branches needs the minimum length too.
+fn whole_min() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_SIBLING_WHOLE").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
 /// Cross-jumping on the emitted code, for what the optimizer's tail
 /// merging cannot see (instructions that are the same only once registers
 /// are assigned, the allocator's moves, single instructions):
@@ -647,38 +654,54 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             while e < cand.len() && cand[e].0 == cand[g].0 && cand[e].1 == cand[g].1 {
                 e += 1;
             }
-            let a0 = cand[g].2;
+            // The jumps of the group whose tails stay (the first one, and
+            // each one that shares too little with those before it).
+            let mut kept: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+            kept.push(cand[g].2);
             for &(_, _, a, i) in &cand[g + 1..e] {
                 if !ready {
                     ready = true;
                     init_word_state(ec, &mut state);
                 }
-                let mut k = 0;
-                while k < MAX_TAIL {
-                    let d = 4 * (k + 1);
-                    if a < d || a0 < d {
-                        break;
+                // The kept tail that shares most with this one.
+                let (mut k, mut a0) = (0, 0);
+                for &b in kept.iter() {
+                    let mut n = 0;
+                    while n < MAX_TAIL {
+                        let d = 4 * (n + 1);
+                        if a < d || b < d {
+                            break;
+                        }
+                        let (xa, ya) = (a - d, b - d);
+                        let w = word(&ec.code, xa);
+                        if w != word(&ec.code, ya) || !position_independent(w) || state[xa as usize / 4] != 0 || !matches!(state[ya as usize / 4], 0 | 2) {
+                            break;
+                        }
+                        n += 1;
                     }
-                    let (xa, ya) = (a - d, a0 - d);
-                    let w = word(&ec.code, xa);
-                    if w != word(&ec.code, ya) || !position_independent(w) || state[xa as usize / 4] != 0 || !matches!(state[ya as usize / 4], 0 | 2) {
-                        break;
+                    if n > k {
+                        (k, a0) = (n, b);
                     }
-                    k += 1;
-                }
-                if k < min || (ec.label_off.contains(&a) && branched_to(ec, i as usize, a)) {
-                    continue;
                 }
                 let start = a - 4 * k;
+                // Nothing falls into the tail and no block starts at the
+                // `b`: the tail is only reached by branches, which go to
+                // the copy instead at no cost, whatever its length.
+                let closed = k != 0 && start >= 4 && whole_min() != 0 && {
+                    let w = word(&ec.code, start - 4);
+                    w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
+                } && !ec.label_off.contains(&a);
+                if k == 0 || (!closed && (k < min || (ec.label_off.contains(&a) && branched_to(ec, i as usize, a)))) {
+                    if kept.len() < 8 {
+                        kept.push(a);
+                    }
+                    continue;
+                }
                 for j in 1..=k {
                     state[(a - 4 * j) as usize / 4] = 1;
                     state[(a0 - 4 * j) as usize / 4] = 2;
                 }
-                let closed = start >= 4 && {
-                    let w = word(&ec.code, start - 4);
-                    w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
-                };
-                if closed && !ec.label_off.contains(&a) {
+                if closed {
                     state[a as usize / 4] = 1;
                     ec.fixups[i as usize].kind = FixKind::Gone;
                     merges.push((start, a + 4, a, a0));
