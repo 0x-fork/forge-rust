@@ -881,6 +881,63 @@ rustls' `ServerNamePayload::read`, and that crate fell back to LLVM
 (fixed since: a constant lifted to an entry block that ends in an
 invoking call goes before that call).
 
+### carnet: where the instructions go (2026-11-19)
+
+Run under callgrind (an aarch64 Linux build of the three drivers: exact
+counts per instruction, joined with the disassembly), Forge's own code
+executed 9 to 12% more instructions than that of cargo's best build on
+the page, compaction and sync scenarios (less in libc: small copies are
+inline). Not in a few functions: by class, as a share of Forge's own
+instructions, compares and tests +3 to 5%, loads and stores of the frame
++3 to 6%, unconditional branches +1.3%, constants moved into registers
++0.6 to 3%. And one thing no class shows: a function that calls
+something on a rare path sets its frame up on every entry. The
+invocations that call nothing, times the instructions of the prologue and
+epilogue they ran anyway, were 6.3% of all the instructions of opening a
+page (its setup included), 2.4% of compaction and 2.3% of the sync path.
+
+| change | page | compaction | typing | sync path |
+|---|---:|---:|---:|---:|
+| `fastpath`: a function keeps the blocks that reach a `return` without a frame and ends in a tail call of `f.slow`, a copy of the rest (`crates/forge-opt/README.md`). A split is made when it costs next to no code; every split the plan allows gives 5.5% for 2.5% of code, nearly all of it in one iterator of the page's setup | −1.4% | −0.9% | −1.0% | −0.7% |
+| `cse`: `checked_add` is `add_with_overflow` for the flag and an unchecked add below the branch: that sum is the check's value (`adds; b.hs`, not `cmn; b.hs; add`); 2,676 `adds` in the driver where there were 445 | −0.4% | −0.1% | −0.2% | −0.1% |
+
+(Instructions per iteration, callgrind; these totals repeat to ±0.2% for
+one binary, the hash seeds differ per run.) Five more are too small to
+resolve there and never execute more than before: a select of two
+constants one apart, or of a constant and its complement or negation, is
+one constant and `csinc`, `csinv` or `csneg` (746 `csel` fewer in the
+driver); `len - k > len`, the test of a slice's start `&s[len - k..]`,
+is `len < k`, which the tests above it decide (23 slice-index panics
+fewer); the constant of an overflow-checked sum is an immediate
+whichever operand it is; `cse` folds what its own facts made constant;
+a test of the bit a variable picks, `x & (1 << n)`, shifts the value and
+tests bit 0 (`lsr; tbz`, the mask is not built).
+
+Against cargo's best build, instructions per iteration (macOS drivers,
+before → after, minimum of 5): a page 1.026 → 1.016, compaction 1.043 →
+1.031, typing 1.041 → 1.028, the sync path 1.013 → 1.002. `__text` of
+the driver 4,818,160 → 4,809,584, of the bench executable 10,151,728 →
+10,139,184.
+synbench: instructions −0.3%, cycles within noise, `__text` 800,112 →
+799,856; realworld: same instructions (±0.1% between two interleaved
+runs of 100), `__text` 951,536 → 951,472. Compile time: instructions of
+every rustc of a cold synbench build +0.2%, of the whole-program step of
+the carnet driver +0.6% (`fastpath` is one sequential pass over the
+module).
+
+Measured and not kept: the moves of a loop's back edge made before the
+latch's branch when the way out does not read what they write (the edge
+block of moves and a jump goes; page +0.2 to +0.6%, the others ±0.3%:
+these loops turn about once per entry, and the moves then run on the way
+out); threading an edge on the range of its argument (the ASCII side of
+a UTF-8 decoder into `len_utf8`; compaction −0.2%, typing +0.1 to +0.4%:
+the selects behind the threaded test stay); a copy of a small loop-header
+test in every latch at emission (one branch less per turn by
+construction, 0.4 to 0.6% of the own instructions, for 0.9% of code).
+What is left is the same list, smaller: the stores of values a loop
+defines on every turn for a call on a rare path, constants as the first
+values of loop-carried state, and compares LLVM's range analysis removes.
+
 ### Whole program (the default of `forge build --release`)
 
 Cold `forge build --release` with an empty store, 2026-11-15, minimum of 9
