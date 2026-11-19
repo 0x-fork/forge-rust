@@ -1063,6 +1063,25 @@ fn process_block(
                     crate::alias::forget_shared();
                 }
             }
+            // The sum, difference or product an overflow check above
+            // already made (`checked_add` tests `add_with_overflow`, then
+            // adds unchecked): that value, so the check and the result are
+            // one flag-setting instruction.
+            if let InstData::Binary { op, args } = key {
+                let checks: &[OverflowOp] = match op {
+                    BinaryOp::Iadd => &[OverflowOp::Uadd, OverflowOp::Sadd],
+                    BinaryOp::Isub => &[OverflowOp::Usub, OverflowOp::Ssub],
+                    BinaryOp::Imul => &[OverflowOp::Umul, OverflowOp::Smul],
+                    _ => &[],
+                };
+                let prev = checks.iter().find_map(|&op| st.pure.get(&InstData::Overflow { op, args }).filter(|e| st.dt.dominates(e.1, b)).map(|e| e.0));
+                if let Some(prev) = prev {
+                    f.replace_uses(f.first_result(inst), f.result(prev, 0));
+                    changed = true;
+                    replaced = true;
+                    continue;
+                }
+            }
             match st.pure.get(&key) {
                 Some(&(prev, pb)) if st.dt.dominates(pb, b) => {
                     for k in 0..f.num_results(inst) {

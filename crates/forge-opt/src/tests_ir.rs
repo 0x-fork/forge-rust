@@ -10116,3 +10116,55 @@ block2:
     );
     assert!(!fastpath(&src, 64).1);
 }
+
+/// `checked_add` tests `add_with_overflow` and then adds unchecked: the
+/// sum below the check is the check's own value (one `adds`), and so for a
+/// difference and a product. A sum the check does not dominate stays.
+#[test]
+fn cse_takes_the_value_of_the_overflow_check_above() {
+    use forge_interp::Val;
+    let src = "func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2, v3 = uadd_overflow v0, v1
+  brif v3, block1, block2
+block1:
+  v4 = iconst.i64 -1
+  return v4
+block2:
+  v5 = iadd v1, v0
+  v6, v7 = usub_overflow v5, v1
+  brif v7, block1, block3
+block3:
+  v8 = isub v5, v1
+  v9, v10 = smul_overflow v8, v1
+  brif v10, block1, block4
+block4:
+  v11 = imul v1, v8
+  v12 = isub v1, v5
+  v13 = iadd v11, v12
+  return v13
+}
+func @g(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2, v3 = uadd_overflow v0, v1
+  v4 = uext.i64 v3
+  return v4
+block2:
+  v5 = iadd v0, v1
+  return v5
+}
+";
+    let m = passes(src, &["cse", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "iadd v1, v0");
+    assert_not(&t, "= isub v5, v1");
+    assert_not(&t, "imul");
+    // Not the difference the other way round.
+    assert_has(&t, "isub v1,");
+    assert_has(&text(&m, "g"), "iadd v0, v1");
+    let big = u64::MAX as i64;
+    let runs: Vec<(&str, Vec<Val>)> = [(3, 4), (big, 2), (0, 0), (5, big), (-7, 9)].iter().flat_map(|&(a, b)| [("f", vec![Val::i64(a), Val::i64(b)]), ("g", vec![Val::i64(a), Val::i64(b)])]).collect();
+    check_runs(src, &m, &runs);
+}
