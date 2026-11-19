@@ -1124,6 +1124,9 @@ impl<'a> Lower<'a> {
 
     fn lower_logic(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
         let sz = size_of(ty);
+        if self.crc && op == BinaryOp::Bxor && ty == Type::I32 && self.lower_crc_byte(rd, a, b) {
+            return;
+        }
         let (aop, nop) = match op {
             BinaryOp::Band => (AluOp::And, AluOp::Bic),
             BinaryOp::Bor => (AluOp::Orr, AluOp::Orn),

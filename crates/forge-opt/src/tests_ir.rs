@@ -10749,3 +10749,117 @@ block0(count: i64):
     assert_has(&text(&m, "shift"), "switch");
     check_runs(src, &m, &[("shift", vec![Val::u64(0)]), ("shift", vec![Val::u64(1)])]);
 }
+
+#[test]
+fn same_width_niche_test_uses_only_the_range_check() {
+    // On the true edge, tag - 8 ranges from 1 to 3. When the range
+    // includes tag 8 instead, zero is a real result of the true arm.
+    for (start, expect_fold) in [(9u8, true), (8, false), (255, true)] {
+        let src = format!("func @f(i8) -> i8 export {{
+block0(v0: i8):
+  v1 = iconst.i8 {}
+  v2 = iadd v0, v1
+  v3 = iconst.i8 2
+  v4 = icmp ule v2, v3
+  v5 = iconst.i8 248
+  v6 = iadd v0, v5
+  v7 = iconst.i8 0
+  v8 = select v4, v6, v7
+  brif v8, block1, block2
+block1:
+  v9 = iconst.i8 1
+  return v9
+block2:
+  return v7
+}}", start.wrapping_neg());
+        let m = passes(&src, &["instcombine", "dce"]);
+        let runs = (0..256).map(|k| ("f", vec![Val::new(forge_ir::Type::I8, k)])).collect::<Vec<_>>();
+        check_runs(&src, &m, &runs);
+        assert_eq!(!text(&m, "f").contains("select"), expect_fold);
+    }
+}
+
+#[test]
+fn switch_on_a_niche_tag_excludes_the_guarded_default() {
+    let src = r#"
+func @f(i8) -> i8 export {
+block0(v0: i8):
+  v1 = iconst.i8 -9
+  v2 = iadd v0, v1
+  v3 = iconst.i8 2
+  v4 = icmp uge v3, v2
+  v5 = iconst.i8 -8
+  v6 = iadd v0, v5
+  v7 = iconst.i8 0
+  v8 = select v4, v6, v7
+  switch v8, block1 [CASES]
+block1:
+  return v5
+block2:
+  return v3
+block3:
+  return v1
+}
+"#;
+    for (cases, fold) in [("0: block2", true), ("1: block2, 3: block3", true), ("1: block2, 4: block3", false)] {
+        let src = src.replace("CASES", cases);
+        let m = passes(&src, &["instcombine", "dce"]);
+        let runs = (0..256).map(|k| ("f", vec![Val::new(forge_ir::Type::I8, k)])).collect::<Vec<_>>();
+        check_runs(&src, &m, &runs);
+        assert_eq!(!text(&m, "f").contains("select"), fold);
+    }
+    let exhaustive = format!("unreachable_traps\n{}", src.replace("return v5", "trap 1")
+        .replace("CASES", "0: block2, 1: block3, 2: block3, 3: block3"));
+    let m = passes(&exhaustive, &["switch_branches", "dce"]);
+    assert_not(&text(&m, "f"), "select");
+    let runs = (0..256).map(|k| ("f", vec![Val::new(forge_ir::Type::I8, k)])).collect::<Vec<_>>();
+    check_runs(&exhaustive, &m, &runs);
+
+}
+
+#[test]
+fn a_strided_search_carries_the_address_of_its_tested_field() {
+    let src = r#"
+func @scan(i32) -> i32 export {
+  ss0 = slot 192 align 8
+block0(v0: i32):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 192
+  v3 = iadd v1, v2
+  v4 = iconst.i32 1
+  v5 = iconst.i32 2
+  v6 = iconst.i32 3
+  store v4, v1+56
+  store v5, v1+120
+  store v6, v1+184
+  jump block1(v1)
+block1(v7: i64):
+  v8 = icmp eq v7, v3
+  brif v8, block4, block2
+block2:
+  v9 = iconst.i64 64
+  v10 = iadd v7, v9
+  v11 = load.i32 v10-8
+  v12 = icmp eq v0, v11
+  brif v12, block3, block1(v10)
+block3:
+  v13 = iconst.i64 -8
+  v14 = iadd v10, v13
+  v15 = load.i32 v14
+  return v15
+block4:
+  v16 = iconst.i32 0
+  return v16
+}
+"#;
+    let m = passes(src, &["field_cursor"]);
+    assert_has(&text(&m, "scan"), "v10-64");
+    let runs = (0..5).map(|k| ("scan", vec![Val::new(forge_ir::Type::I32, k)])).collect::<Vec<_>>();
+    check_runs(src, &m, &runs);
+    // An observable cursor value cannot be biased just because its load is.
+    let escapes = src.replace("return v15", "store v10, v1\n  return v15");
+    assert_not(&text(&passes(&escapes, &["field_cursor"]), "scan"), "v10-64");
+    // An inequality does not survive translating both sides modulo 2^64.
+    let unsigned = src.replace("icmp eq v7, v3", "icmp uge v7, v3");
+    assert_not(&text(&passes(&unsigned, &["field_cursor"]), "scan"), "v10-64");
+}

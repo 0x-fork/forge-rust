@@ -569,6 +569,29 @@ fn materialized_constants_have_their_value() {
 }
 
 #[test]
+fn shifted_low_field_uses_one_bitfield_insert() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (arg_ty, narrow, k, width, single) in [
+        ("i8", "v2 = uext.i64 v0", 56, 8, true),
+        ("i16", "v2 = uext.i64 v0", 12, 16, true),
+        ("i8", "v2 = sext.i64 v0", 12, 52, false),
+        ("i64", "v1 = iconst.i64 31\n  v2 = band v1, v0", 3, 5, true),
+        ("i64", "v1 = iconst.i64 247\n  v2 = band v0, v1", 12, 52, false),
+    ] {
+        let m = parse_module(&format!("func @pack({arg_ty}) -> i64 export {{\nblock0(v0: {arg_ty}):\n  {narrow}\n  v3 = iconst.i64 {k}\n  v4 = ishl v2, v3\n  return v4\n}}")).unwrap();
+        let f = m.body(m.decls.func_by_name("pack").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let field = enc_bfm(false, Size::X, 0, 0, 64-k, width-1);
+        let registers = (31 << 5) | 31;
+        assert!(code.chunks_exact(4).any(|w| u32::from_le_bytes(w.try_into().unwrap()) & !registers == field));
+        assert_eq!(code.len() == 8, single, "{code:02x?}"); // UBFIZ and RET.
+    }
+}
+
+#[test]
 fn masked_shift_selects_a_bitfield_extract() {
     use forge_aarch64::abi::Platform;
     use forge_aarch64::lower::{Lower, LowerCtx};
@@ -582,7 +605,7 @@ fn masked_shift_selects_a_bitfield_extract() {
         )).unwrap();
         let f = m.body(m.decls.func_by_name("length").unwrap()).unwrap();
         let mut c = LowerCtx::default();
-        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, x18: false, cur_block: 0 }.run().unwrap();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, x18: false, cur_block: 0 }.run().unwrap();
         assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::Bfm { signed: false, sz: Size::X, immr: 4, imms: 7, .. })), extract);
     }
 }
@@ -610,6 +633,47 @@ block0(v0: {ty}, v1: {ty}):
             let fused = code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()))
                 .any(|w| w & !regs == subs && w & 31 != 31);
             assert_eq!(fused, fuse, "{source} {code:02x?}");
+        }
+    }
+}
+
+#[test]
+fn eight_reflected_crc_steps_use_one_crc_instruction_on_apple_silicon() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    use std::fmt::Write;
+
+    for (poly, op) in [(0xedb8_8320u32, AluOp::Crc32b), (0x82f6_3b78, AluOp::Crc32cb)] {
+        for (triple, wrong_bit, expect_crc) in [
+            ("aarch64-apple-darwin", false, true),
+            ("aarch64-apple-darwin", true, false),
+            ("aarch64-unknown-linux-gnu", false, false),
+        ] {
+            let mut ir = format!("func @update(i32) -> i32 export {{\nblock0(v0: i32):\n  v1 = iconst.i32 1\n  v2 = iconst.i32 {poly}\n");
+            let mut state = 0;
+            let mut bit_source = 0;
+            for i in 0..8 {
+                let s = 3 + i * 5;
+                if wrong_bit && i == 4 {
+                    bit_source = 0;
+                }
+                writeln!(ir, "  v{s} = ushr v{state}, v1").unwrap();
+                writeln!(ir, "  v{} = band v{bit_source}, v1", s + 1).unwrap();
+                writeln!(ir, "  v{} = ineg.i32 v{}", s + 2, s + 1).unwrap();
+                writeln!(ir, "  v{} = band v2, v{}", s + 3, s + 2).unwrap();
+                writeln!(ir, "  v{} = bxor v{s}, v{}", s + 4, s + 3).unwrap();
+                state = s + 4;
+                bit_source = if i % 2 == 0 { state } else { s };
+            }
+            writeln!(ir, "  return v{state}\n}}").unwrap();
+            let m = parse_module(&ir).unwrap();
+            let isa = forge_aarch64::isa(Triple::parse(triple).unwrap());
+            let f = m.body(m.decls.func_by_name("update").unwrap()).unwrap();
+            let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+            let crc = enc_alu_rrr(op, Size::W, 0, 0, 31);
+            let count = code.chunks_exact(4).filter(|bytes| u32::from_le_bytes((*bytes).try_into().unwrap()) & !0x3ff == crc).count();
+            assert_eq!(count, usize::from(expect_crc), "{triple} wrong_bit={wrong_bit}");
+            if expect_crc { assert_eq!(code.len(), 8, "crc32b and ret"); }
         }
     }
 }
