@@ -10422,3 +10422,33 @@ block0(v0: i64, v1: i64):
     assert_not(&whole(&m, "scan"), "call @matches");
     assert_has(&whole(&m, "once"), "call @matches");
 }
+
+#[test]
+fn opposite_constant_offsets_cancel_across_subtraction() {
+    let src = r#"
+func @remaining(i8, i8) -> i8 export {
+block0(x: i8, index: i8):
+  one = iconst.i8 1
+  end = iadd x, one
+  count = isub end, index
+  result = isub count, one
+  return result
+}
+func @offset_index(i8, i8) -> i8 export {
+block0(x: i8, index: i8):
+  one = iconst.i8 1
+  next = iadd index, one
+  count = isub x, next
+  result = iadd count, one
+  return result
+}"#;
+    let runs: Vec<_> = ["remaining", "offset_index"].into_iter()
+        .flat_map(|f| [(0, 0), (0, 255), (255, 0), (128, 127), (17, 29)].map(|(x, y)| (f, vec![Val::i8(x as i8), Val::i8(y as i8)])))
+        .collect();
+    let m = opt(src, OptLevel::O2, &runs);
+    for f in ["remaining", "offset_index"] {
+        let ir = text(&m, f);
+        assert_eq!(count(&ir, "isub"), 1, "{ir}");
+        assert_not(&ir, "iadd");
+    }
+}
