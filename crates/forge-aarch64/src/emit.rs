@@ -105,6 +105,8 @@ pub struct EmitCtx {
     /// (code offset, is cold) of each emitted block, by offset (see
     /// `LowerCtx::cold_ids`).
     block_cold: Vec<(u32, bool)>,
+    /// Code offsets right after a call that does not return, in order.
+    dead_ends: Vec<u32>,
     /// `merge_jump_tails`: per code word, 1 = removed, 2 = kept as the
     /// copy others jump into, 3 = not comparable (fixup, relocation).
     word_state: Vec<u8>,
@@ -176,6 +178,7 @@ struct Emitter<'a> {
     dead_end: u32,
     call_sites: &'a mut Vec<(u32, u32, bool)>,
     block_cold: &'a mut Vec<(u32, bool)>,
+    dead_ends: &'a mut Vec<u32>,
     /// `Some(b)`: x16 holds `sp + b` (see [`Emitter::far_disp`]).
     far_base: Option<i64>,
     /// The instruction being emitted and the end of its block.
@@ -287,6 +290,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         ec.pool_fix.clear();
         ec.call_sites.clear();
         ec.block_cold.clear();
+        ec.dead_ends.clear();
         ec.lines.clear();
         ec.win_epilogues.clear();
         ec.win_epilogue_words = 2 + frame.pairs.len() + usize::from(frame.locals > 0 || frame.realign > 0);
@@ -331,6 +335,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             dead_end: NONE,
             call_sites: &mut ec.call_sites,
             block_cold: &mut ec.block_cold,
+            dead_ends: &mut ec.dead_ends,
             far_base: None,
             at: 0,
             blk_end: 0,
@@ -539,6 +544,13 @@ fn init_word_state(ec: &EmitCtx, state: &mut Vec<u8>) {
             state[at as usize / 4] = 3;
         }
     }
+}
+
+/// `FORGE_NO_NORETURN_BLOCKS=1`: keep every copy of a block that ends
+/// with a call that does not return.
+fn noreturn_blocks() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_NO_NORETURN_BLOCKS").is_none())
 }
 
 /// `FORGE_NO_RELOC_TAILS=1`: calls and symbol addresses end a shared tail.
@@ -784,6 +796,91 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
                     ec.fixups[i as usize].label = a0 - 4 * k;
                     merges.push((start, a, a, a0));
                 }
+                any = true;
+            }
+            g = e;
+        }
+        if any {
+            merges.sort_unstable();
+        }
+    }
+    // Two blocks that end with the same call that does not return, after
+    // the same instructions (the panic of one source line in several
+    // inlined copies, the allocation failure of one layout): one stays,
+    // the branches to the other go to it. Only a block that nothing falls
+    // into goes: no path gets longer.
+    if noreturn_blocks() && ec.dead_ends.len() >= 2 && ec.dead_ends.windows(2).all(|w| w[0] < w[1]) {
+        if !ready {
+            ready = true;
+            init_word_state(ec, &mut state);
+        }
+        let is_end = |w: u32| w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000;
+        // Jump-table targets stay where the table reaches them.
+        let mut jt: Vec<u32> = Vec::new();
+        for f in ec.fixups.iter() {
+            if matches!(f.kind, FixKind::Jt32 { .. } | FixKind::Jt8 { .. } | FixKind::Jt16 { .. }) {
+                jt.push(ec.label_off[ec.forward[f.label as usize] as usize]);
+            }
+        }
+        jt.sort_unstable();
+        // (callee, end of the block, length of the block when nothing
+        // falls into it and all of it is comparable, else 0)
+        let mut ends: Vec<(u64, u32, u32)> = Vec::new();
+        for &e in ec.dead_ends.iter() {
+            if e < 8 || e as usize > ec.code.len() || state[e as usize / 4 - 1] != 4 {
+                continue;
+            }
+            let Ok(r) = ec.relocs.binary_search_by_key(&(e - 4), |r| r.offset) else { continue };
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (ec.relocs[r].kind, ec.relocs[r].target, ec.relocs[r].addend).hash(&mut h);
+                h.finish()
+            };
+            let mut len = 0;
+            for j in 1..=MAX_TAIL {
+                let at = e - 4 * j;
+                let st = state[at as usize / 4];
+                if !(st == 4 || (st == 0 && position_independent(word(&ec.code, at)))) {
+                    break;
+                }
+                if at < 4 {
+                    break;
+                }
+                if is_end(word(&ec.code, at - 4)) || ec.dead_ends.binary_search(&at).is_ok() {
+                    len = j;
+                    break;
+                }
+            }
+            ends.push((key, e, len));
+        }
+        ends.sort_unstable();
+        let mut any = false;
+        let mut g = 0;
+        while g < ends.len() {
+            let mut e = g + 1;
+            while e < ends.len() && ends[e].0 == ends[g].0 {
+                e += 1;
+            }
+            for x in g..e {
+                let (_, ex, len) = ends[x];
+                if len == 0 {
+                    continue;
+                }
+                let start = ex - 4 * len;
+                let k = jt.partition_point(|&t| t < start);
+                if k < jt.len() && jt[k] < ex {
+                    continue;
+                }
+                let copy = ends[g..e].iter().take(64).map(|y| y.1).find(|&ey| {
+                    ey != ex && ey >= 4 * len && (if ey > ex { ey - ex } else { ex - ey }) >= 4 * len && (1..=len).all(|j| same_word(ec, &state, ex - 4 * j, ey - 4 * j))
+                });
+                let Some(ey) = copy else { continue };
+                for j in 1..=len {
+                    state[(ex - 4 * j) as usize / 4] = 1;
+                    keep_word(&mut state, ey - 4 * j);
+                }
+                merges.push((start, ex, ex, ey));
                 any = true;
             }
             g = e;
@@ -3446,6 +3543,7 @@ impl Emitter<'_> {
                 if noreturn && self.last_call != NONE && self.last_call + 4 == self.pos() {
                     // The normal edge is never taken.
                     self.dead_end = self.pos();
+                    self.dead_ends.push(self.pos());
                 } else if t != next {
                     self.branch(enc_b(0), t, FixKind::B26);
                 }
@@ -3543,6 +3641,7 @@ impl Emitter<'_> {
                 // for Rust): one instruction per panic site.
                 if after_noreturn && self.last_call != NONE && self.last_call + 4 == self.pos() {
                     self.dead_end = self.pos();
+                    self.dead_ends.push(self.pos());
                 } else {
                     self.put(enc_brk(if code >= forge_ir::TRAP_BRK_IMM { code } else { 1 }))
                 }
