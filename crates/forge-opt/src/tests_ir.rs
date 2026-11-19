@@ -7023,16 +7023,6 @@ fn dropped_result_callee_that_does_not_allocate_stays_a_call() {
 }
 
 #[test]
-fn dropped_result_callee_with_many_call_sites_stays_a_call() {
-    use forge_interp::Val;
-    let runs = [("peek", vec![Val::u64(0)]), ("peek", vec![Val::u64(5)])];
-    let m = opt(&dropped_result_src(true, 31), OptLevel::O3, &runs);
-    assert_not(&text(&m, "peek"), "call @make");
-    let m = opt(&dropped_result_src(true, 32), OptLevel::O3, &runs);
-    assert_has(&text(&m, "peek"), "call @make");
-}
-
-#[test]
 fn hinted_callee_with_many_call_sites_stays_a_call_above_the_plain_threshold() {
     // `mid` costs 160: `inlinehint` brings it into its three callers, not
     // into sixteen.

@@ -1449,20 +1449,19 @@ fn should_inline(
 /// `DROPPED_RESULT_NESTED`. Without the caller limit every `?` in a large
 /// parser qualifies and the code grows by a tenth for nothing.
 ///
-/// The callee taken first must allocate itself as well, and have at most
-/// `DROPPED_RESULT_SITES` call sites. What the caller frees is otherwise
-/// not something this call built: `map.insert(k, v)` hands back the value
-/// that was in the map and the caller drops it. `BTreeMap::insert` (170,
-/// 110 to 1 000 call sites per instance) went into the `serialize_entry`
-/// instances and the other small functions that call it, 500 copies in
-/// carnet's perf bench, and `BTreeMap::remove` (995, no allocation in it)
-/// into 25, where no allocation met its release. A parser that is asked
-/// "is there one" has a handful of callers (with 32, synbench's code is
-/// what it was).
+/// The callee taken first must allocate itself as well. What the caller
+/// frees is otherwise not something this call built: `set.remove(k)` hands
+/// back what was in the set and the caller drops it, and `BTreeMap::remove`
+/// (995, no allocation in it) went into 25 small functions of carnet's
+/// perf bench, a `MapAccess::next_value` of 457 into 32, where no
+/// allocation met its release. A limit on the callee's call sites (32)
+/// took `BTreeMap::insert` (170, 110 to 1 000 call sites) out of 500
+/// `serialize_field` and `serialize_entry` instances as well, for 0.5% of
+/// carnet's code, but the local edit of a design node, which serializes
+/// its patch through them, then took 3% longer.
 const DROPPED_RESULT_THRESHOLD: usize = 1500;
 const DROPPED_RESULT_CALLER: usize = 80;
 const DROPPED_RESULT_NESTED: usize = 400;
-const DROPPED_RESULT_SITES: u32 = 32;
 
 /// A callee with at least `MANY_SITES` call sites is taken outside loops
 /// up to `MANY_SITES_THRESHOLD` only (and its fast side when that fits):
@@ -1849,7 +1848,7 @@ fn inline_into(
                     if inner {
                         d.allocs && d.cost <= DROPPED_RESULT_NESTED
                     } else {
-                        orig_size <= DROPPED_RESULT_CALLER && d.allocs && info.call_sites[callee.index()] <= DROPPED_RESULT_SITES
+                        orig_size <= DROPPED_RESULT_CALLER && d.allocs
                     }
                 });
                 if choice.is_none() && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
