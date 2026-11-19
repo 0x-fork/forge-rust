@@ -507,9 +507,23 @@ fn position_independent(w: u32) -> bool {
         || w >> 16 == 0) // udf
 }
 
-/// A synchronous exception can enter the personality at a call, never at a
-/// register operation or a load/store between calls. Include such gaps in
-/// the following call's range, so they need no separate no-pad LSDA row.
+/// A64 data processing, loads/stores, and branches that do not set LR
+/// cannot be the call site of a synchronous exception. Keep calls,
+/// system instructions, traps and unknown encodings as range boundaries.
+fn non_call_gap(code: &[u8]) -> bool {
+    code.chunks_exact(4).all(|bytes| {
+        let w = u32::from_le_bytes(bytes.try_into().unwrap());
+        matches!((w >> 25) & 15, 4..=9 | 12..=15)
+            || w & 0xfc00_0000 == 0x1400_0000 // B
+            || w & 0xff00_0010 == 0x5400_0000 // B.cond
+            || w & 0x7e00_0000 == 0x3400_0000 // CBZ / CBNZ
+            || w & 0x7e00_0000 == 0x3600_0000 // TBZ / TBNZ
+            || w & 0xffff_fc1f == 0xd61f_0000 // BR
+            || w & 0xffff_fc1f == 0xd65f_0000 // RET
+    })
+}
+
+/// Include a gap that cannot unwind in a neighbouring call site's range.
 fn coalesce_call_sites(sites: &mut Vec<forge_codegen::CallSite>, code: &[u8]) {
     sites.sort_unstable_by_key(|s| s.start);
     let mut kept = 0;
@@ -518,13 +532,7 @@ fn coalesce_call_sites(sites: &mut Vec<forge_codegen::CallSite>, code: &[u8]) {
         let mut site = sites[i];
         let next_end = site.start + site.len;
         let gap = &code[end as usize..site.start as usize];
-        if gap.chunks_exact(4).all(|bytes| {
-            // A64 top-level encoding groups: load/store, data processing
-            // (immediate/register), SIMD/FP. Excludes branches, system
-            // instructions, exceptions and unallocated encoding groups.
-            let word = u32::from_le_bytes(bytes.try_into().unwrap());
-            matches!((word >> 25) & 15, 4..=9 | 12..=15)
-        }) {
+        if non_call_gap(gap) {
             if kept > 0 && (sites[kept - 1].pad, sites[kept - 1].catch) == (site.pad, site.catch) {
                 sites[kept - 1].len = next_end - sites[kept - 1].start;
                 end = next_end;
@@ -538,6 +546,11 @@ fn coalesce_call_sites(sites: &mut Vec<forge_codegen::CallSite>, code: &[u8]) {
         end = next_end;
     }
     sites.truncate(kept);
+    if let Some(last) = sites.last_mut()
+        && non_call_gap(&code[end as usize..])
+    {
+        last.len = code.len() as u32 - last.start;
+    }
 }
 
 /// Nothing falls into the instruction at `at`: an unconditional branch, a
@@ -3881,6 +3894,22 @@ impl Emitter<'_> {
 mod lsda_tests {
     use super::coalesce_call_sites;
     use forge_codegen::CallSite;
+
+    #[test]
+    fn non_linking_branches_and_returns_need_no_exception_rows() {
+        let words = [0x9400_0000u32, 0x5400_0000, 0x3400_0000, 0x3600_0000, 0x1400_0000, 0xd61f_0200, 0x9400_0000, 0xd65f_03c0];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let site = |start, len| CallSite { start, len, pad: 28, catch: false };
+        let mut sites = vec![site(0, 4), site(24, 4)];
+        coalesce_call_sites(&mut sites, &code);
+        assert_eq!(sites, [site(0, 32)]);
+        for barrier in [0x9400_0000u32, 0xd63f_0200, 0xd400_0001, 0xd420_0000] {
+            let mut sites = vec![site(0, 4)];
+            let code: Vec<_> = [words[0], barrier, words[7]].into_iter().flat_map(u32::to_le_bytes).collect();
+            coalesce_call_sites(&mut sites, &code);
+            assert_eq!(sites, [site(0, 4)]);
+        }
+    }
 
     #[test]
     fn coalesce_only_across_non_call_instructions() {
