@@ -66,7 +66,6 @@ fn unsupported_targets_are_refused() {
 
 #[test]
 fn windows_is_opt_in() {
-    // Its output has never been run: refused unless explicitly enabled.
     if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").is_ok() {
         return;
     }

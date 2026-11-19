@@ -1222,11 +1222,22 @@ through Forge frames, and a panic unwinding out of them to `main` (exit
 status 101) in a build without `-Cpanic=abort`.
 
 `aarch64-pc-windows-msvc` writes COFF objects (COMDAT sections, `.pdata` /
-`.xdata`, TEB thread-locals, Windows variadic calls). No Windows machine
-was available: `scripts/windows/link-check.sh` links the output next to
-std with rust-lld against stubbed system libraries and the result is
-inspected with `llvm-readobj --unwind` / `llvm-objdump` (`syn` links that
-way too), but nothing has been run, so the target is refused unless `FORGE_EXPERIMENTAL_WINDOWS=1`.
+`.xdata`, TEB thread-locals, Windows variadic calls). Eight standard-library programs, including mixed C variadic
+calls, collections and multithreaded 128-bit atomics, run with identical
+output to LLVM under ARM64 Wine 10 on ARM64 Linux. The same runner passed
+all 249 enabled `forge-opt` unit tests with both backends. The target remains
+opt-in with `FORGE_EXPERIMENTAL_WINDOWS=1`.
+
+Run `scripts/windows/run.sh` with the nightly target std installed and
+the target CRT and SDK libraries available to the linker. On Windows ARM64
+the script executes each PE directly. When cross-compiling, set
+`WINDOWS_LINKER` to the target linker or a wrapper that supplies its
+library paths, and `WINDOWS_RUNNER` to an ARM64 Wine executable or
+wrapper (defaults to `wine`). The script uses the release backend from
+`target-plugin`; override its path with `FORGE_BACKEND`.
+`scripts/windows/link-check.sh` separately checks the PE and unwind
+records using stub system libraries and needs no runtime.
+
 Known gaps there: `dllimport` data, the fast-fail code of `__fastfail`,
 epilogue unwind codes, objects needing more than 2^16 sections lose
 per-function garbage collection.

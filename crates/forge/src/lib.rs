@@ -91,14 +91,13 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
         (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa(t)),
-        // Windows on ARM: the objects validate and link, but no program
-        // built this way has been run yet, so it is opt-in.
+        // Windows ARM64 is opt-in while SEH and DLL data support are incomplete.
         (Arch::Aarch64, Os::Windows) if t.text.contains("msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").is_ok_and(|v| v == "1") {
                 Ok(forge_aarch64::isa(t))
             } else {
                 Err(Error(format!(
-                    "target `{triple}` is experimental in Forge (its output has never been run): set FORGE_EXPERIMENTAL_WINDOWS=1 to use it"
+                    "target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it"
                 )))
             }
         }
