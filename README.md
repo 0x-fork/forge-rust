@@ -917,7 +917,9 @@ Against cargo's best build, instructions per iteration (macOS drivers,
 before → after, minimum of 5): a page 1.026 → 1.016, compaction 1.043 →
 1.031, typing 1.041 → 1.028, the sync path 1.013 → 1.002. `__text` of
 the driver 4,818,160 → 4,809,584, of the bench executable 10,151,728 →
-10,139,184.
+10,139,184. In cycles (whole runs, setup included, 15 to 25 interleaved
+rounds on a loaded machine, ±0.5%) the three are where they were: a page
+1.013 of cargo's best, compaction 0.995, the sync path 0.955.
 synbench: instructions −0.3%, cycles within noise, `__text` 800,112 →
 799,856; realworld: same instructions (±0.1% between two interleaved
 runs of 100), `__text` 951,536 → 951,472. Compile time: instructions of
@@ -933,7 +935,12 @@ out); threading an edge on the range of its argument (the ASCII side of
 a UTF-8 decoder into `len_utf8`; compaction −0.2%, typing +0.1 to +0.4%:
 the selects behind the threaded test stay); a copy of a small loop-header
 test in every latch at emission (one branch less per turn by
-construction, 0.4 to 0.6% of the own instructions, for 0.9% of code).
+construction, 0.4 to 0.6% of the own instructions, for 0.9% of code);
+an ordered compare of a zero-extended value made in the type of the
+value (`__text` of the driver −4,160 bytes, of the bench executable
++2,624, instructions the same to 0.1%: the second `b < 0x80` of the
+decoder is not that compare, it is a copy the emitter makes of the block
+that tests the merged character).
 What is left is the same list, smaller: the stores of values a loop
 defines on every turn for a call on a rare path, constants as the first
 values of loop-carried state, and compares LLVM's range analysis removes.
