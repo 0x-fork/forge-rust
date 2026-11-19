@@ -172,6 +172,9 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::AluRRRExt { op: AluOp::Add, sz: Size::X, rd, rn, rm, ext, amt });
             }
             AMode::Slot { slot, off } => self.emit(MInst::StackAddr { rd, slot, off }),
+            AMode::Symbol { data, off } => {
+                self.emit(MInst::SymbolAddr { rd, target: forge_codegen::RelocTarget::Data(data), offset: off, got: false });
+            }
             AMode::OutArg { .. } | AMode::InArg { .. } => unreachable!("amode of an IR address"),
         }
         rd

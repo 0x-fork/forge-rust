@@ -368,6 +368,7 @@ impl<'a> Lower<'a> {
         self.insert_late_consts();
         let c = &mut *self.c;
         reuse_consts(&mut c.insts, &mut c.mblocks, &mut c.args_pool, &c.call_infos, &c.fresh_const, &mut c.pair_gone);
+        combine_extracts(c);
         pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class);
         self.plan_emission(entry);
         Ok(())
@@ -1993,6 +1994,45 @@ fn access_of(mi: &MInst) -> Option<(AMode, i64)> {
     }
 }
 
+/// A contiguous, low-aligned extraction (UBFX/SBFX, including LSR and a
+/// low-bit mask). A wrapped bitfield is an insertion into high bits.
+fn extract(mi: MInst) -> Option<(Reg, Reg, Size, bool, u8, u8)> {
+    match mi {
+        MInst::Bfm { rd, rn, sz, signed, immr, imms } if immr <= imms =>
+            Some((rd, rn, sz, signed, immr, imms)),
+        MInst::AluRRImmLogic { op: AluOp::And, rd, rn, sz, bits }
+            if bits >> 6 == if sz == Size::X { 64 } else { 0 } && u32::from(bits & 63) < sz.bits() - 1 =>
+            Some((rd, rn, sz, false, 0, (bits & 63) as u8)),
+        _ => None,
+    }
+}
+
+/// A shift followed by truncation/extension often lowers to two extracts.
+/// Select the final bits directly. Work on virtual registers, before DCE
+/// discards the former intermediate and before allocation assigns registers.
+fn combine_extracts(c: &mut LowerCtx) {
+    for b in &c.mblocks {
+        for i in b.start as usize..b.end as usize {
+            let Some((rd, rn, sz, signed, lo, hi)) = extract(c.insts[i]) else { continue };
+            if !rn.is_virtual() { continue; }
+            for j in ((b.start as usize).max(i.saturating_sub(8))..i).rev() {
+                let Some((mid, src, _, inner_signed, a, z)) = extract(c.insts[j]) else { continue };
+                if mid != rn || !src.is_virtual() { continue; }
+                let last = z - a;
+                if lo > last || (inner_signed && hi > last) { break; }
+                let signed = signed && hi <= last;
+                let end = a + hi.min(last);
+                // A signed W result zeros the upper half. An X extraction
+                // reaching into that half would sign-extend it instead.
+                if signed && sz == Size::W && end >= 32 { break; }
+                let width = if end >= 32 { Size::X } else { sz };
+                c.insts[i] = MInst::Bfm { signed, sz: width, rd, rn: src, immr: a + lo, imms: end };
+                break;
+            }
+        }
+    }
+}
+
 /// A constant rematerialized at each use (see `is_cheap_const`) that
 /// another such constant of the same block already holds, a few
 /// instructions before and with no call in between, is that register:
@@ -2354,5 +2394,29 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::Q128,
         Type::I128 => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod extract_tests {
+    use super::*;
+
+    #[test]
+    fn combines_high_word_and_preserves_signed_word_extension() {
+        let [src, mid, out] = [0, 1, 2].map(|n| Reg::vreg(VReg(n)));
+        let first = MInst::Bfm { signed: false, sz: Size::X, rd: mid, rn: src, immr: 40, imms: 55 };
+        for (signed, hi, combined) in [
+            (false, 7, Some((Size::X, 47))),
+            (true, 7, None), // signed W result must still clear bits 32..64
+            (true, 20, Some((Size::X, 55))), // the sign bit is known zero
+        ] {
+            let last = MInst::Bfm { signed, sz: Size::W, rd: out, rn: mid, immr: 0, imms: hi };
+            let mut c = LowerCtx::default();
+            c.insts.extend([first, last]);
+            c.mblocks.push(MBlock { start: 0, end: 2, ..Default::default() });
+            combine_extracts(&mut c);
+            let expected = combined.map_or(last, |(sz, imms)| MInst::Bfm { signed: false, sz, rd: out, rn: src, immr: 40, imms });
+            assert_eq!(c.insts[1], expected);
+        }
     }
 }

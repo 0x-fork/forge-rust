@@ -120,8 +120,16 @@ pub(crate) fn write(
             continue;
         }
         let (scope, weak) = if defined[i] { scope_of(d.linkage) } else { (SymbolScope::Dynamic, false) };
+        // ld suffix-compresses the final string table. Put the slow-path
+        // marker before the full Mach-O name so its source function can
+        // refer to the same string. Keep debug and public names intact.
+        let parent = d.name.strip_suffix(".slow").filter(|p| {
+            defined[i] && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local
+                && d.inline == forge_ir::InlineHint::Never && decls.func_by_name(p).is_some_and(|id| defined[id.index()])
+        });
+        let name = parent.map_or_else(|| d.name.as_bytes().to_vec(), |p| format!("slow._{p}").into_bytes());
         let sym = obj.add_symbol(Symbol {
-            name: d.name.as_bytes().to_vec(),
+            name,
             value: 0,
             size: 0,
             kind: SymbolKind::Text,
@@ -130,6 +138,13 @@ pub(crate) fn write(
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
+        // Compiler-generated forwarding functions need atoms for dead
+        // stripping but no additional name in the linked symbol table.
+        if d.linkage == Linkage::Local && decls.debug.is_none()
+            && (d.name.starts_with("forge.cold.args.") || d.name.starts_with("forge.shared."))
+        {
+            obj.symbol_mut(sym).name.insert(0, b'l');
+        }
         names.insert(&d.name, sym);
         own_sym.push(Some(sym));
     }
@@ -635,6 +650,39 @@ block0(v0: i64):
         // Without folding both allocations retain distinct local symbols.
         let addr = |n: &str| plain.symbols().find(|s| s.name() == Ok(n)).map(|s| s.address());
         assert!(addr("lA.0").is_some() && addr("lA.1").is_some());
+    }
+
+    #[test]
+    fn only_local_forwarders_get_linker_private_names() {
+        let mut m = forge_ir::Module::default();
+        let local = m.declare_func("forge.cold.args.1", Default::default(), Linkage::Local);
+        let export = m.declare_func("forge.shared.2", Default::default(), Linkage::Export);
+        let code = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+        let funcs = [(local, code.clone()), (export, code)];
+        let t = Triple::parse("aarch64-apple-darwin").unwrap();
+        let file = write(&t, &m.decls, &funcs, &ObjectOptions { fold_identical: false, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*file).unwrap();
+        assert!(obj.symbols().any(|s| s.name() == Ok("l_forge.cold.args.1")));
+        assert!(obj.symbols().any(|s| s.name() == Ok("_forge.shared.2")));
+    }
+
+    #[test]
+    fn slow_path_name_shares_the_full_source_name_as_its_suffix() {
+        let mut m = forge_ir::Module::default();
+        m.decls.whole_program = true;
+        let parent = m.declare_func("parse", Default::default(), Linkage::Export);
+        let slow = m.declare_func("parse.slow", Default::default(), Linkage::Local);
+        m.decls.funcs[slow.index()].inline = forge_ir::InlineHint::Never;
+        let code = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
+        let funcs = [(parent, code.clone()), (slow, code)];
+        let t = Triple::parse("aarch64-apple-darwin").unwrap();
+        for (debug, spelling) in [(false, "_slow._parse"), (true, "_parse.slow")] {
+            m.decls.debug = debug.then(Default::default);
+            let file = write(&t, &m.decls, &funcs, &ObjectOptions { fold_identical: false, ..Default::default() }).unwrap();
+            let obj = object::File::parse(&*file).unwrap();
+            assert!(obj.symbols().any(|s| s.name() == Ok("_parse")));
+            assert!(obj.symbols().any(|s| s.name() == Ok(spelling)));
+        }
     }
 
     #[test]

@@ -3167,6 +3167,14 @@ impl Emitter<'_> {
 
     fn mem(&mut self, base_word: u32, log2: u32, rt: u32, m: AMode) -> R<()> {
         match m {
+            AMode::Symbol { data, off } => {
+                let target = RelocTarget::Data(data);
+                self.reloc(RelocKind::Arm64Page21, target, off);
+                self.put(enc_adrp(16));
+                self.reloc(RelocKind::Arm64PageOff12, target, off);
+                self.put(enc_ldst_uimm(base_word, rt, 16, 0));
+                Ok(())
+            }
             AMode::RegOff { rn, off } => self.access(base_word, log2, rt, hw(rn.to_preg()), off),
             AMode::Slot { slot, off } => {
                 let o = self.slot_off[slot as usize] as i64 + off;

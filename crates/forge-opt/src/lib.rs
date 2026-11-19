@@ -23,6 +23,7 @@ pub mod cfg_simplify;
 pub mod coiv;
 pub mod compact;
 pub mod cse;
+mod cold_args;
 mod cold_outline;
 mod fastpath;
 mod loop_loads;
@@ -42,6 +43,7 @@ pub mod instcombine;
 pub mod layout;
 pub mod licm;
 pub mod magic;
+mod merge_funcs;
 pub mod memcpyopt;
 pub mod peel;
 pub mod rewalk;
@@ -538,8 +540,10 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
         }
         fastpath::run(module, level);
+        merge_funcs::run(module);
+        cold_args::run(module);
         if options().verify_each {
-            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("fastpath: {e}"));
+            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("late module optimization: {e}"));
         }
     }
     if options().time {

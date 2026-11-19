@@ -335,6 +335,8 @@ pub enum AMode {
     RegReg { rn: Reg, rm: Reg, scaled: bool },
     /// `[rn, wm, uxtw|sxtw {#log2(size)}]`
     RegExt { rn: Reg, rm: Reg, signed: bool, scaled: bool },
+    /// Mach-O data access with the low 12 address bits in the memory operand.
+    Symbol { data: forge_ir::DataId, off: i64 },
     /// IR stack slot + offset (SP-relative once the frame is laid out).
     Slot { slot: u32, off: i64 },
     /// Outgoing argument area: `[sp, #off]`.
@@ -730,7 +732,7 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
-            AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } => {}
+            AMode::Slot { .. } | AMode::OutArg { .. } | AMode::InArg { .. } | AMode::Symbol { .. } => {}
         };
         match self {
             MInst::AluRRR { rd, rn, rm, .. }
