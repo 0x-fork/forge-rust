@@ -18,10 +18,6 @@ enum Arg {
 
 /// Returns the number of parameters replaced.
 pub fn propagate_constant_args(m: &mut Module) -> usize {
-    propagate_with(m, |_| {})
-}
-
-pub(crate) fn propagate_with(m: &mut Module, mut specialized: impl FnMut(usize)) -> usize {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
     let mut cand: Vec<Option<Vec<Arg>>> = (0..nf)
@@ -128,9 +124,6 @@ pub(crate) fn propagate_with(m: &mut Module, mut specialized: impl FnMut(usize))
                 }
             }
             replaced += 1;
-        }
-        if !new_insts.is_empty() {
-            specialized(i);
         }
         let ib = &mut body.blocks[entry.index()].insts;
         ib.splice(0..0, new_insts);

@@ -44,7 +44,6 @@ pub mod layout;
 pub mod licm;
 pub mod magic;
 mod merge_funcs;
-mod mono_fold;
 pub mod memcpyopt;
 pub mod peel;
 pub mod rewalk;

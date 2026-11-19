@@ -522,7 +522,6 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
     if m.decls.whole_program && !keep_dead {
         remove_dead_functions(m);
     }
-    let equivalent = crate::mono_fold::classes(m);
     // Indirect calls of known functions become direct calls before the
     // call graph is built, so that they are edges of it: the scheduler then
     // finishes the callee first. (Done per function at its turn, such a
@@ -847,9 +846,8 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
             b.pre_opt = false;
         }
     }
-    let mut specialized = BitSet::new(nf);
     if level >= OptLevel::O2 && m.decls.whole_program && std::env::var_os("FORGE_NO_IPCP").is_none() {
-        crate::ipcp::propagate_with(m, |i| { specialized.insert(i); });
+        crate::ipcp::propagate_constant_args(m);
     }
     // Phase 2: the rest of the pipeline on the surviving functions. Their
     // bodies are all known now: the summaries are solved again as a whole,
@@ -911,8 +909,7 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
             }
         });
     }
-    let folded = crate::mono_fold::bind(m, equivalent, &specialized);
-    if any_tiny || folded {
+    if any_tiny {
         // The tiny functions whose calls are all gone.
         remove_dead_functions(m);
     }
