@@ -24,6 +24,7 @@ pub mod coiv;
 pub mod compact;
 pub mod cse;
 mod cold_outline;
+mod fastpath;
 mod loop_loads;
 pub mod dce;
 pub mod deadloop;
@@ -531,6 +532,10 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
         cold_outline::run(module);
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
+        }
+        fastpath::run(module, level);
+        if options().verify_each {
+            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("fastpath: {e}"));
         }
     }
     if options().time {

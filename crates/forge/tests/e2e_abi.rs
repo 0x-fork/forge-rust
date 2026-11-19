@@ -852,3 +852,84 @@ int main(void) {
         assert!(!dis.contains("0x7fff"), "no constant to compare with:\n{dis}");
     }
 }
+
+/// The optimizer splits a function whose fast way out calls nothing: the
+/// function ends in a tail call of its `.slow` copy where it leaves that
+/// way. With a struct-return pointer too (x86-64: the copy hands `rax` the
+/// pointer the function was given).
+#[test]
+fn the_fast_way_out_tail_calls_the_rest() {
+    require_cc!();
+    if common::test_triple().contains("windows") {
+        return;
+    }
+    let ir = r#"
+decl @c_slow(i64) -> i64 import
+func @lookup(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 8
+  v3 = icmp ult v1, v2
+  brif v3, block1, block2
+block1:
+  v4 = iadd v0, v1
+  return v4
+block2:
+  v5 = call @c_slow(v1)
+  v6 = iadd v5, v0
+  v7 = call @c_slow(v6)
+  return v7
+}
+func @fill(i64 sret, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64):
+  store v1, v0
+  brif v2, block2, block1
+block1:
+  store v2, v0+8
+  store v1, v0+16
+  return
+block2:
+  v3 = call @c_slow(v2)
+  store v3, v0+8
+  v4 = call @c_slow(v3)
+  store v4, v0+16
+  return
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+typedef struct { int64_t a, b, c; } S3;
+int64_t lookup(int64_t, int64_t);
+int64_t c_slow(int64_t x) { return x * 3 + 1; }
+#if defined(__x86_64__)
+/* What a struct return is there: the pointer goes in, and comes back. */
+S3 *fill(S3 *, int64_t, int64_t);
+#define FILL(s, a, b) do { if (fill(&s, a, b) != &s) printf("lost the struct-return pointer\n"); } while (0)
+#else
+S3 fill(int64_t, int64_t);
+#define FILL(s, a, b) s = fill(a, b)
+#endif
+int main(void) {
+  S3 s, t;
+  FILL(s, 5, 0);
+  FILL(t, 5, 7);
+  printf("%lld %lld | %lld %lld %lld | %lld %lld %lld\n", (long long)lookup(100, 3), (long long)lookup(100, 30),
+         (long long)s.a, (long long)s.b, (long long)s.c, (long long)t.a, (long long)t.b, (long long)t.c);
+  return 0;
+}
+"#;
+    for (tag, opt) in [("fastpath0", forge::OptLevel::O0), ("fastpath2", forge::OptLevel::O2), ("fastpath3", forge::OptLevel::O3)] {
+        assert_eq!(common::run_opt(tag, ir, c, opt), "103 574 | 5 0 5 | 5 22 67\n", "{tag}");
+    }
+    let obj = common::tmpdir().join(format!("fastpath-{}.o", std::process::id()));
+    std::fs::write(&obj, common::compile_ir(ir, forge::OptLevel::O2)).unwrap();
+    let dis = common::disasm(&obj);
+    if !dis.is_empty() {
+        assert!(dis.contains("lookup.slow>:") && dis.contains("fill.slow>:"), "{dis}");
+        // The kept halves are leaves without a frame: they jump to the copies.
+        for name in ["lookup>:", "fill>:"] {
+            let body = dis.split(name).nth(1).unwrap().split("\n\n").next().unwrap();
+            assert!(!body.contains("bl\t") && !body.contains("[sp") && body.contains("\tb\t"), "{name}\n{dis}");
+        }
+    }
+}

@@ -98,6 +98,49 @@ since (passes are deterministic, so this is exact).
   `symbol_addr`, data relocations) get their body removed (`bodies[id] =
   None`, declaration kept).
 
+## A frame only where it is needed (`fastpath.rs`)
+
+A function that calls something somewhere saves the link register and its
+callee-saved registers on every entry, also on the entries that return
+before any call: a destructor that tests a tag first, a lookup whose miss
+allocates, a `try_take_n` whose error path formats. `fastpath` runs once per
+module at O2/O3, after the late pipeline and `cold_outline` (every inlining
+decision is made), and splits such a function in two:
+
+* the function keeps the blocks that reach a `return` through blocks that
+  need no frame (no call, nothing that lowers to one: memory operations,
+  thread-local addresses, 128-bit arithmetic; no use of a stack slot's
+  address) and are not cold. A block of the rest that they enter becomes
+  `return call @f.slow(..)`, which the code generators emit as a tail
+  call: the kept half is a leaf, and its values stay in the registers a
+  call would clobber;
+* `f.slow` (local, never inlined) is a copy of the function entered at
+  those blocks, with a selector when there are several. Its parameters
+  are the values live where it is entered: the function's own parameters
+  first and in their places (they are already in the registers they travel
+  in, a struct-return pointer included), the others in parameters the
+  targets share by type. Constants and addresses are computed again in the
+  copy. A value the copy defines too (the rest came back to a kept block)
+  goes through a stack slot that `sroa` turns into block params.
+
+Nothing comes back from the copy, so what is duplicated is what both
+halves reach. A split is made when it costs little code: the shared
+instructions plus three per entered block is at most 8
+(`FORGE_FASTPATH_COST`), which is one or two ways into the rest and next
+to nothing shared. Measured on carnet's scenarios (callgrind on the Linux
+build, instructions of the three drivers): every split the plan allows
+buys 5.5% for 2.5% of code, nearly all of it one iterator whose refill
+comes back to the test of the fast way (all of the loop in both halves);
+the splits within the cost limit buy 0.9% for 0.1%. Per function a split
+is not always a gain: when the rest is the common way, it pays a jump and
+the argument moves more than before.
+
+`FORGE_NO_FASTPATH=1` turns the pass off; `FORGE_FASTPATH_STATS=1` prints
+what it did with each function and why. The x86-64 code generator makes
+the tail call in a function with a struct-return pointer when the callee
+is handed that pointer as its own (it returns it in `rax`, as the caller
+must).
+
 ## Passes
 
 | name | what it does | guarantees / limits |

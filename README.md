@@ -40,7 +40,9 @@ through the `__rust_alloc` shim again instead of straight to `__rdl_alloc`),
 the executable or in its allocator shim; 64-bit Apple targets),
 `FORGE_NO_RELOAD_FORWARD=1` (the register allocator reloads a spilled value
 from its slot even where a register still holds it, and stores it right
-after its definition whatever reads the slot).
+after its definition whatever reads the slot), `FORGE_NO_FASTPATH=1` (a
+function keeps its frame on the way out that calls nothing: no `f.slow`
+halves, see `crates/forge-opt/README.md`).
 
 ### Cross-compile for Apple Arm64
 

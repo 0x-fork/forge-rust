@@ -25,6 +25,16 @@ fn text(m: &Module, name: &str) -> String {
     m.body(id).map_or(String::from("<removed>"), |f| function_to_string(f, Some(&m.decls)))
 }
 
+/// [`text`] with the half `fastpath` moved out of the function, if any.
+fn whole(m: &Module, name: &str) -> String {
+    let slow = format!("{name}.slow");
+    let mut t = text(m, name);
+    if m.decls.func_by_name(&slow).is_some() {
+        t += &text(m, &slow);
+    }
+    t
+}
+
 fn check(orig: &Module, m: &Module, runs: &[(&str, Vec<Val>)]) {
     verify_module(m).unwrap_or_else(|e| panic!("{e}\n{m}"));
     for (name, args) in runs {
@@ -338,7 +348,7 @@ block3: cold
     );
     let m = opt_all(&src, &[("f", vals(&[0])), ("f", vals(&[3]))]);
     for name in ["f", "glue"] {
-        let t = text(&m, name);
+        let t = whole(&m, name);
         assert!(t.contains("invoke") && t.contains("landingpad"), "{name}:\n{t}");
     }
 }
@@ -749,7 +759,7 @@ block6: cold
     let mut m = orig.clone();
     optimize_module(&mut m, OptLevel::O2);
     verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
-    let t = text(&m, "f");
+    let t = whole(&m, "f");
     assert!(!t.contains("__rust_alloc") && !t.contains("__rust_dealloc"), "{t}");
     assert!(t.contains("call @opaque"), "{t}");
 }

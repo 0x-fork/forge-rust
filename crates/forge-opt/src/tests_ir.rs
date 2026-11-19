@@ -23,6 +23,17 @@ fn text(m: &Module, name: &str) -> String {
     }
 }
 
+/// [`text`] with the half `fastpath` moved out of the function, if any:
+/// what the function does, wherever a frame is needed for it.
+fn whole(m: &Module, name: &str) -> String {
+    let slow = format!("{name}.slow");
+    let mut t = text(m, name);
+    if m.decls.func_by_name(&slow).is_some() {
+        t += &text(m, &slow);
+    }
+    t
+}
+
 /// Optimizes a copy at `level` and checks it against the original on `runs`.
 fn opt(src: &str, level: OptLevel, runs: &[(&str, Vec<Val>)]) -> Module {
     let orig = parse(src);
@@ -496,7 +507,7 @@ block2: cold
     assert_not(&t, "call");
     assert_has(&t, "iconst.i64 7");
     assert_eq!(text(&m, "name"), "<removed>");
-    assert_has(&text(&m, "user3"), "call @wide");
+    assert_has(&whole(&m, "user3"), "call @wide");
     assert_ne!(text(&m, "wide"), "<removed>");
 }
 
@@ -573,12 +584,12 @@ block9:
     );
     let m = opt(&src, OptLevel::O3, &[]);
     assert_not(&text(&m, "early"), "call");
-    let t = text(&m, "late");
+    let t = whole(&m, "late");
     assert_has(&t, "call @helper");
     assert_not(&t, "call @small");
     // O2 inlines neither `helper` call: its threshold is the rare one.
     let m = opt(&src, OptLevel::O2, &[]);
-    assert_has(&text(&m, "late"), "call @helper");
+    assert_has(&whole(&m, "late"), "call @helper");
 }
 
 #[test]
@@ -8538,7 +8549,7 @@ fn a_pre_optimized_body_takes_what_its_crate_could_not_see() {
     verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
     check_refines(&run(&orig), &run(&m)).unwrap();
     for name in ["api", "api2"] {
-        let t = text(&m, name);
+        let t = whole(&m, name);
         if t == "<removed>" {
             continue;
         }
@@ -8551,7 +8562,7 @@ fn a_pre_optimized_body_takes_what_its_crate_could_not_see() {
         assert_not(&t, "call @boom");
     }
     assert_eq!(text(&m, "tiny"), "<removed>");
-    assert_has(&text(&m, "check"), "call @boom");
+    assert_has(&whole(&m, "check"), "call @boom");
 }
 
 /// In a whole program, the calls of functions nothing reaches do not count:
@@ -9841,4 +9852,267 @@ block6:
     for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
         opt(src, level, &runs);
     }
+}
+
+/// The pass over a module, with a split's allowed cost.
+fn fastpath(src: &str, cost: usize) -> (Module, bool) {
+    let mut m = parse(src);
+    let changed = crate::fastpath::run_with(&mut m, OptLevel::O3, cost);
+    verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+    (m, changed)
+}
+
+const FASTPATH_WORK: &str = "func @work(i64) -> i64 hidden {\nblock0(v0: i64):\n  v1 = iconst.i64 1000003\n  v2 = imul v0, v1\n  v3 = iconst.i64 17\n  v4 = bxor v2, v3\n  return v4\n}\n";
+
+/// The way out that calls nothing stays in the function and loses its
+/// frame: the rest is a copy the function ends in, called with what is
+/// live there. The function's own parameters keep their places.
+#[test]
+fn fastpath_keeps_the_way_that_calls_nothing() {
+    use forge_interp::Val;
+    let src = format!(
+        "{FASTPATH_WORK}func @get(i64, i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 3
+  v4 = iadd v0, v3
+  brif v0, block1, block2
+block1:
+  v5 = iadd v4, v1
+  return v5
+block2:
+  v6 = call @work(v2)
+  v7 = iadd v6, v4
+  v8 = call @work(v7)
+  v9 = iadd v8, v2
+  return v9
+}}
+"
+    );
+    let (m, changed) = fastpath(&src, 8);
+    assert!(changed);
+    let (fast, slow) = (text(&m, "get"), text(&m, "get.slow"));
+    assert_not(&fast, "call @work");
+    // v1 and v2 where they are; v4 in the place of v0, which is dead there.
+    assert_has(&fast, "call @get.slow(v4, v1, v2)");
+    assert_has(&slow, "call @work");
+    assert_not(&slow, "stack_addr");
+    assert_eq!(m.decls.func(m.decls.func_by_name("get.slow").unwrap()).linkage, forge_ir::Linkage::Local);
+    check_runs(&src, &m, &[("get", vec![Val::i64(5), Val::i64(7), Val::i64(9)]), ("get", vec![Val::i64(0), Val::i64(7), Val::i64(9)])]);
+    // Once is enough.
+    let mut again = m.clone();
+    assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, 8));
+}
+
+/// The rest comes back to the kept part (a loop whose refill calls): the
+/// kept blocks of the loop are in both halves, and a value they define is
+/// handed over and defined again in the copy. Not at the default cost.
+#[test]
+fn fastpath_copies_what_the_rest_comes_back_to() {
+    use forge_interp::Val;
+    let src = format!(
+        "{FASTPATH_WORK}func @walk(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 7
+  jump block1(v2, v1)
+block1(v5: i64, v6: i64):
+  v7 = iadd v5, v3
+  v8 = band v6, v4
+  v9 = imul v6, v4
+  brif v8, block2, block3
+block2:
+  v10 = icmp ult v7, v0
+  brif v10, block1(v7, v9), block4
+block3:
+  v11 = call @work(v9)
+  v12 = iadd v11, v7
+  v13 = icmp ult v7, v0
+  brif v13, block1(v7, v12), block4
+block4:
+  v14 = iadd v9, v7
+  return v14
+}}
+"
+    );
+    assert!(!fastpath(&src, 8).1);
+    let (m, changed) = fastpath(&src, 64);
+    assert!(changed);
+    let (fast, slow) = (text(&m, "walk"), text(&m, "walk.slow"));
+    assert_not(&fast, "call @work");
+    assert_has(&fast, "call @walk.slow");
+    assert_has(&slow, "call @work");
+    assert_not(&slow, "stack_addr");
+    let runs: Vec<(&str, Vec<Val>)> = [(1, 3), (9, 3), (40, 8), (40, 1), (40, 56), (3, 0), (0, 5)].iter().map(|&(n, x)| ("walk", vec![Val::i64(n), Val::i64(x)])).collect();
+    check_runs(&src, &m, &runs);
+}
+
+/// Several ways into the rest: a selector says which, each hands over
+/// what is live there in the parameters the others use for their own
+/// values, and a block param of the entered block travels too.
+#[test]
+fn fastpath_shares_parameters_between_the_ways_in() {
+    use forge_interp::Val;
+    let src = format!(
+        "{FASTPATH_WORK}func @pick(i64, i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 1
+  v4 = iconst.i64 2
+  v5 = iconst.i64 3
+  v6 = imul v1, v2
+  v7 = isub v1, v2
+  v8 = bxor v1, v2
+  v9 = icmp eq v0, v3
+  brif v9, block2, block1
+block1:
+  v10 = icmp eq v0, v4
+  brif v10, block3, block5
+block5:
+  v11 = icmp eq v0, v5
+  brif v11, block4(v8), block6
+block6:
+  v12 = iconst.i64 4
+  v13 = icmp eq v0, v12
+  brif v13, block4(v6), block7
+block7:
+  return v7
+block2:
+  v14 = call @work(v6)
+  return v14
+block3:
+  v15 = call @work(v7)
+  v16 = iadd v15, v8
+  return v16
+block4(v17: i64):
+  v18 = call @work(v17)
+  v19 = iadd v18, v0
+  return v19
+}}
+"
+    );
+    let (m, changed) = fastpath(&src, 64);
+    assert!(changed);
+    let (fast, slow) = (text(&m, "pick"), text(&m, "pick.slow"));
+    assert_not(&fast, "call @work");
+    assert_has(&slow, "switch");
+    // v0 in place, two shared parameters, the selector: not six values.
+    let sig = &m.decls.func(m.decls.func_by_name("pick.slow").unwrap()).sig;
+    assert!(sig.params.len() <= 6, "{slow}");
+    let runs: Vec<(&str, Vec<Val>)> = (0..6).map(|k| ("pick", vec![Val::i64(k), Val::i64(100 + k), Val::i64(7)])).collect();
+    check_runs(&src, &m, &runs);
+}
+
+/// The address of a stack slot the kept part only computes, or hands to a
+/// block of the rest, is computed by the copy: the kept part has no stack
+/// slot. A kept block that reads the slot is not kept.
+#[test]
+fn fastpath_leaves_the_stack_slots_to_the_rest() {
+    use forge_interp::Val;
+    let src = format!(
+        "decl @sink_mem(i64, i64) import nounwind\n{FASTPATH_WORK}func @addr(i64, i64) -> i64 export {{
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = stack_addr ss1
+  v4 = iconst.i64 2
+  v5 = icmp ult v0, v4
+  brif v5, block1, block2
+block1:
+  brif v0, block3(v2), block4
+block2:
+  v6 = iconst.i64 5
+  v7 = icmp eq v0, v6
+  brif v7, block3(v3), block4
+block3(v8: i64): cold
+  store v1, v8
+  store v0, v8+8
+  v9 = iconst.i64 16
+  call @sink_mem(v8, v9)
+  v10 = load.i64 v8
+  v11 = call @work(v10)
+  return v11
+block4:
+  v12 = iadd v0, v1
+  return v12
+}}
+"
+    );
+    let (m, changed) = fastpath(&src, 64);
+    assert!(changed);
+    let (fast, slow) = (text(&m, "addr"), text(&m, "addr.slow"));
+    assert_not(&fast, "slot");
+    assert_has(&slow, "stack_addr");
+    let runs: Vec<(&str, Vec<Val>)> = [0, 1, 3, 5, 9].iter().map(|&k| ("addr", vec![Val::i64(k), Val::i64(77)])).collect();
+    check_runs(&src, &m, &runs);
+    // A slot the way out itself goes through keeps the function whole.
+    let kept = src.replace("block4:\n  v12 = iadd v0, v1", "block4:\n  store v1, v2\n  v13 = load.i64 v2\n  v12 = iadd v0, v13");
+    assert!(!fastpath(&kept, 64).1);
+}
+
+/// A call of the rest that unwinds leaves through the copy's landing pad;
+/// the kept part has no call and no pad.
+#[test]
+fn fastpath_takes_the_cleanup_with_the_rest() {
+    use forge_interp::Val;
+    let src = "unwind\ndecl @__forge_test_throw(i64, i64) import\ndecl @sink_mem(i64, i64) import nounwind\ndecl @_Unwind_Resume(i64) import cold\n\
+func @guard(i64, i64) -> i64 export {
+  ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 40
+  v3 = iadd v1, v2
+  brif v0, block1, block2
+block1:
+  return v3
+block2:
+  v4 = stack_addr ss0
+  store v3, v4
+  store v1, v4+8
+  call @__forge_test_throw(v3, v1)
+  invoke block3, unwind block4
+block3:
+  return v1
+block4: cold
+  v5 = landingpad
+  v6 = iconst.i64 16
+  call @sink_mem(v4, v6)
+  call @_Unwind_Resume(v5)
+  trap 1
+}
+";
+    let (m, changed) = fastpath(src, 8);
+    assert!(changed);
+    let (fast, slow) = (text(&m, "guard"), text(&m, "guard.slow"));
+    assert_not(&fast, "invoke");
+    assert_not(&fast, "slot");
+    assert_has(&slow, "landingpad");
+    check_runs(src, &m, &[("guard", vec![Val::i64(1), Val::i64(2)]), ("guard", vec![Val::i64(0), Val::i64(2)])]);
+}
+
+/// Nothing to keep: every way out calls, or the entry does.
+#[test]
+fn fastpath_leaves_a_function_without_a_free_way_out() {
+    let src = format!(
+        "{FASTPATH_WORK}func @all(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  brif v0, block1, block2
+block1:
+  v2 = call @work(v1)
+  return v2
+block2:
+  v3 = call @work(v0)
+  return v3
+}}
+func @first(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = call @work(v0)
+  brif v1, block1, block2
+block1:
+  return v0
+block2:
+  return v1
+}}
+"
+    );
+    assert!(!fastpath(&src, 64).1);
 }

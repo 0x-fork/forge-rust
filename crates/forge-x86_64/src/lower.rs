@@ -1019,10 +1019,12 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The direct call right before `ret` if it can become a tail call.
+    /// The direct call right before `ret` if it can become a tail call. A
+    /// function with a struct-return pointer hands `rax` that pointer back:
+    /// so does a callee it passes the pointer on to as the callee's own.
     fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
         let f = self.f;
-        if self.c.has_stack_addr || self.c.sret.is_some() || crate::no_tail_calls() {
+        if self.c.has_stack_addr || crate::no_tail_calls() {
             return None;
         }
         let insts = f.block_insts(Block::new(self.cur_block as usize));
@@ -1056,6 +1058,16 @@ impl<'a> Lower<'a> {
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         if nflat != f.list(args).len() {
             return None;
+        }
+        if self.c.sret.is_some() {
+            let at = |sig: &Signature| {
+                let k = sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn)?;
+                Some(sig.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum::<usize>())
+            };
+            let (own, theirs) = (at(&f.sig)?, at(sig)?);
+            if f.resolve(f.list(args)[theirs]) != f.block_params(f.entry_block()?)[own] {
+                return None;
+            }
         }
         let abi = classify(sig, &[]).ok()?;
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
