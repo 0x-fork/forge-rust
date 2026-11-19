@@ -107,7 +107,11 @@ Forge emits native [ELF thread-local storage](https://android.googlesource.com/p
 Cargo writes a `cdylib` crate's `.so` to
 `target/aarch64-linux-android/release/`. Package it as an `arm64-v8a`
 library in the Android app. To verify the backend and native TLS relocations
-against the NDK, run `tests/android-arm64/check.sh`.
+against the NDK, run `tests/android-arm64/check.sh`. With a connected
+ARM64 device or emulator running API 29 or later, run
+`tests/android-arm64/run.sh <adb-serial>` to execute the ABI and generated
+program suites and compare the individual `forge-opt` test outcomes
+with LLVM. It uses the already-connected device you select.
 
 ## `forge`: cargo, faster, with a shared build store
 
