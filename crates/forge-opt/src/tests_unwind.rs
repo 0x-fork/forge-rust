@@ -1229,4 +1229,15 @@ block2: cold
     let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), forge_ir::InstData::Store { .. })).count();
     assert_eq!(stores, 2);
     forge_ir::verify::verify_module(&m).unwrap();
+
+    // One static store inside a loop can execute repeatedly. Keep the
+    // fields promoted there and write them on the exit edges instead.
+    let looping = src.replace("  store x, p", "  jump block3(x)\nblock3(n: i64):\n  store n, p")
+        .replace("  call @work()", "  one = iconst.i64 1\n  more = isub n, one\n  brif more, block3(more), block4\nblock4:\n  call @work()");
+    let mut m = forge_ir::parse::parse_module(&looping).unwrap();
+    let f = m.bodies.iter_mut().flatten().next().unwrap();
+    let header = f.layout[1];
+    crate::sroa::sroa(f);
+    assert!(!f.block_insts(header).iter().any(|&i| matches!(f.inst(i), forge_ir::InstData::Store { .. })));
+    forge_ir::verify::verify_module(&m).unwrap();
 }
