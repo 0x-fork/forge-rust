@@ -72,6 +72,9 @@ pub struct LowerCtx {
     /// Per vreg: defined by a constant rematerialized for one use (see
     /// `reuse_consts`).
     fresh_const: Vec<bool>,
+    /// Per machine block id: the block is rarely executed (a cold IR
+    /// block, an edge out of one or into one). Missing entries: false.
+    pub cold_ids: Vec<bool>,
     reachable: Vec<bool>,
     order: Vec<Block>,
     // output
@@ -267,6 +270,7 @@ impl<'a> Lower<'a> {
         c.cur_loc = 0;
         c.vreg_class.clear();
         c.fresh_const.clear();
+        c.cold_ids.clear();
         c.outgoing_size = 0;
         c.has_calls = false;
         c.uses_incoming_stack = false;
@@ -310,6 +314,7 @@ impl<'a> Lower<'a> {
         for (i, &b) in c.order.iter().enumerate() {
             c.mblock_of[b.index()] = i as u32;
         }
+        c.cold_ids.extend(c.order.iter().map(|&b| f.blocks[b.index()].cold && b != entry));
         c.num_mblock_ids = c.order.len() as u32;
 
         // Uses, colors, aliases, edges.
@@ -960,8 +965,19 @@ impl<'a> Lower<'a> {
         let a1 = self.c.args_pool.len() as u32;
         self.emit(MInst::Jump { target });
         self.push_aux(id, (a0, a1));
+        if self.f.blocks[bc.block.index()].cold {
+            self.set_cold(id);
+        }
         self.c.cur = saved;
         id
+    }
+
+    fn set_cold(&mut self, id: u32) {
+        let k = id as usize;
+        if self.c.cold_ids.len() <= k {
+            self.c.cold_ids.resize(k + 1, false);
+        }
+        self.c.cold_ids[k] = true;
     }
 
     /// The lowering references `bc`'s arguments once more than the IR does
@@ -976,6 +992,9 @@ impl<'a> Lower<'a> {
 
     /// Finishes an auxiliary block whose code is in `cur`.
     fn push_aux(&mut self, id: u32, args: (u32, u32)) {
+        if self.f.blocks[self.cur_block as usize].cold {
+            self.set_cold(id);
+        }
         let start = self.c.aux_insts.len() as u32;
         let cur = std::mem::take(&mut self.c.cur);
         self.c.aux_insts.extend_from_slice(&cur);

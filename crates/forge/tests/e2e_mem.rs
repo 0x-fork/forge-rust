@@ -802,6 +802,152 @@ int main(void) { printf("%lld %lld %lld %lld\n", xjump(5, 7), xjump(0, 7), xloop
     }
 }
 
+/// Constants passed to block parameters are materialized in the
+/// parameters' registers (no temporary + copy), whatever the number of
+/// parameters one constant feeds.
+#[test]
+fn constants_passed_to_block_params() {
+    require_cc!();
+    let ir = r#"
+decl @c_side(i64) -> i64 import
+func @cfw(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  brif a, block1, block2
+block1:
+  z = iconst.i64 0
+  o = iconst.i64 7
+  jump block5(z, o, b)
+block2:
+  brif b, block3, block4
+block3:
+  k = iconst.i64 70000
+  jump block5(k, k, a)
+block4:
+  w = call @c_side(a)
+  m = iconst.i64 -1
+  h = iconst.i64 0x123456789abcdef0
+  jump block5(m, h, w)
+block5(x: i64, y: i64, q: i64):
+  t = iadd x, x
+  u = iadd t, y
+  r = bxor u, q
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t cfw(int64_t, int64_t);
+int64_t c_side(int64_t x) { return x * 3 + 1; }
+int main(void) { printf("%lld %lld %lld\n", cfw(1, 9), cfw(0, 5), cfw(0, 0)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("cfw", ir, c, opt), "14 210000 1311768467463790319\n", "{opt:?}");
+    }
+}
+
+/// Two blocks that end with the same instructions and jump to the same
+/// block, neither falling into it: one copy of the tail, the other block
+/// jumps into it.
+#[test]
+fn sibling_jump_tails_are_shared() {
+    require_cc!();
+    let ir = r#"
+decl @c_side(i64) -> i64 import
+func @sib(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, p: i64):
+  brif a, block1, block2
+block1:
+  x1 = call @c_side(a)
+  store b, p
+  store b, p+24
+  store b, p+48
+  store b, p+72
+  jump block4(x1)
+block2:
+  brif b, block3, block5
+block3:
+  x3 = call @c_side(b)
+  store b, p
+  store b, p+24
+  store b, p+48
+  store b, p+72
+  jump block4(x3)
+block5:
+  k = iconst.i64 5
+  jump block4(k)
+block4(r: i64):
+  v = load.i64 p+48
+  s = iadd r, v
+  return s
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t sib(int64_t, int64_t, int64_t *);
+int64_t c_side(int64_t x) { return x * 3 + 1; }
+int main(void) {
+  int64_t buf[10] = {0};
+  int64_t r1 = sib(2, 7, buf), r2 = sib(0, 3, buf), r3 = sib(0, 0, buf);
+  printf("%lld %lld %lld %lld %lld\n", r1, r2, r3, buf[0], buf[9]);
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("sib", ir, c, opt), "14 13 8 3 3\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("#0x48]").count(), 1, "one copy of the store tail:\n{dis}");
+    }
+}
+
+/// A call is part of a shared tail when the other copy calls the same
+/// function (same relocation, same landing pad); in a cold block one
+/// shared instruction is enough.
+#[test]
+fn sibling_jump_tails_share_calls() {
+    require_cc!();
+    let ir = r#"
+decl @c_side(i64) -> i64 import
+func @calltail(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  brif a, block1, block2
+block1:
+  x = iadd a, b
+  r1 = call @c_side(x)
+  jump block4(r1)
+block2:
+  brif b, block3, block5
+block3: cold
+  y = isub b, a
+  r3 = call @c_side(y)
+  jump block4(r3)
+block5:
+  k = iconst.i64 5
+  jump block4(k)
+block4(r: i64):
+  s = iadd r, a
+  return s
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t calltail(int64_t, int64_t);
+int64_t c_side(int64_t x) { return x * 3 + 1; }
+int main(void) { printf("%lld %lld %lld\n", calltail(2, 3), calltail(0, 4), calltail(0, 0)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("calltail", ir, c, opt), "18 13 5\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("\tbl\t").count(), 1, "one call for both blocks:\n{dis}");
+    }
+}
+
 /// `fetch_sub` and `fetch_and` of a constant add the negated constant
 /// and clear the inverted one: no `neg` / `mvn` at run time.
 #[test]

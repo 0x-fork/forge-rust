@@ -85,6 +85,9 @@ pub struct EmitCtx {
     dce_uses: Vec<u32>,
     /// vreg -> index of its constant-materializing definition (or NONE).
     remat_def: Vec<u32>,
+    /// vreg -> it is an integer constant read only as a block argument of
+    /// the block that defines it (see `const_arg_forward`).
+    arg_only: Vec<bool>,
     scratch_u32: Vec<u32>,
     scratch_bool: Vec<bool>,
     live_blocks: Vec<usize>,
@@ -99,6 +102,11 @@ pub struct EmitCtx {
     /// Windows ARM64 epilogue offsets. The extent includes the final branch.
     win_epilogues: Vec<u32>,
     win_epilogue_words: usize,
+    /// (code offset, is cold) of each emitted block, by offset (see
+    /// `LowerCtx::cold_ids`).
+    block_cold: Vec<(u32, bool)>,
+    /// Code offsets right after a call that does not return, in order.
+    dead_ends: Vec<u32>,
     /// `merge_jump_tails`: per code word, 1 = removed, 2 = kept as the
     /// copy others jump into, 3 = not comparable (fixup, relocation).
     word_state: Vec<u8>,
@@ -128,6 +136,7 @@ struct Emitter<'a> {
     lines: &'a mut Vec<(u32, u32)>,
     win_epilogues: &'a mut Vec<u32>,
     remat_def: &'a [u32],
+    arg_only: &'a [bool],
     /// Copy tracking inside a block: `copies[r]` is the register whose value
     /// `r` currently duplicates (NO_COPY if unknown).
     copies: [u8; 64],
@@ -154,6 +163,8 @@ struct Emitter<'a> {
     bound: Vec<u32>,
     /// `FORGE_NO_BUMPED_ACCESS=1`: keep `add rn, rn, #k; ldur rt, [rn, #-k]`.
     no_bumped: bool,
+    /// `FORGE_NO_CONST_FORWARD=1`: keep `mov x9, #c; mov x21, x9; b`.
+    no_const_forward: bool,
     /// The last compare emitted in this block, while its flags hold.
     last_cmp: Option<MInst>,
     /// Offset of the call instruction emitted last.
@@ -166,6 +177,8 @@ struct Emitter<'a> {
     /// return), or NONE.
     dead_end: u32,
     call_sites: &'a mut Vec<(u32, u32, bool)>,
+    block_cold: &'a mut Vec<(u32, bool)>,
+    dead_ends: &'a mut Vec<u32>,
     /// `Some(b)`: x16 holds `sp + b` (see [`Emitter::far_disp`]).
     far_base: Option<i64>,
     /// The instruction being emitted and the end of its block.
@@ -276,6 +289,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         ec.pool.clear();
         ec.pool_fix.clear();
         ec.call_sites.clear();
+        ec.block_cold.clear();
+        ec.dead_ends.clear();
         ec.lines.clear();
         ec.win_epilogues.clear();
         ec.win_epilogue_words = 2 + frame.pairs.len() + usize::from(frame.locals > 0 || frame.realign > 0);
@@ -289,6 +304,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             lines: &mut ec.lines,
             win_epilogues: &mut ec.win_epilogues,
             remat_def: &ec.remat_def,
+            arg_only: &ec.arg_only,
             copies: [NO_COPY; 64],
             removed_moves: 0,
             code: &mut ec.code,
@@ -308,12 +324,18 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                 static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *OFF.get_or_init(|| std::env::var_os("FORGE_NO_BUMPED_ACCESS").is_some())
             },
+            no_const_forward: {
+                static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *OFF.get_or_init(|| std::env::var_os("FORGE_NO_CONST_FORWARD").is_some())
+            },
             last_cmp: None,
             last_call: NONE,
             epilogue_at: NONE,
             trap_at: NONE,
             dead_end: NONE,
             call_sites: &mut ec.call_sites,
+            block_cold: &mut ec.block_cold,
+            dead_ends: &mut ec.dead_ends,
             far_base: None,
             at: 0,
             blk_end: 0,
@@ -484,6 +506,142 @@ fn position_independent(w: u32) -> bool {
         || w >> 16 == 0) // udf
 }
 
+/// Nothing falls into the instruction at `at`: an unconditional branch, a
+/// return or a trap stands before it, and it is not where a long
+/// conditional branch (`b.cc +8; b far`, see `Emitter::cond_branch`)
+/// continues: that one comes here without a label. (Branches with a label
+/// still have a zero offset at this point.)
+fn starts_run(code: &[u8], at: u32) -> bool {
+    let word = |p: u32| u32::from_le_bytes(code[p as usize..p as usize + 4].try_into().unwrap());
+    if at < 4 {
+        return false;
+    }
+    let w = word(at - 4);
+    if !(w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000) {
+        return false;
+    }
+    if at >= 8 && w & 0xfc00_0000 == 0x1400_0000 {
+        let c = word(at - 8);
+        let hop = ((c & 0xff00_0010 == 0x5400_0000 || c & 0x7e00_0000 == 0x3400_0000) && (c >> 5) & 0x7ffff == 2)
+            || (c & 0x7e00_0000 == 0x3600_0000 && (c >> 5) & 0x3fff == 2);
+        if hop {
+            return false;
+        }
+    }
+    true
+}
+
+/// `merge_jump_tails`: the words that are not comparable (state 3).
+fn init_word_state(ec: &EmitCtx, state: &mut Vec<u8>) {
+    state.clear();
+    state.resize(ec.code.len() / 4, 0);
+    // A call or a symbol address is the same wherever it stands when its
+    // relocation and its landing pad are (state 4; `same_word` looks them
+    // up by offset).
+    let word = |at: u32| u32::from_le_bytes(ec.code[at as usize..at as usize + 4].try_into().unwrap());
+    let sorted = reloc_tails()
+        && ec.relocs.windows(2).all(|w| w[0].offset < w[1].offset)
+        && ec.call_sites.windows(2).all(|w| w[0].0 < w[1].0)
+        && ec.call_sites.last().is_none_or(|c| c.0 != NONE);
+    for r in ec.relocs.iter() {
+        let same_anywhere = sorted
+            && match r.kind {
+                RelocKind::Arm64Call26 => word(r.offset) & 0xfc00_0000 == 0x9400_0000,
+                RelocKind::Arm64Page21 | RelocKind::Arm64PageOff12 => true,
+                _ => false,
+            };
+        state[r.offset as usize / 4] = if same_anywhere { 4 } else { 3 };
+    }
+    for f in ec.fixups.iter() {
+        state[f.at as usize / 4] = 3;
+    }
+    // An asynchronous stack walk can observe every instruction in
+    // a Windows epilogue. Keep its restore sequence contiguous.
+    for &start in &ec.win_epilogues {
+        let first = start as usize / 4;
+        state[first..first + ec.win_epilogue_words].fill(3);
+    }
+    for &(at, _) in ec.pool_fix.iter() {
+        state[at as usize / 4] = 3;
+    }
+    for &(at, _, _) in ec.call_sites.iter() {
+        if at != NONE && state[at as usize / 4] != 4 {
+            state[at as usize / 4] = 3;
+        }
+    }
+}
+
+/// `FORGE_NO_NORETURN_BLOCKS=1`: keep every copy of a block that ends
+/// with a call that does not return.
+fn noreturn_blocks() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_NO_NORETURN_BLOCKS").is_none())
+}
+
+/// `FORGE_NO_RELOC_TAILS=1`: calls and symbol addresses end a shared tail.
+fn reloc_tails() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_NO_RELOC_TAILS").is_none())
+}
+
+/// `merge_jump_tails`: the word at `xa` (to remove) does what the one at
+/// `ya` (to keep) does: the same position-independent instruction, or the
+/// same instruction with the same relocation and, for a call, the same
+/// landing pad.
+fn same_word(ec: &EmitCtx, state: &[u8], xa: u32, ya: u32) -> bool {
+    let word = |at: u32| u32::from_le_bytes(ec.code[at as usize..at as usize + 4].try_into().unwrap());
+    let w = word(xa);
+    if w != word(ya) {
+        return false;
+    }
+    match (state[xa as usize / 4], state[ya as usize / 4]) {
+        (0, 0 | 2) => position_independent(w),
+        (4, 4 | 5) => {
+            let reloc = |at: u32| ec.relocs.binary_search_by_key(&at, |r| r.offset).ok().map(|k| ec.relocs[k]);
+            let (Some(rx), Some(ry)) = (reloc(xa), reloc(ya)) else { return false };
+            if rx.kind != ry.kind || rx.target != ry.target || rx.addend != ry.addend {
+                return false;
+            }
+            let pad = |at: u32| {
+                ec.call_sites.binary_search_by_key(&at, |c| c.0).ok().map(|k| {
+                    let c = ec.call_sites[k];
+                    (ec.label_off[ec.forward[c.1 as usize] as usize], c.2)
+                })
+            };
+            pad(xa) == pad(ya)
+        }
+        _ => false,
+    }
+}
+
+/// `merge_jump_tails`: the word at `ya` is the copy others jump into.
+fn keep_word(state: &mut [u8], ya: u32) {
+    let s = &mut state[ya as usize / 4];
+    *s = if *s >= 4 { 5 } else { 2 };
+}
+
+/// Shortest tail two jumps to one target share for one of them to become
+/// a jump into the other's (`FORGE_SIBLING_TAIL=<n>`, tuning; 0: never).
+/// The path of the removed copy takes one more jump.
+fn sibling_tail_min() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_SIBLING_TAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
+}
+
+/// `FORGE_SIBLING_COLD=<n>` (tuning): the minimum length in cold blocks
+/// (0: the general one).
+fn cold_min() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_SIBLING_COLD").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
+/// `FORGE_SIBLING_WHOLE=0` (tuning): a tail that is only reached by
+/// branches needs the minimum length too.
+fn whole_min() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_SIBLING_WHOLE").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
 /// Cross-jumping on the emitted code, for what the optimizer's tail
 /// merging cannot see (instructions that are the same only once registers
 /// are assigned, the allocator's moves, single instructions):
@@ -522,28 +680,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         }
         if !ready {
             ready = true;
-            state.clear();
-            state.resize(ec.code.len() / 4, 0);
-            for f in ec.fixups.iter() {
-                state[f.at as usize / 4] = 3;
-            }
-            for r in ec.relocs.iter() {
-                state[r.offset as usize / 4] = 3;
-            }
-            // An asynchronous stack walk can observe every instruction in
-            // a Windows epilogue. Keep its restore sequence contiguous.
-            for &start in &ec.win_epilogues {
-                let first = start as usize / 4;
-                state[first..first + ec.win_epilogue_words].fill(3);
-            }
-            for &(at, _) in ec.pool_fix.iter() {
-                state[at as usize / 4] = 3;
-            }
-            for &(at, _, _) in ec.call_sites.iter() {
-                if at != NONE {
-                    state[at as usize / 4] = 3;
-                }
-            }
+            init_word_state(ec, &mut state);
         }
         let mut k = 0;
         while k < MAX_TAIL {
@@ -552,9 +689,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             if a < d || t < d || (if t > a { t - a <= d } else { a - t < d }) {
                 break;
             }
-            let (xa, ya) = (a - d, t - d);
-            let w = word(&ec.code, xa);
-            if w != word(&ec.code, ya) || !position_independent(w) || state[xa as usize / 4] != 0 || !matches!(state[ya as usize / 4], 0 | 2) {
+            if !same_word(ec, &state, a - d, t - d) {
                 break;
             }
             k += 1;
@@ -571,14 +706,11 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         let start = a - 4 * k;
         for j in 1..=k {
             state[(a - 4 * j) as usize / 4] = 1;
-            state[(t - 4 * j) as usize / 4] = 2;
+            keep_word(&mut state, t - 4 * j);
         }
         // Nothing falls into the tail and no block starts at the `b`:
         // only the labels of the tail led to it.
-        let closed = start >= 4 && {
-            let w = word(&ec.code, start - 4);
-            w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
-        };
+        let closed = starts_run(&ec.code, start);
         if closed && !ec.label_off.contains(&a) {
             state[a as usize / 4] = 1;
             ec.fixups[i].kind = FixKind::Gone;
@@ -588,6 +720,197 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             ec.fixups[i].label = t - 4 * k;
             merges.push((start, a, a, t));
         }
+    }
+    // Two jumps to one target after the same instructions (neither tail
+    // falls into the target): the later one jumps into the earlier one's.
+    //         ldr x0, [x19]              2:  ldr x0, [x19]
+    //         mov x1, x20                    mov x1, x20
+    //         add x2, sp, #16                add x2, sp, #16
+    //         b 1f                           b 1f
+    //         ...                            ...
+    //         ldr x0, [x19]                  b 2b
+    //         mov x1, x20
+    //         add x2, sp, #16
+    //         b 1f
+    let min = sibling_tail_min();
+    if min != 0 && ec.fixups.len() >= 2 {
+        // (target, word before the jump, jump, fixup)
+        let mut cand: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (i, fx) in ec.fixups.iter().enumerate() {
+            let a = fx.at;
+            if !matches!(fx.kind, FixKind::B26) || a < 4 * min || word(&ec.code, a) & 0xfc00_0000 != 0x1400_0000 {
+                continue;
+            }
+            let t = ec.label_off[ec.forward[fx.label as usize] as usize];
+            let w = word(&ec.code, a - 4);
+            if t != NONE && t != a {
+                cand.push((t, w, a, i as u32));
+            }
+        }
+        cand.sort_unstable();
+        let mut any = false;
+        let mut g = 0;
+        while g < cand.len() {
+            let mut e = g + 1;
+            while e < cand.len() && cand[e].0 == cand[g].0 && cand[e].1 == cand[g].1 {
+                e += 1;
+            }
+            // The jumps of the group whose tails stay (the first one, and
+            // each one that shares too little with those before it).
+            let mut kept: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+            kept.push(cand[g].2);
+            for &(_, _, a, i) in &cand[g + 1..e] {
+                if !ready {
+                    ready = true;
+                    init_word_state(ec, &mut state);
+                }
+                // The kept tail that shares most with this one.
+                let (mut k, mut a0) = (0, 0);
+                for &b in kept.iter() {
+                    let mut n = 0;
+                    while n < MAX_TAIL {
+                        let d = 4 * (n + 1);
+                        if a < d || b < d {
+                            break;
+                        }
+                        if !same_word(ec, &state, a - d, b - d) {
+                            break;
+                        }
+                        n += 1;
+                    }
+                    if n > k {
+                        (k, a0) = (n, b);
+                    }
+                }
+                let start = a - 4 * k;
+                // Nothing falls into the tail and no block starts at the
+                // `b`: the tail is only reached by branches, which go to
+                // the copy instead at no cost, whatever its length.
+                let closed = k != 0 && whole_min() != 0 && starts_run(&ec.code, start) && !ec.label_off.contains(&a);
+                // In a cold block the extra jump does not count.
+                let min = if cold_min() != 0 && {
+                    let b = ec.block_cold.partition_point(|x| x.0 <= a);
+                    b > 0 && ec.block_cold[b - 1].1
+                } {
+                    cold_min()
+                } else {
+                    min
+                };
+                if k == 0 || (!closed && (k < min || (ec.label_off.contains(&a) && branched_to(ec, i as usize, a)))) {
+                    if kept.len() < 8 {
+                        kept.push(a);
+                    }
+                    continue;
+                }
+                for j in 1..=k {
+                    state[(a - 4 * j) as usize / 4] = 1;
+                    keep_word(&mut state, a0 - 4 * j);
+                }
+                if closed {
+                    state[a as usize / 4] = 1;
+                    ec.fixups[i as usize].kind = FixKind::Gone;
+                    merges.push((start, a + 4, a, a0));
+                } else {
+                    ec.fixups[i as usize].kind = FixKind::B26At;
+                    ec.fixups[i as usize].label = a0 - 4 * k;
+                    merges.push((start, a, a, a0));
+                }
+                any = true;
+            }
+            g = e;
+        }
+        if any {
+            merges.sort_unstable();
+        }
+    }
+    // Two blocks that end with the same call that does not return, after
+    // the same instructions (the panic of one source line in several
+    // inlined copies, the allocation failure of one layout): one stays,
+    // the branches to the other go to it. Only a block that nothing falls
+    // into goes: no path gets longer.
+    if noreturn_blocks() && ec.dead_ends.len() >= 2 && ec.dead_ends.windows(2).all(|w| w[0] < w[1]) {
+        if !ready {
+            ready = true;
+            init_word_state(ec, &mut state);
+        }
+        // Jump-table targets stay where the table reaches them.
+        let mut jt: Vec<u32> = Vec::new();
+        for f in ec.fixups.iter() {
+            if matches!(f.kind, FixKind::Jt32 { .. } | FixKind::Jt8 { .. } | FixKind::Jt16 { .. }) {
+                jt.push(ec.label_off[ec.forward[f.label as usize] as usize]);
+            }
+        }
+        jt.sort_unstable();
+        // (callee, end of the block, length of the block when nothing
+        // falls into it and all of it is comparable, else 0)
+        let mut ends: Vec<(u64, u32, u32)> = Vec::new();
+        for &e in ec.dead_ends.iter() {
+            if e < 8 || e as usize > ec.code.len() || state[e as usize / 4 - 1] != 4 {
+                continue;
+            }
+            let Ok(r) = ec.relocs.binary_search_by_key(&(e - 4), |r| r.offset) else { continue };
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (ec.relocs[r].kind, ec.relocs[r].target, ec.relocs[r].addend).hash(&mut h);
+                h.finish()
+            };
+            let mut len = 0;
+            for j in 1..=MAX_TAIL {
+                let at = e - 4 * j;
+                let st = state[at as usize / 4];
+                if !(st == 4 || (st == 0 && position_independent(word(&ec.code, at)))) {
+                    break;
+                }
+                if at < 4 {
+                    break;
+                }
+                if starts_run(&ec.code, at) || ec.dead_ends.binary_search(&at).is_ok() {
+                    len = j;
+                    break;
+                }
+            }
+            ends.push((key, e, len));
+        }
+        ends.sort_unstable();
+        let mut any = false;
+        let mut g = 0;
+        while g < ends.len() {
+            let mut e = g + 1;
+            while e < ends.len() && ends[e].0 == ends[g].0 {
+                e += 1;
+            }
+            for x in g..e {
+                let (_, ex, len) = ends[x];
+                if len == 0 {
+                    continue;
+                }
+                let start = ex - 4 * len;
+                let k = jt.partition_point(|&t| t < start);
+                if k < jt.len() && jt[k] < ex {
+                    continue;
+                }
+                let copy = ends[g..e].iter().take(64).map(|y| y.1).find(|&ey| {
+                    ey != ex && ey >= 4 * len && (if ey > ex { ey - ex } else { ex - ey }) >= 4 * len && (1..=len).all(|j| same_word(ec, &state, ex - 4 * j, ey - 4 * j))
+                });
+                let Some(ey) = copy else { continue };
+                for j in 1..=len {
+                    state[(ex - 4 * j) as usize / 4] = 1;
+                    keep_word(&mut state, ey - 4 * j);
+                }
+                merges.push((start, ex, ex, ey));
+                any = true;
+            }
+            g = e;
+        }
+        if any {
+            merges.sort_unstable();
+        }
+    }
+    // The relocations and landing pads of removed calls go with them.
+    if ready && !merges.is_empty() {
+        ec.relocs.retain(|r| state[r.offset as usize / 4] != 1);
+        ec.call_sites.retain(|c| c.0 == NONE || state[c.0 as usize / 4] != 1);
     }
     let mut removed = remove_code(ec, &merges, &state);
     // A conditional branch over a `b`, to the instruction after it (the
@@ -705,11 +1028,19 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
         _ => label_off[forward[f.label as usize] as usize],
     };
+    // (A call that does not return ends a run like an unconditional
+    // branch: `FORGE_NO_DEAD_END_RUNS=1` turns that off.)
+    static NO_DEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dead: &[u32] = if *NO_DEAD.get_or_init(|| std::env::var_os("FORGE_NO_DEAD_END_RUNS").is_some()) || !ec.dead_ends.windows(2).all(|w| w[0] < w[1]) {
+        &[]
+    } else {
+        &ec.dead_ends
+    };
     // Some `b` goes to an instruction that follows an unconditional one?
     let any = ec.fixups.iter().any(|f| {
         matches!(f.kind, FixKind::B26 | FixKind::B26At) && {
             let t = dest(&ec.label_off, &ec.forward, f) as usize;
-            t >= 4 && t < len && t % 4 == 0 && uncond(word(&ec.code, t / 4 - 1))
+            t >= 4 && t < len && t % 4 == 0 && (uncond(word(&ec.code, t / 4 - 1)) || dead.binary_search(&(t as u32)).is_ok())
         }
     });
     if !any {
@@ -726,6 +1057,7 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     // Run starts (word indices), in order.
     let mut starts: Vec<u32> = Vec::new();
     let mut ended = true;
+    let mut next_dead = 0;
     for (i, word_state) in state.iter_mut().enumerate() {
         if *word_state & TABLE != 0 {
             ended = true;
@@ -735,7 +1067,10 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
             *word_state |= START;
             starts.push(i as u32);
         }
-        ended = uncond(word(&ec.code, i));
+        while next_dead < dead.len() && (dead[next_dead] as usize) < 4 * (i + 1) {
+            next_dead += 1;
+        }
+        ended = uncond(word(&ec.code, i)) || (next_dead < dead.len() && dead[next_dead] as usize == 4 * (i + 1));
     }
     let nr = starts.len();
     let run_of = |starts: &[u32], i: usize| starts.partition_point(|&s| s as usize <= i) - 1;
@@ -749,6 +1084,14 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
             }
         }
     }
+    // `FORGE_NO_COLD_CHAINS=1`: cold runs keep to `MAX_DIST` too.
+    static NO_COLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cold_far = !*NO_COLD.get_or_init(|| std::env::var_os("FORGE_NO_COLD_CHAINS").is_some());
+    let block_cold = &ec.block_cold;
+    let is_cold = |at: u32| {
+        let b = block_cold.partition_point(|x| x.0 <= at);
+        b > 0 && block_cold[b - 1].1
+    };
     // Chains: `succ[k]` is the run placed after run `k`; `parent` (union
     // find) keeps them free of cycles.
     let mut parent: Vec<u32> = (0..nr as u32).collect();
@@ -775,7 +1118,8 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
         if ti == 0 || state[ti] & START == 0 || state[ti] & (FIXED | MOVED) != 0 {
             continue;
         }
-        if (t as i64 - f.at as i64).abs() > MAX_DIST {
+        // (Cold code to cold code: any distance.)
+        if (t as i64 - f.at as i64).abs() > MAX_DIST && !(cold_far && is_cold(f.at) && is_cold(t as u32)) {
             continue;
         }
         let (k, r) = (run_of(&starts, a), run_of(&starts, ti));
@@ -1120,6 +1464,15 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
         for pos in &mut ec.win_epilogues {
             *pos = shift(*pos);
         }
+        // A dead end whose call went away is none: the code after it now
+        // follows whatever stood before the removed words.
+        ec.dead_ends.retain(|&d| merges.get(merges.partition_point(|m| m.1 < d)).is_none_or(|m| m.0 >= d));
+        for d in ec.dead_ends.iter_mut() {
+            *d = shift(*d);
+        }
+        for b in ec.block_cold.iter_mut() {
+            b.0 = shift(b.0);
+        }
         let mut to = 0;
         for (i, &word_state) in state.iter().enumerate() {
             if word_state != 1 {
@@ -1295,14 +1648,18 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
     ra.remat.resize(nv, false);
     ec.remat_def.clear();
     ec.remat_def.resize(nv, NONE);
+    ec.arg_only.clear();
+    ec.arg_only.resize(nv, false);
     for (i, mi) in lc.insts.iter().enumerate() {
         if let MInst::LoadConst { rd, .. } | MInst::FpuLoadConst { rd, .. } | MInst::VecLoadConst { rd, .. } | MInst::StackAddr { rd, .. } = *mi
             && let Some(v) = rd.as_vreg()
         {
             ra.remat[v.index()] = true;
             ec.remat_def[v.index()] = i as u32;
+            ec.arg_only[v.index()] = matches!(mi, MInst::LoadConst { .. });
         }
     }
+    let arg_only = &mut ec.arg_only;
     ec.id_to_index.clear();
     ec.id_to_index.resize(lc.num_mblock_ids as usize, NONE);
     for (li, mb) in lc.mblocks.iter().enumerate() {
@@ -1318,7 +1675,14 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
         for i in mb.start..mb.end {
             let op_start = ra.operands.len() as u32;
             let mi = &mut lc.insts[i as usize];
-            mi.visit_operands(&infos, &mut |r, k| ra.operands.push(Operand::new(*r, k)));
+            mi.visit_operands(&infos, &mut |r, k| {
+                if k == forge_codegen::OperandKind::Use
+                    && let Some(v) = r.as_vreg()
+                {
+                    arg_only[v.index()] = false;
+                }
+                ra.operands.push(Operand::new(*r, k))
+            });
             let flags = if mi.is_move() {
                 INST_IS_MOVE_FLAG
             } else if mi.wants_reuse() {
@@ -1348,6 +1712,10 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
             ra.add_succ(li);
         }
         for &a in &lc.args_pool[mb.args.0 as usize..mb.args.1 as usize] {
+            let d = ec.remat_def[a.index()];
+            if !(mb.start..mb.end).contains(&d) {
+                arg_only[a.index()] = false;
+            }
             ra.add_arg(a);
         }
     }
@@ -1696,6 +2064,7 @@ fn emit_body(
             continue;
         }
         label_off[mb.id as usize] = em.code.len() as u32;
+        em.block_cold.push((em.code.len() as u32, lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)));
         em.bound[mb.id as usize] = em.code.len() as u32;
         // A line-table row where the block starts (the entry block keeps
         // the function's line up to its first call: the prologue).
@@ -1715,6 +2084,10 @@ fn emit_body(
         // An increment held back for the access that absorbs it (see
         // `bumped_access_at`): its position, the access's, the word.
         let mut bumped: Option<(u32, u32, u32)> = None;
+        // Constants materialized straight into the registers of the block
+        // parameters they are passed to (see `const_arg_forward`): the
+        // register the allocator gave them, their vreg.
+        let mut fwd: smallvec::SmallVec<[(PReg, u32); 4]> = smallvec::SmallVec::new();
         for i in mb.start..mb.end {
             em.at = i;
             while ek < edits.len() && edits[ek].gap < i {
@@ -1726,6 +2099,17 @@ fn emit_body(
                 em.last_cmp = None;
                 let e = edits[ek];
                 let vec = e.class == RegClass::Vector;
+                if i + 1 == mb.end
+                    && let Loc::Reg(a) = e.from
+                    && let Some(&(_, v)) = fwd.iter().find(|x| x.0 == a)
+                {
+                    if let Loc::Reg(b) = e.to {
+                        em.cp_def(b);
+                    }
+                    em.remat(v, e.to)?;
+                    ek += 1;
+                    continue;
+                }
                 // Two reloads from, or two stores to, neighbouring spill
                 // slots: one ldp / stp.
                 if ek + 1 < gap_end
@@ -1775,6 +2159,13 @@ fn emit_body(
             if let MInst::LoadConst { rd, .. } = mi
                 && const_is_dead(lc, edits, i, mb.end, rd.to_preg(), em.infos)
             {
+                continue;
+            }
+            if let MInst::LoadConst { rd, value, .. } = mi
+                && !em.no_const_forward
+                && let Some(v) = const_arg_forward(lc, em.remat_def, em.arg_only, edits, i, mb, rd.to_preg(), value, em.infos)
+            {
+                fwd.push((rd.to_preg(), v));
                 continue;
             }
             // `ldr/str rt, [rn]; ...; add rn, rn, #k`: post-index access,
@@ -1897,6 +2288,71 @@ fn const_is_dead(lc: &LowerCtx, edits: &[forge_codegen::Edit], i: u32, end: u32,
         }
     }
     false
+}
+
+/// The constant defined into `r` by instruction `i` of block `mb` is only
+/// read by the allocator's moves before the block's final jump (it is
+/// passed to block parameters and nothing else): the vreg of the constant.
+/// Those moves then materialize the constant in their destinations and
+/// the definition is dropped: `mov x9, #0; mov x21, x9; b` is
+/// `mov x21, #0; b`.
+#[allow(clippy::too_many_arguments)]
+fn const_arg_forward(
+    lc: &LowerCtx,
+    remat_def: &[u32],
+    arg_only: &[bool],
+    edits: &[forge_codegen::Edit],
+    i: u32,
+    mb: &crate::lower::MBlock,
+    r: PReg,
+    value: u64,
+    infos: &[CallInfo],
+) -> Option<u32> {
+    const WINDOW: u32 = 16;
+    let last = mb.end - 1;
+    if i >= last || last - i > WINDOW || !matches!(lc.insts[last as usize], MInst::Jump { .. }) {
+        return None;
+    }
+    let (mut v, mut n) = (NONE, 0);
+    for &a in &lc.args_pool[mb.args.0 as usize..mb.args.1 as usize] {
+        if remat_def[a.index()] == i {
+            v = a.0;
+            n += 1;
+        }
+    }
+    // (Several destinations: only when one instruction loads the constant.)
+    if n == 0 || !arg_only[v as usize] || (n > 1 && value > 0xffff) {
+        return None;
+    }
+    // Nothing between the definition and the jump touches the register.
+    for j in i + 1..last {
+        let mut mi = lc.insts[j as usize];
+        if mi.clobbers(infos).is_some() {
+            return None;
+        }
+        let mut hit = false;
+        mi.visit_operands(infos, &mut |x, _| hit |= x.to_preg() == r);
+        if hit {
+            return None;
+        }
+    }
+    // Its only readers are the moves at the jump, one per argument, each
+    // into a register.
+    let mut k = edits.partition_point(|e| e.gap <= i);
+    let mut reads = 0;
+    while k < edits.len() && edits[k].gap <= last {
+        let e = edits[k];
+        if e.from == Loc::Reg(r) {
+            if e.gap != last || e.class != RegClass::Int || !matches!(e.to, Loc::Reg(_) | Loc::Scratch) {
+                return None;
+            }
+            reads += 1;
+        } else if e.to == Loc::Reg(r) && reads < n {
+            return None;
+        }
+        k += 1;
+    }
+    (reads == n).then_some(v)
 }
 
 /// Window searched after a load/store for the increment of its base.
@@ -3135,6 +3591,7 @@ impl Emitter<'_> {
                 if noreturn && self.last_call != NONE && self.last_call + 4 == self.pos() {
                     // The normal edge is never taken.
                     self.dead_end = self.pos();
+                    self.dead_ends.push(self.pos());
                 } else if t != next {
                     self.branch(enc_b(0), t, FixKind::B26);
                 }
@@ -3232,6 +3689,7 @@ impl Emitter<'_> {
                 // for Rust): one instruction per panic site.
                 if after_noreturn && self.last_call != NONE && self.last_call + 4 == self.pos() {
                     self.dead_end = self.pos();
+                    self.dead_ends.push(self.pos());
                 } else {
                     self.put(enc_brk(if code >= forge_ir::TRAP_BRK_IMM { code } else { 1 }))
                 }
