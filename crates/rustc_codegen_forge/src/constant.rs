@@ -135,6 +135,16 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
                         let id = data_id_for_static(fx.mcx, def_id, false);
                         if fx.tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
                             fx.bcx.tls_addr(id)
+                        } else if fx.tcx.sess.target.is_like_msvc
+                            && fx.tcx.is_foreign_item(def_id)
+                            && fx.tcx.native_library(def_id).is_some_and(|lib| lib.kind.is_dllimport())
+                        {
+                            // The DLL's import library provides an address slot for data.
+                            // Load the base first so field offsets apply to the pointee.
+                            let name = format!("__imp_{}", fx.mcx.module.decls.data(id).name);
+                            let slot = fx.mcx.module.declare_data(&name, Linkage::Import, DataKind::ReadOnly);
+                            let addr = fx.symbol_addr(IrSym::Data(slot));
+                            fx.bcx.load(Type::PTR, forge_ir::MemFlags::trusted(), addr, 0)
                         } else {
                             fx.symbol_addr(IrSym::Data(id))
                         }

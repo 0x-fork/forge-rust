@@ -1238,7 +1238,9 @@ wrapper (defaults to `wine`). The script uses the release backend from
 `scripts/windows/link-check.sh` separately checks the PE and unwind
 records using stub system libraries and needs no runtime.
 
-Known gaps there: `dllimport` data, the fast-fail code of `__fastfail`,
+The run check also reads and updates exported native DLL data through a Rust
+foreign static. Known gaps include Rust-to-Rust dynamic data linkage,
+the fast-fail code of `__fastfail`,
 epilogue unwind codes, objects needing more than 2^16 sections lose
 per-function garbage collection.
 

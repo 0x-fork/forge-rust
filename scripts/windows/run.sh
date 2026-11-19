@@ -33,3 +33,20 @@ for name in hello arith semantics regress simd platform collections atomic128; d
     diff -u "$out/llvm.out" "$out/forge.out"
     echo "$target: $name matches LLVM"
 done
+
+# Link a freestanding consumer strictly against a real DLL import library.
+# This also exercises data imports when the SDK linker wrapper enables MinGW
+# auto-import for ordinary std programs.
+lld=$("${rustc[@]}" --print sysroot)/lib/rustlib/$host/bin/rust-lld
+flags=(--edition=2021 --target "$target" --crate-type=lib --emit=obj -Cpanic=abort -O)
+"${rustc[@]}" "${flags[@]}" "$root/tests/windows-arm64/provider.rs" -o "$out/provider.obj"
+"$lld" -flavor link /dll /noentry /nodefaultlib /export:forge_shared,DATA /export:check_shared \
+    "$out/provider.obj" "/out:$out/provider.dll" "/implib:$out/provider.lib"
+for backend in llvm forge; do
+    backend_flags=()
+    if [[ $backend == forge ]]; then backend_flags=("-Zcodegen-backend=$plugin"); fi
+    "${rustc[@]}" "${flags[@]}" "${backend_flags[@]}" "$root/tests/windows-arm64/consumer.rs" -o "$out/consumer.obj"
+    "$lld" -flavor link /subsystem:console /entry:mainCRTStartup /nodefaultlib "$out/consumer.obj" "$out/provider.lib" "/out:$out/consumer.exe"
+    "${runner[@]}" "$out/consumer.exe"
+    echo "$target: $backend read and updated the exported DLL data"
+done
