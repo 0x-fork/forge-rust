@@ -389,6 +389,9 @@ impl<'a> FunctionBuilder<'a> {
     pub fn store(&mut self, flags: MemFlags, value: Value, addr: Value, offset: i32) {
         self.ins(InstData::Store { flags, value, addr, offset }, &[]);
     }
+    pub fn variadic_start(&mut self) -> Value {
+        self.ins1(InstData::VariadicStart, Type::PTR)
+    }
     pub fn stack_addr(&mut self, slot: StackSlot, offset: i32) -> Value {
         self.ins1(InstData::StackAddr { slot, offset }, Type::PTR)
     }

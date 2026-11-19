@@ -37,11 +37,21 @@ uint32_t c_vector_sum(double a, double b, double c, double d, double e, double f
     return (uint32_t)(a + b + c + d + e + f + g) + p.a[0] + 2*p.a[1] + 3*p.b[0] + 4*p.b[1] + tail;
 }
 
+uint64_t c_next_u64(va_list args) { return va_arg(args, uint64_t); }
+extern uint64_t forge_variadic_definition(uint64_t, ...);
+extern uint64_t forge_crowded_variadic(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint8_t, ...);
+extern uint64_t forge_variadic_wide(uint64_t, ...);
+
 int main(void) {
+    uint32_t last = 19;
+    unsigned __int128 wide = ((unsigned __int128)13 << 64) | 17;
     struct LargeVectors vectors = forge_swap_large_vectors((struct LargeVectors){{2, 3, 5, 7}, {11, 13, 17, 19}});
     _Atomic unsigned n = 9;
     struct Large value = forge_large(6, 3);
-    return !(value.v[0] == 6 && value.v[1] == 3 && value.v[2] == 5 &&
+    return !(forge_variadic_definition(7, 11ULL, 13.0, 17ULL) == 411 &&
+             forge_crowded_variadic(1, 2, 3, 4, 5, 6, 7, 8, 9, 111ULL, 7.0) == 127 &&
+             forge_variadic_wide(0, 11ULL, wide, &last) == 60 &&
+             value.v[0] == 6 && value.v[1] == 3 && value.v[2] == 5 &&
              forge_pair((struct Pair){1.0, 2.5}) == 3.5 &&
              forge_stack(0, 0, 0, 0, 0, 0, 0, 0, 4, 9) == 13 &&
              forge_variadic(41) == 42 && forge_atomic(&n) == 9 && n == 10 &&

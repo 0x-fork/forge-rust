@@ -1,4 +1,5 @@
 #![no_std]
+#![feature(c_variadic_int128)]
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -81,4 +82,42 @@ unsafe extern "C" {
 pub extern "C" fn forge_calls_vector_sum() -> u32 {
     let vectors = unsafe { core::mem::transmute::<[[u32; 2]; 2], SmallVectors>([[2, 5], [7, 13]]) };
     unsafe { c_vector_sum(1., 2., 3., 4., 5., 6., 7., vectors, 29) }
+}
+
+
+
+unsafe extern "C" {
+    fn c_next_u64(args: core::ffi::VaList<'_>) -> u64;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forge_variadic_definition(tag: u64, mut args: ...) -> u64 {
+    let a: u64 = unsafe { args.next_arg() };
+    let b: f64 = unsafe { args.next_arg() };
+    let c = unsafe { c_next_u64(args.clone()) };
+    let d: u64 = unsafe { args.next_arg() };
+    tag + 3 * a + 5 * (b as u64) + 7 * c + 11 * d
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forge_crowded_variadic(
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    ninth: u8,
+    mut args: ...
+) -> u64 {
+    ninth as u64 + unsafe { args.next_arg::<u64>() } + unsafe { args.next_arg::<f64>() } as u64
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forge_variadic_wide(_: u64, mut args: ...) -> u64 {
+    let head: u64 = unsafe { args.next_arg() };
+    let wide: u128 = unsafe { args.next_arg() };
+    let tail: *const u32 = unsafe { args.next_arg() };
+    head + wide as u64 + (wide >> 64) as u64 + u64::from(unsafe { *tail })
 }

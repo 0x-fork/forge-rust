@@ -219,6 +219,10 @@ fn cvalue_for_param<'tcx>(
     })
 }
 
+pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
+    tcx.sess.target.is_like_darwin && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+}
+
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, not_ssa: &IndexVec<Local, bool>) {
     let block_params: Vec<Value> = fx.bcx.func.block_params(start_block).to_vec();
     let mut params = block_params.into_iter();
@@ -230,7 +234,7 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     };
     assert_eq!(fx.local_map.push(ret_place), RETURN_PLACE);
 
-    if fx.fn_abi.c_variadic {
+    if fx.fn_abi.c_variadic && !has_pointer_varargs(fx.tcx) {
         fx.tcx.dcx().span_fatal(fx.mir.span, "defining C-variadic functions is not supported by rustc_codegen_forge");
     }
 
@@ -244,7 +248,13 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     let mut func_params = Vec::new();
     for local in fx.mir.args_iter() {
         let arg_ty = fx.monomorphize(fx.mir.local_decls[local].ty);
-        if Some(local) == fx.mir.spread_arg {
+        if fn_abi.c_variadic && local.index() == fn_abi.args.len() + 1 {
+            let layout = fx.layout_of(arg_ty);
+            let slot = fx.create_stack_slot(layout.size.bytes() as u32, layout.align.bytes() as u32);
+            let first = fx.bcx.variadic_start();
+            slot.store(fx, first, MemFlags::default());
+            func_params.push((local, ArgKind::Normal(Some(CValue::by_ref(slot, layout))), arg_ty));
+        } else if Some(local) == fx.mir.spread_arg {
             let ty::Tuple(tys) = arg_ty.kind() else { bug(format_args!("spread arg isn't a tuple")) };
             let mut vals = Vec::new();
             for _ in tys.iter() {

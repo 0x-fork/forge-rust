@@ -933,6 +933,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let offset = p.offset()? as i32;
             f.make_inst(InstData::Store { flags: fl, value, addr, offset }, &[])
         }
+        "variadic_start" => f.make_inst(InstData::VariadicStart, &[Type::PTR]),
         "stack_addr" => {
             let s = p.ident()?;
             let slot = s.strip_prefix("ss").and_then(|n| n.parse::<usize>().ok()).map_or_else(|| p.err("bad stack slot"), Ok)?;

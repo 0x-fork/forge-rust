@@ -491,8 +491,22 @@ impl<'m> Interpreter<'m> {
         let entry = f.entry_block().ok_or_else(|| Trap::Host(format!("{} has no body", f.name)))?;
         let mut regs = vec![0u128; f.values.len()];
         let params = f.block_params(entry);
-        if params.len() != args.len() {
+        let variadic = f.sig.variadic_from == Some(params.len() as u16);
+        if args.len() < params.len() || (!variadic && args.len() != params.len()) {
             return Err(Trap::BadArity);
+        }
+        // Expose optional scalar arguments in the same naturally aligned
+        // eight-byte slots as a pointer-based va_list. Each invocation owns
+        // this memory until exec releases the frame.
+        let variadic_start = STACK_BASE + self.mem.stack.len() as u64;
+        for &arg in &args[params.len()..] {
+            let size = arg.ty.bytes().max(8) as usize;
+            let at = align_up(self.mem.stack.len(), size);
+            if at + size > MAX_STACK {
+                return Err(Trap::StackOverflow);
+            }
+            self.mem.stack.resize(at + size, 0);
+            self.mem.store(arg, STACK_BASE + at as u64)?;
         }
         for (&p, a) in params.iter().zip(args) {
             regs[p.index()] = Val::new(f.value_type(p), a.bits).bits;
@@ -572,6 +586,7 @@ impl<'m> Interpreter<'m> {
                         let a = addr_of(&regs, addr, offset);
                         self.mem.store(Val::new(ty!(value), get!(value)), a)?;
                     }
+                    InstData::VariadicStart => set!(0, variadic_start as u128),
                     InstData::StackAddr { slot, offset } => {
                         set!(0, slots[slot.index()].wrapping_add(offset as i64 as u64) as u128)
                     }

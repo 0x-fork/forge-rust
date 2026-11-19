@@ -44,7 +44,7 @@ fn candidate(f: &Function, b: Block, decls: &ModuleDecls, outside: &[bool]) -> O
     };
     let (&call, prefix) = body.split_last()?;
     let InstData::Call { callee, .. } = *f.inst(call) else { return None };
-    if !decls.func(callee).cold || prefix.iter().any(|&i| f.inst(i).is_call() || matches!(f.inst(i), InstData::LandingPad)) {
+    if !decls.func(callee).cold || prefix.iter().any(|&i| f.inst(i).is_call() || matches!(f.inst(i), InstData::LandingPad | InstData::VariadicStart)) {
         return None;
     }
     if body.iter().any(|&i| !matches!(f.inst(i), InstData::StackAddr { .. }) && f.inst_results(i).any(|v| outside[v.index()])) {

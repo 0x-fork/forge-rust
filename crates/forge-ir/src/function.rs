@@ -324,6 +324,7 @@ impl Function {
         match &self.insts[inst.index()] {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
+            | InstData::VariadicStart
             | InstData::StackAddr { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
@@ -415,6 +416,7 @@ impl Function {
         match &mut self.insts[inst.index()] {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
+            | InstData::VariadicStart
             | InstData::StackAddr { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }

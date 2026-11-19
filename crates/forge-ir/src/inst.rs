@@ -659,6 +659,9 @@ pub enum InstData {
     Load { ty: Type, flags: MemFlags, addr: Value, offset: i32 },
     Store { flags: MemFlags, value: Value, addr: Value, offset: i32 },
     StackAddr { slot: StackSlot, offset: i32 },
+    /// Initial cursor for the calling convention's pointer-based va_list.
+    /// Its address is relative to this invocation's incoming argument area.
+    VariadicStart,
     /// Address of a function or data object plus a constant offset.
     SymbolAddr { sym: Symbol, offset: i32 },
     /// Address of a thread-local data object for the current thread.
@@ -752,6 +755,7 @@ impl InstData {
             | InstData::Icmp { .. }
             | InstData::Fcmp { .. }
             | InstData::Select { .. }
+            | InstData::VariadicStart
             | InstData::StackAddr { .. }
             | InstData::SymbolAddr { .. }
             | InstData::Vconst { .. }
@@ -828,6 +832,7 @@ impl InstData {
             InstData::Select { .. } => "select",
             InstData::Load { .. } => "load",
             InstData::Store { .. } => "store",
+            InstData::VariadicStart => "variadic_start",
             InstData::StackAddr { .. } => "stack_addr",
             InstData::SymbolAddr { .. } => "symbol_addr",
             InstData::TlsAddr { .. } => "tls_addr",

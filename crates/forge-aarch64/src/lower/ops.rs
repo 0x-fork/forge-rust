@@ -65,6 +65,25 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::CompilerBarrier);
                 }
             }
+            InstData::VariadicStart => {
+                if self.platform != Platform::Darwin {
+                    return unsupported("initializing a native variadic argument list on this target");
+                }
+                // Ask the call classifier for the start of an ordinary
+                // eight-byte optional slot. Named stack arguments on Darwin
+                // may end at a smaller alignment.
+                let abi = classify(&f.sig, &[Type::I64], self.platform)?;
+                let Some(ArgLoc::Stack(off)) = abi.args.last() else { return unsupported("invalid variadic function signature") };
+                self.c.uses_incoming_stack = true;
+                let offset = u64::from(*off) + 16; // caller sp = fp + saved fp/lr
+                let rd = self.vreg(f.first_result(inst));
+                if let Some((imm, lsl12)) = imm12(offset) {
+                    self.emit(MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd, rn: xr(29), imm, lsl12 });
+                } else {
+                    let rm = self.load_const(Size::X, offset);
+                    self.emit(MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd, rn: xr(29), rm });
+                }
+            }
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 self.emit(MInst::StackAddr { rd, slot: slot.0, off: offset as i64 });

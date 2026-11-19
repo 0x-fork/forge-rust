@@ -269,7 +269,7 @@ impl<'a> Lower<'a> {
         c.uses_incoming_stack = false;
         c.tail_call = None;
         c.invoke_call = None;
-        c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }));
+        c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart));
         c.aux.clear();
         c.aux_insts.clear();
 

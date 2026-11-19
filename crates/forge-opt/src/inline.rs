@@ -2185,6 +2185,7 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
         | InstData::Vconst { .. }
+        | InstData::VariadicStart
         | InstData::StackAddr { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }

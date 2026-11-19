@@ -1422,7 +1422,7 @@ objects in `.debug_*` sections.
   or inlined-function records.
 * Scalar f16/f128 and half SIMD arithmetic. On x86-64, half SIMD
   shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
-  C-variadic function definitions are not supported. LTO is Forge's own
+  Apple AArch64 supports C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
 * Apple device binaries have SDK link coverage. Simulator and Mac Catalyst

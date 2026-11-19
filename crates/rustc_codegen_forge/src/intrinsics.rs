@@ -484,7 +484,23 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             // Without unwinding: just call `f(data)` and report "no panic".
             result(fx, 0);
         }
-        sym::va_arg | sym::va_copy | sym::va_end => {
+        sym::va_arg if crate::abi::has_pointer_varargs(fx.tcx) => {
+            args!(fx, args => (list));
+            let list = list.load_scalar(fx);
+            let arg = ret.layout();
+            let mut next = fx.bcx.load(Type::PTR, MemFlags::default(), list, 0);
+            let align = arg.align.bytes() as i64;
+            if align > 8 {
+                let rounded = fx.bcx.iadd_imm(next, align - 1);
+                next = fx.bcx.band_imm(rounded, -align);
+            }
+            let after = fx.bcx.iadd_imm(next, arg.size.bytes().next_multiple_of(8) as i64);
+            fx.bcx.store(MemFlags::default(), after, list, 0);
+            ret.write_cvalue(fx, CValue::by_ref(Pointer::new(next), arg));
+        }
+        // rustc supplies the native semantics for va_copy and va_end in
+        // their ordinary Rust bodies (independent copy and no-op).
+        sym::va_arg => {
             fx.tcx.dcx().span_fatal(source_info.span, "C-variadic functions are not supported by rustc_codegen_forge");
         }
         _ => {

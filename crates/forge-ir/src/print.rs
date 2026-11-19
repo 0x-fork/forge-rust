@@ -367,6 +367,7 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             write_flags(out, flags);
             write!(out, " {}, {}{}", r(value), r(addr), off(offset as i64))
         }
+        InstData::VariadicStart => write!(out, "variadic_start"),
         InstData::StackAddr { slot, offset } => write!(out, "stack_addr {}{}", slot, off(offset as i64)),
         InstData::SymbolAddr { sym, offset } => write!(out, "symbol_addr {}{}", sym_name(decls, sym), off(offset as i64)),
         InstData::TlsAddr { data } => write!(out, "tls_addr {}", sym_name(decls, Symbol::Data(data))),

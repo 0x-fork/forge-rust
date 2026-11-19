@@ -74,6 +74,7 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Store { op: store_op(ty), rs, mem });
                 }
             }
+            InstData::VariadicStart => return unsupported("initializing a native variadic argument list on x86-64"),
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 self.emit(MInst::StackAddr { rd, slot: slot.0, off: offset });
