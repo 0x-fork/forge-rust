@@ -10364,6 +10364,41 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64):
 }
 
 #[test]
+fn slice_order_uses_the_length_tie_break_only_on_equal_prefixes() {
+    let src = r#"
+decl @memcmp(i64, i64, i64) -> i32 import nounwind
+func @order(i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(a: i64, b: i64, n: i64, k: i64):
+  left = stack_addr ss0
+  right = stack_addr ss1
+  store a, left
+  store b, right
+  diff = isub n, k
+  len = umin n, k
+  raw = call @memcmp(left, right, len)
+  wide = sext.i64 raw
+  order = select wide, wide, diff
+  return order
+}"#;
+    let mut runs = Vec::new();
+    for (a, b) in [(0, 255), (255, 0), (0xaa55, 0x1155), (0xcafe, 0xcafe)] {
+        for (n, k) in [(0, 0), (0, 8), (8, 0), (1, 8), (8, 2), (8, 8)] {
+            runs.push(("order", vec![Val::u64(a), Val::u64(b), Val::u64(n), Val::u64(k)]));
+        }
+    }
+    let live = src.replace("return order", "both = bxor wide, order\n  return both");
+    for (source, folded) in [(src, true), (live.as_str(), false)] {
+        let m = passes(source, &["slice_cmp"]);
+        check_runs(source, &m, &runs);
+        let f = m.body(m.decls.func_by_name("order").unwrap()).unwrap();
+        let block_with = |op: &str| f.layout_insts().find(|&(_, i)| f.inst(i).opcode_name() == op).unwrap().0;
+        assert_eq!(block_with("call") == block_with("select"), folded);
+    }
+}
+
+#[test]
 fn cross_crate_scan_inlines_a_predicate_on_a_borrowed_key() {
     let scan = r#"
 decl @matches(i64, i64) -> i8 import
