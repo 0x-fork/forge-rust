@@ -116,6 +116,32 @@ fn ret_abi_params<'tcx>(tcx: TyCtxt<'tcx>, ret: &ArgAbi<'tcx, Ty<'tcx>>) -> (Opt
     }
 }
 
+/// Windows variadic functions have no HFA/HVA argument class. A named
+/// or unnamed aggregate occupies whole integer words, or is passed by
+/// pointer above 16 bytes.
+fn call_arg_abi<'a, 'tcx>(
+    tcx: TyCtxt<'tcx>,
+    c_variadic: bool,
+    arg: &'a ArgAbi<'tcx, Ty<'tcx>>,
+) -> std::borrow::Cow<'a, ArgAbi<'tcx, Ty<'tcx>>> {
+    use rustc_target::callconv::Uniform;
+    if !c_variadic || !tcx.sess.target.is_like_windows || tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
+        return std::borrow::Cow::Borrowed(arg);
+    }
+    let PassMode::Cast { ref cast, .. } = arg.mode else { return std::borrow::Cow::Borrowed(arg) };
+    if !cast.rest.is_consecutive {
+        return std::borrow::Cow::Borrowed(arg);
+    }
+    let mut adjusted = ArgAbi::new(arg.layout, |_, _| ArgAttributes::new());
+    if arg.layout.size.bytes() > 16 {
+        adjusted.make_indirect();
+    } else {
+        let unit = if arg.layout.align.bytes() >= 16 { Reg::i128() } else { Reg::i64() };
+        adjusted.cast_to(Uniform::new(unit, arg.layout.size));
+    }
+    std::borrow::Cow::Owned(adjusted)
+}
+
 pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Signature {
     match fn_abi.conv {
         CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C | CanonAbi::Custom => {}
@@ -132,7 +158,8 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
     let groups = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
         && !(tcx.sess.target.is_like_windows && fn_abi.c_variadic);
     let mut args = fn_abi.args.iter().map(|arg| {
-        let mut parts = arg_abi_params(tcx, arg);
+        let arg = call_arg_abi(tcx, fn_abi.c_variadic, arg);
+        let mut parts = arg_abi_params(tcx, &arg);
         if groups
             && let PassMode::Cast { ref cast, pad_i32_count: 0 } = arg.mode
             && cast.prefix.is_empty()
@@ -567,7 +594,8 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
         vals.extend(first_arg_override);
         let skip = usize::from(first_arg_override.is_some());
         for (i, a) in call_args.into_iter().enumerate().skip(skip) {
-            vals.extend(adjust_arg_for_abi(fx, a.value, &fn_abi.args[i], a.is_owned));
+            let arg_abi = call_arg_abi(fx.tcx, fn_abi.c_variadic, &fn_abi.args[i]);
+            vals.extend(adjust_arg_for_abi(fx, a.value, &arg_abi, a.is_owned));
         }
         if fn_abi.c_variadic && fn_abi.conv != CanonAbi::C {
             fx.tcx.dcx().span_fatal(source_info.span, "variadic call for non-C ABI");

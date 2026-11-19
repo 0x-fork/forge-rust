@@ -63,3 +63,12 @@ for backend in llvm forge; do
     "${runner[@]}" "$out/atomic.exe"
     echo "$target: $backend 128-bit atomics ran with only Rust compiler-builtins"
 done
+
+# LLVM's Rust variadic lowering retains the HFA class here. Link the Forge
+# caller against the provider's ordinary integer signatures so it checks
+# the physical slots independently of either frontend's variadic lowering.
+"${rustc[@]}" "${flags[@]}" "-Zcodegen-backend=$plugin" "$root/tests/windows-arm64/variadic_structs.rs" -o "$out/variadic.obj"
+"$lld" -flavor link /entry:mainCRTStartup /subsystem:console /nodefaultlib \
+    "$out/variadic.obj" "$out/provider.obj" "/out:$out/variadic.exe"
+"${runner[@]}" "$out/variadic.exe"
+echo "$target: variadic aggregate arguments use the Microsoft ARM64 integer slots"
