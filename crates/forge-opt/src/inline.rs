@@ -1479,13 +1479,26 @@ fn slot_of(f: &Function, v: Value) -> Option<u32> {
 /// budget. Inlining lets SROA see a key built on the stack and lets LICM
 /// lift its loads out of the scan. Keep the smaller cross-crate limit for
 /// calls that compare two elements fetched during the iteration.
-fn loop_key_predicate(f: &Function, args: ValueList, body: &Function) -> bool {
+fn loop_key_predicate(f: &Function, args: ValueList, body: &Function, depth: &[u32], call_depth: u32, home: &mut Option<Vec<Block>>) -> bool {
     let [a, b] = f.list(args) else { return false };
     if body.ro_args.len() != 2 || !matches!(body.sig.returns.as_slice(), [r] if r.ty == Type::I8) {
         return false;
     }
-    let params = f.block_params(f.entry_block().unwrap());
-    [*a, *b].iter().any(|&v| params.contains(&f.resolve(v)) || slot_of(f, v).is_some())
+    [*a, *b].iter().any(|&v| {
+        if slot_of(f, v).is_some() {
+            return true;
+        }
+        let block = match f.value_def(f.resolve(v)) {
+            ValueDef::Param(b, _) => b,
+            ValueDef::Result(i, _) => {
+                let blocks = home.get_or_insert_with(|| crate::util::inst_blocks(f));
+                let Some(&b) = blocks.get(i.index()) else { return false };
+                b
+            }
+            ValueDef::Alias(_) => unreachable!(),
+        };
+        depth.get(block.index()).is_some_and(|&d| d < call_depth)
+    })
 }
 
 /// The stack slots `v` (or the pointer it is an offset of) was loaded
@@ -1709,6 +1722,7 @@ fn inline_into(
     // has constant arguments that cut its callee down (`pruned_cost`).
     let mut pruned_only: rustc_hash::FxHashSet<Block> = Default::default();
     let mut dinfo: Option<DropInfo> = None;
+    let mut key_home = None;
     let mut big: Option<CallerInfo> = None;
     // Copies taken per callee (see `REPEAT_MAX`).
     let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
@@ -1787,7 +1801,7 @@ fn inline_into(
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     if !single {
                         let dn = done[callee.index()].get().unwrap();
-                        let xlimit = if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, &dn.body) {
+                        let xlimit = if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, &dn.body, &depth, lvl_depth, &mut key_home) {
                             O2_THRESHOLD + O2_THRESHOLD / 2
                         } else {
                             xlimit

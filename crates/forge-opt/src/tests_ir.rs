@@ -10417,6 +10417,38 @@ block2:
 block3:
   return v4
 }
+func @preloaded(i64, i64, i64) -> i8 export {
+  pre_opt 0
+block0(key_addr: i64, start: i64, end: i64):
+  key = load.i64 key_addr
+  jump block1(start)
+block1(element: i64):
+  found = call @matches(key, element)
+  brif found, block2, block3
+block3:
+  step = iconst.i64 32
+  next = iadd element, step
+  more = icmp ne next, end
+  brif more, block1(next), block2
+block2:
+  return found
+}
+func @varying(i64, i64) -> i8 export {
+  pre_opt 0
+block0(start: i64, end: i64):
+  jump block1(start)
+block1(element: i64):
+  key = load.i64 element
+  found = call @matches(key, element)
+  brif found, block2, block3
+block3:
+  step = iconst.i64 32
+  next = iadd element, step
+  more = icmp ne next, end
+  brif more, block1(next), block2
+block2:
+  return found
+}
 func @predicate_address() -> i64 export {
 block0:
   v0 = symbol_addr @matches
@@ -10455,6 +10487,8 @@ block0(v0: i64, v1: i64):
     optimize_module(&mut m, OptLevel::O2);
     verify_module(&m).unwrap();
     assert_not(&whole(&m, "scan"), "call @matches");
+    assert_not(&whole(&m, "preloaded"), "call @matches");
+    assert_has(&whole(&m, "varying"), "call @matches");
     assert_has(&whole(&m, "once"), "call @matches");
 }
 
