@@ -170,3 +170,20 @@ block0(v0: i64, v1: f64):
     assert_eq!(r[2], Val::i32(4));
     assert_eq!(r[3], Val::i64(15 + 7));
 }
+
+#[test]
+fn scalar_variadic_cursor_starts_after_named_arguments() {
+    let src = "func @sum(i32, ...) -> i64 export {
+block0(tag: i32):
+  p = variadic_start
+  a = load.i32 p
+  b = load.i64 p+8
+  c = uext.i64 a
+  r = iadd c, b
+  return r
+}";
+    let m = parse_module(src).unwrap();
+    let text = forge_ir::print::module_to_string(&m);
+    assert_eq!(run(&text, "sum", &[Val::i32(42), Val::i32(7), Val::i64(11)]).unwrap(), vec![Val::i64(18)]);
+    assert!(verify_module(&parse_module(&src.replace("i32, ...", "i32")).unwrap()).is_err());
+}

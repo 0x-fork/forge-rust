@@ -81,6 +81,18 @@ object headers, atomics and C linkage against each SDK. It takes the release
 plugin and CLI from `FORGE_BIN_DIR` (default `target/release`). The check
 only compiles and links.
 
+To execute the ABI and generated-program tests, compare threaded Rust and C ABI
+output with LLVM, and run the full `forge-opt` unit suite with both backends:
+
+```sh
+tests/apple-arm64/run.sh aarch64-apple-ios-sim "$UDID"  # booted simulator
+tests/apple-arm64/run.sh aarch64-apple-ios-macabi       # runs directly on the Mac
+```
+
+The same runner takes the tvOS, visionOS and watchOS simulator triples and
+a matching booted simulator UDID. It reads the plugin from `FORGE_BIN_DIR`
+(default `target-plugin/release`).
+
 ### Cross-compile for Android Arm64
 
 Install the Android NDK on the build host and set `ANDROID_NDK_BIN` to the
@@ -97,7 +109,11 @@ Forge emits native [ELF thread-local storage](https://android.googlesource.com/p
 Cargo writes a `cdylib` crate's `.so` to
 `target/aarch64-linux-android/release/`. Package it as an `arm64-v8a`
 library in the Android app. To verify the backend and native TLS relocations
-against the NDK, run `tests/android-arm64/check.sh`.
+against the NDK, run `tests/android-arm64/check.sh`. With a connected
+ARM64 device or emulator running API 29 or later, run
+`tests/android-arm64/run.sh <adb-serial>` to execute the ABI and generated
+program suites and compare the individual `forge-opt` test outcomes
+with LLVM. It uses the already-connected device you select.
 
 ## `forge`: cargo, faster, with a shared build store
 
@@ -1276,14 +1292,49 @@ through Forge frames, and a panic unwinding out of them to `main` (exit
 status 101) in a build without `-Cpanic=abort`.
 
 `aarch64-pc-windows-msvc` writes COFF objects (COMDAT sections, `.pdata` /
-`.xdata`, TEB thread-locals, Windows variadic calls). No Windows machine
-was available: `scripts/windows/link-check.sh` links the output next to
-std with rust-lld against stubbed system libraries and the result is
-inspected with `llvm-readobj --unwind` / `llvm-objdump` (`syn` links that
-way too), but nothing has been run, so the target is refused unless `FORGE_EXPERIMENTAL_WINDOWS=1`.
-Known gaps there: `dllimport` data, the fast-fail code of `__fastfail`,
-epilogue unwind codes, objects needing more than 2^16 sections lose
-per-function garbage collection.
+`.xdata`, TEB thread-locals, Windows variadic calls). Eight standard-library programs, including mixed C variadic
+calls, collections and multithreaded 128-bit atomics, run with identical
+output to LLVM under ARM64 Wine 10 on ARM64 Linux. The same runner passed
+all 249 enabled `forge-opt` unit tests with both backends. The target remains
+opt-in with `FORGE_EXPERIMENTAL_WINDOWS=1`.
+
+Run `scripts/windows/run.sh` with the nightly target std installed and
+the target CRT and SDK libraries available to the linker. On Windows ARM64
+the script executes each PE directly. When cross-compiling, set
+`WINDOWS_LINKER` to the target linker or a wrapper that supplies its
+library paths, and `WINDOWS_RUNNER` to an ARM64 Wine executable or
+wrapper (defaults to `wine`). The script uses the release backend from
+`target-plugin`; override its path with `FORGE_BACKEND`.
+`scripts/windows/link-check.sh` separately checks the PE and unwind
+records using stub system libraries and needs no runtime.
+
+Forge follows the Microsoft ARM64 layout for homogeneous float structs in
+variadic calls. On the tested Rust nightly, LLVM uses a different layout
+for **named** float-struct parameters of a variadic callee. A Forge caller
+can pass incorrect values to such an LLVM-built Rust function. Expose a
+fixed-signature wrapper compiled with the callee's backend, taking scalars
+or a pointer. The runtime suite exercises both wrapper forms. Unnamed float
+structs passed by Forge through `...` can be read by MSVC's `va_arg` from
+a `va_list` forwarded by an LLVM-built Rust callee.
+
+To execute the IR ABI and generated-program suites, set
+`FORGE_EXPERIMENTAL_WINDOWS=1`, `FORGE_TEST_TRIPLE=aarch64-pc-windows-msvc`, `FORGE_TEST_CC` to a Clang
+command that links Windows ARM64 C programs, and `FORGE_TEST_RUNNER` to
+the PE runner when cross-compiling. Run
+`cargo +nightly test --release -p forge --test e2e_abi --test e2e_progen`.
+Each generated case starts in a fresh process. The Windows driver records
+breakpoint and illegal-instruction exceptions as traps for comparison
+with Forge’s interpreter.
+
+The run check also reads and updates exported native DLL data through a Rust
+foreign static. Known gaps include Rust-to-Rust dynamic data linkage
+and reduced function-level garbage
+collection in objects needing more than 2^16 sections. Generated framed
+functions describe returns and tail-call epilogues in `.xdata`. The runtime
+check uses `RtlVirtualUnwind` at a return to verify the caller’s registers.
+Out-of-line AArch64 assembly uses COFF sections with SEH annotations for
+the wrapper’s frame and saved registers. The execution test looks up an
+instruction inside the assembly block with `RtlLookupFunctionEntry`.
 
 ## Unwinding
 
@@ -1446,8 +1497,8 @@ objects in `.debug_*` sections.
   or inlined-function records.
 * Scalar f16/f128 and half SIMD arithmetic. On x86-64, half SIMD
   shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
-  C-variadic function definitions are not supported. LTO is Forge's own
+  Apple and Windows AArch64 support C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
-* The Apple mobile targets above have SDK link coverage. Runtime support
-  depends on the target OS and hardware. Windows Arm64 MSVC remains experimental.
+* Apple device binaries have SDK link coverage. Simulator and Mac Catalyst
+  binaries also have execution tests. Windows Arm64 MSVC remains experimental.

@@ -30,6 +30,12 @@ pub fn sig_to_string(sig: &Signature) -> String {
         }
         write_param(&mut s, p);
     }
+    if sig.variadic_from.map(usize::from) == Some(sig.params.len()) {
+        if !sig.params.is_empty() {
+            s.push_str(", ");
+        }
+        s.push_str("...");
+    }
     s.push(')');
     if !sig.returns.is_empty() {
         s.push_str(" -> ");
@@ -58,6 +64,10 @@ fn write_param(s: &mut String, p: &AbiParam) {
     match p.purpose {
         ArgPurpose::Normal => {}
         ArgPurpose::StructReturn => s.push_str(" sret"),
+        ArgPurpose::Aggregate { members, stride } => {
+            let _ = write!(s, " aggregate {members} {stride}");
+        }
+        ArgPurpose::ByVal { size, align } => { let _ = write!(s, " byval {size} {align}"); }
         ArgPurpose::ByRef => s.push_str(" byref"),
     }
 }
@@ -358,6 +368,7 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             write_flags(out, flags);
             write!(out, " {}, {}{}", r(value), r(addr), off(offset as i64))
         }
+        InstData::VariadicStart => write!(out, "variadic_start"),
         InstData::StackAddr { slot, offset } => write!(out, "stack_addr {}{}", slot, off(offset as i64)),
         InstData::SymbolAddr { sym, offset } => write!(out, "symbol_addr {}{}", sym_name(decls, sym), off(offset as i64)),
         InstData::TlsAddr { data } => write!(out, "tls_addr {}", sym_name(decls, Symbol::Data(data))),

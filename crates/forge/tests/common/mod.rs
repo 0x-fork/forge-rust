@@ -130,6 +130,30 @@ pub fn run_cpp(name: &str, ir: &str, src: &str) -> String {
 }
 
 pub fn run_lang(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &str) -> String {
+    build_driver(name, ir, c_src, opt, ext).run(&[])
+}
+
+/// A linked driver can run several independent cases without recompiling
+/// the same generated IR for each new process.
+pub struct Driver {
+    exe: PathBuf,
+    obj: PathBuf,
+    csrc: PathBuf,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        // Keep the executable and inputs available to reproduce a failure.
+        if std::thread::panicking() {
+            return;
+        }
+        for path in [&self.exe, &self.obj, &self.csrc] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub fn build_driver(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &str) -> Driver {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = tmpdir();
     let tag = format!("{name}-{}-{n}", std::process::id());
@@ -150,22 +174,36 @@ pub fn run_lang(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &s
     if !out.status.success() {
         panic!("link failed for {name}:\n{}\n{}", String::from_utf8_lossy(&out.stderr), disasm_any(&obj));
     }
-    let res = match std::env::var("FORGE_TEST_RUNNER") {
-        Ok(_) => env_command("FORGE_TEST_RUNNER", "env").arg(&exe).output(),
-        Err(_) => Command::new(&exe).output(),
+    Driver { exe, obj, csrc }
+}
+
+impl Driver {
+    pub fn run(&self, args: &[&str]) -> String {
+        let mut program = if std::env::var_os("FORGE_TEST_RUNNER").is_some() {
+            let mut runner = env_command("FORGE_TEST_RUNNER", "env");
+            runner.arg(&self.exe);
+            runner
+        } else {
+            Command::new(&self.exe)
+        };
+        let res = program.args(args).output().expect("running test program");
+        if !res.status.success() {
+            panic!(
+                "{}: program failed ({:?})\nstdout:\n{}\nstderr:\n{}\n{}",
+                self.exe.display(),
+                res.status,
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&res.stderr),
+                disasm_any(&self.obj)
+            );
+        }
+        let out = String::from_utf8(res.stdout).unwrap();
+        if test_triple().contains("-windows-") {
+            out.replace("\r\n", "\n")
+        } else {
+            out
+        }
     }
-    .expect("running test program");
-    if !res.status.success() {
-        panic!(
-            "{name}: program failed ({:?})\nstdout:\n{}\nstderr:\n{}\n{}",
-            res.status,
-            String::from_utf8_lossy(&res.stdout),
-            String::from_utf8_lossy(&res.stderr),
-            disasm_any(&obj)
-        );
-    }
-    let _ = std::fs::remove_file(&exe);
-    String::from_utf8(res.stdout).unwrap()
 }
 
 pub fn objdump() -> Option<PathBuf> {

@@ -96,6 +96,9 @@ pub struct EmitCtx {
     call_sites: Vec<(u32, u32, bool)>,
     /// (offset of the call, packed source location): line-table rows.
     lines: Vec<(u32, u32)>,
+    /// Windows ARM64 epilogue offsets. The extent includes the final branch.
+    win_epilogues: Vec<u32>,
+    win_epilogue_words: usize,
     /// `merge_jump_tails`: per code word, 1 = removed, 2 = kept as the
     /// copy others jump into, 3 = not comparable (fixup, relocation).
     word_state: Vec<u8>,
@@ -107,6 +110,7 @@ pub struct EmitCtx {
 struct Frame {
     /// Pairs are stored lower register first (see `LowerCtx::ms_frame`).
     ms: bool,
+    varargs_home: u32,
     needs_frame: bool,
     /// Callee-saved pairs in canonical order (first at fp-16).
     pairs: Vec<(PReg, PReg)>,
@@ -122,6 +126,7 @@ struct Emitter<'a> {
     infos: &'a [CallInfo],
     call_locs: &'a [u32],
     lines: &'a mut Vec<(u32, u32)>,
+    win_epilogues: &'a mut Vec<u32>,
     remat_def: &'a [u32],
     /// Copy tracking inside a block: `copies[r]` is the register whose value
     /// `r` currently duplicates (NO_COPY if unknown).
@@ -272,6 +277,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
         ec.pool_fix.clear();
         ec.call_sites.clear();
         ec.lines.clear();
+        ec.win_epilogues.clear();
+        ec.win_epilogue_words = 2 + frame.pairs.len() + usize::from(frame.locals > 0 || frame.realign > 0);
         ec.label_off.clear();
         ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
         let slot_off = std::mem::take(&mut ec.slot_off);
@@ -280,6 +287,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             infos: &lc.call_infos,
             call_locs: &lc.call_locs,
             lines: &mut ec.lines,
+            win_epilogues: &mut ec.win_epilogues,
             remat_def: &ec.remat_def,
             copies: [NO_COPY; 64],
             removed_moves: 0,
@@ -407,7 +415,18 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
             }
         }
         if ok {
-            let unwind = compact_unwind(&frame);
+            let frame_code = compact_unwind(&frame);
+            let unwind = if frame.ms && frame.needs_frame {
+                ec.win_epilogues.sort_unstable();
+                UnwindInfo::WindowsArm64 {
+                    frame: frame_code,
+                    varargs_home: frame.varargs_home != 0,
+                    reset_sp: frame.locals > 0 || frame.realign > 0,
+                    epilogues: ec.win_epilogues.as_slice().into(),
+                }
+            } else {
+                UnwindInfo::CompactUnwind(frame_code)
+            };
             let align = if ec.pool.is_empty() { 4 } else { 16 };
             let mut lsda = Vec::new();
             if !ec.call_sites.is_empty() {
@@ -510,6 +529,12 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             }
             for r in ec.relocs.iter() {
                 state[r.offset as usize / 4] = 3;
+            }
+            // An asynchronous stack walk can observe every instruction in
+            // a Windows epilogue. Keep its restore sequence contiguous.
+            for &start in &ec.win_epilogues {
+                let first = start as usize / 4;
+                state[first..first + ec.win_epilogue_words].fill(3);
             }
             for &(at, _) in ec.pool_fix.iter() {
                 state[at as usize / 4] = 3;
@@ -826,6 +851,9 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     for l in ec.lines.iter_mut() {
         l.0 = map(l.0);
     }
+    for pos in &mut ec.win_epilogues {
+        *pos = map(*pos);
+    }
     ec.code = out;
     4 * chained
 }
@@ -1088,6 +1116,9 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
         }
         for l in ec.lines.iter_mut() {
             l.0 = shift(l.0);
+        }
+        for pos in &mut ec.win_epilogues {
+            *pos = shift(*pos);
         }
         let mut to = 0;
         for (i, &word_state) in state.iter().enumerate() {
@@ -1403,12 +1434,12 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let locals = align_up(off, 16);
     let realign = if max_align > 16 && !f.slots.is_empty() { max_align } else { 0 };
     let needs_frame = lc.has_calls || locals > 0 || cs_size > 0 || lc.uses_incoming_stack;
-    Frame { ms: lc.ms_frame, needs_frame, pairs, cs_size, locals, realign, spill_base }
+    Frame { ms: lc.ms_frame, varargs_home: if lc.varargs_home { 64 } else { 0 }, needs_frame, pairs, cs_size, locals, realign, spill_base }
 }
 
-fn compact_unwind(fr: &Frame) -> UnwindInfo {
+fn compact_unwind(fr: &Frame) -> u32 {
     if !fr.needs_frame {
-        return UnwindInfo::CompactUnwind(0x0200_0000);
+        return 0x0200_0000;
     }
     let mut enc = 0x0400_0000;
     for &(a, _) in &fr.pairs {
@@ -1425,7 +1456,7 @@ fn compact_unwind(fr: &Frame) -> UnwindInfo {
             _ => 0,
         };
     }
-    UnwindInfo::CompactUnwind(enc)
+    enc
 }
 
 /// Blocks consisting of a lone jump with no allocator moves are skipped;
@@ -2173,12 +2204,12 @@ impl Emitter<'_> {
         let cs = fr.cs_size;
         let n = fr.pairs.len();
         if n == 0 {
-            self.put(enc_ldp_stp(false, false, 3, 29, 30, 31, -16));
+            self.put(enc_ldp_stp(false, false, 3, 29, 30, 31, -((16 + fr.varargs_home) as i32)));
         } else {
             let order = |(a, b): (PReg, PReg)| if fr.ms { (a, b) } else { (b, a) };
             let (a, _) = fr.pairs[n - 1];
             let (lo, hi) = order(fr.pairs[n - 1]);
-            self.put(enc_ldp_stp(false, is_fpr(a), 3, hw(lo), hw(hi), 31, -((16 + cs) as i32)));
+            self.put(enc_ldp_stp(false, is_fpr(a), 3, hw(lo), hw(hi), 31, -((16 + cs + fr.varargs_home) as i32)));
             for (k, &pair) in fr.pairs[..n - 1].iter().enumerate() {
                 let (a, _) = pair;
                 let (lo, hi) = order(pair);
@@ -2188,6 +2219,13 @@ impl Emitter<'_> {
         }
         // add x29, sp, #cs
         self.put(enc_alu_imm12(AluOp::Add, Size::X, 29, 31, cs as u16, false));
+        // The save area is immediately below the caller's stack arguments.
+        // x0-x7 are volatile, so these stores need no unwind operations.
+        if fr.varargs_home != 0 {
+            for reg in (0..8).step_by(2) {
+                self.put(enc_ldp_stp(false, false, 2, reg, reg + 1, 29, (16 + 8 * reg) as i32));
+            }
+        }
         let l = fr.locals;
         if l > 0 {
             // `sub sp, sp, #imm12` only reaches 4095: exactly 4096 takes the
@@ -2237,6 +2275,9 @@ impl Emitter<'_> {
         if !fr.needs_frame {
             return;
         }
+        if fr.ms {
+            self.win_epilogues.push(self.pos());
+        }
         let cs = fr.cs_size;
         if fr.locals > 0 || fr.realign > 0 {
             // sub sp, x29, #cs
@@ -2244,7 +2285,7 @@ impl Emitter<'_> {
         }
         let n = fr.pairs.len();
         if n == 0 {
-            self.put(enc_ldp_stp(true, false, 1, 29, 30, 31, 16));
+            self.put(enc_ldp_stp(true, false, 1, 29, 30, 31, (16 + fr.varargs_home) as i32));
         } else {
             self.put(enc_ldp_stp(true, false, 2, 29, 30, 31, cs as i32));
             let order = |(a, b): (PReg, PReg)| if fr.ms { (a, b) } else { (b, a) };
@@ -2255,7 +2296,7 @@ impl Emitter<'_> {
             }
             let (a, _) = fr.pairs[n - 1];
             let (lo, hi) = order(fr.pairs[n - 1]);
-            self.put(enc_ldp_stp(true, is_fpr(a), 1, hw(lo), hw(hi), 31, (16 + cs) as i32));
+            self.put(enc_ldp_stp(true, is_fpr(a), 1, hw(lo), hw(hi), 31, (16 + cs + fr.varargs_home) as i32));
         }
     }
 
@@ -2654,7 +2695,7 @@ impl Emitter<'_> {
                 self.access(base_word, log2, rt, 31, o)
             }
             AMode::OutArg { off } => self.access(base_word, log2, rt, 31, off),
-            AMode::InArg { off } => self.access(base_word, log2, rt, 29, 16 + off),
+            AMode::InArg { off } => self.access(base_word, log2, rt, 29, 16 + i64::from(self.frame.varargs_home) + off),
             AMode::RegReg { rn, rm, scaled } => {
                 self.put(enc_ldst_reg(base_word, rt, hw(rn.to_preg()), hw(rm.to_preg()), 3, scaled && log2 > 0));
                 Ok(())
@@ -2675,7 +2716,7 @@ impl Emitter<'_> {
             AMode::RegOff { rn, off } => (hw(rn.to_preg()), off),
             AMode::Slot { slot, off } => (31, self.slot_off[slot as usize] as i64 + off),
             AMode::OutArg { off } => (31, off),
-            AMode::InArg { off } => (29, 16 + off),
+            AMode::InArg { off } => (29, 16 + i64::from(self.frame.varargs_home) + off),
             _ => return err("internal: register-offset load/store pair"),
         };
         let size = 1i64 << log2;

@@ -827,14 +827,23 @@ mod tests {
         fs::set_permissions(&second, expected_mode.clone()).unwrap();
         let time = fs::metadata(&second).unwrap().modified().unwrap();
         if store.ingest_file(&first, &sha).unwrap() == Method::Clone {
-            assert_eq!(store.ingest_file(&second, &sha).unwrap(), Method::Clone);
+            // macOS may attach provenance metadata even to a newly created
+            // file. Ingesting the first file can clone it into the store,
+            // but replacing an existing output must preserve such metadata.
+            let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&second).unwrap());
+            let plain = can_replace_clone(&second) && can_replace_clone(&store.blob_path(&sha));
+            let method = store.ingest_file(&second, &sha).unwrap();
+            assert_eq!(method, if plain { Method::Clone } else { Method::Copy });
             let metadata = fs::metadata(&second).unwrap();
             assert_eq!(metadata.permissions().mode() & 0o777, expected_mode.mode());
             assert_eq!(metadata.modified().unwrap(), time);
-            if let Some(bytes) = private_size(&second) {
+            if plain && let Some(bytes) = private_size(&second) {
                 assert_eq!(bytes, 0);
             }
-            // These are clones, so a caller may write to its own file.
+            if !plain {
+                assert_eq!(std::os::unix::fs::MetadataExt::ino(&metadata), inode);
+            }
+            // In either case, a caller may write to its own file.
             fs::write(&second, b"edited").unwrap();
             assert_eq!(fs::read(&first).unwrap(), bytes);
 

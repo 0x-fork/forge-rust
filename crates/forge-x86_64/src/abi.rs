@@ -29,6 +29,8 @@ pub enum ArgLoc {
     RegPair(PReg, PReg),
     /// 16-byte slot (i128 on the stack).
     StackPair(u32),
+    /// The by-value object itself at this offset, with its unpadded size.
+    StackValue { off: u32, size: u32 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -37,6 +39,7 @@ pub struct AbiInfo {
     pub rets: SmallVec<[ArgLoc; 2]>,
     /// Bytes of stack arguments (rounded up to 16).
     pub stack_size: u32,
+    pub stack_align: u32,
     /// Number of xmm registers used by arguments (`al` for variadic calls).
     pub num_xmm: u8,
 }
@@ -54,7 +57,19 @@ pub fn classify(sig: &Signature, extra_tys: &[Type]) -> Result<AbiInfo, CodegenE
     let mut info = AbiInfo::default();
     let (mut ni, mut nf, mut off) = (0usize, 0u8, 0u32);
     let tys = sig.params.iter().map(|p| p.ty).chain(extra_tys.iter().copied());
-    for ty in tys {
+    for (i, ty) in tys.enumerate() {
+        if let Some(forge_ir::ArgPurpose::ByVal { size, align }) = sig.params.get(i).map(|p| p.purpose) {
+            if ty != Type::PTR || !align.is_power_of_two() || size == 0 {
+                return Err(CodegenError::Abi("invalid byval parameter".into()));
+            }
+            let align = align.max(8);
+            off = off.checked_next_multiple_of(align).ok_or_else(|| CodegenError::Abi("byval offset too large".into()))?;
+            info.args.push(ArgLoc::StackValue { off, size });
+            off = off.checked_add(size).and_then(|n| n.checked_next_multiple_of(8))
+                .filter(|&n| n <= i32::MAX as u32 - 16).ok_or_else(|| CodegenError::Abi("byval arguments too large".into()))?;
+            info.stack_align = info.stack_align.max(align);
+            continue;
+        }
         if ty == Type::I128 {
             if ni + 2 <= INT_ARGS.len() {
                 info.args.push(ArgLoc::RegPair(INT_ARGS[ni], INT_ARGS[ni + 1]));

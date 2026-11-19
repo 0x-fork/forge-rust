@@ -65,6 +65,8 @@ pub(crate) struct ForgeModule {
     crate_private: Vec<String>,
     /// Assembly text (`ModuleCx::asm`).
     asm: Vec<(String, String)>,
+    /// Partial linker when rustc will publish the CGU as a standalone object.
+    assembly_linker: Option<PathBuf>,
     /// Symbols the assembly names (`ModuleCx::asm_syms`).
     asm_syms: Vec<String>,
     /// The whole-program mode's role (see `crate::lto`).
@@ -86,6 +88,7 @@ impl ForgeModule {
             crate_private: Vec::new(),
             asm: Vec::new(),
             asm_syms: Vec::new(),
+            assembly_linker: None,
             lto: crate::lto::Role::None,
             lto_private: Vec::new(),
             whole_crate: false,
@@ -338,6 +341,18 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let mut m = ForgeModule::new(mcx.module, compile_options(tcx));
     m.asm = std::mem::take(&mut mcx.asm);
     m.asm_syms = std::mem::take(&mut mcx.asm_syms);
+    if !m.asm.is_empty() && tcx.sess.opts.output_types.contains_key(&OutputType::Object) {
+        use rustc_target::spec::BinaryFormat;
+        m.assembly_linker = match tcx.sess.target.binary_format {
+            BinaryFormat::Elf => {
+                let name = format!("rust-lld{}", std::env::consts::EXE_SUFFIX);
+                Some(tcx.sess.get_tools_search_paths(false).iter().map(|p| p.join(&name))
+                    .find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name)))
+            }
+            BinaryFormat::MachO => Some(std::env::var_os("CC").unwrap_or_else(|| "cc".into()).into()),
+            _ => None,
+        };
+    }
     m.crate_private = private;
     m.lto = lto;
     m.lto_private = lto_private;
@@ -547,8 +562,43 @@ fn assemble_text(
     Ok(Some(object))
 }
 
+/// rustc publishes the regular object for --emit=obj. Put the assembly in
+/// that object before it is copied to its final name. The whole-program
+/// cache holds just the ordinary object, for both link and object builds.
+fn finish_assembly(
+    output: &rustc_session::config::OutputFilenames,
+    name: &str,
+    object: &std::path::Path,
+    assembly: Option<PathBuf>,
+    linker: Option<&std::path::Path>,
+    triple: &str,
+    save_temps: bool,
+) -> Result<Option<PathBuf>, String> {
+    let (Some(asm), Some(linker)) = (&assembly, linker) else { return Ok(assembly) };
+    let joined = output.temp_path_ext_for_cgu("joined.o", name);
+    let mut cmd = std::process::Command::new(linker);
+    if triple.contains("-apple-") {
+        // A private external may be referenced by a different CGU or by
+        // the eventual C linker. ld -r localizes it unless asked to keep it.
+        cmd.args(["-target", triple, "-nostdlib", "-Wl,-r,-keep_private_externs"]);
+    } else {
+        cmd.args(["-flavor", "gnu", "-r"]);
+    }
+    let out = cmd.arg("-o").arg(&joined).arg(object).arg(asm).output()
+        .map_err(|e| format!("cannot run {} to combine the objects for {name}: {e}", linker.display()))?;
+    if !out.status.success() {
+        return Err(format!("cannot combine the objects for {name}: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    std::fs::rename(&joined, object).map_err(|e| format!("cannot publish the combined object for {name}: {e}"))?;
+    if !save_temps {
+        let _ = std::fs::remove_file(asm);
+    }
+    Ok(None)
+}
+
 fn emit_module(
     output_filenames: &rustc_session::config::OutputFilenames,
+    save_temps: bool,
     prof: &SelfProfilerRef,
     module: ForgeModule,
     kind: ModuleKind,
@@ -563,6 +613,7 @@ fn emit_module(
             let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             crate::lto::cache_note(object, hint);
             let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
+            let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
             if crate::env_flag("FORGE_TIME") {
                 eprintln!("[forge] cgu {name}: whole program from the store, {len} bytes");
             }
@@ -616,6 +667,7 @@ fn emit_module(
     if let (Some((object, hint)), true) = (&cache, is_whole_program) {
         crate::lto::cache_put(object, hint, &tmp_file);
     }
+    let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
     if crate::env_flag("FORGE_TIME") {
         eprintln!("[forge] cgu {name}: {n_funcs} fns, {} bytes, backend {:?}", bytes.len(), t0.elapsed());
     }
@@ -709,12 +761,14 @@ impl WriteBackendMethods for ForgeDriver {
         let mut asm_syms: Vec<String> = Vec::new();
         let mut lto = crate::lto::Role::None;
         let mut lto_private: Vec<String> = Vec::new();
+        let mut assembly_linker = None;
         for input in modules {
             let ThinLtoInput::Red { name, buffer: SerializedModule::Local(buf) } = input else {
                 dcx.fatal("rustc_codegen_forge: cached LTO modules are not supported");
             };
             let m = buf.0.into_inner().unwrap().expect("module taken twice");
             opts.get_or_insert(m.opts);
+            assembly_linker = assembly_linker.or(m.assembly_linker);
             dump_ir |= m.dump_ir;
             private.extend(m.crate_private);
             asm_syms.extend(m.asm_syms);
@@ -762,6 +816,7 @@ impl WriteBackendMethods for ForgeDriver {
         fm.dump_ir = dump_ir;
         fm.asm = asm;
         fm.asm_syms = asm_syms;
+        fm.assembly_linker = assembly_linker;
         fm.lto = lto;
         fm.lto_private = lto_private;
         fm.whole_crate = true;
@@ -790,7 +845,7 @@ impl WriteBackendMethods for ForgeDriver {
         let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
         let SerializedModule::Local(buf) = &thin.shared.modules[thin.idx] else { unreachable!() };
         let module = buf.0.lock().unwrap().take().expect("module taken twice");
-        emit_module(&cgcx.output_filenames, prof, module, ModuleKind::Regular, thin.name().to_owned())
+        emit_module(&cgcx.output_filenames, cgcx.save_temps, prof, module, ModuleKind::Regular, thin.name().to_owned())
             .unwrap_or_else(|err| dcx.handle().fatal(err))
     }
 
@@ -802,7 +857,7 @@ impl WriteBackendMethods for ForgeDriver {
         _config: &ModuleConfig,
     ) -> CompiledModule {
         let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
-        emit_module(&cgcx.output_filenames, prof, module.module_llvm, module.kind, module.name)
+        emit_module(&cgcx.output_filenames, cgcx.save_temps, prof, module.module_llvm, module.kind, module.name)
             .unwrap_or_else(|err| dcx.handle().fatal(err))
     }
 

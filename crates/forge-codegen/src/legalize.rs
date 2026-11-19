@@ -727,6 +727,7 @@ impl Legalizer<'_> {
         match d {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
+            | InstData::VariadicStart
             | InstData::StackAddr { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }

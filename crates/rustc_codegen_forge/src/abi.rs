@@ -24,7 +24,10 @@ fn reg_to_types(reg: Reg) -> SmallVec<[Type; 2]> {
         (RegKind::Integer, 5..=8) => smallvec![Type::I64],
         (RegKind::Integer, 9..=16) => smallvec![Type::I128],
         (RegKind::Float, 4) => smallvec![Type::F32],
-        (RegKind::Float, 8) => smallvec![Type::F64],
+        // Short vector members use the same FP-register carriers as a
+        // standalone SIMD argument. No floating-point conversion takes place.
+        (RegKind::Float, 8) | (RegKind::Vector { .. }, 8) => smallvec![Type::F64],
+        (RegKind::Vector { .. }, 16) => smallvec![Type::V128],
         _ => panic!("rustc_codegen_forge: unsupported ABI register {reg:?}"),
     }
 }
@@ -90,7 +93,12 @@ pub(crate) fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx
         }
         PassMode::Indirect { attrs, mode, .. } => {
             if mode == IndirectMode::OnStack {
-                tcx.dcx().fatal("rustc_codegen_forge: byval (on-stack) arguments are not supported");
+                if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || tcx.sess.target.is_like_windows {
+                    tcx.dcx().fatal("rustc_codegen_forge: byval arguments require a SysV x86-64 target");
+                }
+                let size = u32::try_from(arg.layout.size.bytes()).unwrap_or_else(|_| tcx.dcx().fatal("byval argument too large"));
+                let align = attrs.pointee_align.unwrap_or(arg.layout.align).bytes() as u32;
+                return smallvec![AbiParam { ty: Type::PTR, ext: ArgExt::None, purpose: forge_ir::ArgPurpose::ByVal { size, align } }];
             }
             // rustc: the callee "can capture the address of the argument,
             // but not the provenance".
@@ -113,6 +121,32 @@ fn ret_abi_params<'tcx>(tcx: TyCtxt<'tcx>, ret: &ArgAbi<'tcx, Ty<'tcx>>) -> (Opt
     }
 }
 
+/// Windows variadic functions have no HFA/HVA argument class. A named
+/// or unnamed aggregate occupies whole integer words, or is passed by
+/// pointer above 16 bytes.
+fn call_arg_abi<'a, 'tcx>(
+    tcx: TyCtxt<'tcx>,
+    c_variadic: bool,
+    arg: &'a ArgAbi<'tcx, Ty<'tcx>>,
+) -> std::borrow::Cow<'a, ArgAbi<'tcx, Ty<'tcx>>> {
+    use rustc_target::callconv::Uniform;
+    if !c_variadic || !tcx.sess.target.is_like_windows || tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
+        return std::borrow::Cow::Borrowed(arg);
+    }
+    let PassMode::Cast { ref cast, .. } = arg.mode else { return std::borrow::Cow::Borrowed(arg) };
+    if !cast.rest.is_consecutive {
+        return std::borrow::Cow::Borrowed(arg);
+    }
+    let mut adjusted = ArgAbi::new(arg.layout, |_, _| ArgAttributes::new());
+    if arg.layout.size.bytes() > 16 {
+        adjusted.make_indirect();
+    } else {
+        let unit = if arg.layout.align.bytes() >= 16 { Reg::i128() } else { Reg::i64() };
+        adjusted.cast_to(Uniform::new(unit, arg.layout.size));
+    }
+    std::borrow::Cow::Owned(adjusted)
+}
+
 pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Signature {
     match fn_abi.conv {
         CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C | CanonAbi::Custom => {}
@@ -126,12 +160,31 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
     }
     let (ret_ptr, returns) = ret_abi_params(tcx, &fn_abi.ret);
     let mut params: Vec<AbiParam> = ret_ptr.into_iter().collect();
-    let mut variadic_from = None;
-    for (i, arg) in fn_abi.args.iter().enumerate() {
-        if fn_abi.c_variadic && i == fn_abi.fixed_count as usize {
-            variadic_from = Some(params.len() as u16);
+    let groups = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        && !(tcx.sess.target.is_like_windows && fn_abi.c_variadic);
+    let mut args = fn_abi.args.iter().map(|arg| {
+        let arg = call_arg_abi(tcx, fn_abi.c_variadic, arg);
+        let mut parts = arg_abi_params(tcx, &arg);
+        if groups
+            && let PassMode::Cast { ref cast, pad_i32_count: 0 } = arg.mode
+            && cast.prefix.is_empty()
+            && !parts.is_empty()
+        {
+            let stride = cast.rest.unit.size.bytes() as u8;
+            if parts.len() > 1 || parts[0].ty.bytes() < u32::from(stride) {
+                parts[0].purpose = forge_ir::ArgPurpose::Aggregate { members: parts.len() as u8, stride };
+            }
         }
-        params.extend(arg_abi_params(tcx, arg));
+        parts
+    });
+    for fixed in args.by_ref().take(fn_abi.fixed_count as usize) {
+        params.extend(fixed);
+    }
+    // The calling convention still applies to named arguments when the
+    // caller supplies no optional arguments (notably floats on WinARM64).
+    let variadic_from = fn_abi.c_variadic.then_some(params.len() as u16);
+    for rest in args {
+        params.extend(rest);
     }
     Signature { params, returns, call_conv: Default::default(), variadic_from }
 }
@@ -171,6 +224,10 @@ fn cvalue_for_param<'tcx>(
     })
 }
 
+pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
+    (tcx.sess.target.is_like_darwin || tcx.sess.target.is_like_windows) && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+}
+
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, not_ssa: &IndexVec<Local, bool>) {
     let block_params: Vec<Value> = fx.bcx.func.block_params(start_block).to_vec();
     let mut params = block_params.into_iter();
@@ -182,7 +239,7 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     };
     assert_eq!(fx.local_map.push(ret_place), RETURN_PLACE);
 
-    if fx.fn_abi.c_variadic {
+    if fx.fn_abi.c_variadic && !has_pointer_varargs(fx.tcx) {
         fx.tcx.dcx().span_fatal(fx.mir.span, "defining C-variadic functions is not supported by rustc_codegen_forge");
     }
 
@@ -196,7 +253,13 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     let mut func_params = Vec::new();
     for local in fx.mir.args_iter() {
         let arg_ty = fx.monomorphize(fx.mir.local_decls[local].ty);
-        if Some(local) == fx.mir.spread_arg {
+        if fn_abi.c_variadic && local.index() == fn_abi.args.len() + 1 {
+            let layout = fx.layout_of(arg_ty);
+            let slot = fx.create_stack_slot(layout.size.bytes() as u32, layout.align.bytes() as u32);
+            let first = fx.bcx.variadic_start();
+            slot.store(fx, first, MemFlags::default());
+            func_params.push((local, ArgKind::Normal(Some(CValue::by_ref(slot, layout))), arg_ty));
+        } else if Some(local) == fx.mir.spread_arg {
             let ty::Tuple(tys) = arg_ty.kind() else { bug(format_args!("spread arg isn't a tuple")) };
             let mut vals = Vec::new();
             for _ in tys.iter() {
@@ -206,7 +269,8 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
             func_params.push((local, ArgKind::Spread(vals), arg_ty));
         } else {
             let arg_abi = arg_abis.next().unwrap();
-            let v = cvalue_for_param(fx, arg_abi, &mut params);
+            let arg_abi = call_arg_abi(fx.tcx, fn_abi.c_variadic, arg_abi);
+            let v = cvalue_for_param(fx, &arg_abi, &mut params);
             func_params.push((local, ArgKind::Normal(v), arg_ty));
         }
     }
@@ -324,6 +388,11 @@ fn adjust_arg_for_abi<'tcx>(
             let mut v: SmallVec<[Value; 2]> = (0..pad_i32_count).map(|_| fx.bcx.iconst(Type::I32, 0)).collect();
             v.extend(to_casted_value(fx, arg, cast));
             v
+        }
+        PassMode::Indirect { mode: IndirectMode::OnStack, .. } => {
+            // The native caller copies these bytes to its outgoing frame.
+            let (ptr, _) = arg.force_stack(fx);
+            smallvec![ptr.get_addr(fx)]
         }
         PassMode::Indirect { .. } | PassMode::IndirectUnsized { .. } => {
             if is_owned {
@@ -546,7 +615,8 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
         vals.extend(first_arg_override);
         let skip = usize::from(first_arg_override.is_some());
         for (i, a) in call_args.into_iter().enumerate().skip(skip) {
-            vals.extend(adjust_arg_for_abi(fx, a.value, &fn_abi.args[i], a.is_owned));
+            let arg_abi = call_arg_abi(fx.tcx, fn_abi.c_variadic, &fn_abi.args[i]);
+            vals.extend(adjust_arg_for_abi(fx, a.value, &arg_abi, a.is_owned));
         }
         if fn_abi.c_variadic && fn_abi.conv != CanonAbi::C {
             fx.tcx.dcx().span_fatal(source_info.span, "variadic call for non-C ABI");

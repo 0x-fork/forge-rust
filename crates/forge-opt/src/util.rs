@@ -465,6 +465,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
     match &mut insts[inst.index()] {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
+        | InstData::VariadicStart
         | InstData::StackAddr { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }

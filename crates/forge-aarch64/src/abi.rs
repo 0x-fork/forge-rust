@@ -68,7 +68,52 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
     let (mut ngrn, mut nsrn, mut off) = (0u8, 0u8, 0u32);
     let nfixed = sig.variadic_from.map_or(sig.params.len(), |v| v as usize);
     let tys = sig.params.iter().map(|p| (p.ty, p.purpose)).chain(extra_tys.iter().map(|&t| (t, ArgPurpose::Normal)));
-    for (i, (ty, purpose)) in tys.enumerate() {
+    let mut args = tys.enumerate();
+    while let Some((i, (ty, purpose))) = args.next() {
+        if matches!(purpose, ArgPurpose::ByVal { .. }) {
+            return Err(CodegenError::Abi("stack by-value parameters require SysV x86-64".into()));
+        }
+        if let ArgPurpose::Aggregate { members, stride } = purpose {
+            let n = usize::from(members);
+            let stride = u32::from(stride);
+            let Some(group) = sig.params.get(i..i + n) else {
+                return Err(CodegenError::Abi("incomplete AArch64 composite argument".into()));
+            };
+            if !(1..=4).contains(&n) || !matches!(stride, 4 | 8 | 16)
+                || group.iter().any(|p| p.ty.bytes() > stride || p.ty == Type::I128 || p.ty.uses_fp_regs() != ty.uses_fp_regs())
+            {
+                return Err(CodegenError::Abi("invalid AArch64 composite argument".into()));
+            }
+            // AAPCS64 stages B and C allocate the entire composite before
+            // considering the next argument. Its members remain adjacent
+            // in memory, even where a standalone scalar takes an 8-byte slot.
+            let stack_vararg = darwin && i >= nfixed;
+            let fp = ty.uses_fp_regs() && !no_fp_regs;
+            let reg = if fp { &mut nsrn } else { &mut ngrn };
+            if !stack_vararg && *reg + members <= 8 {
+                for _ in group {
+                    info.args.push(ArgLoc::Reg(if fp { v(*reg) } else { x(*reg) }));
+                    *reg += 1;
+                }
+            } else {
+                if !stack_vararg {
+                    *reg = 8;
+                }
+                let slot_align = if darwin && !stack_vararg { stride } else { stride.max(8) };
+                off = align_up(off, slot_align);
+                for _ in group {
+                    info.args.push(ArgLoc::Stack(off));
+                    off += stride;
+                }
+                if !darwin || stack_vararg {
+                    off = align_up(off, 8);
+                }
+            }
+            if n > 1 {
+                args.nth(n - 2);
+            }
+            continue;
+        }
         if i >= nfixed && sig.variadic_from.is_some() && ty == Type::V128 {
             return Err(CodegenError::Unsupported("variadic v128 argument".into()));
         }

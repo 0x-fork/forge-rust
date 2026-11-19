@@ -79,6 +79,7 @@ pub struct LowerCtx {
     pub vreg_class: Vec<RegClass>,
     pub num_mblock_ids: u32,
     pub outgoing_size: u32,
+    pub outgoing_align: u32,
     pub has_calls: bool,
     pub has_stack_addr: bool,
     /// Call to lower as a tail call (its block's `return` was skipped).
@@ -251,11 +252,13 @@ impl<'a> Lower<'a> {
         c.vreg_class.clear();
         c.extra_slots.clear();
         c.outgoing_size = 0;
+        c.outgoing_align = 16;
         c.has_calls = false;
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
-        c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }));
+        c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }))
+            || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }));
         c.aux.clear();
         c.aux_insts.clear();
 
@@ -853,6 +856,9 @@ impl<'a> Lower<'a> {
                 let rd = if used { self.vreg(p) } else { sret.unwrap() };
                 match l {
                     ArgLoc::Reg(preg) => self.emit(copy_inst(ty, rd, Reg::preg(preg))),
+                    ArgLoc::StackValue { off, .. } => {
+                        self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: off as i32 } });
+                    }
                     ArgLoc::Stack(off) => {
                         self.emit(MInst::Load { op: load_op(ty), rd, mem: AMode::InArg { off: off as i32 } });
                     }

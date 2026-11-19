@@ -278,15 +278,35 @@ block0:
     let c = r#"
 #include <stdio.h>
 #include <stdint.h>
+#ifdef _WIN32
+#include <stdlib.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "legacy_stdio_definitions.lib")
+#endif
+char **test_environment;
+#endif
 int64_t fmt_it(int64_t, int64_t);
 int64_t env_nonnull(void);
 int main(void) {
+#ifdef _WIN32
+  test_environment = _environ;
+#endif
   int64_t n = fmt_it(-42, 0);
   fflush(stdout);
   printf("%lld %lld\n", n, env_nonnull());
   return 0;
 }
 "#;
+    // The UCRT exposes the environment through an accessor. Use a C
+    // global initialized from that runtime to exercise the same cross-object
+    // data reference as the POSIX environ symbol.
+    let windows_ir;
+    let ir = if common::test_triple().contains("-windows-") {
+        windows_ir = ir.replace("@environ", "@test_environment");
+        &windows_ir
+    } else {
+        ir
+    };
     let out = common::run("vararg", ir, c);
     assert_eq!(out, "-42|3.142|-17|hello from forge\n30 1\n");
 }

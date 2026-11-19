@@ -202,7 +202,10 @@ pub(crate) fn write(
         let mut group = vec![func_sec[k]];
         let record = match cf.unwind {
             UnwindInfo::CompactUnwind(enc) if opts.unwind_info => {
-                xdata(enc, cf.code.len()).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
+                xdata(enc, cf.code.len(), false, false, &[]).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
+            }
+            UnwindInfo::WindowsArm64 { frame, varargs_home, reset_sp, ref epilogues } if opts.unwind_info => {
+                xdata(frame, cf.code.len(), varargs_home, reset_sp, epilogues).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
             }
             _ => None,
         };
@@ -328,17 +331,18 @@ const PAIRS: [(u32, bool, u8); 9] = [
 /// which needs no record). With `ms_frame` the backend's prologue is
 ///
 /// ```text
-///   stp  a_n, b_n, [sp, #-(16 + cs)]!     // or stp x29, x30, [sp, #-16]!
+///   stp  a_n, b_n, [sp, #-(16 + cs + home)]!  // fp/lr if there are no pairs
 ///   stp  a_k, b_k, [sp, #cs - 16(k+1)]    // remaining pairs, k = 0..n-1
 ///   stp  x29, x30, [sp, #cs]
 ///   add  x29, sp, #cs                     // mov x29, sp when cs = 0
 /// ```
 ///
+/// The optional 64-byte home area holds the incoming variadic registers.
+/// Its size only changes the first pre-indexed save. There is
 /// one unwind code per instruction. What follows (`sub sp`, stack probes,
-/// realignment) needs no code: unwinding restores `sp` from `x29`. No
-/// epilogue is described: unwinding from inside one (asynchronous only)
-/// is not supported.
-fn xdata(enc: u32, code_len: usize) -> Result<Option<Vec<u8>>, String> {
+/// realignment) needs no code: unwinding restores `sp` from `x29`.
+/// Epilogues use one code per restore instruction, in machine-code order.
+fn xdata(enc: u32, code_len: usize, varargs_home: bool, reset_sp: bool, epilogues: &[u32]) -> Result<Option<Vec<u8>>, String> {
     match enc & 0x0f00_0000 {
         0x0200_0000 if enc & 0x00ff_f000 == 0 => return Ok(None),
         0x0400_0000 => {}
@@ -351,6 +355,7 @@ fn xdata(enc: u32, code_len: usize) -> Result<Option<Vec<u8>>, String> {
     let pairs: Vec<(bool, u8)> = PAIRS.iter().filter(|(bit, ..)| enc & bit != 0).map(|&(_, fp, x)| (fp, x)).collect();
     let n = pairs.len() as u32;
     let cs = 16 * n;
+    let allocation = 16 + cs + if varargs_home { 64 } else { 0 };
     // Codes in prologue order, reversed at the end.
     let mut prologue: Vec<Vec<u8>> = Vec::new();
     let pair = |(fp, x): (bool, u8), pre: bool, z: u32| -> Vec<u8> {
@@ -365,24 +370,54 @@ fn xdata(enc: u32, code_len: usize) -> Result<Option<Vec<u8>>, String> {
         vec![op | (x >> 2), ((x & 3) << 6) | z as u8]
     };
     if n == 0 {
-        prologue.push(vec![0x81]); // save_fplr_x: [sp, #-16]!
+        prologue.push(vec![0x80 | (allocation / 8 - 1) as u8]); // save_fplr_x
     } else {
-        prologue.push(pair(pairs[n as usize - 1], true, (16 + cs) / 8 - 1));
+        prologue.push(pair(pairs[n as usize - 1], true, allocation / 8 - 1));
         for k in 0..n - 1 {
             prologue.push(pair(pairs[k as usize], false, (cs - 16 * (k + 1)) / 8));
         }
         prologue.push(vec![0x40 | (cs / 8) as u8]); // save_fplr: [sp, #cs]
     }
     prologue.push(if cs == 0 { vec![0xE1] } else { vec![0xE2, (cs / 8) as u8] }); // set_fp / add_fp
-    let mut codes: Vec<u8> = prologue.into_iter().rev().flatten().collect();
-    codes.push(0xE4); // end
+    let mut codes: Vec<u8> = prologue.iter().rev().flatten().copied().collect();
+    codes.push(0xE4); // end (ret or tail branch)
+    let mut ep_index = 0;
+    if !epilogues.is_empty() {
+        // restore_frame loads fp/lr first, then the regular pairs in
+        // their storage order, then the pair that advances sp.
+        let mut ep = Vec::new();
+        if reset_sp {
+            ep.extend_from_slice(prologue.last().unwrap());
+        }
+        if n > 0 {
+            ep.extend_from_slice(&prologue[n as usize]); // fp/lr
+            for code in &prologue[1..n as usize] {
+                ep.extend_from_slice(code);
+            }
+        }
+        ep.extend_from_slice(&prologue[0]); // post-indexed pair
+        ep.push(0xE4);
+        ep_index = codes.windows(ep.len()).position(|s| s == ep).unwrap_or_else(|| {
+            let at = codes.len();
+            codes.extend_from_slice(&ep);
+            at
+        }) as u32;
+    }
     while codes.len() % 4 != 0 {
         codes.push(0xE3); // nop
     }
-    // Header: function length (in instructions), version 0, no exception
-    // data, no epilogue scopes, the number of code words.
-    let header = words as u32 | ((codes.len() as u32 / 4) << 27);
-    let mut out = header.to_le_bytes().to_vec();
+    let count = u16::try_from(epilogues.len()).map_err(|_| "too many epilogues for one unwind record")? as u32;
+    let code_words = codes.len() as u32 / 4;
+    let mut out = Vec::new();
+    if count <= 31 && code_words <= 31 {
+        out.extend_from_slice(&(words as u32 | count << 22 | code_words << 27).to_le_bytes());
+    } else {
+        out.extend_from_slice(&(words as u32).to_le_bytes());
+        out.extend_from_slice(&(count | code_words << 16).to_le_bytes());
+    }
+    for &start in epilogues {
+        out.extend_from_slice(&(start / 4 | ep_index << 22).to_le_bytes());
+    }
     out.extend_from_slice(&codes);
     Ok(Some(out))
 }
@@ -396,19 +431,53 @@ mod tests {
     #[test]
     fn unwind_records() {
         // Leaf that keeps sp and lr: no record.
-        assert_eq!(xdata(0x0200_0000, 8).unwrap(), None);
+        assert_eq!(xdata(0x0200_0000, 8, false, false, &[]).unwrap(), None);
         // stp x29, x30, [sp, #-16]! / mov x29, sp
-        let r = xdata(0x0400_0000, 8).unwrap().unwrap();
+        let r = xdata(0x0400_0000, 8, false, false, &[]).unwrap().unwrap();
         assert_eq!(u32::from_le_bytes(r[..4].try_into().unwrap()), 2 | (1 << 27));
         assert_eq!(r[4..], [0xE1, 0x81, 0xE4, 0xE3]);
         // stp d8, d9, [sp, #-48]! / stp x19, x20, [sp, #16] / stp x29, x30, [sp, #32] / add x29, sp, #32
-        let r = xdata(0x0400_0101, 48).unwrap().unwrap();
+        let r = xdata(0x0400_0101, 48, false, false, &[]).unwrap().unwrap();
         assert_eq!(u32::from_le_bytes(r[..4].try_into().unwrap()), 12 | (2 << 27));
         assert_eq!(r[4..], [0xE2, 4, 0x44, 0xC8, 0x02, 0xDA, 0x05, 0xE4]);
         // x27/x28 and d14/d15 use the top register indices.
-        let r = xdata(0x0400_0810, 48).unwrap().unwrap();
+        let r = xdata(0x0400_0810, 48, false, false, &[]).unwrap().unwrap();
         assert_eq!(r[4..], [0xE2, 4, 0x44, 0xCA, 0x02, 0xDB, 0x85, 0xE4]);
-        assert!(xdata(0x0300_0000, 8).is_err());
+        assert!(xdata(0x0300_0000, 8, false, false, &[]).is_err());
+    }
+
+    #[test]
+    fn windows_variadic_register_home_unwinds() {
+        // With no saved pairs, fp/lr pop 16 + 64 bytes in the epilogue.
+        let record = xdata(0x0400_0000, 64, true, true, &[48]).unwrap().unwrap();
+        assert_eq!(&record[8..], &[0xe1, 0x89, 0xe4, 0xe3]);
+        // With a GPR pair, fp/lr keep their normal offset. The pair pops
+        // 96 bytes, recovering both the registers and the caller's sp.
+        let record = xdata(0x0400_0001, 64, true, true, &[48]).unwrap().unwrap();
+        assert_eq!(&record[8..14], &[0xe2, 2, 0x42, 0xcc, 11, 0xe4]);
+    }
+
+    #[test]
+    fn windows_epilogue_scopes() {
+        // Two saved GPR pairs plus an FPR pair, without the sp reset.
+        // The two middle pairs are restored in emitter order, which is
+        // different from reversing their prologue instructions.
+        let r = xdata(0x0400_0103, 320, false, false, &[80, 192]).unwrap().unwrap();
+        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+        assert_eq!((word(&r[..4]) >> 22) & 31, 2);
+        let a = word(&r[4..8]);
+        let b = word(&r[8..12]);
+        assert_eq!((a & 0x3ffff, b & 0x3ffff), (20, 48));
+        assert_eq!(a >> 22, b >> 22);
+        let index = 12 + (a >> 22) as usize;
+        assert_eq!(&r[index..index + 8], &[0x46, 0xc8, 4, 0xc8, 0x82, 0xda, 7, 0xe4]);
+        // Extended count, full mirror of a single fp/lr save and sp reset.
+        let starts: Vec<_> = (0..40).map(|i| 16 + i * 12).collect();
+        let r = xdata(0x0400_0000, 512, false, true, &starts).unwrap().unwrap();
+        assert_eq!(word(&r[..4]), 128);
+        assert_eq!(word(&r[4..8]), 40 | 1 << 16);
+        assert_eq!(word(&r[8..12]), 4);
+        assert_eq!(word(&r[164..168]), starts[39] / 4);
     }
 
     #[test]

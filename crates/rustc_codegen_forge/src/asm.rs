@@ -1001,7 +1001,7 @@ enum OolOp {
 
 /// Emits the block as a call to an assembled wrapper. Returns false (having
 /// emitted nothing that matters) for what it does not support: targets
-/// other than aarch64 Mach-O and ELF, `label` operands, thread-local
+/// other than aarch64 Mach-O, ELF and COFF, `label` operands, thread-local
 /// `sym` operands, predicate registers.
 pub(crate) fn codegen_out_of_line<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
@@ -1013,8 +1013,8 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         return false;
     }
     let darwin = fx.tcx.sess.target.is_like_darwin;
-    // The wrapper's directives are written for Mach-O and ELF.
-    if !darwin && fx.tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
+    let coff = fx.tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Coff;
+    if !darwin && !coff && fx.tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
         return false;
     }
     // Registers: explicit ones first, then one per class operand.
@@ -1130,10 +1130,22 @@ pub(crate) fn codegen_out_of_line<'tcx>(
     let saved_v: Vec<u32> = (8..=15).filter(|n| used[1] & (1 << n) != 0).collect();
     let frame = (32 + 8 * (saved_g.len() + saved_v.len()) + 15) & !15;
     let mut w = String::new();
-    let _ = writeln!(w, "\tstp x29, x30, [sp, #-{frame}]!\n\tmov x29, sp\n\tstr x0, [x29, #16]");
     let saves: Vec<String> = saved_g.iter().map(|n| format!("x{n}")).chain(saved_v.iter().map(|n| format!("d{n}"))).collect();
-    for (k, r) in saves.iter().enumerate() {
-        let _ = writeln!(w, "\tstr {r}, [x29, #{}]", 32 + 8 * k);
+    let seh_save = |r: &str| if r.starts_with('d') { ".seh_save_freg" } else { ".seh_save_reg" };
+    if coff {
+        // Save everything relative to sp before establishing fp. The
+        // unwinder first recovers sp even when the template adjusts it.
+        let _ = writeln!(w, "\tstp x29, x30, [sp, #-{frame}]!\n\t.seh_save_fplr_x {frame}");
+        for (k, r) in saves.iter().enumerate() {
+            let off = 32 + 8 * k;
+            let _ = writeln!(w, "\tstr {r}, [sp, #{off}]\n\t{} {r}, {off}", seh_save(r));
+        }
+        w.push_str("\tmov x29, sp\n\t.seh_set_fp\n\t.seh_endprologue\n\tstr x0, [x29, #16]\n");
+    } else {
+        let _ = writeln!(w, "\tstp x29, x30, [sp, #-{frame}]!\n\tmov x29, sp\n\tstr x0, [x29, #16]");
+        for (k, r) in saves.iter().enumerate() {
+            let _ = writeln!(w, "\tstr {r}, [x29, #{}]", 32 + 8 * k);
+        }
     }
     let mut x0_in = None;
     for (i, op) in ops.iter().enumerate() {
@@ -1171,10 +1183,19 @@ pub(crate) fn codegen_out_of_line<'tcx>(
             let _ = writeln!(w, "\tldr x30, [x29, #24]\n\tstr x30, [x0, #{}]", 16 * i);
         }
     }
-    for (k, r) in saves.iter().enumerate() {
-        let _ = writeln!(w, "\tldr {r}, [x29, #{}]", 32 + 8 * k);
+    if coff {
+        w.push_str("\t.seh_startepilogue\n\tmov sp, x29\n\t.seh_set_fp\n");
+        for (k, r) in saves.iter().enumerate().rev() {
+            let off = 32 + 8 * k;
+            let _ = writeln!(w, "\tldr {r}, [sp, #{off}]\n\t{} {r}, {off}", seh_save(r));
+        }
+        let _ = writeln!(w, "\tldp x29, x30, [sp], #{frame}\n\t.seh_save_fplr_x {frame}\n\t.seh_endepilogue\n\tret");
+    } else {
+        for (k, r) in saves.iter().enumerate() {
+            let _ = writeln!(w, "\tldr {r}, [x29, #{}]", 32 + 8 * k);
+        }
+        let _ = writeln!(w, "\tmov sp, x29\n\tldp x29, x30, [sp], #{frame}\n\tret");
     }
-    let _ = writeln!(w, "\tmov sp, x29\n\tldp x29, x30, [sp], #{frame}\n\tret");
     let hash = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1187,6 +1208,8 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         format!(
             "\t.section __TEXT,__text,regular,pure_instructions\n\t.globl {sym}\n\t.private_extern {sym}\n\t.weak_definition {sym}\n\t.p2align 2\n{sym}:\n{w}"
         )
+    } else if coff {
+        format!("\t.section .text${sym},\"xr\",discard,{sym}\n\t.globl {sym}\n\t.p2align 2\n\t.seh_proc {sym}\n{sym}:\n{w}\t.seh_endproc\n")
     } else {
         format!(
             "\t.section .text.{sym},\"axG\",%progbits,{sym},comdat\n\t.weak {sym}\n\t.hidden {sym}\n\t.type {sym},%function\n\t.p2align 2\n{sym}:\n{w}\t.size {sym}, .-{sym}\n"
@@ -1298,13 +1321,14 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     };
     let env = ty::TypingEnv::fully_monomorphized();
     let darwin = tcx.sess.target.is_like_darwin;
-    if !darwin && tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
+    let coff = tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Coff;
+    if !darwin && !coff && tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
         tcx.dcx().fatal("naked functions are not supported by rustc_codegen_forge on this target yet");
     }
     let prefix = if darwin { "_" } else { "" };
     let sym = format!("{prefix}{}", tcx.symbol_name(instance).name);
     let attrs = tcx.codegen_instance_attrs(instance.def);
-    let align = attrs.alignment.map_or(4, |a| a.bytes()).max(4);
+    let align = attrs.alignment.map_or(if coff { 16 } else { 4 }, |a| a.bytes()).max(4);
     let weak = matches!(linkage, Linkage::WeakAny | Linkage::WeakODR | Linkage::LinkOnceAny | Linkage::LinkOnceODR);
     let hidden = linkage == Linkage::Internal || visibility == rustc_middle::mono::Visibility::Hidden;
     let mut text = String::new();
@@ -1316,6 +1340,20 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         if weak {
             let _ = writeln!(text, "\t.weak_definition {sym}");
         }
+    } else if coff {
+        let _ = writeln!(text, "\t.def {sym}\n\t.scl 2\n\t.type 32\n\t.endef");
+        let function_sections = tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections);
+        if let Some(section) = attrs.link_section {
+            let _ = writeln!(text, "\t.section {},\"xr\"", section.as_str());
+        } else if function_sections {
+            // Each function owns its COMDAT. A weak definition may occur in
+            // several codegen units, while a strong duplicate is a link error.
+            let selection = if weak { "discard" } else { "one_only" };
+            let _ = writeln!(text, "\t.section .text${sym},\"xr\",{selection},{sym}");
+        } else {
+            text.push_str("\t.text\n");
+        }
+        let _ = writeln!(text, "\t.{} {sym}", if weak { "weak" } else { "globl" });
     } else {
         let _ = writeln!(text, "\t.pushsection .text.{sym},\"ax\",%progbits\n\t.{} {sym}", if weak { "weak" } else { "globl" });
         if hidden {
@@ -1358,7 +1396,7 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         }
     }
     text.push('\n');
-    if !darwin {
+    if !darwin && !coff {
         let _ = writeln!(text, "\t.size {sym}, . - {sym}\n\t.popsection");
     }
     mcx.asm.push((String::new(), text));

@@ -303,6 +303,9 @@ impl<'a> P<'a> {
                 if matches!(self.peek(), Some(Tok::Ellipsis)) {
                     self.pos += 1;
                     sig.variadic_from = Some(sig.params.len() as u16);
+                    if self.eat_punct(')') {
+                        break;
+                    }
                 }
                 sig.params.push(self.abi_param()?);
                 if self.eat_punct(')') {
@@ -336,6 +339,21 @@ impl<'a> P<'a> {
                 p.ext = ArgExt::Sext
             } else if self.eat_ident("sret") {
                 p.purpose = ArgPurpose::StructReturn
+            } else if self.eat_ident("aggregate") {
+                let members = self.int()?;
+                let stride = self.int()?;
+                if !(1..=4).contains(&members) || !matches!(stride, 4 | 8 | 16) {
+                    return self.err("invalid aggregate parameter layout");
+                }
+                p.purpose = ArgPurpose::Aggregate { members: members as u8, stride: stride as u8 };
+            } else if self.eat_ident("byval") {
+                let size = u32::try_from(self.int()?).ok();
+                let align = u32::try_from(self.int()?).ok();
+                let (Some(size), Some(align)) = (size, align) else { return self.err("invalid byval size or alignment") };
+                if p.ty != Type::PTR || size == 0 || !align.is_power_of_two() {
+                    return self.err("invalid byval parameter layout");
+                }
+                p.purpose = ArgPurpose::ByVal { size, align };
             } else if self.eat_ident("byref") {
                 p.purpose = ArgPurpose::ByRef
             } else {
@@ -923,6 +941,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let offset = p.offset()? as i32;
             f.make_inst(InstData::Store { flags: fl, value, addr, offset }, &[])
         }
+        "variadic_start" => f.make_inst(InstData::VariadicStart, &[Type::PTR]),
         "stack_addr" => {
             let s = p.ident()?;
             let slot = s.strip_prefix("ss").and_then(|n| n.parse::<usize>().ok()).map_or_else(|| p.err("bad stack slot"), Ok)?;

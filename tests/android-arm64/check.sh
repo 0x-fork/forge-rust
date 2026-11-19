@@ -54,3 +54,22 @@ grep -Eq 'Machine: +AArch64' elf.txt
 grep -Eq '^ +TLS +' elf.txt
 grep -Fq R_AARCH64_TLSDESC elf.txt
 echo "aarch64-linux-android passed (API 29, native TLS)"
+
+# The default Rust link must resolve all 128-bit atomic operations from its
+# normal target sysroot. Set ANDROID_SERIAL to also run the threaded workload.
+rustc=("$HOME/.cargo/bin/rustc" +nightly --edition=2021 --target aarch64-linux-android
+       "-Clinker=$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" -O)
+"${rustc[@]}" "-Zcodegen-backend=$FORGE_BACKEND" "$root/tests/rust/atomic128.rs" -o atomic-forge
+echo "aarch64-linux-android passed (128-bit atomics linked)"
+if [[ -n ${ANDROID_SERIAL:-} ]]; then
+    "${rustc[@]}" "$root/tests/rust/atomic128.rs" -o atomic-llvm
+    adb=(adb -s "$ANDROID_SERIAL")
+    remote=$("${adb[@]}" shell mktemp -d /data/local/tmp/forge-atomic.XXXXXX)
+    trap '"${adb[@]}" shell rm -rf "$remote"; rm -rf "$out"' EXIT
+    for backend in llvm forge; do
+        "${adb[@]}" push "atomic-$backend" "$remote/test" >/dev/null
+        "${adb[@]}" shell "$remote/test" > "$backend.out"
+    done
+    diff -u llvm.out forge.out
+    echo "aarch64-linux-android passed (128-bit atomics match LLVM on $ANDROID_SERIAL)"
+fi
