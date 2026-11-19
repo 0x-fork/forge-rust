@@ -933,3 +933,94 @@ int main(void) {
         }
     }
 }
+
+/// A select of two constants one apart is one constant and a conditional
+/// increment (`char::len_utf16`: 1 or 2), of a constant and its complement
+/// or negation a conditional inversion or negation; a select of a value
+/// and 1 or -1 takes the zero register.
+#[test]
+fn selects_of_neighbouring_constants() {
+    require_cc!();
+    let ir = r#"
+func @inc(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c = icmp ult a, b
+  x = iconst.i64 1
+  y = iconst.i64 2
+  r = select c, x, y
+  return r
+}
+func @dec(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  c = icmp ult a, b
+  x = iconst.i32 41
+  y = iconst.i32 40
+  r = select c, x, y
+  return r
+}
+func @byte(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c = icmp eq a, b
+  x = iconst.i8 254
+  y = iconst.i8 255
+  r = select c, x, y
+  z = uext.i64 r
+  return z
+}
+func @inv(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c = icmp slt a, b
+  x = iconst.i64 12345
+  y = iconst.i64 -12346
+  r = select c, x, y
+  return r
+}
+func @neg(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  c = icmp sgt a, b
+  x = iconst.i32 7
+  y = iconst.i32 -7
+  r = select c, x, y
+  return r
+}
+func @one(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c = icmp ult a, b
+  x = iconst.i64 1
+  r = select c, a, x
+  s = select c, x, b
+  t = iadd r, s
+  return t
+}
+func @ones(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  c = icmp ult a, b
+  x = iconst.i64 -1
+  r = select c, x, b
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t inc(int64_t, int64_t), byte(int64_t, int64_t), inv(int64_t, int64_t), one(int64_t, int64_t), ones(int64_t, int64_t);
+int32_t dec(int32_t, int32_t), neg(int32_t, int32_t);
+int main(void) {
+  printf("%lld %lld | %d %d | %lld %lld | %lld %lld | %d %d | %lld %lld | %lld %lld\n",
+         (long long)inc(1, 2), (long long)inc(2, 1), dec(1, 2), dec(2, 1), (long long)byte(3, 3), (long long)byte(3, 4),
+         (long long)inv(1, 2), (long long)inv(2, 1), neg(2, 1), neg(1, 2), (long long)one(5, 9), (long long)one(9, 5),
+         (long long)ones(1, 2), (long long)ones(77, 2));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("selk", ir, c, opt), "1 2 | 41 40 | 254 255 | 12345 -12346 | 7 -7 | 6 6 | -1 2\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        // inc, dec, byte and the two of `one`: cinc/csinc; inv and ones: cinv/csinv; neg: cneg.
+        let n = |a: &str, b: &str| dis.matches(a).count() + dis.matches(b).count();
+        assert_eq!((n("csinc", "cinc"), n("csinv", "cinv"), n("csneg", "cneg")), (5, 2, 1), "{dis}");
+        assert!(!dis.contains("csel"), "{dis}");
+    }
+}

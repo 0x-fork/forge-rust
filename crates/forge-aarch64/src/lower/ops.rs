@@ -1376,6 +1376,23 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ select
 
+    /// `select c, x, y` of two constants as `c ? r : op(r)` with one of
+    /// them in a register: the operation, and whether that one is `y` (the
+    /// condition is then inverted).
+    fn csel_pair(x: u64, y: u64, mask: u64, bits: u32) -> Option<(CselOp, bool)> {
+        if x != mask && y == x + 1 {
+            Some((CselOp::Csinc, false))
+        } else if y != mask && x == y + 1 {
+            Some((CselOp::Csinc, true))
+        } else if bits >= 32 && y == !x & mask {
+            Some((CselOp::Csinv, false))
+        } else if bits >= 32 && y == x.wrapping_neg() & mask {
+            Some((CselOp::Csneg, false))
+        } else {
+            None
+        }
+    }
+
     fn lower_select(&mut self, inst: Inst, cond: Value, a: Value, b: Value) -> R<()> {
         let f = self.f;
         let ty = self.ty(a);
@@ -1405,6 +1422,29 @@ impl<'a> Lower<'a> {
                 self.consume(b);
                 let c = self.cond_flags(cond, inst);
                 self.emit(MInst::CSel { op: CselOp::Csinv, sz: size_of(ty), cond: c.invert(), rd, rn: zr(), rm: zr() });
+            }
+            // Two constants one apart, or each other's complement or
+            // negation: one of them, conditionally incremented, inverted
+            // or negated (`c.len_utf16()`: 1 or 2).
+            (Some(x), Some(y)) if x != 0 && y != 0 && Self::csel_pair(x, y, mask, ty.bits()).is_some() => {
+                let (op, swap) = Self::csel_pair(x, y, mask, ty.bits()).unwrap();
+                let (keep, drop) = if swap { (b, a) } else { (a, b) };
+                self.consume(drop);
+                let rn = self.reg(keep);
+                let c = self.cond_flags(cond, inst);
+                let c = if swap { c.invert() } else { c };
+                self.emit(MInst::CSel { op, sz: size_of(ty), cond: c, rd, rn, rm: rn });
+            }
+            // One side is 1 or all ones: the zero register incremented or
+            // inverted.
+            (None, Some(k)) | (Some(k), None) if k == 1 || (k == mask && ty.bits() >= 32) => {
+                let (keep, drop) = if ca.is_none() { (a, b) } else { (b, a) };
+                self.consume(drop);
+                let rn = self.reg(keep);
+                let c = self.cond_flags(cond, inst);
+                let c = if ca.is_none() { c } else { c.invert() };
+                let op = if k == 1 { CselOp::Csinc } else { CselOp::Csinv };
+                self.emit(MInst::CSel { op, sz: size_of(ty), cond: c, rd, rn, rm: zr() });
             }
             _ => {
                 let rn = if ca == Some(0) {
