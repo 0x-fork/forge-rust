@@ -1024,3 +1024,62 @@ int main(void) {
         assert!(!dis.contains("csel"), "{dis}");
     }
 }
+
+/// A test of the bit a variable picks, `x & (1 << n)`, is a shift and a
+/// branch on bit 0 (`lsr; tbnz`): no mask is made. Shift counts wrap at
+/// the width, as the IR's do.
+#[test]
+fn a_variable_bit_test_shifts_the_value() {
+    require_cc!();
+    let ir = r#"
+func @bit(i64, i64) -> i64 export {
+block0(x: i64, n: i64):
+  one = iconst.i64 1
+  m = ishl one, n
+  t = band x, m
+  brif t, block1, block2
+block1:
+  a = iconst.i64 10
+  return a
+block2:
+  b = iconst.i64 20
+  return b
+}
+func @bit32(i32, i32) -> i32 export {
+block0(x: i32, n: i32):
+  one = iconst.i32 1
+  m = ishl one, n
+  t = band m, x
+  z = iconst.i32 0
+  c = icmp eq t, z
+  brif c, block1, block2
+block1:
+  a = iconst.i32 7
+  return a
+block2:
+  b = iconst.i32 9
+  return b
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t bit(uint64_t, uint64_t);
+int32_t bit32(uint32_t, uint32_t);
+int main(void) {
+  printf("%lld %lld %lld %lld %lld %lld\n", (long long)bit(5, 0), (long long)bit(5, 1), (long long)bit(5, 2),
+         (long long)bit(1ull << 63, 63), (long long)bit(5, 64), (long long)bit(5, 65));
+  printf("%d %d %d %d\n", bit32(0x80000000u, 31), bit32(1, 32), bit32(2, 0), bit32(2, 33));
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("varbit", ir, c, opt), "10 20 10 10 10 20\n9 9 7 9\n", "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() {
+        assert_eq!(dis.matches("lsr\t").count(), 2, "{dis}");
+        assert!(!dis.contains("lsl\t") && !dis.contains("and\t"), "{dis}");
+        assert_eq!(dis.matches("tbz\t").count() + dis.matches("tbnz\t").count(), 2, "{dis}");
+    }
+}

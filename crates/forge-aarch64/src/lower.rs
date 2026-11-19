@@ -1346,6 +1346,9 @@ impl<'a> Lower<'a> {
                         let r = self.reg(x);
                         return CondBrKind::TestBit(r, k.trailing_zeros() as u8, true);
                     }
+                    if let Some(r) = self.var_bit(d, [x, m]) {
+                        return CondBrKind::TestBit(r, 0, true);
+                    }
                 }
                 _ => {}
             }
@@ -1386,6 +1389,33 @@ impl<'a> Lower<'a> {
             return Some(CondBrKind::NotZero(hi, Size::X));
         }
         Some(CondBrKind::Cond(self.emit_overflow(d, op, args[0], args[1])))
+    }
+
+    /// `x & (1 << n)` with a variable `n`, tested against zero: bit 0 of
+    /// `x >> n` (a bitmap's `data[i / 32] & (1 << i % 32)`: `lsr; tbz`,
+    /// not `mov #1; lsl; and; cbz`). Fuses the `band` and the shift and
+    /// returns the register of `x >> n`.
+    fn var_bit(&mut self, band: Inst, args: [Value; 2]) -> Option<Reg> {
+        let ty = self.ty(args[0]);
+        if !matches!(ty, Type::I32 | Type::I64) {
+            return None;
+        }
+        for (x, m) in [(args[0], args[1]), (args[1], args[0])] {
+            if let Some(s) = self.fusable(m, band)
+                && let InstData::Binary { op: BinaryOp::Ishl, args: [one, n] } = *self.f.inst(s)
+                && self.iconst(one) == Some(1)
+            {
+                self.fuse(band);
+                self.fuse(s);
+                self.consume(one);
+                let rn = self.reg(x);
+                let rm = self.reg(n);
+                let t = self.new_int();
+                self.emit(MInst::AluRRR { op: AluOp::Lsrv, sz: size_of(ty), rd: t, rn, rm });
+                return Some(t);
+            }
+        }
+        None
     }
 
     fn test_nonzero(&mut self, v: Value) -> CondBrKind {
@@ -1436,6 +1466,10 @@ impl<'a> Lower<'a> {
                                 self.consume(m);
                                 let r = self.reg(x);
                                 return CondBrKind::TestBit(r, mask.trailing_zeros() as u8, cc == IntCC::Ne);
+                            }
+                            if let Some(r) = self.var_bit(d, args) {
+                                self.consume(b);
+                                return CondBrKind::TestBit(r, 0, cc == IntCC::Ne);
                             }
                         }
                         self.consume(b);
