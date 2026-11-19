@@ -1238,6 +1238,15 @@ wrapper (defaults to `wine`). The script uses the release backend from
 `scripts/windows/link-check.sh` separately checks the PE and unwind
 records using stub system libraries and needs no runtime.
 
+To execute the IR ABI and generated-program suites, set
+`FORGE_EXPERIMENTAL_WINDOWS=1`, `FORGE_TEST_TRIPLE=aarch64-pc-windows-msvc`, `FORGE_TEST_CC` to a Clang
+command that links Windows ARM64 C programs, and `FORGE_TEST_RUNNER` to
+the PE runner when cross-compiling. Run
+`cargo +nightly test --release -p forge --test e2e_abi --test e2e_progen`.
+Each generated case starts in a fresh process. The Windows driver records
+breakpoint and illegal-instruction exceptions as traps for comparison
+with Forge’s interpreter.
+
 The run check also reads and updates exported native DLL data through a Rust
 foreign static. Known gaps include Rust-to-Rust dynamic data linkage
 and reduced function-level garbage

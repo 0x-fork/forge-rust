@@ -93,8 +93,6 @@ const DRIVER_HEAD: &str = r#"
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <unistd.h>
-#include <sys/wait.h>
 static uint64_t counter;
 static uint64_t next_val(void) { counter++; uint64_t x = counter * 0x9E3779B97F4A7C15ull; return (x << 17) | (x >> 47); }
 void sink(int64_t v) { printf("L sink %llx\n", (unsigned long long)v); }
@@ -150,30 +148,50 @@ fn run_seed(seed: u64, opt: forge::OptLevel) -> usize {
     if let Some(dir) = std::env::var_os("FORGE_PROGEN_DUMP") {
         std::fs::write(std::path::Path::new(&dir).join(format!("progen{seed}.fir")), &ir).unwrap();
     }
-    // tvOS and watchOS prohibit fork. Launch each case in a fresh process
-    // there so mutations of generated globals cannot leak between cases.
-    if std::env::var_os("FORGE_PROGEN_NO_FORK").is_some() {
-        for (ci, expected) in &cases {
-            let driver = format!(r#"{DRIVER_HEAD}
-#include <signal.h>
-void case{ci}(void);
-static void trap(int signo) {{ write(1, "T\n", 2); _exit(0); }}
-int main(void) {{
-    setvbuf(stdout, NULL, _IONBF, 0);
-    signal(SIGILL, trap); signal(SIGTRAP, trap);
-    case{ci}();
-    return 0;
-}}
-"#);
-            let got = common::run_opt(&format!("progen{seed}-{ci}"), &ir, &driver, opt);
-            assert!(same_output(expected, &got), "seed {seed} opt {opt:?} case {ci}: expected {expected:?}, got {got:?}");
-        }
-        return cases.len();
-    }
     let mut c = String::from(DRIVER_HEAD);
     for (ci, _) in &cases {
         c += &format!("void case{ci}(void);\n");
     }
+    // Each case must start with fresh globals, including on platforms
+    // without fork. Link once and dispatch a case by command-line index.
+    if common::test_triple().contains("-windows-") || std::env::var_os("FORGE_PROGEN_NO_FORK").is_some() {
+        c += r#"
+#ifdef _WIN32
+#include <windows.h>
+static LONG WINAPI trap(EXCEPTION_POINTERS *e) {
+    DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_BREAKPOINT && code != EXCEPTION_ILLEGAL_INSTRUCTION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    puts("T");
+    ExitProcess(0);
+}
+#else
+#include <signal.h>
+#include <unistd.h>
+static void trap(int signo) { write(1, "T\n", 2); _exit(0); }
+#endif
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    setvbuf(stdout, NULL, _IONBF, 0);
+#ifdef _WIN32
+    if (!AddVectoredExceptionHandler(1, trap)) return 3;
+#else
+    signal(SIGILL, trap); signal(SIGTRAP, trap);
+#endif
+    switch (atoi(argv[1])) {
+"#;
+        for (ci, _) in &cases {
+            c += &format!("case {ci}: case{ci}(); return 0;\n");
+        }
+        c += "default: return 2;\n} }\n";
+        let driver = common::build_driver(&format!("progen{seed}"), &ir, &c, opt, "c");
+        for (ci, expected) in &cases {
+            let got = driver.run(&[&ci.to_string()]);
+            assert!(same_output(expected, &got), "seed {seed} opt {opt:?} case {ci}: expected {expected:?}, got {got:?}");
+        }
+        return cases.len();
+    }
+    c += "#include <unistd.h>\n#include <sys/wait.h>\n#include <signal.h>\n";
     c += "int main(void) {\n  setvbuf(stdout, NULL, _IONBF, 0);\n";
     for (ci, _) in &cases {
         c += &format!(
@@ -181,7 +199,6 @@ int main(void) {{
         );
     }
     c += "  return 0;\n}\n";
-    let c = c.replace("#include <sys/wait.h>", "#include <sys/wait.h>\n#include <signal.h>");
     let out = common::run_opt(&format!("progen{seed}"), &ir, &c, opt);
     // Split native output per case.
     let mut got: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
