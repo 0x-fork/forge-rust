@@ -524,27 +524,50 @@ fn file_sha(path: &Path) -> Option<String> {
 }
 
 /// Hash of the names and contents of every file below `dir`.
-fn tree_hash(dir: &Path) -> String {
-    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, String)>) {
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let name = format!("{rel}/{}", e.file_name().to_string_lossy());
-            match e.file_type() {
-                Ok(t) if t.is_dir() => walk(&e.path(), &name, out),
-                Ok(t) if t.is_symlink() => out.push((name, format!("link:{:?}", fs::read_link(e.path()).ok()))),
-                _ => out.push((name, file_sha(&e.path()).unwrap_or_default())),
+fn tree_hash(dir: &Path) -> Option<String> {
+    fn walk(dir: PathBuf, rel: &str, parents: &mut Vec<PathBuf>, out: &mut Vec<(String, String)>) -> Option<()> {
+        if parents.contains(&dir) {
+            return None;
+        }
+        let entries = fs::read_dir(&dir).ok()?;
+        parents.push(dir);
+        for entry in entries {
+            let e = entry.ok()?;
+            let name = format!("{rel}/{}", e.file_name().to_str()?);
+            let mut path = e.path();
+            let mut kind = e.file_type().ok()?;
+            if kind.is_symlink() {
+                let target = fs::read_link(&path).ok()?;
+                out.push((name.clone(), format!("link:{target:?}")));
+                // The linker reads through the link. Its spelling alone
+                // cannot identify a generated archive or library directory.
+                path = match fs::canonicalize(path) {
+                    Ok(p) => p,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                };
+                kind = fs::metadata(&path).ok()?.file_type();
+            }
+            if kind.is_dir() {
+                walk(path, &name, parents, out)?;
+            } else if kind.is_file() {
+                out.push((name, file_sha(&path)?));
+            } else {
+                return None;
             }
         }
+        parents.pop();
+        Some(())
     }
     let mut files = Vec::new();
-    walk(dir, "", &mut files);
+    walk(fs::canonicalize(dir).ok()?, "", &mut Vec::new(), &mut files)?;
     files.sort();
     let mut h = Sha256::new();
     for (name, sha) in files {
         h.field(name);
         h.field(sha);
     }
-    h.hex()
+    Some(h.hex())
 }
 
 fn build_script_directives(text: &str) -> String {
@@ -645,9 +668,16 @@ pub fn level1_key(
     env: &BTreeMap<String, String>,
     extra: &[String],
     uses_forge: bool,
-) -> (String, bool) {
+) -> (String, bool, Option<&'static str>) {
     let mut h = Sha256::new();
     let mut complete = true;
+    let mut uncacheable = None;
+    let mut hash_tree = |h: &mut Sha256, path: &Path| {
+        match tree_hash(path) {
+            Some(digest) => h.field(digest),
+            None => uncacheable = Some("unreadable or cyclic build input directory"),
+        }
+    };
     // FORGE_KEY_TRACE=<dir> writes what went into each key, to find out why
     // two builds did not share a unit.
     let trace_dir = std::env::var_os("FORGE_KEY_TRACE");
@@ -695,7 +725,7 @@ pub fn level1_key(
         // Libraries a build script produced are inputs; system directories
         // are identified by their path, as cargo does.
         if path.starts_with(&paths.target_dir) {
-            h.field(tree_hash(Path::new(path)));
+            hash_tree(&mut h, Path::new(path));
         }
     }
     h.field("env");
@@ -706,7 +736,7 @@ pub fn level1_key(
             // (`cargo:rustc-env=...` reaches rustc as an environment
             // variable that only this output identifies). If rustc consumes
             // a transcript as a source file, dep-info tracks its raw bytes.
-            h.field(tree_hash(Path::new(v)));
+            hash_tree(&mut h, Path::new(v));
             let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
             for output in ["run/stdout", "output"] {
                 let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
@@ -721,7 +751,7 @@ pub fn level1_key(
     if let (Some(dir), Some(trace)) = (trace_dir, trace) {
         let _ = fs::write(Path::new(&dir).join(format!("{}{}-{}", inv.crate_name, inv.extra_filename, &key[..12])), trace);
     }
-    (key, complete)
+    (key, complete && uncacheable.is_none(), uncacheable)
 }
 
 /// Source files and tracked environment variables from a rustc dep-info
@@ -1936,7 +1966,8 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
     if !plain_path(&paths.target_dir) || paths.build_out.as_ref().is_some_and(|b| !plain_path(&b.0)) {
         why_not = why_not.or(Some("special characters in the target path"));
     }
-    let (k1, complete) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
+    let (k1, complete, missing_inputs) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
+    why_not = why_not.or(missing_inputs);
     if inv.is_link() && !complete {
         why_not = why_not.or(Some("a dependency was not built by forge"));
     }
@@ -2477,6 +2508,34 @@ mod tests {
         fs::write(out.parent().unwrap().join("run/stdout"), "cargo:rustc-env=SECRET=1\n").unwrap();
         differs("what the build script told cargo", f.key_of(&base));
         let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn build_output_links_track_native_contents() {
+        use std::os::unix::fs::symlink;
+
+        let mut f = Fixture::new("native-link");
+        let out = f.dir.join("out");
+        let native = f.dir.join("native");
+        fs::create_dir(&out).unwrap();
+        fs::create_dir(&native).unwrap();
+        f.env.insert("OUT_DIR".into(), out.to_str().unwrap().into());
+        let archive = native.join("libx.a");
+        fs::write(&archive, "first").unwrap();
+        symlink(&archive, out.join("libx.a")).unwrap();
+        let cmd = f.cmdline();
+        let first = f.key_of(&cmd);
+        fs::write(&archive, "other").unwrap();
+        assert_ne!(first, f.key_of(&cmd));
+        fs::remove_file(out.join("libx.a")).unwrap();
+        symlink(&native, out.join("libs")).unwrap();
+        let second = f.key_of(&cmd);
+        fs::write(&archive, "third").unwrap();
+        assert_ne!(second, f.key_of(&cmd));
+        symlink(&out, native.join("parent")).unwrap();
+        assert_eq!(tree_hash(&out), None);
+        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[test]
