@@ -58,9 +58,14 @@ fn align_up(v: u32, a: u32) -> u32 {
     (v + a - 1) & !(a - 1)
 }
 
+pub(crate) fn uses_win64(sig: &Signature, windows: bool) -> bool {
+    windows && sig.call_conv != forge_ir::CallConv::SysV64
+}
+
 /// Classifies `sig` for a call; `extra_tys` are the types of variadic
 /// arguments beyond the signature's parameters.
-pub fn classify(sig: &Signature, extra_tys: &[Type], win64: bool) -> Result<AbiInfo, CodegenError> {
+pub fn classify(sig: &Signature, extra_tys: &[Type], windows: bool) -> Result<AbiInfo, CodegenError> {
+    let win64 = uses_win64(sig, windows);
     let mut info = AbiInfo::default();
     let (mut ni, mut nf, mut off) = (0usize, 0u8, 0u32);
     let tys = sig.params.iter().map(|p| p.ty).chain(extra_tys.iter().copied());

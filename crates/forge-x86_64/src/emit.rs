@@ -803,12 +803,19 @@ fn slot_of(mi: &MInst) -> Option<u32> {
 /// the spill groups and slots accessed most go into those two windows (the
 /// one below rbp first), the others between them in their order.
 fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
-    let used = ec.ra_out.used;
-    let saved: Vec<PReg> = saved_gprs(lc.win64).iter().copied().filter(|&p| used.contains(p)).collect();
+    let win64 = crate::abi::uses_win64(&f.sig, lc.win64);
+    // An explicit SysV call may overwrite registers that a Windows caller
+    // expects back, even when this function allocated no value to them.
+    let calls_sysv = lc.win64 && lc.call_infos.iter().any(|call| call.clobbers.contains(xmm(15)));
+    let used = if win64 && calls_sysv { ec.ra_out.used.union(call_clobbers(false)) } else { ec.ra_out.used };
+    // XMM5 is an incoming/outgoing SysV argument. XMM15 is reserved in
+    // both register environments and saved when the Windows ABI requires it.
+    let xscratch = if win64 && !calls_sysv { 5 } else { 15 };
+    let saved: Vec<PReg> = saved_gprs(win64).iter().copied().filter(|&p| used.contains(p)).collect();
     let mut outgoing = align_up(lc.outgoing_size, 16);
     let mut saved_xmm = Vec::new();
-    if lc.win64 {
-        for r in 6..15 {
+    if win64 {
+        for r in 6..16 {
             if used.contains(xmm(r)) {
                 saved_xmm.push((r, outgoing));
                 outgoing += 16;
@@ -928,7 +935,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     if needs_frame && saved.len() % 2 == 1 {
         locals += 8;
     }
-    Ok(Frame { win64: lc.win64, xscratch: if lc.win64 { 5 } else { 15 }, needs_frame, saved, saved_xmm, locals, realign, spill_off })
+    Ok(Frame { win64: lc.win64, xscratch, needs_frame, saved, saved_xmm, locals, realign, spill_off })
 }
 
 /// `FORGE_X86_FRAME_ORDER=1` keeps spill units and slots in their order (for A/B checks).

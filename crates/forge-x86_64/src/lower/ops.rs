@@ -73,7 +73,7 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Store { op: store_op(ty), rs, mem });
                 }
             }
-            InstData::VariadicStart if self.c.win64 => {
+            InstData::VariadicStart if crate::abi::uses_win64(&self.f.sig, self.c.win64) => {
                 let count = self.f.sig.variadic_from.ok_or_else(|| CodegenError::Abi("va_start outside variadic function".into()))?;
                 let rd = self.vreg(f.first_result(inst));
                 self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: i32::from(count) * 8 } });
@@ -1416,6 +1416,7 @@ impl<'a> Lower<'a> {
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
         let abi = classify(sig, &extra, self.c.win64)?;
+        let win64 = crate::abi::uses_win64(sig, self.c.win64);
         let tail = self.c.tail_call == Some(inst);
         self.c.has_calls |= !tail;
         if !tail {
@@ -1454,7 +1455,7 @@ impl<'a> Lower<'a> {
         let arg_reg = |me: &mut Self, a: Value, k: usize| {
             let ty = me.ty(a);
             let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
-            if me.c.win64 && ty == Type::V128 {
+            if win64 && ty == Type::V128 {
                 let slot = me.scratch_slot(16, 16);
                 let mem = AMode::Slot { slot, off: 0 };
                 let value = me.reg(a);
@@ -1491,7 +1492,7 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let rs = arg_reg(self, a, k);
-                let op = if ty.is_int() || (self.c.win64 && ty == Type::V128) { StoreOp::Q64 } else { store_op(ty) };
+                let op = if ty.is_int() || (win64 && ty == Type::V128) { StoreOp::Q64 } else { store_op(ty) };
                 self.emit(MInst::Store { op, rs, mem });
             }
         }
@@ -1502,14 +1503,14 @@ impl<'a> Lower<'a> {
             let ArgLoc::Reg(p) = loc else { continue };
             let ty = self.ty(a);
             let r = arg_reg(self, a, k);
-            if self.c.win64 && sig.variadic_from.is_some() && ty.is_float() {
+            if win64 && sig.variadic_from.is_some() && ty.is_float() {
                 let bits = self.new_int();
                 self.emit(MInst::XmmToGpr { sz: Sz::from_bits(ty.bits()), rd: bits, rn: r });
                 let gp = crate::abi::WIN_ARGS[hw(p) as usize];
                 moves.push((rr(gp), bits, Type::I64));
                 uses.insert(gp);
             }
-            let carrier = if self.c.win64 && ty == Type::V128 { Type::PTR } else { ty };
+            let carrier = if win64 && ty == Type::V128 { Type::PTR } else { ty };
             moves.push((Reg::preg(p), r, carrier));
             uses.insert(p);
         }
@@ -1531,9 +1532,9 @@ impl<'a> Lower<'a> {
             self.emit(MInst::TailCall { target: t, info });
             return Ok(());
         }
-        let vararg_xmm = sig.variadic_from.filter(|_| !self.c.win64).map(|_| abi.num_xmm);
+        let vararg_xmm = sig.variadic_from.filter(|_| !win64).map(|_| abi.num_xmm);
         let nounwind = matches!(target, Ok(RelocTarget::Func(id)) if self.decls.func(id).nounwind);
-        let info = self.add_info(CallInfo { uses, defs, clobbers: call_clobbers(self.c.win64), vararg_xmm, nounwind });
+        let info = self.add_info(CallInfo { uses, defs, clobbers: call_clobbers(win64), vararg_xmm, nounwind });
         match (target, callee) {
             (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
                 let kind = match &self.decls.func(id).name[crate::X86_INTRINSIC_PREFIX.len()..] {

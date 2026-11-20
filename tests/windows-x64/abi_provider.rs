@@ -49,3 +49,13 @@ pub fn quad_widen(a: i128, b: f64) -> f128 { a as f128 + b as f128 }
 
 #[inline(never)]
 pub fn quad_narrow(a: f128) -> (i128, u32, f64) { (a as i128, a as u32, a as f64) }
+
+#[inline(never)]
+pub extern "sysv64" fn weighted(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: f64) -> u64 {
+    a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + h as u64
+}
+
+#[inline(never)]
+pub extern "C" fn invoke_sysv(f: extern "sysv64" fn(u64, u64, u64, u64, u64, u64, u64, f64) -> u64) -> u64 {
+    f(1, 2, 3, 4, 5, 6, 7, 11.0)
+}

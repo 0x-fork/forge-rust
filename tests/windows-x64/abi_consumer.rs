@@ -2,6 +2,8 @@
 use abi_provider::*;
 
 fn main() {
+    assert_eq!(weighted(1, 2, 3, 4, 5, 6, 7, 11.0), 151);
+    assert_eq!(invoke_sysv(core::hint::black_box(weighted)), 151);
     let record = core::hint::black_box(records as extern "C" fn(Three, Large, f64, u64, Three) -> Large);
     assert_eq!(record(Three([1, 3, 5]), Large([17, 19, 23]), 7.5, 29, Three([2, 4, 8])), Large([22, 36, 27]));
     let x = core::hint::black_box(0x7766_5544_3322_1100_ffee_ddcc_bbaa_9988u128);
