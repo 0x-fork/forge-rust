@@ -592,6 +592,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         let mut p = P { lexed: &chunks[ci], pos };
         p.expect_ident("align")?;
         let align = p.alignment()?;
+        let zeroed = m.decls.data(id).kind == DataKind::Zeroed;
         let (bytes, mut relocs) = if p.eat_ident("zero") {
             let size: usize = p.integer("zero-fill size")?;
             let mut bytes = Vec::new();
@@ -604,14 +605,23 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 Some(Tok::Str(i)) => p.lexed.strings[i].clone(),
                 _ => return p.err("expected string"),
             };
+            if zeroed && bytes.iter().any(|&b| b != 0) {
+                return p.err("nonzero initializer for bss");
+            }
             (bytes, Vec::new())
         };
         while p.eat_ident("reloc") {
-            let offset = p.integer("relocation offset")?;
+            let offset: u32 = p.integer("relocation offset")?;
+            if zeroed || bytes.len().saturating_sub(offset as usize) < Type::PTR.bytes() as usize {
+                return p.err("relocation has no initialized pointer-sized slot");
+            }
             let name = p.sym()?;
             let target = lookup_sym(&m, name).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)?;
             let addend = p.offset()?;
             relocs.push(DataReloc { offset, target, addend });
+        }
+        if !p.at_eol() {
+            return p.err("unexpected token after data contents");
         }
         m.decls.define_data(id, align, bytes, relocs);
     }
@@ -1249,6 +1259,17 @@ fn parse_bc<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>) -> R<BlockC
 #[cfg(test)]
 mod metadata_tests {
     use super::parse_module;
+
+    #[test]
+    fn data_relocations_require_a_complete_initialized_pointer_slot() {
+        for data in ["rodata align 1 zero 8 reloc 1 @x", "data align 8 zero 8 reloc 4294967295 @x",
+            "bss align 8 zero 8 reloc 0 @x", "bss align 1 = \"a\"", "rodata align 1 zero 8 junk"] {
+            assert!(parse_module(&format!("data @x local {data}")).is_err(), "{data}");
+        }
+        let m = parse_module("data @x local rodata align 1 zero 9 reloc 1 @x-4").unwrap();
+        assert_eq!(m.decls.datas[0].relocs[0].offset, 1);
+        assert_eq!(m.decls.datas[0].relocs[0].addend, -4);
+    }
 
     #[test]
     fn malformed_layout_and_argument_metadata_are_parse_errors() {
