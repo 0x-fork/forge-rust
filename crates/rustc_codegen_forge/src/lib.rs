@@ -175,7 +175,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         // The native code of the dependencies that left it to this link.
         match driver::deferred_objects(outputs) {
             Ok(more) => modules.modules.extend(more),
-            Err(e) => sess.dcx().fatal(format!("rustc_codegen_forge: {e}")),
+            Err(e) => lto::missing_native_code(sess, e),
         }
         (modules, products)
     }

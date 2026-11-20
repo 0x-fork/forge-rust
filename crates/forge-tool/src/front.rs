@@ -720,6 +720,60 @@ fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
     h.hex()
 }
 
+/// A default build in a package directory needs no Cargo query if it has
+/// no library target. Leave all package and target selection to Cargo.
+fn default_build_is_bin_only(args: &[String], dir: &Path) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "build" | "b" | "--release" | "--locked" | "--offline" | "--frozen" | "--quiet" | "-q" => {}
+            "--target" if args.next().is_some() => {}
+            _ if arg.starts_with("--target=") => {}
+            _ => return false,
+        }
+    }
+    if dir.join("src/lib.rs").exists() {
+        return false;
+    }
+    let Some(doc) = fs::read_to_string(dir.join("Cargo.toml")).ok().and_then(|s| toml_edit::Document::parse(s).ok()) else {
+        return false;
+    };
+    doc.contains_key("package") && !doc.contains_key("lib") && doc.get("workspace").is_none_or(|w| w.get("default-members").is_none())
+}
+
+/// Cargo can publish an rlib for use by plain rustc. Its whole dependency
+/// closure needs native objects, including when Cargo reuses a dependency
+/// from a previous executable build. Ask Cargo which targets it selected:
+/// a workspace's default members and explicit package/target selectors can
+/// both change the answer without changing any compiler arguments.
+fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path) -> bool {
+    match parsed.subcommand.as_deref() {
+        Some("rustc") => return true, // arbitrary trailing rustc arguments
+        Some("b" | "build") => {}
+        _ => return false,
+    }
+    if default_build_is_bin_only(&parsed.cargo, dir) {
+        return false;
+    }
+    let graph = Command::new(&toolchain.cargo).env("RUSTC", &toolchain.rustc).args(&parsed.cargo).args(["-Zunstable-options", "--unit-graph"]).output();
+    let roots_publish = || -> Option<bool> {
+        let output = graph.ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let graph: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        let units = graph["units"].as_array()?;
+        for index in graph["roots"].as_array()? {
+            let unit = units.get(usize::try_from(index.as_u64()?).ok()?)?;
+            if unit["mode"].as_str()? == "build" && unit["target"]["crate_types"].as_array()?.iter().any(|ty| ty == "lib" || ty == "rlib") {
+                return Some(true);
+            }
+        }
+        Some(false)
+    };
+    roots_publish().unwrap_or(true)
+}
+
 /// Where it is noted that the builds of the current directory with this
 /// plugin have a unit LLVM links, and keep the native code of their
 /// libraries (`FORGE_LAZY_LIBS=0`).
@@ -874,6 +928,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
                     cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
                 }
             }
+            let lto_mode = cmd.get_envs().find(|(k, _)| *k == "FORGE_LTO").and_then(|(_, v)| v.map(OsStr::to_owned)).or_else(|| std::env::var_os("FORGE_LTO"));
+            if lto_mode.as_deref() == Some(OsStr::new("auto"))
+                && std::env::var_os("FORGE_LAZY_LIBS").as_deref() != Some(OsStr::new("0"))
+                && publishes_rlib(parsed, &tc, &dir) {
+                cmd.env("FORGE_LAZY_LIBS", "0");
+            }
             if configured != "abort" || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
             } else {
@@ -899,7 +959,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
                     Some(flags) => {
                         // Another backend's doc tests link the libraries'
                         // own objects.
-                        if !flags.contains(&*plugin.to_string_lossy()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
+                        if !flags.split('\x1f').any(|f| f.strip_prefix("-Zcodegen-backend=") == Some(plugin.to_string_lossy().as_ref())) {
                             cmd.env("FORGE_LAZY_LIBS", "0");
                         }
                         cmd.env("CARGO_ENCODED_RUSTDOCFLAGS", flags);
@@ -907,9 +967,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
                     None => {
                         note("rustdocflags are set in a cargo config: doc tests are compiled with LLVM");
                         // They link the libraries' own objects.
-                        if std::env::var_os("FORGE_LAZY_LIBS").is_none() {
-                            cmd.env("FORGE_LAZY_LIBS", "0");
-                        }
+                        cmd.env("FORGE_LAZY_LIBS", "0");
                     }
                 }
             }
@@ -984,14 +1042,15 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
         // (the wrapper's `Invocation::deferred_side`): once, the build
         // goes on with the libraries compiled whole, and the next builds
         // of this directory start that way.
-        let wants_eager = !eager && log.lines().any(|l| l.starts_with("eager\t"));
+        let persist_eager = log.lines().any(|l| l.starts_with("eager\t"));
+        let wants_eager = !eager && (persist_eager || log.lines().any(|l| l.starts_with("repair\t")));
         if (new.is_empty() && !wants_eager) || status.as_ref().is_ok_and(|s| s.success()) {
             break;
         }
         if wants_eager {
             eager = true;
             cmd.env("FORGE_LAZY_LIBS", "0");
-            if let Some(p) = &eager_note {
+            if persist_eager && let Some(p) = &eager_note {
                 let _ = p.parent().map(fs::create_dir_all);
                 let _ = fs::write(p, b"");
             }

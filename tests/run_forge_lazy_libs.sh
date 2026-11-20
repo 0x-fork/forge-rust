@@ -38,10 +38,10 @@ stubs() {
 }
 
 W=$T/ws
-mkdir -p $W/app/src $W/base/src $W/mid/src $W/mid/tests $W/shim/src $W/arch/src $W/mac/src $W/hostdep/src $W/both/src
+mkdir -p $W/app/src $W/base/src $W/mid/src $W/mid/tests $W/shim/src $W/dynamic/src $W/arch/src $W/mac/src $W/hostdep/src $W/both/src $W/script/src $W/mid/benches
 cat > $W/Cargo.toml <<'EOF'
 [workspace]
-members = ["app", "base", "mid", "shim", "arch", "mac", "hostdep", "both"]
+members = ["app", "base", "mid", "shim", "dynamic", "arch", "mac", "hostdep", "both", "script"]
 resolver = "2"
 EOF
 pkg() { # pkg <name> <deps lines> [lib lines]
@@ -120,6 +120,9 @@ pub extern "C" fn shim_len() -> u32 {
     mid::summary(3).len() as u32
 }
 EOF
+pkg dynamic 'mid = { path = "../mid" }' '[lib]
+crate-type = ["dylib"]'
+cp "$W/shim/src/lib.rs" "$W/dynamic/src/lib.rs"
 pkg arch 'mid = { path = "../mid" }
 base = { path = "../base" }' '[lib]
 crate-type = ["staticlib"]'
@@ -152,6 +155,12 @@ pub fn answer(_: TokenStream) -> TokenStream {
     hostdep::text().parse().unwrap()
 }
 EOF
+pkg script "" '[build-dependencies]
+hostdep = { path = "../hostdep" }'
+echo 'fn main() { assert_eq!(hostdep::text(), "42"); }' > "$W/script/build.rs"
+echo 'fn main() {}' > "$W/script/src/main.rs"
+printf '\n[[bench]]\nname = "check"\nharness = false\n' >> "$W/mid/Cargo.toml"
+echo 'fn main() { assert_eq!(mid::summary(3), "three/9/7"); }' > "$W/mid/benches/check.rs"
 cat > $W/main.c <<'EOF'
 #include <stdio.h>
 unsigned arch_len(void);
@@ -174,15 +183,31 @@ check "the executable runs" "$WANT" "$($D/app)"
 check "... and is the same file" "$(md5 -q $T/app-eager)" "$(md5 -q $D/app)"
 
 # --- what links the stubs without the whole-program step
-log=$($FORGE build --release --target $TRIPLE -p shim -p arch -p both 2>&1); st=$?; check "a cdylib, a staticlib and a cdylib+rlib above stubs build" 0 $st
-[ $st = 0 ] || echo "$log" | tail -30
-check "... a library with another form keeps its code" "base mid" "$(stubs $D)"
+# Independent cargo processes share both the target directory and the store.
+$FORGE build --release --target $TRIPLE -p shim -p dynamic >"$T/shim.log" 2>&1 &
+shim_pid=$!
+$FORGE build --release --target $TRIPLE -p arch >"$T/arch.log" 2>&1 &
+arch_pid=$!
+wait "$shim_pid"; st=$?; check "a cdylib and dylib above stubs build" 0 $st
+[ $st = 0 ] || tail -30 "$T/shim.log"
+wait "$arch_pid"; st=$?; check "a concurrent staticlib build succeeds" 0 $st
+[ $st = 0 ] || tail -30 "$T/arch.log"
 check "the cdylib has the code" 9 "$(/usr/bin/python3 -c "import ctypes; print(ctypes.CDLL('$D/libshim.dylib').shim_len())" 2>&1)"
-check "the cdylib+rlib has the code" 3 "$(/usr/bin/python3 -c "import ctypes; print(ctypes.CDLL('$D/libboth.dylib').both_len())" 2>&1)"
+check "the dylib exports its function" 9 "$(/usr/bin/python3 -c "import ctypes; print(ctypes.CDLL('$D/libdynamic.dylib').shim_len())" 2>&1)"
 cc -o $T/cmain $W/main.c $D/libarch.a 2>$T/cc.log; check "the staticlib links into a C program" 0 $?
 check "... which runs" 49 "$($T/cmain 2>&1)"
 kept=$(find $D -name '*.forge-native-*.o' | wc -l | tr -d ' ')
 check "the native objects are kept next to the modules" 2 "$kept"
+
+# A public rlib and its transitive dependencies can be linked outside Forge.
+log=$($FORGE build --release --target $TRIPLE -p both -p mid 2>&1); check "publish a plain rlib and a cdylib+rlib" 0 $?
+check "... native objects throughout their dependency closure" "" "$(stubs $D)"
+check "the cdylib+rlib has the code" 3 "$(/usr/bin/python3 -c "import ctypes; print(ctypes.CDLL('$D/libboth.dylib').both_len())" 2>&1)"
+printf 'fn main() { println!("{}", mid::summary(2)); }\n' > "$T/external.rs"
+base_dir=$(dirname "$(find "$D" -name 'libbase-*.rlib' -not -path '*/.forge-ids/*' | head -1)")
+"$HOME/.cargo/bin/rustc" +nightly --edition=2021 "$T/external.rs" --extern mid="$(find "$D" -name 'libmid-*.rmeta' -not -path '*/.forge-ids/*' | head -1)" --extern mid="$(find "$D" -name 'libmid-*.rlib' -not -path '*/.forge-ids/*' | head -1)" -L "dependency=$base_dir" -o "$T/external"
+check "plain rustc links the published library" 0 $?
+check "... its transitive library runs" "two/9/7" "$("$T/external" 2>&1)"
 log=$($FORGE test --release --target $TRIPLE -p mid 2>&1); st=$?
 check "unit, integration and doc tests above stubs pass" 0 $st
 [ $st = 0 ] || echo "$log" | tail -20
@@ -190,10 +215,42 @@ contains "... the unit test ran" "test tests::unit ... ok" "$log"
 contains "... the integration test ran" "test integration ... ok" "$log"
 contains "... the doc test ran" "test mid/src/lib.rs - summary (line 1) ... ok" "$log"
 
+log=$(FORGE_LTO_ONLY=nothing $FORGE bench --target $TRIPLE -p mid --bench check 2>&1); st=$?
+check "a bench linking rlibs without whole-program codegen runs" 0 $st
+[ $st = 0 ] || echo "$log" | tail -15
+
+# A doc test may use the default LLVM backend even in an explicitly lazy build.
+log=$(FORGE_LAZY_LIBS=1 RUSTDOCFLAGS="-Zcodegen-backend=llvm" $FORGE test --doc --release --target $TRIPLE -p mid 2>&1); st=$?
+check "LLVM doc tests use whole libraries even with FORGE_LAZY_LIBS=1" 0 $st
+[ $st = 0 ] || echo "$log" | tail -15
+
 # --- an executable that does not take the whole-program step
 log=$(FORGE_LTO_ONLY=nothing $FORGE build --release --target $TRIPLE -p app 2>&1); check "an executable that links none of the modules builds" 0 $?
 check "... its libraries are still stubs" "base mid" "$(stubs $D)"
 check "... and runs" "$WANT" "$($D/app)"
+
+# Force a new link after losing a module (the interrupted target is reused).
+module=$(find "$D" -name 'libbase-*.forge-lto' -not -path '*/.forge-ids/*' | head -1)
+rm "$module"
+printf '\n// relink after interrupted output\n' >> "$W/app/src/main.rs"
+log=$(FORGE_LTO_ONLY=nothing $FORGE build --release --target $TRIPLE -p app 2>&1); st=$?
+check "a new link recovers a missing stub module" 0 $st
+[ $st = 0 ] || echo "$log" | tail -15
+check "... the recovered executable runs" "$WANT" "$($D/app)"
+rm -r "$W/target"
+rm -rf "$FORGE_HOME/store/v1/eager"
+
+# Switching one producer to LLVM must discard the sidecar from its previous
+# Forge build. Otherwise a later whole-program link can use the old body.
+log=$($FORGE build --release --target $TRIPLE -p app 2>&1); check "prime sidecars before fallback" 0 $?
+sed -i '' 's/AtomicU32::new(40)/AtomicU32::new(50)/' "$W/base/src/lib.rs"
+log=$(FORGE_TEST_PANIC=base $FORGE build --release --target $TRIPLE -p app 2>&1); st=$?
+check "rebuild with an LLVM dependency after a source change" 0 $st
+check "fallback uses the new body" "two/9/7 51 #7 42" "$($D/app)"
+check "LLVM producer has no stale module" "" "$(find "$D" -name 'libbase-*.forge-lto' -not -path '*/.forge-ids/*')"
+sed -i '' 's/AtomicU32::new(50)/AtomicU32::new(40)/' "$W/base/src/lib.rs"
+rm -r "$W/target"
+rm -rf "$FORGE_HOME/store/v1/llvm-only"
 
 # --- an executable LLVM links: the libraries are compiled whole
 log=$(FORGE_TEST_PANIC=app $FORGE build --release --target $TRIPLE -p app 2>&1); check "an executable the plugin panics on builds" 0 $?
@@ -229,6 +286,10 @@ check "... runs" "$WANT" "$($W/target/release/app)"
 log=$($FORGE build --release -p app 2>&1); check "the next build too" 0 $?
 case "$log" in *"is linked by LLVM"*) echo "FAIL  ... without building twice"; fails=$((fails + 1)) ;; *) echo "ok    ... without building twice" ;; esac
 check "... no stub" "" "$(stubs $W/target/release)"
+rm -r "$W/target" "$FORGE_HOME/store/v1/eager"
+log=$($FORGE build --release -p script 2>&1); st=$?
+check "a build script runs with its optimized build dependency" 0 $st
+[ $st = 0 ] || echo "$log" | tail -15
 sed -i '' '/build-override/,$d' $W/Cargo.toml
 rm -rf $FORGE_HOME/store/v1/eager
 

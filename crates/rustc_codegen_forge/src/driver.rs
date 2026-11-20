@@ -457,10 +457,11 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
     let next = std::sync::atomic::AtomicUsize::new(0);
     let later: std::sync::Mutex<Vec<usize>> = Default::default();
     let failed: std::sync::Mutex<Option<String>> = Default::default();
+    let config = std::env::var_os("__FORGE_CONFIG_ID");
     let one = |i: usize, wait: bool| {
         let (krate, module, object) = &todo[i];
         let t = Instant::now();
-        match crate::lto::native_object(module, &opts, object, wait) {
+        match crate::lto::native_object(module, &opts, object, wait, config.as_deref()) {
             Ok(true) => {
                 if crate::env_flag("FORGE_TIME") {
                     eprintln!("[forge] native code of `{krate}` from {} in {:?}", module.display(), t.elapsed());
@@ -749,7 +750,7 @@ fn emit_module(
     let mut write_lto = |m: &crate::backend::ir::Module| {
         if let crate::lto::Role::Write(path) = &module.lto {
             let t = Instant::now();
-            written = Some(crate::lto::write_as(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level), deferred));
+            written = Some(crate::lto::write_as(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level), deferred.then_some(module.opts.triple.as_str())));
             if crate::env_flag("FORGE_TIME") {
                 eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
             }

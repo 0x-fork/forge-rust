@@ -1003,9 +1003,16 @@ from the module: a test harness, a doc test, a `cdylib`, a `staticlib`,
 a `dylib`, an executable that could not link the modules. The plugin
 compiles the module into the object the library would have made, keeps
 it next to the module (`lib<name>.forge-native-*.o`) for the next link,
-and links it as one of the crate's own objects.
+and links it as one of the crate's own objects. The cache key includes
+the module contents and compiler configuration. If an interrupted target
+directory contains a stub whose module is missing, Forge retries the
+build with native libraries.
 
-A library keeps its native code when:
+A library keeps its native code in the following cases.
+
+* Cargo selects an rlib as a build product, or the command is `forge rustc`.
+  These builds keep native code throughout the dependency graph so plain
+  rustc can consume the rlib.
 
 * the same compilation makes another form of it (`["cdylib", "rlib"]`,
   `["staticlib", "rlib"]`), it is a proc-macro, a test, part of the
