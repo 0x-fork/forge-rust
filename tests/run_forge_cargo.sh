@@ -154,6 +154,12 @@ log=$($FORGE build --release 2>&1); check "include_str! file changed back" "$ref
 # path in this target dir, and a workspace member's paths are not remapped.)
 check "... and that came from the store, except the unit that embeds its path" 1 "$(compiled "$log")"
 APP_STAMP=v2 $FORGE build -q --release; check "env!() variable changed" "hello x data1 v2 42 false" "$(./target/release/app)"
+stamp='left\nright'
+APP_STAMP="$stamp" CARGO_TARGET_DIR="$T/env-literal" $FORGE build -q --release
+check "env!() preserves a literal backslash-n" "hello x data1 $stamp 42 false" "$("$T/env-literal/release/app")"
+stamp=$(printf 'left\\\nright')
+APP_STAMP="$stamp" CARGO_TARGET_DIR="$T/env-lines" $FORGE build -q --release
+check "a line break cannot reuse the literal backslash-n artifact" "hello x data1 $stamp 42 false" "$("$T/env-lines/release/app")"
 $FORGE build -q --release; check "env!() variable unset again" "$ref" "$(./target/release/app)"
 GREETING=bye $FORGE build -q --release; check "build script output changed" "bye x data1 none 42 false" "$(./target/release/app)"
 $FORGE build -q --release; check "build script output changed back" "$ref" "$(./target/release/app)"

@@ -731,9 +731,8 @@ pub fn parse_depinfo(text: &str) -> (Vec<String>, Vec<(String, Option<String>)>)
     let (mut files, mut env) = (Vec::new(), Vec::new());
     for line in text.lines() {
         if let Some(dep) = line.strip_prefix("# env-dep:") {
-            let unesc = |s: &str| s.replace("\\n", "\n").replace("\\r", "\r").replace("\\\\", "\\");
             match dep.split_once('=') {
-                Some((k, v)) => env.push((k.to_string(), Some(unesc(v)))),
+                Some((k, v)) => env.push((k.to_string(), Some(store::unesc(v)))),
                 None => env.push((dep.to_string(), None)),
             }
         } else if let Some(file) = line.strip_suffix(':') {
@@ -2552,6 +2551,13 @@ mod tests {
         let text = "/t/out/libfoo.rmeta: src/lib.rs src/a\\ b.rs /t/build/out/gen.rs\n\n/t/out/foo.d: src/lib.rs src/a\\ b.rs\n\n\
                     src/lib.rs:\nsrc/a\\ b.rs:\n/t/build/out/gen.rs:\n\n# env-dep:CARGO_PKG_NAME=foo\n# env-dep:OUT_DIR=/t/build/out\n# env-dep:MISSING\n";
         let (files, env) = parse_depinfo(text);
+        let (_, escaped) = parse_depinfo(r"# env-dep:LITERAL=C:\\new\\repo
+# env-dep:BREAKS=one\ntwo\rend
+");
+        assert_eq!(escaped, [
+            ("LITERAL".into(), Some(r"C:\new\repo".into())),
+            ("BREAKS".into(), Some("one\ntwo\rend".into())),
+        ]);
         assert_eq!(files, ["src/lib.rs", "src/a b.rs", "/t/build/out/gen.rs"]);
         assert_eq!(
             env,

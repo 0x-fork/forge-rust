@@ -157,7 +157,7 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r")
 }
 
-fn unesc(s: &str) -> String {
+pub(crate) fn unesc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -217,7 +217,12 @@ impl Manifest {
         }
         for (name, value) in &self.env {
             match value {
-                Some(v) => s += &format!("env\t{}\t{}\n", esc(name), esc(v)),
+                Some(v) => {
+                    // Older writers could mistake a literal backslash-n or
+                    // backslash-r for a line break when reading rustc dep-info.
+                    let kind = if v.contains(['\r', '\n']) { "env-multiline" } else { "env" };
+                    s += &format!("{kind}\t{}\t{}\n", esc(name), esc(v));
+                }
                 None => s += &format!("unset\t{}\n", esc(name)),
             }
         }
@@ -249,7 +254,14 @@ impl Manifest {
                     let sha = fields.next()?;
                     m.inputs.push((unesc(fields.next()?), sha.to_string()));
                 }
-                "env" => m.env.push((unesc(fields.next()?), Some(unesc(fields.next()?)))),
+                kind @ ("env" | "env-multiline") => {
+                    let name = unesc(fields.next()?);
+                    let value = unesc(fields.next()?);
+                    if kind == "env" && value.contains(['\r', '\n']) {
+                        return None;
+                    }
+                    m.env.push((name, Some(value)));
+                }
                 "unset" => m.env.push((unesc(fields.next()?), None)),
                 "out" => {
                     let sha = fields.next()?.to_string();
@@ -766,6 +778,11 @@ mod tests {
         let store = Store::open(&dir.join("store")).unwrap();
         let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "libx.rlib", b"hello");
         assert_eq!(Manifest::parse(&m.to_text()), Some(m.clone()));
+        let mut multiline = m.clone();
+        multiline.env.push(("STAMP".into(), Some("part\\\nend".into())));
+        let current = multiline.to_text();
+        assert_eq!(Manifest::parse(&current), Some(multiline));
+        assert!(Manifest::parse(&current.replace("env-multiline\t", "env\t")).is_none());
         assert_eq!(store.manifests(&"a".repeat(64)).collect::<Vec<_>>(), vec![(store.unit_dir(&"a".repeat(64)).join("b".repeat(64)), m.clone())]);
         // A truncated manifest (interrupted write) is not a manifest.
         let text = m.to_text();
