@@ -1254,7 +1254,7 @@ CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo +nightly test --relea
   -p forge-ir -p forge-opt -p forge-interp -p forge-codegen -p forge-aarch64 -p forge-object -p forge
 ```
 
-## Linux: aarch64 and x86_64 (and Windows on ARM, experimental)
+## Linux and experimental Windows targets
 
 `aarch64-unknown-linux-gnu` is a second target: ELF objects with
 `.eh_frame` and `.gcc_except_table`, AAPCS64 variadic calls, TLS descriptors, GOT access for
@@ -1344,6 +1344,8 @@ static executable (`-Ctarget-feature=+crt-static`), a panic backtrace
 through Forge frames, and a panic unwinding out of them to `main` (exit
 status 101) in a build without `-Cpanic=abort`.
 
+### Windows ARM64 MSVC
+
 `aarch64-pc-windows-msvc` writes COFF objects (COMDAT sections, `.pdata` /
 `.xdata`, TEB thread-locals, Windows variadic calls). Eight standard-library programs, including mixed C variadic
 calls, collections and multithreaded 128-bit atomics, run with identical
@@ -1389,11 +1391,68 @@ Out-of-line AArch64 assembly uses COFF sections with SEH annotations for
 the wrapper’s frame and saved registers. The execution test looks up an
 instruction inside the assembly block with `RtlLookupFunctionEntry`.
 
+### Windows x64 GNU
+
+`x86_64-pc-windows-gnu` can host rustc's Forge backend DLL and the `forge.exe`
+Cargo frontend. It requires a MinGW-w64 GNU toolchain and an x86-64-v2 CPU.
+The port uses positional RCX/RDX/R8/R9 and XMM0–3 arguments, 32 bytes of
+caller home space and rustc's aggregate classification. AMD64 COFF files carry
+COMDATs, image-relative unwind entries, native PE TLS and DLL data imports.
+Large fixed frames call `___chkstk_ms`. Panic cleanups and catches use SEH,
+with the MinGW personality's LSDA directly after its RVA in `.xdata`.
+
+From a native Windows GNU PowerShell, select the same nightly for the DLL and
+its clients. The November 13 nightly was used for these tests.
+
+```powershell
+$tc = 'nightly-2026-11-13-x86_64-pc-windows-gnu'
+rustup toolchain install $tc --profile minimal --component rustc-dev,rust-src,llvm-tools
+$env:RUSTUP_TOOLCHAIN = $tc
+$bin = Split-Path (rustup which --toolchain $tc rustc)
+$env:PATH = "$bin;$env:PATH"
+$env:FORGE_EXPERIMENTAL_WINDOWS = '1'
+cargo build -p rustc_codegen_forge -p forge-tool -j 16
+$env:FORGE_BACKEND = (Resolve-Path target/debug/rustc_codegen_forge.dll).Path
+.\target\debug\forge.exe "+$tc" build --manifest-path bench/realworld/Cargo.toml --release -j 16
+```
+
+Use these commands from the checkout for differential testing. The Rust suite
+checks stdout, stderr and expected exit codes at O0 and O3. Panic messages
+normalize thread IDs and the deliberately failing libtest harness also normalizes
+elapsed time. The FFI suites link
+LLVM and Forge producers and consumers in both directions.
+
+```powershell
+.\scripts\windows\test-x64.ps1 -Suite All
+.\scripts\windows\test-x64-ffi.ps1
+.\scripts\windows\test-x64-rust-abi.ps1
+.\scripts\windows\test-x64-workloads.ps1
+```
+
+To compile and test the workspace with Cargo invoking the backend directly,
+keep the bootstrap DLL in its original directory and use a separate target
+directory. The C/C++ test drivers use GCC and G++.
+
+```powershell
+$env:FORGE_TEST_TRIPLE = 'x86_64-pc-windows-gnu'
+$env:FORGE_TEST_CC = 'gcc'
+$env:FORGE_TEST_CXX = 'g++'
+$env:CARGO_ENCODED_RUSTFLAGS = "-Zcodegen-backend=$env:FORGE_BACKEND"
+cargo build --workspace --target-dir target/forge-native -j 16
+cargo test --workspace --target-dir target/forge-native -j 16
+Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
+```
+
+These checks use the nightly's precompiled standard library. The optional
+`FORGE_BUILD_STD=1` build also ran an arithmetic executable on Windows. The
+frontend routes `compiler_builtins` through LLVM, and retries `proc_macro`
+with LLVM because Forge lacks scalar f16 support.
+
 ## Unwinding
 
 `panic=unwind` works on aarch64-apple-darwin,
-aarch64-unknown-linux-gnu, x86_64-apple-darwin and
-x86_64-unknown-linux-gnu: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
+aarch64-unknown-linux-gnu, x86_64-apple-darwin, x86_64-unknown-linux-gnu
+and x86_64-pc-windows-gnu: `Drop` runs while a panic unwinds, `catch_unwind` / `resume_unwind` work, a panic in a destructor
 during unwinding aborts like with LLVM, and libtest harnesses
 (`#[should_panic]`, failing tests) behave the same. `tests/run_unwind.sh`
 compares six programs with LLVM at `-Copt-level` 0 to 3 (for Linux with
@@ -1527,7 +1586,7 @@ objects in `.debug_*` sections.
 
 ## Not supported yet
 
-* Unwinding on Windows (SEH). Foreign
+* Rust panic unwinding on Windows ARM64 MSVC. Foreign
   exceptions are treated like LLVM does (cleanups run, `catch_unwind`
   aborts on them) but are untested.
 * Vectorization of float reductions (would reorder sums: Rust has no
@@ -1548,9 +1607,10 @@ objects in `.debug_*` sections.
   and naked functions; see `crates/rustc_codegen_forge/src/asm.rs`.
 * Debug info beyond line tables (see "Debug info"): no variables, types
   or inlined-function records.
-* Scalar f16/f128 and half SIMD arithmetic. On x86-64, half SIMD
+* Scalar f16 and half SIMD arithmetic. Scalar f128 arithmetic and casts
+  have mixed-backend coverage on Windows x64 GNU. On x86-64, half SIMD
   shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
-  Apple and Windows AArch64 support C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
+  Apple and Windows AArch64 and Windows x64 GNU support C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
 * Apple device binaries have SDK link coverage. Simulator and Mac Catalyst

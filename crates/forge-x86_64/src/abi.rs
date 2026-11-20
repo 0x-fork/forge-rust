@@ -1,4 +1,9 @@
-//! System V AMD64 argument classification (Linux, macOS, BSDs).
+//! AMD64 argument classification. Win64 allocates the first four arguments by
+//! position (RCX/RDX/R8/R9 or XMM0–3) and reserves 32 bytes of home space.
+//! rustc passes 1-, 2-, 4- and 8-byte C aggregates as integers, and larger
+//! or odd-sized aggregates and C i128 arguments by reference.
+//!
+//! System V (Linux, macOS, BSDs):
 //!
 //! * Integer/pointer arguments in rdi, rsi, rdx, rcx, r8, r9; floats and
 //!   16-byte vectors in xmm0-xmm7; the rest on the stack in 8-byte slots

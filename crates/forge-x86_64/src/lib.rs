@@ -1,6 +1,6 @@
 //! # forge-x86_64
 //!
-//! The x86-64 backend of Forge (System V ABI: macOS, Linux).
+//! The x86-64 backend of Forge (System V on macOS/Linux, Win64 on Windows GNU).
 //!
 //! Pipeline per function, the same as the AArch64 backend: (i128
 //! legalization) -> instruction selection ([`lower`]) -> register
@@ -13,14 +13,14 @@
 //!   cases where it could not). Fixed registers (rax/rdx for `div`/`mul`,
 //!   `cl` for shifts, rax for `cmpxchg`) are physical operands surrounded by
 //!   moves.
-//! * [`abi`]: System V argument classification.
+//! * [`abi`]: System V and Win64 argument classification.
 //! * [`lower`]: instruction selection (`lea` address arithmetic, immediate
 //!   and memory operands, compare/test + `jcc`/`setcc`/`cmov` fusion, SSE
 //!   scalar floats, SSE vectors with a lane-wise fallback).
 //! * [`emit`]: frame layout (rbp frames, described by a compact unwind
 //!   encoding that the ELF writer turns into `.eh_frame`), allocator edits,
 //!   encoding ([`encode`]), RIP-relative literal pool, call sites of
-//!   invoking calls for the LSDA (`panic=unwind`, Mach-O and ELF).
+//!   invoking calls for the LSDA (`panic=unwind` on Mach-O, ELF and Windows GNU COFF).
 //!
 //! Darwin and Linux differ in two places: on ELF the address of an exported
 //! symbol is loaded from the GOT (it can be preempted in a shared object),
