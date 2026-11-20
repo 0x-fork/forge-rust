@@ -201,15 +201,43 @@ fn deferred_identity(path: &Path) -> Option<String> {
     use std::io::{BufRead, Read};
     let mut line = String::new();
     std::io::BufReader::new(std::fs::File::open(path).ok()?).take(1024).read_line(&mut line).ok()?;
-    deferred_id_in_header(&line)
+    parse_header(line.strip_suffix('\n')?)?.deferred.map(str::to_owned)
 }
 
-fn deferred_id_in_header(line: &str) -> Option<String> {
-    let fields = line.strip_prefix(MAGIC)?.split_whitespace();
-    if fields.clone().nth(3) != Some("1") {
-        return None;
-    }
-    Some(fields.filter_map(|f| f.strip_prefix("id=")).next().unwrap_or("").to_owned())
+struct Header<'a> {
+    private: usize,
+    asm: usize,
+    level: u8,
+    // Some("") denotes a deferred sidecar predating content identities.
+    deferred: Option<&'a str>,
+    target: Option<&'a str>,
+}
+
+fn parse_header(line: &str) -> Option<Header<'_>> {
+    let mut fields = line.strip_prefix(MAGIC)?.strip_prefix(' ')?.split_ascii_whitespace();
+    let private = fields.next()?.parse().ok()?;
+    let asm = fields.next()?.parse().ok()?;
+    let level = fields.next()?.parse::<u8>().ok().filter(|&n| n <= 3)?;
+    let (deferred, target) = match fields.next() {
+        None | Some("0") => (None, None),
+        Some("1") => {
+            let field = fields.next();
+            let (id, target) = if let Some(id) = field.and_then(|s| s.strip_prefix("id=")) {
+                if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+                (id, Some(fields.next()?))
+            } else {
+                ("", field)
+            };
+            let target = match target {
+                Some(t) => Some(t.strip_prefix("target=").filter(|t| !t.is_empty() && !t.contains('='))?),
+                None => None,
+            };
+            (Some(id), target)
+        }
+        _ => return None,
+    };
+    if fields.next().is_some() { return None; }
+    Some(Header { private, asm, level, deferred, target })
 }
 
 /// The dependencies this crate links statically whose rlibs carry no
@@ -508,7 +536,7 @@ fn read_text(path: &Path, keyed: bool) -> Result<(String, Option<String>), Strin
     let bytes = std::fs::read(path).map_err(err)?;
     let key = keyed.then(|| {
         let header = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-        if let Some(id) = std::str::from_utf8(header).ok().and_then(deferred_id_in_header).filter(|id| !id.is_empty()) {
+        if let Some(id) = std::str::from_utf8(header).ok().and_then(parse_header).and_then(|h| h.deferred).filter(|id| !id.is_empty()) {
             return format!("deferred-{id}");
         }
         file_key(&bytes)
@@ -521,15 +549,7 @@ fn read_text(path: &Path, keyed: bool) -> Result<(String, Option<String>), Strin
 fn scan_text(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
-    let counts = header.strip_prefix(MAGIC).ok_or_else(bad)?;
-    let (counts, target) = counts.split_once(" target=").map_or((counts, None), |(counts, t)| (counts, Some(t.to_string())));
-    let (counts, id) = counts.split_once(" id=").map_or((counts, None), |(counts, id)| (counts, Some(id)));
-    let counts: Vec<usize> = counts.split_whitespace().map(|c| c.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
-    // (A fourth number, 1: the rlib carries no native code.)
-    let (np, na, level) = match counts[..] {
-        [np, na, level] | [np, na, level, 0 | 1] => (np, na, level),
-        _ => return Err(bad()),
-    };
+    let Header { private: np, asm: na, level, deferred, target } = parse_header(header).ok_or_else(bad)?;
     let count = name_count(np, na, rest.len()).ok_or_else(bad)?;
     // Grow from the names actually read instead of reserving a count from disk.
     let mut names = Vec::new();
@@ -540,16 +560,17 @@ fn scan_text(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
     }
     let asm_syms = names.split_off(np);
     let private = names;
-    if let Some(id) = id {
+    if let Some(id) = deferred.filter(|s| !s.is_empty()) {
         let prefix = header.split_once(" 1 id=").ok_or_else(bad)?.0;
-        let expected = module_identity(prefix, target.as_deref().ok_or_else(bad)?, &private, &asm_syms, rest);
+        let expected = module_identity(prefix, target.ok_or_else(bad)?, &private, &asm_syms, rest);
         if id != expected {
             return Err(format!("{}: deferred module contents do not match the header", path.display()));
         }
     }
+    let target = target.map(str::to_owned);
     let ir = text.len() - rest.len();
 
-    let mut scan = Scan { text, ir, private, asm_syms, level: level as u8, target, syms: Vec::new(), funcs: Vec::new(), datas: Vec::new() };
+    let mut scan = Scan { text, ir, private, asm_syms, level, target, syms: Vec::new(), funcs: Vec::new(), datas: Vec::new() };
     if eager {
         return Ok(scan);
     }
@@ -1256,4 +1277,24 @@ fn prefetch_uses_decoded_size_and_keys_the_parsed_generation() {
     let (key, _) = fetch(paths, true, EAGER_MAX).unwrap();
     assert_eq!(key, new_key);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn header_keys_and_ir_scans_accept_the_same_deferred_identity() {
+    let id = "123456789abcdef0123456789abcdef0";
+    for fields in [
+        format!("0 0 3 1 target=x86_64-apple-darwin id={id}"),
+        format!("0 0 3 1 id={id} id={id} target=x86_64-apple-darwin"),
+        "0 0 259".into(),
+        "0 0 3 1 id= target=broken".into(),
+    ] {
+        let header = format!("{MAGIC} {fields}");
+        assert!(parse_header(&header).is_none(), "{header}");
+        assert!(scan_text(Path::new("module"), format!("{header}\n"), true).is_err());
+    }
+    for suffix in ["1", "1 target=aarch64-apple-darwin"] {
+        let h = format!("{MAGIC} 0 0 2 {suffix}");
+        assert_eq!(parse_header(&h).unwrap().deferred, Some(""));
+        assert!(scan_text(Path::new("module"), format!("{h}\n"), true).is_ok());
+    }
 }
