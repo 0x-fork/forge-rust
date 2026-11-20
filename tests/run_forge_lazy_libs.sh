@@ -197,11 +197,12 @@ check "... and runs" "$WANT" "$($D/app)"
 
 # --- an executable LLVM links: the libraries are compiled whole
 log=$(FORGE_TEST_PANIC=app $FORGE build --release --target $TRIPLE -p app 2>&1); check "an executable the plugin panics on builds" 0 $?
-[ $? = 0 ] || true
 contains "... with LLVM" "using LLVM for that crate" "$log"
+check "... in two attempts: the one that panics, the one with whole libraries" 1 "$(echo "$log" | grep -c 'could not compile `app`')"
 check "... its libraries have their code" "" "$(stubs $D)"
 check "... and it runs" "$WANT" "$($D/app)"
 log=$(FORGE_TEST_PANIC=app $FORGE build --release --target $TRIPLE -p app 2>&1); check "the next build too" 0 $?
+check "... in one attempt" 0 "$(echo "$log" | grep -c 'could not compile')"
 check "... without stubs" "" "$(stubs $D)"
 check "... and it runs" "$WANT" "$($D/app)"
 

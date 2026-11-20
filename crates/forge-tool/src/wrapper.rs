@@ -930,6 +930,11 @@ fn note_backend_failure(ctx: &Ctx, inv: &Invocation, marker: &Path, code: Option
     let _ = fs::create_dir_all(marker.parent().unwrap());
     if fs::write(marker, format!("{}: {reason}\n", inv.crate_name)).is_ok() {
         session_log(ctx, "fallback", inv, 0, 0, &reason);
+        // LLVM will link this unit: the build the front-end runs next
+        // compiles the libraries whole (see `run_invocation`).
+        if inv.is_link() && inv.deferred_side() {
+            session_log(ctx, "eager", inv, 0, 0, "");
+        }
     }
 }
 
