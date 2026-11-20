@@ -3237,7 +3237,7 @@ impl Emitter<'_> {
         }
     }
 
-    /// ldp/stp of two 8- or 16-byte registers at `m` and `m + size`; two
+    /// ldp/stp of two 4-, 8- or 16-byte registers at `m` and `m + size`; two
     /// single accesses when the offset is not a scaled 7-bit immediate.
     #[allow(clippy::too_many_arguments)]
     fn mem_pair(&mut self, load: bool, base_word: u32, log2: u32, fp: bool, r1: u32, r2: u32, m: AMode) -> R<()> {
@@ -3249,14 +3249,13 @@ impl Emitter<'_> {
             _ => return err("internal: register-offset load/store pair"),
         };
         let size = 1i64 << log2;
+        let pair = |rn, disp| match log2 {
+            2 => enc_ldp_stp_32(load, fp, r1, r2, rn, disp),
+            4 => enc_ldp_stp_q(load, r1, r2, rn, disp),
+            _ => enc_ldp_stp(load, fp, 2, r1, r2, rn, disp),
+        };
         if off % size == 0 && (-64 * size..64 * size).contains(&off) {
-            self.put(if log2 == 4 {
-                enc_ldp_stp_q(load, r1, r2, base, off as i32)
-            } else if log2 == 2 {
-                enc_ldp_stp_w(load, r1, r2, base, off as i32)
-            } else {
-                enc_ldp_stp(load, fp, 2, r1, r2, base, off as i32)
-            });
+            self.put(pair(base, off as i32));
             return Ok(());
         }
         // Out of reach from sp, but within reach below x29.
@@ -3266,13 +3265,7 @@ impl Emitter<'_> {
             && (1..=64 * size).contains(&d)
         {
             let d = -d as i32;
-            self.put(if log2 == 4 {
-                enc_ldp_stp_q(load, r1, r2, 29, d)
-            } else if log2 == 2 {
-                enc_ldp_stp_w(load, r1, r2, 29, d)
-            } else {
-                enc_ldp_stp(load, fp, 2, r1, r2, 29, d)
-            });
+            self.put(pair(29, d));
             return Ok(());
         }
         // Out of reach of both: from x16, when several pairs share it.
@@ -3280,13 +3273,7 @@ impl Emitter<'_> {
             && let Some(d) = self.far_disp(off, size, |em, b| em.far_pairs_ahead(b))
         {
             let d = d as i32;
-            self.put(if log2 == 4 {
-                enc_ldp_stp_q(load, r1, r2, 16, d)
-            } else if log2 == 2 {
-                enc_ldp_stp_w(load, r1, r2, 16, d)
-            } else {
-                enc_ldp_stp(load, fp, 2, r1, r2, 16, d)
-            });
+            self.put(pair(16, d));
             return Ok(());
         }
         // A load overwriting the base register goes last.

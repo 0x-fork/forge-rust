@@ -383,8 +383,13 @@ pub fn enc_ldp_stp(load: bool, fp: bool, mode: u32, rt: u32, rt2: u32, rn: u32, 
 
 /// ldp/stp of w registers (signed offset; a load zero-extends both).
 pub fn enc_ldp_stp_w(load: bool, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+    enc_ldp_stp_32(load, false, rt, rt2, rn, off)
+}
+
+/// ldp/stp of two 32-bit integer (w) or floating-point (s) registers.
+pub fn enc_ldp_stp_32(load: bool, fp: bool, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
     let imm7 = ((off / 4) as u32) & 0x7f;
-    (0b101 << 27) | (2 << 23) | ((load as u32) << 22) | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt
+    (0b101 << 27) | ((fp as u32) << 26) | (2 << 23) | ((load as u32) << 22) | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt
 }
 
 /// ldp/stp of q registers (signed offset), used by inline memcpy.
