@@ -56,8 +56,7 @@ impl<'a> Lower<'a> {
             InstData::Select { cond, args } => self.lower_select(inst, cond, args[0], args[1])?,
             InstData::Load { ty, addr, offset, .. } => {
                 let rd = self.vreg(f.first_result(inst));
-                let mem = self.amode(addr, offset as i64, inst);
-                self.emit(MInst::Load { op: load_op(ty), rd, mem });
+                self.lower_load(rd, ty, addr, offset, inst)?;
             }
             InstData::Store { .. } if self.pair_copy(inst) => {}
             InstData::Store { value, addr, offset, .. } => {
@@ -138,8 +137,7 @@ impl<'a> Lower<'a> {
                 }
                 // x86 loads are acquire loads (TSO).
                 let rd = self.vreg(f.first_result(inst));
-                let mem = self.amode(addr, 0, inst);
-                self.emit(MInst::Load { op: load_op(ty), rd, mem });
+                self.lower_load(rd, ty, addr, 0, inst)?;
             }
             InstData::AtomicStore { order, value, addr } => {
                 let ty = self.ty(value);
@@ -221,6 +219,23 @@ impl<'a> Lower<'a> {
             | InstData::Trap { .. } => {
                 return Err(CodegenError::Invalid("terminator in the middle of a block".into()));
             }
+        }
+        Ok(())
+    }
+
+    fn lower_load(&mut self, rd: Reg, ty: Type, addr: Value, offset: i32, inst: Inst) -> R<()> {
+        let op = load_op(ty);
+        // A Win64 symbol address is RIP-relative. Fold it directly into the
+        // load, including an atomic acquire load of an import or heap handle.
+        if self.c.win64 && let Some(&InstData::SymbolAddr { sym, offset: base }) = self.f.value_inst_data(self.f.resolve(addr))
+            && let Some(offset) = offset.checked_add(base)
+        {
+            let (target, _) = self.symbol_target(sym)?;
+            self.consume(addr);
+            self.emit(MInst::LoadSymbol { op, rd, target, offset });
+        } else {
+            let mem = self.amode(addr, i64::from(offset), inst);
+            self.emit(MInst::Load { op, rd, mem });
         }
         Ok(())
     }
@@ -1233,6 +1248,38 @@ impl<'a> Lower<'a> {
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
+        if self.c.win64 && let Ok(RelocTarget::Func(id)) = target
+            && self.decls.func(id).linkage == Linkage::Import
+            && let Some(op) = self.decls.func(id).name.strip_prefix("__forge_x86_avx2_")
+        {
+            if op == "mask8" && args.len() == 2 && sig.params.len() == 2
+                && sig.params.iter().all(|p| p.ty == Type::V128)
+                && sig.returns.len() == 1 && sig.returns[0].ty == Type::I32 {
+                let rd = self.vreg(self.f.first_result(inst));
+                let [lo, hi] = [args[0], args[1]].map(|v| self.reg(v));
+                self.emit(MInst::Avx2Mask { rd, lo, hi });
+                return Ok(());
+            }
+            if args.len() != 4 || sig.params.len() != 4 || sig.returns.len() != 2
+                || sig.params.iter().chain(&sig.returns).any(|p| p.ty != Type::V128) {
+                return unsupported("AVX2 binary vector operands");
+            }
+            // High byte is the VEX opcode map (1 = 0F, 2 = 0F38).
+            let opcode = match op {
+                "eq8" => 0x174, "eq16" => 0x175, "eq32" => 0x176, "eq64" => 0x229,
+                "and" => 0x1db, "or" => 0x1eb, "xor" => 0x1ef,
+                "add8" => 0x1fc, "add16" => 0x1fd, "add32" => 0x1fe, "add64" => 0x1d4,
+                "sub8" => 0x1f8, "sub16" => 0x1f9, "sub32" => 0x1fa, "sub64" => 0x1fb,
+                "pshufb" => 0x200, "pmulhuw" => 0x1e4, "pmulhw" => 0x1e5,
+                _ => return unsupported(format!("AVX2 intrinsic {op}")),
+            };
+            let args = [args[0], args[1], args[2], args[3]].map(|v| self.reg(v));
+            let lo = self.vreg(self.f.first_result(inst));
+            let upper = self.f.result(inst, 1);
+            let hi = (self.c.uses[upper.index()] > 0).then(|| self.vreg(upper));
+            self.emit(MInst::Avx2Binary { opcode, lo, hi, args });
+            return Ok(());
+        }
         if let Ok(RelocTarget::Func(id)) = target
             && self.decls.func(id).name == "__forge_x86_prefetch"
         {

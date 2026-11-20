@@ -192,6 +192,8 @@ impl CodegenBackend for ForgeCodegenBackend {
     ) {
         hide_rust_symbols_of_executable(sess, &mut crate_info);
         let strip_list = strip_local_labels(sess, &mut crate_info, &compiled_modules, outputs);
+        #[cfg(forge_sectioned_std)]
+        let _sectioned = windows_std_archive(sess, &mut crate_info);
         rustc_codegen_ssa::back::link::link_binary(
             sess,
             &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
@@ -205,6 +207,52 @@ impl CodegenBackend for ForgeCodegenBackend {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// For optimized, stripped executables, use the archive prepared from the
+/// exact same sysroot at backend build time. The original rlib remains the
+/// source of types, crate metadata and native library declarations.
+#[cfg(forge_sectioned_std)]
+fn windows_std_archive(sess: &Session, info: &mut CrateInfo) -> Option<impl Drop + use<>> {
+    use rustc_middle::middle::dependency_format::Linkage;
+    use rustc_session::config::{DebugInfo, OptLevel, Strip};
+    use rustc_structures::CrateType;
+    use std::hash::Hasher;
+
+    if sess.target.llvm_target != "x86_64-pc-windows-gnu"
+        || info.crate_types != [CrateType::Executable]
+        || sess.opts.optimize == OptLevel::No
+        || sess.opts.debuginfo != DebugInfo::None
+        || sess.opts.cg.strip == Strip::None
+        || sess.opts.cg.linker_plugin_lto.enabled()
+        || sess.opts.cg.link_dead_code == Some(true)
+        || sess.opts.unstable_opts.export_executable_symbols
+    {
+        return None;
+    }
+    // Each same-toolchain archive is prepared independently. A custom-built
+    // sysroot crate can coexist with the others.
+    const ARCHIVES: &[(&str, u64, &[u8])] = include!(concat!(env!("OUT_DIR"), "/native-archives.rs"));
+    let formats = info.dependency_formats.get(&CrateType::Executable)?;
+    let dir = rustc_fs_util::TempDirBuilder::new().prefix("forge-std-").tempdir_in(std::env::temp_dir()).ok()?;
+    for &c in &info.used_crates {
+        if formats.get(c) != Some(&Linkage::Static) { continue }
+        let Some(src) = info.used_crate_source.get_mut(&c) else { continue };
+        let Some(path) = src.rlib.as_ref() else { continue };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(&(_, id, bytes)) = ARCHIVES.iter().find(|entry| entry.0 == name) else { continue };
+        let Ok(input) = std::fs::File::open(path) else { continue };
+        // A compiler input is immutable for the duration of the link.
+        let Ok(map) = (unsafe { rustc_data_structures::memmap::Mmap::map(input) }) else { continue };
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        hash.write(&map);
+        if hash.finish() != id { continue }
+        let replacement = dir.path().join(name);
+        if std::fs::write(&replacement, bytes).is_ok() {
+            std::sync::Arc::make_mut(src).rlib = Some(replacement);
+        }
+    }
+    Some(dir)
 }
 
 /// Symbols the symbol table of an executable does not need; the linker is

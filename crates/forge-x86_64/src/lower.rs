@@ -1095,11 +1095,16 @@ impl<'a> Lower<'a> {
                 &self.decls.func(callee).sig
             }
         };
-        if sig.variadic_from.is_some() || sig.returns != f.sig.returns {
+        // A Win64 void wrapper may discard a scalar return in a volatile
+        // register. Both functions must still agree on hidden sret operands.
+        let discarded = self.c.win64 && f.sig.returns.is_empty() && self.c.sret.is_none()
+            && sig.params.iter().all(|p| p.purpose != ArgPurpose::StructReturn)
+            && sig.returns.len() == 1 && sig.returns[0].ty.is_int() && sig.returns[0].ty.bits() <= 64;
+        if sig.variadic_from.is_some() || (!discarded && sig.returns != f.sig.returns) {
             return None;
         }
         let results: SmallVec<[Value; 2]> = f.inst_results(call).collect();
-        if f.list(ret_args) != &results[..] {
+        if !discarded && f.list(ret_args) != &results[..] {
             return None;
         }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();

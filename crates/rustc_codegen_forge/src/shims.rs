@@ -146,9 +146,32 @@ fn create_windows_heap_wrapper(
     let slow_id = mcx.module.declare_func(slow, sig.clone(), Linkage::Import);
     let id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
     let rets: Vec<_> = sig.returns.iter().map(|v| v.ty).collect();
+    // Keep GetProcessHeap and its live arguments out of the hot wrapper's
+    // frame. All three exits from the wrapper can now be sibling calls.
+    let init_name = format!("{wrapper}.init");
+    let init_id = mcx.module.declare_func(&init_name, sig.clone(), Linkage::Local);
+    mcx.module.decls.funcs[init_id.index()].cold = true;
+    mcx.module.decls.funcs[init_id.index()].inline = forge_ir::InlineHint::Never;
+    let mut init_fn = Function::new(init_name, sig.clone());
+    let mut b = FunctionBuilder::new(&mut init_fn, &mut mcx.ssa);
+    let block = b.create_block();
+    let args: Vec<_> = sig.params.iter().map(|v| b.append_block_param(block, v.ty)).collect();
+    b.switch_to_block(block);
+    b.seal_block(block);
+    let call = b.call(get_heap, &[], &[p]);
+    let handle = b.func.first_result(call);
+    let addr = b.symbol_addr(IrSym::Data(cache), 0);
+    // Zero leaves the cache empty. System handles this first allocation
+    // and all higher alignments with its normal failure semantics.
+    b.atomic_store(AtomicOrdering::Relaxed, handle, addr);
+    let call = b.call(slow_id, &args, &rets);
+    let values: Vec<_> = b.func.inst_results(call).collect();
+    b.ret(&values);
+    b.finalize();
+    mcx.module.define_func(init_id, init_fn);
     let mut func = Function::new(wrapper, sig.clone());
     let mut b = FunctionBuilder::new(&mut func, &mut mcx.ssa);
-    let [entry, fallback, lookup, init, ready, use_heap] = [(); 6].map(|_| b.create_block());
+    let [entry, fallback, lookup, init, use_heap] = [(); 5].map(|_| b.create_block());
     let args: Vec<_> = sig.params.iter().map(|v| b.append_block_param(entry, v.ty)).collect();
     let heap = b.append_block_param(use_heap, p);
     b.switch_to_block(entry);
@@ -164,15 +187,9 @@ fn create_windows_heap_wrapper(
     b.brif(cached, use_heap, &[cached], init, &[]);
     b.switch_to_block(init);
     b.seal_block(init);
-    let call = b.call(get_heap, &[], &[p]);
-    let handle = b.func.first_result(call);
-    b.brif(handle, ready, &[], fallback, &[]);
-    b.switch_to_block(ready);
-    b.seal_block(ready);
-    // Successful calls return the same handle throughout the process.
-    // There is no allocator state to publish through this cache.
-    b.atomic_store(AtomicOrdering::Relaxed, handle, addr);
-    b.jump(use_heap, &[handle]);
+    let call = b.call(init_id, &args, &rets);
+    let values: Vec<_> = b.func.inst_results(call).collect();
+    b.ret(&values);
     b.switch_to_block(fallback);
     b.seal_block(fallback);
     let call = b.call(slow_id, &args, &rets);

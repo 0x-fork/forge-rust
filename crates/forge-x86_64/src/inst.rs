@@ -460,6 +460,7 @@ pub enum MInst {
     /// (32-bit results zero the upper half).
     Ext { signed: bool, from: Sz, to: Sz, rd: Reg, rn: Reg },
     Load { op: LoadOp, rd: Reg, mem: AMode },
+    LoadSymbol { op: LoadOp, rd: Reg, target: RelocTarget, offset: i32 },
     Store { op: StoreOp, rs: Reg, mem: AMode },
     StoreImm { sz: Sz, imm: i32, mem: AMode },
     /// rd = cc ? 1 : 0 (zero-extended to 32 bits)
@@ -567,6 +568,9 @@ pub enum MInst {
     /// `after_noreturn`: the instruction before it is a call that never
     /// returns; no code is emitted when that call is what precedes it.
     Trap { code: u16, after_noreturn: bool },
+    /// One packed AVX2 operation with the emitter's volatile YMM scratch.
+    Avx2Binary { opcode: u16, lo: Reg, hi: Option<Reg>, args: [Reg; 4] },
+    Avx2Mask { rd: Reg, lo: Reg, hi: Reg },
     /// Inline memcpy/memmove/memset of `len` constant bytes. For `Set`,
     /// `src` holds the byte replicated to 64 bits.
     MemInline { kind: MemKind, dst: Reg, src: Reg, len: u32 },
@@ -604,6 +608,7 @@ impl MInst {
             | MInst::Setcc { rd, .. }
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
+            | MInst::LoadSymbol { rd, .. }
             | MInst::SymbolAddr { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
             MInst::Alu { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } => {
@@ -727,6 +732,12 @@ impl MInst {
                 }
             }
             MInst::JumpTable { idx, .. } => v(idx, Use),
+            MInst::Avx2Binary { lo, hi, args, .. } => {
+                v(lo, Def);
+                if let Some(hi) = hi { v(hi, Def); }
+                for reg in args { v(reg, Use); }
+            }
+            MInst::Avx2Mask { rd, lo, hi } => { v(rd, Def); v(lo, Use); v(hi, Use); }
             MInst::MemInline { dst, src, .. } => {
                 v(dst, Use);
                 v(src, Use)
@@ -790,6 +801,7 @@ impl MInst {
                 | MInst::MovImm { .. }
                 | MInst::Lea { .. }
                 | MInst::Ext { .. }
+                | MInst::LoadSymbol { .. }
                 | MInst::Load { .. }
                 | MInst::Store { .. }
                 | MInst::StoreImm { .. }

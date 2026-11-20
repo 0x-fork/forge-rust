@@ -156,7 +156,7 @@ pub fn compile_module_hooked(
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
-    forge_opt::optimize_module_hooked(&mut module, opts.opt_level, after_inline);
+    forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple);
     lap("optimize");
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(format!("after optimization: {e}")))?;

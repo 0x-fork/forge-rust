@@ -360,7 +360,8 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
                     && decl.kind != DataKind::ThreadLocal
                 {
                     let name = format!("__imp_{}", decl.name);
-                    let cell = mcx.module.declare_data(&name, decl.linkage, DataKind::Writable);
+                    // An rlib fixes this pointer at link time, including for a mutable pointee.
+                    let cell = mcx.module.declare_data(&name, decl.linkage, DataKind::ReadOnly);
                     let reloc = DataReloc { offset: 0, target: IrSym::Data(id), addend: 0 };
                     mcx.module.decls.define_data(cell, 8, vec![0; 8], vec![reloc]);
                 }

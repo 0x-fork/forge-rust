@@ -9990,7 +9990,7 @@ block6:
 /// The pass over a module, with a split's allowed cost.
 fn fastpath(src: &str, cost: usize) -> (Module, bool) {
     let mut m = parse(src);
-    let changed = crate::fastpath::run_with(&mut m, OptLevel::O3, cost);
+    let changed = crate::fastpath::run_with(&mut m, OptLevel::O3, cost, false);
     verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
     (m, changed)
 }
@@ -10033,7 +10033,7 @@ block2:
     check_runs(&src, &m, &[("get", vec![Val::i64(5), Val::i64(7), Val::i64(9)]), ("get", vec![Val::i64(0), Val::i64(7), Val::i64(9)])]);
     // Once is enough.
     let mut again = m.clone();
-    assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, 8));
+    assert!(!crate::fastpath::run_with(&mut again, OptLevel::O3, 8, false));
 }
 
 /// The rest comes back to the kept part (a loop whose refill calls): the

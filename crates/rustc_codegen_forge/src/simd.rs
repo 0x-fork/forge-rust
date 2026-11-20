@@ -225,6 +225,33 @@ fn store_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, vals
     finish_dest(fx, d);
 }
 
+/// Wide operations are legal inside an AVX2 function or when the
+/// compilation explicitly targets AVX2. The default executable stays portable.
+fn win_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    let sess = fx.tcx.sess;
+    if sess.target.llvm_target != "x86_64-pc-windows-gnu" { return false }
+    if fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "avx2") { return true }
+    let mut enabled = false;
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    if sess.opts.cg.target_cpu.as_deref() == Some("native") {
+        enabled = std::is_x86_feature_detected!("avx2");
+    }
+    for flag in sess.opts.cg.target_feature.split(',') {
+        match flag {
+            "+avx2" => enabled = true,
+            "-avx2" | "-avx" => enabled = false,
+            _ => {}
+        }
+    }
+    enabled
+}
+
+fn avx2_binary<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: &str, a: CValue<'tcx>, b: CValue<'tcx>, ret: CPlace<'tcx>) {
+    let (a, b) = (load_chunks(fx, a, 2), load_chunks(fx, b, 2));
+    let values = fx.lib_call(op, &[Type::V128; 4], &[Type::V128; 2], &[a[0], a[1], b[0], b[1]]);
+    store_chunks(fx, ret, &values);
+}
+
 /// Lane-wise operations on vectors of several 16-byte chunks: one `v128` operation
 /// per 16-byte chunk instead of scalar code per lane (a compare of 32 bytes
 /// is two `pcmpeqb`, not 32 compares and stores). Every chunk of the
@@ -246,6 +273,11 @@ fn try_wide_vector_intrinsic<'tcx>(
                 return false;
             }
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if n == "simd_eq" && !vt.shape.is_float() && k == 2 && win_avx2(fx) {
+                let name = format!("__forge_x86_avx2_eq{}", vt.shape.lane_bits());
+                avx2_binary(fx, &name, x, y, ret);
+                return true;
+            }
             let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
             let mut m = Vec::with_capacity(k as usize);
             for h in 0..k as usize {
@@ -296,6 +328,18 @@ fn try_wide_vector_intrinsic<'tcx>(
                 _ => return false,
             };
             let (x, y) = (op(fx, 0), op(fx, 1));
+            if k == 2 && !vt.shape.is_float() && win_avx2(fx) {
+                let code = match n {
+                    "simd_and" => Some("and".to_owned()), "simd_or" => Some("or".to_owned()),
+                    "simd_xor" => Some("xor".to_owned()),
+                    "simd_add" | "simd_sub" => Some(format!("{}{}", &n[5..], vt.shape.lane_bits())),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    avx2_binary(fx, &format!("__forge_x86_avx2_{code}"), x, y, ret);
+                    return true;
+                }
+            }
             let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
             let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vbinary(bop, vt.shape, a[h], b[h])).collect();
             store_chunks(fx, ret, &v);
@@ -366,6 +410,13 @@ fn try_wide_vector_intrinsic<'tcx>(
                 return false;
             }
             let x = op(fx, 0);
+            if vt.shape == VecShape::I8x16 && k == 2 && win_avx2(fx) {
+                let halves = load_chunks(fx, x, 2);
+                let mask = fx.lib_call("__forge_x86_avx2_mask8", &[Type::V128; 2], &[Type::I32], &halves)[0];
+                let m = fx.bcx.int_cast(mask, rty, false);
+                ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
+                return true;
+            }
             let v = load_chunks(fx, x, k);
             let mut acc = None;
             for h in 0..k {
@@ -1930,6 +1981,10 @@ fn codegen_x86_intrinsic_call<'tcx>(
     if let Some(instruction) = packed && matches!(ret.layout().size.bytes(), 16 | 32) {
         // AVX2 applies these operations independently to each 128-bit half.
         let (x, y) = (op(fx, 0), op(fx, 1));
+        if ret.layout().size.bytes() == 32 && win_avx2(fx) {
+            avx2_binary(fx, &format!("__forge_x86_avx2_{}", &instruction["__forge_x86_".len()..]), x, y, ret);
+            return;
+        }
         let arguments = &[Type::V128, Type::V128];
         if ret.layout().size.bytes() == 16 {
             let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
