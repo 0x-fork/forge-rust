@@ -4,7 +4,7 @@ use crate::entity::*;
 use crate::inst::*;
 use crate::types::*;
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ValueDef {
     /// `n`-th result of an instruction.
     Result(Inst, u16),
@@ -16,19 +16,19 @@ pub enum ValueDef {
     Alias(Value),
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ValueData {
     pub ty: Type,
     pub def: ValueDef,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Results {
     pub first: u32,
     pub len: u16,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct BlockData {
     pub params: SmallVec<[Value; 2]>,
     pub insts: Vec<Inst>,
@@ -36,14 +36,14 @@ pub struct BlockData {
     pub cold: bool,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct StackSlotData {
     pub size: u32,
     pub align: u32,
 }
 
 /// A function body in SSA form.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Function {
     pub name: String,
     pub sig: Signature,

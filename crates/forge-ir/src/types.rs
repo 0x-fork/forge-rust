@@ -2,7 +2,7 @@ use std::fmt;
 
 /// Value types. Pointers are plain integers of the target pointer width
 /// (`I64` on every currently supported target).
-#[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Type {
     I8,
@@ -145,7 +145,7 @@ impl fmt::Display for Type {
 }
 
 /// How a narrow integer argument is extended to register width by the caller.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum ArgExt {
     #[default]
     None,
@@ -154,7 +154,7 @@ pub enum ArgExt {
 }
 
 /// Special roles a parameter can have in the machine calling convention.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum ArgPurpose {
     #[default]
     Normal,
@@ -174,7 +174,7 @@ pub enum ArgPurpose {
     ByVal { size: u32, align: u32 },
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct AbiParam {
     pub ty: Type,
     pub ext: ArgExt,
@@ -195,7 +195,7 @@ impl AbiParam {
 
 /// Calling convention. `Default` is the platform C convention, which is also
 /// what Rust-ABI functions use once rustc has applied its `FnAbi` adjustments.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum CallConv {
     #[default]
     Default,
@@ -205,7 +205,7 @@ pub enum CallConv {
     Cold,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Signature {
     pub params: Vec<AbiParam>,
     pub returns: Vec<AbiParam>,

@@ -560,7 +560,7 @@ const MERGE_SIDE_BLOCKS: usize = 48;
 fn merge_slots(f: &mut Function) -> bool {
     let mut changed = false;
     for _ in 0..MERGE_SCANS {
-        if !merge_scan(f) {
+        if !merge_scan(f, !changed) {
             break;
         }
         changed = true;
@@ -623,7 +623,7 @@ fn lowest_reachable(cfg: &forge_ir::analysis::Cfg, rpo: &[Block], nblocks: usize
     None
 }
 
-fn merge_scan(f: &mut Function) -> bool {
+fn merge_scan(f: &mut Function, untouched: bool) -> bool {
     // The candidates: constant-size copies from a slot into another slot.
     let mut cands: Vec<(Block, u32, Inst)> = Vec::new();
     for &b in &f.layout {
@@ -642,7 +642,7 @@ fn merge_scan(f: &mut Function) -> bool {
         return false;
     }
     let ana = crate::util::analyses_rpo(f);
-    let (escaped, slot_of) = AliasInfo::slots(f);
+    let (escaped, slot_of) = AliasInfo::shared_slots(f, untouched);
     let ns = f.slots.len();
     let mut is_src = BitSet::new(ns);
     let mut is_dst = BitSet::new(ns);

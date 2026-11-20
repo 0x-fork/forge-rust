@@ -54,7 +54,7 @@ impl Summary {
     pub fn arg_readonly(&self, k: usize) -> bool {
         self.no_write && self.arg_nocapture(k) || k < MAX_ARGS && self.readonly >> k & 1 != 0
     }
-    fn encode(self) -> u64 {
+    pub(crate) fn encode(self) -> u64 {
         VALID | (self.no_write as u64) << 62 | (self.ret_fresh as u64) << 61 | (self.nocapture as u64) | (self.readonly as u64) << MAX_ARGS
     }
     fn decode(x: u64) -> Option<Summary> {
@@ -266,9 +266,34 @@ pub struct AttrView<'a> {
     pub hidden: Option<(&'a BitSet, FuncId)>,
 }
 
+thread_local! {
+    static QUERIES: std::cell::RefCell<Option<rustc_hash::FxHashSet<FuncId>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Track precisely which summaries a cached bottom-up pass consulted,
+/// including indirect calls it resolved while rewriting the function.
+pub(crate) fn track_queries<R>(f: impl FnOnce() -> R) -> (R, Vec<FuncId>) {
+    struct Restore(Option<rustc_hash::FxHashSet<FuncId>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { QUERIES.replace(self.0.take()); }
+    }
+    let _guard = Restore(QUERIES.replace(Some(Default::default())));
+    let result = f();
+    let reads = QUERIES.take().unwrap().into_iter().collect();
+    (result, reads)
+}
+
+#[inline]
+fn note_query(id: FuncId) {
+    QUERIES.with_borrow_mut(|reads| {
+        if let Some(reads) = reads { reads.insert(id); }
+    });
+}
+
 impl AttrView<'_> {
     #[inline]
     pub fn get(&self, g: FuncId) -> Option<Summary> {
+        note_query(g);
         if let Some((unordered, me)) = self.hidden
             && (g == me || unordered.contains(g.index()))
         {
@@ -279,6 +304,7 @@ impl AttrView<'_> {
     /// `g` was inferred never to unwind (same visibility rule).
     #[inline]
     pub fn nounwind(&self, g: FuncId) -> bool {
+        note_query(g);
         if let Some((unordered, me)) = self.hidden
             && (g == me || unordered.contains(g.index()))
         {

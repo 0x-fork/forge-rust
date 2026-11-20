@@ -809,8 +809,15 @@ fn emit_module(
         let mut written = Ok(());
         let mut hook = |m: &crate::backend::ir::Module| written = write_lto(m).map(drop);
         let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut hook) } else { None };
+        let body_cache = cache.as_ref().filter(|_| is_whole_program).and_then(|(object, _)| {
+            let mut key = crate::lto::Key::new();
+            key.field(std::env::var_os("__FORGE_LTO_CACHE_ID")?.as_encoded_bytes());
+            key.field(module.opts.triple.as_bytes());
+            key.field(name.as_bytes());
+            Some(object.with_file_name(format!("{}.bodies", key.hex())))
+        });
         let (bytes, _) = prof.generic_activity_with_arg("forge compile module", &*name)
-            .run(|| crate::backend::compile_module_hooked(module.module, &module.opts, hook))
+            .run(|| forge_ir::body_cache::with_body_cache(body_cache, || crate::backend::compile_module_hooked(module.module, &module.opts, hook)))
             .map_err(|e| format!("forge failed to compile {name}: {e}"))?;
         written?;
         bytes

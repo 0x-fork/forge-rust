@@ -803,6 +803,18 @@ impl AliasInfo {
         (escaped, slot_of)
     }
 
+    /// Reuse the slot subset of a preceding pass's alias facts until the
+    /// first mutation. Unlike capture and freshness, these facts do not
+    /// depend on callee summaries.
+    pub(crate) fn shared_slots(f: &Function, untouched: bool) -> (BitSet, Vec<StackSlot>) {
+        if untouched && let Some(facts) = SHARED.with_borrow(|s| s.as_ref().and_then(Clone::clone)) {
+            let slots = (facts.escaped.clone(), facts.slot_of.clone());
+            if crate::options().verify_each { assert!(slots == Self::slots(f)); }
+            return slots;
+        }
+        Self::slots(f)
+    }
+
     /// [`Self::compute`] with the function attributes of `cx`.
     pub fn compute_cx(f: &Function, cx: &crate::PassCtx) -> AliasInfo {
         let ana = crate::util::analyses_rpo(f);

@@ -24,7 +24,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             return merged;
         }
         // Only writes to globally unread, non-escaping slots could be dead.
-        let (escaped, slot_of) = AliasInfo::slots(f);
+        let (escaped, slot_of) = AliasInfo::shared_slots(f, !merged);
         if written_slots.iter().all(|s| escaped.contains(s)) {
             return merged;
         }

@@ -1,0 +1,310 @@
+//! Snapshots of per-function whole-program work. Each caller provides the
+//! phase-specific inputs after inlining or before machine code generation.
+//! The body key also covers SSA numbering, layout and unused table entries.
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::{FuncId, Function, InstData, Module, ModuleDecls, Symbol};
+use bincode::Options;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+thread_local! {
+    static PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// The rustc driver supplies a store generation for this compiler, target,
+/// crate and set of dependency modules. Other optimizer callers run normally.
+pub fn with_body_cache<R>(path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PATH.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(PATH.replace(path));
+    f()
+}
+
+type Digest = [u8; 32];
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Entry {
+    key: Digest,
+    #[serde(with = "serde_bytes")]
+    body: Vec<u8>,
+}
+const MAX_BYTES: u64 = 256 << 20;
+
+#[derive(Default)]
+struct Changes {
+    bytes: usize,
+    entries: Vec<(FuncId, Entry)>,
+}
+
+pub struct FunctionCache {
+    path: PathBuf,
+    common: blake3::Hasher,
+    data: Vec<Digest>,
+    previous: FxHashMap<FuncId, Entry>,
+    changed: Mutex<Changes>,
+}
+
+fn hash_value(value: &impl serde::Serialize) -> Digest {
+    thread_local! {
+        static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    BUFFER.with_borrow_mut(|buf| {
+        buf.clear();
+        bincode::DefaultOptions::new()
+            .serialize_into(&mut *buf, value)
+            .expect("in-memory IR serialization");
+        *blake3::hash(buf).as_bytes()
+    })
+}
+
+impl FunctionCache {
+    pub fn open<C: serde::Serialize>(
+        module: &Module,
+        extension: &str,
+        context: impl FnOnce() -> C,
+    ) -> Option<Self> {
+        let path = PATH.with_borrow(Clone::clone)?.with_extension(extension);
+        if !module.decls.whole_program
+            || module.decls.debug.is_some()
+            || module.defined_funcs().count() < 512
+        {
+            return None;
+        }
+        let d = &module.decls;
+        // The declaration and summary of every callee, including those an
+        // indirect call may resolve to while being optimized.
+        let mut common = blake3::Hasher::new();
+        common.update(path.file_name()?.as_encoded_bytes());
+        common.update(&hash_value(&(
+            context(),
+            d.unwind,
+            d.unreachable_traps,
+            d.no_trap_after_noreturn,
+            d.personality,
+            &d.home,
+            &d.funcs,
+        )));
+        let data = d.datas.iter().map(hash_value).collect();
+        let previous = read_snapshot(&path).unwrap_or_default();
+        Some(Self {
+            path,
+            common,
+            data,
+            previous,
+            changed: Default::default(),
+        })
+    }
+
+    pub fn key(&self, f: &Function, decls: &ModuleDecls) -> Option<Digest> {
+        if f.insts.len() < 32 {
+            return None;
+        }
+        let mut h = self.common.clone();
+        h.update(&hash_value(f));
+        // Late passes can read the data a symbol_addr names, and fold a
+        // load of a relocation into a new symbol_addr. Include the entire
+        // reachable data graph, even when a particular pass reads less.
+        let mut seen = FxHashSet::default();
+        let mut work = Vec::new();
+        for d in &f.insts {
+            if let InstData::SymbolAddr {
+                sym: Symbol::Data(id),
+                ..
+            }
+            | InstData::TlsAddr { data: id } = d
+            {
+                if seen.insert(*id) {
+                    work.push(*id);
+                }
+            }
+        }
+        while let Some(id) = work.pop() {
+            h.update(&id.0.to_le_bytes());
+            // Removed instructions can retain a reference to a stripped
+            // trailing data declaration. Such a body is simply uncached.
+            h.update(self.data.get(id.index())?);
+            for r in &decls.data(id).relocs {
+                if let Symbol::Data(dep) = r.target
+                    && seen.insert(dep)
+                {
+                    work.push(dep);
+                }
+            }
+        }
+        Some(*h.finalize().as_bytes())
+    }
+
+    pub fn restore<T: serde::de::DeserializeOwned>(&self, id: FuncId, key: Digest) -> Option<T> {
+        let saved = self.previous.get(&id)?;
+        if saved.key != key {
+            return None;
+        }
+        bincode::DefaultOptions::new()
+            .with_limit(MAX_BYTES)
+            .deserialize(&saved.body)
+            .ok()
+    }
+
+    pub fn record(&self, id: FuncId, key: Digest, f: &impl serde::Serialize) {
+        let mut body = Vec::new();
+        if bincode::DefaultOptions::new()
+            .serialize_into(&mut body, f)
+            .is_ok()
+        {
+            let mut changed = self.changed.lock().unwrap();
+            if body.len() <= (MAX_BYTES as usize).saturating_sub(changed.bytes) {
+                changed.bytes += body.len();
+                changed.entries.push((id, Entry { key, body }));
+            }
+        }
+    }
+
+    pub fn publish(self) {
+        use std::io::Write;
+        let changes = self.changed.into_inner().unwrap().entries;
+        // A handful of misses costs less to redo than replacing a large snapshot.
+        if changes.len() <= self.previous.len() / 100 {
+            return;
+        }
+        let mut entries = self.previous;
+        entries.extend(changes);
+        let Ok(bytes) = bincode::DefaultOptions::new()
+            .with_limit(MAX_BYTES)
+            .serialize(&entries)
+        else {
+            return;
+        };
+        let Some(dir) = self.path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let tmp = self.path.with_extension(format!(
+            "tmp{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let save = || -> std::io::Result<()> {
+            let mut out = std::fs::File::create_new(&tmp)?;
+            out.write_all(blake3::hash(&bytes).as_bytes())?;
+            out.write_all(&bytes)?;
+            drop(out);
+            std::fs::rename(&tmp, &self.path)
+        };
+        if save().is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
+fn read_snapshot(path: &std::path::Path) -> Option<FxHashMap<FuncId, Entry>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if !(32..=MAX_BYTES + 32).contains(&len) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(len).read_to_end(&mut bytes).ok()?;
+    let (digest, payload) = bytes.split_at_checked(32)?;
+    if digest != blake3::hash(payload).as_bytes() {
+        return None;
+    }
+    bincode::DefaultOptions::new()
+        .with_limit(MAX_BYTES)
+        .deserialize(payload)
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DataKind, DataReloc, Linkage, Signature};
+
+    #[test]
+    fn snapshot_matches_the_function_and_its_transitive_inputs() {
+        let dir =
+            std::env::temp_dir().join(format!("forge-body-cache-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.bodies");
+        let _ = std::fs::remove_file(&path);
+        with_body_cache(Some(path.clone()), || {
+            let mut m = Module::new();
+            m.decls.whole_program = true;
+            for i in 0..512 {
+                let name = format!("f{i}");
+                let id = m.declare_func(&name, Signature::default(), Linkage::Local);
+                m.define_func(id, Function::new(name, Signature::default()));
+            }
+            let table = m.declare_data("table", Linkage::Local, DataKind::ReadOnly);
+            let byte = m.declare_data("byte", Linkage::Local, DataKind::ReadOnly);
+            let other = m.declare_data("other", Linkage::Local, DataKind::ReadOnly);
+            m.decls.define_data(
+                table,
+                8,
+                vec![0; 8],
+                vec![DataReloc {
+                    offset: 0,
+                    target: Symbol::Data(byte),
+                    addend: 0,
+                }],
+            );
+            m.decls.define_data(byte, 1, vec![42], vec![]);
+            let id = FuncId::new(0);
+            let f = m.bodies[0].as_mut().unwrap();
+            f.insts.resize(
+                32,
+                InstData::SymbolAddr {
+                    sym: Symbol::Data(table),
+                    offset: 0,
+                },
+            );
+            let snapshot =
+                |m: &Module, settings: u32| FunctionCache::open(m, "bodies", || settings).unwrap();
+            let key = |c: &FunctionCache, m: &Module| c.key(m.body(id).unwrap(), &m.decls).unwrap();
+            let c = snapshot(&m, 3);
+            let original = key(&c, &m);
+            c.record(id, original, m.body(id).unwrap());
+            c.publish();
+
+            let c = snapshot(&m, 3);
+            let restored: Function = c.restore(id, original).unwrap();
+            assert_eq!(hash_value(&restored), hash_value(m.body(id).unwrap()));
+            m.decls.define_data(other, 1, vec![17], vec![]);
+            assert_eq!(original, key(&snapshot(&m, 3), &m));
+            m.decls.datas[byte.index()].bytes[0] += 1;
+            assert_ne!(original, key(&snapshot(&m, 3), &m));
+            m.decls.datas[byte.index()].bytes[0] -= 1;
+            assert_ne!(original, key(&snapshot(&m, 2), &m));
+            m.decls.funcs[1].nounwind = true;
+            assert_ne!(original, key(&snapshot(&m, 3), &m));
+            m.decls.funcs[1].nounwind = false;
+            m.bodies[0].as_mut().unwrap().opt_cap = 1;
+            assert_ne!(original, key(&snapshot(&m, 3), &m));
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(snapshot(&m, 3).restore::<Function>(id, original).is_none());
+            std::fs::write(&path, &bytes[..12]).unwrap();
+            assert!(read_snapshot(&path).is_none());
+            let invalid = crate::DataId::new(m.decls.datas.len());
+            m.bodies[0]
+                .as_mut()
+                .unwrap()
+                .insts
+                .push(InstData::TlsAddr { data: invalid });
+            assert!(snapshot(&m, 3).key(m.body(id).unwrap(), &m.decls).is_none());
+            m.decls.debug = Some(Default::default());
+            assert!(FunctionCache::open(&m, "bodies", || 3).is_none());
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

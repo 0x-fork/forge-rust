@@ -5,7 +5,7 @@ use crate::function::Function;
 use crate::types::*;
 
 /// Symbol linkage and visibility.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Linkage {
     /// Defined elsewhere.
     Import,
@@ -57,7 +57,7 @@ impl Linkage {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum InlineHint {
     #[default]
     None,
@@ -66,7 +66,7 @@ pub enum InlineHint {
     Never,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, Clone, Debug)]
 pub struct FuncDecl {
     pub name: String,
     pub sig: Signature,
@@ -82,7 +82,7 @@ pub struct FuncDecl {
     pub drop_glue: bool,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum DataKind {
     /// Read-only constant data.
     ReadOnly,
@@ -127,20 +127,21 @@ impl DataKind {
 }
 
 /// An absolute pointer-sized relocation inside a data object.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct DataReloc {
     pub offset: u32,
     pub target: Symbol,
     pub addend: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, Clone, Debug)]
 pub struct DataDecl {
     pub name: String,
     pub linkage: Linkage,
     pub kind: DataKind,
     pub align: u32,
     /// Initial contents (pointer slots covered by `relocs` should be zero).
+    #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
 }
@@ -397,12 +398,6 @@ impl ModuleDecls {
         self.data_names.remove(&old);
         self.data_names.insert(name, id);
     }
-    fn fresh_name(&self, base: &str, is_func: bool) -> String {
-        (1..)
-            .map(|k| format!("{base}.m{k}"))
-            .find(|n| if is_func { !self.func_names.contains_key(n) } else { !self.data_names.contains_key(n) })
-            .unwrap()
-    }
     fn push_func(&mut self, d: FuncDecl) -> FuncId {
         let id = FuncId::new(self.funcs.len());
         self.func_names.insert(d.name.clone(), id);
@@ -414,6 +409,21 @@ impl ModuleDecls {
         self.data_names.insert(d.name.clone(), id);
         self.datas.push(d);
         id
+    }
+}
+
+/// During a merge, names stay occupied: renaming a local is immediately
+/// followed by installing the new symbol at its former name. Resume suffix
+/// searches where the previous collision with this base stopped.
+fn fresh_name<I>(occupied: &FxHashMap<String, I>, next: &mut FxHashMap<String, usize>, base: &str) -> String {
+    let suffix = match next.get_mut(base) {
+        Some(k) => k,
+        None => next.entry(base.to_owned()).or_insert(1),
+    };
+    loop {
+        let name = format!("{base}.m{suffix}");
+        *suffix += 1;
+        if !occupied.contains_key(&name) { return name; }
     }
 }
 
@@ -438,6 +448,14 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
     let mut out = Module::new();
     let mut files: FxHashMap<String, u32> = FxHashMap::default();
     let mut home: Vec<u32> = Vec::new();
+    let mut func_suffix = FxHashMap::default();
+    let mut data_suffix = FxHashMap::default();
+    let functions = mods.iter().map(|m| m.defined_funcs().count()).sum();
+    let data = mods.iter().map(|m| m.decls.datas.iter().filter(|d| d.linkage == Linkage::Local).count()).sum();
+    out.decls.funcs.reserve(functions);
+    out.decls.func_names.reserve(functions);
+    out.decls.datas.reserve(data);
+    out.decls.data_names.reserve(data);
     for (number, m) in mods.into_iter().enumerate() {
         let Module { mut decls, mut bodies } = m;
         let debug = decls.debug.take();
@@ -469,14 +487,14 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         home[e.index()] = HOME_SHARED;
                         e
                     } else if d.linkage == Linkage::Local {
-                        let name = out.decls.fresh_name(&d.name, true);
+                        let name = fresh_name(&out.decls.func_names, &mut func_suffix, &d.name);
                         let mut nd = d;
                         nd.name = name;
                         keep[i] = defined;
                         out.decls.push_func(nd)
                     } else if el == Linkage::Local {
                         // Move the earlier private symbol out of the way.
-                        let n = out.decls.fresh_name(&d.name, true);
+                        let n = fresh_name(&out.decls.func_names, &mut func_suffix, &d.name);
                         out.decls.rename_func(e, n);
                         keep[i] = defined;
                         out.decls.push_func(d)
@@ -485,7 +503,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         let ed = &mut out.decls.funcs[e.index()];
                         if d.linkage.supersedes(el) {
                             ed.linkage = d.linkage;
-                            ed.sig = d.sig.clone();
+                            ed.sig = d.sig;
                         }
                         ed.noreturn |= d.noreturn;
                         ed.nounwind |= d.nounwind;
@@ -525,52 +543,47 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
         if let Some(p) = decls.personality {
             out.decls.personality = Some(fmap[p.index()]);
         }
-        // Data declarations (contents are copied once all ids are known).
+        // Move declarations now; remap the kept definitions once every ID is known.
         let mut dmap = Vec::with_capacity(decls.datas.len());
-        let mut keep_data = vec![false; decls.datas.len()];
-        for (i, d) in decls.datas.iter_mut().enumerate() {
-            let defined = d.linkage.is_definition();
-            // (The declaration is copied without its contents.)
-            let contents = (std::mem::take(&mut d.bytes), std::mem::take(&mut d.relocs));
+        let mut definitions = Vec::new();
+        for mut d in decls.datas {
+            let align = d.align;
+            let bytes = std::mem::take(&mut d.bytes);
+            let relocs = std::mem::take(&mut d.relocs);
+            let mut keep = d.linkage.is_definition();
             let id = match out.decls.data_by_name(&d.name) {
-                None => {
-                    keep_data[i] = defined;
-                    out.decls.push_data(DataDecl { bytes: Vec::new(), relocs: Vec::new(), ..d.clone() })
-                }
+                None => out.decls.push_data(d),
                 Some(e) => {
                     let el = out.decls.datas[e.index()].linkage;
                     if d.linkage == Linkage::Local {
-                        keep_data[i] = true;
-                        let name = out.decls.fresh_name(&d.name, false);
-                        out.decls.push_data(DataDecl { name, bytes: Vec::new(), relocs: Vec::new(), ..d.clone() })
+                        d.name = fresh_name(&out.decls.data_names, &mut data_suffix, &d.name);
+                        out.decls.push_data(d)
                     } else if el == Linkage::Local {
-                        let n = out.decls.fresh_name(&d.name, false);
+                        let n = fresh_name(&out.decls.data_names, &mut data_suffix, &d.name);
                         out.decls.rename_data(e, n);
-                        keep_data[i] = defined;
-                        out.decls.push_data(DataDecl { bytes: Vec::new(), relocs: Vec::new(), ..d.clone() })
-                    } else if d.linkage.supersedes(el) {
-                        let ed = &mut out.decls.datas[e.index()];
-                        ed.linkage = d.linkage;
-                        ed.kind = d.kind;
-                        keep_data[i] = defined;
-                        e
+                        out.decls.push_data(d)
                     } else {
+                        if d.linkage.supersedes(el) {
+                            let ed = &mut out.decls.datas[e.index()];
+                            ed.linkage = d.linkage;
+                            ed.kind = d.kind;
+                        } else {
+                            keep = false;
+                        }
                         e
                     }
                 }
             };
-            (d.bytes, d.relocs) = contents;
+            if keep { definitions.push((id, align, bytes, relocs)); }
             dmap.push(id);
         }
         let map_sym = |s: Symbol| match s {
             Symbol::Func(f) => Symbol::Func(fmap[f.index()]),
             Symbol::Data(d) => Symbol::Data(dmap[d.index()]),
         };
-        for (i, d) in decls.datas.into_iter().enumerate() {
-            if keep_data[i] {
-                let relocs = d.relocs.iter().map(|r| DataReloc { target: map_sym(r.target), ..*r }).collect();
-                out.decls.define_data(dmap[i], d.align, d.bytes, relocs);
-            }
+        for (id, align, bytes, mut relocs) in definitions {
+            for r in &mut relocs { r.target = map_sym(r.target); }
+            out.decls.define_data(id, align, bytes, relocs);
         }
         for (i, b) in bodies.into_iter().enumerate() {
             let (true, Some(mut body)) = (keep[i], b) else { continue };
@@ -582,7 +595,8 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                     _ => {}
                 }
             }
-            body.name = out.decls.funcs[fmap[i].index()].name.clone();
+            let name = &out.decls.funcs[fmap[i].index()].name;
+            if body.name != *name { body.name.clone_from(name); }
             match (&debug, out.decls.debug.as_deref_mut()) {
                 (Some(d), Some(od)) => {
                     for l in body.locs.iter_mut().filter(|l| **l != 0) {

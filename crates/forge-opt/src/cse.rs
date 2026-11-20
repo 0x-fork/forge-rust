@@ -247,7 +247,12 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
             f.for_each_dest(t, |bc| npreds[bc.block.index()] += 1);
         }
     }
-    let clobbers: Vec<bool> = if has_loads {
+    // A unique edge from the immediate dominator inherits its memory facts
+    // directly. Only the other blocks ask which paths clobber memory.
+    let needs_regions = has_loads && dt.rpo.iter().skip(1).any(|&b| {
+        npreds[b.index()] != 1 || dt.idom(b).is_none_or(|p| cfg.preds(b) != [p])
+    });
+    let clobbers: Vec<bool> = if needs_regions {
         (0..nblocks)
             .map(|b| {
                 f.blocks[b].insts.iter().any(|&i| {
@@ -261,7 +266,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     };
     // Blocks that may write a non-escaping stack slot (calls cannot).
     let clobbers_local: Vec<bool> = match &alias {
-        Some(alias) => (0..nblocks)
+        Some(alias) if needs_regions && alias.escaped.count() < f.slots.len() => (0..nblocks)
             .map(|b| {
                 f.blocks[b].insts.iter().any(|&i| match *f.inst(i) {
                     InstData::Store { addr, .. } | InstData::MemOp { args: [addr, ..], .. } => {
@@ -273,7 +278,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                 })
             })
             .collect(),
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     // Per block, the slots it may write (see [`slot_region_clean`]); only
     // needed when some slot escapes to `nocapture` parameters only, and
@@ -305,8 +310,8 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
     // Fact lists of the blocks that are done, to be filled again.
     let mut spare: Vec<Vec<MemFact>> = Vec::new();
     let mut out: Vec<Inst> = Vec::new();
-    let mut clean = vec![CLEAN_UNKNOWN; if has_loads { nblocks } else { 0 }];
-    let mut clean_local = vec![CLEAN_UNKNOWN; if has_loads && !clobbers_local.is_empty() { nblocks } else { 0 }];
+    let mut clean = vec![CLEAN_UNKNOWN; clobbers.len()];
+    let mut clean_local = vec![CLEAN_UNKNOWN; clobbers_local.len()];
     let mut replaced = false;
 
     let mut pending: Option<(Block, Option<usize>)> = Some((entry, None));

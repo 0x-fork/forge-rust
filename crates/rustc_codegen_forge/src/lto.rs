@@ -537,22 +537,12 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
     let internal: rustc_hash::FxHashSet<&str> = scan.private.iter().map(|n| n.as_str()).collect();
     let mut table: rustc_hash::FxHashMap<&str, u32> = Default::default();
     let syms = &mut scan.syms;
-    let mut cur: Option<FuncItem> = None;
     let mut pos = ir;
     while pos < text.len() {
         let end = text[pos..].find('\n').map_or(text.len(), |n| pos + n);
         let line = &text[pos..end];
-        let next = (end + 1).min(text.len());
-        if let Some(f) = cur.as_mut() {
-            if line == "}" {
-                f.end = next;
-                f.refs.sort_unstable();
-                f.refs.dedup();
-                scan.funcs.push(cur.take().unwrap());
-            } else {
-                refs_in(&mut table, syms, line, &mut f.refs);
-            }
-        } else if let Some(r) = line.strip_prefix("func @").or_else(|| line.strip_prefix("decl @")) {
+        let mut next = (end + 1).min(text.len());
+        if let Some(r) = line.strip_prefix("func @").or_else(|| line.strip_prefix("decl @")) {
             let name = sym_at(r);
             let link = linkage_of(&r[name.len()..]).ok_or_else(bad)?;
             let id = intern(&mut table, syms, name);
@@ -566,7 +556,17 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
                     _ => true,
                 };
                 let brace = line.strip_suffix(" {").ok_or_else(bad)?.len() + pos;
-                cur = Some(FuncItem { sym: id, start: pos, brace, end: 0, refs: Vec::new() });
+                // Source from one body can be scanned for names at once.
+                // Only a line containing exactly "}" terminates the body.
+                let after = &text[end..];
+                let close = after.find("\n}\n").map(|n| end + n + 3)
+                    .or_else(|| after.ends_with("\n}").then_some(text.len())).ok_or_else(bad)?;
+                let mut refs = Vec::new();
+                refs_in(&mut table, syms, &text[next..close], &mut refs);
+                refs.sort_unstable();
+                refs.dedup();
+                scan.funcs.push(FuncItem { sym: id, start: pos, brace, end: close, refs });
+                next = close;
             }
         } else if let Some(r) = line.strip_prefix("data @") {
             let name = sym_at(r);
@@ -599,9 +599,6 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
             syms[id as usize].root = true;
         }
         pos = next;
-    }
-    if cur.is_some() {
-        return Err(bad());
     }
     // Assembly is linked as a separate object. A sym operand can name a
     // function defined in another sidecar without any IR declaration here.
@@ -910,7 +907,7 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
 pub(crate) fn cache_root() -> Option<PathBuf> {
     const KNOWN: &[&str] = &[
         "FORGE_LTO", "FORGE_LAZY_LIBS", "FORGE_TIME", "FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC",
-        "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD",
+        "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_BUILD_STD", "FORGE_EXPERIMENTAL_WINDOWS",
     ];
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {

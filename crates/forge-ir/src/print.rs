@@ -81,7 +81,10 @@ pub fn escape_bytes(bytes: &[u8]) -> String {
             b'\\' => s.push_str("\\\\"),
             0x20..=0x7e => s.push(b as char),
             _ => {
-                let _ = write!(s, "\\{:02x}", b);
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                s.push('\\');
+                s.push(HEX[(b >> 4) as usize] as char);
+                s.push(HEX[(b & 15) as usize] as char);
             }
         }
     }

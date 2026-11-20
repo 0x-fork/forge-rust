@@ -354,10 +354,24 @@ pub fn compile_functions(
     let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
     let decls = &module.decls;
     let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
+    let cache = ir::body_cache::FunctionCache::open(module, "codegen", || &isa.triple().text);
+    let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
+        let (id, f) = work[k];
+        let key = cache.as_ref().and_then(|c| c.key(f, decls));
+        if let (Some(c), Some(key)) = (&cache, key)
+            && let Some(compiled) = c.restore(id, key) {
+            return Ok(compiled);
+        }
+        let compiled = isa.compile_function(decls, f, ctx)?;
+        if let (Some(c), Some(key)) = (&cache, key) {
+            c.record(id, key, &compiled);
+        }
+        Ok(compiled)
+    };
     if nthreads <= 1 {
         let mut ctx = codegen::CodegenContext::new();
-        for (k, (_, f)) in work.iter().enumerate() {
-            out[k] = Some(isa.compile_function(decls, f, &mut ctx));
+        for (k, result) in out.iter_mut().enumerate() {
+            *result = Some(compile(k, &mut ctx));
         }
     } else {
         // Biggest functions first for better load balance.
@@ -376,7 +390,7 @@ pub fn compile_functions(
                                 break;
                             }
                             let k = order[i];
-                            local.push((k, isa.compile_function(decls, work[k].1, &mut ctx)));
+                            local.push((k, compile(k, &mut ctx)));
                         }
                         local
                     })
@@ -396,5 +410,6 @@ pub fn compile_functions(
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((work[k].0, cf));
     }
+    if let Some(c) = cache { c.publish(); }
     Ok((funcs, stats))
 }

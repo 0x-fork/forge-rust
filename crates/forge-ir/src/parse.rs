@@ -22,24 +22,28 @@ impl std::fmt::Display for ParseError {
 }
 impl std::error::Error for ParseError {}
 
-/// A token; names are slices of the source (a module's text is hundreds
-/// of megabytes for a large program: no allocation per token).
+/// Store word offsets beside a short length so a token takes two machine
+/// words on 64-bit targets. Only diagnostics and word consumers slice the
+/// source; punctuation and literal-table indices have no string payload.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Tok<'a> {
-    Ident(&'a str),
-    Sym(&'a str),
+enum Tok {
+    Ident(usize, u32),
+    Sym(usize, u32),
     Int(usize),
     Str(usize),
     Punct(char),
     /// Token position after the matching close, when present.
-    OpenBrace(Option<usize>),
+    OpenBrace(Option<std::num::NonZeroUsize>),
     Arrow,
     Ellipsis,
     Newline,
 }
 
 struct Lexed<'a> {
-    toks: Vec<Tok<'a>>,
+    toks: Vec<Tok>,
+    src: &'a str,
+    // Only names larger than 4 GiB need a full-width length.
+    long_names: FxHashMap<usize, usize>,
     // Keep the large / owning payloads off the common token path.
     integers: Vec<i128>,
     strings: Vec<Vec<u8>>,
@@ -50,11 +54,18 @@ struct Lexed<'a> {
     line_starts: Vec<usize>,
 }
 
-impl Lexed<'_> {
+impl<'a> Lexed<'a> {
+    fn word(&self, at: usize, len: u32) -> &'a str {
+        let len = if len == u32::MAX { self.long_names.get(&at).copied().unwrap_or(len as usize) } else { len as usize };
+        &self.src[at..at + len]
+    }
+
     /// Keep diagnostics in terms of source literals, including their values.
-    fn describe(&self, tok: Tok<'_>) -> String {
+    fn describe(&self, tok: Tok) -> String {
         match tok {
             Tok::OpenBrace(_) => "Punct('{')".into(),
+            Tok::Ident(at, len) => format!("Ident({:?})", self.word(at, len)),
+            Tok::Sym(at, len) => format!("Sym({:?})", self.word(at, len)),
             Tok::Int(i) => format!("Int({})", self.integers[i]),
             Tok::Str(i) => format!("Str({:?})", self.strings[i]),
             other => format!("{other:?}"),
@@ -138,6 +149,11 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
     let mut strings = Vec::new();
     let mut line_starts = Vec::new();
     let mut opens = Vec::new();
+    let mut long_names = FxHashMap::default();
+    let mut name_len = |at, end| u32::try_from(end - at).unwrap_or_else(|_| {
+        long_names.insert(at, end - at);
+        u32::MAX
+    });
     let err = |line, msg: String| ParseError { line: line + prefix.bytes().filter(|&b| b == b'\n').count() as u32, msg };
     while i < b.len() {
         let c = b[i];
@@ -191,7 +207,7 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                 while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'(' | b')' | b',' | b'+' | b'-' | b'\r') {
                     i += 1
                 }
-                toks.push(Tok::Sym(&src[st..i]));
+                toks.push(Tok::Sym(st, name_len(st, i)));
             }
             b'-' if b.get(i + 1) == Some(&b'>') => {
                 toks.push(Tok::Arrow);
@@ -231,7 +247,7 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
                     i += 1
                 }
-                toks.push(Tok::Ident(&src[st..i]));
+                toks.push(Tok::Ident(st, name_len(st, i)));
             }
             b'(' | b')' | b',' | b':' | b'=' | b'[' | b']' | b'+' => {
                 toks.push(Tok::Punct(c as char));
@@ -244,7 +260,7 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
             }
             b'}' => {
                 if let Some(open) = opens.pop() {
-                    toks[open] = Tok::OpenBrace(Some(toks.len() + 1));
+                    toks[open] = Tok::OpenBrace(std::num::NonZeroUsize::new(toks.len() + 1));
                 }
                 toks.push(Tok::Punct('}'));
                 i += 1;
@@ -253,7 +269,7 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
         }
     }
     toks.push(Tok::Newline);
-    Ok(Lexed { toks, integers, strings, prefix, first_line: Default::default(), line_starts })
+    Ok(Lexed { toks, src, long_names, integers, strings, prefix, first_line: Default::default(), line_starts })
 }
 
 struct P<'a> {
@@ -274,13 +290,13 @@ impl<'a> P<'a> {
     fn err<T>(&self, msg: impl Into<String>) -> R<T> {
         Err(ParseError { line: self.line(), msg: msg.into() })
     }
-    fn peek(&self) -> Option<&'a Tok<'a>> {
+    fn peek(&self) -> Option<&'a Tok> {
         self.lexed.toks.get(self.pos)
     }
-    fn describe(&self, tok: Option<&Tok<'a>>) -> String {
+    fn describe(&self, tok: Option<&Tok>) -> String {
         tok.map_or_else(|| "None".into(), |t| format!("Some({})", self.lexed.describe(*t)))
     }
-    fn next(&mut self) -> Option<Tok<'a>> {
+    fn next(&mut self) -> Option<Tok> {
         let t = self.lexed.toks.get(self.pos).copied();
         self.pos += 1;
         t
@@ -293,7 +309,7 @@ impl<'a> P<'a> {
     fn open_body(&mut self) -> R<Option<usize>> {
         if let Some(&Tok::OpenBrace(end)) = self.peek() {
             self.pos += 1;
-            Ok(end)
+            Ok(end.map(|n| n.get()))
         } else {
             self.err(format!("expected '{{', found {}", self.describe(self.peek())))
         }
@@ -311,7 +327,7 @@ impl<'a> P<'a> {
     }
     fn ident(&mut self) -> R<&'a str> {
         match self.next() {
-            Some(Tok::Ident(s)) => Ok(s),
+            Some(Tok::Ident(at, len)) => Ok(self.lexed.word(at, len)),
             t => {
                 self.pos -= 1;
                 self.err(format!("expected identifier, found {}", self.describe(t.as_ref())))
@@ -319,7 +335,7 @@ impl<'a> P<'a> {
         }
     }
     fn eat_ident(&mut self, s: &str) -> bool {
-        if matches!(self.peek(), Some(Tok::Ident(x)) if *x == s) {
+        if matches!(self.peek(), Some(&Tok::Ident(at, len)) if self.lexed.word(at, len) == s) {
             self.pos += 1;
             true
         } else {
@@ -346,7 +362,7 @@ impl<'a> P<'a> {
     }
     fn sym(&mut self) -> R<&'a str> {
         match self.next() {
-            Some(Tok::Sym(s)) => Ok(s),
+            Some(Tok::Sym(at, len)) => Ok(self.lexed.word(at, len)),
             t => {
                 self.pos -= 1;
                 self.err(format!("expected @symbol, found {}", self.describe(t.as_ref())))
@@ -499,10 +515,11 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         loop {
             p.skip_nl();
             let Some(&tok) = p.peek() else { break };
-            let Tok::Ident(kw) = tok else {
+            let Tok::Ident(at, len) = tok else {
                 return p.err(format!("expected decl/data/func, found {}", chunk.describe(tok)));
             };
             p.pos += 1;
+            let kw = chunk.word(at, len);
             match kw {
                 "unwind" => m.decls.unwind = true,
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,

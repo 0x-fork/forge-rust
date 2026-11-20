@@ -656,6 +656,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let total_size: usize = m.bodies.iter().flatten().map(|b| b.insts.len()).sum();
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
+    let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || level as u8);
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
     let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
 
@@ -664,7 +665,6 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let level = crate::capped(level, &body);
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
         let cx = PassCtx { decls, level, attrs };
-        devirtualize(&mut body, decls);
         let t0 = Instant::now();
         let mut late: SmallVec<[FuncId; 2]> = SmallVec::new();
         let inlined = inline_into(&mut body, fid, decls, &info, &done, level, &mut late);
@@ -679,8 +679,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
             let watch = level >= OptLevel::O2 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
             let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
-            let (early, _) = crate::pipeline_indices(level);
-            crate::run_pass_indices(early.iter().copied(), &mut body, &cx);
+            run_early(&mut body, fid, &cx, early_cache.as_ref());
             if watch {
                 for g in direct_callees(&body) {
                     if g != fid && info.addr_taken.contains(g.index()) && !before.contains(&g) && !late.contains(&g) {
@@ -819,6 +818,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         });
     }
 
+    if let Some(c) = early_cache { c.publish(); }
     let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
     for (i, d) in done.into_iter().enumerate() {
         if let Some(d) = d.into_inner() {
@@ -880,6 +880,13 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // round from it.
     let tiny = if level >= OptLevel::O2 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
+    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || {
+        let attrs: Vec<_> = (0..nf).map(|i| {
+            let id = FuncId::new(i);
+            (summaries.get(id).map_or(0, |s| s.encode()), summaries.nounwind(id))
+        }).collect();
+        (level as u8, attrs)
+    });
     let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(bodies.len() / 4 + 1);
@@ -890,12 +897,21 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         if any_tiny && inline_tiny(f, fid, decls, &tiny) {
             run_passes(TINY_CLEANUP, f, &cx);
         }
+        let key = cache.as_ref().and_then(|c| c.key(f, decls));
+        if let (Some(c), Some(k)) = (&cache, key)
+            && let Some(saved) = c.restore(fid, k) {
+            *f = saved;
+            return;
+        }
         if f.opt_cap != 0 {
             let lv = crate::capped(level, f);
             let (_, late) = crate::pipeline_indices(lv);
             crate::run_pass_indices(late.iter().copied(), f, &PassCtx { level: lv, ..cx });
         } else {
             crate::run_pass_indices(late.iter().copied(), f, &cx);
+        }
+        if let (Some(c), Some(k)) = (&cache, key) {
+            c.record(fid, k, f);
         }
     };
     if threads <= 1 || total < 20_000 {
@@ -919,6 +935,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 });
             }
         });
+    }
+    if let Some(c) = cache {
+        c.publish();
     }
     if any_tiny {
         // The tiny functions whose calls are all gone.
@@ -1180,6 +1199,30 @@ fn inline_calls_of<'a>(f: &mut Function, decls: &ModuleDecls, max_depth: u8, ski
         forge_ir::unwind::split_unwind_edges(f);
     }
     true
+}
+
+/// The bottom-up worker has finished inlining. Its early passes read the
+/// resulting IR, declarations, and the summaries visible to this caller.
+/// Recheck the summaries actually queried by the previous evaluation.
+fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, cache: Option<&forge_ir::body_cache::FunctionCache>) {
+    let (early, _) = crate::pipeline_indices(cx.level);
+    let run = |f: &mut Function| crate::run_pass_indices(early.iter().copied(), f, cx);
+    let Some((cache, key)) = cache.and_then(|c| c.key(body, cx.decls).map(|key| (c, key))) else {
+        run(body);
+        return;
+    };
+    let facts = |id| {
+        cx.attrs.map_or((0, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
+    };
+    type Queries = Vec<(FuncId, (u64, bool))>;
+    if let Some((queries, saved)) = cache.restore::<(Queries, Function)>(fid, key)
+        && queries.iter().all(|&(id, before)| facts(id) == before) {
+        *body = saved;
+        return;
+    }
+    let (_, ids) = crate::fnattr::track_queries(|| run(body));
+    let queries: Queries = ids.into_iter().map(|id| (id, facts(id))).collect();
+    cache.record(fid, key, &(queries, &*body));
 }
 
 /// `call_indirect` of `symbol_addr @f` with a matching signature becomes a

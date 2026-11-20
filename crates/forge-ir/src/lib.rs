@@ -14,6 +14,7 @@
 //! * `forge-object`: object file emission (Mach-O, ...).
 
 pub mod analysis;
+pub mod body_cache;
 pub mod builder;
 mod entity;
 mod function;
