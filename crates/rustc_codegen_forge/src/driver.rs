@@ -416,6 +416,54 @@ fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, Pat
     found
 }
 
+/// The dependencies' modules the whole-program step linked into this
+/// crate's object: their code needs nothing from the rlibs.
+static MERGED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// What [`deferred_objects`] needs, found while the `TyCtxt` is there.
+static DEFERRED: std::sync::Mutex<Option<(Vec<(String, PathBuf)>, crate::backend::CompileOptions)>> = std::sync::Mutex::new(None);
+
+/// Notes the dependencies whose rlibs carry no native code (see
+/// `crate::lto`, "libraries without native code").
+pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) {
+    let deps = crate::lto::deferred_deps(tcx);
+    if !deps.is_empty() {
+        *DEFERRED.lock().unwrap() = Some((deps, compile_options(tcx)));
+    }
+}
+
+/// The objects of the dependencies whose rlibs carry no native code and
+/// that the whole-program step did not link: compiled from their modules
+/// (or taken from an earlier link's), to be linked as this crate's own.
+pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
+    let Some((deps, opts)) = DEFERRED.lock().unwrap().take() else { return Ok(Vec::new()) };
+    let merged = std::mem::take(&mut *MERGED.lock().unwrap());
+    let mut out = Vec::new();
+    for (krate, module) in deps {
+        if merged.contains(&module) {
+            continue;
+        }
+        let t0 = Instant::now();
+        let name = format!("forge-deferred.{krate}.{}", out.len());
+        let object = outputs.temp_path_for_cgu(OutputType::Object, &name);
+        crate::lto::native_object(&module, &opts, &object)?;
+        if crate::env_flag("FORGE_TIME") {
+            eprintln!("[forge] native code of `{krate}` from {} in {:?}", module.display(), t0.elapsed());
+        }
+        out.push(CompiledModule {
+            name,
+            kind: ModuleKind::Regular,
+            object: Some(object),
+            global_asm_object: None,
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+        });
+    }
+    Ok(out)
+}
+
 /// The whole-program step (see `crate::lto`) of a whole-crate module.
 fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
     use crate::backend::ir::Linkage;
@@ -502,6 +550,7 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
                 }
             }
             m.decls.whole_program = true;
+            MERGED.lock().unwrap().extend(paths.iter().cloned());
             module.module = m;
             module.opts.threads = 0;
             if crate::env_flag("FORGE_TIME") {
@@ -614,6 +663,9 @@ fn emit_module(
             // Its age is what `forge store gc` goes by.
             let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             crate::lto::cache_note(object, hint);
+            if let crate::lto::Role::Link(paths) = &module.lto {
+                MERGED.lock().unwrap().extend(paths.iter().cloned());
+            }
             let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
             let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
             if crate::env_flag("FORGE_TIME") {
@@ -644,21 +696,33 @@ fn emit_module(
     // A library's module for the whole-program mode: what the optimizer
     // made of it before the late pipeline.
     let mut written: Option<Result<(), String>> = None;
+    // Only the module of the whole crate can stand for its native code.
+    let stub = crate::lto::stub().filter(|_| module.whole_crate && !module.dump_ir && module.assembly_linker.is_none());
+    let deferred = stub.is_some();
     let mut write_lto = |m: &crate::backend::ir::Module| {
         if let crate::lto::Role::Write(path) = &module.lto {
             let t = Instant::now();
-            written = Some(crate::lto::write(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level)));
+            written = Some(crate::lto::write_as(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level), deferred));
             if crate::env_flag("FORGE_TIME") {
                 eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
             }
         }
     };
-    let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> =
-        if module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module) { Some(&mut write_lto) } else { None };
-    let (bytes, _) = prof
-        .generic_activity_with_arg("forge compile module", &*name)
-        .run(|| crate::backend::compile_module_hooked(module.module, &module.opts, hook))
-        .map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+    let hooked = module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module);
+    // A library whose native code is left to the links that ask for it
+    // (see `crate::lto`, "libraries without native code"): the module is
+    // written, the object is a stub.
+    let bytes = if let (true, Some(marker)) = (hooked, stub.as_deref()) {
+        prof.generic_activity_with_arg("forge compile module", &*name)
+            .run(|| crate::backend::compile_module_deferred(module.module, &module.opts, &mut write_lto, marker))
+            .map_err(|e| format!("forge failed to compile {name}: {e}"))?
+    } else {
+        let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut write_lto) } else { None };
+        prof.generic_activity_with_arg("forge compile module", &*name)
+            .run(|| crate::backend::compile_module_hooked(module.module, &module.opts, hook))
+            .map_err(|e| format!("forge failed to compile {name}: {e}"))?
+            .0
+    };
     if let Some(w) = written {
         w?;
     }

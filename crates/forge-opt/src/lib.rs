@@ -554,6 +554,19 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
     }
 }
 
+/// The first half of [`optimize_module_hooked`]: inlining and the early
+/// pipeline, then `after_inline` sees the module (every body marked
+/// `pre_opt`) and nothing else runs. For a library whose native code is
+/// only made when a link asks for it: compiling the module the hook saw
+/// gives the code [`optimize_module`] would have led to. `level` is not O0.
+pub fn optimize_module_early(module: &mut Module, level: OptLevel, after_inline: &mut dyn FnMut(&Module)) {
+    debug_assert!(level != OptLevel::O0);
+    inline::optimize_module_staged(module, level, Some(after_inline), true);
+    if options().time {
+        print_timings();
+    }
+}
+
 /// Runs the per-function pipeline on one function.
 pub fn optimize_function(func: &mut Function, decls: &ModuleDecls, level: OptLevel) {
     let cx = PassCtx { decls, level, attrs: None };

@@ -720,6 +720,19 @@ fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
     h.hex()
 }
 
+/// Where it is noted that the builds of the current directory with this
+/// plugin have a unit LLVM links, and keep the native code of their
+/// libraries (`FORGE_LAZY_LIBS=0`).
+fn eager_note_path(cmd: &Command) -> Option<PathBuf> {
+    let backend = cmd.get_envs().find(|(k, _)| *k == "__FORGE_BACKEND_ID")?.1?.to_owned();
+    let cwd = std::env::current_dir().ok()?;
+    let mut h = Sha256::new();
+    h.field("forge-eager-libs");
+    h.field(backend.to_string_lossy().as_bytes());
+    h.field(cwd.to_string_lossy().as_bytes());
+    Some(Store::default_root().join("v1/eager").join(h.hex()))
+}
+
 /// The configuration id of the build `cmd` runs: from the effective
 /// settings, such as the automatic FORGE_LTO value, rather than just the
 /// environment that launched this process.
@@ -884,9 +897,20 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
                 let in_config = cargo_config_mentions(&["rustdocflags"]);
                 match doctest_flags(var("CARGO_ENCODED_RUSTDOCFLAGS").as_deref(), var("RUSTDOCFLAGS").as_deref(), in_config, &plugin.to_string_lossy()) {
                     Some(flags) => {
+                        // Another backend's doc tests link the libraries'
+                        // own objects.
+                        if !flags.contains(&*plugin.to_string_lossy()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
+                            cmd.env("FORGE_LAZY_LIBS", "0");
+                        }
                         cmd.env("CARGO_ENCODED_RUSTDOCFLAGS", flags);
                     }
-                    None => note("rustdocflags are set in a cargo config: doc tests are compiled with LLVM"),
+                    None => {
+                        note("rustdocflags are set in a cargo config: doc tests are compiled with LLVM");
+                        // They link the libraries' own objects.
+                        if std::env::var_os("FORGE_LAZY_LIBS").is_none() {
+                            cmd.env("FORGE_LAZY_LIBS", "0");
+                        }
+                    }
                 }
             }
             if !capture && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
@@ -914,6 +938,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
         cmd.env("__FORGE_THREADS", threads);
     } else {
         cmd.env_remove("__FORGE_THREADS");
+    }
+    // A unit LLVM links was found here by an earlier build (see below):
+    // the libraries keep their native code.
+    let eager_note = eager_note_path(&cmd);
+    if eager_note.as_ref().is_some_and(|p| p.exists()) && std::env::var_os("FORGE_LAZY_LIBS").is_none() {
+        cmd.env("FORGE_LAZY_LIBS", "0");
     }
     let config = config_id(&cmd);
     cmd.env("__FORGE_CONFIG_ID", config);
@@ -947,10 +977,26 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     let mut fallbacks = 0;
     let mut warned: Vec<String> = Vec::new();
     let mut log = fs::read_to_string(&session).unwrap_or_default();
+    let mut eager = false;
     for _ in 0..100 {
         let new: Vec<&str> = log.lines().filter(|l| l.starts_with("fallback\t")).skip(fallbacks).collect();
-        if new.is_empty() || status.as_ref().is_ok_and(|s| s.success()) {
+        // A unit LLVM links needs the native code of its dependencies
+        // (the wrapper's `Invocation::deferred_side`): once, the build
+        // goes on with the libraries compiled whole, and the next builds
+        // of this directory start that way.
+        let wants_eager = !eager && log.lines().any(|l| l.starts_with("eager\t"));
+        if (new.is_empty() && !wants_eager) || status.as_ref().is_ok_and(|s| s.success()) {
             break;
+        }
+        if wants_eager {
+            eager = true;
+            cmd.env("FORGE_LAZY_LIBS", "0");
+            if let Some(p) = &eager_note {
+                let _ = p.parent().map(fs::create_dir_all);
+                let _ = fs::write(p, b"");
+            }
+            let config = config_id(&cmd);
+            cmd.env("__FORGE_CONFIG_ID", config);
         }
         for line in &new {
             let f: Vec<&str> = line.split('\t').collect();

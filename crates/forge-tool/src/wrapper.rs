@@ -297,6 +297,38 @@ impl Invocation {
         links && self.emit.iter().any(|e| e == "link")
     }
 
+    /// Can a library of this unit's side of the build be without native
+    /// code (the plugin's "libraries without native code": its object is a
+    /// stub, and the crate that links compiles the module written next to
+    /// the rlib)? Only under the automatic whole-program mode
+    /// (`FORGE_LTO=auto`, where executables compile their dependencies'
+    /// modules anyway), `FORGE_LAZY_LIBS=0` turns it off, and only where
+    /// no host code can link the library: proc-macros and build scripts
+    /// are LLVM's, and link the libraries cargo shares between the two
+    /// sides. A unit compiled with `--target` or `-C panic=abort` is never
+    /// shared with them.
+    pub fn deferred_side(&self) -> bool {
+        self.deferred_side_with(std::env::var("FORGE_LTO").ok().as_deref(), std::env::var("FORGE_LAZY_LIBS").ok().as_deref())
+    }
+
+    /// [`Invocation::deferred_side`], given `FORGE_LTO` and `FORGE_LAZY_LIBS`.
+    fn deferred_side_with(&self, lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
+        (self.target.is_some() || self.panic_abort) && lto == Some("auto") && lazy_libs != Some("0")
+    }
+
+    /// A library Forge compiles without native code (see
+    /// [`Invocation::deferred_side`]): a plain rlib, not a test.
+    pub fn deferred_library(&self, uses_forge: bool) -> bool {
+        self.plain_library(uses_forge) && self.deferred_side()
+    }
+
+    fn plain_library(&self, uses_forge: bool) -> bool {
+        uses_forge
+            && !self.is_test
+            && !self.crate_types.is_empty()
+            && self.crate_types.iter().all(|t| matches!(t.as_str(), "lib" | "rlib"))
+    }
+
     /// Target code goes through Forge; proc-macros (dylibs loaded by rustc)
     /// stay on LLVM, and so does the host code of a `panic = "abort"`
     /// build (build scripts, proc-macro dependencies). With
@@ -1670,6 +1702,14 @@ fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String]) -> i
         // An earlier build gave up on this unit: the front-end says so in
         // every build that has it, a program is not all Forge's code.
         session_log(&ctx, "llvm", &inv, 0, 0, &marker_reason(m));
+        // LLVM links this unit, and cannot make the native code its
+        // dependencies left to the link (see `Invocation::deferred_side`):
+        // the front-end runs cargo again, the libraries compiled whole.
+        if inv.is_link() && inv.deferred_side() {
+            session_log(&ctx, "eager", &inv, 0, 0, "");
+            eprintln!("forge: `{}` is linked by LLVM: compiling its dependencies' native code first", inv.crate_name);
+            return 101;
+        }
     }
     let marker = marker.filter(|_| uses_forge);
     let code = run_unit(&ctx, &inv, rustc, rargs, marker.as_deref());
@@ -1713,9 +1753,18 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], marker: 
     if uses_forge && is_sysroot_crate(rargs) && rargs.windows(2).any(|w| w[0] == "-C" && w[1] == "opt-level=3") {
         extra.push("-Copt-level=2".to_string());
     }
-    let hashed_extra = extra.clone();
+    let mut hashed_extra = extra.clone();
     if uses_forge {
         extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
+    }
+    // What the plugin is told is part of the unit's key.
+    // SAFETY: the wrapper has one thread.
+    // (Not the standard library of `-Zbuild-std`: not tested.)
+    if inv.deferred_library(uses_forge) && !is_sysroot_crate(rargs) {
+        hashed_extra.push("forge:deferred-native-code".to_string());
+        unsafe { std::env::set_var("__FORGE_LAZY_LIB", "1") };
+    } else {
+        unsafe { std::env::remove_var("__FORGE_LAZY_LIB") };
     }
     let sdkroot = link_step(ctx, inv, rargs, &mut extra);
     let sdkroot = sdkroot.as_deref();
@@ -1922,6 +1971,32 @@ mod tests {
         assert!(reason.starts_with("the backend panicked at crates/forge-opt/src/lib.rs:390:13: forge-opt: pass `jump_thread`"), "{reason}");
         let log = fs::read_to_string(&session).unwrap();
         assert_eq!(log, format!("fallback\tfoo\t0\t0\t{reason}\n"));
+    }
+
+    #[test]
+    fn only_libraries_no_host_code_links_go_without_native_code() {
+        let parse = |line: &str| Invocation::parse(&args(line)).unwrap();
+        let base = "--crate-name foo --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir /t/deps";
+        let lib = parse(&format!("{base} --crate-type lib --target aarch64-apple-darwin"));
+        // Under the automatic whole-program mode only, and not when turned off.
+        assert!(lib.deferred_side_with(Some("auto"), None) && lib.plain_library(true));
+        assert!(!lib.deferred_side_with(Some("1"), None));
+        assert!(!lib.deferred_side_with(None, None));
+        assert!(!lib.deferred_side_with(Some("auto"), Some("0")));
+        assert!(!lib.plain_library(false), "a unit LLVM compiles");
+        // Without `--target` the library may be shared with proc-macros
+        // and build scripts, unless it aborts on panics (they never do).
+        let shared = parse(&format!("{base} --crate-type lib"));
+        assert!(!shared.deferred_side_with(Some("auto"), None));
+        let aborts = parse(&format!("{base} --crate-type lib -C panic=abort"));
+        assert!(aborts.deferred_side_with(Some("auto"), None) && aborts.plain_library(true));
+        // Every other form of a library keeps its code, and so do tests.
+        for types in ["cdylib", "staticlib", "dylib", "proc-macro", "bin", "cdylib --crate-type rlib", "lib,staticlib"] {
+            let inv = parse(&format!("{base} --crate-type {types} --target aarch64-apple-darwin"));
+            assert!(!inv.plain_library(true), "{types}");
+        }
+        assert!(!parse(&format!("{base} --crate-type lib --test --target aarch64-apple-darwin")).plain_library(true));
+        assert!(!parse(&format!("{base} --target aarch64-apple-darwin")).plain_library(true), "an executable");
     }
 
     #[test]

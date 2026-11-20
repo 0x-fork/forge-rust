@@ -81,4 +81,4 @@ values are passed and maps it onto IR signatures.
   its lane shape (`f64x2`, `i8x16`, ...), so scalar passes never see vector
   operands by accident. 8-byte SIMD types run in the low half of a `v128`;
   32-byte and larger SIMD types are still emulated lane by lane.
-* No f16/f128, no debug info. LTO is Forge's own whole-program mode (`forge`'s default for the executables of a release profile, `FORGE_LTO=1` elsewhere; the libraries hand over their bodies after inlining and the early pipeline): see `crates/rustc_codegen_forge/src/lto.rs`.
+* No f16/f128, no debug info. LTO is Forge's own whole-program mode (`forge`'s default for the executables of a release profile, `FORGE_LTO=1` elsewhere; the libraries hand over their bodies after inlining and the early pipeline): see `crates/rustc_codegen_forge/src/lto.rs`. Under `forge`, a library whose object no link will load stops after writing that module (a stub object; the crates that link it without the whole-program step compile the module: "libraries without native code" in the same file).

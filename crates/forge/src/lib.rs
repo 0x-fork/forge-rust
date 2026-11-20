@@ -192,6 +192,34 @@ pub fn compile_module_hooked(
     Ok((obj, stats))
 }
 
+/// A library whose native code is deferred: the optimizer's first phase
+/// runs, `after_inline` sees the module (see
+/// `forge_opt::optimize_module_early`) and the object returned is a stub
+/// that only defines the data symbol `marker`. [`compile_module`] on the
+/// module the hook saw gives the object this would otherwise have made.
+pub fn compile_module_deferred(
+    mut module: ir::Module,
+    opts: &CompileOptions,
+    after_inline: &mut dyn FnMut(&ir::Module),
+    marker: &str,
+) -> Result<Vec<u8>, Error> {
+    let isa = lookup_isa(&opts.triple)?;
+    if opts.verify {
+        ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
+    }
+    forge_opt::optimize_module_early(&mut module, opts.opt_level, after_inline);
+    stub_object(&*isa, marker)
+}
+
+/// The object [`compile_module_deferred`] returns.
+pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> {
+    let mut stub = ir::Module::new();
+    let id = stub.decls.declare_data(marker, ir::Linkage::Export, ir::DataKind::ReadOnly);
+    stub.decls.define_data(id, 1, vec![0], Vec::new());
+    let object_opts = forge_object::ObjectOptions { unwind_info: true, fold_identical: false };
+    forge_object::write_object(isa.triple(), &stub.decls, &[], &object_opts).map_err(|e| Error(e.to_string()))
+}
+
 /// See [`CompileOptions::system_alloc`].
 fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
     use ir::{InstData, Linkage, Signature, Type};

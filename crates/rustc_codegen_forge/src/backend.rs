@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, OptLevel, SystemAlloc, compile_module_hooked, ir};
+pub(crate) use forge::{CompileOptions, OptLevel, SystemAlloc, compile_module, compile_module_deferred, compile_module_hooked, ir};
 
 /// Whether Forge has a backend for the LLVM-style `triple`.
 #[cfg(feature = "backend")]
@@ -60,6 +60,19 @@ mod stub {
     ) -> Result<(Vec<u8>, ()), String> {
         // Lets every CGU be lowered (and verified); linking will fail.
         Ok((Vec::new(), ()))
+    }
+
+    pub(crate) fn compile_module(_m: ir::Module, _o: &CompileOptions) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn compile_module_deferred(
+        _m: ir::Module,
+        _o: &CompileOptions,
+        _after_inline: &mut dyn FnMut(&ir::Module),
+        _marker: &str,
+    ) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
     }
 }
 #[cfg(not(feature = "backend"))]

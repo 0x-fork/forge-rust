@@ -106,7 +106,13 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         let name = tcx.crate_name(LOCAL_CRATE);
         let out = rustc_session::output::filename_for_input(tcx.sess, CrateType::Rlib, name, tcx.output_filenames(()));
         return match out {
-            rustc_session::config::OutFileName::Real(p) => Role::Write(sidecar(&p)),
+            rustc_session::config::OutFileName::Real(p) => {
+                if deferred_library(tcx) {
+                    let name = format!("{}_{:x}", tcx.crate_name(LOCAL_CRATE), tcx.stable_crate_id(LOCAL_CRATE).as_u64());
+                    *STUB.lock().unwrap() = Some(stub_marker(&name));
+                }
+                Role::Write(sidecar(&p))
+            }
             _ => Role::None,
         };
     }
@@ -136,6 +142,169 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     if deps.is_empty() { Role::None } else { Role::Link(deps) }
 }
 
+// ---- libraries without native code ----
+//
+// Under `forge` (`FORGE_LTO=auto`) the executable compiles the libraries'
+// bodies again from their modules, and the objects in the rlibs are never
+// loaded: making them was close to half of a library's backend time. So a
+// plain rlib stops once its module is written, and its object is a stub
+// that only defines a marker symbol. The module says so in its header, the
+// rlib by that symbol in its symbol table.
+//
+// Whatever links such an rlib without the whole-program step (a test
+// harness, a proc-macro, a dylib, a cdylib, a staticlib, an executable
+// that fell back to its dependencies' objects) compiles the module into
+// the object the library would have made ([`native_object`], kept next
+// to the rlib for the next link) and links it as one of its own objects.
+//
+// Only when `forge`'s wrapper says so for this unit (`__FORGE_LAZY_LIB`):
+// it knows that no crate compiled by another backend can link the rlib
+// (proc-macros and build scripts are LLVM's; see its
+// `Invocation::deferred_side`). So not under plain cargo, not when the mode
+// is asked for by name (`FORGE_LTO=1`), not for host code, and
+// `FORGE_LAZY_LIBS=0` turns it off. Nor when the same compilation makes
+// another form of the library, or the object itself is asked for
+// (`--emit=obj`).
+
+/// The marker symbol of this library's stub object, when its native code
+/// is deferred.
+static STUB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+const STUB_PREFIX: &str = "__forge_deferred_native_code_";
+
+fn stub_marker(name: &str) -> String {
+    format!("{STUB_PREFIX}{name}")
+}
+
+/// See [`STUB`].
+pub(crate) fn stub() -> Option<String> {
+    STUB.lock().unwrap().clone()
+}
+
+fn deferred_library(tcx: TyCtxt<'_>) -> bool {
+    use rustc_session::config::OutputType;
+    // (Darwin: where it is measured and tested.)
+    auto()
+        && tcx.sess.target.is_like_darwin
+        && std::env::var_os("__FORGE_LAZY_LIB").is_some()
+        && tcx.crate_types() == [CrateType::Rlib]
+        && !std::env::var("FORGE_LAZY_LIBS").is_ok_and(|v| v == "0")
+        && !crate::env_flag("FORGE_LTO_RAW")
+        && tcx.sess.opts.output_types.keys().all(|t| matches!(t, OutputType::Exe | OutputType::Metadata | OutputType::DepInfo))
+}
+
+/// Whether the module at `path` belongs to an rlib without native code.
+fn header_says_deferred(path: &Path) -> bool {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let mut line = String::new();
+    if std::io::BufReader::new(f).read_line(&mut line).is_err() {
+        return false;
+    }
+    line.strip_prefix(MAGIC).is_some_and(|c| c.split_whitespace().nth(3) == Some("1"))
+}
+
+/// Whether the archive's symbol table (its first member) names a stub's
+/// marker: the rlib is the one the module was written with, not an rlib
+/// with native code restored over it.
+fn rlib_is_stub(rlib: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(rlib) else { return false };
+    let mut head = [0u8; 68];
+    if f.read_exact(&mut head).is_err() || &head[..8] != b"!<arch>\n" {
+        return false;
+    }
+    let Some(size) = std::str::from_utf8(&head[56..66]).ok().and_then(|s| s.trim().parse::<u64>().ok()) else { return false };
+    let mut table = Vec::new();
+    if f.take(size.min(64 << 20)).read_to_end(&mut table).is_err() {
+        return false;
+    }
+    let needle = STUB_PREFIX.as_bytes();
+    table.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The dependencies this crate links statically whose rlibs carry no
+/// native code: (crate name, module). Empty for a crate that links
+/// nothing (an rlib).
+pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
+    use rustc_middle::middle::dependency_format::Linkage;
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    if !tcx.sess.opts.output_types.should_link() {
+        return out;
+    }
+    let formats = tcx.dependency_formats(());
+    for ty in tcx.crate_types().iter().filter(|t| **t != CrateType::Rlib) {
+        let Some(list) = formats.get(ty) else { continue };
+        for &cnum in tcx.crates(()) {
+            if !matches!(list.get(cnum), Some(Linkage::Static)) {
+                continue;
+            }
+            let src = tcx.used_crate_source(cnum);
+            let Some(rlib) = src.rlib.as_ref() else { continue };
+            let ir = sidecar(rlib);
+            if out.iter().any(|(_, p)| *p == ir) {
+                continue;
+            }
+            if header_says_deferred(&ir) && rlib_is_stub(rlib) {
+                out.push((tcx.crate_name(cnum).to_string(), ir));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Writes at `out` the object of the library whose module is at `module`
+/// (an rlib without native code): what the library's own compilation
+/// would have made of it. Kept next to the module under a name that holds
+/// the module's size and time, for the other crates that link the rlib.
+pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions, out: &Path) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", module.display());
+    let md = module.metadata().map_err(err)?;
+    let stamp = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    // (The plugin's identity under `forge`: another plugin, another object.)
+    let plugin = name_hash(&std::env::var("__FORGE_BACKEND_ID").unwrap_or_default());
+    let kept = module.with_extension(format!("forge-native-{:x}-{stamp:x}-{plugin:x}.o", md.len()));
+    if let Ok(bytes) = std::fs::read(&kept)
+        && complete_object(&bytes)
+        && std::fs::copy(&kept, out).is_ok()
+    {
+        return Ok(());
+    }
+    let scan = scan(module, true)?;
+    let m = ir::parse::parse_module(&scan.text[scan.ir..]).map_err(|e| format!("{}: {e}", module.display()))?;
+    let mut opts = base.clone();
+    opts.opt_level = match scan.level {
+        0 => crate::backend::OptLevel::O0,
+        1 => crate::backend::OptLevel::O1,
+        2 => crate::backend::OptLevel::O2,
+        _ => crate::backend::OptLevel::O3,
+    };
+    // What a library is compiled with (see `driver::compile_options`).
+    opts.import_redirects = Vec::new();
+    opts.system_alloc = None;
+    opts.threads = 0;
+    let bytes = crate::backend::compile_module(m, &opts).map_err(|e| format!("forge failed to compile {}: {e}", module.display()))?;
+    std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    // The objects of the module's earlier versions go; errors here are
+    // not errors of the build.
+    if let (Some(dir), Some(stem)) = (module.parent(), module.file_stem().and_then(|s| s.to_str())) {
+        let prefix = format!("{stem}.forge-native-");
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if e.path() != kept && e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".o")) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+    let tmp = kept.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &kept).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
 fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
     if auto() {
         return Role::None;
@@ -147,9 +316,15 @@ fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
 /// Writes `module` (with the names of the functions only Rust code
 /// references, and the ones assembly names) to `path`.
 pub(crate) fn write(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8) -> Result<(), String> {
+    write_as(path, module, private, asm_syms, level, false)
+}
+
+/// [`write`]; `deferred`: the rlib carries no native code (a fourth number
+/// in the header, see [`deferred_deps`]).
+pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8, deferred: bool) -> Result<(), String> {
     let text = ir::print::module_to_string(module);
     let mut out = String::with_capacity(text.len() + 64 * private.len() + 64);
-    out.push_str(&format!("{MAGIC} {} {} {level}\n", private.len(), asm_syms.len()));
+    out.push_str(&format!("{MAGIC} {} {} {level}{}\n", private.len(), asm_syms.len(), if deferred { " 1" } else { "" }));
     for n in private.iter().chain(asm_syms) {
         out.push_str(n);
         out.push('\n');
@@ -268,7 +443,11 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
     let counts = header.strip_prefix(MAGIC).ok_or_else(bad)?;
     let counts: Vec<usize> = counts.split_whitespace().map(|c| c.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
-    let [np, na, level] = counts[..] else { return Err(bad()) };
+    // (A fourth number, 1: the rlib carries no native code.)
+    let (np, na, level) = match counts[..] {
+        [np, na, level] | [np, na, level, 0 | 1] => (np, na, level),
+        _ => return Err(bad()),
+    };
     let count = name_count(np, na, rest.len()).ok_or_else(bad)?;
     // Grow from the names actually read instead of reserving a count from disk.
     let mut names = Vec::new();
@@ -829,6 +1008,44 @@ fn cached_object_requires_the_whole_file() {
             assert!(!complete_object(&bytes[..end]), "{format:?} accepted {end}/{} bytes", bytes.len());
         }
     }
+}
+
+#[test]
+fn a_module_says_whether_its_rlib_has_native_code() {
+    let dir = std::env::temp_dir().join(format!("forge-lto-deferred-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
+    let (plain, deferred) = (dir.join("liba.forge-lto"), dir.join("libb.forge-lto"));
+    write(&plain, &m, &["p".to_string()], &[], 3).unwrap();
+    write_as(&deferred, &m, &["p".to_string()], &["a".to_string()], 2, true).unwrap();
+    assert!(!header_says_deferred(&plain));
+    assert!(header_says_deferred(&deferred));
+    assert!(!header_says_deferred(&dir.join("libmissing.forge-lto")));
+    // Both read the same way.
+    for (path, level, asm) in [(&plain, 3, 0), (&deferred, 2, 1)] {
+        let s = scan(path, true).unwrap();
+        assert_eq!((s.level, s.private.len(), s.asm_syms.len()), (level, 1, asm));
+        assert!(ir::parse::parse_module(&s.text[s.ir..]).is_ok());
+    }
+    // An archive is a stub by its symbol table, the first member.
+    let archive = |table: &[u8], rest: &[u8]| {
+        let mut a = b"!<arch>\n".to_vec();
+        a.extend_from_slice(format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", "#1/12", 0, 0, 0, 644, table.len()).as_bytes());
+        a.extend_from_slice(table);
+        a.extend_from_slice(rest);
+        a
+    };
+    let marker = stub_marker("b_1f");
+    let (stub, full, late) = (dir.join("libb.rlib"), dir.join("liba.rlib"), dir.join("libc.rlib"));
+    std::fs::write(&stub, archive(format!("__.SYMDEF\0\0\0_{marker}\0").as_bytes(), b"members")).unwrap();
+    std::fs::write(&full, archive(b"__.SYMDEF\0\0\0_some_function\0", b"members")).unwrap();
+    // The name in a later member (a string of another object) is not it.
+    std::fs::write(&late, archive(b"__.SYMDEF\0\0\0_other\0", marker.as_bytes())).unwrap();
+    assert!(rlib_is_stub(&stub));
+    assert!(!rlib_is_stub(&full));
+    assert!(!rlib_is_stub(&late));
+    assert!(!rlib_is_stub(&plain));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
