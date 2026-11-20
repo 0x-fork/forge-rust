@@ -1254,12 +1254,12 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Ok(RelocTarget::Func(id)) = target
-            && let Some((op, imm)) = sse_compare(&self.decls.func(id).name)
+            && let Some((op, imm)) = sse_binary_imm(&self.decls.func(id).name)
         {
             if args.len() != 2 || sig.params.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
                 || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
             {
-                return unsupported("SSE comparison intrinsic signature");
+                return unsupported("SSE binary immediate intrinsic signature");
             }
             let rd = self.vreg(self.f.first_result(inst));
             let rn = self.reg(args[0]);
@@ -1607,9 +1607,13 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
     }
 }
 
-fn sse_compare(name: &str) -> Option<(SseOp, u8)> {
+fn sse_binary_imm(name: &str) -> Option<(SseOp, u8)> {
     let (name, predicate) = name.strip_prefix(crate::X86_INTRINSIC_PREFIX)?.rsplit_once('_')?;
-    let imm = predicate.parse::<u8>().ok().filter(|&p| p < 8)?;
+    let imm = predicate.parse::<u8>().ok()?;
+    if name == "pclmulqdq" {
+        return Some((sse::PCLMULQDQ, imm & 0x11));
+    }
+    if imm >= 8 { return None; }
     let op = match name {
         "cmpps" => sse::CMPPS,
         "cmpss" => sse::CMPSS,
