@@ -192,38 +192,10 @@ impl Summaries {
     }
 }
 
-/// Can the effects of a call of `callee` be ignored because nothing of
-/// the caller runs after it? True for a `noreturn` callee that cannot
-/// unwind. With unwinding, the caller's cleanup code runs after a panic, so
-/// only the standard library's panic entry points qualify: they format
-/// their arguments (a location, `fmt::Arguments`, the value of a failed
-/// `unwrap`) and copy what the payload needs before unwinding starts,
-/// without writing through them or keeping them. A `-> !` function of the
-/// program is analysed like any other call.
+/// A nonreturning call has no continuation only when it cannot unwind.
+/// A panic can run user formatting, hooks and cleanups with observable effects.
 pub fn ignores_noreturn_call(decls: &ModuleDecls, callee: FuncId) -> bool {
-    let d = decls.func(callee);
-    d.noreturn && (!decls.may_unwind(callee) || is_std_panic_entry(&d.name))
-}
-
-/// The standard library's panic entry points, by (mangled) path.
-fn is_std_panic_entry(name: &str) -> bool {
-    const PARTS: [&str; 14] = [
-        "9panicking",
-        "13unwrap_failed",
-        "13expect_failed",
-        "18handle_alloc_error",
-        "16slice_error_fail",
-        "17len_mismatch_fail",
-        "16index_order_fail",
-        "18end_index_len_fail",
-        "20start_index_len_fail",
-        "22panic_already_borrowed",
-        "30panic_already_mutably_borrowed",
-        "13assert_failed",
-        "18capacity_overflow",
-        "_Unwind_Resume",
-    ];
-    (name.starts_with("_R") || name.starts_with("_ZN") || name == "_Unwind_Resume") && PARTS.iter().any(|p| name.contains(p))
+    decls.func(callee).noreturn && !decls.may_unwind(callee)
 }
 
 /// Imported functions with known behaviour (exact symbols, see
