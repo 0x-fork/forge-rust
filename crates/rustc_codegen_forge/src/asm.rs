@@ -1262,7 +1262,14 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
     let item = tcx.hir_item(item_id);
     let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!() };
     let prefix = if tcx.sess.target.is_like_darwin { "_" } else { "" };
+    let win64 = tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
     let mut text = String::new();
+    if win64 {
+        text.push_str("\t.text\n");
+        if !asm.options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX) {
+            text.push_str("\t.intel_syntax noprefix\n");
+        }
+    }
     for piece in asm.template {
         match piece {
             InlineAsmTemplatePiece::String(s) => text.push_str(s),
@@ -1295,6 +1302,7 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
         }
     }
     text.push('\n');
+    if win64 { text.push_str("\t.att_syntax prefix\n"); }
     mcx.asm.push((String::new(), text));
 }
 
@@ -1316,12 +1324,13 @@ pub(crate) fn codegen_naked_fn<'tcx>(
     use rustc_middle::ty::{self, Instance};
     let tcx = mcx.tcx;
     let mir = tcx.instance_mir(instance.def);
-    let TerminatorKind::InlineAsm { template, ref operands, .. } = mir.basic_blocks[START_BLOCK].terminator().kind else {
+    let TerminatorKind::InlineAsm { template, ref operands, options, .. } = mir.basic_blocks[START_BLOCK].terminator().kind else {
         tcx.dcx().fatal("a naked function must be one naked_asm! block")
     };
     let env = ty::TypingEnv::fully_monomorphized();
     let darwin = tcx.sess.target.is_like_darwin;
     let coff = tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Coff;
+    let win64 = tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
     if !darwin && !coff && tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
         tcx.dcx().fatal("naked functions are not supported by rustc_codegen_forge on this target yet");
     }
@@ -1349,11 +1358,15 @@ pub(crate) fn codegen_naked_fn<'tcx>(
             // Each function owns its COMDAT. A weak definition may occur in
             // several codegen units, while a strong duplicate is a link error.
             let selection = if weak { "discard" } else { "one_only" };
-            let _ = writeln!(text, "\t.section .text${sym},\"xr\",{selection},{sym}");
+            if win64 {
+                let _ = writeln!(text, "\t.section .text${sym},\"xr\"\n\t.linkonce {selection}");
+            } else {
+                let _ = writeln!(text, "\t.section .text${sym},\"xr\",{selection},{sym}");
+            }
         } else {
             text.push_str("\t.text\n");
         }
-        let _ = writeln!(text, "\t.{} {sym}", if weak { "weak" } else { "globl" });
+        let _ = writeln!(text, "\t.{} {sym}", if weak && !win64 { "weak" } else { "globl" });
     } else {
         let _ = writeln!(text, "\t.pushsection .text.{sym},\"ax\",%progbits\n\t.{} {sym}", if weak { "weak" } else { "globl" });
         if hidden {
@@ -1362,6 +1375,9 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         let _ = writeln!(text, "\t.type {sym},%function");
     }
     let _ = writeln!(text, "\t.balign {align}\n{sym}:");
+    if win64 && !options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX) {
+        text.push_str("\t.intel_syntax noprefix\n");
+    }
     for piece in template {
         match piece {
             InlineAsmTemplatePiece::String(s) => text.push_str(s),
@@ -1396,6 +1412,7 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         }
     }
     text.push('\n');
+    if win64 { text.push_str("\t.att_syntax prefix\n"); }
     if !darwin && !coff {
         let _ = writeln!(text, "\t.size {sym}, . - {sym}\n\t.popsection");
     }
@@ -1404,4 +1421,4 @@ pub(crate) fn codegen_naked_fn<'tcx>(
 
 #[path = "asm_x86.rs"]
 mod x86;
-pub(crate) use x86::{codegen as codegen_x86, f16_convert as x86_f16_convert};
+pub(crate) use x86::{codegen as codegen_x86, f16_convert as x86_f16_convert, win64_compare_exchange_128};

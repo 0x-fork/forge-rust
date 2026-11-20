@@ -312,7 +312,8 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
                 of_f64(x86_nan64(r, x, Some(y)))
             }
         }
-        Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign => {
+        Fmin | Fmax => float_minmax_bits(ty, a, b, op == Fmax),
+        Fadd | Fsub | Fmul | Fdiv | Fcopysign => {
             if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
                 of_f32(match op {
@@ -320,8 +321,6 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
                     Fsub => x - y,
                     Fmul => x * y,
                     Fdiv => x / y,
-                    Fmin => x.min(y),
-                    Fmax => x.max(y),
                     _ => x.copysign(y),
                 })
             } else {
@@ -331,8 +330,6 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
                     Fsub => x - y,
                     Fmul => x * y,
                     Fdiv => x / y,
-                    Fmin => x.min(y),
-                    Fmax => x.max(y),
                     _ => x.copysign(y),
                 })
             }

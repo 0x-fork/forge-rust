@@ -1127,6 +1127,11 @@ fn thread_locals() {
 data @tls_counter export tls align 8 = "\07\00\00\00\00\00\00\00"
 data @tls_zero hidden tls align 8 zero 16
 data @c_tls import tls align 8 zero 8
+func @tls_counter_addr() -> ptr export {
+block0:
+  p = tls_addr @tls_counter
+  return p
+}
 func @tls_bump(i64) -> i64 export {
 block0(v0: i64):
   v1 = tls_addr @tls_counter
@@ -1149,8 +1154,15 @@ block0(v0: i64):
 #include <stdio.h>
 #include <stdint.h>
 #include <pthread.h>
+#ifdef _WIN64
+// MinGW GCC uses emulated TLS for _Thread_local. Rust uses the PE TLS directory.
+__attribute__((section(".tls$C"), aligned(8))) int64_t c_tls = 1000;
+extern int64_t *tls_counter_addr(void);
+#define tls_counter (*tls_counter_addr())
+#else
 _Thread_local int64_t c_tls = 1000;
 extern _Thread_local int64_t tls_counter;
+#endif
 int64_t tls_bump(int64_t);
 static void *th(void *p) { int64_t a = tls_bump(1); int64_t b = tls_bump(2); return (void *)(intptr_t)(a * 100000 + b); }
 int main(void) {
@@ -1296,7 +1308,11 @@ block2:
 #include <unistd.h>
 int64_t maybe_trap(int64_t);
 static void on_trap(int s) { (void)s; printf("trapped\n"); fflush(stdout); _exit(0); }
-int main(void) { signal(SIGTRAP, on_trap); signal(SIGILL, on_trap); printf("%lld\n", maybe_trap(5)); fflush(stdout); maybe_trap(0); printf("not reached\n"); return 1; }
+int main(void) {
+#ifdef SIGTRAP
+  signal(SIGTRAP, on_trap);
+#endif
+  signal(SIGILL, on_trap); printf("%lld\n", maybe_trap(5)); fflush(stdout); maybe_trap(0); printf("not reached\n"); return 1; }
 "#;
     assert_eq!(common::run("trap", ir, c), "5\ntrapped\n");
 }

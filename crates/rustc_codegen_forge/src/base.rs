@@ -66,10 +66,11 @@ impl<'tcx> ModuleCx<'tcx> {
             None
         };
         // Landing pads need the LSDA and personality in the object's unwind
-        // tables: written for Mach-O and ELF. Elsewhere panics keep the
+        // tables: written for Mach-O, ELF and MinGW x64. Elsewhere panics keep the
         // old behaviour (no cleanup code: build with `-Cpanic=abort`).
         let unwind = tcx.sess.panic_strategy().unwinds()
-            && (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux"))
+            && (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux")
+                || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu")
             && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64)
             && !crate::env_flag("FORGE_NO_UNWIND");
         let mut module = forge_ir::Module::new();
@@ -103,7 +104,7 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-        FullyMonomorphizedLayoutCx(self.tcx).fn_abi_of_instance(instance, ty::List::empty())
+        crate::abi::native_fn_abi(self.tcx, FullyMonomorphizedLayoutCx(self.tcx).fn_abi_of_instance(instance, ty::List::empty()))
     }
 
     /// Declares `instance` with the given linkage (or upgrades an import).
@@ -293,6 +294,7 @@ pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
         Primitive::Float(f) => match f {
             Float::F32 => Type::F32,
             Float::F64 => Type::F64,
+            Float::F128 if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" => Type::V128,
             other => tcx.dcx().fatal(format!("{other:?} is not supported by rustc_codegen_forge")),
         },
         Primitive::Pointer(_) => Type::PTR,
@@ -441,6 +443,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
 
     pub fn iconst_bits(&mut self, ty: Type, bits: u128) -> Value {
         match ty {
+            Type::V128 => self.bcx.vconst(bits),
             Type::F32 => self.bcx.fconst_bits(Type::F32, bits as u32 as u64),
             Type::F64 => self.bcx.fconst_bits(Type::F64, bits as u64),
             Type::I128 => {
@@ -1220,6 +1223,12 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                     let ty = fx.bcx.ty(val);
                     match layout.ty.kind() {
                         ty::Int(_) => CValue::by_val(fx.bcx.unary(UnaryOp::Ineg, ty, val), layout),
+                        ty::Float(ty::FloatTy::F128) if ty == Type::V128 => {
+                            let bits = fx.bitcast_to(val, Type::I128);
+                            let sign = fx.iconst_bits(Type::I128, 1 << 127);
+                            let bits = fx.bcx.bxor(bits, sign);
+                            CValue::by_val(fx.bitcast_to(bits, ty), layout)
+                        }
                         ty::Float(_) => CValue::by_val(fx.bcx.unary(UnaryOp::Fneg, ty, val), layout),
                         _ => bug(format_args!("Neg on {:?}", layout.ty)),
                     }
@@ -1873,10 +1882,13 @@ fn codegen_inline_asm<'tcx>(
             return;
         }
     }
+    // MinGW uses the same hardware feature detection as its prebuilt std.
+    // Preserve the full instruction template, including CPUID and XGETBV.
+    let native_detection = fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
     // `__cpuid_count`: the instruction, with the features Forge cannot
     // compile code for hidden (see `codegen_cpuid`).
     if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
-        && code.contains("cpuid")
+        && !native_detection && code.contains("cpuid")
         && crate::simd::codegen_cpuid(fx, operands)
     {
         match targets.first() {
@@ -1891,7 +1903,7 @@ fn codegen_inline_asm<'tcx>(
     // Any other form of x86 feature detection: the CPU reports
     // nothing, so only the compile-time (baseline) features are used and
     // code behind run-time detection is never selected.
-    let no_features = code.contains("cpuid") || code == "xgetbv";
+    let no_features = !native_detection && (code.contains("cpuid") || code == "xgetbv");
     match code.as_str() {
         "" | "nop" | "yield" | "pause" => {}
         "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" | "mfence" | "lfence" | "sfence" => {

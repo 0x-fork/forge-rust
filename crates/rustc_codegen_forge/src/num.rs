@@ -113,7 +113,7 @@ pub(crate) fn codegen_int_binop<'tcx>(
         _ => bug(format_args!("int binop {bin_op:?}")),
     };
     let b = if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) { fx.bcx.int_cast(b, ty, false) } else { b };
-    if ty == Type::I128 && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) {
+    if fx.tcx.sess.target.llvm_target != "x86_64-pc-windows-gnu" && ty == Type::I128 && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) {
         let name = match op {
             BinaryOp::Sdiv => "__divti3",
             BinaryOp::Udiv => "__udivti3",
@@ -205,12 +205,47 @@ fn int_min_max(fx: &mut FunctionCx<'_, '_, '_>, ty: Type, signed: bool) -> (Valu
     (fx.iconst_bits(ty, min), fx.iconst_bits(ty, max))
 }
 
+/// MinGW libgcc passes binary128 operands by address and uses sret for a
+/// binary128 result. Keep the full payload in a 16-byte register internally.
+fn quad_binop<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: BinOp, lhs: CValue<'tcx>, rhs: CValue<'tcx>) -> CValue<'tcx> {
+    let a = lhs.force_stack(fx).0.get_addr(fx);
+    let b = rhs.force_stack(fx).0.get_addr(fx);
+    let cmp = match op {
+        BinOp::Eq => Some(("__eqtf2", IntCC::Eq)),
+        BinOp::Ne => Some(("__netf2", IntCC::Ne)),
+        BinOp::Lt => Some(("__lttf2", IntCC::Slt)),
+        BinOp::Le => Some(("__letf2", IntCC::Sle)),
+        BinOp::Gt => Some(("__gttf2", IntCC::Sgt)),
+        BinOp::Ge => Some(("__getf2", IntCC::Sge)),
+        _ => None,
+    };
+    if let Some((name, cc)) = cmp {
+        let r = fx.lib_call(name, &[Type::PTR; 2], &[Type::I32], &[a, b])[0];
+        return CValue::by_val(fx.bcx.icmp_imm(cc, r, 0), fx.layout_of(fx.tcx.types.bool));
+    }
+    let name = match op {
+        BinOp::Add => "__addtf3",
+        BinOp::Sub => "__subtf3",
+        BinOp::Mul => "__multf3",
+        BinOp::Div => "__divtf3",
+        BinOp::Rem => "fmodf128",
+        _ => bug(format_args!("unsupported f128 operation {op:?}")),
+    };
+    let result = fx.create_stack_slot(16, 16);
+    let out = result.get_addr(fx);
+    fx.lib_call(name, &[Type::PTR; 3], &[], &[out, a, b]);
+    CValue::by_ref(result, lhs.layout())
+}
+
 pub(crate) fn codegen_float_binop<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     bin_op: BinOp,
     lhs: CValue<'tcx>,
     rhs: CValue<'tcx>,
 ) -> CValue<'tcx> {
+    if matches!(lhs.layout().ty.kind(), ty::Float(ty::FloatTy::F128)) && fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" {
+        return quad_binop(fx, bin_op, lhs, rhs);
+    }
     let a = lhs.load_scalar(fx);
     let b = rhs.load_scalar(fx);
     let ty = fx.bcx.ty(a);
@@ -293,6 +328,71 @@ fn codegen_ptr_binop<'tcx>(
     }
 }
 
+/// The C helpers take binary128 and i128 parameters in 16-byte indirect
+/// storage. A binary128 result uses sret, while an i128 result uses xmm0.
+fn quad_cast(fx: &mut FunctionCx<'_, '_, '_>, value: Value, signed: bool, to: Type, to_signed: bool) -> Value {
+    let from = fx.bcx.ty(value);
+    let by_ref = |fx: &mut FunctionCx<'_, '_, '_>, v| {
+        let addr = fx.create_stack_slot(16, 16).get_addr(fx);
+        fx.bcx.store(forge_ir::MemFlags::NOTRAP, v, addr, 0);
+        addr
+    };
+    if to == Type::V128 {
+        let (param, name) = match (from, signed) {
+            (Type::V128, _) => return value,
+            (Type::F32, _) => (value, "__extendsftf2"),
+            (Type::F64, _) => (value, "__extenddftf2"),
+            (Type::I128, true) => (by_ref(fx, value), "__floattitf"),
+            (Type::I128, false) => (by_ref(fx, value), "__floatuntitf"),
+            (Type::I64, true) => (value, "__floatditf"),
+            (Type::I64, false) => (value, "__floatunditf"),
+            (_, true) => (fx.bcx.int_cast(value, Type::I32, true), "__floatsitf"),
+            (_, false) => (fx.bcx.int_cast(value, Type::I32, false), "__floatunsitf"),
+        };
+        let result = fx.create_stack_slot(16, 16).get_addr(fx);
+        fx.lib_call(name, &[Type::PTR, fx.bcx.ty(param)], &[], &[result, param]);
+        return fx.bcx.load(Type::V128, forge_ir::MemFlags::NOTRAP, result, 0);
+    }
+    if to.is_float() {
+        let arg = by_ref(fx, value);
+        let name = if to == Type::F32 { "__trunctfsf2" } else { "__trunctfdf2" };
+        return fx.lib_call(name, &[Type::PTR], &[to], &[arg])[0];
+    }
+
+    // Outside the integer range the runtime helper is unspecified. Feed it
+    // zero there and select Rust's saturating result, including zero for NaN.
+    let bits = fx.bitcast_to(value, Type::I128);
+    let mask = fx.iconst_bits(Type::I128, u128::MAX >> 1);
+    let abs = fx.bcx.band(bits, mask);
+    let exponent = to.bits() - u32::from(to_signed);
+    let cutoff = fx.iconst_bits(Type::I128, u128::from(16383 + exponent) << 112);
+    let overflow = fx.bcx.icmp(IntCC::Uge, abs, cutoff);
+    let negative = fx.bcx.icmp_imm(IntCC::Slt, bits, 0);
+    let invalid = if to_signed { overflow } else { fx.bcx.bor(overflow, negative) };
+    let zero = fx.bcx.iconst(Type::I128, 0);
+    let safe = fx.bcx.select(invalid, zero, bits);
+    let arg = by_ref(fx, safe);
+    let (name, carrier) = match (to, to_signed) {
+        (Type::I128, true) => ("__fixtfti", Type::V128),
+        (Type::I128, false) => ("__fixunstfti", Type::V128),
+        (Type::I64, true) => ("__fixtfdi", Type::I64),
+        (Type::I64, false) => ("__fixunstfdi", Type::I64),
+        (_, true) => ("__fixtfsi", Type::I32),
+        (_, false) => ("__fixunstfsi", Type::I32),
+    };
+    let raw = fx.lib_call(name, &[Type::PTR], &[carrier], &[arg])[0];
+    let raw = if to == Type::I128 { fx.bitcast_to(raw, to) } else { fx.bcx.int_cast(raw, to, false) };
+    let maximum = u128::MAX >> (128 - exponent);
+    let max = fx.iconst_bits(to, maximum);
+    let min = fx.iconst_bits(to, if to_signed { 1u128 << exponent } else { 0 });
+    let limit = fx.bcx.select(negative, min, max);
+    let finite = fx.bcx.select(invalid, limit, raw);
+    let inf = fx.iconst_bits(Type::I128, 0x7fffu128 << 112);
+    let nan = fx.bcx.icmp(IntCC::Ugt, abs, inf);
+    let zero = fx.iconst_bits(to, 0);
+    fx.bcx.select(nan, zero, finite)
+}
+
 /// Rust `as` between scalar int/float types.
 pub(crate) fn int_or_float_cast(
     fx: &mut FunctionCx<'_, '_, '_>,
@@ -302,6 +402,9 @@ pub(crate) fn int_or_float_cast(
     to_signed: bool,
 ) -> Value {
     let from_ty = fx.bcx.ty(from);
+    if from_ty == Type::V128 || to == Type::V128 {
+        return quad_cast(fx, from, from_signed, to, to_signed);
+    }
     match (from_ty.is_int(), to.is_int()) {
         (true, true) => fx.bcx.int_cast(from, to, from_signed),
         (false, false) => match from_ty.bits().cmp(&to.bits()) {
@@ -310,7 +413,7 @@ pub(crate) fn int_or_float_cast(
             std::cmp::Ordering::Equal => from,
         },
         (true, false) => {
-            if from_ty == Type::I128 {
+            if from_ty == Type::I128 && fx.tcx.sess.target.llvm_target != "x86_64-pc-windows-gnu" {
                 let name = match (from_signed, to) {
                     (true, Type::F32) => "__floattisf",
                     (true, _) => "__floattidf",
@@ -362,7 +465,11 @@ fn float_to_i128_sat(fx: &mut FunctionCx<'_, '_, '_>, from: Value, signed: bool)
         (false, Type::F32) => "__fixunssfti",
         (false, _) => "__fixunsdfti",
     };
-    let raw = fx.lib_call(name, &[fty], &[Type::I128], &[from])[0];
+    let raw = if fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" {
+        fx.bcx.unary(if signed { UnaryOp::FToSSat } else { UnaryOp::FToUSat }, Type::I128, from)
+    } else {
+        fx.lib_call(name, &[fty], &[Type::I128], &[from])[0]
+    };
     // Clamp out-of-range and NaN explicitly (builtins are not saturating).
     let (min_f, max_f, min_i, max_i): (f64, f64, u128, u128) = if signed {
         (-(2f64.powi(127)), 2f64.powi(127), 1u128 << 127, (1u128 << 127) - 1)

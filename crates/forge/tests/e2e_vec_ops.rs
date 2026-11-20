@@ -279,7 +279,7 @@ fn binary_cases() -> Vec<Case> {
     // saturating doubling multiplies (high half), table lookup: AArch64
     // NEON operations, generated only from `core::arch::aarch64` (the x86-64
     // backend rejects them).
-    if common::native() {
+    if common::aarch64() {
         for s in [VecShape::I16x8, VecShape::I32x4] {
             for op in ["sqdmulh", "sqrdmulh"] {
                 v.push(vcase(format!("r = v{op}.{s} a, b"), None));
@@ -777,7 +777,7 @@ fn vec_loops_calls_pressure() {
 /// min/max also ignore signaling NaNs: the C side quiets operands first.)
 #[test]
 fn vec_vs_clang_neon() {
-    if !common::native() {
+    if !common::aarch64() {
         return; // compares with NEON intrinsics
     }
     require_cc!();

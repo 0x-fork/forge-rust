@@ -147,6 +147,24 @@ fn call_arg_abi<'a, 'tcx>(
     std::borrow::Cow::Owned(adjusted)
 }
 
+/// LLVM legalizes a direct fp128 in the Rust ABI to a Win64 pointer (sret
+/// for results). rustc already makes the same adjustment for extern "C".
+pub(crate) fn native_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, abi: &'tcx FnAbi<'tcx, Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
+    if tcx.sess.target.llvm_target != "x86_64-pc-windows-gnu" {
+        return abi;
+    }
+    let direct_quad = |a: &ArgAbi<'tcx, Ty<'tcx>>| matches!(a.mode, PassMode::Direct(_))
+        && matches!(a.layout.backend_repr, BackendRepr::Scalar(s) if matches!(s.primitive(), rustc_abi::Primitive::Float(rustc_abi::Float::F128)));
+    if !std::iter::once(&abi.ret).chain(abi.args.iter()).any(direct_quad) {
+        return abi;
+    }
+    let mut abi = abi.clone();
+    for arg in std::iter::once(&mut abi.ret).chain(abi.args.iter_mut()) {
+        if direct_quad(arg) { arg.make_indirect(); }
+    }
+    tcx.arena.alloc(abi)
+}
+
 pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Signature {
     match fn_abi.conv {
         CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C | CanonAbi::Custom => {}
@@ -156,6 +174,8 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
         CanonAbi::X86(rustc_abi::X86Call::SysV64)
             if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
                 && !tcx.sess.target.is_like_windows => {}
+        CanonAbi::X86(rustc_abi::X86Call::Win64)
+            if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && tcx.sess.target.is_like_windows => {}
         c => tcx.dcx().fatal(format!("rustc_codegen_forge: calling convention {c:?} is not supported")),
     }
     let (ret_ptr, returns) = ret_abi_params(tcx, &fn_abi.ret);
@@ -226,6 +246,7 @@ fn cvalue_for_param<'tcx>(
 
 pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
     (tcx.sess.target.is_like_darwin || tcx.sess.target.is_like_windows) && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
 }
 
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, not_ssa: &IndexVec<Local, bool>) {
@@ -558,6 +579,7 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
         None => fx.fn_abi_of_fn_ptr(fn_sig, extra_args),
     };
 
+    let fn_abi = native_fn_abi(fx.tcx, fn_abi);
     let is_cold = fn_sig.abi() == ExternAbi::RustCold
         || instance.is_some_and(|i| fx.tcx.codegen_instance_attrs(i.def).flags.contains(CodegenFnAttrFlags::COLD));
     if is_cold {

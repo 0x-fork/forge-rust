@@ -6,6 +6,7 @@ use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{Select, StdFloat, f32x4, f64x2, i16x8, i32x2, i32x4, i64x2, i8x16, mask32x4, simd_swizzle, u16x8, u32x4, u64x2, u8x16, u8x8, Simd};
 
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn group_match(ctrl: &[u8; 8], h2: u8) -> u64 {
     // hashbrown's NEON Group::match_byte / match_empty_or_deleted.
@@ -19,6 +20,7 @@ fn group_match(ctrl: &[u8; 8], h2: u8) -> u64 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn neon_misc(a: &[u8; 16], b: &[u8; 16]) -> (u64, u32, u8) {
     use std::arch::aarch64::*;
@@ -34,6 +36,7 @@ fn neon_misc(a: &[u8; 16], b: &[u8; 16]) -> (u64, u32, u8) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn memchr_like(hay: &[u8; 32], needle: u8) -> (u64, u8, u32, i16, u64) {
     // memchr's NEON helpers: movemask via vshrn, any-set via vpmaxq.
@@ -105,16 +108,19 @@ fn main() {
     let wide: Simd<u8, 16> = simd_swizzle!(p, q, [0, 16, 1, 17, 2, 18, 3, 19, 15, 31, 14, 30, 13, 29, 12, 28]);
     show("zip", wide);
 
-    let ctrl = bb([0x80u8, 0x12, 0xff, 0x12, 0x05, 0x80, 0x12, 0x7f]);
-    show("group", (group_match(&ctrl, 0x12), group_match(&ctrl, 0x80), group_match(&ctrl, 0x00)));
-    let aa: [u8; 16] = std::array::from_fn(|i| (i * 37 + 5) as u8);
-    let bbb: [u8; 16] = std::array::from_fn(|i| if i % 3 == 0 { (i * 37 + 5) as u8 } else { (i * 11) as u8 });
-    show("neon", neon_misc(&aa, &bbb));
-    let mut hay: [u8; 32] = std::array::from_fn(|i| (i * 7 + 3) as u8);
-    hay[5] = b'x';
-    hay[17] = b'x';
-    hay[31] = b'x';
-    show("memchr", (memchr_like(&hay, b'x'), memchr_like(&hay, 0)));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ctrl = bb([0x80u8, 0x12, 0xff, 0x12, 0x05, 0x80, 0x12, 0x7f]);
+        show("group", (group_match(&ctrl, 0x12), group_match(&ctrl, 0x80), group_match(&ctrl, 0x00)));
+        let aa: [u8; 16] = std::array::from_fn(|i| (i * 37 + 5) as u8);
+        let bbb: [u8; 16] = std::array::from_fn(|i| if i % 3 == 0 { (i * 37 + 5) as u8 } else { (i * 11) as u8 });
+        show("neon", neon_misc(&aa, &bbb));
+        let mut hay: [u8; 32] = std::array::from_fn(|i| (i * 7 + 3) as u8);
+        hay[5] = b'x';
+        hay[17] = b'x';
+        hay[31] = b'x';
+        show("memchr", (memchr_like(&hay, b'x'), memchr_like(&hay, 0)));
+    }
 
     let x: Vec<f32x4> = (0..16).map(|i| f32x4::from_array([i as f32, 0.5, -1.0, i as f32 * 0.25])).collect();
     let mut y: Vec<f32x4> = (0..16).map(|i| f32x4::splat(i as f32)).collect();

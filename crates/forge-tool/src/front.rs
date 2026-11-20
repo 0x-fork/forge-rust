@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::io::Read;
@@ -21,7 +22,10 @@ use crate::sha256::{self, Sha256};
 use crate::store::{self, GcOpts, Store, human};
 use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
 
+#[cfg(not(windows))]
 const PLUGIN: &str = "librustc_codegen_forge.dylib";
+#[cfg(windows)]
+const PLUGIN: &str = "rustc_codegen_forge.dll";
 
 /// How `forge` treats a cargo subcommand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -302,14 +306,14 @@ impl Toolchain {
 }
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    std::env::home_dir().unwrap_or_default()
 }
 
 /// The rustup proxy, which resolves the toolchain the way `cargo` does for
 /// the user. Not the first `cargo` on PATH: that may be another shim.
 fn proxy(tool: &str) -> PathBuf {
     let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cargo"));
-    let p = cargo_home.join("bin").join(tool);
+    let p = cargo_home.join("bin").join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
     if p.exists() { p } else { PathBuf::from(tool) }
 }
 
@@ -392,15 +396,16 @@ fn rustc_version(rustc: &Path) -> Option<String> {
 fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String> {
     let make = |cargo: PathBuf, rustc: PathBuf| rustc_version(&rustc).map(|version| Toolchain { cargo, rustc, version });
     if let Some(cargo) = std::env::var_os("FORGE_CARGO").map(PathBuf::from) {
-        let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from).unwrap_or_else(|| cargo.with_file_name("rustc"));
+        let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from).unwrap_or_else(|| cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)));
         return make(cargo, rustc).ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
     }
     let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".rustup"));
     let direct = |name: &str| {
-        let host = format!("{}-apple-darwin", std::env::consts::ARCH);
+        let host = HOST_TARGET;
         [format!("{name}-{host}"), name.to_string()].into_iter().find_map(|dir| {
             let bin = rustup_home.join("toolchains").join(dir).join("bin");
-            (bin.join("cargo").exists() && bin.join("rustc").exists()).then(|| make(bin.join("cargo"), bin.join("rustc"))).flatten()
+            let tool = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            make(tool("cargo"), tool("rustc"))
         })
     };
     let via_rustup = |name: Option<&str>| {
@@ -564,7 +569,12 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
             *t = tc.host().to_owned();
         }
     }
-    if let Some(t) = targets.iter().find(|t| !FORGE_TARGETS.contains(&t.as_str())) {
+    if targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host())).any(|t| t == "x86_64-pc-windows-gnu")
+        && !crate::wrapper::supported_target("x86_64-pc-windows-gnu")
+    {
+        return Err("enable the experimental x64 Windows backend with FORGE_EXPERIMENTAL_WINDOWS=1".into());
+    }
+    if let Some(t) = targets.iter().find(|t| !crate::wrapper::supported_target(t)) {
         return Err(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", ")));
     }
     let plugin = find_plugin().ok_or_else(|| format!("Forge backend plugin not found (set FORGE_BACKEND=<path to {PLUGIN}> or run `forge setup`)"))?;
@@ -827,14 +837,18 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     // each of the hundreds of rustc processes.
     let bin = tc.rustc.parent().unwrap_or(Path::new(""));
     cmd.env("RUSTC", &tc.rustc);
-    if bin.join("rustdoc").exists() {
-        cmd.env("RUSTDOC", bin.join("rustdoc"));
+    let rustdoc = bin.join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
+    if rustdoc.exists() {
+        cmd.env("RUSTDOC", rustdoc);
     }
     if let Some(name) = bin.parent().and_then(|t| t.file_name()) {
         cmd.env("RUSTUP_TOOLCHAIN", name);
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
+    #[cfg(windows)]
+    cmd.env("PATH", path);
+    #[cfg(unix)]
     crate::native_cache::configure(&mut cmd, path, parsed.no_store);
     if let Some(lib) = bin.parent().map(|t| t.join("lib")) {
         let old = std::env::var("DYLD_FALLBACK_LIBRARY_PATH").ok().filter(|v| !v.is_empty());
@@ -1239,7 +1253,12 @@ pub fn du_cmd(args: &[String]) -> i32 {
             let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
             if md.is_dir() {
                 walk(&e.path(), seen, total);
-            } else if md.is_file() && seen.insert((md.dev(), md.ino())) {
+            } else if md.is_file() {
+                #[cfg(unix)]
+                if !seen.insert((md.dev(), md.ino())) { continue; }
+                #[cfg(windows)]
+                let allocated = md.len();
+                #[cfg(unix)]
                 let allocated = md.blocks() * 512;
                 total.0 += allocated;
                 match store::private_size(&e.path()) {
@@ -1256,7 +1275,11 @@ pub fn du_cmd(args: &[String]) -> i32 {
     for dir in dirs {
         let mut total = (0, 0, false);
         walk(&dir, &mut HashSet::new(), &mut total);
+        #[cfg(windows)]
+        println!("{}: {} across files", dir.display(), human(total.0));
+        #[cfg(unix)]
         println!("{}: {} allocated across files, {} shared with clones, {} exclusive to individual files", dir.display(), human(total.0), human(total.0 - total.1), human(total.1));
+        #[cfg(unix)]
         if total.2 {
             println!("  (this filesystem does not report shared blocks)");
         }
@@ -1288,16 +1311,17 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     };
     let home = store::forge_home();
     let dest = home.join("backend").join(PLUGIN);
+    let bin_dir = home.join("bin");
+    let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
     let step = || -> std::io::Result<()> {
         fs::create_dir_all(home.join("backend"))?;
-        fs::create_dir_all(home.join("bin"))?;
+        fs::create_dir_all(&bin_dir)?;
         if plugin.canonicalize()? != dest.canonicalize().unwrap_or_default() {
             let _ = fs::remove_file(&dest);
             fs::copy(&plugin, &dest)?;
         }
         fs::write(version_marker(&dest), &tc.version)?;
         let exe = std::env::current_exe()?;
-        let bin = home.join("bin/forge");
         if exe.canonicalize()? != bin.canonicalize().unwrap_or_default() {
             let _ = fs::remove_file(&bin);
             fs::copy(&exe, &bin)?;
@@ -1309,7 +1333,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         return 1;
     }
     println!("backend  {}\n         for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
-    println!("forge    {}  (add {} to PATH)", home.join("bin/forge").display(), home.join("bin").display());
+    println!("forge    {}  (add {} to PATH)", bin.display(), bin_dir.display());
     println!("store    {}", Store::default_root().display());
     0
 }
@@ -1349,6 +1373,9 @@ mod tests {
 
         let config = root.join("targets.toml");
         fs::write(&config, "build.target = ['one', 'two']").unwrap();
+        #[cfg(windows)]
+        fs::hard_link(&config, parent.join("config.toml")).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&config, parent.join("config.toml")).unwrap();
         assert_eq!(read(None).unwrap(), ["one", "two"]);
         assert!(read(Some(OsStr::new("three"))).is_none());

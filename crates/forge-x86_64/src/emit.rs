@@ -37,7 +37,7 @@ use crate::regs::*;
 
 const NONE: u32 = u32::MAX;
 const R11H: u8 = 11;
-const X15: u8 = 15;
+
 const RSPH: u8 = 4;
 const RBPH: u8 = 5;
 
@@ -78,6 +78,7 @@ enum FixKind {
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
+    seh_record: Vec<u8>,
     /// (offset of a call, packed source location): line-table rows.
     lines: Vec<(u32, u32)>,
     pub ra: RaFunc,
@@ -110,6 +111,8 @@ pub struct EmitCtx {
 }
 
 struct Frame {
+    win64: bool,
+    xscratch: u8,
     needs_frame: bool,
     /// Callee-saved registers in push order.
     saved: Vec<PReg>,
@@ -121,6 +124,7 @@ struct Frame {
 }
 
 struct Emitter<'a> {
+    seh_record: &'a mut Vec<u8>,
     insts: &'a [MInst],
     infos: &'a [CallInfo],
     call_locs: &'a [u32],
@@ -214,7 +218,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         lc.call_infos = infos;
         debug_assert_eq!(k, allocs.len());
     }
-    let frame = layout_frame(lc, ec, f);
+    let frame = layout_frame(lc, ec, f)?;
+    if lc.win64 && frame.realign > 0 {
+        return Err(CodegenError::Unsupported("over-aligned Win64 frame".into()));
+    }
     compute_forwarding(lc, ec);
     let slot_off = std::mem::take(&mut ec.slot_off);
     let mut short_br = std::mem::take(&mut ec.short_br);
@@ -223,6 +230,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     ec.slot_off = slot_off;
     ec.short_br = short_br;
     let (num_insts, call_sites) = r?;
+    let unwind = if lc.win64 {
+        if frame.needs_frame {
+            UnwindInfo::WindowsX64 { record: ec.seh_record.clone(), code_len: ec.code.len() as u32 }
+        } else {
+            UnwindInfo::None
+        }
+    } else {
+        compact_unwind(&frame)
+    };
     let mut align = 16;
     if !ec.pool.is_empty() {
         // Literal pool: 16-byte aligned after the code (never executed).
@@ -261,7 +277,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         relocs: ec.relocs.clone(),
         align,
         // Also the frame description the ELF writer turns into `.eh_frame`.
-        unwind: compact_unwind(&frame),
+        unwind,
         num_insts,
         lsda,
     })
@@ -338,6 +354,7 @@ fn emit_once(
     ec.label_off.clear();
     ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
     let mut em = Emitter {
+        seh_record: &mut ec.seh_record,
         insts: &lc.insts,
         infos: &lc.call_infos,
         call_locs: &lc.call_locs,
@@ -767,7 +784,7 @@ fn slot_of(mi: &MInst) -> Option<u32> {
 /// `[rsp + disp8]` within 128 bytes above rsp, and 7 or 8 bytes elsewhere:
 /// the spill groups and slots accessed most go into those two windows (the
 /// one below rbp first), the others between them in their order.
-fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
+fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let used = ec.ra_out.used;
     let saved: Vec<PReg> = CALLEE_SAVED.iter().copied().filter(|&p| used.contains(p)).collect();
     let outgoing = align_up(lc.outgoing_size, 16);
@@ -789,7 +806,15 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
             }
         }
     }
-    let slots: Vec<(u32, u32)> = f.slots.iter().map(|s| (s.size, s.align)).chain(lc.extra_slots.iter().copied()).collect();
+    let mut slots: Vec<(u32, u32)> = f.slots.iter().map(|s| (s.size, s.align)).chain(lc.extra_slots.iter().copied()).collect();
+    if lc.win64 {
+        for (size, align) in &mut slots {
+            if *align > 16 {
+                *size = size.checked_add(*align - 16).ok_or_else(|| CodegenError::Abi("stack slot too large".into()))?;
+                *align = 16;
+            }
+        }
+    }
     let mut scount = vec![0u32; slots.len()];
     for mi in &lc.insts {
         if let Some(sl) = slot_of(mi)
@@ -876,7 +901,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     if needs_frame && saved.len() % 2 == 1 {
         locals += 8;
     }
-    Frame { needs_frame, saved, locals, realign, spill_off }
+    Ok(Frame { win64: lc.win64, xscratch: if lc.win64 { 5 } else { 15 }, needs_frame, saved, locals, realign, spill_off })
 }
 
 /// `FORGE_X86_FRAME_ORDER=1` keeps spill units and slots in their order (for A/B checks).
@@ -1349,6 +1374,15 @@ impl Emitter<'_> {
         self.pool_fix.push((at as u32, idx));
     }
 
+    fn finish_call(&mut self, start: u32) {
+        self.last_call = (start, self.pos() - start);
+        if self.frame.win64 {
+            // Windows classifies a frame by its return PC. If that address is
+            // in an epilogue or past the function, it can skip the handler.
+            self.b(0x90);
+        }
+    }
+
     // ------------------------------------------------------------ frame
 
     /// Memory operand for the frame location `off` bytes above the final rsp.
@@ -1388,6 +1422,10 @@ impl Emitter<'_> {
         if !fr.needs_frame {
             return;
         }
+        if fr.win64 {
+            self.win64_prologue();
+            return;
+        }
         self.push(RBPH);
         self.mov_rr(Sz::Q, RBPH, RSPH);
         for &p in &fr.saved {
@@ -1420,12 +1458,61 @@ impl Emitter<'_> {
         }
     }
 
+    /// Encode unwind operations at the end of the instructions they describe.
+    /// With a fixed rsp, unwind needs only the pushes and the stack allocation.
+    fn win64_prologue(&mut self) {
+        let fr = self.frame;
+        let mut pushes = Vec::new();
+        self.push(RBPH);
+        pushes.push([self.pos() as u8, RBPH << 4]); // UWOP_PUSH_NONVOL
+        self.mov_rr(Sz::Q, RBPH, RSPH);
+        for &reg in &fr.saved {
+            self.push(hw(reg));
+            pushes.push([self.pos() as u8, hw(reg) << 4]);
+        }
+        let size = fr.locals;
+        if size >= 4096 {
+            self.mov_ri(hw(RAX), u64::from(size));
+            self.b(0xe8);
+            let at = self.code.len();
+            enc::imm32(self.code, 0);
+            self.reloc(at, RelocKind::X86CallPc32, RelocTarget::LibCall(forge_codegen::LibCall::WinChkstk), 0);
+        }
+        if size != 0 {
+            self.grp1_ri(5, Sz::Q, RSPH, size as i32);
+        }
+        let end = self.pos() as u8;
+        let rec = &mut self.seh_record;
+        rec.clear();
+        rec.extend_from_slice(&[1, end, 0, 0]); // version, prologue length, count, frame register
+        match size {
+            0 => {}
+            8..=128 => rec.extend_from_slice(&[end, (((size / 8 - 1) as u8) << 4) | 2]), // ALLOC_SMALL
+            129..=524280 => {
+                rec.extend_from_slice(&[end, 1]); // ALLOC_LARGE, scaled u16
+                rec.extend_from_slice(&((size / 8) as u16).to_le_bytes());
+            }
+            _ => {
+                rec.extend_from_slice(&[end, 0x11]); // ALLOC_LARGE, unscaled u32
+                rec.extend_from_slice(&size.to_le_bytes());
+            }
+        }
+        for op in pushes.into_iter().rev() {
+            rec.extend_from_slice(&op);
+        }
+        rec[2] = ((rec.len() - 4) / 2) as u8;
+        rec.resize(rec.len().next_multiple_of(4), 0);
+    }
+
     fn epilogue(&mut self) {
         let fr = self.frame;
         if !fr.needs_frame {
             return;
         }
-        if fr.locals > 0 || fr.realign > 0 {
+        if fr.win64 {
+            // The x64 unwinder recognizes add rsp, imm; pop...; ret.
+            if fr.locals > 0 { self.grp1_ri(0, Sz::Q, RSPH, fr.locals as i32); }
+        } else if fr.locals > 0 || fr.realign > 0 {
             if fr.saved.is_empty() {
                 self.mov_rr(Sz::Q, RSPH, RBPH);
             } else {
@@ -1446,7 +1533,7 @@ impl Emitter<'_> {
         // back edge, not a trip through a general register and back).
         // 128-bit cycles go through a spill slot, never the scratch.
         let fscratch = class == RegClass::Float;
-        let scratch = if fscratch { XMM15 } else { R11 };
+        let scratch = if fscratch { xmm(self.frame.xscratch) } else { R11 };
         let reg_of = |l: Loc| match l {
             Loc::Reg(p) => Some(p),
             Loc::Scratch => Some(scratch),
@@ -1507,12 +1594,12 @@ impl Emitter<'_> {
                         self.store64(R11H, b);
                     }
                 } else if class == RegClass::Vector {
-                    self.sse_m(sse::MOVUPS, X15, ms);
-                    self.sse_m(sse::MOVUPS_ST, X15, md);
+                    self.sse_m(sse::MOVUPS, self.frame.xscratch, ms);
+                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, md);
                 } else {
                     // movq xmm15, [s]; movq [d], xmm15
-                    enc::rm(self.code, 0xF3, false, 0x0F7E, X15, ms, false);
-                    enc::rm(self.code, 0x66, false, 0x0FD6, X15, md, false);
+                    enc::rm(self.code, 0xF3, false, 0x0F7E, self.frame.xscratch, ms, false);
+                    enc::rm(self.code, 0x66, false, 0x0FD6, self.frame.xscratch, md, false);
                 }
             }
         }
@@ -1546,7 +1633,7 @@ impl Emitter<'_> {
             return err("rematerialization of a non-constant");
         }
         let to = if to == Loc::Scratch {
-            if scratch == XMM15 {
+            if is_xmm(scratch) {
                 self.xscratch_busy = true;
             } else {
                 self.scratch_busy = true;
@@ -1589,9 +1676,9 @@ impl Emitter<'_> {
                 self.store_imm64(hi, bits[1]);
             }
             (MInst::VConst { bits, .. }, Loc::Stack(s)) => {
-                self.vconst(X15, bits);
+                self.vconst(self.frame.xscratch, bits);
                 let m = self.spill(s);
-                self.sse_m(sse::MOVUPS_ST, X15, m);
+                self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, m);
             }
             (MInst::StackAddr { slot, off, .. }, Loc::Reg(p)) => {
                 let m = self.amode(AMode::Slot { slot, off });
@@ -1659,18 +1746,18 @@ impl Emitter<'_> {
             self.movaps(rd, rn);
             op(self, rd);
         } else {
-            self.movaps(X15, rn);
-            op(self, X15);
-            self.movaps(rd, X15);
+            self.movaps(self.frame.xscratch, rn);
+            op(self, self.frame.xscratch);
+            self.movaps(rd, self.frame.xscratch);
         }
     }
 
     /// xmm15 = sign mask (`abs`: its complement) of every lane.
     fn sign_mask(&mut self, sz: FSz, abs: bool) {
-        self.sse(sse::PCMPEQD, X15, X15);
+        self.sse(sse::PCMPEQD, self.frame.xscratch, self.frame.xscratch);
         let (op, n) = if sz == FSz::D { (sse::PSHIFTQ, 63) } else { (sse::PSHIFTD, 31) };
         let (ext, amt) = if abs { (2, 1) } else { (6, n) };
-        enc::rr(self.code, op.pfx(), false, op.opc(), ext, X15, 0);
+        enc::rr(self.code, op.pfx(), false, op.opc(), ext, self.frame.xscratch, 0);
         self.b(amt);
     }
 
@@ -2097,15 +2184,15 @@ impl Emitter<'_> {
                 let op = if abs { sse::ANDPS } else { sse::XORPS };
                 let (d, n) = (h(rd), h(rn));
                 self.movaps(d, n);
-                self.sse(op, d, X15);
+                self.sse(op, d, self.frame.xscratch);
             }
             MInst::FCopysign { sz, rd, rn, rm } => {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
                 self.sign_mask(sz, false);
-                self.movaps(d, X15);
+                self.movaps(d, self.frame.xscratch);
                 self.sse(sse::ANDPS, d, m);
-                self.sse(sse::ANDNPS, X15, n);
-                self.sse(sse::ORPS, d, X15);
+                self.sse(sse::ANDNPS, self.frame.xscratch, n);
+                self.sse(sse::ORPS, d, self.frame.xscratch);
             }
             MInst::FMinMax { max, sz, rd, rn, rm } => {
                 let (d, a, b) = (h(rd), h(rn), h(rm));
@@ -2117,11 +2204,11 @@ impl Emitter<'_> {
                 };
                 self.sse(cmp, a, b);
                 let nan = self.jcc8(Cc::P);
-                self.movaps(X15, b);
-                self.sse(op, X15, a);
+                self.movaps(self.frame.xscratch, b);
+                self.sse(op, self.frame.xscratch, a);
                 self.movaps(d, a);
                 self.sse(op, d, b);
-                self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, X15);
+                self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
                 let done = self.jmp8();
                 // A NaN operand: the other one; of two NaNs the first,
                 // quieted, as the vector form and the reference do
@@ -2130,22 +2217,22 @@ impl Emitter<'_> {
                 self.sse(cmp, b, b);
                 self.movaps(d, b);
                 let done2 = self.jcc8(Cc::Np);
-                self.sse(sse::XORPS, X15, X15);
+                self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
                 self.movaps(d, a);
-                self.sse(sub, d, X15);
+                self.sse(sub, d, self.frame.xscratch);
                 self.bind8(done);
                 self.bind8(done2);
             }
             MInst::FRoundAway { sz, rd, rn } => {
                 let (d, n) = (h(rd), h(rn));
                 self.sign_mask(sz, false);
-                self.sse(sse::ANDPS, X15, n);
+                self.sse(sse::ANDPS, self.frame.xscratch, n);
                 let (c, add, round) = match sz {
                     FSz::S => (0x3EFF_FFFFu64, sse::ADDSS, sse::ROUNDSS),
                     FSz::D => (0x3FDF_FFFF_FFFF_FFFFu64, sse::ADDSD, sse::ROUNDSD),
                 };
                 self.fconst(sz, d, c);
-                self.sse(sse::ORPS, d, X15);
+                self.sse(sse::ORPS, d, self.frame.xscratch);
                 self.sse(add, d, n);
                 self.sse(round, d, d);
                 self.b(0x0B);
@@ -2254,7 +2341,18 @@ impl Emitter<'_> {
                 }
             }
             MInst::TlsAddr { target, .. } => {
-                if !self.darwin {
+                if self.frame.win64 {
+                    // eax = module TLS slot, rcx = TEB.ThreadLocalStoragePointer.
+                    let at = self.code.len() + 2;
+                    self.code.extend_from_slice(&[0x8b, 0x05, 0, 0, 0, 0]);
+                    self.reloc(at, RelocKind::X86PcRel32, RelocTarget::LibCall(forge_codegen::LibCall::WinTlsIndex), 0);
+                    self.code.extend_from_slice(&[0x65, 0x48, 0x8b, 0x0c, 0x25, 0x58, 0, 0, 0]);
+                    self.code.extend_from_slice(&[0x48, 0x8b, 0x04, 0xc1]); // mov rax, [rcx+rax*8]
+                    self.code.extend_from_slice(&[0x48, 0x8d, 0x80]); // lea rax, [rax+disp32]
+                    let at = self.code.len();
+                    enc::imm32(self.code, 0);
+                    self.reloc(at, RelocKind::X86SecRel32, target, 0);
+                } else if !self.darwin {
                     // ELF general dynamic, in the fixed 16-byte form linkers
                     // relax to initial-exec or local-exec in executables:
                     //   data16 lea rdi, [rip + sym@TLSGD]
@@ -2289,13 +2387,15 @@ impl Emitter<'_> {
                 let at = self.code.len();
                 enc::imm32(self.code, 0);
                 self.reloc(at, RelocKind::X86CallPc32, target, 0);
-                self.last_call = (start, self.pos() - start);
+                self.finish_call(start);
             }
             // rbx is callee-saved and `cpuid` writes it: r8 keeps it.
-            MInst::RawCall { kind: 0, .. } => self.code.extend_from_slice(&[
+            MInst::RawCall { kind: 0, .. } => {
+                let (leaf, subleaf) = if self.frame.win64 { (RCX, RDX) } else { (RDI, RSI) };
+                self.mov_rr(Sz::L, hw(RAX), hw(leaf));
+                self.mov_rr(Sz::L, hw(RCX), hw(subleaf));
+                self.code.extend_from_slice(&[
                 0x49, 0x89, 0xD8, // mov r8, rbx
-                0x89, 0xF8, // mov eax, edi
-                0x89, 0xF1, // mov ecx, esi
                 0x0F, 0xA2, // cpuid
                 0x89, 0xC0, // mov eax, eax
                 0x48, 0xC1, 0xE3, 0x20, // shl rbx, 32
@@ -2304,14 +2404,17 @@ impl Emitter<'_> {
                 0x48, 0xC1, 0xE2, 0x20, // shl rdx, 32
                 0x48, 0x09, 0xCA, // or rdx, rcx
                 0x4C, 0x89, 0xC3, // mov rbx, r8
-            ]),
-            MInst::RawCall { .. } => self.code.extend_from_slice(&[
-                0x89, 0xF9, // mov ecx, edi
+                ]);
+            }
+            MInst::RawCall { .. } => {
+                if !self.frame.win64 { self.mov_rr(Sz::L, hw(RCX), hw(RDI)); }
+                self.code.extend_from_slice(&[
                 0x0F, 0x01, 0xD0, // xgetbv
                 0x89, 0xC0, // mov eax, eax
                 0x48, 0xC1, 0xE2, 0x20, // shl rdx, 32
                 0x48, 0x09, 0xD0, // or rax, rdx
-            ]),
+                ]);
+            }
             MInst::CallInd { rn, info } => {
                 let mut r = h(rn);
                 if let Some(n) = self.infos[info as usize].vararg_xmm {
@@ -2324,7 +2427,7 @@ impl Emitter<'_> {
                 let start = self.pos();
                 self.line_row(info);
                 enc::rr(self.code, 0, false, 0xFF, 2, r, 0);
-                self.last_call = (start, self.pos() - start);
+                self.finish_call(start);
             }
             MInst::Ret { .. } => {
                 // One copy of a long epilogue: the returns after the first
@@ -2470,8 +2573,8 @@ impl Emitter<'_> {
             let done = self.jcc8(Cc::No);
             self.sse(ucomis, n, n);
             let nan = self.jcc8(Cc::P);
-            self.sse(sse::XORPS, X15, X15);
-            self.sse(ucomis, n, X15);
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.sse(ucomis, n, self.frame.xscratch);
             let done2 = self.jcc8(Cc::Be);
             self.mov_ri(d, if isz == Sz::Q { i64::MAX as u64 } else { i32::MAX as u64 });
             let done3 = self.jmp8();
@@ -2485,8 +2588,8 @@ impl Emitter<'_> {
             self.mov_rr(Sz::L, R11H, d);
             self.grp1_rr(7, Sz::Q, R11H, d);
             let done = self.jcc8(Cc::E);
-            self.sse(sse::XORPS, X15, X15);
-            self.sse(ucomis, n, X15);
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.sse(ucomis, n, self.frame.xscratch);
             self.mov_ri(d, 0);
             let done2 = self.jcc8(Cc::Be);
             self.mov_ri(d, u32::MAX as u64);
@@ -2501,19 +2604,19 @@ impl Emitter<'_> {
             // xmm15 = n - 2^63
             if fsz == FSz::S {
                 self.mov_ri(R11H, 0xDF00_0000);
-                enc::rr(self.code, 0x66, false, 0x0F6E, X15, R11H, 0);
-                self.sse(sse::ADDSS, X15, n);
-                enc::rr(self.code, 0x66, false, 0x0F7E, X15, R11H, 0);
+                enc::rr(self.code, 0x66, false, 0x0F6E, self.frame.xscratch, R11H, 0);
+                self.sse(sse::ADDSS, self.frame.xscratch, n);
+                enc::rr(self.code, 0x66, false, 0x0F7E, self.frame.xscratch, R11H, 0);
                 self.test_rr(Sz::L, R11H, R11H);
             } else {
                 self.mov_ri(R11H, 0xC3E0_0000_0000_0000);
-                enc::rr(self.code, 0x66, true, 0x0F6E, X15, R11H, 0);
-                self.sse(sse::ADDSD, X15, n);
-                enc::rr(self.code, 0x66, true, 0x0F7E, X15, R11H, 0);
+                enc::rr(self.code, 0x66, true, 0x0F6E, self.frame.xscratch, R11H, 0);
+                self.sse(sse::ADDSD, self.frame.xscratch, n);
+                enc::rr(self.code, 0x66, true, 0x0F7E, self.frame.xscratch, R11H, 0);
                 self.test_rr(Sz::Q, R11H, R11H);
             }
             let zero2 = self.jcc8(Cc::S);
-            self.cvttf2si(Sz::Q, fsz, d, X15);
+            self.cvttf2si(Sz::Q, fsz, d, self.frame.xscratch);
             self.test_rr(Sz::Q, d, d);
             let max = self.jcc8(Cc::S);
             // btc d, 63
@@ -2539,8 +2642,8 @@ impl Emitter<'_> {
             MemKind::Copy => {
                 let mut off = 0;
                 while len - off >= 16 {
-                    self.sse_m(sse::MOVUPS, X15, s(off));
-                    self.sse_m(sse::MOVUPS_ST, X15, d(off));
+                    self.sse_m(sse::MOVUPS, self.frame.xscratch, s(off));
+                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(off));
                     off += 16;
                 }
                 let rem = len - off;
@@ -2548,8 +2651,8 @@ impl Emitter<'_> {
                     return;
                 }
                 if len >= 16 {
-                    self.sse_m(sse::MOVUPS, X15, s(len - 16));
-                    self.sse_m(sse::MOVUPS_ST, X15, d(len - 16));
+                    self.sse_m(sse::MOVUPS, self.frame.xscratch, s(len - 16));
+                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(len - 16));
                     return;
                 }
                 let sz = if rem >= 8 {
@@ -2572,18 +2675,18 @@ impl Emitter<'_> {
             MemKind::Move => {
                 // Everything is read before anything is written.
                 if len == 16 {
-                    self.sse_m(sse::MOVUPS, X15, s(0));
-                    self.sse_m(sse::MOVUPS_ST, X15, d(0));
+                    self.sse_m(sse::MOVUPS, self.frame.xscratch, s(0));
+                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(0));
                 } else if len >= 8 {
                     self.loadz(Sz::Q, R11H, s(0));
-                    enc::rm(self.code, 0xF3, false, 0x0F7E, X15, s(len - 8), false);
+                    enc::rm(self.code, 0xF3, false, 0x0F7E, self.frame.xscratch, s(len - 8), false);
                     self.store(Sz::Q, R11H, d(0));
-                    enc::rm(self.code, 0x66, false, 0x0FD6, X15, d(len - 8), false);
+                    enc::rm(self.code, 0x66, false, 0x0FD6, self.frame.xscratch, d(len - 8), false);
                 } else if len >= 4 {
                     self.loadz(Sz::L, R11H, s(0));
-                    enc::rm(self.code, 0x66, false, 0x0F6E, X15, s(len - 4), false);
+                    enc::rm(self.code, 0x66, false, 0x0F6E, self.frame.xscratch, s(len - 4), false);
                     self.store(Sz::L, R11H, d(0));
-                    enc::rm(self.code, 0x66, false, 0x0F7E, X15, d(len - 4), false);
+                    enc::rm(self.code, 0x66, false, 0x0F7E, self.frame.xscratch, d(len - 4), false);
                 } else {
                     let sz = if len == 2 { Sz::W } else { Sz::B };
                     self.loadz(sz, R11H, s(0));
@@ -2592,15 +2695,15 @@ impl Emitter<'_> {
             }
             MemKind::Set => {
                 if len >= 16 {
-                    enc::rr(self.code, 0x66, true, 0x0F6E, X15, src, 0);
-                    self.sse(sse::PUNPCKLQDQ, X15, X15);
+                    enc::rr(self.code, 0x66, true, 0x0F6E, self.frame.xscratch, src, 0);
+                    self.sse(sse::PUNPCKLQDQ, self.frame.xscratch, self.frame.xscratch);
                     let mut off = 0;
                     while len - off >= 16 {
-                        self.sse_m(sse::MOVUPS_ST, X15, d(off));
+                        self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(off));
                         off += 16;
                     }
                     if off < len {
-                        self.sse_m(sse::MOVUPS_ST, X15, d(len - 16));
+                        self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(len - 16));
                     }
                     return;
                 }
@@ -2628,11 +2731,12 @@ impl Emitter<'_> {
 /// literal-pool constants get zero displacements). For encoding tests.
 /// `flags_live`: the condition flags are read after the instruction.
 pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError> {
-    let frame = Frame { needs_frame: false, saved: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
+    let frame = Frame { win64: false, xscratch: 15, needs_frame: false, saved: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
     let infos = [CallInfo::default()];
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();
     let mut em = Emitter {
+        seh_record: &mut Vec::new(),
         insts: std::slice::from_ref(mi),
         infos: &infos,
         call_locs: &[],

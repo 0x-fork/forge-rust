@@ -91,6 +91,12 @@ pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
         (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa(t)),
+        (Arch::X86_64, Os::Windows) if triple == "x86_64-pc-windows-gnu" => {
+            if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+                return Err(Error(format!("target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it")));
+            }
+            Ok(forge_x86_64::isa(t))
+        }
         // Windows ARM64 is opt-in while SEH and DLL data support are incomplete.
         (Arch::Aarch64, Os::Windows) if t.text.contains("msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").is_ok_and(|v| v == "1") {

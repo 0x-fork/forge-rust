@@ -43,6 +43,7 @@ pub struct MBlock {
 /// Reusable lowering state and output.
 #[derive(Default)]
 pub struct LowerCtx {
+    pub win64: bool,
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
@@ -583,10 +584,27 @@ impl<'a> Lower<'a> {
         if let Some(&InstData::StackAddr { slot, offset }) = self.f.value_inst_data(v) {
             self.consume(v);
             let r = self.new_int();
-            self.emit(MInst::StackAddr { rd: r, slot: slot.0, off: offset });
+            self.stack_addr(r, slot, offset);
             return r;
         }
         self.vreg(v)
+    }
+
+    /// Win64 keeps rsp fixed for SEH. Round the address inside an oversized
+    /// slot when the requested alignment exceeds the ABI stack alignment.
+    fn stack_addr(&mut self, rd: Reg, slot: forge_ir::StackSlot, off: i32) {
+        let align = self.f.slots[slot.index()].align;
+        if !self.c.win64 || align <= 16 {
+            self.emit(MInst::StackAddr { rd, slot: slot.0, off });
+            return;
+        }
+        let base = self.new_int();
+        self.emit(MInst::StackAddr { rd: base, slot: slot.0, off: (align - 16) as i32 });
+        let aligned = if off == 0 { rd } else { self.new_int() };
+        self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::Q, flags: false, rd: aligned, rn: base, imm: (align as i32).wrapping_neg() });
+        if off != 0 {
+            self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::Base { base: aligned, disp: off } });
+        }
     }
 
     #[inline]
@@ -834,13 +852,19 @@ impl<'a> Lower<'a> {
     /// signature parameter covers two consecutive (lo, hi) block params.
     fn lower_params(&mut self) -> R<()> {
         let f = self.f;
-        let abi = classify(&f.sig, &[])?;
+        let abi = classify(&f.sig, &[], self.c.win64)?;
+        if self.c.win64 && let Some(count) = f.sig.variadic_from {
+            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(usize::from(count)) {
+                self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: AMode::InArg { off: 8 * i as i32 } });
+            }
+        }
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
         let mut pi = 0;
         for (k, loc) in abi.args.iter().copied().enumerate() {
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
                 ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
+                ArgLoc::RegStack(a, off) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Stack(off), params[pi + 1])], 2),
                 ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
                 l => ([(l, params[pi]), (l, params[pi])], 1),
             };
@@ -854,6 +878,19 @@ impl<'a> Lower<'a> {
                 }
                 let ty = self.ty(p);
                 let rd = if used { self.vreg(p) } else { sret.unwrap() };
+                if self.c.win64 && ty == Type::V128 {
+                    let ptr = match l {
+                        ArgLoc::Reg(p) => rr(p),
+                        ArgLoc::Stack(off) => {
+                            let ptr = self.new_int();
+                            self.emit(MInst::Load { op: LoadOp::Q64, rd: ptr, mem: AMode::InArg { off: off as i32 } });
+                            ptr
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.emit(MInst::Load { op: load_op(ty), rd, mem: AMode::Base { base: ptr, disp: 0 } });
+                    continue;
+                }
                 match l {
                     ArgLoc::Reg(preg) => self.emit(copy_inst(ty, rd, Reg::preg(preg))),
                     ArgLoc::StackValue { off, .. } => {
@@ -925,7 +962,7 @@ impl<'a> Lower<'a> {
                     self.c.tail_call = Some(call);
                     return Ok(none);
                 }
-                let abi = classify(&f.sig, &[])?;
+                let abi = classify(&f.sig, &[], self.c.win64)?;
                 let mut uses = PRegSet::EMPTY;
                 let mut moves: SmallVec<[(Reg, Reg, Type); 4]> = SmallVec::new();
                 let vals = f.list(args);
@@ -1001,7 +1038,7 @@ impl<'a> Lower<'a> {
                     InstData::CallIndirect { sig, .. } => &f.sigs[sig.index()],
                     _ => unreachable!(),
                 };
-                let rets = self.ret_regs(&classify(sig, &[])?)?;
+                let rets = self.ret_regs(&classify(sig, &[], self.c.win64)?)?;
                 self.emit_call_results(call, &rets);
                 let a0 = self.c.args_pool.len() as u32;
                 for k in 0..normal.args.len() {
@@ -1044,6 +1081,10 @@ impl<'a> Lower<'a> {
         let sig = match forge_codegen::legalize::func_id_libcall(callee) {
             Some(lc) => {
                 lib_sig = forge_codegen::legalize::libcall_signature(lc);
+                // The Win64 wide runtime adapter needs temporaries in this frame.
+                if self.c.win64 && lib_sig.params.iter().chain(&lib_sig.returns).any(|p| p.ty == Type::I128) {
+                    return None;
+                }
                 &lib_sig
             }
             None => {
@@ -1075,9 +1116,15 @@ impl<'a> Lower<'a> {
                 return None;
             }
         }
-        let abi = classify(sig, &[]).ok()?;
+        let abi = classify(sig, &[], self.c.win64).ok()?;
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
-        (abi.stack_size == 0 && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)
+        // A Win64 tail call inherits the caller's 32-byte home area. A vector
+        // argument would point into a temporary in the departing frame.
+        let home_size = if self.c.win64 { 32 } else { 0 };
+        if self.c.win64 && sig.params.iter().any(|p| p.ty == Type::V128) {
+            return None;
+        }
+        (abi.stack_size == home_size && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)
     }
 
     fn add_info(&mut self, ci: CallInfo) -> u32 {

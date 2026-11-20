@@ -237,7 +237,7 @@ int main(void) {
   return 0;
 }
 "#;
-    let out = common::run("abi2", ir, c);
+    let out = common::run("abi2", &common::win64::c_fixture(ir), c);
     assert_eq!(out, "44 -56 22136 7 8 9 14 42 247 1009 50700 75025 6765\n");
 }
 

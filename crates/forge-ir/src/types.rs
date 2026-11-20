@@ -111,6 +111,28 @@ impl Type {
     }
 }
 
+/// Forge fmin/fmax ignore a single NaN, quiet the first of two NaNs, and
+/// order negative zero before positive zero. Preserve the selected payload.
+pub fn float_minmax_bits(ty: Type, a: u128, b: u128, maximum: bool) -> u128 {
+    let (infinity, quiet) = match ty {
+        Type::F32 => (f32::INFINITY.to_bits() as u128, 1 << 22),
+        Type::F64 => (f64::INFINITY.to_bits() as u128, 1 << 51),
+        _ => unreachable!("floating-point min/max requires f32 or f64"),
+    };
+    let sign = 1 << (ty.bits() - 1);
+    let mask = sign * 2 - 1;
+    let (a, b) = (a & mask, b & mask);
+    match (a & (sign - 1) > infinity, b & (sign - 1) > infinity) {
+        (true, true) => a | quiet,
+        (true, false) => b,
+        (false, true) => a,
+        (false, false) => {
+            let ordered = |x| if x & sign == 0 { x | sign } else { x ^ mask };
+            if (ordered(a) > ordered(b)) == maximum { a } else { b }
+        }
+    }
+}
+
 impl fmt::Debug for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())

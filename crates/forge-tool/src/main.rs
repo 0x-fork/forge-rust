@@ -22,6 +22,7 @@
 
 mod front;
 mod install;
+#[cfg(unix)]
 mod native_cache;
 mod sha256;
 mod store;
@@ -112,14 +113,22 @@ fn options(a: &Args) -> CompileOptions {
     o
 }
 
-fn objdump() -> Option<String> {
+fn objdump() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    if let Ok(out) = Command::new("rustc").args(["--print", "target-libdir"]).output()
+        && out.status.success()
+        && let Some(parent) = std::path::Path::new(String::from_utf8_lossy(&out.stdout).trim()).parent()
+    {
+        let tool = parent.join("bin/llvm-objdump.exe");
+        if tool.is_file() { return Some(tool); }
+    }
     if let Ok(home) = std::env::var("HOME") {
         let p = format!("{home}/.rustup/toolchains/nightly-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-objdump");
         if std::path::Path::new(&p).exists() {
-            return Some(p);
+            return Some(p.into());
         }
     }
-    Command::new("llvm-objdump").arg("--version").output().ok().map(|_| "llvm-objdump".to_string())
+    Command::new("llvm-objdump").arg("--version").output().ok().filter(|o| o.status.success()).map(|_| "llvm-objdump".into())
 }
 
 fn run(a: Args) -> Result<(), String> {
@@ -135,11 +144,13 @@ fn run(a: Args) -> Result<(), String> {
             let input = a.input.clone().ok_or("missing input")?;
             let m = load(&input)?;
             let obj = forge::compile_module(m, &options(&a)).map_err(|e| e.to_string())?;
+            let od = objdump().ok_or("llvm-objdump not found")?;
             let tmp = std::env::temp_dir().join(format!("forge-disasm-{}.o", std::process::id()));
             std::fs::write(&tmp, obj).map_err(|e| e.to_string())?;
-            let od = objdump().ok_or("llvm-objdump not found")?;
-            let o = Command::new(od).args(["-d", "-r", "--no-show-raw-insn"]).arg(&tmp).output().map_err(|e| e.to_string())?;
+            let result = Command::new(od).args(["-d", "-r", "--no-show-raw-insn"]).arg(&tmp).output();
             let _ = std::fs::remove_file(&tmp);
+            let o = result.map_err(|e| e.to_string())?;
+            if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).into_owned()); }
             print!("{}", String::from_utf8_lossy(&o.stdout));
             Ok(())
         }
@@ -168,6 +179,20 @@ fn run(a: Args) -> Result<(), String> {
 }
 
 /// CPU time of the calling thread (robust against machine load).
+#[cfg(windows)]
+fn thread_cpu_secs() -> f64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn GetThreadTimes(thread: *mut std::ffi::c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+    // FILETIMEs are pairs of 32-bit words counting 100 ns ticks.
+    unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    (kernel + user) as f64 * 1e-7
+}
+
+#[cfg(unix)]
 fn thread_cpu_secs() -> f64 {
     #[repr(C)]
     struct Timespec {
@@ -329,6 +354,7 @@ fn gen_big(n: usize) -> String {
 fn main() -> ExitCode {
     let code = |c: i32| ExitCode::from(c.clamp(0, 255) as u8);
     let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    #[cfg(unix)]
     if let Some(status) = native_cache::run(&os_args) {
         return ExitCode::from(status);
     }
@@ -341,7 +367,10 @@ fn main() -> ExitCode {
         return code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
     // Cargo runs us as `forge <rustc> <args>` during a `forge build`.
-    let rustc_like = |a: &String| std::path::Path::new(a).file_name().is_some_and(|n| n == "rustc" || n == "clippy-driver");
+    let rustc_like = |a: &String| {
+        let name = std::path::Path::new(a).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        matches!(name.strip_suffix(std::env::consts::EXE_SUFFIX), Some("rustc" | "clippy-driver"))
+    };
     if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.get(1).is_some_and(rustc_like) {
         return code(wrapper::run(&argv[1..]));
     }

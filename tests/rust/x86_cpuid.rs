@@ -12,6 +12,11 @@ fn main() {
     let l1 = __cpuid(1);
     // Not `ecx`, nor leaf 7: Forge hides the features it cannot compile code for.
     println!("leaf1 eax {:08x} ebx {:08x} edx {:08x} popcnt {}", l1.eax, l1.ebx & 0x00ff_ffff, l1.edx, l1.ecx >> 23 & 1);
+    #[cfg(all(windows, target_env = "gnu"))]
+    {
+        let seven = __cpuid_count(7, 0);
+        println!("Win64 feature bits {:08x} {:08x} {:08x} {:08x}", l1.ecx, seven.ebx, seven.ecx, seven.edx);
+    }
     let x = __cpuid(0x8000_0000);
     println!("max ext {:08x}", x.eax);
     let x1 = __cpuid(0x8000_0001);

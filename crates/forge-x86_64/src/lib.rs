@@ -1,6 +1,6 @@
 //! # forge-x86_64
 //!
-//! The x86-64 backend of Forge (System V ABI: macOS, Linux).
+//! The x86-64 backend of Forge (System V on macOS/Linux, Win64 on Windows GNU).
 //!
 //! Pipeline per function, the same as the AArch64 backend: (i128
 //! legalization) -> instruction selection ([`lower`]) -> register
@@ -13,14 +13,14 @@
 //!   cases where it could not). Fixed registers (rax/rdx for `div`/`mul`,
 //!   `cl` for shifts, rax for `cmpxchg`) are physical operands surrounded by
 //!   moves.
-//! * [`abi`]: System V argument classification.
+//! * [`abi`]: System V and Win64 argument classification.
 //! * [`lower`]: instruction selection (`lea` address arithmetic, immediate
 //!   and memory operands, compare/test + `jcc`/`setcc`/`cmov` fusion, SSE
 //!   scalar floats, SSE vectors with a lane-wise fallback).
 //! * [`emit`]: frame layout (rbp frames, described by a compact unwind
 //!   encoding that the ELF writer turns into `.eh_frame`), allocator edits,
 //!   encoding ([`encode`]), RIP-relative literal pool, call sites of
-//!   invoking calls for the LSDA (`panic=unwind`, Mach-O and ELF).
+//!   invoking calls for the LSDA (`panic=unwind` on Mach-O, ELF and Windows GNU COFF).
 //!
 //! Darwin and Linux differ in two places: on ELF the address of an exported
 //! symbol is loaded from the GOT (it can be preempted in a shared object),
@@ -81,7 +81,15 @@ struct Scratch {
 impl X64Isa {
     pub fn new(triple: Triple) -> Self {
         let darwin = triple.is_darwin();
-        X64Isa { triple, env: regs::reg_env(), darwin }
+        let mut env = regs::reg_env();
+        if triple.format == forge_codegen::BinaryFormat::Coff {
+            // Restrict allocation to the registers our prologue preserves.
+            // xmm5 is the emitter scratch on Win64. xmm6..15, rsi and rdi
+            // remain untouched across the whole function.
+            env.allocatable[0].retain(|r| !matches!(*r, regs::RSI | regs::RDI));
+            env.allocatable[1].retain(|r| *r < regs::xmm(5));
+        }
+        X64Isa { triple, env, darwin }
     }
 }
 
@@ -110,6 +118,7 @@ impl TargetIsa for X64Isa {
         let func = legal.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
+            s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, self.darwin)

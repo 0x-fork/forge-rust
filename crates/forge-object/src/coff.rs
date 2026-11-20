@@ -1,4 +1,4 @@
-//! COFF objects for Windows on ARM (`aarch64-pc-windows-msvc`) on top of
+//! COFF objects for Windows ARM64 MSVC and x86-64 GNU on top of
 //! the `object` crate.
 //!
 //! * Functions and data objects are COMDAT sections (`.text$<name>`, ...),
@@ -46,10 +46,9 @@ pub(crate) fn write(
     funcs: &[(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
-    if triple.arch != Arch::Aarch64 {
-        return err(format!("COFF for {:?} is not supported yet", triple.arch));
-    }
-    let mut obj = Object::new(BinaryFormat::Coff, Architecture::Aarch64, Endianness::Little);
+    let amd64 = triple.arch == Arch::X86_64;
+    let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
     let defined_datas = decls.datas.iter().filter(|d| d.linkage != Linkage::Import).count();
     // One COMDAT section per symbol unless that needs too many sections.
@@ -64,17 +63,17 @@ pub(crate) fn write(
     // that names the group.
     let mut func_sec: Vec<SectionId> = Vec::with_capacity(funcs.len());
     let mut func_off: Vec<u64> = Vec::with_capacity(funcs.len());
-    let mut func_code: Vec<Vec<u8>> = Vec::with_capacity(funcs.len());
+    let mut func_code = Vec::with_capacity(funcs.len());
     for (id, cf) in funcs {
         let d = decls.func(*id);
         if syms.funcs[id.index()].is_some() {
             return err(format!("function {} compiled twice", d.name));
         }
         // Addends go into the instructions.
-        let mut code = cf.code.clone();
+        let mut code = std::borrow::Cow::Borrowed(cf.code.as_slice());
         for r in &cf.relocs {
-            if r.addend != 0 {
-                patch_addend(&mut code, r.offset as usize, r.kind, r.addend)
+            if !amd64 && r.addend != 0 {
+                patch_addend(code.to_mut(), r.offset as usize, r.kind, r.addend)
                     .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
             }
         }
@@ -153,14 +152,23 @@ pub(crate) fn write(
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let base = func_off[k];
         for r in &cf.relocs {
-            let at = r.offset as usize;
-            let word = func_code[k].get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-            let typ = aarch64_reloc(r.kind, word)
-                .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
+            let (typ, addend) = if amd64 {
+                match r.kind {
+                    RelocKind::X86SecRel32 => (pe::IMAGE_REL_AMD64_SECREL, r.addend),
+                    RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => (pe::IMAGE_REL_AMD64_REL32, r.addend - 4),
+                    _ => return err(format!("{}: unsupported AMD64 COFF relocation {:?}", decls.func(*id).name, r.kind)),
+                }
+            } else {
+                let at = r.offset as usize;
+                let word = func_code[k].get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                let typ = aarch64_reloc(r.kind, word)
+                    .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
+                (typ, 0)
+            };
             let symbol = syms.target(&mut obj, r.target);
             obj.add_relocation(
                 func_sec[k],
-                Relocation { offset: base + r.offset as u64, symbol, addend: 0, flags: RelocationFlags::Coff { typ } },
+                Relocation { offset: base + r.offset as u64, symbol, addend, flags: RelocationFlags::Coff { typ } },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
         }
@@ -180,7 +188,7 @@ pub(crate) fn write(
                     offset: off + r.offset as u64,
                     symbol,
                     addend: r.addend,
-                    flags: RelocationFlags::Coff { typ: pe::IMAGE_REL_ARM64_ADDR64 },
+                    flags: RelocationFlags::Coff { typ: if amd64 { pe::IMAGE_REL_AMD64_ADDR64 } else { pe::IMAGE_REL_ARM64_ADDR64 } },
                 },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
@@ -188,10 +196,11 @@ pub(crate) fn write(
     }
 
     // Unwind tables, and the COMDAT groups of the functions.
-    let nb = |obj: &mut Object<'_>, sec: SectionId, offset: u64, symbol: SymbolId| {
+    let mut personality = None;
+    let nb = |obj: &mut Object<'_>, sec: SectionId, offset: u64, symbol: SymbolId, addend| {
         obj.add_relocation(
             sec,
-            Relocation { offset, symbol, addend: 0, flags: RelocationFlags::Coff { typ: pe::IMAGE_REL_ARM64_ADDR32NB } },
+            Relocation { offset, symbol, addend, flags: RelocationFlags::Coff { typ: if amd64 { pe::IMAGE_REL_AMD64_ADDR32NB } else { pe::IMAGE_REL_ARM64_ADDR32NB } } },
         )
         .map_err(|e| ObjectError(e.to_string()))
     };
@@ -201,7 +210,12 @@ pub(crate) fn write(
         let fsym = syms.funcs[id.index()].unwrap();
         let mut group = vec![func_sec[k]];
         let record = match cf.unwind {
-            UnwindInfo::CompactUnwind(enc) if opts.unwind_info => {
+            UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => {
+                let mut record = record.clone();
+                if !cf.lsda.is_empty() { record[0] |= 3 << 3; } // EHANDLER | UHANDLER
+                Some(record)
+            }
+            UnwindInfo::CompactUnwind(enc) if !amd64 && opts.unwind_info => {
                 xdata(enc, cf.code.len(), false, false, &[]).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
             }
             UnwindInfo::WindowsArm64 { frame, varargs_home, reset_sp, ref epilogues } if opts.unwind_info => {
@@ -238,9 +252,31 @@ pub(crate) fn write(
                     flags: SymbolFlags::None,
                 })
             };
-            let poff = obj.append_section_data(psec, &[0u8; 8], 4);
-            nb(&mut obj, psec, poff, fsym)?;
-            nb(&mut obj, psec, poff + 4, xsym)?;
+            if let UnwindInfo::WindowsX64 { code_len, .. } = cf.unwind {
+                if !cf.lsda.is_empty() {
+                    let handler = *personality.get_or_insert_with(|| {
+                        if let Some(id) = decls.personality.or_else(|| decls.func_by_name("rust_eh_personality")) {
+                            return syms.func(&mut obj, id);
+                        }
+                        obj.add_symbol(Symbol {
+                            name: b"rust_eh_personality".to_vec(), value: 0, size: 0, kind: SymbolKind::Text,
+                            scope: SymbolScope::Linkage, weak: false, section: SymbolSection::Undefined, flags: SymbolFlags::None,
+                        })
+                    });
+                    let at = obj.append_section_data(xsec, &[0; 4], 4);
+                    nb(&mut obj, xsec, at, handler, 0)?;
+                    // MinGW passes the bytes immediately following the handler RVA as LSDA.
+                    obj.append_section_data(xsec, &cf.lsda, 1);
+                }
+                let at = obj.append_section_data(psec, &[0; 12], 4);
+                nb(&mut obj, psec, at, fsym, 0)?;
+                nb(&mut obj, psec, at + 4, fsym, i64::from(code_len))?;
+                nb(&mut obj, psec, at + 8, xsym, 0)?;
+            } else {
+                let at = obj.append_section_data(psec, &[0; 8], 4);
+                nb(&mut obj, psec, at, fsym, 0)?;
+                nb(&mut obj, psec, at + 4, xsym, 0)?;
+            }
             if own {
                 group.push(xsec);
                 group.push(psec);
@@ -427,6 +463,42 @@ mod tests {
     use super::*;
     use forge_codegen::{Reloc, RelocKind as K, RelocTarget};
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
+
+    #[test]
+    fn amd64_section_addends_and_unwind_handler() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let ext = m.declare_func("ext", Default::default(), Linkage::Import);
+        let tls = m.declare_data("tls_var", Linkage::Import, DataKind::ThreadLocal);
+        let body = CompiledFunction {
+            code: vec![0; 16], align: 16, num_insts: 3, lines: vec![],
+            relocs: vec![
+                Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(ext), addend: 0 },
+                Reloc { offset: 8, kind: K::X86SecRel32, target: RelocTarget::Data(tls), addend: 24 },
+            ],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13 },
+            lsda: vec![0xff, 0xff, 1, 0],
+        };
+        let t = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        let bytes = write(&t, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!(obj.architecture(), Architecture::X86_64);
+        let section = |name| obj.section_by_name(name).unwrap();
+        let relocs = |name| section(name).relocations().map(|(off, r)| {
+            let RF::Coff { typ } = r.flags() else { panic!() };
+            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+            (off, typ, obj.symbol_by_index(sym).unwrap().name().unwrap())
+        }).collect::<Vec<_>>();
+        assert_eq!(relocs(".text$f"), [(1, pe::IMAGE_REL_AMD64_REL32, "ext"), (8, pe::IMAGE_REL_AMD64_SECREL, "tls_var")]);
+        assert_eq!(&section(".text$f").data().unwrap()[8..12], &24u32.to_le_bytes());
+        assert_eq!(relocs(".pdata"), [(0, pe::IMAGE_REL_AMD64_ADDR32NB, "f"), (4, pe::IMAGE_REL_AMD64_ADDR32NB, "f"),
+                                       (8, pe::IMAGE_REL_AMD64_ADDR32NB, ".xdata")]);
+        assert_eq!(&section(".pdata").data().unwrap()[4..8], &13u32.to_le_bytes());
+        assert_eq!(relocs(".xdata"), [(8, pe::IMAGE_REL_AMD64_ADDR32NB, "rust_eh_personality")]);
+        let xdata = section(".xdata").data().unwrap();
+        assert_eq!(xdata[0], 1 | (3 << 3));
+        assert_eq!(&xdata[12..], &[0xff, 0xff, 1, 0]);
+    }
 
     #[test]
     fn unwind_records() {

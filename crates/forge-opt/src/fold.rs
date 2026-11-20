@@ -121,6 +121,9 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
 pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
     use BinaryOp::*;
     let w = ty.bits();
+    if matches!(op, Fmin | Fmax) {
+        return Some(float_minmax_bits(ty, a, b, op == Fmax));
+    }
     if op.is_float() {
         // A NaN an arithmetic operation makes is the target's, not the
         // host's: an invalid operation (`0/0`, `inf - inf`) gives the
@@ -158,8 +161,6 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
                 Fsub => x - y,
                 Fmul => x * y,
                 Fdiv => x / y,
-                Fmin => x.min(y),
-                Fmax => x.max(y),
                 _ => x.copysign(y),
             })
             .to_bits() as u128
@@ -170,8 +171,6 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
                 Fsub => x - y,
                 Fmul => x * y,
                 Fdiv => x / y,
-                Fmin => x.min(y),
-                Fmax => x.max(y),
                 _ => x.copysign(y),
             })
             .to_bits() as u128

@@ -17,6 +17,7 @@ every layer small and fast.
    ├─ forge-codegen         target-independent machine layer: TargetIsa trait,
    │                        i128 legalization, register allocator, parallel moves
    ├─ forge-aarch64         isel, AAPCS64/Darwin ABI, frame layout, encoder
+   ├─ forge-x86_64          isel, System V and Win64 ABIs, frames, encoder
    └─ forge-object          object writers (Mach-O, ELF, COFF)
    ▼
  .o files → rustc's normal linker invocation
@@ -31,6 +32,7 @@ every layer small and fast.
 | `forge-interp` | Reference interpreter for differential testing of passes. |
 | `forge-codegen` | ISA-independent backend layer: `TargetIsa`, target triple lookup, legalization, register allocation. |
 | `forge-aarch64` | AArch64 backend (Apple arm64 ABI). |
+| `forge-x86_64` | x86-64 backend for Darwin, Linux and Windows GNU. |
 | `forge-object` | Object file emission behind a format-agnostic interface. |
 | `forge` | Facade: verify → optimize → parallel codegen → object bytes. |
 | `forge-tool` | `forge` CLI: compile/disasm/bench IR text files (like `llc`). |
@@ -75,10 +77,12 @@ values are passed and maps it onto IR signatures.
 
 ## Current limitations
 
-* Unwinding (`panic=unwind`) on aarch64-apple-darwin and
-  aarch64-unknown-linux-gnu only; the other targets need `-Cpanic=abort`.
+* Unwinding (`panic=unwind`) works on AArch64 Darwin/Linux, x86-64
+  Darwin/Linux and x86_64-pc-windows-gnu.
+  The MinGW runtime reads the handler RVA and LSDA from COFF `.xdata`.
 * SIMD: 128-bit vectors only. One `v128` type; each vector instruction names
   its lane shape (`f64x2`, `i8x16`, ...), so scalar passes never see vector
   operands by accident. 8-byte SIMD types run in the low half of a `v128`;
   32-byte and larger SIMD types are still emulated lane by lane.
-* No f16/f128, no debug info. LTO is Forge's own whole-program mode (`forge`'s default for the executables of a release profile, `FORGE_LTO=1` elsewhere; the libraries hand over their bodies after inlining and the early pipeline): see `crates/rustc_codegen_forge/src/lto.rs`. Under `forge`, a library whose object no link will load stops after writing that module (a stub object; the crates that link it without the whole-program step compile the module: "libraries without native code" in the same file).
+* Scalar f128 arithmetic and casts are available on Windows x64 GNU.
+  Debug information is target-dependent (see README). LTO is Forge's own whole-program mode (`forge`'s default for the executables of a release profile, `FORGE_LTO=1` elsewhere; the libraries hand over their bodies after inlining and the early pipeline): see `crates/rustc_codegen_forge/src/lto.rs`. Under `forge`, a library whose object no link will load stops after writing that module (a stub object; the crates that link it without the whole-program step compile the module: "libraries without native code" in the same file).

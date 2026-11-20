@@ -1794,6 +1794,44 @@ fn codegen_x86_intrinsic_call<'tcx>(
 ) {
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     let rest = name.strip_prefix("llvm.x86.").unwrap();
+    if matches!(rest, "pclmulqdq" | "pclmulqdq.256" | "pclmulqdq.512") {
+        // The wider instructions perform the same carry-less multiply
+        // independently in each 128-bit lane.
+        let control = op(fx, 2).load_scalar(fx);
+        let imm = fx.bcx.func.iconst_value(control);
+        let name = format!("__forge_x86_pclmulqdq_{}", imm.unwrap_or(0) & 0x11);
+        let (x, y) = (op(fx, 0), op(fx, 1));
+        let (mut px, mut py) = (mem(fx, x), mem(fx, y));
+        if imm.is_none() {
+            // MIR can keep the const-generic control in a local. Select the
+            // corresponding qword of each operand and use immediate zero.
+            let control = fx.bcx.int_cast(control, Type::PTR, false);
+            let lo = fx.bcx.band_imm(control, 1);
+            let ax = fx.bcx.imul_imm(lo, 8);
+            let hi = fx.bcx.band_imm(control, 16);
+            let one = fx.bcx.iconst(Type::PTR, 1);
+            let by = fx.bcx.ushr(hi, one);
+            px = px.offset_value(fx, ax);
+            py = py.offset_value(fx, by);
+        }
+        let d = dest(fx, ret);
+        for offset in (0..ret.layout().size.bytes() as i64).step_by(16) {
+            let mut input = |ptr: Pointer| {
+                let p = ptr.offset_i64(fx, offset);
+                if imm.is_some() {
+                    p.load(fx, Type::V128, MemFlags::default())
+                } else {
+                    let half = p.load(fx, Type::I64, MemFlags::default());
+                    fx.bcx.splat(VecShape::I64x2, half)
+                }
+            };
+            let (a, b) = (input(px), input(py));
+            let r = fx.lib_call(&name, &[Type::V128, Type::V128], &[Type::V128], &[a, b])[0];
+            d.ptr.offset_i64(fx, offset).store(fx, r, MemFlags::default());
+        }
+        finish_dest(fx, d);
+        return;
+    }
     if matches!(rest, "vcvtps2ph.128" | "vcvtps2ph.256") {
         let x = op(fx, 0);
         let count = x.layout().ty.simd_size_and_type(fx.tcx).0;

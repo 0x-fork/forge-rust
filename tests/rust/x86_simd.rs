@@ -6,6 +6,21 @@
 mod sse2 {
     use std::arch::x86_64::*;
 
+    #[target_feature(enable = "pclmulqdq")]
+    pub unsafe fn check_clmul() {
+        let (a, b) = std::hint::black_box(([3u64, 0x8000_0000_0000_0001], [7u64, u64::MAX]));
+        let (x, y) = unsafe { (_mm_loadu_si128(a.as_ptr().cast()), _mm_loadu_si128(b.as_ptr().cast())) };
+        let products = [_mm_clmulepi64_si128::<0>(x, y), _mm_clmulepi64_si128::<1>(x, y),
+                        _mm_clmulepi64_si128::<16>(x, y), _mm_clmulepi64_si128::<17>(x, y)];
+        for (i, product) in products.into_iter().enumerate() {
+            let mut expected = 0u128;
+            for k in 0..64 {
+                if (b[i / 2] >> k) & 1 != 0 { expected ^= u128::from(a[i % 2]) << k; }
+            }
+            assert_eq!(unsafe { std::mem::transmute::<__m128i, u128>(product) }, expected);
+        }
+    }
+
     pub fn eq_mask(hay: &[u8], needle: u8) -> u32 {
         assert!(hay.len() >= 16);
         unsafe {
@@ -67,6 +82,9 @@ mod model {
 use model as sse2;
 
 fn main() {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("pclmulqdq") { unsafe { sse2::check_clmul() } }
+
     let mut x = 0x9e3779b97f4a7c15u64;
     let mut next = move || {
         x ^= x << 13;

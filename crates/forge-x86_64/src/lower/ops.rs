@@ -74,10 +74,15 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Store { op: store_op(ty), rs, mem });
                 }
             }
+            InstData::VariadicStart if self.c.win64 => {
+                let count = self.f.sig.variadic_from.ok_or_else(|| CodegenError::Abi("va_start outside variadic function".into()))?;
+                let rd = self.vreg(f.first_result(inst));
+                self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: i32::from(count) * 8 } });
+            }
             InstData::VariadicStart => return unsupported("initializing a native variadic argument list on x86-64"),
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));
-                self.emit(MInst::StackAddr { rd, slot: slot.0, off: offset });
+                self.stack_addr(rd, slot, offset);
             }
             InstData::SymbolAddr { sym, offset } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -109,7 +114,11 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::MovImm { sz: Sz::L, rd, value: 0 });
                 } else if let Some(lc) = forge_codegen::legalize::func_id_libcall(callee) {
                     let sig = forge_codegen::legalize::libcall_signature(lc);
-                    self.lower_call(inst, &sig, Ok(RelocTarget::LibCall(lc)), &args)?;
+                    if self.c.win64 && sig.params.iter().chain(&sig.returns).any(|p| p.ty == Type::I128) {
+                        self.win64_wide_libcall(inst, lc, &sig, &args);
+                    } else {
+                        self.lower_call(inst, &sig, Ok(RelocTarget::LibCall(lc)), &args)?;
+                    }
                 } else {
                     let sig = &self.decls.func(callee).sig;
                     self.lower_call(inst, sig, Ok(RelocTarget::Func(callee)), &args)?;
@@ -219,6 +228,7 @@ impl<'a> Lower<'a> {
     /// up in a shared object, so it goes through the GOT too (the linker
     /// relaxes the load to a `lea` when the symbol binds locally).
     fn through_got(&self, l: Linkage) -> bool {
+        if self.c.win64 { return false; }
         matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && matches!(l, Linkage::Export | Linkage::WeakImport))
     }
 
@@ -418,6 +428,7 @@ impl<'a> Lower<'a> {
         }
         let disp = disp as i32;
         if let Some(&InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(a)
+            && (!self.c.win64 || self.f.slots[slot.index()].align <= 16)
             && let Some(off) = o.checked_add(disp)
         {
             self.consume(a);
@@ -1243,12 +1254,12 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Ok(RelocTarget::Func(id)) = target
-            && let Some((op, imm)) = sse_compare(&self.decls.func(id).name)
+            && let Some((op, imm)) = sse_binary_imm(&self.decls.func(id).name)
         {
             if args.len() != 2 || sig.params.len() != 2 || sig.params.iter().any(|p| p.ty != Type::V128)
                 || sig.returns.len() != 1 || sig.returns[0].ty != Type::V128
             {
-                return unsupported("SSE comparison intrinsic signature");
+                return unsupported("SSE binary immediate intrinsic signature");
             }
             let rd = self.vreg(self.f.first_result(inst));
             let rn = self.reg(args[0]);
@@ -1308,11 +1319,13 @@ impl<'a> Lower<'a> {
         }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
-        let abi = classify(sig, &extra)?;
+        let abi = classify(sig, &extra, self.c.win64)?;
         let tail = self.c.tail_call == Some(inst);
         self.c.has_calls |= !tail;
-        self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
-        self.c.outgoing_align = self.c.outgoing_align.max(abi.stack_align);
+        if !tail {
+            self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
+            self.c.outgoing_align = self.c.outgoing_align.max(abi.stack_align);
+        }
         // Expand pair locations: (location, value, param index).
         let mut locs: SmallVec<[(ArgLoc, Value, usize); 12]> = SmallVec::new();
         let mut ai = 0;
@@ -1321,6 +1334,11 @@ impl<'a> Lower<'a> {
                 ArgLoc::RegPair(a, b) => {
                     locs.push((ArgLoc::Reg(a), args[ai], k));
                     locs.push((ArgLoc::Reg(b), args[ai + 1], k));
+                    ai += 2;
+                }
+                ArgLoc::RegStack(a, off) => {
+                    locs.push((ArgLoc::Reg(a), args[ai], k));
+                    locs.push((ArgLoc::Stack(off), args[ai + 1], k));
                     ai += 2;
                 }
                 ArgLoc::StackPair(off) => {
@@ -1340,6 +1358,15 @@ impl<'a> Lower<'a> {
         let arg_reg = |me: &mut Self, a: Value, k: usize| {
             let ty = me.ty(a);
             let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
+            if me.c.win64 && ty == Type::V128 {
+                let slot = me.scratch_slot(16, 16);
+                let mem = AMode::Slot { slot, off: 0 };
+                let value = me.reg(a);
+                me.emit(MInst::Store { op: store_op(ty), rs: value, mem });
+                let ptr = me.new_int();
+                me.emit(MInst::Lea { sz: Sz::Q, rd: ptr, mem });
+                return ptr;
+            }
             if ty.is_int() && ty.bits() < 32 && ext != ArgExt::None { me.ext32(a, ext == ArgExt::Sext) } else { me.reg(a) }
         };
         // Stack arguments (8-byte slots; integers are stored whole).
@@ -1368,7 +1395,7 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let rs = arg_reg(self, a, k);
-                let op = if ty.is_int() { StoreOp::Q64 } else { store_op(ty) };
+                let op = if ty.is_int() || (self.c.win64 && ty == Type::V128) { StoreOp::Q64 } else { store_op(ty) };
                 self.emit(MInst::Store { op, rs, mem });
             }
         }
@@ -1379,7 +1406,15 @@ impl<'a> Lower<'a> {
             let ArgLoc::Reg(p) = loc else { continue };
             let ty = self.ty(a);
             let r = arg_reg(self, a, k);
-            moves.push((Reg::preg(p), r, ty));
+            if self.c.win64 && sig.variadic_from.is_some() && ty.is_float() {
+                let bits = self.new_int();
+                self.emit(MInst::XmmToGpr { sz: Sz::from_bits(ty.bits()), rd: bits, rn: r });
+                let gp = crate::abi::WIN_ARGS[hw(p) as usize];
+                moves.push((rr(gp), bits, Type::I64));
+                uses.insert(gp);
+            }
+            let carrier = if self.c.win64 && ty == Type::V128 { Type::PTR } else { ty };
+            moves.push((Reg::preg(p), r, carrier));
             uses.insert(p);
         }
         let callee = match target {
@@ -1400,7 +1435,7 @@ impl<'a> Lower<'a> {
             self.emit(MInst::TailCall { target: t, info });
             return Ok(());
         }
-        let vararg_xmm = sig.variadic_from.map(|_| abi.num_xmm);
+        let vararg_xmm = sig.variadic_from.filter(|_| !self.c.win64).map(|_| abi.num_xmm);
         let info = self.add_info(CallInfo { uses, defs, clobbers: caller_saved(), vararg_xmm });
         match (target, callee) {
             (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
@@ -1503,12 +1538,59 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn mem_libcall(&mut self, lc: LibCall, d: Reg, s: Reg, l: Reg) {
-        self.emit(MInst::Mov { rd: rr(RDI), rm: d });
-        self.emit(MInst::Mov { rd: rr(RSI), rm: s });
-        self.emit(MInst::Mov { rd: rr(RDX), rm: l });
+    /// compiler-builtins uses the MinGW C ABI. The legalizer supplies each
+    /// i128 as two SSA values; the helper takes a pointer and returns xmm0.
+    fn win64_wide_libcall(&mut self, inst: Inst, lc: LibCall, sig: &Signature, args: &[Value]) {
+        let mut regs = Vec::new();
+        let mut args = args.iter().copied();
+        let mut uses = PRegSet::EMPTY;
+        for (i, param) in sig.params.iter().enumerate() {
+            let value = self.reg(args.next().unwrap());
+            let (value, ty, preg) = if param.ty == Type::I128 {
+                let high = self.reg(args.next().unwrap());
+                let slot = self.scratch_slot(16, 16);
+                self.emit(MInst::Store { op: StoreOp::Q64, rs: value, mem: AMode::Slot { slot, off: 0 } });
+                self.emit(MInst::Store { op: StoreOp::Q64, rs: high, mem: AMode::Slot { slot, off: 8 } });
+                let ptr = self.new_int();
+                self.emit(MInst::Lea { sz: Sz::Q, rd: ptr, mem: AMode::Slot { slot, off: 0 } });
+                (ptr, Type::PTR, crate::abi::WIN_ARGS[i])
+            } else {
+                (value, param.ty, xmm(i as u8))
+            };
+            uses.insert(preg);
+            regs.push(copy_inst(ty, rr(preg), value));
+        }
+        for mi in regs { self.emit(mi); }
         self.c.has_calls = true;
-        let uses = PRegSet::EMPTY.with(RDI).with(RSI).with(RDX);
+        self.c.outgoing_size = self.c.outgoing_size.max(32);
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(xmm(0)), clobbers: caller_saved(), vararg_xmm: None });
+        self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
+        if sig.returns[0].ty == Type::I128 {
+            let slot = self.scratch_slot(16, 16);
+            self.emit(MInst::Store { op: StoreOp::V128, rs: rr(xmm(0)), mem: AMode::Slot { slot, off: 0 } });
+            for (k, v) in self.f.inst_results(inst).enumerate() {
+                if self.c.uses[v.index()] > 0 {
+                    let rd = self.vreg(v);
+                    self.emit(MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Slot { slot, off: 8 * k as i32 } });
+                }
+            }
+        } else {
+            self.emit_call_results(inst, &[xmm(0)]);
+        }
+    }
+
+    fn mem_libcall(&mut self, lc: LibCall, d: Reg, s: Reg, l: Reg) {
+        let [dst, src, len] = if self.c.win64 {
+            self.c.outgoing_size = self.c.outgoing_size.max(32);
+            [RCX, RDX, R8]
+        } else {
+            [RDI, RSI, RDX]
+        };
+        self.emit(MInst::Mov { rd: rr(dst), rm: d });
+        self.emit(MInst::Mov { rd: rr(src), rm: s });
+        self.emit(MInst::Mov { rd: rr(len), rm: l });
+        self.c.has_calls = true;
+        let uses = PRegSet::EMPTY.with(dst).with(src).with(len);
         let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: caller_saved(), vararg_xmm: None });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
     }
@@ -1525,9 +1607,13 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
     }
 }
 
-fn sse_compare(name: &str) -> Option<(SseOp, u8)> {
+fn sse_binary_imm(name: &str) -> Option<(SseOp, u8)> {
     let (name, predicate) = name.strip_prefix(crate::X86_INTRINSIC_PREFIX)?.rsplit_once('_')?;
-    let imm = predicate.parse::<u8>().ok().filter(|&p| p < 8)?;
+    let imm = predicate.parse::<u8>().ok()?;
+    if name == "pclmulqdq" {
+        return Some((sse::PCLMULQDQ, imm & 0x11));
+    }
+    if imm >= 8 { return None; }
     let op = match name {
         "cmpps" => sse::CMPPS,
         "cmpss" => sse::CMPSS,

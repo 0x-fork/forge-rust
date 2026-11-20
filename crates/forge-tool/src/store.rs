@@ -19,6 +19,7 @@ use std::fs;
 use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -440,6 +441,9 @@ impl Store {
         let _ = fs::remove_file(&tmp);
         let method = clone_or_copy(&blob, &tmp)?;
         let done = (|| {
+            #[cfg(windows)]
+            let _ = exec;
+            #[cfg(unix)]
             fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
             fs::File::options().write(true).open(&tmp)?.set_modified(SystemTime::now())?;
             fs::rename(&tmp, dest)
@@ -678,7 +682,7 @@ pub fn forge_home() -> PathBuf {
     if let Some(h) = std::env::var_os("FORGE_HOME") {
         return PathBuf::from(h);
     }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".forge")
+    std::env::home_dir().unwrap_or_else(std::env::temp_dir).join(".forge")
 }
 
 #[derive(Default, Debug)]
@@ -788,6 +792,7 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"compiled bytes");
         let md = fs::metadata(&dest).unwrap();
         assert!(md.modified().unwrap() >= before, "materialized files must look freshly built");
+        #[cfg(unix)]
         assert_eq!(md.permissions().mode() & 0o111, 0o111);
         // Writing to the project's file must not change the stored blob.
         fs::write(&dest, b"overwritten by the project").unwrap();

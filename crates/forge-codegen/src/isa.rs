@@ -36,6 +36,8 @@ pub enum LibCall {
     /// Not a function: the `_tls_index` variable of a Windows image (the
     /// module's slot in the thread's TLS array).
     WinTlsIndex,
+    /// MinGW stack probe, taking the frame size in rax.
+    WinChkstk,
     /// `__tls_get_addr`: the address of a thread-local variable (ELF
     /// general-dynamic TLS on x86-64); called by its own code sequence.
     TlsGetAddr,
@@ -59,6 +61,7 @@ impl LibCall {
             LibCall::FloatUnTiDf => "__floatuntidf",
             LibCall::FloatTiSf => "__floattisf",
             LibCall::FloatUnTiSf => "__floatuntisf",
+            LibCall::WinChkstk => "___chkstk_ms",
             LibCall::WinTlsIndex => "_tls_index",
             LibCall::TlsGetAddr => "__tls_get_addr",
         }
@@ -124,6 +127,8 @@ pub enum RelocKind {
     /// variable's `tls_index` GOT entry, on the `lea rdi` of the
     /// `lea` / `call __tls_get_addr` sequence (which linkers relax).
     X86TlsGd,
+    /// Win64 offset within the image TLS block.
+    X86SecRel32,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -142,6 +147,8 @@ pub enum UnwindInfo {
     None,
     /// Mach-O compact unwind encoding (`__LD,__compact_unwind`).
     CompactUnwind(u32),
+    /// Win64 UNWIND_INFO followed in the object by optional handler data.
+    WindowsX64 { record: Vec<u8>, code_len: u32 },
     /// Windows ARM64 frame encoding and byte offsets of return/tail-call
     /// epilogues in the final code. Each restores the same set of registers.
     WindowsArm64 { frame: u32, varargs_home: bool, reset_sp: bool, epilogues: Box<[u32]> },

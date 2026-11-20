@@ -1,4 +1,9 @@
-//! System V AMD64 argument classification (Linux, macOS, BSDs).
+//! AMD64 argument classification. Win64 allocates the first four arguments by
+//! position (RCX/RDX/R8/R9 or XMM0–3) and reserves 32 bytes of home space.
+//! rustc passes 1-, 2-, 4- and 8-byte C aggregates as integers, and larger
+//! or odd-sized aggregates and C i128 arguments by reference.
+//!
+//! System V (Linux, macOS, BSDs):
 //!
 //! * Integer/pointer arguments in rdi, rsi, rdx, rcx, r8, r9; floats and
 //!   16-byte vectors in xmm0-xmm7; the rest on the stack in 8-byte slots
@@ -27,6 +32,7 @@ pub enum ArgLoc {
     Stack(u32),
     /// Low half in the first register, high half in the second (i128).
     RegPair(PReg, PReg),
+    RegStack(PReg, u32),
     /// 16-byte slot (i128 on the stack).
     StackPair(u32),
     /// The by-value object itself at this offset, with its unpadded size.
@@ -44,6 +50,7 @@ pub struct AbiInfo {
     pub num_xmm: u8,
 }
 
+pub const WIN_ARGS: [PReg; 4] = [RCX, RDX, R8, R9];
 pub const INT_ARGS: [PReg; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 pub const INT_RETS: [PReg; 5] = [RAX, RDX, RCX, R8, R9];
 
@@ -53,11 +60,31 @@ fn align_up(v: u32, a: u32) -> u32 {
 
 /// Classifies `sig` for a call; `extra_tys` are the types of variadic
 /// arguments beyond the signature's parameters.
-pub fn classify(sig: &Signature, extra_tys: &[Type]) -> Result<AbiInfo, CodegenError> {
+pub fn classify(sig: &Signature, extra_tys: &[Type], win64: bool) -> Result<AbiInfo, CodegenError> {
     let mut info = AbiInfo::default();
     let (mut ni, mut nf, mut off) = (0usize, 0u8, 0u32);
     let tys = sig.params.iter().map(|p| p.ty).chain(extra_tys.iter().copied());
+    // LLVM lowers Rust i128 into two consecutive Win64 argument positions,
+    // including the r9/stack boundary. C's indirect i128 parameter is a
+    // pointer here: the frontend applies rustc's FnAbi before classification.
+    let mut position = 0;
     for (i, ty) in tys.enumerate() {
+        if win64 {
+            if sig.params.get(i).is_some_and(|p| matches!(p.purpose, forge_ir::ArgPurpose::ByVal { .. })) {
+                return Err(CodegenError::Abi("SysV byval parameter on Win64".into()));
+            }
+            let loc = match (ty, position) {
+                (Type::I128, 0..=2) => ArgLoc::RegPair(WIN_ARGS[position], WIN_ARGS[position + 1]),
+                (Type::I128, 3) => ArgLoc::RegStack(R9, 32),
+                (Type::I128, _) => ArgLoc::StackPair(8 * position as u32),
+                (_, 0..=3) if ty.uses_fp_regs() && ty != Type::V128 => ArgLoc::Reg(xmm(position as u8)),
+                (_, 0..=3) => ArgLoc::Reg(WIN_ARGS[position]),
+                _ => ArgLoc::Stack(8 * position as u32),
+            };
+            info.args.push(loc);
+            position += if ty == Type::I128 { 2 } else { 1 };
+            continue;
+        }
         if let Some(forge_ir::ArgPurpose::ByVal { size, align }) = sig.params.get(i).map(|p| p.purpose) {
             if ty != Type::PTR || !align.is_power_of_two() || size == 0 {
                 return Err(CodegenError::Abi("invalid byval parameter".into()));
@@ -97,7 +124,7 @@ pub fn classify(sig: &Signature, extra_tys: &[Type]) -> Result<AbiInfo, CodegenE
         info.args.push(ArgLoc::Stack(off));
         off += size;
     }
-    info.stack_size = align_up(off, 16);
+    info.stack_size = if win64 { align_up(8 * (position as u32).max(4), 16) } else { align_up(off, 16) };
     info.num_xmm = nf;
     let (mut ri, mut rf) = (0usize, 0u8);
     for r in &sig.returns {
