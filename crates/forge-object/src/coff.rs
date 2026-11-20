@@ -321,6 +321,21 @@ pub(crate) fn write(
         .map_err(|e| ObjectError(e.to_string()))
     };
     let (mut shared_xdata, mut shared_pdata) = (None, None);
+    // Handler-free x64 recipes contain just prologue offsets and operations.
+    // An independent COMDAT can serve any number of live functions.
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut repeated = rustc_hash::FxHashSet::default();
+    if amd64 && opts.unwind_info {
+        for (k, (_, cf)) in funcs.iter().enumerate() {
+            if fcanon[k] == k as u32 && cf.lsda.is_empty()
+                && let UnwindInfo::WindowsX64 { record, .. } = &cf.unwind
+                && !seen.insert(record.as_slice())
+            {
+                repeated.insert(record.as_slice());
+            }
+        }
+    }
+    let mut recipes = rustc_hash::FxHashMap::default();
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
         if fcanon[k] != k as u32 { continue; }
@@ -351,9 +366,30 @@ pub(crate) fn write(
                     *shared.get_or_insert_with(|| obj.add_section(Vec::new(), name.to_vec(), SectionKind::ReadOnlyData))
                 }
             };
-            let xsec = section(&mut obj, b".xdata", &mut shared_xdata);
+            let recipe = match &cf.unwind {
+                UnwindInfo::WindowsX64 { record, .. } if cf.lsda.is_empty() && (fine || !own)
+                    && repeated.contains(record.as_slice()) => Some(record.as_slice()),
+                _ => None,
+            };
+            let (xsec, xoff) = if let Some(placement) = recipe.and_then(|r| recipes.get(r).copied()) {
+                placement
+            } else {
+                let sec = section(&mut obj, b".xdata", &mut shared_xdata);
+                let off = obj.append_section_data(sec, &record, 4);
+                if let Some(recipe) = recipe {
+                    if own {
+                        let key = obj.add_symbol(Symbol {
+                            name: format!(".Lu{k:x}").into_bytes(), value: 0, size: record.len() as u64,
+                            kind: SymbolKind::Data, scope: SymbolScope::Compilation, weak: false,
+                            section: SymbolSection::Section(sec), flags: SymbolFlags::None,
+                        });
+                        comdat(&mut obj, Linkage::Local, key, vec![sec]);
+                    }
+                    recipes.insert(recipe, (sec, off));
+                }
+                (sec, off)
+            };
             let psec = section(&mut obj, b".pdata", &mut shared_pdata);
-            let xoff = obj.append_section_data(xsec, &record, 4);
             // ADDR32NB encodes the offset in place. A shared .xdata needs
             // just its section symbol, even when it holds thousands of records.
             let xsym = obj.section_symbol(xsec);
@@ -383,7 +419,9 @@ pub(crate) fn write(
                 nb(&mut obj, psec, at + 4, xsym, xoff as i64)?;
             }
             if own {
-                group.push(xsec);
+                if recipe.is_none() {
+                    group.push(xsec);
+                }
                 group.push(psec);
             }
         }
@@ -628,6 +666,7 @@ mod tests {
         assert_eq!(location("first"), location("alias"));
         assert_ne!(location("first"), location("weak"));
         assert_eq!(obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), 2);
+        assert_eq!(obj.sections().filter(|s| s.name() == Ok(".xdata")).count(), 1);
     }
 
     #[test]
