@@ -349,6 +349,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
                 Some(tcx.sess.get_tools_search_paths(false).iter().map(|p| p.join(&name))
                     .find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name)))
             }
+            BinaryFormat::Coff if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" => {
+                Some(std::env::var_os("CC").unwrap_or_else(|| "gcc".into()).into())
+            }
             BinaryFormat::MachO => Some(std::env::var_os("CC").unwrap_or_else(|| "cc".into()).into()),
             _ => None,
         };
@@ -680,6 +683,8 @@ fn finish_assembly(
         // A private external may be referenced by a different CGU or by
         // the eventual C linker. ld -r localizes it unless asked to keep it.
         cmd.args(["-target", triple, "-nostdlib", "-Wl,-r,-keep_private_externs"]);
+    } else if triple == "x86_64-pc-windows-gnu" {
+        cmd.args(["-nostdlib", "-r"]);
     } else {
         cmd.args(["-flavor", "gnu", "-r"]);
     }
