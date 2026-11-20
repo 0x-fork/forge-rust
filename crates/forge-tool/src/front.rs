@@ -733,11 +733,15 @@ fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
 /// Cargo's local metadata already contains the selected workspace's packages,
 /// default members and target kinds. Asking for --no-deps leaves registry
 /// access, lockfile resolution and downloads to the actual build.
-fn workspace_rlib_selection(tc: &Toolchain, dir: &Path, workspace: bool, packages: &[&str]) -> Option<bool> {
+fn workspace_rlib_selection(tc: &Toolchain, dir: &Path, overrides: &[String], workspace: bool, packages: &[&str]) -> Option<bool> {
     if workspace && !packages.is_empty() {
         return None;
     }
-    let output = Command::new(&tc.cargo).env("RUSTC", &tc.rustc)
+    let mut query = Command::new(&tc.cargo);
+    for value in overrides {
+        query.arg("--config").arg(value);
+    }
+    let output = query.env("RUSTC", &tc.rustc)
         .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"])
         .arg(dir.join("Cargo.toml")).output().ok()?;
     if !output.status.success() {
@@ -807,11 +811,9 @@ fn local_rlib_selection(args: &[String], dir: &Path, workspace_selection: impl F
     if executable_roots && !lib {
         return Some(false);
     }
-    if configured {
-        // Local metadata below does not receive the command-line configuration.
-        return None;
-    }
-    if workspace || !packages.is_empty() {
+    // A command-line config can change Cargo's workspace interpretation.
+    // Let Cargo read it from the original invocation directory.
+    if configured || workspace || !packages.is_empty() {
         return workspace_selection(workspace, &packages);
     }
     let doc = toml_edit::Document::parse(fs::read_to_string(dir.join("Cargo.toml")).ok()?).ok()?;
@@ -835,7 +837,7 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path) -> bool
         Some("b" | "build") => {}
         _ => return false,
     }
-    if let Some(publishes) = local_rlib_selection(&parsed.cargo, dir, |all, names| workspace_rlib_selection(toolchain, dir, all, names)) {
+    if let Some(publishes) = local_rlib_selection(&parsed.cargo, dir, |all, names| workspace_rlib_selection(toolchain, dir, &parsed.config_args.overrides, all, names)) {
         return publishes;
     }
     let graph = Command::new(&toolchain.cargo).env("RUSTC", &toolchain.rustc).args(&parsed.cargo).args(["-Zunstable-options", "--unit-graph"]).output();
@@ -1435,7 +1437,8 @@ mod tests {
         assert_eq!(selection("build --bench perf --example rlib"), None);
         assert_eq!(selection("build --all-targets --bins"), None);
         assert_eq!(selection("build --package=example"), None);
-        for (flags, all, names) in [("build --workspace", true, vec![]), ("build -p a --package=b", false, vec!["a", "b"])] {
+        for (flags, all, names) in [("build --workspace", true, vec![]), ("build -p a --package=b", false, vec!["a", "b"]),
+                                  ("build --config=mirror.toml --lib", false, vec![])] {
             let args = flags.split_whitespace().map(String::from).collect::<Vec<_>>();
             assert_eq!(local_rlib_selection(&args, &dir, |w, p| Some(w == all && p == names)), Some(true));
         }
