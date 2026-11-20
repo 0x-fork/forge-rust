@@ -381,7 +381,9 @@ pub fn compile_functions(
     let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
     let decls = &module.decls;
     let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
-    let cache = ir::body_cache::FunctionCache::open(module, "codegen", || &isa.triple().text);
+    let cache = isa.cache_features().and_then(|features| {
+        ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features))
+    });
     let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
         let (id, f) = work[k];
         let key = cache.as_ref().and_then(|c| c.key(f, decls));
