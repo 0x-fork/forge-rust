@@ -233,15 +233,17 @@ pub fn compile_module_deferred_with_marker(
 
 pub const DEFERRED_SYMBOL_PREFIX: &str = "__forge_deferred_native_code_";
 
-/// Read the Darwin archive index, including when its sidecar is missing.
+/// Read the archive index, including when its sidecar is missing.
 /// Reading individual archive ranges avoids loading object code or metadata.
 pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Option<String> {
     use object::read::{ReadCache, archive::ArchiveFile};
     let file = ReadCache::new(std::fs::File::open(rlib).ok()?);
     let archive = ArchiveFile::parse(&file).ok()?;
     archive.symbols().ok()??.flatten().find_map(|symbol| {
-        let name = std::str::from_utf8(symbol.name().strip_prefix(b"_")?).ok()?;
-        if !name.starts_with(DEFERRED_SYMBOL_PREFIX) { return None; }
+        let name = std::str::from_utf8(symbol.name()).ok()?;
+        // Mach-O decorates the marker with a leading underscore. AMD64 COFF
+        // records its IR spelling directly in the archive index.
+        let name = [name, name.strip_prefix('_')?].into_iter().find(|s| s.starts_with(DEFERRED_SYMBOL_PREFIX))?;
         let matches_crate = crate_marker.is_none_or(|marker| {
             name == marker || name.strip_prefix(marker).and_then(|s| s.strip_prefix('_'))
                 .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))

@@ -65,7 +65,31 @@ fn atomics() {
     println!("flag {} {} {}", flag.swap(true, SeqCst), flag.fetch_and(false, SeqCst), flag.load(SeqCst));
 }
 
+fn allocator_layouts() {
+    use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
+
+    for align in std::hint::black_box([1, 8, 16, 32, 64, 4096]) {
+        for zeroed in [false, true] {
+            let mut layout = Layout::from_size_align(9, align).unwrap();
+            unsafe {
+                let mut p = if zeroed { alloc_zeroed(layout) } else { alloc(layout) };
+                assert!(!p.is_null() && p.addr() % align == 0);
+                if zeroed { assert!(std::slice::from_raw_parts(p, layout.size()).iter().all(|&b| b == 0)); }
+                for size in [97, 5] {
+                    p.write_bytes(0xa5, layout.size());
+                    p = realloc(p, layout, size);
+                    assert!(!p.is_null() && p.addr() % align == 0);
+                    assert!(std::slice::from_raw_parts(p, layout.size().min(size)).iter().all(|&b| b == 0xa5));
+                    layout = Layout::from_size_align(size, align).unwrap();
+                }
+                dealloc(p, layout);
+            }
+        }
+    }
+}
+
 fn main() {
+    allocator_layouts();
     // Thread-locals: each thread sees its own copy, initialized from the image.
     println!("main tls {} {}", bump(1), bump(10));
     let shared = Arc::new(AtomicU64::new(0));

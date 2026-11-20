@@ -99,6 +99,10 @@ pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMeth
         // shim tests the alignment itself and jumps to `malloc`, `free` or
         // `realloc`, instead of to `__rdl_*`, which does the same after
         // one more jump (every allocation of the libraries comes here).
+        if let Some(special) = method.special && crate::driver::windows_heap_shim(tcx) {
+            create_windows_heap_wrapper(mcx, sig, &wrapper, &callee, special);
+            continue;
+        }
         let fast = if crate::driver::system_malloc_fast_path(tcx) { method.special } else { None };
         match fast {
             Some(SpecialAllocatorMethod::Alloc) => create_fast_wrapper(mcx, sig, &wrapper, &callee, "malloc", Some(1), &[0]),
@@ -120,6 +124,69 @@ pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMeth
         b.finalize();
     }
     mcx.ssa = ssa;
+    mcx.module.define_func(id, func);
+}
+
+/// Fast path for the Windows system allocator and its native process heap.
+fn create_windows_heap_wrapper(
+    mcx: &mut ModuleCx<'_>, sig: Signature, wrapper: &str, slow: &str, method: SpecialAllocatorMethod,
+) {
+    use forge_ir::{AtomicOrdering, DataKind, IntCC};
+    use SpecialAllocatorMethod::{Alloc, AllocZeroed, Dealloc, Realloc};
+    let p = Type::PTR;
+    let (name, params, result, align_arg) = match method {
+        Alloc | AllocZeroed => ("HeapAlloc", &[p, Type::I32, p][..], p, 1),
+        Dealloc => ("HeapFree", &[p, Type::I32, p][..], Type::I32, 2),
+        Realloc => ("HeapReAlloc", &[p, Type::I32, p, p][..], p, 2),
+    };
+    let cache = mcx.module.declare_data("__forge_process_heap", Linkage::Local, DataKind::Zeroed);
+    mcx.module.decls.define_data(cache, 8, vec![0; 8], Vec::new());
+    let get_heap = mcx.module.declare_func("GetProcessHeap", Signature::new(&[], &[p]), Linkage::Import);
+    let api = mcx.module.declare_func(name, Signature::new(params, &[result]), Linkage::Import);
+    let slow_id = mcx.module.declare_func(slow, sig.clone(), Linkage::Import);
+    let id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
+    let rets: Vec<_> = sig.returns.iter().map(|v| v.ty).collect();
+    let mut func = Function::new(wrapper, sig.clone());
+    let mut b = FunctionBuilder::new(&mut func, &mut mcx.ssa);
+    let [entry, fallback, lookup, init, ready, use_heap] = [(); 6].map(|_| b.create_block());
+    let args: Vec<_> = sig.params.iter().map(|v| b.append_block_param(entry, v.ty)).collect();
+    let heap = b.append_block_param(use_heap, p);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    // Higher alignments use a header before the user pointer. Let std
+    // allocate, resize and free those blocks using its matching layout.
+    let small = b.icmp_imm(IntCC::Ule, args[align_arg], 16);
+    b.brif(small, lookup, &[], fallback, &[]);
+    b.switch_to_block(lookup);
+    b.seal_block(lookup);
+    let addr = b.symbol_addr(IrSym::Data(cache), 0);
+    let cached = b.atomic_load(p, AtomicOrdering::Relaxed, addr);
+    b.brif(cached, use_heap, &[cached], init, &[]);
+    b.switch_to_block(init);
+    b.seal_block(init);
+    let call = b.call(get_heap, &[], &[p]);
+    let handle = b.func.first_result(call);
+    b.brif(handle, ready, &[], fallback, &[]);
+    b.switch_to_block(ready);
+    b.seal_block(ready);
+    // Successful calls return the same handle throughout the process.
+    // There is no allocator state to publish through this cache.
+    b.atomic_store(AtomicOrdering::Relaxed, handle, addr);
+    b.jump(use_heap, &[handle]);
+    b.switch_to_block(fallback);
+    b.seal_block(fallback);
+    let call = b.call(slow_id, &args, &rets);
+    let values: Vec<_> = b.func.inst_results(call).collect();
+    b.ret(&values);
+    b.switch_to_block(use_heap);
+    b.seal_block(use_heap);
+    let flags = b.iconst(Type::I32, if matches!(method, AllocZeroed) { 8 } else { 0 });
+    let mut api_args = vec![heap, flags, args[0]];
+    if matches!(method, Realloc) { api_args.push(args[3]); }
+    let call = b.call(api, &api_args, &[result]);
+    let value = b.func.first_result(call);
+    if rets.is_empty() { b.ret(&[]); } else { b.ret(&[value]); }
+    b.finalize();
     mcx.module.define_func(id, func);
 }
 

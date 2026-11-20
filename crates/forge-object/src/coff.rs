@@ -1,13 +1,12 @@
 //! COFF objects for Windows ARM64 MSVC and x86-64 GNU on top of
 //! the `object` crate.
 //!
-//! * Functions and data objects are COMDAT sections (`.text$<name>`, ...),
-//!   so the linker's `/OPT:REF` drops what the link does not reach: it only
-//!   collects COMDAT sections. `Weak` definitions use the ANY selection
-//!   (one copy kept), everything else NODUPLICATES. An object would need
-//!   more than 2^16 sections that way falls back to shared sections for
-//!   everything but its `Weak` symbols (plain COFF numbers sections with 16
-//!   bits).
+//! * Functions and data normally get separate COMDAT sections for linker GC.
+//!   Weak definitions use ANY selection, strong definitions NODUPLICATES.
+//!   On AMD64 the COMDAT key already names the function, so strong text
+//!   sections only need the name `.text`. Anonymous data uses short local
+//!   keys in individual COMDATs. Near the 16-bit COFF section limit only weak
+//!   definitions have their own sections.
 //! * COFF relocations have no addend field: the addend of an `adrp` / `add`
 //!   pair is written into the instructions (byte offset, 21 bits).
 //! * Thread-local variables live in `.tls$`; code reaches them through
@@ -21,6 +20,7 @@ use object::pe;
 use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{Architecture, BinaryFormat, ComdatKind, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 
+use crate::fold::{ANON_DATA_PREFIX, fold_identical};
 use crate::symbols::Symbols;
 use crate::{ObjectError, ObjectOptions};
 
@@ -50,6 +50,7 @@ pub(crate) fn write(
     let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
+    let (fcanon, dcanon) = fold_identical(decls, funcs, amd64 && opts.fold_identical);
     let defined_datas = decls.datas.iter().filter(|d| d.linkage != Linkage::Import).count();
     // One COMDAT section per symbol unless that needs too many sections.
     let fine = 3 * funcs.len() + defined_datas + 16 < MAX_SECTIONS;
@@ -61,13 +62,31 @@ pub(crate) fn write(
 
     // Functions. A COMDAT section's own symbol must come before the symbol
     // that names the group.
-    let mut func_sec: Vec<SectionId> = Vec::with_capacity(funcs.len());
-    let mut func_off: Vec<u64> = Vec::with_capacity(funcs.len());
-    let mut func_code = Vec::with_capacity(funcs.len());
-    for (id, cf) in funcs {
+    let mut placements: Vec<(SectionId, u64)> = Vec::with_capacity(funcs.len());
+    for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
         if syms.funcs[id.index()].is_some() {
             return err(format!("function {} compiled twice", d.name));
+        }
+        let rep = fcanon[k] as usize;
+        if rep != k {
+            let (sec, off) = placements[rep];
+            syms.funcs[id.index()] = if d.linkage == Linkage::Local {
+                syms.funcs[funcs[rep].0.index()]
+            } else {
+                Some(obj.add_symbol(Symbol {
+                    name: d.name.as_bytes().to_vec(),
+                    value: off,
+                    size: cf.code.len() as u64,
+                    kind: SymbolKind::Text,
+                    scope: scope_of(d.linkage),
+                    weak: false,
+                    section: SymbolSection::Section(sec),
+                    flags: SymbolFlags::None,
+                }))
+            };
+            placements.push((sec, off));
+            continue;
         }
         // Addends go into the instructions.
         let mut code = std::borrow::Cow::Borrowed(cf.code.as_slice());
@@ -78,7 +97,11 @@ pub(crate) fn write(
             }
         }
         let sec = if own_section(d.linkage) {
-            let sec = obj.add_subsection(StandardSection::Text, d.name.as_bytes());
+            let sec = if amd64 && d.linkage != Linkage::Weak {
+                obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text)
+            } else {
+                obj.add_subsection(StandardSection::Text, d.name.as_bytes())
+            };
             obj.section_symbol(sec);
             sec
         } else {
@@ -95,15 +118,18 @@ pub(crate) fn write(
             flags: SymbolFlags::None,
         });
         syms.funcs[id.index()] = Some(sym);
-        func_off.push(obj.add_symbol_data(sym, sec, &code, cf.align.max(4) as u64));
-        func_sec.push(sec);
-        func_code.push(code);
+        let off = obj.add_symbol_data(sym, sec, &code, cf.align.max(4) as u64);
+        placements.push((sec, off));
     }
 
     // Data objects.
     let mut data_place: Vec<Option<(SectionId, u64)>> = vec![None; decls.datas.len()];
     for (i, d) in decls.datas.iter().enumerate() {
         if d.linkage == Linkage::Import {
+            continue;
+        }
+        if dcanon[i] != i as u32 {
+            syms.datas[i] = syms.datas[dcanon[i] as usize];
             continue;
         }
         let tls = d.kind == DataKind::ThreadLocal;
@@ -119,15 +145,28 @@ pub(crate) fn write(
             DataKind::ThreadLocal => StandardSection::Tls,
         };
         let own = own_section(d.linkage) && !tls;
+        // Anonymous allocations need a COMDAT for lld's dead stripping, but
+        // neither the section nor its private key needs a long IR name.
+        let anon = amd64 && own && d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX)
+            && matches!(d.kind, DataKind::ReadOnly | DataKind::Writable);
         let sec = if own {
-            let sec = obj.add_subsection(std, d.name.as_bytes());
+            let sec = if anon {
+                let (name, kind) = if d.kind == DataKind::ReadOnly {
+                    (b".rdata".as_slice(), SectionKind::ReadOnlyData)
+                } else {
+                    (b".data".as_slice(), SectionKind::Data)
+                };
+                obj.add_section(Vec::new(), name.to_vec(), kind)
+            } else {
+                obj.add_subsection(std, d.name.as_bytes())
+            };
             obj.section_symbol(sec);
             sec
         } else {
             obj.section_id(std)
         };
         let sym = obj.add_symbol(Symbol {
-            name: d.name.as_bytes().to_vec(),
+            name: if anon { format!(".Ld{i:x}").into_bytes() } else { d.name.as_bytes().to_vec() },
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
@@ -150,7 +189,8 @@ pub(crate) fn write(
 
     // Code relocations.
     for (k, (id, cf)) in funcs.iter().enumerate() {
-        let base = func_off[k];
+        if fcanon[k] != k as u32 { continue; }
+        let (sec, base) = placements[k];
         for r in &cf.relocs {
             let (typ, addend) = if amd64 {
                 match r.kind {
@@ -159,15 +199,15 @@ pub(crate) fn write(
                     _ => return err(format!("{}: unsupported AMD64 COFF relocation {:?}", decls.func(*id).name, r.kind)),
                 }
             } else {
-                let at = r.offset as usize;
-                let word = func_code[k].get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                let at = (base + u64::from(r.offset)) as usize;
+                let word = obj.section(sec).data().get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
                 let typ = aarch64_reloc(r.kind, word)
                     .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
                 (typ, 0)
             };
             let symbol = syms.target(&mut obj, r.target);
             obj.add_relocation(
-                func_sec[k],
+                sec,
                 Relocation { offset: base + r.offset as u64, symbol, addend, flags: RelocationFlags::Coff { typ } },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
@@ -207,8 +247,9 @@ pub(crate) fn write(
     let (mut shared_xdata, mut shared_pdata) = (None, None);
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
+        if fcanon[k] != k as u32 { continue; }
         let fsym = syms.funcs[id.index()].unwrap();
-        let mut group = vec![func_sec[k]];
+        let mut group = vec![placements[k].0];
         let record = match cf.unwind {
             UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => {
                 let mut record = record.clone();
@@ -489,8 +530,8 @@ mod tests {
             let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
             (off, typ, obj.symbol_by_index(sym).unwrap().name().unwrap())
         }).collect::<Vec<_>>();
-        assert_eq!(relocs(".text$f"), [(1, pe::IMAGE_REL_AMD64_REL32, "ext"), (8, pe::IMAGE_REL_AMD64_SECREL, "tls_var")]);
-        assert_eq!(&section(".text$f").data().unwrap()[8..12], &24u32.to_le_bytes());
+        assert_eq!(relocs(".text"), [(1, pe::IMAGE_REL_AMD64_REL32, "ext"), (8, pe::IMAGE_REL_AMD64_SECREL, "tls_var")]);
+        assert_eq!(&section(".text").data().unwrap()[8..12], &24u32.to_le_bytes());
         assert_eq!(relocs(".pdata"), [(0, pe::IMAGE_REL_AMD64_ADDR32NB, "f"), (4, pe::IMAGE_REL_AMD64_ADDR32NB, "f"),
                                        (8, pe::IMAGE_REL_AMD64_ADDR32NB, ".xdata")]);
         assert_eq!(&section(".pdata").data().unwrap()[4..8], &13u32.to_le_bytes());
@@ -498,6 +539,47 @@ mod tests {
         let xdata = section(".xdata").data().unwrap();
         assert_eq!(xdata[0], 1 | (3 << 3));
         assert_eq!(&xdata[12..], &[0xff, 0xff, 1, 0]);
+    }
+
+    #[test]
+    fn amd64_folded_exports_share_code_and_unwind() {
+        let mut m = forge_ir::Module::new();
+        let first = m.declare_func("first", Default::default(), Linkage::Local);
+        let alias = m.declare_func("alias", Default::default(), Linkage::Export);
+        let weak = m.declare_func("weak", Default::default(), Linkage::Weak);
+        let body = CompiledFunction {
+            code: vec![0xc3],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1 },
+            ..Default::default()
+        };
+        let funcs = [(first, body.clone()), (alias, body.clone()), (weak, body)];
+        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        let opts = ObjectOptions { fold_identical: true, unwind_info: true, ..Default::default() };
+        let bytes = write(&target, &m.decls, &funcs, &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let location = |name| {
+            let sym = obj.symbol_by_name(name).unwrap();
+            (sym.section_index().unwrap(), sym.address())
+        };
+        assert_eq!(location("first"), location("alias"));
+        assert_ne!(location("first"), location("weak"));
+        assert_eq!(obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), 2);
+    }
+
+    #[test]
+    fn amd64_anonymous_data_keeps_a_discardable_section() {
+        let mut m = forge_ir::Module::new();
+        let name = "__forge_alloc.0123456789";
+        let data = m.declare_data(name, Linkage::Local, DataKind::ReadOnly);
+        m.decls.define_data(data, 4, vec![1, 2, 3, 4], vec![]);
+        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        let bytes = write(&target, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let section = obj.section_by_name(".rdata").unwrap();
+        let object::SectionFlags::Coff { characteristics } = section.flags() else { panic!() };
+        assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0);
+        assert_eq!(section.data().unwrap(), &[1, 2, 3, 4]);
+        assert!(obj.symbol_by_name(name).is_none());
     }
 
     #[test]

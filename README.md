@@ -1400,6 +1400,10 @@ caller home space and rustc's aggregate classification. AMD64 COFF files carry
 COMDATs, image-relative unwind entries, native PE TLS and DLL data imports.
 Large fixed frames call `___chkstk_ms`. Panic cleanups and catches use SEH,
 with the MinGW personality's LSDA directly after its RVA in `.xdata`.
+On eligible release executables the Cargo frontend enables automatic whole-program
+compilation. Target dependencies publish Forge IR and defer native compilation
+until a link needs it. The nightly's precompiled standard library still links
+as native code.
 
 From a native Windows GNU PowerShell, select the same nightly for the DLL and
 its clients. The November 13 nightly was used for these tests.

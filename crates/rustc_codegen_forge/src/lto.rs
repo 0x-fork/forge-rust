@@ -61,15 +61,16 @@ pub(crate) fn auto() -> bool {
     std::env::var("FORGE_LTO").is_ok_and(|v| v == "auto")
 }
 
-/// The targets `FORGE_LTO=auto` applies to: Darwin, and aarch64 and x86_64
-/// Linux with glibc (ELF needs nothing of its own: an internalized function
-/// is a local symbol, the dependencies' objects stay in their rlibs as
-/// unloaded archive members, and the module's one object carries its own
-/// `.eh_frame` and `.gcc_except_table`). Not Windows (experimental).
+/// Targets supported by automatic release whole-program compilation.
 fn auto_target(target: &rustc_target::spec::Target) -> bool {
     use rustc_target::spec::{Arch, Env, Os};
-    target.is_like_darwin
+    deferred_target(target)
         || (matches!(target.os, Os::Linux) && matches!(target.env, Env::Gnu) && matches!(target.arch, Arch::AArch64 | Arch::X86_64))
+}
+
+/// Targets where the frontend can also defer native rlib code generation.
+fn deferred_target(target: &rustc_target::spec::Target) -> bool {
+    target.is_like_darwin || target.llvm_target == "x86_64-pc-windows-gnu"
 }
 
 fn sidecar(rlib: &Path) -> PathBuf {
@@ -123,6 +124,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     let formats = tcx.dependency_formats(());
     let Some(list) = formats.get(&CrateType::Executable) else { return Role::None };
     let mut deps = Vec::new();
+    let sysroot_libs = tcx.sess.opts.sysroot.path().join("lib").join("rustlib");
     for &cnum in tcx.crates(()) {
         match list.get(cnum) {
             Some(Linkage::Static) => {}
@@ -134,7 +136,7 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         let ir = sidecar(rlib);
         if ir.is_file() {
             deps.push(ir);
-        } else if !(rlib.to_string_lossy().contains("/lib/rustlib/") || tcx.is_compiler_builtins(cnum)) {
+        } else if !(rlib.starts_with(&sysroot_libs) || tcx.is_compiler_builtins(cnum)) {
             return note(tcx, &format!("crate `{}` has no Forge IR", tcx.crate_name(cnum)));
         }
     }
@@ -183,9 +185,8 @@ pub(crate) fn stub() -> Option<String> {
 
 fn deferred_library(tcx: TyCtxt<'_>) -> bool {
     use rustc_session::config::OutputType;
-    // (Darwin: where it is measured and tested.)
     auto()
-        && tcx.sess.target.is_like_darwin
+        && deferred_target(&tcx.sess.target)
         && std::env::var_os("__FORGE_LAZY_LIB").is_some()
         && !tcx.sess.opts.cg.save_temps
         && tcx.crate_types() == [CrateType::Rlib]
@@ -213,7 +214,7 @@ fn deferred_identity(path: &Path) -> Option<String> {
 pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
     use rustc_middle::middle::dependency_format::Linkage;
     let mut out: Vec<(String, PathBuf)> = Vec::new();
-    if !tcx.sess.target.is_like_darwin || !tcx.sess.opts.output_types.should_link() || tcx.crate_types() == [CrateType::Rlib] {
+    if !deferred_target(&tcx.sess.target) || !tcx.sess.opts.output_types.should_link() || tcx.crate_types() == [CrateType::Rlib] {
         return out;
     }
     let formats = tcx.dependency_formats(());
@@ -1123,9 +1124,11 @@ fn the_archive_index_identifies_a_stub_even_without_its_module() {
     };
     let marker = stub_marker("b_1f");
     let stub = dir.join("libb.rlib");
-    std::fs::write(&stub, archive(&format!("_{marker}"))).unwrap();
-    assert_eq!(deferred_symbol(&stub, Some(&marker)).as_deref(), Some(marker.as_str()));
-    assert_eq!(deferred_symbol(&stub, Some(&stub_marker("other"))), None);
+    for symbol in [marker.clone(), format!("_{marker}")] {
+        std::fs::write(&stub, archive(&symbol)).unwrap();
+        assert_eq!(deferred_symbol(&stub, Some(&marker)).as_deref(), Some(marker.as_str()));
+        assert_eq!(deferred_symbol(&stub, Some(&stub_marker("other"))), None);
+    }
     assert_eq!(deferred_symbol(&dir.join("absent.rlib"), None), None);
     let _ = std::fs::remove_dir_all(&dir);
 }

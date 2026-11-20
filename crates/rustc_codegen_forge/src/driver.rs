@@ -223,6 +223,15 @@ pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
     t.is_like_darwin && t.pointer_width == 64 && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
 }
 
+/// Use the process heap only for the ordinary allocator supplied by std.
+pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
+    tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+        && tcx.crate_types() == [rustc_structures::CrateType::Executable]
+        && tcx.allocator_kind(()) == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
+        && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == rustc_span::sym::std)
+        && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
+}
+
 /// The names of `__rust_alloc`, `__rust_dealloc` and `__rust_realloc` when
 /// they end in std's `System` allocator (see `allocator_redirects`) and
 /// that has a `malloc` fast path: it is then called directly, as LTO
@@ -248,7 +257,7 @@ fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
 fn allocator_redirects(tcx: TyCtxt<'_>) -> Vec<(String, String)> {
     use rustc_ast::expand::allocator::{ALLOCATOR_METHODS, AllocatorKind, default_fn_name, global_fn_name};
     use rustc_symbol_mangling::mangle_internal_symbol;
-    if crate::env_flag("FORGE_NO_ALLOC_REDIRECT")
+    if crate::env_flag("FORGE_NO_ALLOC_REDIRECT") || windows_heap_shim(tcx)
         || tcx.allocator_kind(()) != Some(AllocatorKind::Default)
         || tcx.crate_types().iter().any(|t| *t != rustc_structures::CrateType::Executable)
     {

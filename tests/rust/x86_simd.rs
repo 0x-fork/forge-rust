@@ -21,6 +21,43 @@ mod sse2 {
         }
     }
 
+    fn check_packed(a: &[u8], mask: &[u8], shuffled: &[u8], unsigned: &[u16], signed: &[i16]) {
+        for (i, &index) in mask.iter().enumerate() {
+            let expected = if index & 0x80 != 0 { 0 } else { a[(i & !15) + usize::from(index & 15)] };
+            assert_eq!(shuffled[i], expected);
+        }
+        for i in 0..unsigned.len() {
+            let x = u16::from_le_bytes([a[2 * i], a[2 * i + 1]]);
+            let y = u16::from_le_bytes([mask[2 * i], mask[2 * i + 1]]);
+            assert_eq!(unsigned[i], ((u32::from(x) * u32::from(y)) >> 16) as u16);
+            assert_eq!(signed[i], ((i32::from(x as i16) * i32::from(y as i16)) >> 16) as i16);
+        }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn check_packed128(a: &[u8; 32], mask: &[u8; 32]) {
+        unsafe {
+            let x = _mm_loadu_si128(a.as_ptr().cast());
+            let y = _mm_loadu_si128(mask.as_ptr().cast());
+            let shuffled: [u8; 16] = std::mem::transmute(_mm_shuffle_epi8(x, y));
+            let unsigned: [u16; 8] = std::mem::transmute(_mm_mulhi_epu16(x, y));
+            let signed: [i16; 8] = std::mem::transmute(_mm_mulhi_epi16(x, y));
+            check_packed(&a[..16], &mask[..16], &shuffled, &unsigned, &signed);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn check_packed256(a: &[u8; 32], mask: &[u8; 32]) {
+        unsafe {
+            let x = _mm256_loadu_si256(a.as_ptr().cast());
+            let y = _mm256_loadu_si256(mask.as_ptr().cast());
+            let shuffled: [u8; 32] = std::mem::transmute(_mm256_shuffle_epi8(x, y));
+            let unsigned: [u16; 16] = std::mem::transmute(_mm256_mulhi_epu16(x, y));
+            let signed: [i16; 16] = std::mem::transmute(_mm256_mulhi_epi16(x, y));
+            check_packed(a, mask, &shuffled, &unsigned, &signed);
+        }
+    }
+
     pub fn eq_mask(hay: &[u8], needle: u8) -> u32 {
         assert!(hay.len() >= 16);
         unsafe {
@@ -84,6 +121,14 @@ use model as sse2;
 fn main() {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("pclmulqdq") { unsafe { sse2::check_clmul() } }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let a = std::hint::black_box(std::array::from_fn(|i| (11 * i + 7) as u8));
+        let mask = std::hint::black_box(std::array::from_fn(|i| (37 * i + 15) as u8));
+        if is_x86_feature_detected!("ssse3") { unsafe { sse2::check_packed128(&a, &mask) } }
+        if is_x86_feature_detected!("avx2") { unsafe { sse2::check_packed256(&a, &mask) } }
+    }
 
     let mut x = 0x9e3779b97f4a7c15u64;
     let mut next = move || {
