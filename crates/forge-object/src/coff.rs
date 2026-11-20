@@ -5,7 +5,8 @@
 //!   Weak definitions use ANY selection, strong definitions NODUPLICATES.
 //!   On AMD64 the COMDAT key already names the function, so strong text
 //!   sections only need the name `.text`. Anonymous data uses short local
-//!   keys. Read-only constants with the same sole referrer may share a COMDAT. Near the 16-bit COFF section limit only weak
+//!   keys. Read-only constants with the same sole referrer may share a COMDAT.
+//!   Near the 16-bit COFF section limit only weak
 //!   definitions have their own sections.
 //! * COFF relocations have no addend field: the addend of an `adrp` / `add`
 //!   pair is written into the instructions (byte offset, 21 bits).
@@ -174,7 +175,8 @@ pub(crate) fn write(
     // together. One COMDAT suffices, including its section symbol and aux record.
     let owners = if amd64 && fine { data_referrers(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
     let mut by_owner = rustc_hash::FxHashMap::default();
-    // Data objects.
+    // A packed allocation can use its section symbol plus its byte offset.
+    let mut section_addends = vec![0i64; decls.datas.len()];
     let mut data_place: Vec<Option<(SectionId, u64)>> = vec![None; decls.datas.len()];
     for (i, d) in decls.datas.iter().enumerate() {
         if d.linkage == Linkage::Import {
@@ -182,6 +184,7 @@ pub(crate) fn write(
         }
         if dcanon[i] != i as u32 {
             syms.datas[i] = syms.datas[dcanon[i] as usize];
+            section_addends[i] = section_addends[dcanon[i] as usize];
             continue;
         }
         let tls = d.kind == DataKind::ThreadLocal;
@@ -224,6 +227,13 @@ pub(crate) fn write(
         } else {
             obj.section_id(std)
         };
+        if anon && (!own || existing.is_some()) {
+            let off = obj.append_section_data(sec, &d.bytes, align);
+            syms.datas[i] = Some(obj.section_symbol(sec));
+            section_addends[i] = off as i64;
+            data_place[i] = Some((sec, off));
+            continue;
+        }
         let sym = obj.add_symbol(Symbol {
             name: if anon { format!(".Ld{i:x}").into_bytes() } else { d.name.as_bytes().to_vec() },
             value: 0,
@@ -268,6 +278,10 @@ pub(crate) fn write(
                 (typ, 0)
             };
             let symbol = syms.target(&mut obj, r.target);
+            let addend = match r.target {
+                RelocTarget::Data(id) => addend.wrapping_add(section_addends[id.index()]),
+                _ => addend,
+            };
             obj.add_relocation(
                 sec,
                 Relocation { offset: base + r.offset as u64, symbol, addend, flags: RelocationFlags::Coff { typ } },
@@ -280,16 +294,16 @@ pub(crate) fn write(
     for (i, d) in decls.datas.iter().enumerate() {
         let Some((sec, off)) = data_place[i] else { continue };
         for r in &d.relocs {
-            let symbol = match r.target {
-                IrSymbol::Func(f) => syms.func(&mut obj, f),
-                IrSymbol::Data(t) => syms.data(&mut obj, t),
+            let (symbol, addend) = match r.target {
+                IrSymbol::Func(f) => (syms.func(&mut obj, f), r.addend),
+                IrSymbol::Data(t) => (syms.data(&mut obj, t), r.addend.wrapping_add(section_addends[t.index()])),
             };
             obj.add_relocation(
                 sec,
                 Relocation {
                     offset: off + r.offset as u64,
                     symbol,
-                    addend: r.addend,
+                    addend,
                     flags: RelocationFlags::Coff { typ: if amd64 { pe::IMAGE_REL_AMD64_ADDR64 } else { pe::IMAGE_REL_ARM64_ADDR64 } },
                 },
             )
@@ -651,6 +665,13 @@ data @third export rodata align 8 zero 8 reloc 0 @__forge_alloc.e
         // The reference to the folded copy of a in third also keeps a.
         let sections: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".rdata")).map(|s| s.data().unwrap()).collect();
         assert_eq!(sections, [b"a".as_slice(), b"bf", b"c", b"d"]);
+        // The pointer to f names the packed section plus one byte.
+        let first = obj.section_by_name(".rdata$first").unwrap();
+        assert_eq!(&first.data().unwrap()[24..32], &1u64.to_le_bytes());
+        let (_, reloc) = first.relocations().find(|(off, _)| *off == 24).unwrap();
+        let object::RelocationTarget::Symbol(id) = reloc.target() else { panic!() };
+        let sec = obj.symbol_by_index(id).unwrap().section_index().unwrap();
+        assert_eq!(obj.section_by_index(sec).unwrap().data().unwrap(), b"bf");
     }
 
     #[test]
