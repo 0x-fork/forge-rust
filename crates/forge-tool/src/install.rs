@@ -1,11 +1,8 @@
 //! `forge install --path DIR`: `forge build --release` of that package, and
 //! a copy of its binaries into `<root>/bin`.
 //!
-//! `cargo install --path` does more than that before it compiles: without
-//! `--locked` it ignores the project's `Cargo.lock` and resolves the
-//! dependencies again, which costs a round trip to the registry index on
-//! every install (0.15 s on a good connection) and may pick other versions
-//! than the ones `forge build` compiled. Here the install is the project's
+//! Cargo's path install can query the registry again even when the lockfile
+//! pins the installed versions. Here the install is the project's
 //! own release build (same lock file, same target directory, same store
 //! keys), so installing a project that is already built costs a fingerprint
 //! check and a file clone.
