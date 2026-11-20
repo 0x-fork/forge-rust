@@ -664,7 +664,6 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let level = crate::capped(level, &body);
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
         let cx = PassCtx { decls, level, attrs };
-        devirtualize(&mut body, decls);
         let t0 = Instant::now();
         let mut late: SmallVec<[FuncId; 2]> = SmallVec::new();
         let inlined = inline_into(&mut body, fid, decls, &info, &done, level, &mut late);
