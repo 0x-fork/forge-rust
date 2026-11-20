@@ -154,6 +154,42 @@ pub enum UnwindInfo {
     WindowsArm64 { frame: u32, varargs_home: bool, reset_sp: bool, epilogues: Box<[u32]> },
 }
 
+/// A literal shared by all loads of its low bits, at their widest width.
+pub struct Literal {
+    pub bits: u128,
+    pub size: u32,
+    pub offset: u32,
+}
+
+/// Append each literal at its natural alignment and record its code offset.
+pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) -> u32 {
+    let align = pool.iter().map(|c| c.size).max().unwrap_or(4);
+    code.resize(code.len().next_multiple_of(align as usize), padding);
+    // Widest first keeps every narrower entry naturally aligned.
+    for size in [16, 8, 4] {
+        for c in pool.iter_mut().filter(|c| c.size == size) {
+            c.offset = code.len() as u32;
+            code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
+        }
+    }
+    align
+}
+
+/// Reuse a literal loaded at multiple widths, retaining its widest load.
+pub fn intern_literal(pool: &mut Vec<Literal>, bits: u128, size: u32) -> u32 {
+    let index = match pool.iter().position(|c| c.bits == bits) {
+        Some(i) => {
+            pool[i].size = pool[i].size.max(size);
+            i
+        }
+        None => {
+            pool.push(Literal { bits, size, offset: 0 });
+            pool.len() - 1
+        }
+    };
+    index as u32
+}
+
 /// The output of compiling one function.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledFunction {

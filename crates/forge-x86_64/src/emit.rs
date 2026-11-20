@@ -21,6 +21,7 @@
 //! stack moves go through xmm15), so a cycle in progress is never disturbed.
 //! Edits never change the condition flags.
 
+use forge_codegen::{Literal, append_literals, intern_literal};
 use forge_codegen::regalloc::{
     INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
@@ -96,7 +97,7 @@ pub struct EmitCtx {
     scratch_u32: Vec<u32>,
     scratch_bool: Vec<bool>,
     live_blocks: Vec<usize>,
-    pool: Vec<u128>,
+    pool: Vec<Literal>,
     pool_fix: Vec<(u32, u32)>,
     /// Calls, TLS sequences and explicit traps, in emission order. Branch
     /// relaxation remaps these offsets along with the protected calls.
@@ -138,7 +139,7 @@ struct Emitter<'a> {
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
     relocs: &'a mut Vec<Reloc>,
-    pool: &'a mut Vec<u128>,
+    pool: &'a mut Vec<Literal>,
     pool_fix: &'a mut Vec<(u32, u32)>,
     unwind_barriers: &'a mut Vec<u32>,
     frame: &'a Frame,
@@ -247,17 +248,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     };
     let mut align = 16;
     if !ec.pool.is_empty() {
-        // Literal pool: 16-byte aligned after the code (never executed).
-        while ec.code.len() % 16 != 0 {
-            ec.code.push(0xCC);
-        }
-        let base = ec.code.len() as i64;
-        for c in ec.pool.iter() {
-            ec.code.extend_from_slice(&c.to_le_bytes());
-        }
+        append_literals(&mut ec.code, &mut ec.pool, 0xCC);
         for &(at, idx) in ec.pool_fix.iter() {
             let at = at as usize;
-            let v = base + 16 * idx as i64 - (at as i64 + 4);
+            let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
             ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
         }
     } else if ec.code.len() < 16 {
@@ -1418,19 +1412,8 @@ impl Emitter<'_> {
         self.relocs.push(Reloc { offset: at as u32, kind, target, addend });
     }
 
-    /// A RIP-relative literal-pool operand for `bits`; call
-    /// [`Self::pool_fix`] with the displacement offset the encoder returns.
-    fn pool_idx(&mut self, bits: u128) -> u32 {
-        match self.pool.iter().position(|&c| c == bits) {
-            Some(i) => i as u32,
-            None => {
-                self.pool.push(bits);
-                (self.pool.len() - 1) as u32
-            }
-        }
-    }
-    fn sse_pool(&mut self, op: SseOp, reg: u8, bits: u128) {
-        let idx = self.pool_idx(bits);
+    fn sse_pool(&mut self, op: SseOp, reg: u8, bits: u128, size: u32) {
+        let idx = intern_literal(self.pool, bits, size);
         let at = enc::rm(self.code, op.pfx(), false, op.opc(), reg, Mem::rip(), false);
         self.pool_fix.push((at as u32, idx));
     }
@@ -1791,7 +1774,7 @@ impl Emitter<'_> {
             self.sse(sse::XORPS, rd, rd);
         } else {
             let op = if sz == FSz::S { sse::MOVSS } else { sse::MOVSD };
-            self.sse_pool(op, rd, bits as u128);
+            self.sse_pool(op, rd, bits as u128, if sz == FSz::S { 4 } else { 8 });
         }
     }
     fn vconst(&mut self, rd: u8, bits: [u64; 2]) {
@@ -1800,7 +1783,7 @@ impl Emitter<'_> {
         } else if bits == [u64::MAX, u64::MAX] {
             self.sse(sse::PCMPEQD, rd, rd);
         } else {
-            self.sse_pool(sse::MOVUPS, rd, bits[0] as u128 | (bits[1] as u128) << 64);
+            self.sse_pool(sse::MOVUPS, rd, bits[0] as u128 | (bits[1] as u128) << 64, 16);
         }
     }
 
