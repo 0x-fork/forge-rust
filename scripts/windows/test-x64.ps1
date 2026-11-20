@@ -1,33 +1,68 @@
-# Run from the Forge checkout with the matching nightly's bin directory on PATH.
+# Run from the checkout with the matching nightly's bin directory on PATH.
+[CmdletBinding(DefaultParameterSetName='suite')]
 param(
     [string]$Backend = 'target\debug\rustc_codegen_forge.dll',
-    [string[]]$Programs = @('hello', 'arith'),
-    [int[]]$OptLevels = @(0, 3),
-    [ValidateSet('abort', 'unwind')][string]$Panic = 'abort'
+    [Parameter(ParameterSetName='suite')]
+    [ValidateSet('Smoke', 'Rust', 'Unwind', 'All')][string]$Suite = 'Smoke',
+    [Parameter(Mandatory, ParameterSetName='program')][string[]]$Programs,
+    [Parameter(ParameterSetName='program')][ValidateSet('abort', 'unwind')][string]$Panic = 'abort',
+    [int[]]$OptLevels = @(0, 3)
 )
 $ErrorActionPreference = 'Stop'
 $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
+$env:RUST_BACKTRACE = '0'
 $dll = (Resolve-Path $Backend).Path
 $dir = New-Item -ItemType Directory -Force "target\win64-parity-$([guid]::NewGuid())"
-foreach ($name in $Programs) {
-    $source = "tests\rust\$name.rs"
-    if (!(Test-Path $source)) { $source = "tests\rust_unwind\$name.rs" }
+
+function Compare-Program([string]$source, [string]$strategy) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($source)
+    $expected = switch ($name) {
+        'harness' { 101 }           # Intentionally failing libtest cases.
+        'double_panic' { -1073740791 } # Windows fail-fast in the panic runtime.
+        default { 0 }
+    }
     foreach ($opt in $OptLevels) {
+        $outputs = @{}
         foreach ($compiler in @('llvm', 'forge')) {
             $exe = Join-Path $dir "$name.O$opt.$compiler.exe"
-            $options = @('--edition=2021', '--target', 'x86_64-pc-windows-gnu', "-Cpanic=$Panic", "-Copt-level=$opt")
+            $options = @('--edition=2021', '--target', 'x86_64-pc-windows-gnu', "-Cpanic=$strategy", "-Copt-level=$opt")
             if ($compiler -eq 'forge') { $options += "-Zcodegen-backend=$dll" }
+            $runArgs = ''
+            if ($name -eq 'harness') {
+                $options += '--test'
+                $runArgs = '--test-threads=1'
+            }
             & rustc @options $source -o $exe
             if ($LASTEXITCODE -ne 0) { throw "$compiler compile failed for $name O$opt ($LASTEXITCODE)" }
-            # cmd redirects native stdout as bytes (Windows PowerShell transcodes it).
-            $stdout = "$exe.stdout"
-            & cmd.exe /d /c "`"`"$exe`" > `"$stdout`"`""
-            if ($LASTEXITCODE -ne 0) { throw "$compiler run failed for $name O$opt ($LASTEXITCODE)" }
+
+            # Windows PowerShell transcodes native streams. Let cmd copy the bytes.
+            & cmd.exe /d /c "`"`"$exe`" $runArgs > `"$exe.stdout`" 2> `"$exe.stderr`"`""
+            if ($LASTEXITCODE -ne $expected) { throw "$compiler $name O$opt exited $LASTEXITCODE, expected $expected. See $dir" }
+            if ($name -eq 'harness') {
+                $output = [IO.File]::ReadAllText("$exe.stdout")
+                $outputs[$compiler] = $output -replace '\(\d+\) panicked', '(tid) panicked' -replace 'finished in [0-9.]+s', 'finished'
+            } else {
+                $outputs[$compiler] = (Get-FileHash "$exe.stdout").Hash
+            }
         }
-        $llvm = (Get-FileHash "$dir\$name.O$opt.llvm.exe.stdout").Hash
-        $forge = (Get-FileHash "$dir\$name.O$opt.forge.exe.stdout").Hash
-        if ($llvm -ne $forge) { throw "stdout differs for $name O$opt ($dir)" }
-        Write-Output "$name O$opt $Panic matched"
+        if ($outputs.llvm -cne $outputs.forge) { throw "stdout differs for $name O$opt. See $dir" }
+        Write-Output "$name O$opt $strategy matched (exit $expected)"
+    }
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'program' -or $Suite -eq 'Smoke') {
+    if (!$Programs) { $Programs = @('hello', 'arith') }
+    foreach ($name in $Programs) {
+        $source = "tests\rust\$name.rs"
+        if (!(Test-Path $source)) { $source = "tests\rust_unwind\$name.rs" }
+        Compare-Program $source $Panic
+    }
+} else {
+    if ($Suite -in @('Rust', 'All')) {
+        foreach ($file in Get-ChildItem tests\rust\*.rs) { Compare-Program $file.FullName 'abort' }
+    }
+    if ($Suite -in @('Unwind', 'All')) {
+        foreach ($file in Get-ChildItem tests\rust_unwind\*.rs) { Compare-Program $file.FullName 'unwind' }
     }
 }
 Remove-Item -Recurse $dir
