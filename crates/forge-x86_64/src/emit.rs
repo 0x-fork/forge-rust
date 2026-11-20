@@ -78,6 +78,7 @@ enum FixKind {
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
+    seh_record: Vec<u8>,
     /// (offset of a call, packed source location): line-table rows.
     lines: Vec<(u32, u32)>,
     pub ra: RaFunc,
@@ -123,6 +124,7 @@ struct Frame {
 }
 
 struct Emitter<'a> {
+    seh_record: &'a mut Vec<u8>,
     insts: &'a [MInst],
     infos: &'a [CallInfo],
     call_locs: &'a [u32],
@@ -217,6 +219,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         debug_assert_eq!(k, allocs.len());
     }
     let frame = layout_frame(lc, ec, f);
+    if lc.win64 && frame.realign > 0 {
+        return Err(CodegenError::Unsupported("over-aligned Win64 frame".into()));
+    }
     compute_forwarding(lc, ec);
     let slot_off = std::mem::take(&mut ec.slot_off);
     let mut short_br = std::mem::take(&mut ec.short_br);
@@ -225,6 +230,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     ec.slot_off = slot_off;
     ec.short_br = short_br;
     let (num_insts, call_sites) = r?;
+    let unwind = if lc.win64 {
+        if frame.needs_frame {
+            UnwindInfo::WindowsX64 { record: ec.seh_record.clone(), code_len: ec.code.len() as u32 }
+        } else {
+            UnwindInfo::None
+        }
+    } else {
+        compact_unwind(&frame)
+    };
     let mut align = 16;
     if !ec.pool.is_empty() {
         // Literal pool: 16-byte aligned after the code (never executed).
@@ -263,7 +277,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         relocs: ec.relocs.clone(),
         align,
         // Also the frame description the ELF writer turns into `.eh_frame`.
-        unwind: compact_unwind(&frame),
+        unwind,
         num_insts,
         lsda,
     })
@@ -340,6 +354,7 @@ fn emit_once(
     ec.label_off.clear();
     ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
     let mut em = Emitter {
+        seh_record: &mut ec.seh_record,
         insts: &lc.insts,
         infos: &lc.call_infos,
         call_locs: &lc.call_locs,
@@ -1351,6 +1366,15 @@ impl Emitter<'_> {
         self.pool_fix.push((at as u32, idx));
     }
 
+    fn finish_call(&mut self, start: u32) {
+        self.last_call = (start, self.pos() - start);
+        if self.frame.win64 {
+            // Windows classifies a frame by its return PC. If that address is
+            // in an epilogue or past the function, it can skip the handler.
+            self.b(0x90);
+        }
+    }
+
     // ------------------------------------------------------------ frame
 
     /// Memory operand for the frame location `off` bytes above the final rsp.
@@ -1390,6 +1414,10 @@ impl Emitter<'_> {
         if !fr.needs_frame {
             return;
         }
+        if fr.win64 {
+            self.win64_prologue();
+            return;
+        }
         self.push(RBPH);
         self.mov_rr(Sz::Q, RBPH, RSPH);
         for &p in &fr.saved {
@@ -1422,12 +1450,61 @@ impl Emitter<'_> {
         }
     }
 
+    /// Encode unwind operations at the end of the instructions they describe.
+    /// With a fixed rsp, unwind needs only the pushes and the stack allocation.
+    fn win64_prologue(&mut self) {
+        let fr = self.frame;
+        let mut pushes = Vec::new();
+        self.push(RBPH);
+        pushes.push([self.pos() as u8, RBPH << 4]); // UWOP_PUSH_NONVOL
+        self.mov_rr(Sz::Q, RBPH, RSPH);
+        for &reg in &fr.saved {
+            self.push(hw(reg));
+            pushes.push([self.pos() as u8, hw(reg) << 4]);
+        }
+        let size = fr.locals;
+        if size >= 4096 {
+            self.mov_ri(hw(RAX), u64::from(size));
+            self.b(0xe8);
+            let at = self.code.len();
+            enc::imm32(self.code, 0);
+            self.reloc(at, RelocKind::X86CallPc32, RelocTarget::LibCall(forge_codegen::LibCall::WinChkstk), 0);
+        }
+        if size != 0 {
+            self.grp1_ri(5, Sz::Q, RSPH, size as i32);
+        }
+        let end = self.pos() as u8;
+        let rec = &mut self.seh_record;
+        rec.clear();
+        rec.extend_from_slice(&[1, end, 0, 0]); // version, prologue length, count, frame register
+        match size {
+            0 => {}
+            8..=128 => rec.extend_from_slice(&[end, (((size / 8 - 1) as u8) << 4) | 2]), // ALLOC_SMALL
+            129..=524280 => {
+                rec.extend_from_slice(&[end, 1]); // ALLOC_LARGE, scaled u16
+                rec.extend_from_slice(&((size / 8) as u16).to_le_bytes());
+            }
+            _ => {
+                rec.extend_from_slice(&[end, 0x11]); // ALLOC_LARGE, unscaled u32
+                rec.extend_from_slice(&size.to_le_bytes());
+            }
+        }
+        for op in pushes.into_iter().rev() {
+            rec.extend_from_slice(&op);
+        }
+        rec[2] = ((rec.len() - 4) / 2) as u8;
+        rec.resize(rec.len().next_multiple_of(4), 0);
+    }
+
     fn epilogue(&mut self) {
         let fr = self.frame;
         if !fr.needs_frame {
             return;
         }
-        if fr.locals > 0 || fr.realign > 0 {
+        if fr.win64 {
+            // The x64 unwinder recognizes add rsp, imm; pop...; ret.
+            if fr.locals > 0 { self.grp1_ri(0, Sz::Q, RSPH, fr.locals as i32); }
+        } else if fr.locals > 0 || fr.realign > 0 {
             if fr.saved.is_empty() {
                 self.mov_rr(Sz::Q, RSPH, RBPH);
             } else {
@@ -2256,7 +2333,18 @@ impl Emitter<'_> {
                 }
             }
             MInst::TlsAddr { target, .. } => {
-                if !self.darwin {
+                if self.frame.win64 {
+                    // eax = module TLS slot, rcx = TEB.ThreadLocalStoragePointer.
+                    let at = self.code.len() + 2;
+                    self.code.extend_from_slice(&[0x8b, 0x05, 0, 0, 0, 0]);
+                    self.reloc(at, RelocKind::X86PcRel32, RelocTarget::LibCall(forge_codegen::LibCall::WinTlsIndex), 0);
+                    self.code.extend_from_slice(&[0x65, 0x48, 0x8b, 0x0c, 0x25, 0x58, 0, 0, 0]);
+                    self.code.extend_from_slice(&[0x48, 0x8b, 0x04, 0xc1]); // mov rax, [rcx+rax*8]
+                    self.code.extend_from_slice(&[0x48, 0x8d, 0x80]); // lea rax, [rax+disp32]
+                    let at = self.code.len();
+                    enc::imm32(self.code, 0);
+                    self.reloc(at, RelocKind::X86SecRel32, target, 0);
+                } else if !self.darwin {
                     // ELF general dynamic, in the fixed 16-byte form linkers
                     // relax to initial-exec or local-exec in executables:
                     //   data16 lea rdi, [rip + sym@TLSGD]
@@ -2291,7 +2379,7 @@ impl Emitter<'_> {
                 let at = self.code.len();
                 enc::imm32(self.code, 0);
                 self.reloc(at, RelocKind::X86CallPc32, target, 0);
-                self.last_call = (start, self.pos() - start);
+                self.finish_call(start);
             }
             // rbx is callee-saved and `cpuid` writes it: r8 keeps it.
             MInst::RawCall { kind: 0, .. } => {
@@ -2331,7 +2419,7 @@ impl Emitter<'_> {
                 let start = self.pos();
                 self.line_row(info);
                 enc::rr(self.code, 0, false, 0xFF, 2, r, 0);
-                self.last_call = (start, self.pos() - start);
+                self.finish_call(start);
             }
             MInst::Ret { .. } => {
                 // One copy of a long epilogue: the returns after the first
@@ -2640,6 +2728,7 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();
     let mut em = Emitter {
+        seh_record: &mut Vec::new(),
         insts: std::slice::from_ref(mi),
         infos: &infos,
         call_locs: &[],

@@ -1,4 +1,4 @@
-//! COFF objects for Windows on ARM (`aarch64-pc-windows-msvc`) on top of
+//! COFF objects for Windows ARM64 MSVC and x86-64 GNU on top of
 //! the `object` crate.
 //!
 //! * Functions and data objects are COMDAT sections (`.text$<name>`, ...),
@@ -156,6 +156,7 @@ pub(crate) fn write(
             let word = func_code[k].get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
             let typ = if amd64 {
                 match r.kind {
+                    RelocKind::X86SecRel32 => Some(pe::IMAGE_REL_AMD64_SECREL),
                     RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => Some(pe::IMAGE_REL_AMD64_REL32),
                     _ => None,
                 }
@@ -164,7 +165,7 @@ pub(crate) fn write(
             let symbol = syms.target(&mut obj, r.target);
             obj.add_relocation(
                 func_sec[k],
-                Relocation { offset: base + r.offset as u64, symbol, addend: if amd64 { r.addend - 4 } else { 0 }, flags: RelocationFlags::Coff { typ } },
+                Relocation { offset: base + r.offset as u64, symbol, addend: if amd64 && typ == pe::IMAGE_REL_AMD64_REL32 { r.addend - 4 } else { 0 }, flags: RelocationFlags::Coff { typ } },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
         }
@@ -192,10 +193,11 @@ pub(crate) fn write(
     }
 
     // Unwind tables, and the COMDAT groups of the functions.
-    let nb = |obj: &mut Object<'_>, sec: SectionId, offset: u64, symbol: SymbolId| {
+    let mut personality = None;
+    let nb = |obj: &mut Object<'_>, sec: SectionId, offset: u64, symbol: SymbolId, addend| {
         obj.add_relocation(
             sec,
-            Relocation { offset, symbol, addend: 0, flags: RelocationFlags::Coff { typ: pe::IMAGE_REL_ARM64_ADDR32NB } },
+            Relocation { offset, symbol, addend, flags: RelocationFlags::Coff { typ: if amd64 { pe::IMAGE_REL_AMD64_ADDR32NB } else { pe::IMAGE_REL_ARM64_ADDR32NB } } },
         )
         .map_err(|e| ObjectError(e.to_string()))
     };
@@ -205,6 +207,11 @@ pub(crate) fn write(
         let fsym = syms.funcs[id.index()].unwrap();
         let mut group = vec![func_sec[k]];
         let record = match cf.unwind {
+            UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => {
+                let mut record = record.clone();
+                if !cf.lsda.is_empty() { record[0] |= 3 << 3; } // EHANDLER | UHANDLER
+                Some(record)
+            }
             UnwindInfo::CompactUnwind(enc) if !amd64 && opts.unwind_info => {
                 xdata(enc, cf.code.len(), false, false, &[]).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
             }
@@ -242,9 +249,31 @@ pub(crate) fn write(
                     flags: SymbolFlags::None,
                 })
             };
-            let poff = obj.append_section_data(psec, &[0u8; 8], 4);
-            nb(&mut obj, psec, poff, fsym)?;
-            nb(&mut obj, psec, poff + 4, xsym)?;
+            if let UnwindInfo::WindowsX64 { code_len, .. } = cf.unwind {
+                if !cf.lsda.is_empty() {
+                    let handler = *personality.get_or_insert_with(|| {
+                        if let Some(id) = decls.personality.or_else(|| decls.func_by_name("rust_eh_personality")) {
+                            return syms.func(&mut obj, id);
+                        }
+                        obj.add_symbol(Symbol {
+                            name: b"rust_eh_personality".to_vec(), value: 0, size: 0, kind: SymbolKind::Text,
+                            scope: SymbolScope::Linkage, weak: false, section: SymbolSection::Undefined, flags: SymbolFlags::None,
+                        })
+                    });
+                    let at = obj.append_section_data(xsec, &[0; 4], 4);
+                    nb(&mut obj, xsec, at, handler, 0)?;
+                    // MinGW passes the bytes immediately following the handler RVA as LSDA.
+                    obj.append_section_data(xsec, &cf.lsda, 1);
+                }
+                let at = obj.append_section_data(psec, &[0; 12], 4);
+                nb(&mut obj, psec, at, fsym, 0)?;
+                nb(&mut obj, psec, at + 4, fsym, i64::from(code_len))?;
+                nb(&mut obj, psec, at + 8, xsym, 0)?;
+            } else {
+                let at = obj.append_section_data(psec, &[0; 8], 4);
+                nb(&mut obj, psec, at, fsym, 0)?;
+                nb(&mut obj, psec, at + 4, xsym, 0)?;
+            }
             if own {
                 group.push(xsec);
                 group.push(psec);

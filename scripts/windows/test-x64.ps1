@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
 $dll = (Resolve-Path $Backend).Path
-$dir = New-Item -ItemType Directory -Force "target\win64-parity-$PID"
+$dir = New-Item -ItemType Directory -Force "target\win64-parity-$([guid]::NewGuid())"
 foreach ($name in $Programs) {
     $source = "tests\rust\$name.rs"
     if (!(Test-Path $source)) { $source = "tests\rust_unwind\$name.rs" }
