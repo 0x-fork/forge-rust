@@ -608,6 +608,28 @@ fn tree_hash(dir: &Path) -> Option<String> {
     Some(h.hex())
 }
 
+/// A flat external archive directory can be keyed exactly. Other search
+/// paths can contain linker scripts, thin archives with external members,
+/// or an entire SDK. Let rustc resolve those on each build.
+fn external_archive_dir(dir: &Path) -> Option<String> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if !path.is_file() { return None; }
+        let bytes = fs::read(&path).ok()?;
+        if !bytes.starts_with(b"!<arch>\n") { return None; }
+        entries.push((entry.file_name(), sha256::hex_of(&bytes)));
+    }
+    entries.sort_unstable();
+    let mut h = Sha256::new();
+    for (name, digest) in entries {
+        h.field(name.as_encoded_bytes());
+        h.field(digest);
+    }
+    Some(h.hex())
+}
+
 fn build_script_directives(text: &str) -> String {
     let mut directives = String::new();
     let mut rerun = Vec::new();
@@ -711,10 +733,10 @@ pub fn level1_key(
     let mut h = Sha256::new();
     let mut complete = true;
     let mut uncacheable = None;
-    let mut hash_tree = |h: &mut Sha256, path: &Path| {
-        match tree_hash(path) {
+    let mut hash_inputs = |h: &mut Sha256, digest: Option<String>| {
+        match digest {
             Some(digest) => h.field(digest),
-            None => uncacheable = Some("unreadable or cyclic build input directory"),
+            None => uncacheable = Some("untracked build input directory"),
         }
     };
     // FORGE_KEY_TRACE=<dir> writes what went into each key, to find out why
@@ -761,11 +783,13 @@ pub fn level1_key(
     for (kind, path) in &inv.search_dirs {
         h.field(kind);
         h.field(paths.norm(path));
-        // Libraries a build script produced are inputs; system directories
-        // are identified by their path, as cargo does.
-        if path.starts_with(&paths.target_dir) {
-            hash_tree(&mut h, Path::new(path));
-        }
+        let dir = Path::new(cwd).join(path);
+        let digest = if dir.starts_with(&paths.target_dir) {
+            tree_hash(&dir)
+        } else {
+            external_archive_dir(&dir)
+        };
+        hash_inputs(&mut h, digest);
     }
     h.field("env");
     for (k, v) in env {
@@ -775,7 +799,7 @@ pub fn level1_key(
             // (`cargo:rustc-env=...` reaches rustc as an environment
             // variable that only this output identifies). If rustc consumes
             // a transcript as a source file, dep-info tracks its raw bytes.
-            hash_tree(&mut h, Path::new(v));
+            hash_inputs(&mut h, tree_hash(Path::new(v)));
             let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
             for output in ["run/stdout", "output"] {
                 let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
@@ -2563,6 +2587,25 @@ mod tests {
         fs::write(out.parent().unwrap().join("run/stdout"), "cargo:rustc-env=SECRET=1\n").unwrap();
         differs("what the build script told cargo", f.key_of(&base));
         let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn external_native_archives_invalidate_replays() {
+        let f = Fixture::new("external-native");
+        let dir = f.dir.join("native");
+        fs::create_dir(&dir).unwrap();
+        let archive = dir.join("libchoice.a");
+        let cmd = format!("{} -L native={}", f.cmdline(), dir.display());
+        let inv = Invocation::parse(&args(&cmd)).unwrap();
+        let key = || level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
+        fs::write(&archive, b"!<arch>\nfirst").unwrap();
+        let (first, _, reason) = key();
+        assert!(reason.is_none());
+        fs::write(&archive, b"!<arch>\nother").unwrap();
+        assert_ne!(key().0, first);
+        fs::write(&archive, b"!<thin>\n").unwrap();
+        assert!(key().2.is_some());
+        fs::remove_dir_all(f.dir).unwrap();
     }
 
     #[test]
