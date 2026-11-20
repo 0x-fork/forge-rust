@@ -201,6 +201,10 @@ fn deferred_identity(path: &Path) -> Option<String> {
     use std::io::{BufRead, Read};
     let mut line = String::new();
     std::io::BufReader::new(std::fs::File::open(path).ok()?).take(1024).read_line(&mut line).ok()?;
+    deferred_id_in_header(&line)
+}
+
+fn deferred_id_in_header(line: &str) -> Option<String> {
     let fields = line.strip_prefix(MAGIC)?.split_whitespace();
     if fields.clone().nth(3) != Some("1") {
         return None;
@@ -493,8 +497,28 @@ fn name_count(private: usize, asm: usize, remaining_bytes: usize) -> Option<usiz
 }
 
 fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
-    let bytes = std::fs::read(path).and_then(forge_ir::sidecar::decode).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let (text, _) = read_text(path, false)?;
+    scan_text(path, text, eager)
+}
+
+/// The key describes exactly the bytes passed to the scanner, including
+/// when another compiler replaces the path while we are reading it.
+fn read_text(path: &Path, keyed: bool) -> Result<(String, Option<String>), String> {
+    let err = |e| format!("cannot read {}: {e}", path.display());
+    let bytes = std::fs::read(path).map_err(err)?;
+    let key = keyed.then(|| {
+        let header = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+        if let Some(id) = std::str::from_utf8(header).ok().and_then(deferred_id_in_header).filter(|id| !id.is_empty()) {
+            return format!("deferred-{id}");
+        }
+        file_key(&bytes)
+    });
+    let bytes = forge_ir::sidecar::decode(bytes).map_err(err)?;
     let text = String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok((text, key))
+}
+
+fn scan_text(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
     let counts = header.strip_prefix(MAGIC).ok_or_else(bad)?;
@@ -656,11 +680,7 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + Sync) ->
     out.into_iter().map(|m| m.into_inner().ok().flatten()).collect()
 }
 
-fn scan_all(paths: &[PathBuf], eager: bool) -> Result<Scans, String> {
-    let files: Vec<Scan> = par_map(paths.iter().collect(), |_, p| scan(p, eager))
-        .into_iter()
-        .map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
-        .collect::<Result<_, _>>()?;
+fn make_scans(files: Vec<Scan>) -> Scans {
     let mut by_name: rustc_hash::FxHashMap<u64, u32> = Default::default();
     let mut nodes: Vec<Vec<u32>> = Vec::with_capacity(files.len());
     let mut n = 0u32;
@@ -693,7 +713,7 @@ fn scan_all(paths: &[PathBuf], eager: bool) -> Result<Scans, String> {
             defs[nodes[fi][*sym as usize] as usize].push((fi as u32, k as u32, false));
         }
     }
-    Ok(Scans { files, nodes, by_name, defs, roots })
+    Scans { files, nodes, by_name, defs, roots }
 }
 
 impl Scans {
@@ -794,18 +814,25 @@ enum Deps {
 const EAGER_MAX: u64 = 64 << 20;
 
 /// Reads the modules at `paths` for [`prefetch`].
-fn fetch(paths: &[PathBuf]) -> Result<Deps, String> {
-    // Decide before scanning: the eager parser never queries the graph.
-    // If a length is unavailable, use the ordinary reachability path.
-    let mut size = 0;
-    let eager = !crate::env_flag("FORGE_LTO_PRUNE") && paths.iter().all(|p| {
-        p.metadata().is_ok_and(|m| {
-            size = u64::saturating_add(size, m.len());
-            size <= EAGER_MAX
-        })
-    });
-    let scans = scan_all(paths, eager)?;
-    if eager { Ok(Deps::Parsed(scans.parse(None)?)) } else { Ok(Deps::Scanned(scans)) }
+fn fetch(paths: &[PathBuf], keyed: bool, eager_max: u64) -> Result<(Option<String>, Deps), String> {
+    let read = par_map(paths.iter().collect(), |_, path| read_text(path, keyed));
+    let mut inputs = Vec::with_capacity(paths.len());
+    let mut size = 0u64;
+    let mut keys = Key::new();
+    keys.field(MAGIC.as_bytes());
+    for (path, input) in paths.iter().zip(read) {
+        let (text, key) = input.ok_or("reading a Forge LTO module panicked")??;
+        size = size.saturating_add(text.len() as u64);
+        if let Some(key) = key { keys.field(key.as_bytes()); }
+        inputs.push((path, text));
+    }
+    let eager = !crate::env_flag("FORGE_LTO_PRUNE") && size <= eager_max;
+    let files = par_map(inputs, |_, (p, text)| scan_text(p, text, eager))
+        .into_iter().map(|r| r.unwrap_or_else(|| Err("scanning a Forge LTO module panicked".into())))
+        .collect::<Result<_, _>>()?;
+    let scans = make_scans(files);
+    let deps = if eager { Deps::Parsed(scans.parse(None)?) } else { Deps::Scanned(scans) };
+    Ok((keyed.then(|| keys.hex()), deps))
 }
 
 /// What the prefetch thread found.
@@ -851,18 +878,16 @@ pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
     let _ = HINT.set(hint.clone());
     let owned = paths.to_vec();
     let handle = std::thread::spawn(move || {
-        let Some(root) = cache_root() else { return Fetched { deps_key: None, loaded: Some(fetch(&owned)) } };
-        match std::fs::read_to_string(hint_path(&root, &hint)) {
-            Ok(expected) => {
-                let deps_key = deps_key_of(&owned);
-                let known = deps_key.as_deref() == Some(expected.trim());
-                Fetched { deps_key, loaded: if known { None } else { Some(fetch(&owned)) } }
-            }
-            Err(_) => std::thread::scope(|s| {
-                let key = s.spawn(|| deps_key_of(&owned));
-                let loaded = Some(fetch(&owned));
-                Fetched { deps_key: key.join().ok().flatten(), loaded }
-            }),
+        let root = cache_root();
+        if let Some(expected) = root.as_ref().and_then(|r| std::fs::read_to_string(hint_path(r, &hint)).ok())
+            && let Some(key) = deps_key_of(&owned)
+            && key == expected.trim()
+        {
+            return Fetched { deps_key: Some(key), loaded: None };
+        }
+        match fetch(&owned, root.is_some(), EAGER_MAX) {
+            Ok((deps_key, deps)) => Fetched { deps_key, loaded: Some(Ok(deps)) },
+            Err(e) => Fetched { deps_key: None, loaded: Some(Err(e)) },
         }
     });
     *PREFETCH.lock().unwrap() = Some((paths.to_vec(), Fetch::Running(handle)));
@@ -871,18 +896,21 @@ pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
 /// The modules at `paths` (scanned ahead when they are the same files),
 /// with the bodies a program can reach whose own module declares the
 /// names `own`.
-pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str>) -> Result<Vec<Loaded>, String> {
+pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str>) -> Result<(Vec<Loaded>, Option<String>), String> {
     let pending = PREFETCH.lock().unwrap().take();
-    if let Some((p, f)) = pending
-        && p == paths {
-            match f.wait().loaded {
-                Some(Ok(Deps::Parsed(loaded))) => return Ok(loaded),
-                Some(Ok(Deps::Scanned(scans))) => return scans.load(own),
-                Some(Err(e)) => return Err(e),
-                None => {}
-            }
-        }
-    scan_all(paths, false)?.load(own)
+    let prepared = pending.filter(|(p, _)| p == paths).and_then(|(_, f)| {
+        let f = f.wait();
+        f.loaded.map(|r| r.map(|deps| (f.deps_key, deps)))
+    });
+    let (key, deps) = match prepared {
+        Some(r) => r?,
+        None => fetch(paths, cache_root().is_some(), 0)?,
+    };
+    let loaded = match deps {
+        Deps::Parsed(loaded) => loaded,
+        Deps::Scanned(scans) => scans.load(own)?,
+    };
+    Ok((loaded, key))
 }
 
 // ---- the cache of the whole-program step ----
@@ -946,6 +974,12 @@ impl Key {
 
 /// The key of the modules at `paths`: their contents, in this order (the
 /// order they are linked in). `None` if one cannot be read.
+fn file_key(bytes: &[u8]) -> String {
+    let mut k = Key::new();
+    k.field(bytes);
+    k.hex()
+}
+
 fn deps_key_of(paths: &[PathBuf]) -> Option<String> {
     let hashes: Vec<Option<String>> = par_map(paths.iter().collect(), |_, p| {
         // The stub names this identity. A cache miss validates the body
@@ -954,9 +988,7 @@ fn deps_key_of(paths: &[PathBuf]) -> Option<String> {
         if let Some(id) = deferred_identity(p).filter(|id| !id.is_empty()) {
             return Some(format!("deferred-{id}"));
         }
-        let mut k = Key::new();
-        k.field(&std::fs::read(p).ok()?);
-        Some(k.hex())
+        Some(file_key(&std::fs::read(p).ok()?))
     })
     .into_iter()
     .map(|h| h.flatten())
@@ -1193,4 +1225,35 @@ fn sidecar_name_counts_fit_the_remaining_file() {
     assert_eq!(name_count(usize::MAX, 1, 100), None);
     assert_eq!(name_count(2, 2, 3), None);
     assert_eq!(name_count(2, 2, 4), Some(4));
+}
+
+#[test]
+fn prefetch_uses_decoded_size_and_keys_the_parsed_generation() {
+    let dir = std::env::temp_dir().join(format!("forge-prefetch-generation-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("liba.forge-lto");
+    let programs = |value| format!("func @answer() -> i64 export {{\nblock0:\n  v0 = iconst.i64 {value}\n  return v0\n}}\n");
+    let publish = |value| {
+        let mut bytes = format!("{MAGIC} 0 0 3\n").into_bytes();
+        let text = format!("{}{}", "\n".repeat(64 << 10), programs(value));
+        forge_ir::sidecar::write_body(&mut bytes, &text).unwrap();
+        assert!(bytes.len() < 4096);
+        std::fs::write(&path, bytes).unwrap();
+    };
+    publish(1);
+    let paths = std::slice::from_ref(&path);
+    let old_key = deps_key_of(paths);
+    let (key, old) = fetch(paths, true, 4096).unwrap();
+    publish(2);
+    let new_key = deps_key_of(paths);
+    assert_ne!(old_key, new_key);
+    assert_eq!(key, old_key);
+    let Deps::Scanned(scans) = old else { panic!("eager budget must count uncompressed bytes") };
+    let modules = scans.load(&mut std::iter::empty()).unwrap();
+    assert!(modules[0].module.to_string().contains("iconst.i64 1"));
+    // An object predicted by the old hint was evicted. The fallback read
+    // must carry its own key so the publisher can reject the stale one.
+    let (key, _) = fetch(paths, true, EAGER_MAX).unwrap();
+    assert_eq!(key, new_key);
+    std::fs::remove_dir_all(dir).unwrap();
 }
