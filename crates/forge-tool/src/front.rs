@@ -730,19 +730,29 @@ fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
     h.hex()
 }
 
-/// A default build in a package directory needs no Cargo query if it has
-/// no library target. Leave all package and target selection to Cargo.
-fn default_build_is_bin_only(args: &[String], dir: &Path) -> bool {
+/// Explicit binary roots, or a default build of a package without a library,
+/// cannot publish an rlib. Ask Cargo for other target selections.
+fn build_is_bin_only(args: &[String], dir: &Path) -> bool {
     let mut args = args.iter().map(String::as_str);
+    let mut bins = false;
+    let mut package_selection = false;
     while let Some(arg) = args.next() {
         match arg {
             "build" | "b" | "--release" | "--locked" | "--offline" | "--frozen" | "--quiet" | "-q" => {}
             "--target" if args.next().is_some() => {}
             _ if arg.starts_with("--target=") => {}
+            "--bins" => bins = true,
+            "--bin" if args.next().is_some() => bins = true,
+            _ if arg.starts_with("--bin=") => bins = true,
+            "-p" | "--package" if args.next().is_some() => package_selection = true,
+            _ if arg.starts_with("--package=") => package_selection = true,
             _ => return false,
         }
     }
-    if dir.join("src/lib.rs").exists() {
+    if bins {
+        return true;
+    }
+    if package_selection || dir.join("src/lib.rs").exists() {
         return false;
     }
     let Some(doc) = fs::read_to_string(dir.join("Cargo.toml")).ok().and_then(|s| toml_edit::Document::parse(s).ok()) else {
@@ -762,7 +772,7 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path) -> bool
         Some("b" | "build") => {}
         _ => return false,
     }
-    if default_build_is_bin_only(&parsed.cargo, dir) {
+    if build_is_bin_only(&parsed.cargo, dir) {
         return false;
     }
     let graph = Command::new(&toolchain.cargo).env("RUSTC", &toolchain.rustc).args(&parsed.cargo).args(["-Zunstable-options", "--unit-graph"]).output();
@@ -1342,6 +1352,17 @@ pub fn setup_cmd(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_bin_roots_skip_the_graph_only_for_exclusively_binary_builds() {
+        let dir = Path::new("crates/forge-ir");
+        let bins = |cmd: &str| build_is_bin_only(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>(), dir);
+        assert!(bins("build -p example --bin test --target=x86_64-unknown-linux-gnu"));
+        assert!(bins("b --bins --bin=other"));
+        assert!(!bins("build --bin test --lib"));
+        assert!(!bins("build --all-targets --bins"));
+        assert!(!bins("build --package=example"));
+    }
 
     #[test]
     fn gc_limits_reject_invalid_numbers() {
