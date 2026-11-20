@@ -40,13 +40,7 @@ impl<'a> Lower<'a> {
             InstData::Load { ty, flags, addr, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
-                if flags.contains(MemFlags::VOLATILE) {
-                    self.emit(MInst::CompilerBarrier);
-                }
-                self.emit(MInst::Load { op: load_op(ty), rd, mem });
-                if flags.contains(MemFlags::VOLATILE) {
-                    self.emit(MInst::CompilerBarrier);
-                }
+                self.emit_access(MInst::Load { op: load_op(ty), rd, mem }, flags.contains(MemFlags::VOLATILE));
             }
             InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
@@ -57,13 +51,7 @@ impl<'a> Lower<'a> {
                     self.reg(value)
                 };
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
-                if flags.contains(MemFlags::VOLATILE) {
-                    self.emit(MInst::CompilerBarrier);
-                }
-                self.emit(MInst::Store { op: store_op(ty), rt, mem });
-                if flags.contains(MemFlags::VOLATILE) {
-                    self.emit(MInst::CompilerBarrier);
-                }
+                self.emit_access(MInst::Store { op: store_op(ty), rt, mem }, flags.contains(MemFlags::VOLATILE));
             }
             InstData::VariadicStart => {
                 if self.platform == Platform::Linux {
@@ -167,7 +155,7 @@ impl<'a> Lower<'a> {
                 }
                 if order == AtomicOrdering::Relaxed {
                     let mem = self.amode(addr, 0, ty.bytes(), inst);
-                    self.emit(MInst::Load { op: load_op(ty), rd, mem });
+                    self.emit_access(MInst::Load { op: load_op(ty), rd, mem }, true);
                 } else {
                     let rn = self.reg(addr);
                     self.emit(MInst::LoadAcquire { size: ty.bytes().trailing_zeros() as u8, rt: rd, rn });
@@ -186,7 +174,7 @@ impl<'a> Lower<'a> {
                 };
                 if order == AtomicOrdering::Relaxed {
                     let mem = self.amode(addr, 0, ty.bytes(), inst);
-                    self.emit(MInst::Store { op: store_op(ty), rt, mem });
+                    self.emit_access(MInst::Store { op: store_op(ty), rt, mem }, true);
                 } else {
                     let rn = self.reg(addr);
                     self.emit(MInst::StoreRelease { size: ty.bytes().trailing_zeros() as u8, rt, rn });
@@ -379,6 +367,14 @@ impl<'a> Lower<'a> {
         self.consume(args[1]);
         let r = self.reg(args[0]);
         Some((r, k as u8))
+    }
+
+    // Keep volatile and atomic accesses at their original width. In particular,
+    // adjacent relaxed atomic word stores must not turn into a vector zero-fill.
+    fn emit_access(&mut self, inst: MInst, separate: bool) {
+        if separate { self.emit(MInst::CompilerBarrier); }
+        self.emit(inst);
+        if separate { self.emit(MInst::CompilerBarrier); }
     }
 
     /// Address mode for an access of `size` bytes at `addr + offset`.

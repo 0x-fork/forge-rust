@@ -72,3 +72,24 @@ fn windows_is_opt_in() {
     let err = compile("aarch64-pc-windows-msvc").unwrap_err().to_string();
     assert!(err.contains("experimental") && err.contains("FORGE_EXPERIMENTAL_WINDOWS"), "{err}");
 }
+
+#[test]
+fn aarch64_relaxed_atomic_stores_keep_their_access_width() {
+    use std::fmt::Write;
+    let mut source = String::from("func @clear(i64) export {\nblock0(p: i64):\n  zero = iconst.i64 0\n");
+    for i in 0..8 {
+        writeln!(source, "  k{i} = iconst.i64 {}\n  p{i} = iadd p, k{i}\n  atomic_store relaxed zero, p{i}", i * 8).unwrap();
+    }
+    source.push_str("  return\n}\n");
+    let m = forge::ir::parse::parse_module(&source).unwrap();
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        let isa = forge::lookup_isa(triple).unwrap();
+        let (funcs, _) = forge::compile_functions(&*isa, &m, 1).unwrap();
+        // Eight 64-bit STR XZR instructions. A vector store to two atomic
+        // locations does not guarantee a single-copy update to each word.
+        let stores = funcs[0].1.code.chunks_exact(4).filter(|w| {
+            u32::from_le_bytes((*w).try_into().unwrap()) & 0xffc0_001f == 0xf900_001f
+        }).count();
+        assert_eq!(stores, 8, "{triple}");
+    }
+}
