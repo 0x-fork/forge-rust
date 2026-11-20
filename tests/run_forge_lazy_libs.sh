@@ -229,6 +229,20 @@ log=$(FORGE_LTO_ONLY=nothing $FORGE build --release --target $TRIPLE -p app 2>&1
 check "... its libraries are still stubs" "base mid" "$(stubs $D)"
 check "... and runs" "$WANT" "$($D/app)"
 
+# A crash can also leave a complete module for an older generation.
+module=$(find "$D" -name 'libbase-*.forge-lto' -not -path '*/.forge-ids/*' | head -1)
+cp "$module" "$T/old-module"
+sed -i '' 's/AtomicU32::new(40)/AtomicU32::new(50)/' "$W/base/src/lib.rs"
+log=$(FORGE_LTO_ONLY=nothing $FORGE build --release --target $TRIPLE -p app 2>&1); check "compile a new generation of the library" 0 $?
+cp "$T/old-module" "$module"
+printf '\n// relink with an obsolete module\n' >> "$W/app/src/main.rs"
+log=$(FORGE_LTO_ONLY=nothing $FORGE build --release --target $TRIPLE -p app 2>&1); st=$?
+check "recover mismatched rlib and module" 0 $st
+[ $st = 0 ] || echo "$log" | tail -15
+check "the link uses the current library body" "two/9/7 51 #7 42" "$($D/app)"
+sed -i '' 's/AtomicU32::new(50)/AtomicU32::new(40)/' "$W/base/src/lib.rs"
+log=$(FORGE_LTO_ONLY=nothing $FORGE build --release --target $TRIPLE -p app 2>&1); check "restore original inputs" 0 $?
+
 # Force a new link after losing a module (the interrupted target is reused).
 module=$(find "$D" -name 'libbase-*.forge-lto' -not -path '*/.forge-ids/*' | head -1)
 rm "$module"
@@ -292,6 +306,13 @@ check "a build script runs with its optimized build dependency" 0 $st
 [ $st = 0 ] || echo "$log" | tail -15
 sed -i '' '/build-override/,$d' $W/Cargo.toml
 rm -rf $FORGE_HOME/store/v1/eager
+
+# Keep requested intermediate objects usable outside of Forge.
+log=$(RUSTFLAGS=-Csave-temps $FORGE build --release --target $TRIPLE -p app 2>&1); check "save native intermediates" 0 $?
+check "... no stub in the saved build" "" "$(stubs $D)"
+log=$($FORGE build --release --target $TRIPLE -p app 2>&1); check "prime stubs before plain cargo" 0 $?
+log=$($CARGO build --release --target $TRIPLE -p app 2>&1); check "plain cargo reuses the same target directory" 0 $?
+check "... plain cargo's executable runs" "$WANT" "$($D/app)"
 
 # --- no stub without forge's wrapper, or outside the automatic mode
 rm -rf $W/target

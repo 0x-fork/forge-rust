@@ -198,17 +198,50 @@ pub fn compile_module_hooked(
 /// that only defines the data symbol `marker`. [`compile_module`] on the
 /// module the hook saw gives the object this would otherwise have made.
 pub fn compile_module_deferred(
-    mut module: ir::Module,
+    module: ir::Module,
     opts: &CompileOptions,
     after_inline: &mut dyn FnMut(&ir::Module),
     marker: &str,
+) -> Result<Vec<u8>, Error> {
+    compile_module_deferred_with_marker(module, opts, &mut |m| {
+        after_inline(m);
+        Ok(marker.to_owned())
+    })
+}
+
+/// Emit the stub after the sidecar writer supplies its content-dependent
+/// symbol. The archive and the sidecar can then be checked as a pair.
+pub fn compile_module_deferred_with_marker(
+    mut module: ir::Module,
+    opts: &CompileOptions,
+    after_inline: &mut dyn FnMut(&ir::Module) -> Result<String, String>,
 ) -> Result<Vec<u8>, Error> {
     let isa = lookup_isa(&opts.triple)?;
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
-    forge_opt::optimize_module_early(&mut module, opts.opt_level, after_inline);
-    stub_object(&*isa, marker)
+    let mut marker = Err("deferred module was not written".to_owned());
+    forge_opt::optimize_module_early(&mut module, opts.opt_level, &mut |m| marker = after_inline(m));
+    stub_object(&*isa, &marker.map_err(Error)?)
+}
+
+pub const DEFERRED_SYMBOL_PREFIX: &str = "__forge_deferred_native_code_";
+
+/// Read the Darwin archive index, including when its sidecar is missing.
+/// Reading individual archive ranges avoids loading object code or metadata.
+pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Option<String> {
+    use object::read::{ReadCache, archive::ArchiveFile};
+    let file = ReadCache::new(std::fs::File::open(rlib).ok()?);
+    let archive = ArchiveFile::parse(&file).ok()?;
+    archive.symbols().ok()??.flatten().find_map(|symbol| {
+        let name = std::str::from_utf8(symbol.name().strip_prefix(b"_")?).ok()?;
+        if !name.starts_with(DEFERRED_SYMBOL_PREFIX) { return None; }
+        let matches_crate = crate_marker.is_none_or(|marker| {
+            name == marker || name.strip_prefix(marker).and_then(|s| s.strip_prefix('_'))
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        matches_crate.then(|| name.to_owned())
+    })
 }
 
 /// The object [`compile_module_deferred`] returns.

@@ -743,37 +743,33 @@ fn emit_module(
     let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
     // A library's module for the whole-program mode: what the optimizer
     // made of it before the late pipeline.
-    let mut written: Option<Result<(), String>> = None;
-    // Only the module of the whole crate can stand for its native code.
     let stub = crate::lto::stub().filter(|_| module.whole_crate && !module.dump_ir && module.assembly_linker.is_none());
-    let deferred = stub.is_some();
-    let mut write_lto = |m: &crate::backend::ir::Module| {
-        if let crate::lto::Role::Write(path) = &module.lto {
-            let t = Instant::now();
-            written = Some(crate::lto::write_as(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level), deferred.then_some(module.opts.triple.as_str())));
-            if crate::env_flag("FORGE_TIME") {
-                eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
-            }
+    let write_lto = |m: &crate::backend::ir::Module| {
+        let crate::lto::Role::Write(path) = &module.lto else { return Err("missing library module path".into()) };
+        let t = Instant::now();
+        let target = stub.as_ref().map(|_| module.opts.triple.as_str());
+        let id = crate::lto::write_as(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level), target)?;
+        if crate::env_flag("FORGE_TIME") {
+            eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
         }
+        Ok::<_, String>(id)
     };
     let hooked = module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module);
-    // A library whose native code is left to the links that ask for it
-    // (see `crate::lto`, "libraries without native code"): the module is
-    // written, the object is a stub.
     let bytes = if let (true, Some(marker)) = (hooked, stub.as_deref()) {
+        let mut write_stub = |m: &crate::backend::ir::Module| write_lto(m).map(|id| format!("{marker}_{id}"));
         prof.generic_activity_with_arg("forge compile module", &*name)
-            .run(|| crate::backend::compile_module_deferred(module.module, &module.opts, &mut write_lto, marker))
+            .run(|| crate::backend::compile_module_deferred_with_marker(module.module, &module.opts, &mut write_stub))
             .map_err(|e| format!("forge failed to compile {name}: {e}"))?
     } else {
-        let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut write_lto) } else { None };
-        prof.generic_activity_with_arg("forge compile module", &*name)
+        let mut written = Ok(());
+        let mut hook = |m: &crate::backend::ir::Module| written = write_lto(m).map(drop);
+        let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut hook) } else { None };
+        let (bytes, _) = prof.generic_activity_with_arg("forge compile module", &*name)
             .run(|| crate::backend::compile_module_hooked(module.module, &module.opts, hook))
-            .map_err(|e| format!("forge failed to compile {name}: {e}"))?
-            .0
+            .map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+        written?;
+        bytes
     };
-    if let Some(w) = written {
-        w?;
-    }
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
     // Only a whole program: without one (`whole_program` gave up on a

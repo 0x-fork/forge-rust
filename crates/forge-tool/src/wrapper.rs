@@ -138,17 +138,6 @@ pub struct Extern {
     pub path: Option<String>,
 }
 
-/// Whether the module at `path` (a `.forge-lto` file) says that its rlib
-/// has no native code.
-fn module_says_deferred(path: &Path) -> bool {
-    let Ok(f) = fs::File::open(path) else { return false };
-    let mut line = String::new();
-    if BufReader::new(f).take(256).read_line(&mut line).is_err() {
-        return false;
-    }
-    line.strip_prefix("forge-lto ").is_some_and(|c| c.split_whitespace().nth(4) == Some("1"))
-}
-
 /// One rustc compilation, as cargo asked for it.
 #[derive(Debug, Clone)]
 pub struct Invocation {
@@ -343,9 +332,8 @@ impl Invocation {
             && self.out_dir.parent().and_then(Path::parent).and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "build")
     }
 
-    /// Does this unit link a library without native code? Read from the
-    /// modules next to the rlibs it can reach (a header with a fourth
-    /// number, 1: the plugin's `lto::write_as`). Meaningful with
+    /// Does this unit link a library without native code? Check the archive
+    /// itself so a missing sidecar also leads to a native rebuild. Used with
     /// [`Invocation::per_unit_dirs`].
     pub fn links_deferred(&self) -> bool {
         let dirs = self.dep_dirs.iter().map(PathBuf::from).chain(self.externs.iter().filter_map(|e| Some(Path::new(e.path.as_deref()?).parent()?.to_path_buf())));
@@ -353,7 +341,7 @@ impl Invocation {
         for dir in dirs.filter(|d| seen.insert(d.clone())) {
             let Ok(rd) = fs::read_dir(&dir) else { continue };
             for e in rd.flatten() {
-                if e.path().extension().is_some_and(|x| x == "forge-lto") && module_says_deferred(&e.path()) {
+                if e.path().extension().is_some_and(|x| x == "rlib") && forge::deferred_symbol(&e.path(), None).is_some() {
                     return true;
                 }
             }
@@ -1772,6 +1760,15 @@ fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String]) -> i
         return 101;
     }
     let marker = marker.filter(|_| uses_forge);
+    // Rustc does not manage Forge sidecars. In particular an LLVM compile
+    // or a store hit with no sidecar must retire the previous producer's IR.
+    if inv.crate_types.iter().any(|t| matches!(t.as_str(), "lib" | "rlib")) && inv.emit.iter().any(|e| e == "link") {
+        let path = inv.out_dir.join(format!("lib{}.forge-lto", inv.output_stem()));
+        if let Err(e) = fs::remove_file(&path) && e.kind() != io::ErrorKind::NotFound {
+            eprintln!("forge: cannot remove {}: {e}", path.display());
+            return 1;
+        }
+    }
     let code = run_unit(&ctx, &inv, rustc, rargs, marker.as_deref());
     if code == 0 {
         host_unit_done(&ctx, &inv, marker.as_deref());
@@ -2071,12 +2068,15 @@ mod tests {
         let lib = per_unit("a", "--crate-type lib");
         assert!(lib.per_unit_dirs() && !shared.per_unit_dirs());
         assert!(lib.deferred_side_with(Some("auto"), None) && !lib.deferred_side_with(Some("auto"), Some("0")));
-        // `a` has its code, `b` does not; `c` has no module.
-        fs::write(unit("a").join("liba-abc.forge-lto"), "forge-lto 2 0 0 3\n").unwrap();
-        fs::write(unit("b").join("libb-abc.forge-lto"), "forge-lto 2 0 0 3 1\n").unwrap();
+        // An actual stub with a missing sidecar must still cause a retry.
+        // One symbol in an ar (GNU) symbol index.
+        let mut table = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        table.extend_from_slice(b"___forge_deferred_native_code_b_1f\0");
+        let mut archive = format!("!<arch>\n{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", "/", 0, 0, 0, 644, table.len()).into_bytes();
+        archive.extend_from_slice(&table);
+        archive.push(b'\n');
+        fs::write(unit("b").join("libb-abc.rlib"), archive).unwrap();
         fs::write(unit("c").join("libc-abc.rlib"), "!<arch>\n").unwrap();
-        assert!(!module_says_deferred(&unit("a").join("liba-abc.forge-lto")));
-        assert!(module_says_deferred(&unit("b").join("libb-abc.forge-lto")));
         let ext = |name: &str| format!("--extern {name}={}/lib{name}-abc.rlib", unit(name).display());
         let dep = |name: &str| format!("-L dependency={}", unit(name).display());
         let mac = |rest: &str| per_unit("mac", &format!("--crate-type proc-macro {rest}"));

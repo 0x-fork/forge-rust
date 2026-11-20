@@ -1004,9 +1004,9 @@ a `dylib`, an executable that could not link the modules. The plugin
 compiles the module into the object the library would have made, keeps
 it next to the module (`lib<name>.forge-native-*.o`) for the next link,
 and links it as one of the crate's own objects. The cache key includes
-the module contents and compiler configuration. If an interrupted target
-directory contains a stub whose module is missing, Forge retries the
-build with native libraries.
+the module contents and compiler configuration. The archive symbol and the
+module header share a content identifier. An interrupted build that leaves
+a missing or mismatched module triggers a retry with native libraries.
 
 A library keeps its native code in the following cases.
 
@@ -1017,7 +1017,7 @@ A library keeps its native code in the following cases.
 * the same compilation makes another form of it (`["cdylib", "rlib"]`,
   `["staticlib", "rlib"]`), it is a proc-macro, a test, part of the
   standard library (`-Zbuild-std`), or its object is asked for
-  (`--emit=obj`);
+  (`--emit=obj` or `-Csave-temps`);
 * the build is not `forge`'s automatic mode: plain `cargo` with the
   plugin, `FORGE_LTO=1`, `FORGE_LTO=0`, debug and incremental builds
   (the wrapper grants the mode per unit, the plugin never takes it by

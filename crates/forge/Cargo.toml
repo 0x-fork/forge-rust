@@ -13,6 +13,8 @@ forge-aarch64.workspace = true
 forge-x86_64.workspace = true
 forge-object.workspace = true
 
+object = { workspace = true, features = ["read_core", "archive"] }
+
 [dev-dependencies]
 object = { workspace = true, features = ["read"] }
 forge-interp = { path = "../forge-interp" }
