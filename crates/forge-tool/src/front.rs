@@ -730,35 +730,48 @@ fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
     h.hex()
 }
 
-/// Explicit binary roots, or a default build of a package without a library,
-/// cannot publish an rlib. Ask Cargo for other target selections.
-fn build_is_bin_only(args: &[String], dir: &Path) -> bool {
+/// Decide simple root selections from the local manifest. A unit-graph
+/// query would resolve the registry and download packages before the actual
+/// build, even when its only question is whether src/lib.rs is a root.
+fn local_rlib_selection(args: &[String], dir: &Path) -> Option<bool> {
     let mut args = args.iter().map(String::as_str);
     let mut bins = false;
+    let mut lib = false;
     let mut package_selection = false;
     while let Some(arg) = args.next() {
-        match arg {
-            "build" | "b" | "--release" | "--locked" | "--offline" | "--frozen" | "--quiet" | "-q" => {}
-            "--target" if args.next().is_some() => {}
-            _ if arg.starts_with("--target=") => {}
-            "--bins" => bins = true,
-            "--bin" if args.next().is_some() => bins = true,
-            _ if arg.starts_with("--bin=") => bins = true,
-            "-p" | "--package" if args.next().is_some() => package_selection = true,
-            _ if arg.starts_with("--package=") => package_selection = true,
-            _ => return false,
+        let (flag, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        let mut value = || inline.or_else(|| args.next());
+        match flag {
+            "build" | "b" | "--release" | "-r" | "--locked" | "--offline" | "--frozen" | "--quiet" | "-q"
+            | "--all-features" | "--no-default-features" | "--verbose" | "-v" | "-vv" if inline.is_none() => {}
+            "--target" | "--target-dir" | "--jobs" | "-j" | "--features" | "-F" | "--profile" | "--message-format" | "--color"
+                if value().is_some() => {}
+            "--manifest-path" if Path::new(value()?).file_name()? == "Cargo.toml" => {}
+            "--bins" if inline.is_none() => bins = true,
+            "--bin" if value().is_some() => bins = true,
+            "--lib" if inline.is_none() => lib = true,
+            "-p" | "--package" if value().is_some() => package_selection = true,
+            _ if arg.starts_with("-j") && arg.len() > 2 && arg[2..].bytes().all(|c| c.is_ascii_digit()) => {}
+            _ => return None,
         }
     }
-    if bins {
-        return true;
+    if bins && !lib {
+        return Some(false);
     }
-    if package_selection || dir.join("src/lib.rs").exists() {
-        return false;
+    if package_selection {
+        return None;
     }
-    let Some(doc) = fs::read_to_string(dir.join("Cargo.toml")).ok().and_then(|s| toml_edit::Document::parse(s).ok()) else {
-        return false;
-    };
-    doc.contains_key("package") && !doc.contains_key("lib") && doc.get("workspace").is_none_or(|w| w.get("default-members").is_none())
+    let doc = toml_edit::Document::parse(fs::read_to_string(dir.join("Cargo.toml")).ok()?).ok()?;
+    let package = doc.get("package")?.as_table()?;
+    if doc.get("workspace").is_some_and(|w| w.get("default-members").is_some()) {
+        return None;
+    }
+    // An explicit [lib] can be a proc macro or publish several crate types.
+    if doc.contains_key("lib") {
+        return None;
+    }
+    let implicit = package.get("autolib").and_then(|v| v.as_bool()) != Some(false) && dir.join("src/lib.rs").is_file();
+    Some(implicit)
 }
 
 /// Cargo can publish an rlib for use by plain rustc. Its whole dependency
@@ -772,8 +785,8 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path) -> bool
         Some("b" | "build") => {}
         _ => return false,
     }
-    if build_is_bin_only(&parsed.cargo, dir) {
-        return false;
+    if let Some(publishes) = local_rlib_selection(&parsed.cargo, dir) {
+        return publishes;
     }
     let graph = Command::new(&toolchain.cargo).env("RUSTC", &toolchain.rustc).args(&parsed.cargo).args(["-Zunstable-options", "--unit-graph"]).output();
     let roots_publish = || -> Option<bool> {
@@ -1354,14 +1367,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_bin_roots_skip_the_graph_only_for_exclusively_binary_builds() {
-        let dir = Path::new("crates/forge-ir");
-        let bins = |cmd: &str| build_is_bin_only(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>(), dir);
-        assert!(bins("build -p example --bin test --target=x86_64-unknown-linux-gnu"));
-        assert!(bins("b --bins --bin=other"));
-        assert!(!bins("build --bin test --lib"));
-        assert!(!bins("build --all-targets --bins"));
-        assert!(!bins("build --package=example"));
+    fn local_library_selection_skips_resolution_only_for_known_roots() {
+        let dir = crate::store::test_dir("local-rlib");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname='example'\nversion='1.0.0'\n").unwrap();
+        let selection = |cmd: &str| local_rlib_selection(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>(), &dir);
+        assert_eq!(selection("build --release -j4 --features=one,two"), Some(false));
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        assert_eq!(selection("build -j 4 --manifest-path Cargo.toml --all-features"), Some(true));
+        assert_eq!(selection("build --lib --bin test --offline"), Some(true));
+        assert_eq!(selection("build -p example --bin test --target=x86_64-unknown-linux-gnu"), Some(false));
+        assert_eq!(selection("b --bins --bin=other"), Some(false));
+        assert_eq!(selection("build --all-targets --bins"), None);
+        assert_eq!(selection("build --package=example"), None);
+        fs::write(dir.join("Cargo.toml"), "[package]\nautolib=false\n").unwrap();
+        assert_eq!(selection("build"), Some(false));
+        fs::write(dir.join("Cargo.toml"), "[package]\n[lib]\nproc-macro=true\n").unwrap();
+        assert_eq!(selection("build"), None);
+        fs::write(dir.join("Cargo.toml"), "[package]\n[workspace]\ndefault-members=['member']\n").unwrap();
+        assert_eq!(selection("build"), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
