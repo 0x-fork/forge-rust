@@ -63,17 +63,17 @@ pub(crate) fn write(
     // that names the group.
     let mut func_sec: Vec<SectionId> = Vec::with_capacity(funcs.len());
     let mut func_off: Vec<u64> = Vec::with_capacity(funcs.len());
-    let mut func_code: Vec<Vec<u8>> = Vec::with_capacity(funcs.len());
+    let mut func_code = Vec::with_capacity(funcs.len());
     for (id, cf) in funcs {
         let d = decls.func(*id);
         if syms.funcs[id.index()].is_some() {
             return err(format!("function {} compiled twice", d.name));
         }
         // Addends go into the instructions.
-        let mut code = cf.code.clone();
+        let mut code = std::borrow::Cow::Borrowed(cf.code.as_slice());
         for r in &cf.relocs {
             if !amd64 && r.addend != 0 {
-                patch_addend(&mut code, r.offset as usize, r.kind, r.addend)
+                patch_addend(code.to_mut(), r.offset as usize, r.kind, r.addend)
                     .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
             }
         }
@@ -152,20 +152,23 @@ pub(crate) fn write(
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let base = func_off[k];
         for r in &cf.relocs {
-            let at = r.offset as usize;
-            let word = func_code[k].get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-            let typ = if amd64 {
+            let (typ, addend) = if amd64 {
                 match r.kind {
-                    RelocKind::X86SecRel32 => Some(pe::IMAGE_REL_AMD64_SECREL),
-                    RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => Some(pe::IMAGE_REL_AMD64_REL32),
-                    _ => None,
+                    RelocKind::X86SecRel32 => (pe::IMAGE_REL_AMD64_SECREL, r.addend),
+                    RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => (pe::IMAGE_REL_AMD64_REL32, r.addend - 4),
+                    _ => return err(format!("{}: unsupported AMD64 COFF relocation {:?}", decls.func(*id).name, r.kind)),
                 }
-            } else { aarch64_reloc(r.kind, word) }
-                .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
+            } else {
+                let at = r.offset as usize;
+                let word = func_code[k].get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                let typ = aarch64_reloc(r.kind, word)
+                    .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
+                (typ, 0)
+            };
             let symbol = syms.target(&mut obj, r.target);
             obj.add_relocation(
                 func_sec[k],
-                Relocation { offset: base + r.offset as u64, symbol, addend: if amd64 && typ == pe::IMAGE_REL_AMD64_REL32 { r.addend - 4 } else { 0 }, flags: RelocationFlags::Coff { typ } },
+                Relocation { offset: base + r.offset as u64, symbol, addend, flags: RelocationFlags::Coff { typ } },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
         }
@@ -460,6 +463,42 @@ mod tests {
     use super::*;
     use forge_codegen::{Reloc, RelocKind as K, RelocTarget};
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
+
+    #[test]
+    fn amd64_section_addends_and_unwind_handler() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let ext = m.declare_func("ext", Default::default(), Linkage::Import);
+        let tls = m.declare_data("tls_var", Linkage::Import, DataKind::ThreadLocal);
+        let body = CompiledFunction {
+            code: vec![0; 16], align: 16, num_insts: 3, lines: vec![],
+            relocs: vec![
+                Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(ext), addend: 0 },
+                Reloc { offset: 8, kind: K::X86SecRel32, target: RelocTarget::Data(tls), addend: 24 },
+            ],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13 },
+            lsda: vec![0xff, 0xff, 1, 0],
+        };
+        let t = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        let bytes = write(&t, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!(obj.architecture(), Architecture::X86_64);
+        let section = |name| obj.section_by_name(name).unwrap();
+        let relocs = |name| section(name).relocations().map(|(off, r)| {
+            let RF::Coff { typ } = r.flags() else { panic!() };
+            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+            (off, typ, obj.symbol_by_index(sym).unwrap().name().unwrap())
+        }).collect::<Vec<_>>();
+        assert_eq!(relocs(".text$f"), [(1, pe::IMAGE_REL_AMD64_REL32, "ext"), (8, pe::IMAGE_REL_AMD64_SECREL, "tls_var")]);
+        assert_eq!(&section(".text$f").data().unwrap()[8..12], &24u32.to_le_bytes());
+        assert_eq!(relocs(".pdata"), [(0, pe::IMAGE_REL_AMD64_ADDR32NB, "f"), (4, pe::IMAGE_REL_AMD64_ADDR32NB, "f"),
+                                       (8, pe::IMAGE_REL_AMD64_ADDR32NB, ".xdata")]);
+        assert_eq!(&section(".pdata").data().unwrap()[4..8], &13u32.to_le_bytes());
+        assert_eq!(relocs(".xdata"), [(8, pe::IMAGE_REL_AMD64_ADDR32NB, "rust_eh_personality")]);
+        let xdata = section(".xdata").data().unwrap();
+        assert_eq!(xdata[0], 1 | (3 << 3));
+        assert_eq!(&xdata[12..], &[0xff, 0xff, 1, 0]);
+    }
 
     #[test]
     fn unwind_records() {
