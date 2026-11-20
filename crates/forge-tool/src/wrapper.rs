@@ -1755,11 +1755,23 @@ pub fn run(args: &[String]) -> i32 {
     if let Some(code) = probe(&ctx, rustc, rargs) {
         return code;
     }
-    let Some(inv) = Invocation::parse(rargs) else { return exec_plain(rustc, rargs, &[], None) };
+    // Cargo retries long rustc commands as a single @file (one UTF-8
+    // argument per line). Inspect the same arguments for routing and
+    // store keys, but keep the short command line when launching rustc.
+    // In particular, bypassing the wrapper here leaves LLVM linking stubs.
+    let file_args;
+    let expanded = if let [arg] = rargs && let Some(path) = arg.strip_prefix('@') {
+        let Ok(text) = fs::read_to_string(path) else { return exec_plain(rustc, rargs, &[], None) };
+        file_args = text.lines().map(str::to_owned).collect::<Vec<_>>();
+        &file_args
+    } else {
+        rargs
+    };
+    let Some(inv) = Invocation::parse(expanded) else { return exec_plain(rustc, rargs, &[], None) };
 
     let depinfo = inv.emit.iter().any(|e| e == "dep-info").then(|| inv.out_dir.join(format!("{}.d", inv.output_stem())));
     let apple = inv.target.as_deref().map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-"));
-    let code = run_invocation(ctx, inv, rustc, rargs);
+    let code = run_invocation(ctx, inv, rustc, rargs, expanded);
     if code == 0 && let Some(path) = depinfo {
         let mut deps = vec![("__FORGE_CONFIG_ID", std::env::var("__FORGE_CONFIG_ID").ok())];
         if apple {
@@ -1806,7 +1818,7 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> i
     fs::write(path, out)
 }
 
-fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String]) -> i32 {
+fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String], expanded: &[String]) -> i32 {
     let marker = inv.uses_forge(&ctx).then(|| llvm_only_marker(&ctx, &inv));
     let uses_forge = marker.as_ref().is_some_and(|m| !m.exists());
     if let Some(m) = marker.as_ref().filter(|_| !uses_forge) {
@@ -1832,7 +1844,7 @@ fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String]) -> i
             return 1;
         }
     }
-    let code = run_unit(&ctx, &inv, rustc, rargs, marker.as_deref());
+    let code = run_unit(&ctx, &inv, rustc, rargs, expanded, marker.as_deref());
     if code == 0 {
         host_unit_done(&ctx, &inv, marker.as_deref());
     }
@@ -1841,7 +1853,7 @@ fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String]) -> i
 
 /// Compiles the unit, or takes it from the store. `marker`: Forge compiles
 /// it, and this is where to note that it cannot.
-fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], marker: Option<&Path>) -> i32 {
+fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded: &[String], marker: Option<&Path>) -> i32 {
     let uses_forge = marker.is_some();
     let env = tracked_env(std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))));
     let mut extra = Vec::new();
@@ -1870,7 +1882,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], marker: 
     // (the backtrace symbolizer), and Forge's -O3 inlining makes that 7%
     // more text for the whole binary and 1.5% more cycles than its -O2
     // (synbench and realworld). Generic code is compiled by its users.
-    if uses_forge && is_sysroot_crate(rargs) && rargs.windows(2).any(|w| w[0] == "-C" && w[1] == "opt-level=3") {
+    if uses_forge && is_sysroot_crate(expanded) && expanded.windows(2).any(|w| w[0] == "-C" && w[1] == "opt-level=3") {
         extra.push("-Copt-level=2".to_string());
     }
     let mut hashed_extra = extra.clone();
@@ -1880,13 +1892,13 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], marker: 
     // What the plugin is told is part of the unit's key.
     // SAFETY: the wrapper has one thread.
     // (Not the standard library of `-Zbuild-std`: not tested.)
-    if inv.deferred_library(uses_forge) && !is_sysroot_crate(rargs) {
+    if inv.deferred_library(uses_forge) && !is_sysroot_crate(expanded) {
         hashed_extra.push("forge:deferred-native-code".to_string());
         unsafe { std::env::set_var("__FORGE_LAZY_LIB", "1") };
     } else {
         unsafe { std::env::remove_var("__FORGE_LAZY_LIB") };
     }
-    let sdkroot = link_step(ctx, inv, rargs, &mut extra);
+    let sdkroot = link_step(ctx, inv, expanded, &mut extra);
     let sdkroot = sdkroot.as_deref();
     if ctx.no_store {
         // Nothing of Forge's is in this rustc: its failures are its own.

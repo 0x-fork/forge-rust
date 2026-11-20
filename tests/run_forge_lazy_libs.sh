@@ -182,6 +182,14 @@ check "the host side's are not (the proc-macro links them)" "" "$(stubs $W/targe
 check "the executable runs" "$WANT" "$($D/app)"
 check "... and is the same file" "$(md5 -q $T/app-eager)" "$(md5 -q $D/app)"
 
+# A large rustc invocation on Windows arrives as @file while its smaller
+# dependencies used ordinary arguments. Rebuild only the root that way.
+echo >> "$W/app/src/main.rs"
+log=$(__CARGO_TEST_FORCE_ARGFILE=1 $FORGE build --release --target $TRIPLE -p app 2>&1)
+st=$?; check "Cargo response-file link above existing stubs" 0 $st
+[ "$st" = 0 ] || echo "$log" | tail -15
+check "the response-file executable runs" "$WANT" "$($D/app)"
+
 # --- what links the stubs without the whole-program step
 # Independent cargo processes share both the target directory and the store.
 $FORGE build --release --target $TRIPLE -p shim -p dynamic >"$T/shim.log" 2>&1 &
