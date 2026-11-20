@@ -284,7 +284,19 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
                 _ => None,
             };
             let small = |align: ir::Value, size: ir::Value| {
-                cst(align).is_some_and(|al| matches!(al, 1 | 2 | 4 | 8 | 16) && (al <= malloc_align || cst(size).is_some_and(|s| s >= al)))
+                let Some(al @ (1 | 2 | 4 | 8 | 16)) = cst(align) else { return false };
+                if al <= malloc_align || cst(size).is_some_and(|s| s >= al) {
+                    return true;
+                }
+                // GlobalAlloc requires a nonzero size. An array's byte count
+                // divisible by its alignment therefore meets glibc's size test.
+                match body.value_inst_data(size) {
+                    Some(&InstData::Binary { op: ir::BinaryOp::Ishl, args: [_, bits] }) =>
+                        cst(bits).is_some_and(|b| (b & 63) >= u64::from(al.trailing_zeros())),
+                    Some(&InstData::Binary { op: ir::BinaryOp::Imul | ir::BinaryOp::Band, args }) =>
+                        args.into_iter().any(|v| cst(v).is_some_and(|k| k.is_multiple_of(al))),
+                    _ => false,
+                }
             };
             let ok = match k {
                 0 => a.len() == 2 && body.num_results(i) == 1 && small(a[1], a[0]),
