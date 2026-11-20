@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub mod reference;
+pub mod win64;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -61,6 +62,11 @@ pub fn native() -> bool {
     test_triple_override().is_none_or(|t| forge::Triple::parse(&t).is_ok_and(|t| t.arch == forge::Triple::host().arch))
 }
 
+pub fn aarch64() -> bool {
+    let t = test_triple();
+    t.starts_with("aarch64") || t.starts_with("arm64")
+}
+
 /// Extra C compiler arguments selecting the test target.
 pub fn cc_target_args() -> Vec<String> {
     match test_triple_override() {
@@ -83,7 +89,7 @@ typedef __m128i uint8x16_t;
 
 /// Adapts a C driver written for the host (AArch64) to the test target.
 fn port_c(src: &str) -> String {
-    let x86 = test_triple_override().is_some_and(|t| t.starts_with("x86_64"));
+    let x86 = test_triple().starts_with("x86_64");
     if !x86 || !src.contains("#include <arm_neon.h>") {
         return src.to_string();
     }
@@ -163,7 +169,13 @@ pub fn build_driver(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext
     std::fs::write(&obj, compile_ir(ir, opt)).unwrap();
     std::fs::write(&csrc, port_c(c_src)).unwrap();
     let mut cc = if ext == "c" { env_command("FORGE_TEST_CC", "cc") } else { env_command("FORGE_TEST_CXX", "c++") };
+    if ext == "cpp" && test_triple() == "x86_64-pc-windows-gnu" {
+        // Keep the driver's GCC personality and unwinder from the same toolchain.
+        cc.args(["-static-libstdc++", "-static-libgcc"]);
+    }
     let out = cc
+        .arg("-I")
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common"))
         .args(cc_target_args())
         .args(["-O1", "-w", "-o"])
         .arg(&exe)

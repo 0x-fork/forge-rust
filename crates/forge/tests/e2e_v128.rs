@@ -758,7 +758,7 @@ int main(void) {
   DONE();
 }
 "#;
-    check("v128_bitcast", ir, c);
+    check("v128_bitcast", &common::win64::c_fixture(ir), c);
 }
 
 #[test]
@@ -773,8 +773,8 @@ block0(a: v128):
   return
 }
 "#;
-    if !common::native() {
-        return; // x86-64 SysV passes variadic vectors in xmm registers
+    if !common::aarch64() {
+        return; // Only the AArch64 backend rejects variadic vector parameters.
     }
     let m = forge::ir::parse::parse_module(ir).unwrap();
     let opts = forge::CompileOptions { threads: 1, ..common::options() };

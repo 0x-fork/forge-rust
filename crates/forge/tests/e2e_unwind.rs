@@ -76,10 +76,9 @@ int main() {
 #[test]
 fn landing_pads_clean_up_and_catch() {
     require_cc!();
-    // Landing pads exist on aarch64 and x86-64, Mach-O and ELF (LSDA +
-    // personality).
+    // The GNU x64 Windows unwinder reads the LSDA through its SEH personality.
     let t = common::test_triple();
-    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || t.contains("windows") {
+    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || (t.contains("windows") && t != "x86_64-pc-windows-gnu") {
         eprintln!("skipping: no landing pads on {t}");
         return;
     }
@@ -132,11 +131,7 @@ block2: cold
 #include <cassert>
 #include <cstdint>
 #include <stdexcept>
-#include <unwind.h>
-extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, _Unwind_Exception *, _Unwind_Context *);
-extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint64_t c, _Unwind_Exception *e, _Unwind_Context *x) {
-  return __gxx_personality_v0(v, a, c, e, x);
-}
+#include "forge-test-personality.h"
 extern "C" int64_t cleanup(int64_t);
 extern "C" int64_t catcher(int64_t);
 extern "C" void note(int64_t v) {
@@ -190,7 +185,7 @@ int main() {
 fn no_code_after_a_call_that_only_unwinds() {
     require_cc!();
     let t = common::test_triple();
-    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || t.contains("windows") {
+    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || (t.contains("windows") && t != "x86_64-pc-windows-gnu") {
         eprintln!("skipping: no landing pads on {t}");
         return;
     }
@@ -236,11 +231,7 @@ block3: cold
 #include <cstdio>
 #include <cstdint>
 #include <stdexcept>
-#include <unwind.h>
-extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, _Unwind_Exception *, _Unwind_Context *);
-extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint64_t c, _Unwind_Exception *e, _Unwind_Context *x) {
-  return __gxx_personality_v0(v, a, c, e, x);
-}
+#include "forge-test-personality.h"
 extern "C" int64_t plain(int64_t);
 extern "C" int64_t padded(int64_t);
 extern "C" void note(int64_t v) { std::printf("note %lld\n", (long long)v); }
@@ -271,7 +262,7 @@ int main() {
 fn promoted_stack_fields_keep_the_exception_on_shared_cleanup_edges() {
     require_cc!();
     let t = common::test_triple();
-    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || t.contains("windows") {
+    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || (t.contains("windows") && t != "x86_64-pc-windows-gnu") {
         return;
     }
     // The first two calls need field store-backs on their unwind edges;
@@ -310,11 +301,7 @@ block3: cold
 #include <cstdio>
 #include <cstdint>
 #include <stdexcept>
-#include <unwind.h>
-extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, _Unwind_Exception *, _Unwind_Context *);
-extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint64_t c, _Unwind_Exception *e, _Unwind_Context *x) {
-  return __gxx_personality_v0(v, a, c, e, x);
-}
+#include "forge-test-personality.h"
 extern "C" int64_t shared(int64_t, int64_t);
 extern "C" int64_t thrower(int64_t a) {
   if (a & 1) throw std::runtime_error("boom");
@@ -340,7 +327,7 @@ int main() {
 fn outlined_cold_calls_unwind_with_the_callers_stack_storage() {
     require_cc!();
     let t = common::test_triple();
-    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || t.contains("windows") {
+    if !(t.starts_with("aarch64") || t.starts_with("arm64") || t.starts_with("x86_64")) || (t.contains("windows") && t != "x86_64-pc-windows-gnu") {
         return;
     }
     let mut ir = String::from("unwind\ndecl @fail_mem(ptr) import cold\ndecl @note_mem(ptr) import nounwind\ndecl @_Unwind_Resume(ptr) import cold\n");
@@ -379,11 +366,7 @@ block4: cold
 #include <cstdio>
 #include <cstdint>
 #include <stdexcept>
-#include <unwind.h>
-extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, _Unwind_Exception *, _Unwind_Context *);
-extern "C" _Unwind_Reason_Code rust_eh_personality(int v, _Unwind_Action a, uint64_t c, _Unwind_Exception *e, _Unwind_Context *x) {
-  return __gxx_personality_v0(v, a, c, e, x);
-}
+#include "forge-test-personality.h"
 extern "C" int64_t cold0(int64_t, int64_t, int64_t), cold1(int64_t, int64_t, int64_t), cold2(int64_t, int64_t, int64_t);
 extern "C" void note_mem(const int64_t *p) {
   std::printf("fields %lld %lld %lld %lld\n", (long long)p[0], (long long)p[1], (long long)p[2], (long long)p[3]);
