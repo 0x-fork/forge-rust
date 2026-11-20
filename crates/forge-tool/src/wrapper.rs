@@ -1507,11 +1507,11 @@ impl Unit<'_> {
     /// Restores the unit from `m`. On error nothing has been printed, and
     /// the caller compiles instead.
     fn restore(&self, manifest: &Path, m: &Manifest) -> io::Result<()> {
-        let stderr = String::from_utf8(self.store.read_blob(&m.stderr)?).map_err(io::Error::other)?;
-        let stdout = if m.stdout.is_empty() { Vec::new() } else { self.store.read_blob(&m.stdout)? };
+        let stderr = String::from_utf8(self.store.read_replay(&m.stderr)?).map_err(io::Error::other)?;
+        let stdout = if m.stdout.is_empty() { Vec::new() } else { self.store.read_replay(&m.stdout)? };
         let dep = match &m.depinfo {
             Some((name, sha)) => {
-                let template = String::from_utf8(self.store.read_blob(sha)?).map_err(io::Error::other)?;
+                let template = String::from_utf8(self.store.read_replay(sha)?).map_err(io::Error::other)?;
                 let text = self.paths.depinfo_paths(&template, true).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ambiguous dep-info path"))?;
                 Some((name, text))
             }
@@ -1696,9 +1696,9 @@ impl Unit<'_> {
             inputs,
             env,
             outputs: outputs.iter().map(|(_, o)| o.clone()).collect(),
-            depinfo: Some((dep_name, self.store.ingest_bytes(dep.as_bytes()).map_err(io)?)),
-            stderr: self.store.ingest_bytes(stderr.as_bytes()).map_err(io)?,
-            stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_bytes(stdout).map_err(io)? },
+            depinfo: Some((dep_name, self.store.ingest_replay(dep.as_bytes()).map_err(io)?)),
+            stderr: self.store.ingest_replay(stderr.as_bytes()).map_err(io)?,
+            stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_replay(stdout).map_err(io)? },
         };
         self.store.write_manifest(&self.k1, &k2, &m).map_err(io)?;
         Ok(method)
