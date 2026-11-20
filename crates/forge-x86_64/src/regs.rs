@@ -45,14 +45,22 @@ pub fn hw(p: PReg) -> u8 {
     p.0 & 15
 }
 
-/// Registers a call may clobber (SysV): every register that is not
-/// callee-saved. All xmm registers are caller-saved.
+/// Registers a System V call may clobber.
 pub fn caller_saved() -> PRegSet {
+    call_clobbers(false)
+}
+
+/// Volatile GPRs and XMM registers of the selected ABI.
+pub(crate) fn call_clobbers(win64: bool) -> PRegSet {
     let mut s = PRegSet::EMPTY;
-    for p in [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11] {
+    for p in [RAX, RCX, RDX, R8, R9, R10, R11] {
         s.insert(p);
     }
-    for i in 0..16 {
+    if !win64 {
+        s.insert(RSI);
+        s.insert(RDI);
+    }
+    for i in 0..if win64 { 6 } else { 16 } {
         s.insert(xmm(i));
     }
     s
@@ -60,6 +68,10 @@ pub fn caller_saved() -> PRegSet {
 
 /// Callee-saved GPRs in push order (rbp is the frame pointer).
 pub const CALLEE_SAVED: [PReg; 5] = [RBX, R12, R13, R14, R15];
+
+pub(crate) fn saved_gprs(win64: bool) -> &'static [PReg] {
+    if win64 { &[RBX, R12, R13, R14, R15, RSI, RDI] } else { &CALLEE_SAVED }
+}
 
 pub fn callee_saved() -> PRegSet {
     let mut s = PRegSet::EMPTY;

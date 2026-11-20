@@ -1921,6 +1921,29 @@ fn codegen_x86_intrinsic_call<'tcx>(
         ret.write_cvalue(fx, CValue::by_val(r[0], ret.layout()));
         return;
     }
+    let packed = match base {
+        "pshuf.b" => Some("__forge_x86_pshufb"),
+        "pmulhu.w" => Some("__forge_x86_pmulhuw"),
+        "pmulh.w" => Some("__forge_x86_pmulhw"),
+        _ => None,
+    };
+    if let Some(instruction) = packed && matches!(ret.layout().size.bytes(), 16 | 32) {
+        // AVX2 applies these operations independently to each 128-bit half.
+        let (x, y) = (op(fx, 0), op(fx, 1));
+        let arguments = &[Type::V128, Type::V128];
+        if ret.layout().size.bytes() == 16 {
+            let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
+            let v = fx.lib_call(instruction, arguments, &[Type::V128], &[a, b])[0];
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        } else {
+            let (a, b) = (load_chunks(fx, x, 2), load_chunks(fx, y, 2));
+            let v: Vec<_> = a.into_iter().zip(b).map(|(x, y)| {
+                fx.lib_call(instruction, arguments, &[Type::V128], &[x, y])[0]
+            }).collect();
+            store_chunks(fx, ret, &v);
+        }
+        return;
+    }
     match base {
         // High half of the 16x16 product.
         "pmulhu.w" | "pmulh.w" => {

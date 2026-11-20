@@ -83,10 +83,11 @@ impl X64Isa {
         let darwin = triple.is_darwin();
         let mut env = regs::reg_env();
         if triple.format == forge_codegen::BinaryFormat::Coff {
-            // Restrict allocation to the registers our prologue preserves.
-            // xmm5 is the emitter scratch on Win64. xmm6..15, rsi and rdi
-            // remain untouched across the whole function.
+            // Win64 also preserves RSI and RDI. Keep volatile GPRs first.
             env.allocatable[0].retain(|r| !matches!(*r, regs::RSI | regs::RDI));
+            env.allocatable[0].extend([regs::RSI, regs::RDI]);
+            env.callee_saved = env.callee_saved.with(regs::RSI).with(regs::RDI);
+            // XMM5 is scratch. XMM6..15 stay untouched.
             env.allocatable[1].retain(|r| *r < regs::xmm(5));
         }
         X64Isa { triple, env, darwin }

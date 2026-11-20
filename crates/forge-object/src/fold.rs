@@ -1,4 +1,4 @@
-//! Identical code folding, shared by the Mach-O and ELF writers.
+//! Identical code folding, shared by the Mach-O, ELF and AMD64 COFF writers.
 
 use forge_codegen::{CompiledFunction, RelocTarget, UnwindInfo};
 use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
@@ -12,7 +12,7 @@ type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a
 /// is not significant, so identical ones are merged, and their symbols are
 /// not in the linked symbol table: linker-private (`l` prefix) on Mach-O,
 /// where the linker still sees one atom per allocation (dead stripping);
-/// the section symbol of their own section on ELF (LLVM's are `.L` names).
+/// the section symbol on ELF or a short local COMDAT key on AMD64 COFF.
 pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 
 /// Identical code folding. Returns, per entry of `funcs` and per data

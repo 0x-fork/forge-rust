@@ -91,13 +91,15 @@ impl<'a> Lower<'a> {
             }
             InstData::TlsAddr { data } => {
                 let rd = self.vreg(f.first_result(inst));
-                self.c.has_calls = true;
-                let info = self.add_info(CallInfo {
-                    uses: PRegSet::EMPTY,
-                    defs: PRegSet::EMPTY.with(RAX),
-                    clobbers: caller_saved(),
-                    vararg_xmm: None,
-                });
+                // PE TLS reads the TEB using RAX and RCX. Other targets call
+                // a TLS accessor and need the usual call-clobber set.
+                let clobbers = if self.c.win64 {
+                    PRegSet::EMPTY.with(RAX).with(RCX)
+                } else {
+                    self.c.has_calls = true;
+                    call_clobbers(false)
+                };
+                let info = self.add_info(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY.with(RAX), clobbers, vararg_xmm: None });
                 self.emit(MInst::TlsAddr { target: RelocTarget::Data(data), info });
                 self.emit(MInst::Mov { rd, rm: rr(RAX) });
             }
@@ -1436,7 +1438,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let vararg_xmm = sig.variadic_from.filter(|_| !self.c.win64).map(|_| abi.num_xmm);
-        let info = self.add_info(CallInfo { uses, defs, clobbers: caller_saved(), vararg_xmm });
+        let info = self.add_info(CallInfo { uses, defs, clobbers: call_clobbers(self.c.win64), vararg_xmm });
         match (target, callee) {
             (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
                 let kind = match &self.decls.func(id).name[crate::X86_INTRINSIC_PREFIX.len()..] {
@@ -1563,7 +1565,7 @@ impl<'a> Lower<'a> {
         for mi in regs { self.emit(mi); }
         self.c.has_calls = true;
         self.c.outgoing_size = self.c.outgoing_size.max(32);
-        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(xmm(0)), clobbers: caller_saved(), vararg_xmm: None });
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(xmm(0)), clobbers: call_clobbers(self.c.win64), vararg_xmm: None });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
         if sig.returns[0].ty == Type::I128 {
             let slot = self.scratch_slot(16, 16);
@@ -1591,7 +1593,7 @@ impl<'a> Lower<'a> {
         self.emit(MInst::Mov { rd: rr(len), rm: l });
         self.c.has_calls = true;
         let uses = PRegSet::EMPTY.with(dst).with(src).with(len);
-        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: caller_saved(), vararg_xmm: None });
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: call_clobbers(self.c.win64), vararg_xmm: None });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
     }
 }
@@ -1646,6 +1648,9 @@ fn sse_convert(name: &str) -> Option<SseOp> {
 
 fn sse_binary(name: &str) -> Option<SseOp> {
     Some(match name.strip_prefix(crate::X86_INTRINSIC_PREFIX)? {
+        "pmulhw" => sse::PMULHW,
+        "pmulhuw" => sse::PMULHUW,
+        "pshufb" => sse::PSHUFB,
         "minps" => sse::MINPS,
         "maxps" => sse::MAXPS,
         "minss" => sse::MINSS,

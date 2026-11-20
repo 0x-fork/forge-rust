@@ -786,7 +786,7 @@ fn slot_of(mi: &MInst) -> Option<u32> {
 /// one below rbp first), the others between them in their order.
 fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let used = ec.ra_out.used;
-    let saved: Vec<PReg> = CALLEE_SAVED.iter().copied().filter(|&p| used.contains(p)).collect();
+    let saved: Vec<PReg> = saved_gprs(lc.win64).iter().copied().filter(|&p| used.contains(p)).collect();
     let outgoing = align_up(lc.outgoing_size, 16);
     let nunits = ec.ra_out.num_spill_slots as usize;
     // Spill units: accesses, and whether unit s+1 goes with unit s (both
