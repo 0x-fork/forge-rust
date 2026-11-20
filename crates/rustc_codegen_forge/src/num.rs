@@ -113,7 +113,7 @@ pub(crate) fn codegen_int_binop<'tcx>(
         _ => bug(format_args!("int binop {bin_op:?}")),
     };
     let b = if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) { fx.bcx.int_cast(b, ty, false) } else { b };
-    if ty == Type::I128 && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) {
+    if fx.tcx.sess.target.llvm_target != "x86_64-pc-windows-gnu" && ty == Type::I128 && matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) {
         let name = match op {
             BinaryOp::Sdiv => "__divti3",
             BinaryOp::Udiv => "__udivti3",
@@ -310,7 +310,7 @@ pub(crate) fn int_or_float_cast(
             std::cmp::Ordering::Equal => from,
         },
         (true, false) => {
-            if from_ty == Type::I128 {
+            if from_ty == Type::I128 && fx.tcx.sess.target.llvm_target != "x86_64-pc-windows-gnu" {
                 let name = match (from_signed, to) {
                     (true, Type::F32) => "__floattisf",
                     (true, _) => "__floattidf",
@@ -362,7 +362,11 @@ fn float_to_i128_sat(fx: &mut FunctionCx<'_, '_, '_>, from: Value, signed: bool)
         (false, Type::F32) => "__fixunssfti",
         (false, _) => "__fixunsdfti",
     };
-    let raw = fx.lib_call(name, &[fty], &[Type::I128], &[from])[0];
+    let raw = if fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" {
+        fx.bcx.unary(if signed { UnaryOp::FToSSat } else { UnaryOp::FToUSat }, Type::I128, from)
+    } else {
+        fx.lib_call(name, &[fty], &[Type::I128], &[from])[0]
+    };
     // Clamp out-of-range and NaN explicitly (builtins are not saturating).
     let (min_f, max_f, min_i, max_i): (f64, f64, u128, u128) = if signed {
         (-(2f64.powi(127)), 2f64.powi(127), 1u128 << 127, (1u128 << 127) - 1)

@@ -490,11 +490,16 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let arg = ret.layout();
             let mut next = fx.bcx.load(Type::PTR, MemFlags::default(), list, 0);
             let align = arg.align.bytes() as i64;
-            if align > 8 {
+            let win64 = fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
+            if !win64 && align > 8 {
                 let rounded = fx.bcx.iadd_imm(next, align - 1);
                 next = fx.bcx.band_imm(rounded, -align);
             }
-            let after = fx.bcx.iadd_imm(next, arg.size.bytes().next_multiple_of(8) as i64);
+            let stride = if win64 { 8 } else { arg.size.bytes().next_multiple_of(8) as i64 };
+            let after = fx.bcx.iadd_imm(next, stride);
+            if win64 && !matches!(arg.size.bytes(), 1 | 2 | 4 | 8) {
+                next = fx.bcx.load(Type::PTR, MemFlags::default(), next, 0);
+            }
             fx.bcx.store(MemFlags::default(), after, list, 0);
             ret.write_cvalue(fx, CValue::by_ref(Pointer::new(next), arg));
         }

@@ -74,6 +74,11 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Store { op: store_op(ty), rs, mem });
                 }
             }
+            InstData::VariadicStart if self.c.win64 => {
+                let count = self.f.sig.variadic_from.ok_or_else(|| CodegenError::Abi("va_start outside variadic function".into()))?;
+                let rd = self.vreg(f.first_result(inst));
+                self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: i32::from(count) * 8 } });
+            }
             InstData::VariadicStart => return unsupported("initializing a native variadic argument list on x86-64"),
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -109,7 +114,11 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::MovImm { sz: Sz::L, rd, value: 0 });
                 } else if let Some(lc) = forge_codegen::legalize::func_id_libcall(callee) {
                     let sig = forge_codegen::legalize::libcall_signature(lc);
-                    self.lower_call(inst, &sig, Ok(RelocTarget::LibCall(lc)), &args)?;
+                    if self.c.win64 && sig.params.iter().chain(&sig.returns).any(|p| p.ty == Type::I128) {
+                        self.win64_wide_libcall(inst, lc, &sig, &args);
+                    } else {
+                        self.lower_call(inst, &sig, Ok(RelocTarget::LibCall(lc)), &args)?;
+                    }
                 } else {
                     let sig = &self.decls.func(callee).sig;
                     self.lower_call(inst, sig, Ok(RelocTarget::Func(callee)), &args)?;
@@ -1397,7 +1406,7 @@ impl<'a> Lower<'a> {
             if self.c.win64 && sig.variadic_from.is_some() && ty.is_float() {
                 let bits = self.new_int();
                 self.emit(MInst::XmmToGpr { sz: Sz::from_bits(ty.bits()), rd: bits, rn: r });
-                let gp = crate::abi::WIN_ARGS[k];
+                let gp = crate::abi::WIN_ARGS[hw(p) as usize];
                 moves.push((rr(gp), bits, Type::I64));
                 uses.insert(gp);
             }
@@ -1524,6 +1533,47 @@ impl<'a> Lower<'a> {
         let l = self.reg(len);
         self.mem_libcall(lc, d, s, l);
         Ok(())
+    }
+
+    /// compiler-builtins uses the MinGW C ABI. The legalizer supplies each
+    /// i128 as two SSA values; the helper takes a pointer and returns xmm0.
+    fn win64_wide_libcall(&mut self, inst: Inst, lc: LibCall, sig: &Signature, args: &[Value]) {
+        let mut regs = Vec::new();
+        let mut args = args.iter().copied();
+        let mut uses = PRegSet::EMPTY;
+        for (i, param) in sig.params.iter().enumerate() {
+            let value = self.reg(args.next().unwrap());
+            let (value, ty, preg) = if param.ty == Type::I128 {
+                let high = self.reg(args.next().unwrap());
+                let slot = self.scratch_slot(16, 16);
+                self.emit(MInst::Store { op: StoreOp::Q64, rs: value, mem: AMode::Slot { slot, off: 0 } });
+                self.emit(MInst::Store { op: StoreOp::Q64, rs: high, mem: AMode::Slot { slot, off: 8 } });
+                let ptr = self.new_int();
+                self.emit(MInst::Lea { sz: Sz::Q, rd: ptr, mem: AMode::Slot { slot, off: 0 } });
+                (ptr, Type::PTR, crate::abi::WIN_ARGS[i])
+            } else {
+                (value, param.ty, xmm(i as u8))
+            };
+            uses.insert(preg);
+            regs.push(copy_inst(ty, rr(preg), value));
+        }
+        for mi in regs { self.emit(mi); }
+        self.c.has_calls = true;
+        self.c.outgoing_size = self.c.outgoing_size.max(32);
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(xmm(0)), clobbers: caller_saved(), vararg_xmm: None });
+        self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
+        if sig.returns[0].ty == Type::I128 {
+            let slot = self.scratch_slot(16, 16);
+            self.emit(MInst::Store { op: StoreOp::V128, rs: rr(xmm(0)), mem: AMode::Slot { slot, off: 0 } });
+            for (k, v) in self.f.inst_results(inst).enumerate() {
+                if self.c.uses[v.index()] > 0 {
+                    let rd = self.vreg(v);
+                    self.emit(MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Slot { slot, off: 8 * k as i32 } });
+                }
+            }
+        } else {
+            self.emit_call_results(inst, &[xmm(0)]);
+        }
     }
 
     fn mem_libcall(&mut self, lc: LibCall, d: Reg, s: Reg, l: Reg) {

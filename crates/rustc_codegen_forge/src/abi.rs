@@ -228,6 +228,7 @@ fn cvalue_for_param<'tcx>(
 
 pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
     (tcx.sess.target.is_like_darwin || tcx.sess.target.is_like_windows) && tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
 }
 
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, not_ssa: &IndexVec<Local, bool>) {

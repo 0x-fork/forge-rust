@@ -135,7 +135,7 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
                         let id = data_id_for_static(fx.mcx, def_id, false);
                         if fx.tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
                             fx.bcx.tls_addr(id)
-                        } else if fx.tcx.sess.target.is_like_msvc
+                        } else if fx.tcx.sess.target.is_like_windows
                             && fx.tcx.is_foreign_item(def_id)
                             && fx.tcx.native_library(def_id).is_some_and(|lib| lib.kind.is_dllimport())
                         {

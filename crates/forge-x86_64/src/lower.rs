@@ -836,6 +836,11 @@ impl<'a> Lower<'a> {
     fn lower_params(&mut self) -> R<()> {
         let f = self.f;
         let abi = classify(&f.sig, &[], self.c.win64)?;
+        if self.c.win64 && let Some(count) = f.sig.variadic_from {
+            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(usize::from(count)) {
+                self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: AMode::InArg { off: 8 * i as i32 } });
+            }
+        }
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
         let mut pi = 0;
