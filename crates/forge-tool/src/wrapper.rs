@@ -657,25 +657,16 @@ fn build_script_directives(text: &str) -> String {
 
 /// Existing files named in a flag's value (`link-arg=-Wl,-T,script.ld`,
 /// `profile-use=/x/merged.profdata`, ...).
-fn mentioned_files(value: &str) -> Vec<PathBuf> {
+fn mentioned_files(value: &str, cwd: &Path) -> Vec<PathBuf> {
     value
         .split([',', '='])
         .flat_map(|piece| piece.split_whitespace().chain(piece.contains(char::is_whitespace).then_some(piece)))
         .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
         .flatten()
         .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
-        .map(PathBuf::from)
+        .map(|p| cwd.join(p))
         .filter(|p| p.is_file())
         .collect()
-}
-
-/// A file's content hash; for a big file (a linker binary), its size and
-/// modification time.
-fn file_stamp(path: &Path) -> String {
-    match fs::metadata(path) {
-        Ok(md) if md.len() > 16 << 20 => format!("big:{}", stamp(&md)),
-        _ => file_sha(path).unwrap_or_default(),
-    }
 }
 
 fn id_file(artifact: &Path) -> PathBuf {
@@ -736,7 +727,7 @@ pub fn level1_key(
     let mut hash_inputs = |h: &mut Sha256, digest: Option<String>| {
         match digest {
             Some(digest) => h.field(digest),
-            None => uncacheable = Some("untracked build input directory"),
+            None => uncacheable = Some("untracked build input"),
         }
     };
     // FORGE_KEY_TRACE=<dir> writes what went into each key, to find out why
@@ -756,8 +747,8 @@ pub fn level1_key(
         // A linker script, an object file or a PGO profile named by a flag
         // is an input that no dep-info lists.
         if matches!(flag.as_str(), "-C" | "--codegen" | "-Z") {
-            for file in mentioned_files(value) {
-                h.field(file_stamp(&file));
+            for file in mentioned_files(value, Path::new(cwd)) {
+                hash_inputs(&mut h, file_sha(&file));
             }
         }
     }
@@ -1785,8 +1776,8 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
         h.field(a);
         // A target specification, a codegen backend: files named by an
         // argument are part of the question.
-        for file in mentioned_files(a) {
-            h.field(file_stamp(&file));
+        for file in mentioned_files(a, Path::new(".")) {
+            h.field(file_sha(&file)?);
         }
     }
     // What rustc itself reads from the environment (`RUSTC_BOOTSTRAP`,
@@ -2516,6 +2507,25 @@ mod tests {
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
         let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn large_explicit_link_inputs_are_keyed_by_bytes() {
+        let f = Fixture::new("link-input");
+        let cmd = format!("{} -C link-arg=objects/large.o", f.cmdline());
+        let inv = Invocation::parse(&args(&cmd)).unwrap();
+        let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
+        let dir = f.dir.join("objects");
+        fs::create_dir(&dir).unwrap();
+        let mut file = fs::File::create(dir.join("large.o")).unwrap();
+        file.set_len((16 << 20) + 1).unwrap();
+        let mtime = file.metadata().unwrap().modified().unwrap();
+        let original = key();
+        file.write_all(b"x").unwrap();
+        file.set_modified(mtime).unwrap();
+        assert_ne!(key(), original);
+        drop(file);
+        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[test]
