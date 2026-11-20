@@ -386,3 +386,49 @@ int main() {
         assert_eq!(common::run_lang(tag, &ir, cpp, opt, "cpp"), want, "{tag}");
     }
 }
+
+#[test]
+fn a_call_between_protected_calls_still_unwinds_to_its_caller() {
+    require_cc!();
+    let t = common::test_triple();
+    if t.contains("windows") && t != "x86_64-pc-windows-gnu" { return; }
+    let ir = r#"
+unwind
+decl @step(i64, i64) import
+decl @note() import nounwind
+decl @_Unwind_Resume(ptr) import cold
+func @three(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 1
+  call @step(v0, v1)
+  invoke block1, unwind block3
+block1:
+  v2 = iconst.i64 2
+  call @step(v0, v2)
+  v3 = iconst.i64 3
+  call @step(v0, v3)
+  invoke block2, unwind block3
+block2:
+  return
+block3: cold
+  e = landingpad
+  call @note()
+  call @_Unwind_Resume(e)
+  trap 1
+}
+"#;
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include "forge-test-personality.h"
+extern "C" void three(int64_t);
+extern "C" void step(int64_t chosen, int64_t step) { if (step == chosen) throw 1; }
+extern "C" void note() { std::printf("cleanup "); }
+int main() {
+    for (int i = 1; i <= 3; ++i) {
+        try { three(i); } catch (int) { std::printf("caught %d\n", i); }
+    }
+}
+"#;
+    assert_eq!(common::run_cpp("unprotected_gap", ir, cpp), "cleanup caught 1\ncaught 2\ncleanup caught 3\n");
+}

@@ -187,6 +187,35 @@ pub struct CallSite {
     pub catch: bool,
 }
 
+/// Include a gap that cannot unwind in a neighbouring call site's range.
+pub fn coalesce_call_sites(sites: &mut Vec<CallSite>, code_len: u32, mut non_call_gap: impl FnMut(u32, u32) -> bool) {
+    sites.sort_unstable_by_key(|s| s.start);
+    let mut kept = 0;
+    let mut end = 0;
+    for i in 0..sites.len() {
+        let mut site = sites[i];
+        let next_end = site.start + site.len;
+        if non_call_gap(end, site.start) {
+            if kept > 0 && (sites[kept - 1].pad, sites[kept - 1].catch) == (site.pad, site.catch) {
+                sites[kept - 1].len = next_end - sites[kept - 1].start;
+                end = next_end;
+                continue;
+            }
+            site.start = end;
+            site.len = next_end - end;
+        }
+        sites[kept] = site;
+        kept += 1;
+        end = next_end;
+    }
+    sites.truncate(kept);
+    if let Some(last) = sites.last_mut()
+        && non_call_gap(end, code_len)
+    {
+        last.len = code_len - last.start;
+    }
+}
+
 fn uleb(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7f) as u8;

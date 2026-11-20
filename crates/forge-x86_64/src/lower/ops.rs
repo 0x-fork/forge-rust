@@ -98,7 +98,7 @@ impl<'a> Lower<'a> {
                     self.c.has_calls = true;
                     call_clobbers(false)
                 };
-                let info = self.add_info(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY.with(RAX), clobbers, vararg_xmm: None });
+                let info = self.add_info(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY.with(RAX), clobbers, ..Default::default() });
                 self.emit(MInst::TlsAddr { target: RelocTarget::Data(data), info });
                 self.emit(MInst::Mov { rd, rm: rr(RAX) });
             }
@@ -1485,7 +1485,8 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let vararg_xmm = sig.variadic_from.filter(|_| !self.c.win64).map(|_| abi.num_xmm);
-        let info = self.add_info(CallInfo { uses, defs, clobbers: call_clobbers(self.c.win64), vararg_xmm });
+        let nounwind = matches!(target, Ok(RelocTarget::Func(id)) if self.decls.func(id).nounwind);
+        let info = self.add_info(CallInfo { uses, defs, clobbers: call_clobbers(self.c.win64), vararg_xmm, nounwind });
         match (target, callee) {
             (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
                 let kind = match &self.decls.func(id).name[crate::X86_INTRINSIC_PREFIX.len()..] {
@@ -1612,7 +1613,7 @@ impl<'a> Lower<'a> {
         for mi in regs { self.emit(mi); }
         self.c.has_calls = true;
         self.c.outgoing_size = self.c.outgoing_size.max(32);
-        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(xmm(0)), clobbers: call_clobbers(self.c.win64), vararg_xmm: None });
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(xmm(0)), clobbers: call_clobbers(self.c.win64), ..Default::default() });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
         if sig.returns[0].ty == Type::I128 {
             let slot = self.scratch_slot(16, 16);
@@ -1640,7 +1641,7 @@ impl<'a> Lower<'a> {
         self.emit(MInst::Mov { rd: rr(len), rm: l });
         self.c.has_calls = true;
         let uses = PRegSet::EMPTY.with(dst).with(src).with(len);
-        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: call_clobbers(self.c.win64), vararg_xmm: None });
+        let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: call_clobbers(self.c.win64), ..Default::default() });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
     }
 }
