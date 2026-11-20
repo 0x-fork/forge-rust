@@ -5,7 +5,7 @@
 //!   Weak definitions use ANY selection, strong definitions NODUPLICATES.
 //!   On AMD64 the COMDAT key already names the function, so strong text
 //!   sections only need the name `.text`. Anonymous data uses short local
-//!   keys in individual COMDATs. Near the 16-bit COFF section limit only weak
+//!   keys. Read-only constants with the same sole referrer may share a COMDAT. Near the 16-bit COFF section limit only weak
 //!   definitions have their own sections.
 //! * COFF relocations have no addend field: the addend of an `adrp` / `add`
 //!   pair is written into the instructions (byte offset, 21 bits).
@@ -14,7 +14,7 @@
 //! * Unwind information is `.pdata` / `.xdata` (see [`xdata`]), associated
 //!   with the function's COMDAT section.
 
-use forge_codegen::{Arch, CompiledFunction, RelocKind, Triple, UnwindInfo};
+use forge_codegen::{Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::pe;
 use object::write::{Comdat, Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection};
@@ -38,6 +38,51 @@ fn scope_of(l: Linkage) -> SymbolScope {
 
 fn err<T>(m: impl Into<String>) -> Result<T, ObjectError> {
     Err(ObjectError(m.into()))
+}
+
+#[derive(Clone, Copy)]
+enum Referrer {
+    Unseen,
+    One(IrSymbol),
+    Several,
+}
+
+/// Track the live input sections that can retain each allocation. Folding
+/// redirects references to the representative and removes the other bodies.
+fn data_referrers(
+    decls: &ModuleDecls,
+    funcs: &[(FuncId, CompiledFunction)],
+    fcanon: &[u32],
+    dcanon: &[u32],
+) -> Vec<Referrer> {
+    let mut owners = vec![Referrer::Unseen; dcanon.len()];
+    let mut record = |id: forge_ir::DataId, source| {
+        let owner = &mut owners[dcanon[id.index()] as usize];
+        match *owner {
+            Referrer::Unseen => *owner = Referrer::One(source),
+            Referrer::One(prev) if prev != source => *owner = Referrer::Several,
+            _ => {}
+        }
+    };
+    for (k, (fid, cf)) in funcs.iter().enumerate() {
+        if fcanon[k] == k as u32 {
+            for r in &cf.relocs {
+                if let RelocTarget::Data(id) = r.target {
+                    record(id, IrSymbol::Func(*fid));
+                }
+            }
+        }
+    }
+    for (i, d) in decls.datas.iter().enumerate() {
+        if dcanon[i] == i as u32 {
+            for r in &d.relocs {
+                if let IrSymbol::Data(id) = r.target {
+                    record(id, IrSymbol::Data(forge_ir::DataId::new(i)));
+                }
+            }
+        }
+    }
+    owners
 }
 
 pub(crate) fn write(
@@ -125,6 +170,10 @@ pub(crate) fn write(
         placements.push((sec, off));
     }
 
+    // Two private constants reached only from the same section survive GC
+    // together. One COMDAT suffices, including its section symbol and aux record.
+    let owners = if amd64 && fine { data_referrers(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
+    let mut by_owner = rustc_hash::FxHashMap::default();
     // Data objects.
     let mut data_place: Vec<Option<(SectionId, u64)>> = vec![None; decls.datas.len()];
     for (i, d) in decls.datas.iter().enumerate() {
@@ -150,9 +199,16 @@ pub(crate) fn write(
         let own = own_section(d.linkage) && !tls;
         // Anonymous allocations need a COMDAT for lld's dead stripping, but
         // neither the section nor its private key needs a long IR name.
-        let anon = amd64 && own && d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX)
+        let anon = amd64 && d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX)
             && matches!(d.kind, DataKind::ReadOnly | DataKind::Writable);
-        let sec = if own {
+        let group = match owners.get(i) {
+            Some(Referrer::One(owner)) if anon && d.kind == DataKind::ReadOnly && !d.bytes.is_empty() => Some((*owner, align)),
+            _ => None,
+        };
+        let existing = group.and_then(|key| by_owner.get(&key).copied());
+        let sec = if let Some(sec) = existing {
+            sec
+        } else if own {
             let sec = if anon {
                 let (name, kind) = if d.kind == DataKind::ReadOnly {
                     (b".rdata".as_slice(), SectionKind::ReadOnlyData)
@@ -179,7 +235,10 @@ pub(crate) fn write(
             flags: SymbolFlags::None,
         });
         syms.datas[i] = Some(sym);
-        if own {
+        if own && existing.is_none() {
+            if let Some(key) = group {
+                by_owner.insert(key, sec);
+            }
             comdat(&mut obj, d.linkage, sym, vec![sec]);
         }
         let off = if std == StandardSection::UninitializedData {
@@ -281,21 +340,9 @@ pub(crate) fn write(
             let xsec = section(&mut obj, b".xdata", &mut shared_xdata);
             let psec = section(&mut obj, b".pdata", &mut shared_pdata);
             let xoff = obj.append_section_data(xsec, &record, 4);
-            let xsym = if own {
-                obj.section_symbol(xsec)
-            } else {
-                // A label inside the shared section.
-                obj.add_symbol(Symbol {
-                    name: format!("$unwind${}", d.name).into_bytes(),
-                    value: xoff,
-                    size: 0,
-                    kind: SymbolKind::Data,
-                    scope: SymbolScope::Compilation,
-                    weak: false,
-                    section: SymbolSection::Section(xsec),
-                    flags: SymbolFlags::None,
-                })
-            };
+            // ADDR32NB encodes the offset in place. A shared .xdata needs
+            // just its section symbol, even when it holds thousands of records.
+            let xsym = obj.section_symbol(xsec);
             if let UnwindInfo::WindowsX64 { code_len, .. } = cf.unwind {
                 if !cf.lsda.is_empty() {
                     let handler = *personality.get_or_insert_with(|| {
@@ -315,11 +362,11 @@ pub(crate) fn write(
                 let at = obj.append_section_data(psec, &[0; 12], 4);
                 nb(&mut obj, psec, at, fsym, 0)?;
                 nb(&mut obj, psec, at + 4, fsym, i64::from(code_len))?;
-                nb(&mut obj, psec, at + 8, xsym, 0)?;
+                nb(&mut obj, psec, at + 8, xsym, xoff as i64)?;
             } else {
                 let at = obj.append_section_data(psec, &[0; 8], 4);
                 nb(&mut obj, psec, at, fsym, 0)?;
-                nb(&mut obj, psec, at + 4, xsym, 0)?;
+                nb(&mut obj, psec, at + 4, xsym, xoff as i64)?;
             }
             if own {
                 group.push(xsec);
@@ -583,6 +630,27 @@ mod tests {
         assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0);
         assert_eq!(section.data().unwrap(), &[1, 2, 3, 4]);
         assert!(obj.symbol_by_name(name).is_none());
+    }
+
+    #[test]
+    fn only_constants_kept_by_the_same_section_share_a_comdat() {
+        let m = forge_ir::parse::parse_module(r#"
+data @__forge_alloc.a local rodata align 1 = "a"
+data @__forge_alloc.b local rodata align 1 = "b"
+data @__forge_alloc.c local rodata align 1 = "c"
+data @__forge_alloc.d local rodata align 1 = "d"
+data @__forge_alloc.e local rodata align 1 = "a"
+data @__forge_alloc.f local rodata align 1 = "f"
+data @first export rodata align 8 zero 32 reloc 0 @__forge_alloc.a reloc 8 @__forge_alloc.b reloc 16 @__forge_alloc.c reloc 24 @__forge_alloc.f
+data @second export rodata align 8 zero 16 reloc 0 @__forge_alloc.d reloc 8 @__forge_alloc.c
+data @third export rodata align 8 zero 8 reloc 0 @__forge_alloc.e
+"#).unwrap();
+        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        let bytes = write(&target, &m.decls, &[], &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        // The reference to the folded copy of a in third also keeps a.
+        let sections: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".rdata")).map(|s| s.data().unwrap()).collect();
+        assert_eq!(sections, [b"a".as_slice(), b"bf", b"c", b"d"]);
     }
 
     #[test]
