@@ -455,19 +455,34 @@ impl Paths {
         if text.contains("$FORGE{") {
             return None;
         }
-        let mut t = text.replace(&self.out_dir, "$FORGE{OUT}");
-        if let Some((real, _)) = &self.build_out {
-            t = t.replace(real.as_str(), "$FORGE{BUILD_OUT}");
-        }
-        Some(t.replace(&self.target_dir, "$FORGE{TARGET}"))
+        Some(self.template_paths(text, false))
     }
 
     fn expand_template(&self, text: &str) -> String {
-        let mut t = text.replace("$FORGE{OUT}", &self.out_dir);
+        self.template_paths(text, true)
+    }
+
+    fn template_paths(&self, text: &str, expand: bool) -> String {
+        let mut result = text.to_owned();
+        // Replace narrower directories before the target root. Windows paths
+        // appear literally in dep-info and escaped in rustc's JSON messages.
+        let mut path = |real: &str, tag: &str| {
+            let mut replace = |spelling: &str, form: &str| {
+                let marker = format!("$FORGE{{{tag}{form}}}");
+                result = if expand { result.replace(&marker, spelling) } else { result.replace(spelling, &marker) };
+            };
+            if cfg!(windows) && real.contains('\\') {
+                replace(&real.replace('\\', r"\\"), "_JSON");
+                replace(&real.replace('\\', "/"), "_SLASH");
+            }
+            replace(real, "");
+        };
+        path(&self.out_dir, "OUT");
         if let Some((real, _)) = &self.build_out {
-            t = t.replace("$FORGE{BUILD_OUT}", real);
+            path(real, "BUILD_OUT");
         }
-        t.replace("$FORGE{TARGET}", &self.target_dir)
+        path(&self.target_dir, "TARGET");
+        result
     }
 }
 
@@ -479,7 +494,7 @@ fn find_target_dir(out_dir: &Path) -> Option<PathBuf> {
 /// Is `s` safe to substitute textually in dep-info (which escapes spaces)
 /// and JSON (which escapes quotes and backslashes)?
 fn plain_path(s: &str) -> bool {
-    !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '$' | '#'))
+    !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '$' | '#') || (c == '\\' && !cfg!(windows)))
 }
 
 /// Inputs to Apple's object writer and linker. Cargo can set them via [env]
@@ -712,7 +727,7 @@ pub fn level1_key(
 /// Source files and tracked environment variables from a rustc dep-info
 /// file.
 pub fn parse_depinfo(text: &str) -> (Vec<String>, Vec<(String, Option<String>)>) {
-    let unescape = |s: &str| s.replace("\\ ", " ").replace("\\\\", "\\");
+    let unescape = |s: &str| s.replace("\\ ", " ");
     let (mut files, mut env) = (Vec::new(), Vec::new());
     for line in text.lines() {
         if let Some(dep) = line.strip_prefix("# env-dep:") {
@@ -758,9 +773,10 @@ fn inputs_match(m: &Manifest, paths: &Paths, hashes: &mut HashMap<String, Option
 }
 
 fn json_string_field(line: &str, key: &str) -> Option<String> {
-    let start = line.find(&format!("\"{key}\":\""))? + key.len() + 4;
-    let end = line[start..].find('"')?;
-    Some(line[start..start + end].to_string())
+    let prefix = format!("\"{key}\":");
+    let (_, value) = line.split_once(&prefix)?;
+    let (crate::install::Json::Str(text), _) = crate::install::Json::parse_prefix(value)? else { return None };
+    Some(text)
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -770,16 +786,17 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 /// The files rustc wrote for this unit: (path relative to `--out-dir`,
 /// absolute path). Other units may share the directory, so files are
 /// matched by name, and files not written since `since` are stale leftovers.
-fn collect_outputs(inv: &Invocation, since: SystemTime) -> io::Result<Vec<(String, PathBuf)>> {
-    fn add(path: &Path, rel: String, since: SystemTime, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+fn collect_outputs(inv: &Invocation, since: SystemTime, before: Option<&HashMap<PathBuf, SystemTime>>) -> io::Result<Vec<(String, PathBuf)>> {
+    fn add(path: &Path, rel: String, since: SystemTime, before: Option<&HashMap<PathBuf, SystemTime>>, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
         let md = fs::symlink_metadata(path)?;
         if md.is_dir() {
             for e in fs::read_dir(path)? {
                 let e = e?;
-                add(&e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), since, out)?;
+                add(&e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), since, before, out)?;
             }
         } else if md.is_file() {
-            if md.modified()? >= since {
+            let modified = md.modified()?;
+            if modified >= since || before.is_some_and(|files| files.get(path) != Some(&modified)) {
                 out.push((rel, path.to_path_buf()));
             }
         } else {
@@ -795,7 +812,7 @@ fn collect_outputs(inv: &Invocation, since: SystemTime) -> io::Result<Vec<(Strin
         let rest = name.strip_prefix("lib").and_then(|n| n.strip_prefix(&stem)).or_else(|| name.strip_prefix(&stem));
         let ours = rest.is_some_and(|r| r.is_empty() || r.starts_with('.')) && !name.contains(".forge-tmp-");
         if ours && name != format!("{stem}.d") {
-            add(&e.path(), name, since, &mut out)?;
+            add(&e.path(), name, since, before, &mut out)?;
         }
     }
     out.sort();
@@ -1462,6 +1479,14 @@ impl Unit<'_> {
     /// stores them.
     fn compile(&self, rustc: &str, args: &[String], extra: &[String], mut why_not: Option<&'static str>) -> i32 {
         let started = SystemTime::now();
+        // NTFS can timestamp a new output just before SystemTime::now().
+        // Snapshot this unit's names so such outputs still reach the manifest.
+        #[cfg(windows)]
+        let mut before = collect_outputs(self.inv, UNIX_EPOCH, None).ok().map(|files| {
+            files.into_iter().filter_map(|(_, path)| Some((path.clone(), path.metadata().ok()?.modified().ok()?))).collect::<HashMap<_, _>>()
+        });
+        #[cfg(not(windows))]
+        let before = None;
         let clock = Instant::now();
         // With pipelining, cargo starts the dependents as soon as it sees
         // the metadata: its id must be on disk before that.
@@ -1496,7 +1521,16 @@ impl Unit<'_> {
             return exit.code.unwrap_or(1);
         }
         let ms = clock.elapsed().as_millis() as u64;
-        let outputs = match collect_outputs(self.inv, started) {
+        #[cfg(windows)]
+        if let Some(before) = &mut before {
+            // A reported file was rewritten even if it kept its timestamp.
+            for line in stderr_all.split(|&b| b == b'\n').filter_map(|l| std::str::from_utf8(l).ok()) {
+                if let Some(path) = json_string_field(line, "artifact") {
+                    before.remove(Path::new(&path));
+                }
+            }
+        }
+        let outputs = match collect_outputs(self.inv, started, before.as_ref()) {
             Ok(o) => o,
             Err(_) => {
                 session_log(self.ctx, "miss", self.inv, 0, ms, "unreadable outputs");
@@ -1505,13 +1539,22 @@ impl Unit<'_> {
         };
         // Hash the outputs: for their ids, and for the store.
         let needle = self.paths.target_dir.as_bytes();
+        #[cfg(windows)]
+        let other_spellings = {
+            let slash = self.paths.target_dir.replace('\\', "/");
+            let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+            [wide(&self.paths.target_dir), wide(&slash), slash.into_bytes()]
+        };
         let mut recorded = Vec::new();
         let mut bytes = 0;
         for (rel, path) in &outputs {
             let Ok(data) = fs::read(path) else { continue };
             let sha = sha256::hex_of(&data);
             write_id(path, &unit_id(&self.k1, &sha), self.complete);
-            if contains(&data, needle) {
+            let embeds_target = contains(&data, needle);
+            #[cfg(windows)]
+            let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(&data, n));
+            if embeds_target {
                 why_not = why_not.or(Some("output embeds the target directory"));
             }
             #[cfg(windows)]
@@ -2571,10 +2614,10 @@ mod tests {
             fs::write(out.join(name), name).unwrap();
         }
         let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
-        let names: Vec<String> = collect_outputs(&inv, before).unwrap().into_iter().map(|o| o.0).collect();
+        let names: Vec<String> = collect_outputs(&inv, before, Some(&HashMap::new())).unwrap().into_iter().map(|o| o.0).collect();
         assert_eq!(names, ["foo-abc.1.rcgu.o", "libfoo-abc.rlib", "libfoo-abc.rmeta"]);
         // Files older than the compilation are leftovers, not outputs.
-        assert!(collect_outputs(&inv, SystemTime::now() + std::time::Duration::from_secs(5)).unwrap().is_empty());
+        assert!(collect_outputs(&inv, SystemTime::now() + std::time::Duration::from_secs(5), None).unwrap().is_empty());
         let _ = fs::remove_dir_all(&f.dir);
     }
 }
