@@ -1311,16 +1311,17 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     };
     let home = store::forge_home();
     let dest = home.join("backend").join(PLUGIN);
+    let bin_dir = home.join("bin");
+    let bin = bin_dir.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
     let step = || -> std::io::Result<()> {
         fs::create_dir_all(home.join("backend"))?;
-        fs::create_dir_all(home.join("bin"))?;
+        fs::create_dir_all(&bin_dir)?;
         if plugin.canonicalize()? != dest.canonicalize().unwrap_or_default() {
             let _ = fs::remove_file(&dest);
             fs::copy(&plugin, &dest)?;
         }
         fs::write(version_marker(&dest), &tc.version)?;
         let exe = std::env::current_exe()?;
-        let bin = home.join("bin").join(format!("forge{}", std::env::consts::EXE_SUFFIX));
         if exe.canonicalize()? != bin.canonicalize().unwrap_or_default() {
             let _ = fs::remove_file(&bin);
             fs::copy(&exe, &bin)?;
@@ -1332,7 +1333,7 @@ pub fn setup_cmd(args: &[String]) -> i32 {
         return 1;
     }
     println!("backend  {}\n         for {}", dest.display(), tc.version.lines().next().unwrap_or(""));
-    println!("forge    {}  (add {} to PATH)", home.join("bin/forge").display(), home.join("bin").display());
+    println!("forge    {}  (add {} to PATH)", bin.display(), bin_dir.display());
     println!("store    {}", Store::default_root().display());
     0
 }
