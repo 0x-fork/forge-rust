@@ -158,6 +158,9 @@ pub(crate) fn native_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, abi: &'tcx FnAbi<'tcx, Ty<'
     if !std::iter::once(&abi.ret).chain(abi.args.iter()).any(direct_quad) {
         return abi;
     }
+    if matches!(abi.conv, CanonAbi::X86(rustc_abi::X86Call::SysV64)) {
+        tcx.dcx().fatal("rustc_codegen_forge: direct SysV64 f128 is not supported");
+    }
     let mut abi = abi.clone();
     for arg in std::iter::once(&mut abi.ret).chain(abi.args.iter_mut()) {
         if direct_quad(arg) { arg.make_indirect(); }
@@ -166,18 +169,15 @@ pub(crate) fn native_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, abi: &'tcx FnAbi<'tcx, Ty<'
 }
 
 pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Signature {
-    match fn_abi.conv {
-        CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C | CanonAbi::Custom => {}
-        // On the x86-64 SysV targets this explicit ABI is the default C
-        // ABI already implemented by Forge. Do not accept it on Windows,
-        // whose C ABI uses a different register/stack convention.
-        CanonAbi::X86(rustc_abi::X86Call::SysV64)
-            if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
-                && !tcx.sess.target.is_like_windows => {}
+    let call_conv = match fn_abi.conv {
+        CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C | CanonAbi::Custom => forge_ir::CallConv::Default,
+        CanonAbi::X86(rustc_abi::X86Call::SysV64) if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 => {
+            if tcx.sess.target.is_like_windows { forge_ir::CallConv::SysV64 } else { forge_ir::CallConv::Default }
+        }
         CanonAbi::X86(rustc_abi::X86Call::Win64)
-            if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && tcx.sess.target.is_like_windows => {}
+            if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && tcx.sess.target.is_like_windows => forge_ir::CallConv::Default,
         c => tcx.dcx().fatal(format!("rustc_codegen_forge: calling convention {c:?} is not supported")),
-    }
+    };
     let (ret_ptr, returns) = ret_abi_params(tcx, &fn_abi.ret);
     let mut params: Vec<AbiParam> = ret_ptr.into_iter().collect();
     let groups = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
@@ -206,7 +206,7 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
     for rest in args {
         params.extend(rest);
     }
-    Signature { params, returns, call_conv: Default::default(), variadic_from }
+    Signature { params, returns, call_conv, variadic_from }
 }
 
 // --------------------------------------------------------------- prelude

@@ -1274,22 +1274,23 @@ fn forward_pieces(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
     if !ty.is_int() || ty.bits() > 64 || mem.is_empty() {
         return None;
     }
-    let end = l.off.checked_add(l.size as i64)?;
     // (value, offset of the first wanted byte in it, position in the load)
     let mut pieces: SmallVec<[(Value, i64, i64); MAX_PIECES]> = SmallVec::new();
-    let mut pos = l.off;
-    while pos < end {
+    let mut at = 0i64;
+    while at < l.size as i64 {
+        let pos = l.off.wrapping_add(at);
         if pieces.len() == MAX_PIECES {
             return None;
         }
         let m = mem.iter().rev().find(|m| {
-            m.loc.base == l.base && m.loc.size <= 8 && m.loc.off <= pos && pos < m.loc.off + m.loc.size as i64 && {
+            m.loc.base == l.base && m.loc.size <= 8 && (pos.wrapping_sub(m.loc.off) as u64) < m.loc.size && {
                 let vt = f.value_type(m.val);
                 vt.is_int() && vt.bytes() as u64 == m.loc.size
             }
         })?;
-        pieces.push((m.val, pos - m.loc.off, pos - l.off));
-        pos = m.loc.off + m.loc.size as i64;
+        let skip = pos.wrapping_sub(m.loc.off);
+        pieces.push((m.val, skip, at));
+        at += m.loc.size as i64 - skip;
     }
     let mut acc: Option<Value> = None;
     for (v, skip, at) in pieces {
@@ -1358,11 +1359,10 @@ fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
         m.loc.base == l.base
             && m.loc.size == 16
             && f.value_type(m.val) == Type::V128
-            && m.loc.off <= l.off
-            && l.off + l.size as i64 <= m.loc.off + 16
-            && (l.off - m.loc.off) % l.size as i64 == 0
+            && (l.off.wrapping_sub(m.loc.off) as u64) <= 16 - l.size
+            && (l.off.wrapping_sub(m.loc.off) as u64).is_multiple_of(l.size)
     })?;
-    let lane = ((l.off - m.loc.off) / l.size as i64) as u8;
+    let lane = (l.off.wrapping_sub(m.loc.off) as u64 / l.size) as u8;
     let (i, v) = make1(f, InstData::ExtractLane { shape, lane, arg: m.val }, ty);
     out.push(i);
     Some(v)

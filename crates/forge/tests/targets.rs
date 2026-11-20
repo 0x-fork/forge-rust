@@ -72,3 +72,61 @@ fn windows_is_opt_in() {
     let err = compile("aarch64-pc-windows-msvc").unwrap_err().to_string();
     assert!(err.contains("experimental") && err.contains("FORGE_EXPERIMENTAL_WINDOWS"), "{err}");
 }
+
+#[test]
+fn aarch64_relaxed_atomic_stores_keep_their_access_width() {
+    use std::fmt::Write;
+    let mut source = String::from("func @clear(i64) export {\nblock0(p: i64):\n  zero = iconst.i64 0\n");
+    for i in 0..8 {
+        writeln!(source, "  k{i} = iconst.i64 {}\n  p{i} = iadd p, k{i}\n  atomic_store relaxed zero, p{i}", i * 8).unwrap();
+    }
+    source.push_str("  return\n}\n");
+    let m = forge::ir::parse::parse_module(&source).unwrap();
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        let isa = forge::lookup_isa(triple).unwrap();
+        let (funcs, _) = forge::compile_functions(&*isa, &m, 1).unwrap();
+        // Eight 64-bit STR XZR instructions. A vector store to two atomic
+        // locations does not guarantee a single-copy update to each word.
+        let stores = funcs[0].1.code.chunks_exact(4).filter(|w| {
+            u32::from_le_bytes((*w).try_into().unwrap()) & 0xffc0_001f == 0xf900_001f
+        }).count();
+        assert_eq!(stores, 8, "{triple}");
+    }
+}
+
+#[test]
+fn machine_code_cache_respects_aarch64_lse() {
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+
+    // Exercise two separate compiler processes sharing a store. A warm
+    // build for the baseline CPU must not reuse Armv8.1 atomic instructions.
+    let test = "machine_code_cache_respects_aarch64_lse";
+    let Some(path) = std::env::var_os("TEST_LSE_BODY_CACHE") else {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("lse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for lse in ["1", "0"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test]).env("TEST_LSE_BODY_CACHE", dir.join("cache"))
+                .env("FORGE_AARCH64_LSE", lse).status().unwrap();
+            assert!(status.success(), "LSE={lse}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    let mut ir = String::from("func @add(i64, i64) -> i64 export {\nblock0(p: i64, x: i64):\n");
+    for i in 0..32 {
+        writeln!(ir, "  v{i} = atomic_rmw.i64 add relaxed p, x").unwrap();
+    }
+    ir.push_str("  return v31\n}\n");
+    for i in 1..512 {
+        writeln!(ir, "func @f{i}() export {{\nblock0:\n  return\n}}").unwrap();
+    }
+    let mut m = forge::ir::parse::parse_module(&ir).unwrap();
+    m.decls.whole_program = true;
+    let isa = forge::lookup_isa("aarch64-unknown-linux-gnu").unwrap();
+    let build = || forge::compile_functions(&*isa, &m, 1).unwrap().0.remove(0).1.code;
+    let cold = build();
+    let warm = forge::ir::body_cache::with_body_cache(Some(path.into()), build);
+    assert!(cold == warm, "cached atomic code differs from a clean build");
+}

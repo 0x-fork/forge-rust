@@ -265,11 +265,31 @@ pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> 
 fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
     use ir::{InstData, Linkage, Signature, Type};
     let (names, malloc_align) = (&sa.names, sa.malloc_align.max(1));
-    let ids = [0, 1, 2].map(|k| module.decls.func_by_name(&names[k]).filter(|&id| module.decls.func(id).linkage == Linkage::Import));
+    const LIBC: [&str; 3] = ["malloc", "free", "realloc"];
+    let signature = |k| match k {
+        0 => Signature::new(&[Type::PTR], &[Type::PTR]),
+        1 => Signature::new(&[Type::PTR], &[]),
+        _ => Signature::new(&[Type::PTR, Type::PTR], &[Type::PTR]),
+    };
+    let ids = [0, 1, 2].map(|k| {
+        // A CGU may only take the symbol's address, or have its own local
+        // definition with this spelling. Such a declaration cannot serve as
+        // the target of the C allocator call.
+        let d = &module.decls;
+        let wrapper = d.func_by_name(&names[k]).filter(|&id| d.func(id).linkage == Linkage::Import)?;
+        if d.data_by_name(LIBC[k]).is_some()
+            || d.func_by_name(LIBC[k]).is_some_and(|id| {
+                let target = d.func(id);
+                target.linkage != Linkage::Import || target.sig != signature(k)
+            })
+        {
+            return None;
+        }
+        Some(wrapper)
+    });
     if ids.iter().all(|i| i.is_none()) {
         return;
     }
-    const LIBC: [&str; 3] = ["malloc", "free", "realloc"];
     let mut libc: [Option<ir::FuncId>; 3] = [None; 3];
     let decls = &mut module.decls;
     let mut todo: Vec<(ir::Inst, usize)> = Vec::new();
@@ -316,12 +336,7 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
                 _ => ([a[0], a[3]], 2),
             };
             let id = *libc[k].get_or_insert_with(|| {
-                let sig = match k {
-                    0 => Signature::new(&[Type::PTR], &[Type::PTR]),
-                    1 => Signature::new(&[Type::PTR], &[]),
-                    _ => Signature::new(&[Type::PTR, Type::PTR], &[Type::PTR]),
-                };
-                let id = decls.declare_func(LIBC[k], sig, Linkage::Import);
+                let id = decls.declare_func(LIBC[k], signature(k), Linkage::Import);
                 let nounwind = decls.func(old).nounwind;
                 decls.funcs[id.index()].nounwind |= nounwind;
                 id
@@ -366,7 +381,9 @@ pub fn compile_functions(
     let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
     let decls = &module.decls;
     let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
-    let cache = ir::body_cache::FunctionCache::open(module, "codegen", || &isa.triple().text);
+    let cache = isa.cache_features().and_then(|features| {
+        ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features))
+    });
     let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
         let (id, f) = work[k];
         let key = cache.as_ref().and_then(|c| c.key(f, decls));
@@ -424,4 +441,43 @@ pub fn compile_functions(
     }
     if let Some(c) = cache { c.publish(); }
     Ok((funcs, stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocator_fast_path_respects_existing_libc_declarations() {
+        let source = r#"
+decl @alloc(i64, i64) -> i64 import
+decl @dealloc(i64, i64, i64) import
+decl @resize(i64, i64, i64, i64) -> i64 import
+func @f() export {
+block0:
+  v0 = iconst.i64 16
+  v1 = call @alloc(v0, v0)
+  v2 = call @resize(v1, v0, v0, v0)
+  call @dealloc(v2, v0, v0)
+  return
+}
+"#;
+        let sa = SystemAlloc { names: ["alloc", "dealloc", "resize"].map(str::to_owned), malloc_align: 1 };
+        for (additional, expected) in [
+            ("", ["malloc", "realloc", "free"]),
+            ("decl @malloc() import", ["alloc", "realloc", "free"]),
+            ("decl @realloc(i64, i64) -> f64 import", ["malloc", "resize", "free"]),
+            ("data @free local rodata align 1 = \"x\"", ["malloc", "realloc", "dealloc"]),
+        ] {
+            let mut m = ir::parse::parse_module(&format!("{additional}\n{source}")).unwrap();
+            call_system_allocator(&mut m, &sa);
+            ir::verify::verify_module(&m).unwrap();
+            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            let calls: Vec<_> = f.layout_insts().filter_map(|(_, inst)| match *f.inst(inst) {
+                ir::InstData::Call { callee, .. } => Some(m.decls.func(callee).name.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(calls, expected);
+        }
+    }
 }

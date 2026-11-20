@@ -538,7 +538,7 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
 }
 
 /// The whole-program step (see `crate::lto`) of a whole-crate module.
-fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
+fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathBuf, PathBuf)>) -> Result<(), String> {
     use crate::backend::ir::Linkage;
     // Debugging aid: compile every module from its printed IR.
     if crate::env_flag("FORGE_IR_ROUNDTRIP") {
@@ -578,7 +578,7 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
             let mut own = decls.funcs.iter().map(|d| d.name.as_str())
                 .chain(decls.datas.iter().map(|d| d.name.as_str()))
                 .chain(module.asm_syms.iter().map(String::as_str));
-            let loaded = match crate::lto::take_or_read(&paths, &mut own) {
+            let (loaded, actual_key) = match crate::lto::take_or_read(&paths, &mut own) {
                 Ok(loaded) => loaded,
                 Err(e) if crate::lto::auto() => {
                     if crate::env_flag("FORGE_TIME") {
@@ -588,6 +588,13 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
                 }
                 Err(e) => return Err(e),
             };
+            // A hint may have predicted an object that disappeared or failed
+            // validation. Only publish under the generation actually compiled.
+            if let Some((object, _)) = cache
+                && object.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) != actual_key.as_deref()
+            {
+                *cache = None;
+            }
             let t1 = t0.elapsed();
             let mut private: std::collections::HashSet<String> = module.lto_private.drain(..).collect();
             let mut asm_syms: std::collections::HashSet<String> = module.asm_syms.iter().cloned().collect();
@@ -762,7 +769,7 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let mut module = module;
-    let cache = whole_program_cache(&module, &name);
+    let mut cache = whole_program_cache(&module, &name);
     if let Some((object, hint)) = &cache {
         let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
         if let Some(len) = crate::lto::cache_get(object, &tmp_file) {
@@ -791,7 +798,7 @@ fn emit_module(
         // A failed copy can leave a partial or read-only output behind.
         let _ = std::fs::remove_file(&tmp_file);
     }
-    whole_program(&mut module, &name)?;
+    whole_program(&mut module, &name, &mut cache)?;
     let t0 = Instant::now();
     if module.dump_ir {
         eprintln!("; ===== module {name} =====\n{}", module.module);
@@ -840,7 +847,7 @@ fn emit_module(
     // Only a whole program: without one (`whole_program` gave up on a
     // module it could not read) the object is the crate's alone.
     if let (Some((object, hint)), true) = (&cache, is_whole_program) {
-        crate::lto::cache_put(object, hint, &tmp_file);
+        crate::lto::cache_put(object, hint, &bytes);
     }
     let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
     if crate::env_flag("FORGE_TIME") {

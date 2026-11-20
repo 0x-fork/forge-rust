@@ -301,6 +301,7 @@ name = "rustc_codegen_forge"
 version = "0.1.0"
 dependencies = [
  "ar_archive_writer",
+ "blake3",
  "forge",
  "forge-ir",
  "object 0.37.3",

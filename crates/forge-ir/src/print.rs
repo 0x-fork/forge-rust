@@ -50,6 +50,7 @@ pub fn sig_to_string(sig: &Signature) -> String {
         CallConv::Default => {}
         CallConv::Fast => s.push_str(" fastcc"),
         CallConv::Cold => s.push_str(" coldcc"),
+        CallConv::SysV64 => s.push_str(" sysv64"),
     }
     s
 }

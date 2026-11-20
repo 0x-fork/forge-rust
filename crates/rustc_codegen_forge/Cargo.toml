@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["dylib"]
 
 [dependencies]
+blake3 = { version = "1", features = ["pure"] }
 forge = { workspace = true, optional = true }
 forge-ir.workspace = true
 smallvec.workspace = true

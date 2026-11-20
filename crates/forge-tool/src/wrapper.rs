@@ -28,7 +28,8 @@
 //! ## Dependency identity
 //!
 //! Next to each output file `F` the wrapper leaves a small id file holding
-//! `H(K1, sha256(F))`. A dependent hashes that id for its `--extern`. Since
+//! `K1` and `sha256(F)`. A dependent verifies the bytes before using
+//! `H(K1, sha256(F))` as the id of its `--extern`. Since
 //! `K1` contains the ids of the unit's own dependencies, an id covers the
 //! whole dependency graph below it, object code included; that is what
 //! makes caching a link step (a binary, a proc-macro) sound. An extern
@@ -608,6 +609,28 @@ fn tree_hash(dir: &Path) -> Option<String> {
     Some(h.hex())
 }
 
+/// A flat external archive directory can be keyed exactly. Other search
+/// paths can contain linker scripts, thin archives with external members,
+/// or an entire SDK. Let rustc resolve those on each build.
+fn external_archive_dir(dir: &Path) -> Option<String> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if !path.is_file() { return None; }
+        let bytes = fs::read(&path).ok()?;
+        if !bytes.starts_with(b"!<arch>\n") { return None; }
+        entries.push((entry.file_name(), sha256::hex_of(&bytes)));
+    }
+    entries.sort_unstable();
+    let mut h = Sha256::new();
+    for (name, digest) in entries {
+        h.field(name.as_encoded_bytes());
+        h.field(digest);
+    }
+    Some(h.hex())
+}
+
 fn build_script_directives(text: &str) -> String {
     let mut directives = String::new();
     let mut rerun = Vec::new();
@@ -635,25 +658,16 @@ fn build_script_directives(text: &str) -> String {
 
 /// Existing files named in a flag's value (`link-arg=-Wl,-T,script.ld`,
 /// `profile-use=/x/merged.profdata`, ...).
-fn mentioned_files(value: &str) -> Vec<PathBuf> {
+fn mentioned_files(value: &str, cwd: &Path) -> Vec<PathBuf> {
     value
         .split([',', '='])
         .flat_map(|piece| piece.split_whitespace().chain(piece.contains(char::is_whitespace).then_some(piece)))
         .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
         .flatten()
         .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
-        .map(PathBuf::from)
+        .map(|p| cwd.join(p))
         .filter(|p| p.is_file())
         .collect()
-}
-
-/// A file's content hash; for a big file (a linker binary), its size and
-/// modification time.
-fn file_stamp(path: &Path) -> String {
-    match fs::metadata(path) {
-        Ok(md) if md.len() > 16 << 20 => format!("big:{}", stamp(&md)),
-        _ => file_sha(path).unwrap_or_default(),
-    }
 }
 
 fn id_file(artifact: &Path) -> PathBuf {
@@ -667,12 +681,11 @@ fn stamp(md: &fs::Metadata) -> String {
 }
 
 /// Records the identity of an output file next to it (see module doc).
-fn write_id(artifact: &Path, id: &str, complete: bool) {
-    let Ok(md) = fs::metadata(artifact) else { return };
+fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
     let path = id_file(artifact);
     let _ = fs::create_dir_all(path.parent().unwrap());
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if fs::write(&tmp, format!("1\t{}\t{id}\t{}\n", stamp(&md), complete as u8)).is_ok() {
+    if fs::write(&tmp, format!("2\t{sha}\t{k1}\t{}\n", complete as u8)).is_ok() {
         let _ = fs::rename(&tmp, &path);
     }
 }
@@ -680,14 +693,14 @@ fn write_id(artifact: &Path, id: &str, complete: bool) {
 /// The identity of a file passed as `--extern`, and whether it covers the
 /// object code of everything below it.
 fn extern_id(artifact: &Path) -> (String, bool) {
-    let Ok(md) = fs::metadata(artifact) else { return ("missing".into(), false) };
+    let Some(sha) = file_sha(artifact) else { return ("missing".into(), false) };
     if let Ok(text) = fs::read_to_string(id_file(artifact))
-        && let Some(rest) = text.trim_end().strip_prefix(&format!("1\t{}\t", stamp(&md)))
-        && let Some((id, complete)) = rest.split_once('\t')
+        && let Some(rest) = text.trim_end().strip_prefix(&format!("2\t{sha}\t"))
+        && let Some((k1, complete)) = rest.split_once('\t')
     {
-        return (id.to_string(), complete == "1");
+        return (unit_id(k1, &sha), complete == "1");
     }
-    (format!("raw:{}", file_sha(artifact).unwrap_or_default()), false)
+    (format!("raw:{sha}"), false)
 }
 
 fn unit_id(k1: &str, content_sha: &str) -> String {
@@ -711,10 +724,10 @@ pub fn level1_key(
     let mut h = Sha256::new();
     let mut complete = true;
     let mut uncacheable = None;
-    let mut hash_tree = |h: &mut Sha256, path: &Path| {
-        match tree_hash(path) {
+    let mut hash_inputs = |h: &mut Sha256, digest: Option<String>| {
+        match digest {
             Some(digest) => h.field(digest),
-            None => uncacheable = Some("unreadable or cyclic build input directory"),
+            None => uncacheable = Some("untracked build input"),
         }
     };
     // FORGE_KEY_TRACE=<dir> writes what went into each key, to find out why
@@ -734,8 +747,8 @@ pub fn level1_key(
         // A linker script, an object file or a PGO profile named by a flag
         // is an input that no dep-info lists.
         if matches!(flag.as_str(), "-C" | "--codegen" | "-Z") {
-            for file in mentioned_files(value) {
-                h.field(file_stamp(&file));
+            for file in mentioned_files(value, Path::new(cwd)) {
+                hash_inputs(&mut h, file_sha(&file));
             }
         }
     }
@@ -761,11 +774,13 @@ pub fn level1_key(
     for (kind, path) in &inv.search_dirs {
         h.field(kind);
         h.field(paths.norm(path));
-        // Libraries a build script produced are inputs; system directories
-        // are identified by their path, as cargo does.
-        if path.starts_with(&paths.target_dir) {
-            hash_tree(&mut h, Path::new(path));
-        }
+        let dir = Path::new(cwd).join(path);
+        let digest = if dir.starts_with(&paths.target_dir) {
+            tree_hash(&dir)
+        } else {
+            external_archive_dir(&dir)
+        };
+        hash_inputs(&mut h, digest);
     }
     h.field("env");
     for (k, v) in env {
@@ -775,7 +790,7 @@ pub fn level1_key(
             // (`cargo:rustc-env=...` reaches rustc as an environment
             // variable that only this output identifies). If rustc consumes
             // a transcript as a source file, dep-info tracks its raw bytes.
-            hash_tree(&mut h, Path::new(v));
+            hash_inputs(&mut h, tree_hash(Path::new(v)));
             let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
             for output in ["run/stdout", "output"] {
                 let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
@@ -1533,7 +1548,7 @@ impl Unit<'_> {
             if self.store.materialize(&o.sha, &dest, o.exec)? == Method::Copy {
                 method = Method::Copy;
             }
-            write_id(&dest, &unit_id(&self.k1, &o.sha), self.complete);
+            write_id(&dest, &self.k1, &o.sha, self.complete);
             bytes += o.size;
         }
         if let Some((name, text)) = dep {
@@ -1568,7 +1583,7 @@ impl Unit<'_> {
                 && let Some(path) = std::str::from_utf8(line).ok().and_then(|l| json_string_field(l, "artifact"))
                 && let Some(sha) = file_sha(Path::new(&path))
             {
-                write_id(Path::new(&path), &unit_id(&self.k1, &sha), self.complete);
+                write_id(Path::new(&path), &self.k1, &sha, self.complete);
             }
         };
         let mut run = run_rustc(rustc, args, extra, self.sdkroot, on_line);
@@ -1622,7 +1637,7 @@ impl Unit<'_> {
         for (rel, path) in &outputs {
             let Ok(data) = fs::read(path) else { continue };
             let sha = sha256::hex_of(&data);
-            write_id(path, &unit_id(&self.k1, &sha), self.complete);
+            write_id(path, &self.k1, &sha, self.complete);
             let size = data.len() as u64;
             // A compressed IR body can still name the old target directory.
             // Its content address covers the exact on-disk bytes.
@@ -1761,8 +1776,8 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
         h.field(a);
         // A target specification, a codegen backend: files named by an
         // argument are part of the question.
-        for file in mentioned_files(a) {
-            h.field(file_stamp(&file));
+        for file in mentioned_files(a, Path::new(".")) {
+            h.field(file_sha(&file)?);
         }
     }
     // What rustc itself reads from the environment (`RUSTC_BOOTSTRAP`,
@@ -2495,6 +2510,43 @@ mod tests {
     }
 
     #[test]
+    fn rewritten_externs_cannot_reuse_a_transitive_id_by_preserving_mtime() {
+        let f = Fixture::new("extern-bytes");
+        let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
+        fs::write(&dep, b"old").unwrap();
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "producer", &sha, true);
+        assert_eq!(extern_id(&dep), (unit_id("producer", &sha), true));
+        let metadata = dep.metadata().unwrap();
+        fs::write(&dep, b"new").unwrap();
+        fs::OpenOptions::new().write(true).open(&dep).unwrap().set_modified(metadata.modified().unwrap()).unwrap();
+        let raw = (format!("raw:{}", file_sha(&dep).unwrap()), false);
+        assert_eq!(extern_id(&dep), raw);
+        fs::write(id_file(&dep), format!("1\t{}\tlegacy\t1\n", stamp(&metadata))).unwrap();
+        assert_eq!(extern_id(&dep), raw);
+        fs::remove_dir_all(&f.dir).unwrap();
+    }
+
+    #[test]
+    fn large_explicit_link_inputs_are_keyed_by_bytes() {
+        let f = Fixture::new("link-input");
+        let cmd = format!("{} -C link-arg=objects/large.o", f.cmdline());
+        let inv = Invocation::parse(&args(&cmd)).unwrap();
+        let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
+        let dir = f.dir.join("objects");
+        fs::create_dir(&dir).unwrap();
+        let mut file = fs::File::create(dir.join("large.o")).unwrap();
+        file.set_len((16 << 20) + 1).unwrap();
+        let mtime = file.metadata().unwrap().modified().unwrap();
+        let original = key();
+        file.write_all(b"x").unwrap();
+        file.set_modified(mtime).unwrap();
+        assert_ne!(key(), original);
+        drop(file);
+        fs::remove_dir_all(&f.dir).unwrap();
+    }
+
+    #[test]
     fn key_changes_with_everything_that_changes_the_output() {
         let mut f = Fixture::new("key");
         let base = f.cmdline();
@@ -2533,9 +2585,10 @@ mod tests {
         differs("a dependency's content", f.key_of(&base));
         // ... and so does one whose recorded identity changes.
         let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
-        write_id(&dep, "id-a", true);
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "id-a", &sha, true);
         differs("a dependency's id", f.key_of(&base));
-        write_id(&dep, "id-b", true);
+        write_id(&dep, "id-b", &sha, true);
         differs("a dependency's id (2)", f.key_of(&base));
         // An id that no longer describes the file on disk is ignored.
         let with_id = f.key_of(&base);
@@ -2563,6 +2616,25 @@ mod tests {
         fs::write(out.parent().unwrap().join("run/stdout"), "cargo:rustc-env=SECRET=1\n").unwrap();
         differs("what the build script told cargo", f.key_of(&base));
         let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn external_native_archives_invalidate_replays() {
+        let f = Fixture::new("external-native");
+        let dir = f.dir.join("native");
+        fs::create_dir(&dir).unwrap();
+        let archive = dir.join("libchoice.a");
+        let cmd = format!("{} -L native={}", f.cmdline(), dir.display());
+        let inv = Invocation::parse(&args(&cmd)).unwrap();
+        let key = || level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
+        fs::write(&archive, b"!<arch>\nfirst").unwrap();
+        let (first, _, reason) = key();
+        assert!(reason.is_none());
+        fs::write(&archive, b"!<arch>\nother").unwrap();
+        assert_ne!(key().0, first);
+        fs::write(&archive, b"!<thin>\n").unwrap();
+        assert!(key().2.is_some());
+        fs::remove_dir_all(f.dir).unwrap();
     }
 
     #[test]
@@ -2653,9 +2725,10 @@ mod tests {
         let complete = |f: &Fixture| level1_key(&f.ctx, &inv, "/p", &f.paths, &f.env, &[], true).1;
         assert!(!complete(&f), "a dependency built outside forge has no id");
         let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
-        write_id(&dep, "id", false);
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "id", &sha, false);
         assert!(!complete(&f), "incompleteness propagates");
-        write_id(&dep, "id", true);
+        write_id(&dep, "id", &sha, true);
         assert!(complete(&f));
         let _ = fs::remove_dir_all(&f.dir);
     }

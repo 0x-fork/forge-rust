@@ -70,6 +70,9 @@ impl TargetIsa for Aarch64Isa {
     fn triple(&self) -> &Triple {
         &self.triple
     }
+    fn cache_features(&self) -> Option<u64> {
+        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2)
+    }
     fn compile_function(
         &self,
         decls: &ModuleDecls,

@@ -105,6 +105,10 @@ impl TargetIsa for X64Isa {
     fn triple(&self) -> &Triple {
         &self.triple
     }
+    fn cache_features(&self) -> Option<u64> {
+        // SIMD features are encoded in the input IR. The triple selects the ABI.
+        Some(0)
+    }
     fn compile_function(
         &self,
         decls: &ModuleDecls,

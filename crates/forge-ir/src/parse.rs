@@ -354,6 +354,17 @@ impl<'a> P<'a> {
             }
         }
     }
+    fn integer<T: TryFrom<i128>>(&mut self, field: &str) -> R<T> {
+        let value = self.int()?;
+        T::try_from(value).map_or_else(|_| self.err(format!("{field} out of range")), Ok)
+    }
+
+    fn alignment(&mut self) -> R<u32> {
+        let n: u32 = self.integer("alignment")?;
+        if !n.is_power_of_two() { return self.err("alignment must be a power of two"); }
+        Ok(n)
+    }
+
     fn string(&mut self) -> R<String> {
         match self.next() {
             Some(Tok::Str(i)) => Ok(String::from_utf8_lossy(&self.lexed.strings[i]).into_owned()),
@@ -373,21 +384,12 @@ impl<'a> P<'a> {
         matches!(self.peek(), None | Some(Tok::Newline))
     }
     /// Optional `+N` / `-N` offset (lexed as a signed Int, or `+` then Int).
-    fn offset(&mut self) -> R<i64> {
-        if self.eat_punct('+') {
-            return Ok(self.int()? as i64);
+    fn offset<T: TryFrom<i128> + Default>(&mut self) -> R<T> {
+        if self.eat_punct('+') || matches!(self.peek(), Some(Tok::Int(_))) {
+            self.integer("offset")
+        } else {
+            Ok(T::default())
         }
-        if let Some(Tok::Int(v)) = self.peek() {
-            let v = self.lexed.integers[*v];
-            // Offsets are always written with an explicit sign; a following
-            // signed integer token immediately after an operand is an offset.
-            let tok_text_signed = v < 0 || self.pos > 0;
-            if tok_text_signed {
-                self.pos += 1;
-                return Ok(v as i64);
-            }
-        }
-        Ok(0)
     }
     fn ty(&mut self) -> R<Type> {
         let s = self.ident()?;
@@ -400,7 +402,9 @@ impl<'a> P<'a> {
             loop {
                 if matches!(self.peek(), Some(Tok::Ellipsis)) {
                     self.pos += 1;
-                    sig.variadic_from = Some(sig.params.len() as u16);
+                    if sig.variadic_from.is_some() { return self.err("duplicate variadic marker"); }
+                    let Ok(n) = sig.params.len().try_into() else { return self.err("too many fixed parameters"); };
+                    sig.variadic_from = Some(n);
                     if self.eat_punct(')') {
                         break;
                     }
@@ -425,6 +429,8 @@ impl<'a> P<'a> {
             sig.call_conv = CallConv::Fast;
         } else if self.eat_ident("coldcc") {
             sig.call_conv = CallConv::Cold;
+        } else if self.eat_ident("sysv64") {
+            sig.call_conv = CallConv::SysV64;
         }
         Ok(sig)
     }
@@ -536,7 +542,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     } else {
                         let sym = p.sym()?.to_string();
                         let name = p.string()?;
-                        let (file, line) = (p.int()? as u32, p.int()? as u32);
+                        let (file, line) = (p.integer("debug file")?, p.integer("debug line")?);
                         let linkage_name = if p.at_eol() { sym.clone() } else { p.string()? };
                         dfuncs.push((sym, DebugFunc { func: FuncId::new(0), name, linkage_name, file, line }));
                     }
@@ -585,23 +591,37 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     for (id, ci, pos) in datas {
         let mut p = P { lexed: &chunks[ci], pos };
         p.expect_ident("align")?;
-        let align = p.int()? as u32;
+        let align = p.alignment()?;
+        let zeroed = m.decls.data(id).kind == DataKind::Zeroed;
         let (bytes, mut relocs) = if p.eat_ident("zero") {
-            (vec![0u8; p.int()? as usize], Vec::new())
+            let size: usize = p.integer("zero-fill size")?;
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(size).is_err() { return p.err("zero-fill size too large"); }
+            bytes.resize(size, 0);
+            (bytes, Vec::new())
         } else {
             p.expect_punct('=')?;
             let bytes = match p.next() {
                 Some(Tok::Str(i)) => p.lexed.strings[i].clone(),
                 _ => return p.err("expected string"),
             };
+            if zeroed && bytes.iter().any(|&b| b != 0) {
+                return p.err("nonzero initializer for bss");
+            }
             (bytes, Vec::new())
         };
         while p.eat_ident("reloc") {
-            let offset = p.int()? as u32;
+            let offset: u32 = p.integer("relocation offset")?;
+            if zeroed || bytes.len().saturating_sub(offset as usize) < Type::PTR.bytes() as usize {
+                return p.err("relocation has no initialized pointer-sized slot");
+            }
             let name = p.sym()?;
             let target = lookup_sym(&m, name).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)?;
             let addend = p.offset()?;
             relocs.push(DataReloc { offset, target, addend });
+        }
+        if !p.at_eol() {
+            return p.err("unexpected token after data contents");
         }
         m.decls.define_data(id, align, bytes, relocs);
     }
@@ -684,32 +704,39 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         }
         let first = p.ident()?;
         if first == "loc" && matches!(p.peek(), Some(Tok::Int(_))) {
-            loc = p.int()? as u32;
+            loc = p.integer("source location")?;
             continue;
         }
         // slot / sig decls
         if first.starts_with("ss") && p.peek() == Some(&Tok::Punct('=')) {
             p.pos += 1;
             p.expect_ident("slot")?;
-            let size = p.int()? as u32;
+            let size = p.integer("stack slot size")?;
             p.expect_ident("align")?;
-            let align = p.int()? as u32;
+            let align = p.alignment()?;
+            if first.strip_prefix("ss").and_then(|n| n.parse().ok()) != Some(f.slots.len()) {
+                return p.err("stack slot declarations must be numbered in order");
+            }
             f.create_stack_slot(size, align);
             continue;
         }
         if first == "opt_cap" && cur.is_none() {
-            f.opt_cap = p.int()? as u8;
+            f.opt_cap = p.integer("optimization level")?;
+            if f.opt_cap > 3 { return p.err("invalid optimization level"); }
             continue;
         }
         if first == "pre_opt" && cur.is_none() {
             f.pre_opt = true;
-            f.heap_promoted = p.int()? as u32;
+            f.heap_promoted = p.integer("promoted size")?;
             continue;
         }
         if matches!(first, "ro_args" | "deref_args" | "noalias_args") && cur.is_none() {
             let mut l = Vec::new();
             while !p.at_eol() {
-                l.push(p.int()? as u32);
+                l.push(p.integer("argument attribute")?);
+            }
+            if first != "noalias_args" && l.len() % 2 != 0 {
+                return p.err(format!("{first} requires index and byte-count pairs"));
             }
             match first {
                 "ro_args" => f.ro_args = l.chunks(2).map(|c| (c[0], c[1])).collect(),
@@ -721,6 +748,9 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         if first.starts_with("sig") && p.peek() == Some(&Tok::Punct('=')) {
             p.pos += 1;
             let s = p.sig()?;
+            if first.strip_prefix("sig").and_then(|n| n.parse().ok()) != Some(f.sigs.len()) {
+                return p.err("signature declarations must be numbered in order");
+            }
             f.sigs.push(s);
             continue;
         }
@@ -878,7 +908,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
     if let Some(shape) = suffix.and_then(VecShape::from_name) {
         let lane_u8 = |p: &mut P<'_>| -> R<u8> {
             let l = p.int()?;
-            if l < 0 || l as u32 >= shape.lanes() { p.err("lane index out of range") } else { Ok(l as u8) }
+            if !(0..i128::from(shape.lanes())).contains(&l) { p.err("lane index out of range") } else { Ok(l as u8) }
         };
         let inst = match base {
             "splat" => {
@@ -1014,7 +1044,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let ty = suffix_ty(p)?;
             let fl = flags(p);
             let addr = val!();
-            let offset = p.offset()? as i32;
+            let offset = p.offset()?;
             f.make_inst(InstData::Load { ty, flags: fl, addr, offset }, &[ty])
         }
         "store" => {
@@ -1022,7 +1052,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let value = val!();
             comma!();
             let addr = val!();
-            let offset = p.offset()? as i32;
+            let offset = p.offset()?;
             f.make_inst(InstData::Store { flags: fl, value, addr, offset }, &[])
         }
         "variadic_start" => f.make_inst(InstData::VariadicStart, &[Type::PTR]),
@@ -1032,12 +1062,12 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             if slot >= f.slots.len() {
                 return p.err("undefined stack slot");
             }
-            let offset = p.offset()? as i32;
+            let offset = p.offset()?;
             f.make_inst(InstData::StackAddr { slot: StackSlot::new(slot), offset }, &[Type::PTR])
         }
         "symbol_addr" => {
             let sym = symref(p)?;
-            let offset = p.offset()? as i32;
+            let offset = p.offset()?;
             f.make_inst(InstData::SymbolAddr { sym, offset }, &[Type::PTR])
         }
         "tls_addr" => match symref(p)? {
@@ -1174,7 +1204,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             f.make_inst(InstData::Invoke { normal, unwind, catch }, &[])
         }
         "trap" => {
-            let code = if p.at_eol() { 0 } else { p.int()? as u16 };
+            let code = if p.at_eol() { 0 } else { p.integer("trap code")? };
             f.make_inst(InstData::Trap { code: TrapCode(code) }, &[])
         }
         _ => {
@@ -1224,4 +1254,37 @@ fn parse_bc<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>) -> R<BlockC
     let block = cx.block(f, name).block;
     let args = if p.peek() == Some(&Tok::Punct('(')) { parse_args(p, f, cx)? } else { Vec::new() };
     Ok(f.block_call(block, &args))
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::parse_module;
+
+    #[test]
+    fn data_relocations_require_a_complete_initialized_pointer_slot() {
+        for data in ["rodata align 1 zero 8 reloc 1 @x", "data align 8 zero 8 reloc 4294967295 @x",
+            "bss align 8 zero 8 reloc 0 @x", "bss align 1 = \"a\"", "rodata align 1 zero 8 junk"] {
+            assert!(parse_module(&format!("data @x local {data}")).is_err(), "{data}");
+        }
+        let m = parse_module("data @x local rodata align 1 zero 9 reloc 1 @x-4").unwrap();
+        assert_eq!(m.decls.datas[0].relocs[0].offset, 1);
+        assert_eq!(m.decls.datas[0].relocs[0].addend, -4);
+    }
+
+    #[test]
+    fn malformed_layout_and_argument_metadata_are_parse_errors() {
+        for decl in ["data @x local bss align 1 zero -1", "data @x local bss align 1 zero 18446744073709551616",
+            "data @x local bss align 3 zero 1", "decl @f(i64, ... i64, ...) import"] {
+            assert!(parse_module(decl).is_err(), "{decl}");
+        }
+        for item in ["ro_args 0", "deref_args 0 8 1", "noalias_args -1", "pre_opt 4294967296", "opt_cap 256",
+            "ss0 = slot -1 align 8", "ss3 = slot 8 align 8", "sig2 = (i64)", "loc -1", "trap 65536",
+            "v1 = load.i8 v0+4294967296", "v1 = extractlane.i8x16 v0, 4294967296"] {
+            let src = format!("func @f(i64) export {{\n{item}\nblock0(v0: i64):\n  return\n}}\n");
+            let src = if item.starts_with("v1") || item.starts_with("trap") {
+                format!("func @f(i64) export {{\nblock0(v0: i64):\n  {item}\n  return\n}}\n")
+            } else { src };
+            assert!(parse_module(&src).is_err(), "{item}");
+        }
+    }
 }

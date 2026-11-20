@@ -1720,3 +1720,68 @@ int main(void) {
         assert_eq!(dis.matches("str\t").count(), 3, "{dis}");
     }
 }
+
+#[test]
+fn paired_float_loads_respect_aliases_at_the_signed_offset_boundary() {
+    require_cc!();
+    let ir = r#"
+func @read_after_store(i64, f64) -> f64 export {
+block0(v0: i64, v1: f64):
+  v2 = iconst.i64 9223372036854775792
+  v3 = iadd v0, v2
+  v4 = load.f64 v3
+  v5 = iconst.i64 9223372036854775799
+  v6 = iadd v0, v5
+  store v1, v6+1
+  v7 = iconst.i64 9223372036854775800
+  v8 = iadd v0, v7
+  v9 = load.f64 v8
+  v10 = fadd v4, v9
+  return v10
+}
+"#;
+    let c = r#"
+#include <stdint.h>
+#include <stdio.h>
+extern double read_after_store(uint64_t, double);
+int main(void) {
+    double pair[] = { 1.0, 2.0 };
+    uint64_t base = (uintptr_t)pair - UINT64_C(9223372036854775792);
+    printf("%.0f\n", read_after_store(base, 42.0));
+}
+"#;
+    assert_eq!(common::run("pair_alias_wrap", ir, c).trim(), "43");
+}
+
+#[test]
+fn byte_store_invalidates_a_wide_load_across_signed_offset_boundary() {
+    require_cc!();
+    let ir = r#"
+func @overlap(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 9223372036854775804
+  v2 = iadd v0, v1
+  v3 = iconst.i64 0
+  store v3, v2
+  v4 = iconst.i64 -9223372036854775808
+  v5 = iadd v0, v4
+  v6 = iconst.i8 42
+  store v6, v5
+  v7 = load.i64 v2
+  return v7
+}
+"#;
+    let c = r#"
+#include <stdint.h>
+#include <stdio.h>
+extern uint64_t overlap(uint64_t);
+int main(void) {
+    uint64_t n = 0;
+    uint64_t base = (uintptr_t)&n - UINT64_C(9223372036854775804);
+    printf("%d\n", overlap(base) == (UINT64_C(42) << 32));
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("partial_alias_wrap", ir, c, opt).trim(), "1", "{opt:?}");
+    }
+}

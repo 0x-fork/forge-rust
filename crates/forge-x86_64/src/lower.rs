@@ -868,7 +868,8 @@ impl<'a> Lower<'a> {
     fn lower_params(&mut self) -> R<()> {
         let f = self.f;
         let abi = classify(&f.sig, &[], self.c.win64)?;
-        if self.c.win64 && let Some(count) = f.sig.variadic_from {
+        let win64 = crate::abi::uses_win64(&f.sig, self.c.win64);
+        if win64 && let Some(count) = f.sig.variadic_from {
             for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(usize::from(count)) {
                 self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: AMode::InArg { off: 8 * i as i32 } });
             }
@@ -893,7 +894,7 @@ impl<'a> Lower<'a> {
                 }
                 let ty = self.ty(p);
                 let rd = if used { self.vreg(p) } else { sret.unwrap() };
-                if self.c.win64 && ty == Type::V128 {
+                if win64 && ty == Type::V128 {
                     let ptr = match l {
                         ArgLoc::Reg(p) => rr(p),
                         ArgLoc::Stack(off) => {
@@ -1112,7 +1113,11 @@ impl<'a> Lower<'a> {
         };
         // A Win64 void wrapper may discard a scalar return in a volatile
         // register. Both functions must still agree on hidden sret operands.
-        let discarded = self.c.win64 && f.sig.returns.is_empty() && self.c.sret.is_none()
+        let win64 = crate::abi::uses_win64(sig, self.c.win64);
+        if win64 != crate::abi::uses_win64(&f.sig, self.c.win64) {
+            return None;
+        }
+        let discarded = win64 && f.sig.returns.is_empty() && self.c.sret.is_none()
             && sig.params.iter().all(|p| p.purpose != ArgPurpose::StructReturn)
             && sig.returns.len() == 1 && sig.returns[0].ty.is_int() && sig.returns[0].ty.bits() <= 64;
         if sig.variadic_from.is_some() || (!discarded && sig.returns != f.sig.returns) {
@@ -1140,8 +1145,8 @@ impl<'a> Lower<'a> {
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
         // A Win64 tail call inherits the caller's 32-byte home area. A vector
         // argument would point into a temporary in the departing frame.
-        let home_size = if self.c.win64 { 32 } else { 0 };
-        if self.c.win64 && sig.params.iter().any(|p| p.ty == Type::V128) {
+        let home_size = if win64 { 32 } else { 0 };
+        if win64 && sig.params.iter().any(|p| p.ty == Type::V128) {
             return None;
         }
         (abi.stack_size == home_size && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)

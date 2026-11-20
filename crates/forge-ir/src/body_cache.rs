@@ -2,6 +2,7 @@
 //! phase-specific inputs after inlining or before machine code generation.
 //! The body key also covers SSA numbering, layout and unused table entries.
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,8 +40,32 @@ const MAX_BYTES: u64 = 256 << 20;
 #[derive(Default)]
 struct Changes {
     bytes: usize,
-    entries: Vec<(FuncId, Entry)>,
+    entries: BTreeMap<FuncId, Entry>,
+    // Keep the same prefix of function IDs regardless of worker completion order.
+    cutoff: Option<FuncId>,
 }
+
+impl Changes {
+    fn insert(&mut self, id: FuncId, entry: Entry, budget: usize) {
+        // Upper bounds for bincode's u32 ID, digest and byte-string length.
+        let cost = |e: &Entry| 5 + 32 + 9 + e.body.len();
+        if self.cutoff.is_some_and(|first| id >= first) || cost(&entry) > budget {
+            return;
+        }
+        self.bytes += cost(&entry);
+        if let Some(old) = self.entries.insert(id, entry) {
+            self.bytes -= cost(&old);
+        }
+        while self.bytes > budget {
+            let (evicted, old) = self.entries.pop_last().unwrap();
+            self.cutoff = Some(evicted);
+            self.bytes -= cost(&old);
+        }
+    }
+}
+
+// Reserve the map length in the serialized snapshot.
+const ENTRY_BUDGET: usize = MAX_BYTES as usize - 9;
 
 pub struct FunctionCache {
     path: PathBuf,
@@ -157,26 +182,25 @@ impl FunctionCache {
             .serialize_into(&mut body, f)
             .is_ok()
         {
-            let mut changed = self.changed.lock().unwrap();
-            if body.len() <= (MAX_BYTES as usize).saturating_sub(changed.bytes) {
-                changed.bytes += body.len();
-                changed.entries.push((id, Entry { key, body }));
-            }
+            self.changed.lock().unwrap().insert(id, Entry { key, body }, ENTRY_BUDGET);
         }
     }
 
     pub fn publish(self) {
         use std::io::Write;
-        let changes = self.changed.into_inner().unwrap().entries;
+        let mut changes = self.changed.into_inner().unwrap();
         // A handful of misses costs less to redo than replacing a large snapshot.
-        if changes.len() <= self.previous.len() / 100 {
+        if changes.entries.len() <= self.previous.len() / 100 && changes.cutoff.is_none() {
             return;
         }
-        let mut entries = self.previous;
-        entries.extend(changes);
+        for (id, entry) in self.previous {
+            if !changes.entries.contains_key(&id) {
+                changes.insert(id, entry, ENTRY_BUDGET);
+            }
+        }
         let Ok(bytes) = bincode::DefaultOptions::new()
             .with_limit(MAX_BYTES)
-            .serialize(&entries)
+            .serialize(&changes.entries)
         else {
             return;
         };
@@ -228,6 +252,27 @@ fn read_snapshot(path: &std::path::Path) -> Option<FxHashMap<FuncId, Entry>> {
 mod tests {
     use super::*;
     use crate::{DataKind, DataReloc, Linkage, Signature};
+
+    #[test]
+    fn bounded_snapshots_ignore_worker_completion_order() {
+        fn snapshot(order: &[u32], budget: usize) -> (Vec<u32>, Vec<u8>) {
+            let mut changes = Changes::default();
+            for &id in order {
+                let body = vec![id as u8; [14, 5, 25, 1][id as usize]];
+                changes.insert(FuncId(id), Entry { key: [0; 32], body }, budget);
+            }
+            let ids = changes.entries.keys().map(|id| id.0).collect();
+            let bytes = bincode::DefaultOptions::new().serialize(&changes.entries).unwrap();
+            assert!(bytes.len() <= budget + 9);
+            (ids, bytes)
+        }
+        for budget in [130, 1024] {
+            let forward = snapshot(&[0, 1, 2, 3], budget);
+            assert_eq!(forward.0, if budget == 130 { vec![0, 1] } else { vec![0, 1, 2, 3] });
+            assert_eq!(forward, snapshot(&[3, 2, 1, 0], budget));
+            assert_eq!(forward, snapshot(&[2, 0, 3, 1], budget));
+        }
+    }
 
     #[test]
     fn snapshot_matches_the_function_and_its_transitive_inputs() {

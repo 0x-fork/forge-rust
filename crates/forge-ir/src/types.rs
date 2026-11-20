@@ -203,6 +203,8 @@ pub enum CallConv {
     /// identical to `Default`.
     Fast,
     Cold,
+    /// Explicit System V AMD64 convention on a Windows target.
+    SysV64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug, Default)]

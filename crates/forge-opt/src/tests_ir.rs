@@ -7674,6 +7674,18 @@ block2:
     }
 }
 
+#[test]
+fn unwinding_panic_names_do_not_imply_readonly_or_nocapture() {
+    for name in ["_ZN4demo9panicking4save17h1234567890abcdefE",
+        "_ZN4core9panicking9panic_fmt17h1234567890abcdefE"] {
+        let m = parse(&format!("unwind\ndecl @{name}(i64) import noreturn\n\
+            func @wrapper(i64) export {{\nblock0(v0: i64):\n  call @{name}(v0)\n  trap 0\n}}\n"));
+        let table = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
+        let summary = table.get(m.decls.func_by_name("wrapper").unwrap()).unwrap();
+        assert!(!summary.no_write && !summary.arg_readonly(0) && !summary.arg_nocapture(0), "{name}: {summary:?}");
+    }
+}
+
 /// [`attr_passes`] with entry params `noalias` of `func` marked `noalias`.
 fn noalias_passes(src: &str, func: &str, noalias: &[u32], list: &[&str]) -> Module {
     let mut m = parse(src);

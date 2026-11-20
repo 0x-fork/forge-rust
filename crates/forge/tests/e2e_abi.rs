@@ -1103,3 +1103,36 @@ int main(void) {
         assert_eq!(dis.matches("tbz\t").count() + dis.matches("tbnz\t").count(), 2, "{dis}");
     }
 }
+
+#[test]
+fn win64_preserves_nonvolatile_registers_across_sysv_calls() {
+    if common::test_triple() != "x86_64-pc-windows-gnu" { return; }
+    require_cc!();
+    let ir = r#"
+decl @clobber() sysv64 import
+func @bridge() export {
+block0:
+  call @clobber()
+  return
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <emmintrin.h>
+extern void bridge(void);
+__attribute__((sysv_abi, noinline)) void clobber(void) {
+    __asm__ volatile("xor %%esi, %%esi; xor %%edi, %%edi; pxor %%xmm6, %%xmm6; pxor %%xmm15, %%xmm15"
+                     ::: "rsi", "rdi", "xmm6", "xmm15");
+}
+int main(void) {
+    register uint64_t a __asm__("rsi") = 41, b __asm__("rdi") = 42;
+    register __m128i x __asm__("xmm6") = _mm_set1_epi32(43), y __asm__("xmm15") = _mm_set1_epi32(44);
+    __asm__ volatile("" : "+r"(a), "+r"(b), "+x"(x), "+x"(y));
+    bridge();
+    __asm__ volatile("" : "+r"(a), "+r"(b), "+x"(x), "+x"(y));
+    printf("%d\n", a == 41 && b == 42 && _mm_cvtsi128_si32(x) == 43 && _mm_cvtsi128_si32(y) == 44);
+}
+"#;
+    assert_eq!(common::run("mixed_sysv_clobbers", ir, c).trim(), "1");
+}

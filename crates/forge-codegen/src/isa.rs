@@ -385,6 +385,11 @@ impl CodegenContext {
 pub trait TargetIsa: Send + Sync {
     fn name(&self) -> &'static str;
     fn triple(&self) -> &Triple;
+    /// Configuration beyond the triple that selects machine instructions.
+    /// Backends opt into persistent code caching by providing this key.
+    fn cache_features(&self) -> Option<u64> {
+        None
+    }
     fn pointer_bytes(&self) -> u32 {
         8
     }

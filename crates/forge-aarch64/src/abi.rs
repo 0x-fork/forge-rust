@@ -60,6 +60,9 @@ fn align_up(v: u32, a: u32) -> u32 {
 /// Classifies `sig` for a call passing `nargs` arguments (more than the
 /// signature's params only for variadic calls; extra args use `extra_tys`).
 pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Result<AbiInfo, CodegenError> {
+    if sig.call_conv == forge_ir::CallConv::SysV64 {
+        return Err(CodegenError::Abi("sysv64 requires an x86-64 target".into()));
+    }
     let darwin = platform == Platform::Darwin;
     // Windows: no argument of a variadic function, named or not, uses the
     // floating-point registers.

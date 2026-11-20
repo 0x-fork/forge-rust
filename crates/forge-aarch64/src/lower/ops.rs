@@ -40,13 +40,7 @@ impl<'a> Lower<'a> {
             InstData::Load { ty, flags, addr, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
-                if flags.contains(MemFlags::VOLATILE) {
-                    self.emit(MInst::CompilerBarrier);
-                }
-                self.emit(MInst::Load { op: load_op(ty), rd, mem });
-                if flags.contains(MemFlags::VOLATILE) {
-                    self.emit(MInst::CompilerBarrier);
-                }
+                self.emit_access(MInst::Load { op: load_op(ty), rd, mem }, flags.contains(MemFlags::VOLATILE));
             }
             InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
@@ -57,13 +51,7 @@ impl<'a> Lower<'a> {
                     self.reg(value)
                 };
                 let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
-                if flags.contains(MemFlags::VOLATILE) {
-                    self.emit(MInst::CompilerBarrier);
-                }
-                self.emit(MInst::Store { op: store_op(ty), rt, mem });
-                if flags.contains(MemFlags::VOLATILE) {
-                    self.emit(MInst::CompilerBarrier);
-                }
+                self.emit_access(MInst::Store { op: store_op(ty), rt, mem }, flags.contains(MemFlags::VOLATILE));
             }
             InstData::VariadicStart => {
                 if self.platform == Platform::Linux {
@@ -167,7 +155,7 @@ impl<'a> Lower<'a> {
                 }
                 if order == AtomicOrdering::Relaxed {
                     let mem = self.amode(addr, 0, ty.bytes(), inst);
-                    self.emit(MInst::Load { op: load_op(ty), rd, mem });
+                    self.emit_access(MInst::Load { op: load_op(ty), rd, mem }, true);
                 } else {
                     let rn = self.reg(addr);
                     self.emit(MInst::LoadAcquire { size: ty.bytes().trailing_zeros() as u8, rt: rd, rn });
@@ -186,7 +174,7 @@ impl<'a> Lower<'a> {
                 };
                 if order == AtomicOrdering::Relaxed {
                     let mem = self.amode(addr, 0, ty.bytes(), inst);
-                    self.emit(MInst::Store { op: store_op(ty), rt, mem });
+                    self.emit_access(MInst::Store { op: store_op(ty), rt, mem }, true);
                 } else {
                     let rn = self.reg(addr);
                     self.emit(MInst::StoreRelease { size: ty.bytes().trailing_zeros() as u8, rt, rn });
@@ -381,6 +369,14 @@ impl<'a> Lower<'a> {
         Some((r, k as u8))
     }
 
+    // Keep volatile and atomic accesses at their original width. In particular,
+    // adjacent relaxed atomic word stores must not turn into a vector zero-fill.
+    fn emit_access(&mut self, inst: MInst, separate: bool) {
+        if separate { self.emit(MInst::CompilerBarrier); }
+        self.emit(inst);
+        if separate { self.emit(MInst::CompilerBarrier); }
+    }
+
     /// Address mode for an access of `size` bytes at `addr + offset`.
     pub(super) fn amode(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> AMode {
         let addr = self.f.resolve(addr);
@@ -439,7 +435,9 @@ impl<'a> Lower<'a> {
                         if let Some(c) = self.iconst(y) {
                             let c = c as i64;
                             // stack_addr + const
-                            if let Some(InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(x).copied() {
+                            if let Some(InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(x).copied()
+                                && i32::try_from(c).is_ok()
+                            {
                                 self.fuse(d);
                                 self.consume(y);
                                 self.consume(x);
@@ -448,7 +446,7 @@ impl<'a> Lower<'a> {
                             self.fuse(d);
                             self.consume(y);
                             let rn = self.reg(x);
-                            return AMode::RegOff { rn, off: c + offset };
+                            return AMode::RegOff { rn, off: c.wrapping_add(offset) };
                         }
                     }
                     if offset == 0 {

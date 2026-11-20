@@ -201,11 +201,52 @@ fn deferred_identity(path: &Path) -> Option<String> {
     use std::io::{BufRead, Read};
     let mut line = String::new();
     std::io::BufReader::new(std::fs::File::open(path).ok()?).take(1024).read_line(&mut line).ok()?;
-    let fields = line.strip_prefix(MAGIC)?.split_whitespace();
-    if fields.clone().nth(3) != Some("1") {
-        return None;
-    }
-    Some(fields.filter_map(|f| f.strip_prefix("id=")).next().unwrap_or("").to_owned())
+    parse_header(line.strip_suffix('\n')?)?.deferred.map(str::to_owned)
+}
+
+struct Header<'a> {
+    private: usize,
+    asm: usize,
+    level: u8,
+    // Some("") denotes a deferred sidecar predating content identities.
+    deferred: Option<&'a str>,
+    target: Option<&'a str>,
+}
+
+fn parse_header(line: &str) -> Option<Header<'_>> {
+    let mut fields = line.strip_prefix(MAGIC)?.strip_prefix(' ')?.split_ascii_whitespace();
+    let private = fields.next()?.parse().ok()?;
+    let asm = fields.next()?.parse().ok()?;
+    let level = fields.next()?.parse::<u8>().ok().filter(|&n| n <= 3)?;
+    let (deferred, target) = match fields.next() {
+        None | Some("0") => (None, None),
+        Some("1") => {
+            let field = fields.next();
+            let (id, target) = if let Some(id) = field.and_then(|s| s.strip_prefix("id=")) {
+                if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+                (id, Some(fields.next()?))
+            } else {
+                ("", field)
+            };
+            let target = match target {
+                Some(t) => Some(t.strip_prefix("target=").filter(|t| !t.is_empty() && !t.contains('='))?),
+                None => None,
+            };
+            (Some(id), target)
+        }
+        _ => return None,
+    };
+    if fields.next().is_some() { return None; }
+    Some(Header { private, asm, level, deferred, target })
+}
+
+// The rlib's symbol table selects the sidecar generation required by this
+// rustc invocation. Keep it through prefetch, native fallback and cache hits:
+// the target directory can receive another complete sidecar in the meantime.
+static ARCHIVE_IDS: std::sync::OnceLock<rustc_hash::FxHashMap<PathBuf, String>> = std::sync::OnceLock::new();
+
+fn archive_id(path: &Path) -> Option<&str> {
+    ARCHIVE_IDS.get()?.get(path).map(String::as_str)
 }
 
 /// The dependencies this crate links statically whose rlibs carry no
@@ -217,6 +258,7 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
     if !deferred_target(&tcx.sess.target) || !tcx.sess.opts.output_types.should_link() || tcx.crate_types() == [CrateType::Rlib] {
         return out;
     }
+    let mut archive_ids = rustc_hash::FxHashMap::default();
     let formats = tcx.dependency_formats(());
     for ty in tcx.crate_types().iter().filter(|t| **t != CrateType::Rlib) {
         let Some(list) = formats.get(ty) else { continue };
@@ -232,17 +274,17 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
             }
             let marker = stub_marker(&format!("{}_{:x}", tcx.crate_name(cnum), tcx.stable_crate_id(cnum).as_u64()));
             if let Some(actual) = deferred_symbol(rlib, Some(&marker)) {
-                let id = deferred_identity(&ir);
-                let matches = id.as_deref().is_some_and(|id| {
+                let Some(id) = deferred_identity(&ir).filter(|id| {
                     if id.is_empty() { actual == marker } else { actual == format!("{marker}_{id}") }
-                });
-                if !matches {
+                }) else {
                     missing_native_code(tcx.sess, format!("{} requires a matching deferred module at {}", rlib.display(), ir.display()));
-                }
+                };
+                archive_ids.insert(ir.clone(), id);
                 out.push((tcx.crate_name(cnum).to_string(), ir));
             }
         }
     }
+    let _ = ARCHIVE_IDS.set(archive_ids);
     out.sort();
     out
 }
@@ -328,10 +370,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
             }
         }
     }
-    let tmp = kept.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &kept).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = store_object(&kept, &bytes);
     drop(lock);
     Ok(true)
 }
@@ -496,19 +535,39 @@ fn name_count(private: usize, asm: usize, remaining_bytes: usize) -> Option<usiz
 }
 
 fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
-    let bytes = std::fs::read(path).and_then(forge_ir::sidecar::decode).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let (text, _) = read_text(path, false)?;
+    scan_text(path, text, eager)
+}
+
+/// The key describes exactly the bytes passed to the scanner, including
+/// when another compiler replaces the path while we are reading it.
+fn read_text(path: &Path, keyed: bool) -> Result<(String, Option<String>), String> {
+    read_text_for(path, keyed, archive_id(path))
+}
+
+fn read_text_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(String, Option<String>), String> {
+    let err = |e| format!("cannot read {}: {e}", path.display());
+    let bytes = std::fs::read(path).map_err(err)?;
+    let key = if keyed || expected.is_some() {
+        let header = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+        let id = std::str::from_utf8(header).ok().and_then(parse_header).and_then(|h| h.deferred);
+        if expected.is_some() && id != expected {
+            return Err(format!("{}: deferred module no longer matches its rlib", path.display()));
+        }
+        keyed.then(|| match id {
+            Some(id) if !id.is_empty() => format!("deferred-{id}"),
+            _ => file_key(&bytes),
+        })
+    } else { None };
+    let bytes = forge_ir::sidecar::decode(bytes).map_err(err)?;
     let text = String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok((text, key))
+}
+
+fn scan_text(path: &Path, text: String, eager: bool) -> Result<Scan, String> {
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
-    let counts = header.strip_prefix(MAGIC).ok_or_else(bad)?;
-    let (counts, target) = counts.split_once(" target=").map_or((counts, None), |(counts, t)| (counts, Some(t.to_string())));
-    let (counts, id) = counts.split_once(" id=").map_or((counts, None), |(counts, id)| (counts, Some(id)));
-    let counts: Vec<usize> = counts.split_whitespace().map(|c| c.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
-    // (A fourth number, 1: the rlib carries no native code.)
-    let (np, na, level) = match counts[..] {
-        [np, na, level] | [np, na, level, 0 | 1] => (np, na, level),
-        _ => return Err(bad()),
-    };
+    let Header { private: np, asm: na, level, deferred, target } = parse_header(header).ok_or_else(bad)?;
     let count = name_count(np, na, rest.len()).ok_or_else(bad)?;
     // Grow from the names actually read instead of reserving a count from disk.
     let mut names = Vec::new();
@@ -519,16 +578,17 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
     }
     let asm_syms = names.split_off(np);
     let private = names;
-    if let Some(id) = id {
+    if let Some(id) = deferred.filter(|s| !s.is_empty()) {
         let prefix = header.split_once(" 1 id=").ok_or_else(bad)?.0;
-        let expected = module_identity(prefix, target.as_deref().ok_or_else(bad)?, &private, &asm_syms, rest);
+        let expected = module_identity(prefix, target.ok_or_else(bad)?, &private, &asm_syms, rest);
         if id != expected {
             return Err(format!("{}: deferred module contents do not match the header", path.display()));
         }
     }
+    let target = target.map(str::to_owned);
     let ir = text.len() - rest.len();
 
-    let mut scan = Scan { text, ir, private, asm_syms, level: level as u8, target, syms: Vec::new(), funcs: Vec::new(), datas: Vec::new() };
+    let mut scan = Scan { text, ir, private, asm_syms, level, target, syms: Vec::new(), funcs: Vec::new(), datas: Vec::new() };
     if eager {
         return Ok(scan);
     }
@@ -659,11 +719,7 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(usize, T) -> R + Sync) ->
     out.into_iter().map(|m| m.into_inner().ok().flatten()).collect()
 }
 
-fn scan_all(paths: &[PathBuf], eager: bool) -> Result<Scans, String> {
-    let files: Vec<Scan> = par_map(paths.iter().collect(), |_, p| scan(p, eager))
-        .into_iter()
-        .map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
-        .collect::<Result<_, _>>()?;
+fn make_scans(files: Vec<Scan>) -> Scans {
     let mut by_name: rustc_hash::FxHashMap<u64, u32> = Default::default();
     let mut nodes: Vec<Vec<u32>> = Vec::with_capacity(files.len());
     let mut n = 0u32;
@@ -696,7 +752,7 @@ fn scan_all(paths: &[PathBuf], eager: bool) -> Result<Scans, String> {
             defs[nodes[fi][*sym as usize] as usize].push((fi as u32, k as u32, false));
         }
     }
-    Ok(Scans { files, nodes, by_name, defs, roots })
+    Scans { files, nodes, by_name, defs, roots }
 }
 
 impl Scans {
@@ -797,18 +853,25 @@ enum Deps {
 const EAGER_MAX: u64 = 64 << 20;
 
 /// Reads the modules at `paths` for [`prefetch`].
-fn fetch(paths: &[PathBuf]) -> Result<Deps, String> {
-    // Decide before scanning: the eager parser never queries the graph.
-    // If a length is unavailable, use the ordinary reachability path.
-    let mut size = 0;
-    let eager = !crate::env_flag("FORGE_LTO_PRUNE") && paths.iter().all(|p| {
-        p.metadata().is_ok_and(|m| {
-            size = u64::saturating_add(size, m.len());
-            size <= EAGER_MAX
-        })
-    });
-    let scans = scan_all(paths, eager)?;
-    if eager { Ok(Deps::Parsed(scans.parse(None)?)) } else { Ok(Deps::Scanned(scans)) }
+fn fetch(paths: &[PathBuf], keyed: bool, eager_max: u64) -> Result<(Option<String>, Deps), String> {
+    let read = par_map(paths.iter().collect(), |_, path| read_text(path, keyed));
+    let mut inputs = Vec::with_capacity(paths.len());
+    let mut size = 0u64;
+    let mut keys = Key::new();
+    keys.field(MAGIC.as_bytes());
+    for (path, input) in paths.iter().zip(read) {
+        let (text, key) = input.ok_or("reading a Forge LTO module panicked")??;
+        size = size.saturating_add(text.len() as u64);
+        if let Some(key) = key { keys.field(key.as_bytes()); }
+        inputs.push((path, text));
+    }
+    let eager = !crate::env_flag("FORGE_LTO_PRUNE") && size <= eager_max;
+    let files = par_map(inputs, |_, (p, text)| scan_text(p, text, eager))
+        .into_iter().map(|r| r.unwrap_or_else(|| Err("scanning a Forge LTO module panicked".into())))
+        .collect::<Result<_, _>>()?;
+    let scans = make_scans(files);
+    let deps = if eager { Deps::Parsed(scans.parse(None)?) } else { Deps::Scanned(scans) };
+    Ok((keyed.then(|| keys.hex()), deps))
 }
 
 /// What the prefetch thread found.
@@ -854,18 +917,16 @@ pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
     let _ = HINT.set(hint.clone());
     let owned = paths.to_vec();
     let handle = std::thread::spawn(move || {
-        let Some(root) = cache_root() else { return Fetched { deps_key: None, loaded: Some(fetch(&owned)) } };
-        match std::fs::read_to_string(hint_path(&root, &hint)) {
-            Ok(expected) => {
-                let deps_key = deps_key_of(&owned);
-                let known = deps_key.as_deref() == Some(expected.trim());
-                Fetched { deps_key, loaded: if known { None } else { Some(fetch(&owned)) } }
-            }
-            Err(_) => std::thread::scope(|s| {
-                let key = s.spawn(|| deps_key_of(&owned));
-                let loaded = Some(fetch(&owned));
-                Fetched { deps_key: key.join().ok().flatten(), loaded }
-            }),
+        let root = cache_root();
+        if let Some(expected) = root.as_ref().and_then(|r| std::fs::read_to_string(hint_path(r, &hint)).ok())
+            && let Some(key) = deps_key_of(&owned)
+            && key == expected.trim()
+        {
+            return Fetched { deps_key: Some(key), loaded: None };
+        }
+        match fetch(&owned, root.is_some(), EAGER_MAX) {
+            Ok((deps_key, deps)) => Fetched { deps_key, loaded: Some(Ok(deps)) },
+            Err(e) => Fetched { deps_key: None, loaded: Some(Err(e)) },
         }
     });
     *PREFETCH.lock().unwrap() = Some((paths.to_vec(), Fetch::Running(handle)));
@@ -874,18 +935,21 @@ pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
 /// The modules at `paths` (scanned ahead when they are the same files),
 /// with the bodies a program can reach whose own module declares the
 /// names `own`.
-pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str>) -> Result<Vec<Loaded>, String> {
+pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str>) -> Result<(Vec<Loaded>, Option<String>), String> {
     let pending = PREFETCH.lock().unwrap().take();
-    if let Some((p, f)) = pending
-        && p == paths {
-            match f.wait().loaded {
-                Some(Ok(Deps::Parsed(loaded))) => return Ok(loaded),
-                Some(Ok(Deps::Scanned(scans))) => return scans.load(own),
-                Some(Err(e)) => return Err(e),
-                None => {}
-            }
-        }
-    scan_all(paths, false)?.load(own)
+    let prepared = pending.filter(|(p, _)| p == paths).and_then(|(_, f)| {
+        let f = f.wait();
+        f.loaded.map(|r| r.map(|deps| (f.deps_key, deps)))
+    });
+    let (key, deps) = match prepared {
+        Some(r) => r?,
+        None => fetch(paths, cache_root().is_some(), 0)?,
+    };
+    let loaded = match deps {
+        Deps::Parsed(loaded) => loaded,
+        Deps::Scanned(scans) => scans.load(own)?,
+    };
+    Ok((loaded, key))
 }
 
 // ---- the cache of the whole-program step ----
@@ -949,17 +1013,24 @@ impl Key {
 
 /// The key of the modules at `paths`: their contents, in this order (the
 /// order they are linked in). `None` if one cannot be read.
+fn file_key(bytes: &[u8]) -> String {
+    let mut k = Key::new();
+    k.field(bytes);
+    k.hex()
+}
+
 fn deps_key_of(paths: &[PathBuf]) -> Option<String> {
     let hashes: Vec<Option<String>> = par_map(paths.iter().collect(), |_, p| {
         // The stub names this identity. A cache miss validates the body
         // in `scan` before compiling it. A hit uses the object for that
         // exact generation, so the IR need not be read again.
-        if let Some(id) = deferred_identity(p).filter(|id| !id.is_empty()) {
+        let id = deferred_identity(p);
+        let expected = archive_id(p);
+        if expected.is_some() && expected != id.as_deref() { return None; }
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
             return Some(format!("deferred-{id}"));
         }
-        let mut k = Key::new();
-        k.field(&std::fs::read(p).ok()?);
-        Some(k.hex())
+        Some(file_key(&std::fs::read(p).ok()?))
     })
     .into_iter()
     .map(|h| h.flatten())
@@ -1037,27 +1108,47 @@ fn complete_object(bytes: &[u8]) -> bool {
 /// which atomically replaces a damaged entry in the store.
 pub(crate) fn cache_get(object: &Path, out: &Path) -> Option<u64> {
     let _ = std::fs::remove_file(out);
-    let len = std::fs::copy(object, out).ok()?;
-    let file = std::fs::File::open(out).ok()?;
-    // This copy belongs to the current CGU. Concurrent store writes and
-    // garbage collection leave it untouched.
-    let bytes = unsafe { rustc_data_structures::memmap::Mmap::map(file) }.ok()?;
-    complete_object(&bytes).then_some(len)
+    let len = std::fs::copy(object, out).ok()?.checked_sub(32)?;
+    let file = std::fs::File::options().read(true).write(true).open(out).ok()?;
+    {
+        // The private copy cannot change under validation, even if a concurrent
+        // writer replaces the entry. Release the mapping before truncating.
+        let bytes = unsafe { rustc_data_structures::memmap::Mmap::map(file.try_clone().ok()?) }.ok()?;
+        let (payload, digest) = bytes.split_at_checked(usize::try_from(len).ok()?)?;
+        if blake3::hash(payload).as_bytes() != digest || !complete_object(payload) {
+            return None;
+        }
+    }
+    file.set_len(len).ok()?;
+    Some(len)
 }
 
-/// Keeps the file `from` at `object` (copied whole, a clone where the
-/// filesystem has them, then renamed), and leaves the hint. Errors are not
-/// errors of the build.
-pub(crate) fn cache_put(object: &Path, hint: &Path, from: &Path) {
-    let Some(dir) = object.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
+/// Publish the payload and its checksum as one generation, so a reader
+/// cannot see a digest belonging to a different object.
+pub(crate) fn store_object(object: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let tmp = object.with_extension(format!("tmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut f = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        f.write_all(bytes)?;
+        f.write_all(blake3::hash(bytes).as_bytes())?;
+        drop(f);
+        std::fs::rename(&tmp, object)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    let tmp = object.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::copy(from, &tmp).is_ok() && std::fs::rename(&tmp, object).is_ok() {
+    result
+}
+
+pub(crate) fn cache_put(object: &Path, hint: &Path, bytes: &[u8]) {
+    if let Some(dir) = object.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+        && store_object(object, bytes).is_ok()
+    {
         cache_note(object, hint);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -1080,6 +1171,22 @@ fn cached_object_requires_the_whole_file() {
         });
         let bytes = obj.write().unwrap();
         assert!(complete_object(&bytes), "{format:?}");
+        // Same-length damage to the text section still parses as an object.
+        use object::{Object as _, ObjectSection as _};
+        let dir = std::env::temp_dir().join(format!("forge-object-integrity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (entry, output) = (dir.join("entry.o"), dir.join("out.o"));
+        store_object(&entry, &bytes).unwrap();
+        assert_eq!(cache_get(&entry, &output), Some(bytes.len() as u64));
+        assert_eq!(std::fs::read(&output).unwrap(), bytes);
+        let parsed = object::File::parse(bytes.as_slice()).unwrap();
+        let (offset, _) = parsed.sections().find(|s| s.kind() == object::SectionKind::Text).unwrap().file_range().unwrap();
+        let mut corrupt = std::fs::read(&entry).unwrap();
+        corrupt[offset as usize] ^= 1;
+        assert!(complete_object(&corrupt[..bytes.len()]));
+        std::fs::write(&entry, corrupt).unwrap();
+        assert_eq!(cache_get(&entry, &output), None);
+        std::fs::remove_dir_all(dir).unwrap();
         for end in 0..bytes.len() {
             assert!(!complete_object(&bytes[..end]), "{format:?} accepted {end}/{} bytes", bytes.len());
         }
@@ -1160,4 +1267,73 @@ fn sidecar_name_counts_fit_the_remaining_file() {
     assert_eq!(name_count(usize::MAX, 1, 100), None);
     assert_eq!(name_count(2, 2, 3), None);
     assert_eq!(name_count(2, 2, 4), Some(4));
+}
+
+#[test]
+fn prefetch_uses_decoded_size_and_keys_the_parsed_generation() {
+    let dir = std::env::temp_dir().join(format!("forge-prefetch-generation-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("liba.forge-lto");
+    let programs = |value| format!("func @answer() -> i64 export {{\nblock0:\n  v0 = iconst.i64 {value}\n  return v0\n}}\n");
+    let publish = |value| {
+        let mut bytes = format!("{MAGIC} 0 0 3\n").into_bytes();
+        let text = format!("{}{}", "\n".repeat(64 << 10), programs(value));
+        forge_ir::sidecar::write_body(&mut bytes, &text).unwrap();
+        assert!(bytes.len() < 4096);
+        std::fs::write(&path, bytes).unwrap();
+    };
+    publish(1);
+    let paths = std::slice::from_ref(&path);
+    let old_key = deps_key_of(paths);
+    let (key, old) = fetch(paths, true, 4096).unwrap();
+    publish(2);
+    let new_key = deps_key_of(paths);
+    assert_ne!(old_key, new_key);
+    assert_eq!(key, old_key);
+    let Deps::Scanned(scans) = old else { panic!("eager budget must count uncompressed bytes") };
+    let modules = scans.load(&mut std::iter::empty()).unwrap();
+    assert!(modules[0].module.to_string().contains("iconst.i64 1"));
+    // An object predicted by the old hint was evicted. The fallback read
+    // must carry its own key so the publisher can reject the stale one.
+    let (key, _) = fetch(paths, true, EAGER_MAX).unwrap();
+    assert_eq!(key, new_key);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn header_keys_and_ir_scans_accept_the_same_deferred_identity() {
+    let id = "123456789abcdef0123456789abcdef0";
+    for fields in [
+        format!("0 0 3 1 target=x86_64-apple-darwin id={id}"),
+        format!("0 0 3 1 id={id} id={id} target=x86_64-apple-darwin"),
+        "0 0 259".into(),
+        "0 0 3 1 id= target=broken".into(),
+    ] {
+        let header = format!("{MAGIC} {fields}");
+        assert!(parse_header(&header).is_none(), "{header}");
+        assert!(scan_text(Path::new("module"), format!("{header}\n"), true).is_err());
+    }
+    for suffix in ["1", "1 target=aarch64-apple-darwin"] {
+        let h = format!("{MAGIC} 0 0 2 {suffix}");
+        assert_eq!(parse_header(&h).unwrap().deferred, Some(""));
+        assert!(scan_text(Path::new("module"), format!("{h}\n"), true).is_ok());
+    }
+}
+
+#[test]
+fn a_replaced_sidecar_cannot_supply_code_for_an_earlier_archive() {
+    let dir = std::env::temp_dir().join(format!("forge-sidecar-archive-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("module");
+    let publish = |name| {
+        let m = ir::parse::parse_module(&format!("func @{name}() export {{\nblock0:\n  return\n}}\n")).unwrap();
+        write_as(&path, &m, &[], &[], 2, Some("aarch64-apple-darwin")).unwrap()
+    };
+    let original = publish("a");
+    let replacement = publish("b");
+    for keyed in [false, true] {
+        assert!(read_text_for(&path, keyed, Some(&original)).is_err());
+        assert!(read_text_for(&path, keyed, Some(&replacement)).is_ok());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
