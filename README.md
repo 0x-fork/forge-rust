@@ -187,9 +187,11 @@ inherit from them) on Darwin and on Linux (aarch64 and x86_64, glibc);
 `FORGE_LTO=1` turns it on anywhere (plain `cargo` with the plugin, a
 profile with `lto` set, other targets). Each library (also one whose
 `crate-type` asks for a `staticlib` or a `cdylib` next to the rlib) writes
-its crate module next to its rlib (`lib<name>.forge-lto`, text IR) between
-the optimizer's two phases: inlined into, through the early pipeline, its
-unreferenced local functions gone. The executable links all of them into its own
+its crate module next to its rlib (`lib<name>.forge-lto`) between
+the optimizer's two phases. Forge stores large IR bodies as lossless LZ4 blocks
+and reads both compressed and plain-text modules. The early pipeline has
+already inlined calls and removed unreferenced local functions. The executable
+links all of the library modules into its own
 module, makes local every function only Rust code can reach, and
 optimizes and compiles that one module in parallel. The libraries' work is
 not redone: such a body goes straight to the late pipeline, unless a
@@ -225,11 +227,9 @@ unless `+toolchain` says otherwise.
 **`forge install --path DIR`** is `forge build --release` of that package
 and a copy of its binaries into `<root>/bin`: the project's `Cargo.lock`,
 target directory and store entries are the build's, so installing a project
-that is already built compiles nothing (20 ms). `cargo install --path`
-ignores the lock file unless `--locked` is given: it resolves the
-dependencies again on every install, which costs a round trip to the
-registry index and may select other versions than the ones just built and
-tested. `.crates.toml` and `.crates2.json` in the install root are written
+that is already built compiles nothing (20 ms). Cargo's install can query
+the registry index again even when the lockfile pins the installed versions.
+`.crates.toml` and `.crates2.json` in the install root are written
 as cargo writes them (same bytes), under cargo's lock: `cargo install
 --list`, `cargo uninstall` and upgrades by either tool keep working, and a
 binary owned by another package is not overwritten without `--force`.

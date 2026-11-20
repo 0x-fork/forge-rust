@@ -21,6 +21,7 @@ mod inst;
 mod module;
 pub mod parse;
 pub mod print;
+pub mod sidecar;
 mod types;
 pub mod unwind;
 pub mod verify;

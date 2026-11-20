@@ -455,20 +455,58 @@ impl Paths {
         if text.contains("$FORGE{") {
             return None;
         }
-        Some(self.template_paths(text, false))
+        Some(self.template_paths(text, false, false))
     }
 
     fn expand_template(&self, text: &str) -> String {
-        self.template_paths(text, true)
+        self.template_paths(text, true, false)
     }
 
-    fn template_paths(&self, text: &str, expand: bool) -> String {
+    /// rustc writes raw output paths and space-escaped input paths. Make the
+    /// same distinction when restoring old manifests into a path with spaces.
+    fn depinfo_paths(&self, text: &str, expand: bool) -> Option<String> {
+        if !expand && text.contains("$FORGE{") {
+            return None;
+        }
+        if !self.out_dir.contains(' ') && !self.build_out.as_ref().is_some_and(|b| b.0.contains(' ')) {
+            return Some(self.template_paths(text, expand, false));
+        }
+        let mut result = String::new();
+        for line in text.split_inclusive('\n') {
+            if line.starts_with('#') {
+                result.push_str(&self.template_paths(line, expand, false));
+            } else if let Some((output, inputs)) = line.split_once(": ") {
+                // A literal ": " in an output name is ambiguous. Compiling
+                // this unit normally is preferable to replaying a wrong rule.
+                if inputs.contains(": ") {
+                    return None;
+                }
+                result.push_str(&self.template_paths(output, expand, false));
+                result.push_str(": ");
+                result.push_str(&self.template_paths(inputs, expand, true));
+            } else if line.trim_end_matches(['\r', '\n']).ends_with(':') {
+                result.push_str(&self.template_paths(line, expand, true));
+            } else {
+                result.push_str(line);
+            }
+        }
+        Some(result)
+    }
+
+    fn template_paths(&self, text: &str, expand: bool, make_input: bool) -> String {
         let mut result = text.to_owned();
         // Replace narrower directories before the target root. Windows paths
         // appear literally in dep-info and escaped in rustc's JSON messages.
         let mut path = |real: &str, tag: &str| {
             let mut replace = |spelling: &str, form: &str| {
                 let marker = format!("$FORGE{{{tag}{form}}}");
+                let escaped;
+                let spelling = if make_input && spelling.contains(' ') {
+                    escaped = spelling.replace(' ', r"\ ");
+                    &escaped
+                } else {
+                    spelling
+                };
                 result = if expand { result.replace(&marker, spelling) } else { result.replace(spelling, &marker) };
             };
             if cfg!(windows) && real.contains('\\') {
@@ -493,8 +531,8 @@ fn find_target_dir(out_dir: &Path) -> Option<PathBuf> {
 
 /// Is `s` safe to substitute textually in dep-info (which escapes spaces)
 /// and JSON (which escapes quotes and backslashes)?
-fn plain_path(s: &str) -> bool {
-    !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '$' | '#') || (c == '\\' && !cfg!(windows)))
+fn template_safe_path(s: &str) -> bool {
+    !s.is_empty() && !s.contains(": ") && !s.chars().any(|c| (c.is_whitespace() && c != ' ') || c.is_control() || matches!(c, '"' | '$' | '#') || (c == '\\' && !cfg!(windows)))
 }
 
 /// Inputs to Apple's object writer and linker. Cargo can set them via [env]
@@ -576,7 +614,8 @@ fn build_script_directives(text: &str) -> String {
 /// `profile-use=/x/merged.profdata`, ...).
 fn mentioned_files(value: &str) -> Vec<PathBuf> {
     value
-        .split(|c: char| c == ',' || c == '=' || c.is_whitespace())
+        .split([',', '='])
+        .flat_map(|piece| piece.split_whitespace().chain(piece.contains(char::is_whitespace).then_some(piece)))
         .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
         .flatten()
         .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
@@ -1442,7 +1481,11 @@ impl Unit<'_> {
         let stderr = String::from_utf8(self.store.read_blob(&m.stderr)?).map_err(io::Error::other)?;
         let stdout = if m.stdout.is_empty() { Vec::new() } else { self.store.read_blob(&m.stdout)? };
         let dep = match &m.depinfo {
-            Some((name, sha)) => Some((name, String::from_utf8(self.store.read_blob(sha)?).map_err(io::Error::other)?)),
+            Some((name, sha)) => {
+                let template = String::from_utf8(self.store.read_blob(sha)?).map_err(io::Error::other)?;
+                let text = self.paths.depinfo_paths(&template, true).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ambiguous dep-info path"))?;
+                Some((name, text))
+            }
             None => None,
         };
         let bad = |rel: &str| rel.is_empty() || Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_)));
@@ -1465,7 +1508,7 @@ impl Unit<'_> {
             bytes += o.size;
         }
         if let Some((name, text)) = dep {
-            fs::write(self.inv.out_dir.join(name), self.paths.expand_template(&text))?;
+            fs::write(self.inv.out_dir.join(name), text)?;
         }
         self.store.touch(manifest);
         self.store.log_stat("hit", bytes, m.compile_ms, method);
@@ -1551,6 +1594,15 @@ impl Unit<'_> {
             let Ok(data) = fs::read(path) else { continue };
             let sha = sha256::hex_of(&data);
             write_id(path, &unit_id(&self.k1, &sha), self.complete);
+            let size = data.len() as u64;
+            // A compressed IR body can still name the old target directory.
+            // Its content address covers the exact on-disk bytes.
+            let data = if path.extension().is_some_and(|ext| ext == "forge-lto") {
+                let Ok(text) = forge::ir::sidecar::decode(data) else { continue };
+                text
+            } else {
+                data
+            };
             let embeds_target = contains(&data, needle);
             #[cfg(windows)]
             let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(&data, n));
@@ -1561,8 +1613,8 @@ impl Unit<'_> {
             let exec = false;
             #[cfg(unix)]
             let exec = fs::metadata(path).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
-            bytes += data.len() as u64;
-            recorded.push((path, Output { rel: rel.clone(), sha, size: data.len() as u64, exec }));
+            bytes += size;
+            recorded.push((path, Output { rel: rel.clone(), sha, size, exec }));
         }
         if recorded.len() != outputs.len() {
             why_not = why_not.or(Some("unreadable outputs"));
@@ -1601,7 +1653,7 @@ impl Unit<'_> {
         let k2 = level2_key(&self.k1, &inputs, &env);
         let io = |_| "store write failed";
         let stderr = self.paths.to_template(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?).ok_or("unrelocatable diagnostics")?;
-        let dep = self.paths.to_template(&dep_text).ok_or("unrelocatable dep-info")?;
+        let dep = self.paths.depinfo_paths(&dep_text, false).ok_or("unrelocatable dep-info")?;
         let mut method = Method::Clone;
         for (path, o) in outputs {
             if self.store.ingest_file(path, &o.sha).map_err(io)? == Method::Copy {
@@ -1854,8 +1906,9 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], marker: 
     // diagnostics instead, and is simply not shared if the path leaks.
     let build_out = env.get("OUT_DIR").map(|real| (real.clone(), format!("/forge-out-dir/{}", inv.crate_name)));
     let remap = !ctx.no_store && !env.contains_key("CARGO_PRIMARY_PACKAGE");
+    // Preserve rustc's existing path mapping for builds under a spaced path.
     if let (Some((real, remapped)), true) = (&build_out, remap)
-        && plain_path(real)
+        && template_safe_path(real) && !real.contains(' ')
     {
         extra.push(format!("--remap-path-prefix={real}={remapped}"));
     }
@@ -1922,7 +1975,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], marker: 
         why_not = why_not.or(Some("no target directory"));
     }
     let paths = Paths { target_dir: target_dir.unwrap_or_else(|| out_dir.clone()), out_dir, build_out };
-    if !plain_path(&paths.target_dir) || paths.build_out.as_ref().is_some_and(|b| !plain_path(&b.0)) {
+    if !template_safe_path(&paths.target_dir) || !template_safe_path(&paths.out_dir) || paths.build_out.as_ref().is_some_and(|b| !template_safe_path(&b.0)) {
         why_not = why_not.or(Some("special characters in the target path"));
     }
     let (k1, complete) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
@@ -1951,8 +2004,10 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], marker: 
             if inputs_match(&m, &paths, &mut hashes) {
                 match unit.restore(&path, &m) {
                     Ok(()) => return 0,
-                    // A blob is gone (gc): the manifest is useless.
-                    Err(_) => drop(fs::remove_file(&path)),
+                    // An unsupported destination path or a file locked by
+                    // another process does not invalidate a shared entry.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => drop(fs::remove_file(&path)),
+                    Err(_) => {}
                 }
             }
         }
@@ -2568,6 +2623,21 @@ mod tests {
         assert_eq!(p.norm_input("/forge-out-dir/x/gen.rs"), "$OUT_DIR/gen.rs");
         assert_eq!(q.resolve_input("$OUT_DIR/gen.rs").unwrap(), Path::new("/b/t/release/build/x/out/gen.rs"));
         assert!(p.to_template("already has $FORGE{OUT} in it").is_none());
+    }
+
+    #[test]
+    fn depinfo_relocates_between_plain_and_space_containing_targets() {
+        let paths = |root: &str| Paths { target_dir: root.into(), out_dir: format!("{root}/deps"), build_out: None };
+        let rule = |root: &str| {
+            let src = format!("{}/gen.rs", root.replace(' ', r"\ "));
+            format!("{root}/deps/lib.rmeta: {src} src/a\\ b.rs\n\n{src}:\n# env-dep:OUT_DIR={root}\n")
+        };
+        for from in ["/target", "/first worktree/target"] {
+            let saved = paths(from).depinfo_paths(&rule(from), false).unwrap();
+            for to in ["/other", "/another target"] {
+                assert_eq!(paths(to).depinfo_paths(&saved, true).unwrap(), rule(to));
+            }
+        }
     }
 
     #[test]
