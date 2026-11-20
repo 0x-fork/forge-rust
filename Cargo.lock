@@ -180,6 +180,7 @@ name = "forge-tool"
 version = "0.1.0"
 dependencies = [
  "forge",
+ "lz4_flex",
  "memchr",
  "serde_json",
  "toml_edit",

@@ -180,6 +180,21 @@ fn valid_blob_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+// Short dep-info templates and diagnostics travel in the unit manifest. The
+// digest covers the original bytes just as it does for a separate blob.
+const MAX_INLINE: usize = 256 << 10;
+const MAX_INLINE_HEX: usize = 32 << 10;
+
+fn inline_parts(reference: &str) -> Option<(&str, &str)> {
+    let (sha, hex) = reference.strip_prefix("lz4:")?.split_once(':')?;
+    (valid_blob_id(sha) && (8..=MAX_INLINE_HEX).contains(&hex.len())
+        && hex.len().is_multiple_of(2) && hex.is_ascii()).then_some((sha, hex))
+}
+
+fn valid_replay(reference: &str) -> bool {
+    valid_blob_id(reference) || inline_parts(reference).is_some()
+}
+
 fn verified_bytes(path: &Path, sha: &str) -> io::Result<Vec<u8>> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
@@ -298,15 +313,14 @@ impl Manifest {
             }
         }
         (ended && m.outputs.iter().all(|o| valid_blob_id(&o.sha))
-            && valid_blob_id(&m.stderr) && (m.stdout.is_empty() || valid_blob_id(&m.stdout))
-            && m.depinfo.as_ref().is_none_or(|(_, sha)| valid_blob_id(sha)))
+            && valid_replay(&m.stderr) && (m.stdout.is_empty() || valid_replay(&m.stdout))
+            && m.depinfo.as_ref().is_none_or(|(_, sha)| valid_replay(sha)))
             .then_some(m)
     }
 
     fn into_blob_ids(self) -> Vec<String> {
         self.outputs.into_iter().map(|o| o.sha)
-            .chain(self.depinfo.map(|d| d.1))
-            .chain([self.stderr, self.stdout].into_iter().filter(|s| !s.is_empty()))
+            .chain(self.depinfo.map(|d| d.1).into_iter().chain([self.stderr, self.stdout]).filter(|s| valid_blob_id(s)))
             .collect()
     }
 }
@@ -450,6 +464,36 @@ impl Store {
         Ok(sha)
     }
 
+    pub fn ingest_replay(&self, bytes: &[u8]) -> io::Result<String> {
+        if bytes.len() <= MAX_INLINE {
+            let packed = lz4_flex::block::compress_prepend_size(bytes);
+            if packed.len() <= MAX_INLINE_HEX / 2 {
+                return Ok(format!("lz4:{}:{}", sha256::hex_of(bytes), sha256::hex(&packed)));
+            }
+        }
+        self.ingest_bytes(bytes)
+    }
+
+    pub fn read_replay(&self, reference: &str) -> io::Result<Vec<u8>> {
+        let Some((sha, hex)) = inline_parts(reference) else {
+            return self.read_blob(reference);
+        };
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid inline store data");
+        let packed: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|pair| {
+            let digits = std::str::from_utf8(pair).map_err(|_| invalid())?;
+            u8::from_str_radix(digits, 16).map_err(|_| invalid())
+        }).collect::<io::Result<_>>()?;
+        let (size, block) = lz4_flex::block::uncompressed_size(&packed).map_err(|_| invalid())?;
+        if size > MAX_INLINE || size > block.len().saturating_mul(255) {
+            return Err(invalid());
+        }
+        let bytes = lz4_flex::block::decompress(block, size).map_err(|_| invalid())?;
+        if bytes.len() != size || sha256::hex_of(&bytes) != sha {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    }
+
     pub fn read_blob(&self, sha: &str) -> io::Result<Vec<u8>> {
         if !valid_blob_id(sha) {
             return Err(io::Error::other("bad blob name"));
@@ -537,7 +581,11 @@ impl Store {
     }
 
     pub fn status(&self) -> Status {
-        let mut st = Status { units: self.manifest_paths().count() as u64, ..Status::default() };
+        let mut st = Status::default();
+        for (_, len, _) in self.manifest_paths().filter_map(cache_file) {
+            st.units += 1;
+            st.manifest_bytes += len;
+        }
         for (_, len, _) in self.all_blobs().chain(self.lto_objects()) {
             st.blobs += 1;
             st.blob_bytes += len;
@@ -578,19 +626,23 @@ impl Store {
         let now = SystemTime::now();
         let mut report = GcReport::default();
         let mut kept = Vec::new();
-        for path in self.manifest_paths() {
-            let mtime = if opts.all { UNIX_EPOCH } else { fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH) };
+        for (path, len, mtime) in self.manifest_paths().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             let expired = opts.all || opts.older_than.is_some_and(|limit| age >= limit);
             // A successfully evicted unit has no live references to trace.
             if expired && fs::remove_file(&path).is_ok() {
                 report.units_removed += 1;
+                report.bytes_freed += len;
                 continue;
             }
             if let Some(m) = fs::read_to_string(&path).ok().and_then(|s| Manifest::parse(&s)) {
-                kept.push((path, mtime, m.into_blob_ids()));
+                kept.push((path, mtime, len, m.into_blob_ids()));
+                report.bytes_left += len;
             } else if fs::remove_file(&path).is_ok() {
                 report.units_removed += 1;
+                report.bytes_freed += len;
+            } else {
+                report.bytes_left += len;
             }
         }
         let mut lto = Vec::new();
@@ -609,12 +661,12 @@ impl Store {
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let sizes: HashMap<String, u64> =
                 self.all_blobs().filter_map(|(p, len, _)| Some((p.file_name()?.to_str()?.to_string(), len))).collect();
-            for (_, _, blobs) in &kept {
+            for (_, _, _, blobs) in &kept {
                 for sha in blobs {
                     refs.entry(sha.clone()).or_insert((0, sizes.get(sha).copied().unwrap_or(0))).0 += 1;
                 }
             }
-            let mut total = refs.values().map(|r| r.1).sum::<u64>() + lto.iter().map(|(_, len, _)| len).sum::<u64>();
+            let mut total = refs.values().map(|r| r.1).sum::<u64>() + report.bytes_left;
             lto.sort_by_key(|entry| entry.2);
             kept.sort_by_key(|entry| entry.1);
             let mut objects = lto.into_iter().peekable();
@@ -630,11 +682,14 @@ impl Store {
                     }
                     continue;
                 }
-                let Some((path, mtime, blobs)) = units.next() else { break };
+                let Some((path, mtime, len, blobs)) = units.next() else { break };
                 if fs::remove_file(&path).is_err() {
-                    kept.push((path, mtime, blobs));
+                    kept.push((path, mtime, len, blobs));
                     continue;
                 }
+                total -= len;
+                report.bytes_left -= len;
+                report.bytes_freed += len;
                 for sha in blobs {
                     let r = refs.get_mut(&sha).unwrap();
                     r.0 -= 1;
@@ -647,7 +702,7 @@ impl Store {
             kept.extend(units);
         }
         report.units_kept = kept.len() as u64;
-        let live: std::collections::HashSet<&str> = kept.iter().flat_map(|(_, _, blobs)| blobs.iter().map(String::as_str)).collect();
+        let live: std::collections::HashSet<&str> = kept.iter().flat_map(|(_, _, _, blobs)| blobs.iter().map(String::as_str)).collect();
         for (path, len, mtime) in self.all_blobs() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let young = now.duration_since(mtime).unwrap_or(Duration::ZERO) < opts.blob_grace;
@@ -721,6 +776,7 @@ pub fn forge_home() -> PathBuf {
 #[derive(Default, Debug)]
 pub struct Status {
     pub units: u64,
+    pub manifest_bytes: u64,
     pub blobs: u64,
     pub blob_bytes: u64,
     pub hits: u64,
@@ -746,7 +802,7 @@ pub struct GcReport {
     pub units_kept: u64,
     pub blobs_removed: u64,
     pub bytes_freed: u64,
-    /// Logical bytes in ordinary blobs and whole-program objects after collection.
+    /// Logical bytes in manifests, ordinary blobs and whole-program objects after collection.
     pub bytes_left: u64,
 }
 
@@ -869,6 +925,35 @@ mod tests {
     }
 
     #[test]
+    fn replay_data_round_trips_inline_and_in_legacy_blobs() {
+        let dir = test_dir("inline-replay");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let mut m = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "out", b"artifact");
+        // Old manifests and oversized streams still reference separate blobs.
+        assert_eq!(store.read_replay(&m.stderr).unwrap(), b"warning\n");
+        let text = "/path/to/src/lib.rs: /path/to/src/module.rs\n".repeat(1024);
+        m.depinfo = Some(("crate.d".into(), store.ingest_replay(text.as_bytes()).unwrap()));
+        m.stderr = store.ingest_replay(b"").unwrap();
+        m.stdout = store.ingest_replay(b"binary\0stdout\xff").unwrap();
+        assert_eq!(Manifest::parse(&m.to_text()), Some(m.clone()));
+        assert_eq!(m.clone().into_blob_ids(), [m.outputs[0].sha.clone()]);
+        let reference = &m.depinfo.as_ref().unwrap().1;
+        assert_eq!(store.read_replay(reference).unwrap(), text.as_bytes());
+        assert_eq!(store.read_replay(&m.stderr).unwrap(), b"");
+        assert_eq!(store.read_replay(&m.stdout).unwrap(), b"binary\0stdout\xff");
+        let (sha, hex) = inline_parts(reference).unwrap();
+        for bad in [format!("lz4:{sha}:ffffffff00"), format!("lz4:{sha}:zzzzzzzz"),
+                    format!("lz4:{}:{hex}", "0".repeat(64))] {
+            assert!(store.read_replay(&bad).is_err());
+        }
+        let large = vec![b'x'; MAX_INLINE + 1];
+        let external = store.ingest_replay(&large).unwrap();
+        assert!(valid_blob_id(&external));
+        assert_eq!(store.read_replay(&external).unwrap(), large);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn identical_outputs_are_stored_once() {
         let dir = test_dir("dedup");
         let store = Store::open(&dir.join("store")).unwrap();
@@ -950,14 +1035,16 @@ mod tests {
         // A size limit evicts least recently used units first.
         put(&store, &dir, &"d".repeat(64), &"4".repeat(64), "big", &[7u8; 4096]);
         store.touch(&store.unit_dir(&"d".repeat(64)).join("4".repeat(64)));
-        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(4110), all: false, blob_grace: Duration::ZERO });
+        let budget = 4096 + 8 + fs::metadata(store.unit_dir(&"d".repeat(64)).join("4".repeat(64))).unwrap().len();
+        let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false, blob_grace: Duration::ZERO });
         assert_eq!((r.units_removed, r.units_kept), (1, 1));
         assert!(store.read_blob(&new.outputs[0].sha).is_err());
         // The grace period protects blobs a running build has not linked yet.
         let orphan = store.ingest_bytes(b"orphan").unwrap();
         let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false, blob_grace: Duration::from_secs(3600) });
         assert_eq!(r.blobs_removed, 0);
-        assert_eq!(r.bytes_left, store.status().blob_bytes);
+        let status = store.status();
+        assert_eq!(r.bytes_left, status.manifest_bytes + status.blob_bytes);
         assert!(store.read_blob(&orphan).is_ok());
         let r = store.gc(&GcOpts { older_than: None, max_bytes: None, all: true, blob_grace: Duration::ZERO });
         assert_eq!(r.units_kept, 0);
@@ -986,10 +1073,11 @@ mod tests {
 
         // Status includes objects and ordinary blobs, including diagnostics.
         assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 40);
-        let mut opts = GcOpts { older_than: None, max_bytes: Some(112), all: false, blob_grace: Duration::ZERO };
+        let budget = 112 + fs::metadata(&unit_path).unwrap().len();
+        let mut opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false, blob_grace: Duration::ZERO };
         let report = store.gc(&opts);
         assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 1, 150));
-        assert_eq!(report.bytes_left, 112);
+        assert_eq!(report.bytes_left, budget);
         assert!(store.read_blob(&unit.outputs[0].sha).is_ok());
         assert!(!old.exists());
         assert!(recent.exists());

@@ -433,6 +433,9 @@ log=$(RUSTDOCFLAGS="--cfg extra" $FORGE test -v -p util --doc 2>&1)
 contains "forge test: RUSTDOCFLAGS are kept" "--cfg extra -Zcodegen-backend=$FORGE_BACKEND" "$log"
 check "forge test --llvm: doc tests stay on LLVM" 0 "$($FORGE test --llvm -v -p util --doc 2>&1 | grep -c -e '-Zcodegen-backend')"
 
+python3 "$ROOT/tests/forge_registry_preflight.py" "$FORGE" "$HOST"
+check "a configured build only requests an unavailable registry once" 0 $?
+
 echo
 [ $fails -eq 0 ] && echo "all forge cargo tests passed" || echo "$fails FAILED"
 exit $fails
