@@ -64,13 +64,11 @@ impl Lexed<'_> {
 
 /// Lexes `src` in pieces cut before top-level `func` lines, in parallel
 /// when it is large (a whole crate's module).
-fn lex_chunks(src: &str) -> Result<Vec<Lexed<'_>>, ParseError> {
-    const PIECE: usize = 1 << 20;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    if src.len() < 2 * PIECE || threads < 2 {
+fn lex_chunks(src: &str, piece: usize, threads: usize) -> Result<Vec<Lexed<'_>>, ParseError> {
+    if src.len() < 2 * piece || threads < 2 {
         return Ok(vec![lex(src, "")?]);
     }
-    let want = (src.len() / PIECE).clamp(2, 4 * threads);
+    let want = (src.len() / piece).clamp(2, 4 * threads);
     let mut cuts = vec![0];
     for k in 1..want {
         let at = src.ceil_char_boundary(src.len() * k / want);
@@ -112,6 +110,21 @@ fn lex_chunks(src: &str) -> Result<Vec<Lexed<'_>>, ParseError> {
 }
 
 const UNTERMINATED_STRING: &str = "unterminated string";
+
+#[test]
+fn parallel_lexer_keeps_multiline_data_and_utf8_intact() {
+    // Force a two-piece split even on a single-core host. The byte
+    // midpoint is inside the UTF-8 character, just before a false header.
+    let left = ";padding before the data declaration\ndata @s local rodata align 1 = \"";
+    let right = "\nfunc @literal\"\nfunc @real() export {\nblock0:\n  return\n}\n;";
+    let padding = "x".repeat(left.len() - right.len());
+    for middle in ["é", "ab"] {
+        let src = format!("{left}{middle}{right}{padding}");
+        let chunks = lex_chunks(&src, src.len() / 2, 2).unwrap();
+        let strings: Vec<_> = chunks.into_iter().flat_map(|c| c.strings).collect();
+        assert_eq!(strings, [format!("{middle}\nfunc @literal").into_bytes()]);
+    }
+}
 
 fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
     let b = src.as_bytes();
@@ -473,7 +486,8 @@ pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseE
 }
 
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
-    let chunks = lex_chunks(src)?;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let chunks = lex_chunks(src, 1 << 20, threads)?;
     let mut m = Module::new();
     // Pass 1: declare all symbols, remember function body positions.
     let mut bodies: Vec<(FuncId, usize, usize)> = Vec::new();

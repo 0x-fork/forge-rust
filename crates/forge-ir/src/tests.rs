@@ -118,21 +118,6 @@ fn parse_errors_keep_source_lines_and_literals_across_chunks() {
 }
 
 #[test]
-fn parallel_lexer_keeps_multiline_data_and_utf8_intact() {
-    // Place the first tentative cut in a two-byte character immediately
-    // before a line of data that looks like a function header.
-    let left = format!(";{}\ndata @s local rodata align 1 = \"", "x".repeat(1 << 20));
-    let right = "\nfunc @literal\"\nfunc @real() export {\nblock0:\n  return\n}\n;";
-    let padding = "x".repeat(left.len() - right.len());
-    for middle in ["é", "ab"] {
-        let src = format!("{left}{middle}{right}{padding}");
-        let m = parse_module(&src).unwrap();
-        assert_eq!(m.decls.datas[0].bytes, format!("{middle}\nfunc @literal").as_bytes());
-        assert_eq!(m.defined_funcs().count(), 1);
-    }
-}
-
-#[test]
 fn quoted_data_reports_missing_end_and_counts_lines() {
     let src = "data @s local rodata align 1 = \"first\nsecond";
     let err = parse_module(src).unwrap_err();
