@@ -57,6 +57,7 @@ pub struct LowerCtx {
     inst_color: Vec<u32>,
     // per block
     in_edges: Vec<u32>,
+    last_pred: Vec<Block>,
     mblock_of: Vec<u32>,
     hoist_to: Vec<u32>,
     hoisted: Vec<Vec<Inst>>,
@@ -228,6 +229,8 @@ impl<'a> Lower<'a> {
         c.inst_color.resize(ni, 0);
         c.in_edges.clear();
         c.in_edges.resize(nb, 0);
+        c.last_pred.clear();
+        c.last_pred.resize(nb, Block::INVALID);
         c.mblock_of.clear();
         c.mblock_of.resize(nb, NONE);
         c.reachable.clear();
@@ -322,7 +325,10 @@ impl<'a> Lower<'a> {
                     let r = f.first_result(inst);
                     c.alias[r.index()] = f.resolve(arg).0;
                 }
-                f.for_each_dest(inst, |bc| c.in_edges[bc.block.index()] += 1);
+                f.for_each_dest(inst, |bc| {
+                    c.in_edges[bc.block.index()] += 1;
+                    c.last_pred[bc.block.index()] = b;
+                });
             }
         }
         for v in &f.values {
@@ -650,7 +656,11 @@ impl<'a> Lower<'a> {
         match self.f.value_def(v) {
             ValueDef::Result(i, n) => match self.f.inst(i) {
                 InstData::Load { ty, .. } => ty.is_int(),
-                InstData::Icmp { .. } | InstData::Fcmp { .. } => true,
+                InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::VBitmask { .. } => true,
+                InstData::Unary { op: UnaryOp::Ctz | UnaryOp::Clz | UnaryOp::Popcnt, .. } => true,
+                // Each instruction selecting these i32 operations writes a
+                // 32-bit destination and clears its upper half.
+                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bor | BinaryOp::Bxor, .. } => ty == Type::I32,
                 InstData::Unary { op: UnaryOp::Uext, .. } => true,
                 InstData::Iconst { .. } => true,
                 InstData::Overflow { .. } => n == 1,

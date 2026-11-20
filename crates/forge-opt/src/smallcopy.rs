@@ -13,10 +13,8 @@
 //! of them. Every branch loads everything before it stores, so the
 //! expansion is also right for `memmove`.
 //!
-//! A copy into what a call just returned (the new buffer of `String::from`
-//! or `to_vec`) leaves lengths 1 to 3 to the call: right after the
-//! allocator returns, that branch chain costs more than it saves
-//! (serde_json deserializing short strings: 6% of the time spent there).
+//! For a copy into a newly allocated buffer, inline up to eight bytes.
+//! This keeps short string copies inside the caller with two size tests.
 //!
 //! A shift within an array (inserting or removing a key in a B-tree node)
 //! often moves only a few records. For records of 16 to 32 bytes in
@@ -157,8 +155,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
             expand_shift(f, b, k, pos, shift);
         } else {
             let InstData::MemOp { args: [dst, ..], .. } = *f.inst(m) else { unreachable!() };
-            let tiny = !into_call_result(f, dst);
-            expand(f, b, k, pos, tiny);
+            let max = if into_call_result(f, dst) { 8 } else { INLINE_MAX as i64 };
+            expand(f, b, k, pos, max);
         }
         sites += 1;
     }
@@ -226,16 +224,17 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
 }
 
 /// Expands the copy at `pos` of `b`; the new blocks go to `layout[at..]`.
-/// Without `tiny`, lengths 1 to 3 go to the call.
-fn expand(f: &mut Function, b: Block, at: usize, pos: usize, tiny: bool) {
+/// New allocations inline up to eight bytes, other destinations up to sixteen.
+fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64) {
     let m = f.block_insts(b)[pos];
     let InstData::MemOp { args: [dst, src, n], .. } = *f.inst(m) else { unreachable!() };
     let (dst, src, n) = (f.resolve(dst), f.resolve(src), f.resolve(n));
     let tail = f.blocks[b.index()].insts.split_off(pos + 1);
     f.blocks[b.index()].insts.pop();
-    let [call, small, b8, lt8, b4, lt4, b1, cont] = [(); 8].map(|_| f.create_block());
+    let [call, lt8, b4, lt4, b1, cont] = [(); 6].map(|_| f.create_block());
+    let wide = (max > 8).then(|| (f.create_block(), f.create_block()));
     f.blocks[cont.index()].insts = tail;
-    f.layout.splice(at..at, [small, b8, lt8, b4, lt4, b1, call, cont]);
+    f.layout.splice(at..at, wide.into_iter().flat_map(|(test, copy)| [test, copy]).chain([lt8, b4, lt4, b1, call, cont]));
     f.emit_order.clear();
 
     let ins = |f: &mut Function, blk: Block, d: InstData, ty: Type| -> Value {
@@ -263,14 +262,15 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, tiny: bool) {
     let add = |f: &mut Function, blk: Block, a: Value, b: Value| ins(f, blk, InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }, Type::I64);
 
     // b: long copies call.
-    let k16 = konst(f, b, INLINE_MAX as i64);
-    let c = ins(f, b, InstData::Icmp { cc: IntCC::Ugt, args: [n, k16] }, Type::I8);
-    brif(f, b, c, call, small);
+    let limit = konst(f, b, max);
+    let c = ins(f, b, InstData::Icmp { cc: IntCC::Ugt, args: [n, limit] }, Type::I8);
+    brif(f, b, c, call, wide.map_or(lt8, |(test, _)| test));
     f.append_inst(call, m);
     jump(f, call, cont);
     // 8..=16 and 4..=7: the first and the last word.
-    for (blk, next, ty, w) in [(small, lt8, Type::I64, 8i64), (lt8, lt4, Type::I32, 4)] {
-        let body = if w == 8 { b8 } else { b4 };
+    let sizes = wide.into_iter().map(|(test, copy)| (test, copy, lt8, Type::I64, 8i64))
+        .chain([(lt8, b4, lt4, Type::I32, 4)]);
+    for (blk, body, next, ty, w) in sizes {
         let kw = konst(f, blk, w);
         let c = ins(f, blk, InstData::Icmp { cc: IntCC::Uge, args: [n, kw] }, Type::I8);
         brif(f, blk, c, body, next);
@@ -283,11 +283,6 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, tiny: bool) {
         jump(f, body, cont);
     }
     // 1..=3: the first, the middle and the last byte.
-    if !tiny {
-        brif(f, lt4, n, call, cont);
-        jump(f, b1, cont);
-        return;
-    }
     brif(f, lt4, n, b1, cont);
     let k1 = konst(f, b1, 1);
     let h = ins(f, b1, InstData::Binary { op: BinaryOp::Ushr, args: [n, k1] }, Type::I64);

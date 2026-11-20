@@ -646,6 +646,11 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Ext { signed, from: nat_sz(aty), to: if wide && signed { Sz::Q } else { Sz::L }, rd, rn });
                 }
             }
+            UnaryOp::Ctz | UnaryOp::Clz if aty.bits() >= 32 && self.nonzero_at(inst, arg) => {
+                let rn = self.reg(arg);
+                let op = if op == UnaryOp::Ctz { BitOp::CtzNonZero } else { BitOp::ClzNonZero };
+                self.emit(MInst::Bit { op, sz: op_sz(aty), rd, rn });
+            }
             UnaryOp::SToF | UnaryOp::UToF => {
                 let signed = op == UnaryOp::SToF;
                 let fb = aty.bits();
@@ -670,6 +675,22 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// A unique incoming branch proved the input to this bit scan nonzero.
+    fn nonzero_at(&self, inst: Inst, arg: Value) -> bool {
+        let f = self.f;
+        let arg = f.resolve(arg);
+        if matches!(f.value_inst_data(arg), Some(InstData::Unary { op: UnaryOp::NonNull, .. })) { return true }
+        let b = Block(self.c.inst_block[inst.index()]);
+        if Some(b) == f.entry_block() || self.c.in_edges[b.index()] != 1 { return false }
+        let Some(t) = f.terminator(self.c.last_pred[b.index()]) else { return false };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return false };
+        let cond = f.resolve(cond);
+        if cond == arg { return then_dest.block == b }
+        let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) else { return false };
+        let checks_arg = (f.resolve(x) == arg && self.iconst(y) == Some(0)) || (f.resolve(y) == arg && self.iconst(x) == Some(0));
+        checks_arg && ((cc == IntCC::Ne && then_dest.block == b) || (cc == IntCC::Eq && else_dest.block == b))
     }
 
     /// `rd = op(rn)` on registers; `rn` holds a value of type `aty` (upper
@@ -1256,7 +1277,7 @@ impl<'a> Lower<'a> {
                 && sig.params.iter().all(|p| p.ty == Type::V128)
                 && sig.returns.len() == 1 && sig.returns[0].ty == Type::I32 {
                 let rd = self.vreg(self.f.first_result(inst));
-                let [lo, hi] = [args[0], args[1]].map(|v| self.reg(v));
+                let [lo, hi] = [args[0], args[1]].map(|v| self.byte_mask_reg(v, inst));
                 self.emit(MInst::Avx2Mask { rd, lo, hi });
                 return Ok(());
             }

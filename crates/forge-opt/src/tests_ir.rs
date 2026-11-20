@@ -260,6 +260,37 @@ block0(v0: i64):
 }
 
 #[test]
+fn words_read_before_a_branch_can_supply_a_later_vector() {
+    let src = r#"
+func @mask(i64, i8) -> i32 export {
+block0(v0: i64, v1: i8):
+  v2 = load.i64 notrap v0+3
+  v3 = load.i64 notrap v0+11
+  brif v1, block1, block2
+block1:
+  v4 = splat.i64x2 v2
+  v5 = insertlane.i64x2 v4, v3, 1
+  v6 = vbitmask.i8x16 v5
+  return v6
+block2:
+  v7 = iconst.i32 0
+  return v7
+}
+"#;
+    let promoted = text(&passes(src, &["instcombine", "dce"]), "mask");
+    assert_has(&promoted, "load.v128 notrap v0+3");
+    assert_not(&promoted, "insertlane");
+    for blocked in [
+        src.replace("  v3 = load", "  store v0, v0+8\n  v3 = load"),
+        src.replace("load.i64 notrap v0+11", "load.i64 volatile v0+11"),
+        src.replace("v0+11", "v0+12"),
+    ] {
+        let t = text(&passes(&blocked, &["instcombine", "dce"]), "mask");
+        assert_not(&t, "load.v128");
+    }
+}
+
+#[test]
 fn vector_copy_by_memcpy_is_one_load() {
     // _mm_movemask_epi8(_mm_loadu_si128(p)): the copy into the vector's slot
     // is one 16-byte load (not two 8-byte moves that keep the slot in
@@ -7805,7 +7836,7 @@ block4:
 }
 
 #[test]
-fn small_copy_into_a_new_allocation_leaves_one_to_three_bytes_to_the_call() {
+fn small_copy_into_a_new_allocation_inlines_up_to_eight_bytes() {
     // `String::from(s)`: the buffer is what the allocator just returned
     // (or the dangling pointer of an empty string, through a block param).
     let src = r#"
@@ -7828,12 +7859,49 @@ block0(v0: i64, v1: i64, v2: i64):
 "#;
     let m = passes(src, &["small_copy"]);
     let (f, g) = (text(&m, "f"), text(&m, "g"));
-    // Words and double words inline in both; single bytes only in `g`.
-    assert_has(&f, "load.i64");
+    // The fresh buffer uses four-byte end copies up to eight bytes.
+    assert_not(&f, "load.i64");
+    assert_has(&g, "load.i64");
     assert_has(&f, "load.i32");
-    assert_not(&f, "load.i8");
+    assert_has(&f, "load.i8");
     assert_has(&g, "load.i8");
     assert_eq!(count(&f, "memcpy"), 1, "{f}");
+}
+
+#[test]
+fn guarded_loop_carries_an_initialized_stack_counter() {
+    let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 0
+  store v2, v1
+  jump block1(v0)
+block1(v3: i64):
+  brif v3, block2, block4
+block2:
+  v4 = load.i64 v1
+  v5 = iconst.i64 1
+  v6 = iadd v4, v5
+  v7 = isub v3, v5
+  jump block3
+block3:
+  store v6, v1
+  jump block1(v7)
+block4:
+  v8 = load.i64 v1
+  return v8
+}
+"#;
+    let runs = [("f", vec![Val::i64(0)]), ("f", vec![Val::i64(9)])];
+    let m = passes(src, &["cse", "dce"]);
+    assert_not(&text(&m, "f"), "v4 = load");
+    check_runs(src, &m, &runs);
+    // A body write still supersedes the value carried by the header.
+    let overwritten = src.replace("block2:\n", "block2:\n  store v3, v1\n");
+    let m = passes(&overwritten, &["cse", "dce"]);
+    check_runs(&overwritten, &m, &runs);
 }
 
 #[test]

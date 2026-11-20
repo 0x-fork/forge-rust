@@ -260,6 +260,7 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
     let r = match *d {
         InstData::Iconst { .. } => iconst_of(f, v).unwrap().1,
         InstData::Icmp { .. } | InstData::Fcmp { .. } => 1,
+        InstData::VBitmask { shape, .. } => (1 << shape.lanes()) - 1,
         InstData::Load { flags, .. } if flags.contains(MemFlags::BOOL) => 1,
         InstData::Unary { op: UnaryOp::Uext, arg, .. } => umax_of(f, arg, depth + 1),
         InstData::Unary { op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt, ty, .. } => ty.bits() as u128,
@@ -644,7 +645,11 @@ fn fold_const_load(c: &mut Cx, ty: Type, addr: Value, offset: i32) -> Option<Val
     }
     let mut buf = [0u8; 16];
     buf[..size as usize].copy_from_slice(&dd.bytes[off as usize..(off + size) as usize]);
-    c.konst(ty, u128::from_le_bytes(buf))
+    let bits = u128::from_le_bytes(buf);
+    if ty == Type::V128 {
+        return (bits == 0 || bits == u128::MAX).then(|| c.vkonst(bits));
+    }
+    c.konst(ty, bits)
 }
 
 /// A switch can consume the guard or the unguarded value directly when
@@ -2376,9 +2381,13 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 return c.konst(Type::I32, bits).map_or(Act::Keep, Act::Replace);
             }
             // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8`).
-            if let Some(InstData::VIcmp { cc: IntCC::Slt, shape: s2, args: [x, z] }) = c.def(arg)
+            if let Some(InstData::VIcmp { cc, shape: s2, args: [a, b] }) = c.def(arg)
                 && s2.lane_bits() == shape.lane_bits()
-                && c.vc(z) == Some(0)
+                && let Some(x) = match cc {
+                    IntCC::Slt if c.vc(b) == Some(0) => Some(a),
+                    IntCC::Sgt if c.vc(a) == Some(0) => Some(b),
+                    _ => None,
+                }
             {
                 return Act::Rewrite(InstData::VBitmask { shape, arg: x });
             }

@@ -639,6 +639,13 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
                         cur = Some(mi);
                     }
                 }
+                // AND, OR and XOR set exactly the flags of testing the
+                // result against itself. All of these forms emit the ALU op.
+                MInst::Alu { op: AluOp::And | AluOp::Or | AluOp::Xor, sz, rd, .. }
+                | MInst::AluImm { op: AluOp::And | AluOp::Or | AluOp::Xor, sz, rd, .. }
+                | MInst::AluMem { op: AluOp::And | AluOp::Or | AluOp::Xor, sz, rd, .. } => {
+                    cur = Some(MInst::Test { sz, rn: rd, rm: rd });
+                }
                 _ if !mi.keeps_flags() => cur = None,
                 _ => {
                     if let Some(c) = cur {
@@ -1103,6 +1110,7 @@ fn emit_body(
         label_off[mb.id as usize] = em.code.len() as u32;
         em.bound[mb.id as usize] = em.code.len() as u32;
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
+        let mut packed = None;
         for i in mb.start..mb.end {
             em.scratch_busy = false;
             em.xscratch_busy = false;
@@ -1130,7 +1138,17 @@ fn emit_body(
                 .iter()
                 .find(|m| m.reads_flags() || !m.keeps_flags())
                 .is_some_and(|m| m.reads_flags());
-            em.emit_inst(&mi, next, forward, &lc.jt_targets, flags_live)?;
+            if matches!(mi, MInst::Avx2Binary { .. } | MInst::Avx2Mask { .. }) {
+                // An edit can spill or move either half. At a block boundary
+                // another predecessor can also supply different upper bits.
+                let more = i + 1 < mb.end
+                    && matches!(lc.insts[i as usize + 1], MInst::Avx2Binary { .. } | MInst::Avx2Mask { .. })
+                    && edits.get(ek).is_none_or(|e| e.gap != i + 1);
+                em.num_insts += 1;
+                packed = em.avx2(mi, packed, more);
+            } else {
+                em.emit_inst(&mi, next, forward, &lc.jt_targets, flags_live)?;
+            }
         }
     }
     Ok(())
@@ -2153,6 +2171,11 @@ impl Emitter<'_> {
                 let bits = sz.bits();
                 match op {
                     BitOp::Popcnt => enc::rr(self.code, 0xF3, w, 0x0FB8, d, n, 0),
+                    BitOp::CtzNonZero => enc::rr(self.code, 0, w, 0x0FBC, d, n, 0),
+                    BitOp::ClzNonZero => {
+                        enc::rr(self.code, 0, w, 0x0FBD, d, n, 0);
+                        self.grp1_ri(6, Sz::L, d, bits as i32 - 1);
+                    }
                     BitOp::Clz => {
                         enc::rr(self.code, 0, w, 0x0FBD, d, n, 0);
                         self.mov_ri(R11H, 2 * bits as u64 - 1);
@@ -2575,32 +2598,54 @@ impl Emitter<'_> {
                 }
                 self.dead_end = self.pos();
             }
-            MInst::Avx2Binary { opcode, lo, hi, args } => {
-                // Only the low halves live across this instruction. Assemble
-                // lhs first: the destination may overlap any input.
-                let y = self.frame.xscratch;
-                let [a, b, c, d] = args.map(h);
-                enc::vex256_rr(self.code, 0x338, 1, y, a, b); // vinserti128
-                self.b(1);
-                enc::vex256_rr(self.code, 0x338, 1, h(lo), c, d);
-                self.b(1);
-                enc::vex256_rr(self.code, opcode, 1, h(lo), y, h(lo));
-                if let Some(hi) = hi {
-                    enc::vex256_rr(self.code, 0x339, 1, h(lo), 0, h(hi)); // vextracti128
-                    self.b(1);
-                }
-                self.code.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
-            }
-            MInst::Avx2Mask { rd, lo, hi } => {
-                let y = self.frame.xscratch;
-                enc::vex256_rr(self.code, 0x338, 1, y, h(lo), h(hi));
-                self.b(1);
-                enc::vex256_rr(self.code, 0x1d7, 1, h(rd), 0, y); // vpmovmskb
-                self.code.extend_from_slice(&[0xc5, 0xf8, 0x77]);
-            }
+            MInst::Avx2Binary { .. } | MInst::Avx2Mask { .. } => { self.avx2(*mi, None, false); }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
         }
         Ok(())
+    }
+
+    /// Two XMM halves also reside in the low register's YMM immediately
+    /// after a binary operation. Reuse it through adjacent AVX2 instructions.
+    fn avx2(&mut self, mi: MInst, packed: Option<(Reg, Reg)>, more: bool) -> Option<(Reg, Reg)> {
+        let hwreg = |r: Reg| hw(r.to_preg());
+        let scratch = self.frame.xscratch;
+        let mut pack = |dst, lo: Reg, hi: Reg| {
+            enc::vex256_rr(self.code, 0x338, 1, dst, hwreg(lo), hwreg(hi));
+            self.b(1);
+        };
+        let result = match mi {
+            MInst::Avx2Binary { opcode, lo, hi, args: [a, b, c, d] } => {
+                let dest = hwreg(lo);
+                let (left, right) = if packed == Some((a, b)) {
+                    if packed == Some((c, d)) { (hwreg(a), hwreg(c)) }
+                    else { pack(scratch, c, d); (hwreg(a), scratch) }
+                } else if packed == Some((c, d)) {
+                    pack(scratch, a, b);
+                    (scratch, hwreg(c))
+                } else {
+                    pack(scratch, a, b);
+                    pack(dest, c, d);
+                    (scratch, dest)
+                };
+                enc::vex256_rr(self.code, opcode, 1, dest, left, right);
+                if let Some(h) = hi {
+                    enc::vex256_rr(self.code, 0x339, 1, dest, 0, hwreg(h));
+                    self.b(1);
+                }
+                hi.filter(|&h| h != lo).map(|h| (lo, h))
+            }
+            MInst::Avx2Mask { rd, lo, hi } => {
+                let src = if packed == Some((lo, hi)) { hwreg(lo) } else { pack(scratch, lo, hi); scratch };
+                enc::vex256_rr(self.code, 0x1d7, 1, hwreg(rd), 0, src);
+                None
+            }
+            _ => unreachable!(),
+        };
+        if !more {
+            self.code.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+            return None;
+        }
+        result
     }
 
     fn test_rr(&mut self, sz: Sz, a: u8, b: u8) {

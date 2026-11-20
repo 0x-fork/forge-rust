@@ -26,6 +26,32 @@ macro_rules! args {
     };
 }
 
+/// The byte distance is an exact multiple of the element size. Shift
+/// out its power of two, then divide by its odd part by multiplying by
+/// the inverse modulo 2^64. This also gives negative signed distances.
+fn element_distance(fx: &mut FunctionCx<'_, '_, '_>, diff: Value, stride: u64, unsigned: bool) -> Value {
+    if stride == 0 {
+        let zero = fx.bcx.iconst(Type::PTR, 0);
+        return fx.bcx.binary(if unsigned { BinaryOp::Udiv } else { BinaryOp::Sdiv }, diff, zero);
+    }
+    let shift = stride.trailing_zeros();
+    let mut q = diff;
+    if shift != 0 {
+        let k = fx.bcx.iconst(Type::PTR, i64::from(shift));
+        q = fx.bcx.binary(if unsigned { BinaryOp::Ushr } else { BinaryOp::Sshr }, q, k);
+    }
+    let odd = stride >> shift;
+    if odd != 1 {
+        let mut inverse = 1u64;
+        // Each Newton step doubles the number of correct low bits.
+        for _ in 0..6 {
+            inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
+        }
+        q = fx.bcx.imul_imm(q, inverse as i64);
+    }
+    q
+}
+
 pub(crate) fn codegen_intrinsic_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     instance: Instance<'tcx>,
@@ -243,14 +269,11 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         sym::ptr_offset_from | sym::ptr_offset_from_unsigned => {
             args!(fx, args => (ptr, base));
             let (p, b) = (ptr.load_scalar(fx), base.load_scalar(fx));
-            let size = fx.layout_of(generic_args.type_at(0)).size.bytes() as i64;
+            let stride = fx.layout_of(generic_args.type_at(0)).size.bytes();
             let diff = fx.bcx.isub(p, b);
-            let c = fx.bcx.iconst(Type::PTR, size);
-            let (v, layout) = if intrinsic == sym::ptr_offset_from_unsigned {
-                (if size == 1 { diff } else { fx.bcx.binary(BinaryOp::Udiv, diff, c) }, usize_layout)
-            } else {
-                (if size == 1 { diff } else { fx.bcx.binary(BinaryOp::Sdiv, diff, c) }, fx.layout_of(fx.tcx.types.isize))
-            };
+            let unsigned = intrinsic == sym::ptr_offset_from_unsigned;
+            let layout = if unsigned { usize_layout } else { fx.layout_of(fx.tcx.types.isize) };
+            let v = element_distance(fx, diff, stride, unsigned);
             ret.write_cvalue(fx, CValue::by_val(v, layout));
         }
         sym::caller_location => {

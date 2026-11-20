@@ -780,6 +780,10 @@ fn cases() -> Vec<Case> {
     t.c(bit(BitOp::Clz, Q, rax, rcx), "bsr rax, rcx; mov r11d, 127; cmove eax, r11d; xor eax, 63");
     t.c(bit(BitOp::Clz, L, rdx, r9), "bsr edx, r9d; mov r11d, 63; cmove edx, r11d; xor edx, 31");
     t.c(bit(BitOp::Clz, Q, r12, r12), "bsr r12, r12; mov r11d, 127; cmove r12d, r11d; xor r12d, 63");
+    t.c(bit(BitOp::ClzNonZero, Q, r12, r12), "bsr r12, r12; xor r12d, 63");
+    t.c(bit(BitOp::ClzNonZero, L, rdx, r9), "bsr edx, r9d; xor edx, 31");
+    t.c(bit(BitOp::CtzNonZero, Q, rsi, rdi), "bsf rsi, rdi");
+    t.c(bit(BitOp::CtzNonZero, L, r10, rax), "bsf r10d, eax");
     t.c(bit(BitOp::Ctz, Q, rsi, rdi), "bsf rsi, rdi; mov r11d, 64; cmove esi, r11d");
     t.c(bit(BitOp::Ctz, L, r10, rax), "bsf r10d, eax; mov r11d, 32; cmove r10d, r11d");
     t.c(bit(BitOp::Ctz, L, rbx, rbx), "bsf ebx, ebx; mov r11d, 32; cmove ebx, r11d");
