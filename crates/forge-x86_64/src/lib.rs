@@ -81,7 +81,15 @@ struct Scratch {
 impl X64Isa {
     pub fn new(triple: Triple) -> Self {
         let darwin = triple.is_darwin();
-        X64Isa { triple, env: regs::reg_env(), darwin }
+        let mut env = regs::reg_env();
+        if triple.format == forge_codegen::BinaryFormat::Coff {
+            // Restrict allocation to the registers our prologue preserves.
+            // xmm5 is the emitter scratch on Win64. xmm6..15, rsi and rdi
+            // remain untouched across the whole function.
+            env.allocatable[0].retain(|r| !matches!(*r, regs::RSI | regs::RDI));
+            env.allocatable[1].retain(|r| *r < regs::xmm(5));
+        }
+        X64Isa { triple, env, darwin }
     }
 }
 
@@ -110,6 +118,7 @@ impl TargetIsa for X64Isa {
         let func = legal.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
         let r = (|| {
+            s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, self.darwin)

@@ -46,10 +46,9 @@ pub(crate) fn write(
     funcs: &[(FuncId, CompiledFunction)],
     opts: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
-    if triple.arch != Arch::Aarch64 {
-        return err(format!("COFF for {:?} is not supported yet", triple.arch));
-    }
-    let mut obj = Object::new(BinaryFormat::Coff, Architecture::Aarch64, Endianness::Little);
+    let amd64 = triple.arch == Arch::X86_64;
+    let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
     let defined_datas = decls.datas.iter().filter(|d| d.linkage != Linkage::Import).count();
     // One COMDAT section per symbol unless that needs too many sections.
@@ -73,7 +72,7 @@ pub(crate) fn write(
         // Addends go into the instructions.
         let mut code = cf.code.clone();
         for r in &cf.relocs {
-            if r.addend != 0 {
+            if !amd64 && r.addend != 0 {
                 patch_addend(&mut code, r.offset as usize, r.kind, r.addend)
                     .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
             }
@@ -155,12 +154,17 @@ pub(crate) fn write(
         for r in &cf.relocs {
             let at = r.offset as usize;
             let word = func_code[k].get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-            let typ = aarch64_reloc(r.kind, word)
+            let typ = if amd64 {
+                match r.kind {
+                    RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => Some(pe::IMAGE_REL_AMD64_REL32),
+                    _ => None,
+                }
+            } else { aarch64_reloc(r.kind, word) }
                 .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
             let symbol = syms.target(&mut obj, r.target);
             obj.add_relocation(
                 func_sec[k],
-                Relocation { offset: base + r.offset as u64, symbol, addend: 0, flags: RelocationFlags::Coff { typ } },
+                Relocation { offset: base + r.offset as u64, symbol, addend: if amd64 { r.addend - 4 } else { 0 }, flags: RelocationFlags::Coff { typ } },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
         }
@@ -180,7 +184,7 @@ pub(crate) fn write(
                     offset: off + r.offset as u64,
                     symbol,
                     addend: r.addend,
-                    flags: RelocationFlags::Coff { typ: pe::IMAGE_REL_ARM64_ADDR64 },
+                    flags: RelocationFlags::Coff { typ: if amd64 { pe::IMAGE_REL_AMD64_ADDR64 } else { pe::IMAGE_REL_ARM64_ADDR64 } },
                 },
             )
             .map_err(|e| ObjectError(e.to_string()))?;
@@ -201,7 +205,7 @@ pub(crate) fn write(
         let fsym = syms.funcs[id.index()].unwrap();
         let mut group = vec![func_sec[k]];
         let record = match cf.unwind {
-            UnwindInfo::CompactUnwind(enc) if opts.unwind_info => {
+            UnwindInfo::CompactUnwind(enc) if !amd64 && opts.unwind_info => {
                 xdata(enc, cf.code.len(), false, false, &[]).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
             }
             UnwindInfo::WindowsArm64 { frame, varargs_home, reset_sp, ref epilogues } if opts.unwind_info => {

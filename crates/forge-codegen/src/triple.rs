@@ -146,6 +146,8 @@ impl Triple {
             "aarch64-unknown-linux-gnu"
         } else if cfg!(all(target_arch = "x86_64", target_vendor = "apple")) {
             "x86_64-apple-darwin"
+        } else if cfg!(all(target_arch = "x86_64", windows, target_env = "gnu")) {
+            "x86_64-pc-windows-gnu"
         } else {
             "x86_64-unknown-linux-gnu"
         };

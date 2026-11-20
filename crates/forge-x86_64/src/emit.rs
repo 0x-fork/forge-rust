@@ -37,7 +37,7 @@ use crate::regs::*;
 
 const NONE: u32 = u32::MAX;
 const R11H: u8 = 11;
-const X15: u8 = 15;
+
 const RSPH: u8 = 4;
 const RBPH: u8 = 5;
 
@@ -110,6 +110,8 @@ pub struct EmitCtx {
 }
 
 struct Frame {
+    win64: bool,
+    xscratch: u8,
     needs_frame: bool,
     /// Callee-saved registers in push order.
     saved: Vec<PReg>,
@@ -876,7 +878,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     if needs_frame && saved.len() % 2 == 1 {
         locals += 8;
     }
-    Frame { needs_frame, saved, locals, realign, spill_off }
+    Frame { win64: lc.win64, xscratch: if lc.win64 { 5 } else { 15 }, needs_frame, saved, locals, realign, spill_off }
 }
 
 /// `FORGE_X86_FRAME_ORDER=1` keeps spill units and slots in their order (for A/B checks).
@@ -1446,7 +1448,7 @@ impl Emitter<'_> {
         // back edge, not a trip through a general register and back).
         // 128-bit cycles go through a spill slot, never the scratch.
         let fscratch = class == RegClass::Float;
-        let scratch = if fscratch { XMM15 } else { R11 };
+        let scratch = if fscratch { xmm(self.frame.xscratch) } else { R11 };
         let reg_of = |l: Loc| match l {
             Loc::Reg(p) => Some(p),
             Loc::Scratch => Some(scratch),
@@ -1507,12 +1509,12 @@ impl Emitter<'_> {
                         self.store64(R11H, b);
                     }
                 } else if class == RegClass::Vector {
-                    self.sse_m(sse::MOVUPS, X15, ms);
-                    self.sse_m(sse::MOVUPS_ST, X15, md);
+                    self.sse_m(sse::MOVUPS, self.frame.xscratch, ms);
+                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, md);
                 } else {
                     // movq xmm15, [s]; movq [d], xmm15
-                    enc::rm(self.code, 0xF3, false, 0x0F7E, X15, ms, false);
-                    enc::rm(self.code, 0x66, false, 0x0FD6, X15, md, false);
+                    enc::rm(self.code, 0xF3, false, 0x0F7E, self.frame.xscratch, ms, false);
+                    enc::rm(self.code, 0x66, false, 0x0FD6, self.frame.xscratch, md, false);
                 }
             }
         }
@@ -1546,7 +1548,7 @@ impl Emitter<'_> {
             return err("rematerialization of a non-constant");
         }
         let to = if to == Loc::Scratch {
-            if scratch == XMM15 {
+            if is_xmm(scratch) {
                 self.xscratch_busy = true;
             } else {
                 self.scratch_busy = true;
@@ -1589,9 +1591,9 @@ impl Emitter<'_> {
                 self.store_imm64(hi, bits[1]);
             }
             (MInst::VConst { bits, .. }, Loc::Stack(s)) => {
-                self.vconst(X15, bits);
+                self.vconst(self.frame.xscratch, bits);
                 let m = self.spill(s);
-                self.sse_m(sse::MOVUPS_ST, X15, m);
+                self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, m);
             }
             (MInst::StackAddr { slot, off, .. }, Loc::Reg(p)) => {
                 let m = self.amode(AMode::Slot { slot, off });
@@ -1659,18 +1661,18 @@ impl Emitter<'_> {
             self.movaps(rd, rn);
             op(self, rd);
         } else {
-            self.movaps(X15, rn);
-            op(self, X15);
-            self.movaps(rd, X15);
+            self.movaps(self.frame.xscratch, rn);
+            op(self, self.frame.xscratch);
+            self.movaps(rd, self.frame.xscratch);
         }
     }
 
     /// xmm15 = sign mask (`abs`: its complement) of every lane.
     fn sign_mask(&mut self, sz: FSz, abs: bool) {
-        self.sse(sse::PCMPEQD, X15, X15);
+        self.sse(sse::PCMPEQD, self.frame.xscratch, self.frame.xscratch);
         let (op, n) = if sz == FSz::D { (sse::PSHIFTQ, 63) } else { (sse::PSHIFTD, 31) };
         let (ext, amt) = if abs { (2, 1) } else { (6, n) };
-        enc::rr(self.code, op.pfx(), false, op.opc(), ext, X15, 0);
+        enc::rr(self.code, op.pfx(), false, op.opc(), ext, self.frame.xscratch, 0);
         self.b(amt);
     }
 
@@ -2097,15 +2099,15 @@ impl Emitter<'_> {
                 let op = if abs { sse::ANDPS } else { sse::XORPS };
                 let (d, n) = (h(rd), h(rn));
                 self.movaps(d, n);
-                self.sse(op, d, X15);
+                self.sse(op, d, self.frame.xscratch);
             }
             MInst::FCopysign { sz, rd, rn, rm } => {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
                 self.sign_mask(sz, false);
-                self.movaps(d, X15);
+                self.movaps(d, self.frame.xscratch);
                 self.sse(sse::ANDPS, d, m);
-                self.sse(sse::ANDNPS, X15, n);
-                self.sse(sse::ORPS, d, X15);
+                self.sse(sse::ANDNPS, self.frame.xscratch, n);
+                self.sse(sse::ORPS, d, self.frame.xscratch);
             }
             MInst::FMinMax { max, sz, rd, rn, rm } => {
                 let (d, a, b) = (h(rd), h(rn), h(rm));
@@ -2117,11 +2119,11 @@ impl Emitter<'_> {
                 };
                 self.sse(cmp, a, b);
                 let nan = self.jcc8(Cc::P);
-                self.movaps(X15, b);
-                self.sse(op, X15, a);
+                self.movaps(self.frame.xscratch, b);
+                self.sse(op, self.frame.xscratch, a);
                 self.movaps(d, a);
                 self.sse(op, d, b);
-                self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, X15);
+                self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
                 let done = self.jmp8();
                 // A NaN operand: the other one; of two NaNs the first,
                 // quieted, as the vector form and the reference do
@@ -2130,22 +2132,22 @@ impl Emitter<'_> {
                 self.sse(cmp, b, b);
                 self.movaps(d, b);
                 let done2 = self.jcc8(Cc::Np);
-                self.sse(sse::XORPS, X15, X15);
+                self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
                 self.movaps(d, a);
-                self.sse(sub, d, X15);
+                self.sse(sub, d, self.frame.xscratch);
                 self.bind8(done);
                 self.bind8(done2);
             }
             MInst::FRoundAway { sz, rd, rn } => {
                 let (d, n) = (h(rd), h(rn));
                 self.sign_mask(sz, false);
-                self.sse(sse::ANDPS, X15, n);
+                self.sse(sse::ANDPS, self.frame.xscratch, n);
                 let (c, add, round) = match sz {
                     FSz::S => (0x3EFF_FFFFu64, sse::ADDSS, sse::ROUNDSS),
                     FSz::D => (0x3FDF_FFFF_FFFF_FFFFu64, sse::ADDSD, sse::ROUNDSD),
                 };
                 self.fconst(sz, d, c);
-                self.sse(sse::ORPS, d, X15);
+                self.sse(sse::ORPS, d, self.frame.xscratch);
                 self.sse(add, d, n);
                 self.sse(round, d, d);
                 self.b(0x0B);
@@ -2292,10 +2294,12 @@ impl Emitter<'_> {
                 self.last_call = (start, self.pos() - start);
             }
             // rbx is callee-saved and `cpuid` writes it: r8 keeps it.
-            MInst::RawCall { kind: 0, .. } => self.code.extend_from_slice(&[
+            MInst::RawCall { kind: 0, .. } => {
+                let (leaf, subleaf) = if self.frame.win64 { (RCX, RDX) } else { (RDI, RSI) };
+                self.mov_rr(Sz::L, hw(RAX), hw(leaf));
+                self.mov_rr(Sz::L, hw(RCX), hw(subleaf));
+                self.code.extend_from_slice(&[
                 0x49, 0x89, 0xD8, // mov r8, rbx
-                0x89, 0xF8, // mov eax, edi
-                0x89, 0xF1, // mov ecx, esi
                 0x0F, 0xA2, // cpuid
                 0x89, 0xC0, // mov eax, eax
                 0x48, 0xC1, 0xE3, 0x20, // shl rbx, 32
@@ -2304,14 +2308,17 @@ impl Emitter<'_> {
                 0x48, 0xC1, 0xE2, 0x20, // shl rdx, 32
                 0x48, 0x09, 0xCA, // or rdx, rcx
                 0x4C, 0x89, 0xC3, // mov rbx, r8
-            ]),
-            MInst::RawCall { .. } => self.code.extend_from_slice(&[
-                0x89, 0xF9, // mov ecx, edi
+                ]);
+            }
+            MInst::RawCall { .. } => {
+                if !self.frame.win64 { self.mov_rr(Sz::L, hw(RCX), hw(RDI)); }
+                self.code.extend_from_slice(&[
                 0x0F, 0x01, 0xD0, // xgetbv
                 0x89, 0xC0, // mov eax, eax
                 0x48, 0xC1, 0xE2, 0x20, // shl rdx, 32
                 0x48, 0x09, 0xD0, // or rax, rdx
-            ]),
+                ]);
+            }
             MInst::CallInd { rn, info } => {
                 let mut r = h(rn);
                 if let Some(n) = self.infos[info as usize].vararg_xmm {
@@ -2470,8 +2477,8 @@ impl Emitter<'_> {
             let done = self.jcc8(Cc::No);
             self.sse(ucomis, n, n);
             let nan = self.jcc8(Cc::P);
-            self.sse(sse::XORPS, X15, X15);
-            self.sse(ucomis, n, X15);
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.sse(ucomis, n, self.frame.xscratch);
             let done2 = self.jcc8(Cc::Be);
             self.mov_ri(d, if isz == Sz::Q { i64::MAX as u64 } else { i32::MAX as u64 });
             let done3 = self.jmp8();
@@ -2485,8 +2492,8 @@ impl Emitter<'_> {
             self.mov_rr(Sz::L, R11H, d);
             self.grp1_rr(7, Sz::Q, R11H, d);
             let done = self.jcc8(Cc::E);
-            self.sse(sse::XORPS, X15, X15);
-            self.sse(ucomis, n, X15);
+            self.sse(sse::XORPS, self.frame.xscratch, self.frame.xscratch);
+            self.sse(ucomis, n, self.frame.xscratch);
             self.mov_ri(d, 0);
             let done2 = self.jcc8(Cc::Be);
             self.mov_ri(d, u32::MAX as u64);
@@ -2501,19 +2508,19 @@ impl Emitter<'_> {
             // xmm15 = n - 2^63
             if fsz == FSz::S {
                 self.mov_ri(R11H, 0xDF00_0000);
-                enc::rr(self.code, 0x66, false, 0x0F6E, X15, R11H, 0);
-                self.sse(sse::ADDSS, X15, n);
-                enc::rr(self.code, 0x66, false, 0x0F7E, X15, R11H, 0);
+                enc::rr(self.code, 0x66, false, 0x0F6E, self.frame.xscratch, R11H, 0);
+                self.sse(sse::ADDSS, self.frame.xscratch, n);
+                enc::rr(self.code, 0x66, false, 0x0F7E, self.frame.xscratch, R11H, 0);
                 self.test_rr(Sz::L, R11H, R11H);
             } else {
                 self.mov_ri(R11H, 0xC3E0_0000_0000_0000);
-                enc::rr(self.code, 0x66, true, 0x0F6E, X15, R11H, 0);
-                self.sse(sse::ADDSD, X15, n);
-                enc::rr(self.code, 0x66, true, 0x0F7E, X15, R11H, 0);
+                enc::rr(self.code, 0x66, true, 0x0F6E, self.frame.xscratch, R11H, 0);
+                self.sse(sse::ADDSD, self.frame.xscratch, n);
+                enc::rr(self.code, 0x66, true, 0x0F7E, self.frame.xscratch, R11H, 0);
                 self.test_rr(Sz::Q, R11H, R11H);
             }
             let zero2 = self.jcc8(Cc::S);
-            self.cvttf2si(Sz::Q, fsz, d, X15);
+            self.cvttf2si(Sz::Q, fsz, d, self.frame.xscratch);
             self.test_rr(Sz::Q, d, d);
             let max = self.jcc8(Cc::S);
             // btc d, 63
@@ -2539,8 +2546,8 @@ impl Emitter<'_> {
             MemKind::Copy => {
                 let mut off = 0;
                 while len - off >= 16 {
-                    self.sse_m(sse::MOVUPS, X15, s(off));
-                    self.sse_m(sse::MOVUPS_ST, X15, d(off));
+                    self.sse_m(sse::MOVUPS, self.frame.xscratch, s(off));
+                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(off));
                     off += 16;
                 }
                 let rem = len - off;
@@ -2548,8 +2555,8 @@ impl Emitter<'_> {
                     return;
                 }
                 if len >= 16 {
-                    self.sse_m(sse::MOVUPS, X15, s(len - 16));
-                    self.sse_m(sse::MOVUPS_ST, X15, d(len - 16));
+                    self.sse_m(sse::MOVUPS, self.frame.xscratch, s(len - 16));
+                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(len - 16));
                     return;
                 }
                 let sz = if rem >= 8 {
@@ -2572,18 +2579,18 @@ impl Emitter<'_> {
             MemKind::Move => {
                 // Everything is read before anything is written.
                 if len == 16 {
-                    self.sse_m(sse::MOVUPS, X15, s(0));
-                    self.sse_m(sse::MOVUPS_ST, X15, d(0));
+                    self.sse_m(sse::MOVUPS, self.frame.xscratch, s(0));
+                    self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(0));
                 } else if len >= 8 {
                     self.loadz(Sz::Q, R11H, s(0));
-                    enc::rm(self.code, 0xF3, false, 0x0F7E, X15, s(len - 8), false);
+                    enc::rm(self.code, 0xF3, false, 0x0F7E, self.frame.xscratch, s(len - 8), false);
                     self.store(Sz::Q, R11H, d(0));
-                    enc::rm(self.code, 0x66, false, 0x0FD6, X15, d(len - 8), false);
+                    enc::rm(self.code, 0x66, false, 0x0FD6, self.frame.xscratch, d(len - 8), false);
                 } else if len >= 4 {
                     self.loadz(Sz::L, R11H, s(0));
-                    enc::rm(self.code, 0x66, false, 0x0F6E, X15, s(len - 4), false);
+                    enc::rm(self.code, 0x66, false, 0x0F6E, self.frame.xscratch, s(len - 4), false);
                     self.store(Sz::L, R11H, d(0));
-                    enc::rm(self.code, 0x66, false, 0x0F7E, X15, d(len - 4), false);
+                    enc::rm(self.code, 0x66, false, 0x0F7E, self.frame.xscratch, d(len - 4), false);
                 } else {
                     let sz = if len == 2 { Sz::W } else { Sz::B };
                     self.loadz(sz, R11H, s(0));
@@ -2592,15 +2599,15 @@ impl Emitter<'_> {
             }
             MemKind::Set => {
                 if len >= 16 {
-                    enc::rr(self.code, 0x66, true, 0x0F6E, X15, src, 0);
-                    self.sse(sse::PUNPCKLQDQ, X15, X15);
+                    enc::rr(self.code, 0x66, true, 0x0F6E, self.frame.xscratch, src, 0);
+                    self.sse(sse::PUNPCKLQDQ, self.frame.xscratch, self.frame.xscratch);
                     let mut off = 0;
                     while len - off >= 16 {
-                        self.sse_m(sse::MOVUPS_ST, X15, d(off));
+                        self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(off));
                         off += 16;
                     }
                     if off < len {
-                        self.sse_m(sse::MOVUPS_ST, X15, d(len - 16));
+                        self.sse_m(sse::MOVUPS_ST, self.frame.xscratch, d(len - 16));
                     }
                     return;
                 }
@@ -2628,7 +2635,7 @@ impl Emitter<'_> {
 /// literal-pool constants get zero displacements). For encoding tests.
 /// `flags_live`: the condition flags are read after the instruction.
 pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError> {
-    let frame = Frame { needs_frame: false, saved: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
+    let frame = Frame { win64: false, xscratch: 15, needs_frame: false, saved: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
     let infos = [CallInfo::default()];
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();

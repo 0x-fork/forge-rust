@@ -78,17 +78,24 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::sha256::{self, Sha256};
 use crate::store::{self, Manifest, Method, Output, Store};
 
+#[cfg(not(all(windows, target_arch = "x86_64", target_env = "gnu")))]
 pub const HOST_TARGET: &str = "aarch64-apple-darwin";
+#[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
+pub const HOST_TARGET: &str = "x86_64-pc-windows-gnu";
 
 /// Rust target names accepted by both the front-end and the per-crate wrapper.
 pub const FORGE_TARGETS: &[&str] = &[
-    HOST_TARGET, "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
     "aarch64-linux-android",
     "aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-ios-macabi",
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
     "aarch64-apple-visionos", "aarch64-apple-visionos-sim",
 ];
+
+pub fn supported_target(target: &str) -> bool {
+    FORGE_TARGETS.contains(&target) || (target == "x86_64-pc-windows-gnu" && std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() == Ok("1"))
+}
 
 /// What the `forge` front-end decided, passed through the environment.
 #[derive(Clone)]
@@ -386,7 +393,7 @@ impl Invocation {
             // `f128` routines from the cfgs of rustc's default backend,
             // and the plugin has neither type.
             && self.crate_name != "compiler_builtins"
-            && self.target.as_deref().is_none_or(|t| FORGE_TARGETS.contains(&t))
+            && self.target.as_deref().is_none_or(supported_target)
             && self.emit.iter().any(|e| e == "link")
     }
 

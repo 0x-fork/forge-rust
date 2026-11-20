@@ -401,10 +401,11 @@ fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String> {
     }
     let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".rustup"));
     let direct = |name: &str| {
-        let host = format!("{}-apple-darwin", std::env::consts::ARCH);
+        let host = HOST_TARGET;
         [format!("{name}-{host}"), name.to_string()].into_iter().find_map(|dir| {
             let bin = rustup_home.join("toolchains").join(dir).join("bin");
-            (bin.join("cargo").exists() && bin.join("rustc").exists()).then(|| make(bin.join("cargo"), bin.join("rustc"))).flatten()
+            let tool = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            make(tool("cargo"), tool("rustc"))
         })
     };
     let via_rustup = |name: Option<&str>| {
@@ -568,7 +569,12 @@ fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathB
             *t = tc.host().to_owned();
         }
     }
-    if let Some(t) = targets.iter().find(|t| !FORGE_TARGETS.contains(&t.as_str())) {
+    if targets.iter().map(String::as_str).chain(targets.is_empty().then_some(tc.host())).any(|t| t == "x86_64-pc-windows-gnu")
+        && !crate::wrapper::supported_target("x86_64-pc-windows-gnu")
+    {
+        return Err("enable the experimental x64 Windows backend with FORGE_EXPERIMENTAL_WINDOWS=1".into());
+    }
+    if let Some(t) = targets.iter().find(|t| !crate::wrapper::supported_target(t)) {
         return Err(format!("the Forge backend only targets {} (not {t})", FORGE_TARGETS.join(", ")));
     }
     let plugin = find_plugin().ok_or_else(|| format!("Forge backend plugin not found (set FORGE_BACKEND=<path to {PLUGIN}> or run `forge setup`)"))?;
@@ -831,8 +837,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     // each of the hundreds of rustc processes.
     let bin = tc.rustc.parent().unwrap_or(Path::new(""));
     cmd.env("RUSTC", &tc.rustc);
-    if bin.join("rustdoc").exists() {
-        cmd.env("RUSTDOC", bin.join("rustdoc"));
+    let rustdoc = bin.join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
+    if rustdoc.exists() {
+        cmd.env("RUSTDOC", rustdoc);
     }
     if let Some(name) = bin.parent().and_then(|t| t.file_name()) {
         cmd.env("RUSTUP_TOOLCHAIN", name);

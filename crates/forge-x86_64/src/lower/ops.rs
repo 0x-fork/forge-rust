@@ -219,6 +219,7 @@ impl<'a> Lower<'a> {
     /// up in a shared object, so it goes through the GOT too (the linker
     /// relaxes the load to a `lea` when the symbol binds locally).
     fn through_got(&self, l: Linkage) -> bool {
+        if self.c.win64 { return false; }
         matches!(l, Linkage::Import | Linkage::Weak) || (!self.darwin && matches!(l, Linkage::Export | Linkage::WeakImport))
     }
 
@@ -1308,7 +1309,7 @@ impl<'a> Lower<'a> {
         }
         let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
         let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
-        let abi = classify(sig, &extra)?;
+        let abi = classify(sig, &extra, self.c.win64)?;
         let tail = self.c.tail_call == Some(inst);
         self.c.has_calls |= !tail;
         self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
@@ -1321,6 +1322,11 @@ impl<'a> Lower<'a> {
                 ArgLoc::RegPair(a, b) => {
                     locs.push((ArgLoc::Reg(a), args[ai], k));
                     locs.push((ArgLoc::Reg(b), args[ai + 1], k));
+                    ai += 2;
+                }
+                ArgLoc::RegStack(a, off) => {
+                    locs.push((ArgLoc::Reg(a), args[ai], k));
+                    locs.push((ArgLoc::Stack(off), args[ai + 1], k));
                     ai += 2;
                 }
                 ArgLoc::StackPair(off) => {
@@ -1340,6 +1346,15 @@ impl<'a> Lower<'a> {
         let arg_reg = |me: &mut Self, a: Value, k: usize| {
             let ty = me.ty(a);
             let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
+            if me.c.win64 && ty == Type::V128 {
+                let slot = me.scratch_slot(16, 16);
+                let mem = AMode::Slot { slot, off: 0 };
+                let value = me.reg(a);
+                me.emit(MInst::Store { op: store_op(ty), rs: value, mem });
+                let ptr = me.new_int();
+                me.emit(MInst::Lea { sz: Sz::Q, rd: ptr, mem });
+                return ptr;
+            }
             if ty.is_int() && ty.bits() < 32 && ext != ArgExt::None { me.ext32(a, ext == ArgExt::Sext) } else { me.reg(a) }
         };
         // Stack arguments (8-byte slots; integers are stored whole).
@@ -1368,7 +1383,7 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let rs = arg_reg(self, a, k);
-                let op = if ty.is_int() { StoreOp::Q64 } else { store_op(ty) };
+                let op = if ty.is_int() || (self.c.win64 && ty == Type::V128) { StoreOp::Q64 } else { store_op(ty) };
                 self.emit(MInst::Store { op, rs, mem });
             }
         }
@@ -1379,7 +1394,15 @@ impl<'a> Lower<'a> {
             let ArgLoc::Reg(p) = loc else { continue };
             let ty = self.ty(a);
             let r = arg_reg(self, a, k);
-            moves.push((Reg::preg(p), r, ty));
+            if self.c.win64 && sig.variadic_from.is_some() && ty.is_float() {
+                let bits = self.new_int();
+                self.emit(MInst::XmmToGpr { sz: Sz::from_bits(ty.bits()), rd: bits, rn: r });
+                let gp = crate::abi::WIN_ARGS[k];
+                moves.push((rr(gp), bits, Type::I64));
+                uses.insert(gp);
+            }
+            let carrier = if self.c.win64 && ty == Type::V128 { Type::PTR } else { ty };
+            moves.push((Reg::preg(p), r, carrier));
             uses.insert(p);
         }
         let callee = match target {
@@ -1400,7 +1423,7 @@ impl<'a> Lower<'a> {
             self.emit(MInst::TailCall { target: t, info });
             return Ok(());
         }
-        let vararg_xmm = sig.variadic_from.map(|_| abi.num_xmm);
+        let vararg_xmm = sig.variadic_from.filter(|_| !self.c.win64).map(|_| abi.num_xmm);
         let info = self.add_info(CallInfo { uses, defs, clobbers: caller_saved(), vararg_xmm });
         match (target, callee) {
             (Ok(RelocTarget::Func(id)), _) if self.decls.func(id).name.starts_with(crate::X86_INTRINSIC_PREFIX) => {
@@ -1504,11 +1527,17 @@ impl<'a> Lower<'a> {
     }
 
     fn mem_libcall(&mut self, lc: LibCall, d: Reg, s: Reg, l: Reg) {
-        self.emit(MInst::Mov { rd: rr(RDI), rm: d });
-        self.emit(MInst::Mov { rd: rr(RSI), rm: s });
-        self.emit(MInst::Mov { rd: rr(RDX), rm: l });
+        let [dst, src, len] = if self.c.win64 {
+            self.c.outgoing_size = self.c.outgoing_size.max(32);
+            [RCX, RDX, R8]
+        } else {
+            [RDI, RSI, RDX]
+        };
+        self.emit(MInst::Mov { rd: rr(dst), rm: d });
+        self.emit(MInst::Mov { rd: rr(src), rm: s });
+        self.emit(MInst::Mov { rd: rr(len), rm: l });
         self.c.has_calls = true;
-        let uses = PRegSet::EMPTY.with(RDI).with(RSI).with(RDX);
+        let uses = PRegSet::EMPTY.with(dst).with(src).with(len);
         let info = self.add_info(CallInfo { uses, defs: PRegSet::EMPTY.with(RAX), clobbers: caller_saved(), vararg_xmm: None });
         self.emit(MInst::Call { target: RelocTarget::LibCall(lc), info });
     }

@@ -43,6 +43,7 @@ pub struct MBlock {
 /// Reusable lowering state and output.
 #[derive(Default)]
 pub struct LowerCtx {
+    pub win64: bool,
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,
@@ -834,13 +835,14 @@ impl<'a> Lower<'a> {
     /// signature parameter covers two consecutive (lo, hi) block params.
     fn lower_params(&mut self) -> R<()> {
         let f = self.f;
-        let abi = classify(&f.sig, &[])?;
+        let abi = classify(&f.sig, &[], self.c.win64)?;
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
         let mut pi = 0;
         for (k, loc) in abi.args.iter().copied().enumerate() {
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
                 ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
+                ArgLoc::RegStack(a, off) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Stack(off), params[pi + 1])], 2),
                 ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
                 l => ([(l, params[pi]), (l, params[pi])], 1),
             };
@@ -854,6 +856,19 @@ impl<'a> Lower<'a> {
                 }
                 let ty = self.ty(p);
                 let rd = if used { self.vreg(p) } else { sret.unwrap() };
+                if self.c.win64 && ty == Type::V128 {
+                    let ptr = match l {
+                        ArgLoc::Reg(p) => rr(p),
+                        ArgLoc::Stack(off) => {
+                            let ptr = self.new_int();
+                            self.emit(MInst::Load { op: LoadOp::Q64, rd: ptr, mem: AMode::InArg { off: off as i32 } });
+                            ptr
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.emit(MInst::Load { op: load_op(ty), rd, mem: AMode::Base { base: ptr, disp: 0 } });
+                    continue;
+                }
                 match l {
                     ArgLoc::Reg(preg) => self.emit(copy_inst(ty, rd, Reg::preg(preg))),
                     ArgLoc::StackValue { off, .. } => {
@@ -925,7 +940,7 @@ impl<'a> Lower<'a> {
                     self.c.tail_call = Some(call);
                     return Ok(none);
                 }
-                let abi = classify(&f.sig, &[])?;
+                let abi = classify(&f.sig, &[], self.c.win64)?;
                 let mut uses = PRegSet::EMPTY;
                 let mut moves: SmallVec<[(Reg, Reg, Type); 4]> = SmallVec::new();
                 let vals = f.list(args);
@@ -1001,7 +1016,7 @@ impl<'a> Lower<'a> {
                     InstData::CallIndirect { sig, .. } => &f.sigs[sig.index()],
                     _ => unreachable!(),
                 };
-                let rets = self.ret_regs(&classify(sig, &[])?)?;
+                let rets = self.ret_regs(&classify(sig, &[], self.c.win64)?)?;
                 self.emit_call_results(call, &rets);
                 let a0 = self.c.args_pool.len() as u32;
                 for k in 0..normal.args.len() {
@@ -1075,7 +1090,7 @@ impl<'a> Lower<'a> {
                 return None;
             }
         }
-        let abi = classify(sig, &[]).ok()?;
+        let abi = classify(sig, &[], self.c.win64).ok()?;
         let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
         (abi.stack_size == 0 && abi.args.iter().all(in_regs) && abi.rets.iter().all(in_regs)).then_some(call)
     }
