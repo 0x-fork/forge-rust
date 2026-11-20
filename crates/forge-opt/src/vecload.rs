@@ -65,8 +65,7 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
         if let (Some((a, fa, pa, off)), Some((b, fb, pb, high_off))) = (word_load(f, low), word_load(f, high))
             && pa == pb && off.checked_add(8) == Some(high_off)
         {
-            let keep = MemFlags::NOTRAP.0 | MemFlags::READONLY.0 | MemFlags::SCOPED.0 | MemFlags::STACK.0;
-            matches.push((i, a, b, pa, off, MemFlags(fa.0 & fb.0 & keep)));
+            matches.push((i, a, b, pa, off, fa.common(fb).widened()));
         }
     }
     if matches.is_empty() { return false }
@@ -163,9 +162,7 @@ fn find(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags, usize
     if insts[first..at].iter().any(|&x| f.inst(x).writes_memory()) {
         return None;
     }
-    // Not `aligned`: the words were only known aligned to 8, if that.
-    let keep = MemFlags::NOTRAP.0 | MemFlags::READONLY.0 | MemFlags::SCOPED.0;
-    Some((pl, ol, MemFlags(fl.0 & fh.0 & keep), at))
+    Some((pl, ol, fl.common(fh).widened(), at))
 }
 
 /// Two adjacent 4-byte loads put together as `lo | hi << 32` are one
@@ -240,9 +237,7 @@ fn find_halves(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags
         if insts[first..k].iter().any(|&i| f.inst(i).writes_memory()) {
             return None;
         }
-        // Not `aligned`: the halves were only known aligned to 4, if that.
-        let keep = MemFlags::NOTRAP.0 | MemFlags::READONLY.0 | MemFlags::SCOPED.0 | MemFlags::STACK.0;
-        return Some((pl, ol, MemFlags(fl.0 & fh.0 & keep)));
+        return Some((pl, ol, fl.common(fh).widened()));
     }
     None
 }

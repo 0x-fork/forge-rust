@@ -260,6 +260,42 @@ block0(v0: i64):
 }
 
 #[test]
+fn widened_readonly_loads_respect_each_words_lifetime() {
+    let src = r#"
+data @pair local data align 16 zero 16
+func @read(i64) -> i32 local alwaysinline {
+block0(v0: i64):
+  v1 = load.i64 notrap readonly v0
+  v2 = load.i64 notrap readonly scoped v0+8
+  v3 = splat.i64x2 v1
+  v4 = insertlane.i64x2 v3, v2, 1
+  v5 = vbitmask.i8x16 v4
+  return v5
+}
+func @change(i64) local noinline {
+block0(v0: i64):
+  v1 = iconst.i64 -1
+  store v1, v0+8
+  return
+}
+func @f() -> i32 export {
+block0:
+  v0 = symbol_addr @pair
+  v1 = call @read(v0)
+  call @change(v0)
+  v2 = call @read(v0)
+  v3 = isub v2, v1
+  return v3
+}
+"#;
+    // A library may have widened its loads before whole-program inlining.
+    let mut m = passes(src, &["instcombine", "dce"]);
+    assert_has(&text(&m, "read"), "load.v128");
+    optimize_module(&mut m, OptLevel::O3);
+    check_runs(src, &m, &[("f", vec![])]);
+}
+
+#[test]
 fn words_read_before_a_branch_can_supply_a_later_vector() {
     let src = r#"
 func @mask(i64, i8) -> i32 export {
@@ -2275,6 +2311,20 @@ fn slp_store_pairs() {
             check_all(&src, &o, "drive", &slp_offset_cases());
         }
     }
+}
+
+#[test]
+fn slp_requires_access_guarantees_on_every_lane() {
+    let src = slp_pair_src(false)
+        .replace("load.f64 v1\n", "load.f64 notrap readonly v1\n")
+        .replace("load.f64 v1+8", "load.f64 readonly scoped v1+8")
+        .replace("store v13, v0", "store notrap v13, v0");
+    let m = passes(&src, &["slp", "dce"]);
+    let t = text(&m, "kern");
+    assert_has(&t, "load.v128 v1");
+    assert_has(&t, "store v");
+    assert_not(&t, "notrap");
+    assert_not(&t, "readonly");
 }
 
 #[test]
@@ -8903,6 +8953,11 @@ block0(v0: i64, v1: i64, v2: i64):
 "#;
     let m = passes(scalar, &["ifconv"]);
     assert_eq!(count(&text(&m, "f"), "select"), 4);
+    let mixed = scalar.replace("notrap v5", "notrap readonly v5").replace("notrap v6", "notrap readonly scoped v6");
+    let m = passes(&mixed, &["ifconv", "dce"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "load.i64 notrap"), 2);
+    assert_not(&t, "readonly");
 }
 
 #[test]
