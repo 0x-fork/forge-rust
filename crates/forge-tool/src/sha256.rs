@@ -1,7 +1,8 @@
 //! SHA-256, used for every key and content address in the build store.
 //!
 //! No dependency: a portable implementation plus the ARMv8 SHA-2
-//! instructions when the CPU has them.
+//! instructions when the CPU has them. Large one-shot hashes can use the
+//! operating system's CPU-dispatched SHA-256 implementation.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -183,7 +184,46 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Windows CNG also accelerates large one-shot hashes on x86 processors
+/// without SHA instructions. Small key fields use the streaming hasher.
+#[cfg(windows)]
+fn system_digest(data: &[u8]) -> Option<[u8; 32]> {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptHash(
+            algorithm: *mut std::ffi::c_void, secret: *const u8, secret_len: u32,
+            input: *const u8, input_len: u32, output: *mut u8, output_len: u32,
+        ) -> i32;
+    }
+    const BCRYPT_SHA256_ALG_HANDLE: *mut std::ffi::c_void = 0x41 as _;
+    let len = u32::try_from(data.len()).ok()?;
+    let mut digest = [0; 32];
+    // The Windows 10+ SHA-256 pseudo-handle needs no open or close. Both
+    // buffers live for the call and their lengths match the supplied sizes.
+    let status = unsafe {
+        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, data.as_ptr(), len, digest.as_mut_ptr(), 32)
+    };
+    (status >= 0).then_some(digest)
+}
+
+/// CommonCrypto is part of libSystem on macOS.
+#[cfg(target_os = "macos")]
+fn system_digest(data: &[u8]) -> Option<[u8; 32]> {
+    unsafe extern "C" {
+        fn CC_SHA256(data: *const u8, len: u32, digest: *mut u8) -> *mut u8;
+    }
+    let len = u32::try_from(data.len()).ok()?;
+    let mut digest = [0; 32];
+    // The digest buffer holds exactly the 32 bytes CC_SHA256 writes.
+    let result = unsafe { CC_SHA256(data.as_ptr(), len, digest.as_mut_ptr()) };
+    (!result.is_null()).then_some(digest)
+}
+
 pub fn hex_of(data: &[u8]) -> String {
+    #[cfg(any(windows, target_os = "macos"))]
+    if data.len() >= 16 * 1024 && let Some(digest) = system_digest(data) {
+        return hex(&digest);
+    }
     let mut h = Sha256::new();
     h.update(data);
     h.hex()
@@ -205,8 +245,8 @@ mod tests {
 
     #[test]
     fn hardware_matches_portable_at_every_length() {
-        let data: Vec<u8> = (0..1000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-        for len in [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000] {
+        let data: Vec<u8> = (0..32_769u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        for len in [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000, 16_383, 16_384, 32_769] {
             let mut soft = Sha256::new();
             soft.soft = true;
             soft.update(&data[..len]);
