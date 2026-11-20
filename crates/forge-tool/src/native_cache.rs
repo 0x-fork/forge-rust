@@ -169,6 +169,28 @@ fn session_cc() -> Option<PathBuf> {
         .flatten()
 }
 
+#[cfg(target_os = "macos")]
+fn xcode_sdk_identity(root: &Path, hash: &mut Sha256) -> Option<()> {
+    let canonical = root.canonicalize().ok()?;
+    hash.field(root.as_os_str().as_encoded_bytes());
+    hash.field(canonical.as_os_str().as_encoded_bytes());
+    // Xcode can replace an SDK at the same path. ccache preprocesses the
+    // headers; include the SDK release and system build read by the driver.
+    let mut settings = false;
+    for name in ["SDKSettings.json", "SDKSettings.plist", "System/Library/CoreServices/SystemVersion.plist"] {
+        hash.field(name);
+        match fs::read(canonical.join(name)) {
+            Ok(data) => {
+                settings |= name.starts_with("SDKSettings.");
+                hash.field(data);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.field([]),
+            Err(_) => return None,
+        }
+    }
+    settings.then_some(())
+}
+
 fn compiler_identity(compiler: &Path) -> Option<String> {
     let resolved = if cfg!(target_os = "macos") && compiler.parent() == Some(Path::new("/usr/bin"))
     {
@@ -185,6 +207,17 @@ fn compiler_identity(compiler: &Path) -> Option<String> {
     let metadata = compiler_file(&resolved)?;
     let mut hash = Sha256::new();
     hash.field("forge-native-compiler-v1");
+    #[cfg(target_os = "macos")]
+    if compiler.parent() == Some(Path::new("/usr/bin"))
+        || resolved.ancestors().any(|p| p.extension() == Some(OsStr::new("xctoolchain")))
+    {
+        // Query the implicit SDK without setting SDKROOT for the actual
+        // compilation: setting it can change the resulting object bytes.
+        let root = std::env::var_os("SDKROOT").map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| crate::front::xcrun(&["--show-sdk-path"]).map(PathBuf::from))?;
+        xcode_sdk_identity(&root, &mut hash)?;
+    }
     hash.field(resolved.as_os_str().as_encoded_bytes());
     for value in [
         metadata.dev(),
@@ -225,4 +258,27 @@ pub(super) fn run(argv: &[OsString]) -> Option<u8> {
     };
     println!("{identity}");
     Some(0)
+}
+
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_replacement_at_the_same_path_changes_native_identity() {
+        let sdk = crate::store::test_dir("sdk-identity");
+        let fingerprint = || {
+            let mut hash = Sha256::new();
+            xcode_sdk_identity(&sdk, &mut hash)?;
+            Some(hash.hex())
+        };
+        assert!(fingerprint().is_none());
+        let settings = sdk.join("SDKSettings.json");
+        fs::write(&settings, b"SDK build A").unwrap();
+        let first = fingerprint().unwrap();
+        fs::write(settings, b"SDK build B").unwrap();
+        assert_ne!(fingerprint().unwrap(), first);
+        fs::remove_dir_all(sdk).unwrap();
+    }
 }
