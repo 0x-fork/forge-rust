@@ -334,5 +334,24 @@ rm -rf $W/target
 log=$($FORGE build --target $TRIPLE -p app 2>&1); check "a debug build" 0 $?
 check "... no stub" "" "$(stubs $W/target/$TRIPLE/debug)"
 
+# Keep Rust callees whose only references are sym operands in other objects.
+cat >> "$W/base/src/lib.rs" <<'EOF'
+pub extern "C" fn for_app_asm() -> u32 { 40 }
+pub extern "C" fn for_mid_asm() -> u32 { 2 }
+EOF
+cat >> "$W/mid/src/lib.rs" <<'EOF'
+core::arch::global_asm!(".text", ".globl _mid_entry", "_mid_entry:", "b {f}", f = sym base::for_mid_asm);
+extern "C" { pub fn mid_entry() -> u32; }
+EOF
+cat > "$W/app/src/main.rs" <<'EOF'
+core::arch::global_asm!(".text", ".globl _app_entry", "_app_entry:", "b {f}", f = sym base::for_app_asm);
+extern "C" { fn app_entry() -> u32; }
+fn main() { println!("{}", unsafe { app_entry() + mid::mid_entry() }); }
+EOF
+log=$(FORGE_LTO_PRUNE=1 $FORGE build --release --target $TRIPLE -p app 2>&1)
+st=$?; check "pruned LTO links assembly calls from the executable and another library" 0 $st
+[ "$st" = 0 ] || echo "$log" | tail -15
+check "both cross-crate assembly calls execute" 42 "$($D/app)"
+
 echo
 if [ $fails = 0 ]; then echo "all lazy-library tests passed"; else echo "$fails FAILED"; exit 1; fi
