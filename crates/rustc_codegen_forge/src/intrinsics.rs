@@ -608,7 +608,8 @@ fn wide_atomic_cas(fx: &mut FunctionCx<'_, '_, '_>, p: Value, expected: Value, n
 fn outlined_atomics(fx: &FunctionCx<'_, '_, '_>) -> bool {
     use rustc_target::spec::{Arch, Os};
     let target = &fx.tcx.sess.target;
-    target.arch == Arch::AArch64 && (matches!(target.os, Os::Linux | Os::Android) || (target.os == Os::Windows && target.is_like_msvc))
+    target.llvm_target == "x86_64-pc-windows-gnu"
+        || (target.arch == Arch::AArch64 && (matches!(target.os, Os::Linux | Os::Android) || (target.os == Os::Windows && target.is_like_msvc)))
 }
 
 /// Compute the value from an observation confirmed by a successful CAS.
@@ -627,7 +628,16 @@ fn outlined_update<'m, 'f, 'tcx>(
     fx.bcx.jump(retry, &[zero]);
     fx.bcx.switch_to_block(retry);
     let new = update(fx, old);
-    let observed = fx.lib_call("__aarch64_cas16_acq_rel", &[Type::I128, Type::I128, Type::PTR], &[Type::I128], &[old, new, p])[0];
+    let observed = if fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" {
+        let expected = wide_slot(fx);
+        let desired = wide_slot(fx);
+        fx.bcx.store(MemFlags::NOTRAP, old, expected, 0);
+        fx.bcx.store(MemFlags::NOTRAP, new, desired, 0);
+        crate::asm::win64_compare_exchange_128(fx, p, expected, desired);
+        fx.bcx.load(Type::I128, MemFlags::NOTRAP, expected, 0)
+    } else {
+        fx.lib_call("__aarch64_cas16_acq_rel", &[Type::I128, Type::I128, Type::PTR], &[Type::I128], &[old, new, p])[0]
+    };
     let ok = fx.bcx.icmp(IntCC::Eq, observed, old);
     fx.bcx.brif(ok, done, &[], retry, &[observed]);
     fx.bcx.seal_block(retry);

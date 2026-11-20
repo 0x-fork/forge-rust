@@ -478,6 +478,34 @@ mod tests {
     }
 }
 
+/// The MinGW x64 Rust target guarantees cmpxchg16b. Write the observed
+/// pair back to expected on both paths, just like the outlined AArch64 CAS.
+pub(crate) fn win64_compare_exchange_128(fx: &mut FunctionCx<'_, '_, '_>, ptr: Value, expected: Value, desired: Value) {
+    const NAME: &str = "__forge_win64_cmpxchg16b";
+    if !fx.mcx.asm.iter().any(|(name, _)| name == NAME) {
+        let body = r#"
+    .intel_syntax noprefix
+    push rbx
+    .seh_pushreg rbx
+    .seh_endprologue
+    mov r10, rcx
+    mov r11, rdx
+    mov rax, [r11]
+    mov rdx, [r11 + 8]
+    mov rbx, [r8]
+    mov rcx, [r8 + 8]
+    lock cmpxchg16b [r10]
+    mov [r11], rax
+    mov [r11 + 8], rdx
+    pop rbx
+    ret
+    .att_syntax prefix
+"#;
+        fx.mcx.asm.push((NAME.into(), coff_wrapper(NAME, body)));
+    }
+    fx.lib_call(NAME, &[Type::PTR; 3], &[], &[ptr, expected, desired]);
+}
+
 /// Conversion of contiguous half/float lanes. Extension needs baseline x86
 /// only; explicit F16C truncation uses packed chunks and a bounded scalar tail.
 fn f16_body(from_half: bool, lanes: u64, rounding: u8, win64: bool) -> String {
