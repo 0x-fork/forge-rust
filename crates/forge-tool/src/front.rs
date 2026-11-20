@@ -931,6 +931,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             let lto_mode = cmd.get_envs().find(|(k, _)| *k == "FORGE_LTO").and_then(|(_, v)| v.map(OsStr::to_owned)).or_else(|| std::env::var_os("FORGE_LTO"));
             if lto_mode.as_deref() == Some(OsStr::new("auto"))
                 && std::env::var_os("FORGE_LAZY_LIBS").as_deref() != Some(OsStr::new("0"))
+                && (targets.is_empty() || targets.iter().any(|t| t.contains("-apple-")))
                 && publishes_rlib(parsed, &tc, &dir) {
                 cmd.env("FORGE_LAZY_LIBS", "0");
             }
