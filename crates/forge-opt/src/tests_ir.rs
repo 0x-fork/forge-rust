@@ -7836,7 +7836,7 @@ block4:
 }
 
 #[test]
-fn small_copy_into_a_new_allocation_leaves_one_to_three_bytes_to_the_call() {
+fn small_copy_into_a_new_allocation_inlines_up_to_eight_bytes() {
     // `String::from(s)`: the buffer is what the allocator just returned
     // (or the dangling pointer of an empty string, through a block param).
     let src = r#"
@@ -7859,12 +7859,49 @@ block0(v0: i64, v1: i64, v2: i64):
 "#;
     let m = passes(src, &["small_copy"]);
     let (f, g) = (text(&m, "f"), text(&m, "g"));
-    // Words and double words inline in both; single bytes only in `g`.
-    assert_has(&f, "load.i64");
+    // The fresh buffer uses four-byte end copies up to eight bytes.
+    assert_not(&f, "load.i64");
+    assert_has(&g, "load.i64");
     assert_has(&f, "load.i32");
-    assert_not(&f, "load.i8");
+    assert_has(&f, "load.i8");
     assert_has(&g, "load.i8");
     assert_eq!(count(&f, "memcpy"), 1, "{f}");
+}
+
+#[test]
+fn guarded_loop_carries_an_initialized_stack_counter() {
+    let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 0
+  store v2, v1
+  jump block1(v0)
+block1(v3: i64):
+  brif v3, block2, block4
+block2:
+  v4 = load.i64 v1
+  v5 = iconst.i64 1
+  v6 = iadd v4, v5
+  v7 = isub v3, v5
+  jump block3
+block3:
+  store v6, v1
+  jump block1(v7)
+block4:
+  v8 = load.i64 v1
+  return v8
+}
+"#;
+    let runs = [("f", vec![Val::i64(0)]), ("f", vec![Val::i64(9)])];
+    let m = passes(src, &["cse", "dce"]);
+    assert_not(&text(&m, "f"), "v4 = load");
+    check_runs(src, &m, &runs);
+    // A body write still supersedes the value carried by the header.
+    let overwritten = src.replace("block2:\n", "block2:\n  store v3, v1\n");
+    let m = passes(&overwritten, &["cse", "dce"]);
+    check_runs(&overwritten, &m, &runs);
 }
 
 #[test]

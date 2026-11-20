@@ -709,6 +709,20 @@ fn merge_loads(
     changed
 }
 
+/// Look through the latch's final store for a local counter increment. The
+/// store initializes the next iteration even if a slow path calls out.
+fn latch_counter(f: &Function, latch: Block) -> Option<(Loc, MemFlags, Type)> {
+    let store = f.block_insts(latch).iter().rev().find(|&&i| !f.inst(i).is_terminator() && !f.inst(i).is_pure())?;
+    let InstData::Store { flags, value, addr, offset } = *f.inst(*store) else { return None };
+    let ty = f.value_type(value);
+    let l = loc(f, addr, offset as i64, ty.bytes() as u64);
+    if flags.contains(MemFlags::VOLATILE) || !matches!(l.base, Base::Slot(_)) { return None }
+    let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(value)? else { return None };
+    let old = if f.iconst_value(y) == Some(1) { x } else if f.iconst_value(x) == Some(1) { y } else { return None };
+    let &InstData::Load { ty: t, addr, offset, flags } = f.value_inst_data(old)? else { return None };
+    (t == ty && !flags.contains(MemFlags::VOLATILE) && loc(f, addr, offset as i64, ty.bytes() as u64) == l).then_some((l, flags, ty))
+}
+
 /// Loads at the start of a loop header `b` of a location that every latch
 /// leaves with a value it knows (it stores or loads it last), while nothing
 /// is known of it on the way in: `while r.index < len { .. r.index += 1 }`
@@ -753,6 +767,20 @@ fn header_loads(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, cfg: &forge_i
             _ => break,
         }
     }
+    // A guarded push loads its length in the loop body and stores len + 1
+    // in the latch. When both incoming edges initialize that field, carry
+    // the two values to the header without speculating a load on entry.
+    let counter = if let [p, q] = *preds
+        && let Some(latch) = [p, q].into_iter().find(|&x| dt.dominates(b, x))
+        && [p, q].iter().all(|&x| f.terminator(x).is_some_and(|t| matches!(f.inst(t), InstData::Jump { .. })))
+    {
+        latch_counter(f, latch)
+    } else { None };
+    if let Some((l, flags, ty)) = counter
+        && !mem.iter().any(|m| m.loc == l)
+    {
+        wanted.push((l, flags, ty));
+    }
     if wanted.is_empty() {
         return false;
     }
@@ -784,12 +812,19 @@ fn header_loads(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, cfg: &forge_i
         if pms.iter().zip(&vals).any(|(&(_, latch, jumps), v)| v.is_none() && (latch || !jumps)) {
             continue;
         }
-        let Base::Val(addr) = l.base else { unreachable!() };
+        if matches!(l.base, Base::Slot(_)) && vals.iter().any(Option::is_none) { continue }
+        // Reuse an already carried field on later CSE rounds.
+        if matches!(l.base, Base::Slot(_)) && let Some((_, &v)) = f.block_params(b).iter().enumerate().find(|(k, v)| f.value_type(**v) == ty
+            && edges.iter().all(|&(pi, t, e)| f.list(edge(f, t, e).args).get(*k).is_some_and(|&a| Some(f.resolve(a)) == vals[pi]))) {
+            push_fact(mem, MemFact { loc: l, val: v, readonly: false });
+            continue;
+        }
         let pv = f.append_block_param(b, ty);
         for (k, (pm, ..)) in pms.iter().enumerate() {
             if vals[k].is_some() {
                 continue;
             }
+            let Base::Val(addr) = l.base else { unreachable!() };
             let (li, lv) = make1(f, InstData::Load { ty, flags, addr, offset: l.off as i32 }, ty);
             let insts = &mut f.blocks[pm.block.index()].insts;
             insts.insert(insts.len() - 1, li);
