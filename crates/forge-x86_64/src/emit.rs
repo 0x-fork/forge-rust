@@ -218,7 +218,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         lc.call_infos = infos;
         debug_assert_eq!(k, allocs.len());
     }
-    let frame = layout_frame(lc, ec, f);
+    let frame = layout_frame(lc, ec, f)?;
     if lc.win64 && frame.realign > 0 {
         return Err(CodegenError::Unsupported("over-aligned Win64 frame".into()));
     }
@@ -784,7 +784,7 @@ fn slot_of(mi: &MInst) -> Option<u32> {
 /// `[rsp + disp8]` within 128 bytes above rsp, and 7 or 8 bytes elsewhere:
 /// the spill groups and slots accessed most go into those two windows (the
 /// one below rbp first), the others between them in their order.
-fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
+fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let used = ec.ra_out.used;
     let saved: Vec<PReg> = CALLEE_SAVED.iter().copied().filter(|&p| used.contains(p)).collect();
     let outgoing = align_up(lc.outgoing_size, 16);
@@ -806,7 +806,15 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
             }
         }
     }
-    let slots: Vec<(u32, u32)> = f.slots.iter().map(|s| (s.size, s.align)).chain(lc.extra_slots.iter().copied()).collect();
+    let mut slots: Vec<(u32, u32)> = f.slots.iter().map(|s| (s.size, s.align)).chain(lc.extra_slots.iter().copied()).collect();
+    if lc.win64 {
+        for (size, align) in &mut slots {
+            if *align > 16 {
+                *size = size.checked_add(*align - 16).ok_or_else(|| CodegenError::Abi("stack slot too large".into()))?;
+                *align = 16;
+            }
+        }
+    }
     let mut scount = vec![0u32; slots.len()];
     for mi in &lc.insts {
         if let Some(sl) = slot_of(mi)
@@ -893,7 +901,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     if needs_frame && saved.len() % 2 == 1 {
         locals += 8;
     }
-    Frame { win64: lc.win64, xscratch: if lc.win64 { 5 } else { 15 }, needs_frame, saved, locals, realign, spill_off }
+    Ok(Frame { win64: lc.win64, xscratch: if lc.win64 { 5 } else { 15 }, needs_frame, saved, locals, realign, spill_off })
 }
 
 /// `FORGE_X86_FRAME_ORDER=1` keeps spill units and slots in their order (for A/B checks).

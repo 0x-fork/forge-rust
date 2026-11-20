@@ -82,7 +82,7 @@ impl<'a> Lower<'a> {
             InstData::VariadicStart => return unsupported("initializing a native variadic argument list on x86-64"),
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));
-                self.emit(MInst::StackAddr { rd, slot: slot.0, off: offset });
+                self.stack_addr(rd, slot, offset);
             }
             InstData::SymbolAddr { sym, offset } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -428,6 +428,7 @@ impl<'a> Lower<'a> {
         }
         let disp = disp as i32;
         if let Some(&InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(a)
+            && (!self.c.win64 || self.f.slots[slot.index()].align <= 16)
             && let Some(off) = o.checked_add(disp)
         {
             self.consume(a);
@@ -1321,8 +1322,10 @@ impl<'a> Lower<'a> {
         let abi = classify(sig, &extra, self.c.win64)?;
         let tail = self.c.tail_call == Some(inst);
         self.c.has_calls |= !tail;
-        self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
-        self.c.outgoing_align = self.c.outgoing_align.max(abi.stack_align);
+        if !tail {
+            self.c.outgoing_size = self.c.outgoing_size.max(abi.stack_size);
+            self.c.outgoing_align = self.c.outgoing_align.max(abi.stack_align);
+        }
         // Expand pair locations: (location, value, param index).
         let mut locs: SmallVec<[(ArgLoc, Value, usize); 12]> = SmallVec::new();
         let mut ai = 0;
