@@ -1,4 +1,4 @@
-#![feature(thread_local)]
+#![feature(thread_local, f128)]
 
 #[thread_local]
 pub static mut COUNTER: u64 = 7;
@@ -35,3 +35,17 @@ pub fn pair(s: &str, n: usize) -> &str { &s[n..] }
 pub fn bump() -> u64 {
     unsafe { COUNTER += 1; COUNTER }
 }
+
+#[inline(never)]
+pub fn quad_rust(_: u64, _: u64, _: u64, a: f128, b: f128) -> f128 { a + b }
+
+#[inline(never)]
+pub extern "C" fn quad_c(a: f128, b: f128) -> f128 {
+    if a >= b { -a } else { b * a }
+}
+
+#[inline(never)]
+pub fn quad_widen(a: i128, b: f64) -> f128 { a as f128 + b as f128 }
+
+#[inline(never)]
+pub fn quad_narrow(a: f128) -> (i128, u32, f64) { (a as i128, a as u32, a as f64) }

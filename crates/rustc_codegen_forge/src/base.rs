@@ -104,7 +104,7 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-        FullyMonomorphizedLayoutCx(self.tcx).fn_abi_of_instance(instance, ty::List::empty())
+        crate::abi::native_fn_abi(self.tcx, FullyMonomorphizedLayoutCx(self.tcx).fn_abi_of_instance(instance, ty::List::empty()))
     }
 
     /// Declares `instance` with the given linkage (or upgrades an import).
@@ -294,6 +294,7 @@ pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
         Primitive::Float(f) => match f {
             Float::F32 => Type::F32,
             Float::F64 => Type::F64,
+            Float::F128 if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" => Type::V128,
             other => tcx.dcx().fatal(format!("{other:?} is not supported by rustc_codegen_forge")),
         },
         Primitive::Pointer(_) => Type::PTR,
@@ -442,6 +443,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
 
     pub fn iconst_bits(&mut self, ty: Type, bits: u128) -> Value {
         match ty {
+            Type::V128 => self.bcx.vconst(bits),
             Type::F32 => self.bcx.fconst_bits(Type::F32, bits as u32 as u64),
             Type::F64 => self.bcx.fconst_bits(Type::F64, bits as u64),
             Type::I128 => {
@@ -1221,6 +1223,12 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                     let ty = fx.bcx.ty(val);
                     match layout.ty.kind() {
                         ty::Int(_) => CValue::by_val(fx.bcx.unary(UnaryOp::Ineg, ty, val), layout),
+                        ty::Float(ty::FloatTy::F128) if ty == Type::V128 => {
+                            let bits = fx.bitcast_to(val, Type::I128);
+                            let sign = fx.iconst_bits(Type::I128, 1 << 127);
+                            let bits = fx.bcx.bxor(bits, sign);
+                            CValue::by_val(fx.bitcast_to(bits, ty), layout)
+                        }
                         ty::Float(_) => CValue::by_val(fx.bcx.unary(UnaryOp::Fneg, ty, val), layout),
                         _ => bug(format_args!("Neg on {:?}", layout.ty)),
                     }
