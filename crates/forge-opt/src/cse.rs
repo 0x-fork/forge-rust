@@ -1290,11 +1290,26 @@ fn forward_vector(f: &mut Function, mem: &[MemFact], l: &Loc, ty: Type, out: &mu
     if ty == Type::V128 {
         let half = |off: i64| {
             let m = mem.iter().rev().find(|m| m.loc.base == l.base && m.loc.off == off && m.loc.size == 8)?;
-            let (t, bits) = const_of(f, m.val)?;
-            (t.bytes() == 8).then_some(bits)
+            (f.value_type(m.val).bytes() == 8).then_some(m.val)
         };
         let (lo, hi) = (half(l.off)?, half(l.off.checked_add(8)?)?);
-        let (i, v) = make_vconst(f, lo | hi << 64);
+        if let (Some((_, a)), Some((_, b))) = (const_of(f, lo), const_of(f, hi)) {
+            let (i, v) = make_vconst(f, a | b << 64);
+            out.push(i);
+            return Some(v);
+        }
+        // A local filled in machine words and then read as SIMD can pass
+        // the two lanes directly, even when their contents are dynamic.
+        if !matches!(l.base, Base::Slot(_)) || [lo, hi].iter().any(|&v| f.value_type(v) != Type::I64) {
+            return None;
+        }
+        let shape = VecShape::I64x2;
+        let (splat, first) = make1(f, InstData::Splat { shape, arg: lo }, Type::V128);
+        out.push(splat);
+        if lo == hi {
+            return Some(first);
+        }
+        let (i, v) = make1(f, InstData::InsertLane { shape, lane: 1, args: [first, hi] }, Type::V128);
         out.push(i);
         return Some(v);
     }

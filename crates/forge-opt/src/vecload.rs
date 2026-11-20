@@ -30,7 +30,7 @@ pub fn run(f: &mut Function) -> bool {
     if !f.values.iter().any(|v| v.ty == Type::V128) {
         return false;
     }
-    let mut changed = false;
+    let mut changed = join_loaded_lanes(f);
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let mut k = 2;
@@ -52,6 +52,73 @@ pub fn run(f: &mut Function) -> bool {
         resolve_aliases(f);
     }
     changed
+}
+
+/// Combine words assembled into a vector even when the loads are in a
+/// dominating block. Put the wide load at the first word: only events
+/// *between* the two reads can make their contents disagree.
+fn join_loaded_lanes(f: &mut Function) -> bool {
+    let mut matches = Vec::new();
+    for (_, i) in f.layout_insts() {
+        let InstData::InsertLane { shape: VecShape::I64x2, lane: 1, args: [base, high] } = *f.inst(i) else { continue };
+        let Some(&InstData::Splat { shape: VecShape::I64x2, arg: low }) = f.value_inst_data(f.resolve(base)) else { continue };
+        if let (Some((a, fa, pa, off)), Some((b, fb, pb, high_off))) = (word_load(f, low), word_load(f, high))
+            && pa == pb && off.checked_add(8) == Some(high_off)
+        {
+            let keep = MemFlags::NOTRAP.0 | MemFlags::READONLY.0 | MemFlags::SCOPED.0 | MemFlags::STACK.0;
+            matches.push((i, a, b, pa, off, MemFlags(fa.0 & fb.0 & keep)));
+        }
+    }
+    if matches.is_empty() { return false }
+    let mut positions = vec![(Block::INVALID, 0); f.insts.len()];
+    for &block in &f.layout {
+        for (index, &i) in f.block_insts(block).iter().enumerate() {
+            positions[i.index()] = (block, index);
+        }
+    }
+    let mut loads = Vec::new();
+    let mut removed = BitSet::new(f.insts.len());
+    for (assemble, a, b, addr, offset, flags) in matches {
+        let (block, left) = positions[a.index()];
+        let (other, right) = positions[b.index()];
+        if block != other || left.abs_diff(right) > WINDOW {
+            continue;
+        }
+        let first = left.min(right);
+        let between = &f.block_insts(block)[first + 1..left.max(right)];
+        if !between.iter().all(|&i| {
+            let d = f.inst(i);
+            d.is_pure() || matches!(d, InstData::Load { flags, .. }
+                if flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE))
+        }) {
+            continue;
+        }
+        let (load, result) = make1(f, InstData::Load { ty: Type::V128, flags, addr, offset }, Type::V128);
+        loads.push((block, first, load));
+        removed.insert(assemble.index());
+        f.replace_uses(f.first_result(assemble), result);
+    }
+    if loads.is_empty() { return false }
+    // Insert backwards so that the original positions stay valid.
+    loads.sort_unstable_by_key(|&(block, index, _)| (block, std::cmp::Reverse(index)));
+    for (block, index, load) in loads {
+        f.blocks[block.index()].insts.insert(index, load);
+    }
+    for &block in &f.layout {
+        f.blocks[block.index()].insts.retain(|i| !removed.contains(i.index()));
+    }
+    resolve_aliases(f);
+    true
+}
+
+fn word_load(f: &Function, v: Value) -> Option<(Inst, MemFlags, Value, i32)> {
+    let i = f.value_inst(f.resolve(v))?;
+    match *f.inst(i) {
+        InstData::Load { ty: Type::I64, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+            Some((i, flags, f.resolve(addr), offset))
+        }
+        _ => None,
+    }
 }
 
 /// The vector load at position `k` of `b` reads two words just stored:
@@ -81,17 +148,8 @@ fn find(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags, usize
         }
     }
     let (Some(lo), Some(hi)) = (halves[0], halves[1]) else { return None };
-    let word = |v: Value| -> Option<(Inst, MemFlags, Value, i32)> {
-        let ValueDef::Result(i, 0) = f.value_def(v) else { return None };
-        match *f.inst(i) {
-            InstData::Load { ty: Type::I64, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
-                Some((i, flags, f.resolve(addr), offset))
-            }
-            _ => None,
-        }
-    };
-    let (il, fl, pl, ol) = word(lo)?;
-    let (ih, fh, ph, oh) = word(hi)?;
+    let (il, fl, pl, ol) = word_load(f, lo)?;
+    let (ih, fh, ph, oh) = word_load(f, hi)?;
     if pl != ph || oh as i64 != ol as i64 + 8 {
         return None;
     }

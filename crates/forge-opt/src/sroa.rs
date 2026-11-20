@@ -262,11 +262,21 @@ pub fn sroa(f: &mut Function) -> bool {
     let cfg = &ana.cfg;
     let rpo = &ana.dt().rpo;
     let mut an = analyze(f, rpo);
+    // Local slots seen only through ordinary loads, stores and fixed-size
+    // byte copies need at most the alignment of the widest native load.
+    // Keep the declared alignment wherever the address itself is observable.
+    let mut relaxed = false;
+    for (slot, uses) in f.slots.iter_mut().zip(&an.slots) {
+        if slot.align > 16 && !uses.bad && uses.escapes.is_empty() {
+            slot.align = 16;
+            relaxed = true;
+        }
+    }
     let mut regions = restrict(f, cfg, &mut an);
     if an.slots.iter().all(|s| s.bad || (s.accesses.is_empty() && s.memops.is_empty())) {
-        return removed;
+        return removed || relaxed;
     }
-    let mut changed = removed;
+    let mut changed = removed || relaxed;
     if an.slots.iter().any(|s| !s.bad && !s.memops.is_empty()) && expand_memops(f, &an) {
         changed = true;
         an = analyze(f, rpo);

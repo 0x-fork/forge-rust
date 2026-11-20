@@ -260,6 +260,37 @@ block0(v0: i64):
 }
 
 #[test]
+fn words_read_before_a_branch_can_supply_a_later_vector() {
+    let src = r#"
+func @mask(i64, i8) -> i32 export {
+block0(v0: i64, v1: i8):
+  v2 = load.i64 notrap v0+3
+  v3 = load.i64 notrap v0+11
+  brif v1, block1, block2
+block1:
+  v4 = splat.i64x2 v2
+  v5 = insertlane.i64x2 v4, v3, 1
+  v6 = vbitmask.i8x16 v5
+  return v6
+block2:
+  v7 = iconst.i32 0
+  return v7
+}
+"#;
+    let promoted = text(&passes(src, &["instcombine", "dce"]), "mask");
+    assert_has(&promoted, "load.v128 notrap v0+3");
+    assert_not(&promoted, "insertlane");
+    for blocked in [
+        src.replace("  v3 = load", "  store v0, v0+8\n  v3 = load"),
+        src.replace("load.i64 notrap v0+11", "load.i64 volatile v0+11"),
+        src.replace("v0+11", "v0+12"),
+    ] {
+        let t = text(&passes(&blocked, &["instcombine", "dce"]), "mask");
+        assert_not(&t, "load.v128");
+    }
+}
+
+#[test]
 fn vector_copy_by_memcpy_is_one_load() {
     // _mm_movemask_epi8(_mm_loadu_si128(p)): the copy into the vector's slot
     // is one 16-byte load (not two 8-byte moves that keep the slot in
