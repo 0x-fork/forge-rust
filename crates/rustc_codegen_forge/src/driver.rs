@@ -12,7 +12,7 @@
 //! module is optimized and compiled with Forge's own per-function
 //! parallelism. Inlining then crosses CGU boundaries like LLVM's ThinLTO.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -616,6 +616,40 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// MinGW binutils cannot open paths beyond MAX_PATH, even when Rust can.
+/// Keep Cargo's artifact names and working directory (used by .include), but
+/// hand the tools short temporary filenames when a codegen unit needs them.
+fn run_object_tool(
+    cmd: &mut std::process::Command,
+    inputs: &[&Path],
+    output: &Path,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let long_path = |p: &Path| std::path::absolute(p).is_ok_and(|abs| abs.as_os_str().encode_wide().count() >= 260);
+        if long_path(output) || inputs.iter().any(|p| long_path(p)) {
+            let dir = rustc_fs_util::TempDirBuilder::new().prefix("forge-asm").tempdir_in(std::env::temp_dir())?;
+            let staged = dir.path().join("out.o");
+            cmd.arg("-o").arg(&staged);
+            for (i, input) in inputs.iter().enumerate() {
+                let mut file = dir.path().join(i.to_string());
+                if let Some(ext) = input.extension() {
+                    file.set_extension(ext);
+                }
+                std::fs::copy(input, &file)?;
+                cmd.arg(file);
+            }
+            let result = cmd.output()?;
+            if result.status.success() {
+                std::fs::copy(staged, output)?;
+            }
+            return Ok(result);
+        }
+    }
+    cmd.arg("-o").arg(output).args(inputs).output()
+}
+
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
 /// out-of-line `asm!` blocks, each wrapper once) with the system assembler
 /// into an object next to the module's own.
@@ -646,12 +680,7 @@ fn assemble_text(
     if cfg!(target_vendor = "apple") || triple.contains("apple") {
         cmd.arg("-target").arg(triple);
     }
-    let out = cmd
-        .arg("-c")
-        .arg("-o")
-        .arg(&object)
-        .arg(&source)
-        .output()
+    let out = run_object_tool(cmd.arg("-c"), &[&source], &object)
         .map_err(|e| format!("cannot run the system assembler (cc) for {name}: {e}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -688,7 +717,7 @@ fn finish_assembly(
     } else {
         cmd.args(["-flavor", "gnu", "-r"]);
     }
-    let out = cmd.arg("-o").arg(&joined).arg(object).arg(asm).output()
+    let out = run_object_tool(&mut cmd, &[object, asm], &joined)
         .map_err(|e| format!("cannot run {} to combine the objects for {name}: {e}", linker.display()))?;
     if !out.status.success() {
         return Err(format!("cannot combine the objects for {name}: {}", String::from_utf8_lossy(&out.stderr)));

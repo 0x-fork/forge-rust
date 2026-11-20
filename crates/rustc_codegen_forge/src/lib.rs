@@ -27,6 +27,8 @@ extern crate rustc_codegen_ssa;
 extern crate rustc_const_eval;
 extern crate rustc_data_structures;
 extern crate rustc_errors;
+#[cfg(windows)]
+extern crate rustc_fs_util;
 extern crate rustc_hir;
 extern crate rustc_index;
 extern crate rustc_metadata;
