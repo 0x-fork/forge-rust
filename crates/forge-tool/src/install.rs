@@ -530,9 +530,10 @@ fn built_binaries(messages: &str, manifest: &Path) -> (Option<String>, Vec<(Stri
         let (Some(exe), Some(target)) = (msg.str("executable"), msg.get("target")) else { continue };
         let is_bin = target.get("kind").is_some_and(|k| k.strings().iter().any(|k| k == "bin"));
         let same = msg.str("manifest_path").and_then(|m| fs::canonicalize(m).ok()).is_some_and(|m| m == manifest);
-        if let (true, true, Some(name)) = (is_bin, same, target.str("name")) {
+        let exe = Path::new(exe);
+        if let (true, true, Some(name)) = (is_bin, same, exe.file_name().and_then(|n| n.to_str())) {
             id = msg.str("package_id").map(str::to_string);
-            bins.push((name.to_string(), PathBuf::from(exe)));
+            bins.push((name.to_string(), exe.to_path_buf()));
         }
     }
     (id, bins)
@@ -686,13 +687,13 @@ mod tests {
         assert_eq!(p.path, Path::new("app"));
         assert_eq!(p.root.as_deref(), Some(Path::new("/r")));
         assert_eq!(
-            p.build.join(" "),
+            p.build.join(" ").replace(std::path::MAIN_SEPARATOR, "/"),
             "build --target=aarch64-apple-darwin --features=a,b --features=c --bin=x --jobs=4 -q --release --manifest-path=app/Cargo.toml --message-format=json-render-diagnostics"
         );
         assert!(p.force && !p.no_track && p.profile == "release");
         assert_eq!(p.features.iter().map(String::as_str).collect::<Vec<_>>(), ["a", "b", "c"]);
         let p = plan("install --path=. --debug --no-track").unwrap();
-        assert_eq!(p.build.join(" "), "build --profile=dev --bins --manifest-path=./Cargo.toml --message-format=json-render-diagnostics");
+        assert_eq!(p.build.join(" ").replace(std::path::MAIN_SEPARATOR, "/"), "build --profile=dev --bins --manifest-path=./Cargo.toml --message-format=json-render-diagnostics");
         assert!(p.no_track);
         assert_eq!(plan("install --path . --profile fast").unwrap().profile, "fast");
         for cargo_s in [

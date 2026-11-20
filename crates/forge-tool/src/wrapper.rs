@@ -2053,7 +2053,8 @@ mod tests {
     #[test]
     fn only_libraries_no_host_code_links_go_without_native_code() {
         let parse = |line: &str| Invocation::parse(&args(line)).unwrap();
-        let base = "--crate-name foo --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir /t/deps";
+        let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
+        let base = format!("--crate-name foo --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir {out}");
         let lib = parse(&format!("{base} --crate-type lib --target aarch64-apple-darwin"));
         // Under the automatic whole-program mode only, and not when turned off.
         assert!(lib.deferred_side_with(Some("auto"), None) && lib.plain_library(true));
