@@ -11014,3 +11014,67 @@ block4:
     let unsigned = src.replace("icmp eq v7, v3", "icmp uge v7, v3");
     assert_not(&text(&passes(&unsigned, &["field_cursor"]), "scan"), "v10-64");
 }
+
+#[test]
+fn bulk_byte_append_preserves_bounds_and_overlapping_copies() {
+    let src = r#"
+func @copy(i64, i64, i64, i64) -> i64 export {
+  ss0 = slot 24 align 8
+  ss1 = slot 24 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = stack_addr ss0
+  v5 = stack_addr ss1
+  v6 = iconst.i64 0
+  v7 = iconst.i64 1
+  v8 = iconst.i64 -1
+  v9 = iconst.i64 578437695752307201
+  store v9, v5
+  store v9, v5+8
+  v10 = iadd v5, v0
+  v11 = iadd v5, v1
+  store v3, v4
+  store v10, v4+8
+  store v6, v4+16
+  jump block1(v2, v6, v5)
+block1(v12: i64, v13: i64, v14: i64):
+  brif v12, block2, block5
+block2:
+  v15 = icmp eq v14, v11
+  brif v15, block5, block3
+block3:
+  v16 = iadd v12, v8
+  v17 = load.i8 v14
+  v18 = iadd v14, v7
+  v19 = load.i64 v4
+  v20 = icmp eq v13, v19
+  brif v20, block5, block4
+block4:
+  v21 = load.i64 v4+8
+  v22 = iadd v21, v13
+  store v17, v22
+  v23 = iadd v13, v7
+  store v23, v4+16
+  jump block1(v16, v23, v18)
+block5:
+  v24 = load.i64 v4+16
+  v25 = load.i64 v10
+  v26 = bxor v24, v25
+  return v26
+}
+"#;
+    let m = passes(src, &["append_copy"]);
+    assert_has(&text(&m, "copy"), "memmove");
+    let mut runs = vec![];
+    for dst in [0, 1, 8] {
+        for (available, count, cap) in [(8, 0, 8), (8, 8, 8), (5, 8, 8), (8, 8, 3)] {
+            runs.push(("copy", [dst, available, count, cap].map(Val::i64).to_vec()));
+        }
+    }
+    check_runs(src, &m, &runs);
+
+    // The first byte overwrites the capacity with one. On the second
+    // iteration the original loop must take its capacity branch.
+    let aliases_fields = src.replace("v10 = iadd v5, v0", "v10 = iadd v4, v0");
+    let with_guard = passes(&aliases_fields, &["append_copy"]);
+    check_runs(&aliases_fields, &with_guard, &[("copy", [0, 8, 8, 8].map(Val::i64).to_vec())]);
+}
