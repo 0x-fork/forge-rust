@@ -1551,6 +1551,15 @@ impl Unit<'_> {
             let Ok(data) = fs::read(path) else { continue };
             let sha = sha256::hex_of(&data);
             write_id(path, &unit_id(&self.k1, &sha), self.complete);
+            let size = data.len() as u64;
+            // A compressed IR body can still name the old target directory.
+            // Its content address covers the exact on-disk bytes.
+            let data = if path.extension().is_some_and(|ext| ext == "forge-lto") {
+                let Ok(text) = forge::ir::sidecar::decode(data) else { continue };
+                text
+            } else {
+                data
+            };
             let embeds_target = contains(&data, needle);
             #[cfg(windows)]
             let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(&data, n));
@@ -1561,8 +1570,8 @@ impl Unit<'_> {
             let exec = false;
             #[cfg(unix)]
             let exec = fs::metadata(path).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
-            bytes += data.len() as u64;
-            recorded.push((path, Output { rel: rel.clone(), sha, size: data.len() as u64, exec }));
+            bytes += size;
+            recorded.push((path, Output { rel: rel.clone(), sha, size, exec }));
         }
         if recorded.len() != outputs.len() {
             why_not = why_not.or(Some("unreadable outputs"));

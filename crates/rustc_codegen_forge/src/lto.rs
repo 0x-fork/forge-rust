@@ -383,7 +383,7 @@ pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm
     let save = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(header.as_bytes())?;
-        f.write_all(text.as_bytes())?;
+        forge_ir::sidecar::write_body(&mut f, &text)?;
         std::fs::rename(&tmp, path)
     };
     if let Err(e) = save() {
@@ -496,7 +496,8 @@ fn name_count(private: usize, asm: usize, remaining_bytes: usize) -> Option<usiz
 }
 
 fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).and_then(forge_ir::sidecar::decode).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let bad = || format!("{}: not a Forge LTO module", path.display());
     let (header, mut rest) = text.split_once('\n').ok_or_else(bad)?;
     let counts = header.strip_prefix(MAGIC).ok_or_else(bad)?;

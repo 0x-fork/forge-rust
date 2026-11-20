@@ -187,8 +187,10 @@ inherit from them) on Darwin and on Linux (aarch64 and x86_64, glibc);
 `FORGE_LTO=1` turns it on anywhere (plain `cargo` with the plugin, a
 profile with `lto` set, other targets). Each library (also one whose
 `crate-type` asks for a `staticlib` or a `cdylib` next to the rlib) writes
-its crate module next to its rlib (`lib<name>.forge-lto`, text IR) between
-the optimizer's two phases: inlined into, through the early pipeline, its
+its crate module next to its rlib (`lib<name>.forge-lto`) between
+the optimizer's two phases. Forge stores large IR bodies as lossless LZ4 blocks
+and reads both compressed and plain-text modules. The module has been
+inlined into and through the early pipeline, its
 unreferenced local functions gone. The executable links all of them into its own
 module, makes local every function only Rust code can reach, and
 optimizes and compiles that one module in parallel. The libraries' work is

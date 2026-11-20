@@ -10,11 +10,12 @@ mod cputime;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let text = std::fs::read_to_string(&args[1]).expect("cannot read the module");
+    let bytes = std::fs::read(&args[1]).and_then(forge_ir::sidecar::decode).expect("cannot read the module");
+    let text = String::from_utf8(bytes).expect("invalid module text");
     let reps: usize = args.get(2).and_then(|r| r.parse().ok()).unwrap_or(5);
     // Header: `forge-lto 1 <private names> <asm names> <level>`, then the names.
     let (header, mut rest) = text.split_once('\n').unwrap();
-    let counts: Vec<usize> = header.split_whitespace().skip(2).map(|c| c.parse().unwrap()).collect();
+    let counts: Vec<usize> = header.split_whitespace().skip(2).take(2).map(|c| c.parse().unwrap()).collect();
     for _ in 0..counts[0] + counts[1] {
         rest = rest.split_once('\n').unwrap().1;
     }
