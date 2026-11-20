@@ -912,7 +912,11 @@ fn run_rustc(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&st
         stderr_all.extend_from_slice(&line);
     }
     let status = child.wait()?;
-    let exit = Exit { code: status.code(), signal: std::os::unix::process::ExitStatusExt::signal(&status) };
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(windows)]
+    let signal = None;
+    let exit = Exit { code: status.code(), signal };
     Ok((exit, stderr_all, out_thread.join().unwrap_or_default()))
 }
 
@@ -1503,6 +1507,9 @@ impl Unit<'_> {
             if contains(&data, needle) {
                 why_not = why_not.or(Some("output embeds the target directory"));
             }
+            #[cfg(windows)]
+            let exec = false;
+            #[cfg(unix)]
             let exec = fs::metadata(path).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
             bytes += data.len() as u64;
             recorded.push((path, Output { rel: rel.clone(), sha, size: data.len() as u64, exec }));
@@ -1576,6 +1583,12 @@ fn is_sysroot_crate(args: &[String]) -> bool {
 }
 
 /// Is standard input the null device (nothing to read)?
+#[cfg(windows)]
+fn stdin_is_null() -> bool {
+    false // Skip caching probes that depend on stdin.
+}
+
+#[cfg(unix)]
 fn stdin_is_null() -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     match (fs::metadata("/dev/fd/0"), fs::metadata("/dev/null")) {
