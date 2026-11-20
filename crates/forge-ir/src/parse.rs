@@ -24,20 +24,42 @@ impl std::error::Error for ParseError {}
 
 /// A token; names are slices of the source (a module's text is hundreds
 /// of megabytes for a large program: no allocation per token).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Tok<'a> {
     Ident(&'a str),
     Sym(&'a str),
-    Int(i128),
-    Str(Vec<u8>),
+    Int(usize),
+    Str(usize),
     Punct(char),
+    /// Token position after the matching close, when present.
+    OpenBrace(Option<usize>),
     Arrow,
     Ellipsis,
     Newline,
 }
 
 struct Lexed<'a> {
-    toks: Vec<(Tok<'a>, u32)>,
+    toks: Vec<Tok<'a>>,
+    // Keep the large / owning payloads off the common token path.
+    integers: Vec<i128>,
+    strings: Vec<Vec<u8>>,
+    /// Preceding chunks are counted only when a diagnostic needs an absolute line.
+    prefix: &'a str,
+    first_line: std::sync::OnceLock<u32>,
+    /// Token positions immediately after real newlines, used for diagnostics.
+    line_starts: Vec<usize>,
+}
+
+impl Lexed<'_> {
+    /// Keep diagnostics in terms of source literals, including their values.
+    fn describe(&self, tok: Tok<'_>) -> String {
+        match tok {
+            Tok::OpenBrace(_) => "Punct('{')".into(),
+            Tok::Int(i) => format!("Int({})", self.integers[i]),
+            Tok::Str(i) => format!("Str({:?})", self.strings[i]),
+            other => format!("{other:?}"),
+        }
+    }
 }
 
 /// Lexes `src` in pieces cut before top-level `func` lines, in parallel
@@ -46,7 +68,7 @@ fn lex_chunks(src: &str) -> Result<Vec<Lexed<'_>>, ParseError> {
     const PIECE: usize = 1 << 20;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     if src.len() < 2 * PIECE || threads < 2 {
-        return Ok(vec![lex(src, 1)?]);
+        return Ok(vec![lex(src, "")?]);
     }
     let want = (src.len() / PIECE).clamp(2, 4 * threads);
     let mut cuts = vec![0];
@@ -63,12 +85,6 @@ fn lex_chunks(src: &str) -> Result<Vec<Lexed<'_>>, ParseError> {
     cuts.push(src.len());
     cuts.dedup();
     let pieces: Vec<&str> = cuts.windows(2).map(|w| &src[w[0]..w[1]]).collect();
-    let mut first_lines = Vec::with_capacity(pieces.len());
-    let mut line = 1u32;
-    for p in &pieces {
-        first_lines.push(line);
-        line += p.bytes().filter(|&c| c == b'\n').count() as u32;
-    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out: std::sync::Mutex<Vec<Option<Result<Lexed<'_>, ParseError>>>> = std::sync::Mutex::new((0..pieces.len()).map(|_| None).collect());
     std::thread::scope(|sc| {
@@ -79,7 +95,7 @@ fn lex_chunks(src: &str) -> Result<Vec<Lexed<'_>>, ParseError> {
                     if k >= pieces.len() {
                         break;
                     }
-                    let r = lex(pieces[k], first_lines[k]);
+                    let r = lex(pieces[k], &src[..cuts[k]]);
                     out.lock().unwrap()[k] = Some(r);
                 }
             });
@@ -88,20 +104,25 @@ fn lex_chunks(src: &str) -> Result<Vec<Lexed<'_>>, ParseError> {
     out.into_inner().unwrap().into_iter().map(|r| r.expect("piece not lexed")).collect()
 }
 
-fn lex(src: &str, first_line: u32) -> Result<Lexed<'_>, ParseError> {
+fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
     let b = src.as_bytes();
     let mut i = 0;
-    let mut line = first_line;
+    let mut line = 1u32;
     // About one token per 5.6 bytes of a crate's module (loro_internal):
-    // sized ahead, the tokens (48 bytes each) are not copied again and
+    // sized ahead, the tokens are not copied again and
     // again as the vector grows.
     let mut toks = Vec::with_capacity(src.len() / 5 + 16);
-    let err = |line, msg: String| ParseError { line, msg };
+    let mut integers = Vec::new();
+    let mut strings = Vec::new();
+    let mut line_starts = Vec::new();
+    let mut opens = Vec::new();
+    let err = |line, msg: String| ParseError { line: line + prefix.bytes().filter(|&b| b == b'\n').count() as u32, msg };
     while i < b.len() {
         let c = b[i];
         match c {
             b'\n' => {
-                toks.push((Tok::Newline, line));
+                toks.push(Tok::Newline);
+                line_starts.push(toks.len());
                 line += 1;
                 i += 1;
             }
@@ -132,7 +153,8 @@ fn lex(src: &str, first_line: u32) -> Result<Lexed<'_>, ParseError> {
                     }
                 }
                 i += 1;
-                toks.push((Tok::Str(s), line));
+                toks.push(Tok::Str(strings.len()));
+                strings.push(s);
             }
             b'@' => {
                 i += 1;
@@ -140,14 +162,14 @@ fn lex(src: &str, first_line: u32) -> Result<Lexed<'_>, ParseError> {
                 while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'(' | b')' | b',' | b'+' | b'-' | b'\r') {
                     i += 1
                 }
-                toks.push((Tok::Sym(&src[st..i]), line));
+                toks.push(Tok::Sym(&src[st..i]));
             }
             b'-' if b.get(i + 1) == Some(&b'>') => {
-                toks.push((Tok::Arrow, line));
+                toks.push(Tok::Arrow);
                 i += 2;
             }
             b'.' if b.get(i + 1) == Some(&b'.') && b.get(i + 2) == Some(&b'.') => {
-                toks.push((Tok::Ellipsis, line));
+                toks.push(Tok::Ellipsis);
                 i += 3;
             }
             b'0'..=b'9' | b'-' | b'+' if c != b'+' || b.get(i + 1).is_some_and(|d| d.is_ascii_digit()) => {
@@ -172,28 +194,41 @@ fn lex(src: &str, first_line: u32) -> Result<Lexed<'_>, ParseError> {
                     }
                     src[st..i].parse::<i128>().map_err(|e| err(line, e.to_string()))?
                 };
-                toks.push((Tok::Int(if neg { -v } else { v }), line));
+                toks.push(Tok::Int(integers.len()));
+                integers.push(if neg { -v } else { v });
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let st = i;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
                     i += 1
                 }
-                toks.push((Tok::Ident(&src[st..i]), line));
+                toks.push(Tok::Ident(&src[st..i]));
             }
-            b'(' | b')' | b',' | b':' | b'=' | b'[' | b']' | b'{' | b'}' | b'+' => {
-                toks.push((Tok::Punct(c as char), line));
+            b'(' | b')' | b',' | b':' | b'=' | b'[' | b']' | b'+' => {
+                toks.push(Tok::Punct(c as char));
+                i += 1;
+            }
+            b'{' => {
+                opens.push(toks.len());
+                toks.push(Tok::OpenBrace(None));
+                i += 1;
+            }
+            b'}' => {
+                if let Some(open) = opens.pop() {
+                    toks[open] = Tok::OpenBrace(Some(toks.len() + 1));
+                }
+                toks.push(Tok::Punct('}'));
                 i += 1;
             }
             _ => return Err(err(line, format!("unexpected character {:?}", c as char))),
         }
     }
-    toks.push((Tok::Newline, line));
-    Ok(Lexed { toks })
+    toks.push(Tok::Newline);
+    Ok(Lexed { toks, integers, strings, prefix, first_line: Default::default(), line_starts })
 }
 
 struct P<'a> {
-    toks: &'a [(Tok<'a>, u32)],
+    lexed: &'a Lexed<'a>,
     pos: usize,
 }
 
@@ -201,22 +236,37 @@ type R<T> = Result<T, ParseError>;
 
 impl<'a> P<'a> {
     fn line(&self) -> u32 {
-        self.toks.get(self.pos).map_or(0, |t| t.1)
+        if self.pos >= self.lexed.toks.len() {
+            return 0;
+        }
+        let first = self.lexed.first_line.get_or_init(|| 1 + self.lexed.prefix.bytes().filter(|&b| b == b'\n').count() as u32);
+        first + self.lexed.line_starts.partition_point(|&start| start <= self.pos) as u32
     }
     fn err<T>(&self, msg: impl Into<String>) -> R<T> {
         Err(ParseError { line: self.line(), msg: msg.into() })
     }
     fn peek(&self) -> Option<&'a Tok<'a>> {
-        self.toks.get(self.pos).map(|t| &t.0)
+        self.lexed.toks.get(self.pos)
+    }
+    fn describe(&self, tok: Option<&Tok<'a>>) -> String {
+        tok.map_or_else(|| "None".into(), |t| format!("Some({})", self.lexed.describe(*t)))
     }
     fn next(&mut self) -> Option<Tok<'a>> {
-        let t = self.toks.get(self.pos).map(|t| t.0.clone());
+        let t = self.lexed.toks.get(self.pos).copied();
         self.pos += 1;
         t
     }
     fn skip_nl(&mut self) {
         while self.peek() == Some(&Tok::Newline) {
             self.pos += 1
+        }
+    }
+    fn open_body(&mut self) -> R<Option<usize>> {
+        if let Some(&Tok::OpenBrace(end)) = self.peek() {
+            self.pos += 1;
+            Ok(end)
+        } else {
+            self.err(format!("expected '{{', found {}", self.describe(self.peek())))
         }
     }
     fn eat_punct(&mut self, c: char) -> bool {
@@ -228,14 +278,14 @@ impl<'a> P<'a> {
         }
     }
     fn expect_punct(&mut self, c: char) -> R<()> {
-        if self.eat_punct(c) { Ok(()) } else { self.err(format!("expected '{c}', found {:?}", self.peek())) }
+        if self.eat_punct(c) { Ok(()) } else { self.err(format!("expected '{c}', found {}", self.describe(self.peek()))) }
     }
     fn ident(&mut self) -> R<&'a str> {
         match self.next() {
             Some(Tok::Ident(s)) => Ok(s),
             t => {
                 self.pos -= 1;
-                self.err(format!("expected identifier, found {t:?}"))
+                self.err(format!("expected identifier, found {}", self.describe(t.as_ref())))
             }
         }
     }
@@ -248,21 +298,21 @@ impl<'a> P<'a> {
         }
     }
     fn expect_ident(&mut self, s: &str) -> R<()> {
-        if self.eat_ident(s) { Ok(()) } else { self.err(format!("expected '{s}', found {:?}", self.peek())) }
+        if self.eat_ident(s) { Ok(()) } else { self.err(format!("expected '{s}', found {}", self.describe(self.peek()))) }
     }
     fn int(&mut self) -> R<i128> {
         match self.next() {
-            Some(Tok::Int(v)) => Ok(v),
+            Some(Tok::Int(i)) => Ok(self.lexed.integers[i]),
             t => {
                 self.pos -= 1;
-                self.err(format!("expected integer, found {t:?}"))
+                self.err(format!("expected integer, found {}", self.describe(t.as_ref())))
             }
         }
     }
     fn string(&mut self) -> R<String> {
         match self.next() {
-            Some(Tok::Str(s)) => Ok(String::from_utf8_lossy(&s).into_owned()),
-            t => self.err(format!("expected a string, found {t:?}")),
+            Some(Tok::Str(i)) => Ok(String::from_utf8_lossy(&self.lexed.strings[i]).into_owned()),
+            t => self.err(format!("expected a string, found {}", self.describe(t.as_ref()))),
         }
     }
     fn sym(&mut self) -> R<&'a str> {
@@ -270,7 +320,7 @@ impl<'a> P<'a> {
             Some(Tok::Sym(s)) => Ok(s),
             t => {
                 self.pos -= 1;
-                self.err(format!("expected @symbol, found {t:?}"))
+                self.err(format!("expected @symbol, found {}", self.describe(t.as_ref())))
             }
         }
     }
@@ -283,7 +333,7 @@ impl<'a> P<'a> {
             return Ok(self.int()? as i64);
         }
         if let Some(Tok::Int(v)) = self.peek() {
-            let v = *v;
+            let v = self.lexed.integers[*v];
             // Offsets are always written with an explicit sign; a following
             // signed integer token immediately after an operand is an offset.
             let tok_text_signed = v < 0 || self.pos > 0;
@@ -392,8 +442,8 @@ impl<'a> P<'a> {
 /// Parses the text of one function, as `print::write_function` prints it,
 /// whose symbols `decls` declares (the function itself among them).
 pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseError> {
-    let lexed = lex(src, 1)?;
-    let mut p = P { toks: &lexed.toks, pos: 0 };
+    let lexed = lex(src, "")?;
+    let mut p = P { lexed: &lexed, pos: 0 };
     p.skip_nl();
     p.expect_ident("func")?;
     let name = p.sym()?;
@@ -402,7 +452,7 @@ pub fn parse_function(src: &str, decls: &ModuleDecls) -> Result<Function, ParseE
     let id = decls.func_by_name(name).map_or_else(|| p.err(format!("unknown function @{name}")), Ok)?;
     let mut attrs = decls.funcs[id.index()].clone();
     p.func_attrs(&mut attrs);
-    p.expect_punct('{')?;
+    p.open_body()?;
     parse_body(&mut p, decls, &decls.funcs[id.index()])
 }
 
@@ -415,12 +465,13 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     let mut personality: Option<String> = None;
     let mut dfuncs: Vec<(String, DebugFunc)> = Vec::new();
     for (ci, chunk) in chunks.iter().enumerate() {
-        let toks = &chunk.toks[..];
-        let mut p = P { toks, pos: 0 };
+        let mut p = P { lexed: chunk, pos: 0 };
         loop {
             p.skip_nl();
-            let Some(tok) = p.peek().cloned() else { break };
-            let Tok::Ident(kw) = tok else { return p.err(format!("expected decl/data/func, found {tok:?}")) };
+            let Some(&tok) = p.peek() else { break };
+            let Tok::Ident(kw) = tok else {
+                return p.err(format!("expected decl/data/func, found {}", chunk.describe(tok)));
+            };
             p.pos += 1;
             match kw {
                 "unwind" => m.decls.unwind = true,
@@ -449,21 +500,11 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                     let linkage_s = p.ident()?;
                     let linkage = Linkage::from_name(linkage_s).map_or_else(|| p.err("bad linkage"), Ok)?;
                     let id = m.declare_func(name, sig, linkage);
-                    let mut d = m.decls.funcs[id.index()].clone();
-                    p.func_attrs(&mut d);
-                    m.decls.funcs[id.index()] = d;
+                    p.func_attrs(&mut m.decls.funcs[id.index()]);
                     if kw == "func" {
-                        p.expect_punct('{')?;
+                        let end = p.open_body()?;
                         bodies.push((id, ci, p.pos));
-                        let mut depth = 1;
-                        while depth > 0 {
-                            match p.next() {
-                                Some(Tok::Punct('{')) => depth += 1,
-                                Some(Tok::Punct('}')) => depth -= 1,
-                                None => return p.err("unterminated function"),
-                                _ => {}
-                            }
-                        }
+                        p.pos = end.ok_or_else(|| ParseError { line: 0, msg: "unterminated function".into() })?;
                     }
                 }
                 "data" => {
@@ -482,21 +523,20 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             }
         }
     }
-    let p = P { toks: &[], pos: 0 };
     if let Some(name) = personality {
-        let id = m.decls.func_by_name(&name).map_or_else(|| p.err(format!("unknown personality @{name}")), Ok)?;
+        let id = m.decls.func_by_name(&name).ok_or_else(|| ParseError { line: 0, msg: format!("unknown personality @{name}") })?;
         m.decls.personality = Some(id);
     }
     if let Some(mut dbg) = m.decls.debug.take() {
         for (sym, mut f) in dfuncs {
-            f.func = m.decls.func_by_name(&sym).map_or_else(|| p.err(format!("unknown function @{sym}")), Ok)?;
+            f.func = m.decls.func_by_name(&sym).ok_or_else(|| ParseError { line: 0, msg: format!("unknown function @{sym}") })?;
             dbg.funcs.push(f);
         }
         m.decls.debug = Some(dbg);
     }
     // Pass 2: data contents.
     for (id, ci, pos) in datas {
-        let mut p = P { toks: &chunks[ci].toks, pos };
+        let mut p = P { lexed: &chunks[ci], pos };
         p.expect_ident("align")?;
         let align = p.int()? as u32;
         let (bytes, mut relocs) = if p.eat_ident("zero") {
@@ -504,7 +544,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         } else {
             p.expect_punct('=')?;
             let bytes = match p.next() {
-                Some(Tok::Str(s)) => s,
+                Some(Tok::Str(i)) => p.lexed.strings[i].clone(),
                 _ => return p.err("expected string"),
             };
             (bytes, Vec::new())
@@ -520,7 +560,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     }
     // Pass 3: function bodies.
     let parse_one = |&(id, ci, pos): &(FuncId, usize, usize)| {
-        let mut p = P { toks: &chunks[ci].toks, pos };
+        let mut p = P { lexed: &chunks[ci], pos };
         parse_body(&mut p, &m.decls, m.decls.func(id))
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
@@ -551,37 +591,45 @@ struct FnCtx<'a> {
     vals: FxHashMap<&'a str, Value>,
     /// Placeholders created by forward references.
     pending: FxHashMap<&'a str, Value>,
-    blocks: FxHashMap<&'a str, Block>,
+    blocks: FxHashMap<&'a str, NamedBlock>,
+    forward_values: bool,
+}
+
+struct NamedBlock {
+    block: Block,
+    defined: bool,
 }
 
 impl<'a> FnCtx<'a> {
-    fn block(&mut self, f: &mut Function, name: &'a str) -> Block {
-        *self.blocks.entry(name).or_insert_with(|| f.create_block())
+    fn block(&mut self, f: &mut Function, name: &'a str) -> &mut NamedBlock {
+        self.blocks.entry(name).or_insert_with(|| NamedBlock { block: f.create_block(), defined: false })
     }
     fn use_val(&mut self, f: &mut Function, name: &'a str) -> Value {
         if let Some(&v) = self.vals.get(name) {
             return v;
         }
+        self.forward_values = true;
         *self.pending.entry(name).or_insert_with(|| f.make_value(Type::I64, ValueDef::Alias(Value::INVALID)))
     }
     fn define(&mut self, f: &mut Function, name: &'a str, v: Value) -> Result<(), String> {
-        if self.vals.contains_key(name) {
+        let std::collections::hash_map::Entry::Vacant(entry) = self.vals.entry(name) else {
             return Err(format!("value {name} defined twice"));
-        }
+        };
         if let Some(ph) = self.pending.remove(name) {
             f.values[ph.index()].ty = f.value_type(v);
             f.values[ph.index()].def = ValueDef::Alias(v);
         }
-        self.vals.insert(name, v);
+        entry.insert(v);
         Ok(())
     }
 }
 
 fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function> {
     let mut f = Function::new(decl.name.clone(), decl.sig.clone());
-    let mut cx = FnCtx { vals: FxHashMap::default(), pending: FxHashMap::default(), blocks: FxHashMap::default() };
+    let mut cx = FnCtx { vals: FxHashMap::default(), pending: FxHashMap::default(), blocks: FxHashMap::default(), forward_values: false };
     let mut cur: Option<Block> = None;
     let mut loc = 0u32;
+    let mut results = Vec::new();
     loop {
         p.skip_nl();
         if p.eat_punct('}') {
@@ -630,10 +678,12 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             continue;
         }
         if first.starts_with("block") && matches!(p.peek(), Some(Tok::Punct('(')) | Some(Tok::Punct(':'))) {
-            let b = cx.block(&mut f, first);
-            if f.layout.contains(&b) {
+            let named = cx.block(&mut f, first);
+            if named.defined {
                 return p.err(format!("block {first} defined twice"));
             }
+            named.defined = true;
+            let b = named.block;
             f.layout.push(b);
             if p.eat_punct('(') {
                 loop {
@@ -657,7 +707,7 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         }
         let Some(b) = cur else { return p.err("instruction outside of a block") };
         // results
-        let mut results = Vec::new();
+        results.clear();
         let opname = if p.peek() == Some(&Tok::Punct('=')) || p.peek() == Some(&Tok::Punct(',')) {
             results.push(first);
             while p.eat_punct(',') {
@@ -672,7 +722,7 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         if f.num_results(inst) != results.len() {
             return p.err(format!("{opname}: expected {} results, got {}", f.num_results(inst), results.len()));
         }
-        for (i, name) in results.into_iter().enumerate() {
+        for (i, &name) in results.iter().enumerate() {
             let v = f.result(inst, i);
             cx.define(&mut f, name, v).or_else(|e| p.err(e))?;
         }
@@ -684,19 +734,22 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.locs[inst.index()] = loc;
         }
         if !p.at_eol() {
-            return p.err(format!("trailing tokens after {opname}: {:?}", p.peek()));
+            return p.err(format!("trailing tokens after {opname}: {}", p.describe(p.peek())));
         }
     }
     if let Some(name) = cx.pending.keys().next() {
         return p.err(format!("use of undefined value {name}"));
     }
-    for (name, &b) in &cx.blocks {
-        if !f.layout.contains(&b) {
+    for (name, block) in &cx.blocks {
+        if !block.defined {
             return p.err(format!("reference to undefined block {name}"));
         }
     }
-    f.resolve_all_aliases();
-    fix_inferred_types(&mut f);
+    // Only forward references introduce aliases or provisional operand types.
+    if cx.forward_values {
+        f.resolve_all_aliases();
+        fix_inferred_types(&mut f);
+    }
     Ok(f)
 }
 
@@ -872,25 +925,6 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             return Ok(f.make_inst(InstData::Shuffle { args: [a, b], idx }, &[Type::V128]));
         }
         _ => {}
-    }
-    if let Some(&op) = UnaryOp::ALL.iter().find(|o| o.name() == base) {
-        let ty = suffix_ty(p)?;
-        let arg = val!();
-        return Ok(f.make_inst(InstData::Unary { op, ty, arg }, &[ty]));
-    }
-    if let Some(&op) = BinaryOp::ALL.iter().find(|o| o.name() == base) {
-        let a = val!();
-        comma!();
-        let b = val!();
-        let ty = f.value_type(a);
-        return Ok(f.make_inst(InstData::Binary { op, args: [a, b] }, &[ty]));
-    }
-    if let Some(&op) = OverflowOp::ALL.iter().find(|o| o.name() == base) {
-        let a = val!();
-        comma!();
-        let b = val!();
-        let ty = f.value_type(a);
-        return Ok(f.make_inst(InstData::Overflow { op, args: [a, b] }, &[ty, Type::I8]));
     }
     let inst = match base {
         "iconst" => {
@@ -1096,7 +1130,28 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let code = if p.at_eol() { 0 } else { p.int()? as u16 };
             f.make_inst(InstData::Trap { code: TrapCode(code) }, &[])
         }
-        _ => return p.err(format!("unknown opcode {opname}")),
+        _ => {
+            if let Some(&op) = UnaryOp::ALL.iter().find(|o| o.name() == base) {
+                let ty = suffix_ty(p)?;
+                let arg = val!();
+                return Ok(f.make_inst(InstData::Unary { op, ty, arg }, &[ty]));
+            }
+            if let Some(&op) = BinaryOp::ALL.iter().find(|o| o.name() == base) {
+                let a = val!();
+                comma!();
+                let b = val!();
+                let ty = f.value_type(a);
+                return Ok(f.make_inst(InstData::Binary { op, args: [a, b] }, &[ty]));
+            }
+            if let Some(&op) = OverflowOp::ALL.iter().find(|o| o.name() == base) {
+                let a = val!();
+                comma!();
+                let b = val!();
+                let ty = f.value_type(a);
+                return Ok(f.make_inst(InstData::Overflow { op, args: [a, b] }, &[ty, Type::I8]));
+            }
+            return p.err(format!("unknown opcode {opname}"));
+        }
     };
     Ok(inst)
 }
@@ -1119,7 +1174,7 @@ fn parse_args<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>) -> R<Vec<
 
 fn parse_bc<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>) -> R<BlockCall> {
     let name = p.ident()?;
-    let block = cx.block(f, name);
+    let block = cx.block(f, name).block;
     let args = if p.peek() == Some(&Tok::Punct('(')) { parse_args(p, f, cx)? } else { Vec::new() };
     Ok(f.block_call(block, &args))
 }

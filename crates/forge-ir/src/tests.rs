@@ -108,6 +108,16 @@ fn dominators_and_loops() {
 }
 
 #[test]
+fn parse_errors_keep_source_lines_and_literals_across_chunks() {
+    let prefix = format!(";{}\n", "x".repeat(2 << 20));
+    let bad = format!("{prefix}func @f() export {{\nblock0:\n  trap 0 42\n}}\n");
+    let err = parse_module(&bad).err().unwrap();
+    assert_eq!((err.line, err.msg.as_str()), (4, "trailing tokens after trap: Some(Int(42))"));
+    let err = parse_module("func @f() export {\nblock0:\n  trap 0\n").err().unwrap();
+    assert_eq!((err.line, err.msg.as_str()), (0, "unterminated function"));
+}
+
+#[test]
 fn parse_forward_reference_types() {
     // v9 is used (in block1) before it is defined (in block2): the inferred
     // result types must still come from the real operand types.

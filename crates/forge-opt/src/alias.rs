@@ -463,14 +463,14 @@ fn noalias_taint(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (V
     let Some(&entry) = rpo.first() else { return (Vec::new(), u32::MAX) };
     let params = f.block_params(entry);
     let mut taint = vec![0u32; f.values.len()];
-    let mut any = false;
+    let mut active = 0u32;
     for (k, &i) in f.noalias_args.iter().enumerate().take(32) {
         if let Some(&p) = params.get(i as usize) {
             taint[p.index()] |= 1 << k;
-            any = true;
+            active |= 1 << k;
         }
     }
-    if !any {
+    if active == 0 {
         return (Vec::new(), u32::MAX);
     }
     let mut seen = vec![false; f.blocks.len()];
@@ -554,6 +554,11 @@ fn noalias_taint(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (V
                 }
             }
         }
+        // Only an uncaptured parameter's bit is queried. Taint grows
+        // monotonically, so later rounds cannot make one private again.
+        if captured == active {
+            return (Vec::new(), u32::MAX);
+        }
         if !again {
             break;
         }
@@ -581,6 +586,25 @@ fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> SlotF
     // one per instruction (the same count as for `seq` below).
     let mut n = 0u32;
     let mut slot_of = vec![StackSlot::INVALID; f.values.len()];
+    if f.slots.is_empty() {
+        // No operand can derive from a stack slot. Allocation results still
+        // need their original definition numbers for fresh_apart.
+        if let Some(cx) = cx {
+            for &b in rpo {
+                n += 1;
+                for &i in f.block_insts(b) {
+                    n += 1;
+                    if let InstData::Call { callee, .. } = *f.inst(i)
+                        && f.num_results(i) == 1
+                        && crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.ret_fresh)
+                    {
+                        fresh.push((f.first_result(i), n, b));
+                    }
+                }
+            }
+        }
+        return SlotFacts { escaped, captured, slot_of, fresh };
+    }
     let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
         let s = slot_of[f.resolve(v).index()];
         s.is_valid().then_some(s)
@@ -617,16 +641,16 @@ fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> SlotF
                 }
                 InstData::StackAddr { slot, .. } => slot_of[f.first_result(i).index()] = slot,
                 InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [x, y] } => {
-                    let cx = iconst_of(f, x).is_some();
-                    let cy = iconst_of(f, y).is_some();
                     match (derived(&slot_of, x), derived(&slot_of, y)) {
-                        (Some(s), None) if cy => slot_of[f.first_result(i).index()] = s,
-                        (None, Some(s)) if cx && matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }) => {
+                        (Some(s), None) if iconst_of(f, y).is_some() => slot_of[f.first_result(i).index()] = s,
+                        (None, Some(s)) if matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }) && iconst_of(f, x).is_some() => {
                             slot_of[f.first_result(i).index()] = s
                         }
-                        _ => {
-                            esc(&slot_of, x);
-                            esc(&slot_of, y);
+                        (sx, sy) => {
+                            for s in sx.into_iter().chain(sy) {
+                                escaped.insert(s.index());
+                                captured.insert(s.index());
+                            }
                         }
                     }
                 }
