@@ -1882,10 +1882,13 @@ fn codegen_inline_asm<'tcx>(
             return;
         }
     }
+    // MinGW uses the same hardware feature detection as its prebuilt std.
+    // Preserve the full instruction template, including CPUID and XGETBV.
+    let native_detection = fx.tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu";
     // `__cpuid_count`: the instruction, with the features Forge cannot
     // compile code for hidden (see `codegen_cpuid`).
     if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
-        && code.contains("cpuid")
+        && !native_detection && code.contains("cpuid")
         && crate::simd::codegen_cpuid(fx, operands)
     {
         match targets.first() {
@@ -1900,7 +1903,7 @@ fn codegen_inline_asm<'tcx>(
     // Any other form of x86 feature detection: the CPU reports
     // nothing, so only the compile-time (baseline) features are used and
     // code behind run-time detection is never selected.
-    let no_features = code.contains("cpuid") || code == "xgetbv";
+    let no_features = !native_detection && (code.contains("cpuid") || code == "xgetbv");
     match code.as_str() {
         "" | "nop" | "yield" | "pause" => {}
         "isb" | "isbsy" | "dmbish" | "dmbsy" | "dsbish" | "dsbsy" | "mfence" | "lfence" | "sfence" => {
