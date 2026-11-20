@@ -840,7 +840,7 @@ fn emit_module(
     // Only a whole program: without one (`whole_program` gave up on a
     // module it could not read) the object is the crate's alone.
     if let (Some((object, hint)), true) = (&cache, is_whole_program) {
-        crate::lto::cache_put(object, hint, &tmp_file);
+        crate::lto::cache_put(object, hint, &bytes);
     }
     let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
     if crate::env_flag("FORGE_TIME") {

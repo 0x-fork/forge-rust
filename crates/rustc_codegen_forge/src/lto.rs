@@ -328,10 +328,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
             }
         }
     }
-    let tmp = kept.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &kept).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = store_object(&kept, &bytes);
     drop(lock);
     Ok(true)
 }
@@ -1037,27 +1034,47 @@ fn complete_object(bytes: &[u8]) -> bool {
 /// which atomically replaces a damaged entry in the store.
 pub(crate) fn cache_get(object: &Path, out: &Path) -> Option<u64> {
     let _ = std::fs::remove_file(out);
-    let len = std::fs::copy(object, out).ok()?;
-    let file = std::fs::File::open(out).ok()?;
-    // This copy belongs to the current CGU. Concurrent store writes and
-    // garbage collection leave it untouched.
-    let bytes = unsafe { rustc_data_structures::memmap::Mmap::map(file) }.ok()?;
-    complete_object(&bytes).then_some(len)
+    let len = std::fs::copy(object, out).ok()?.checked_sub(32)?;
+    let file = std::fs::File::options().read(true).write(true).open(out).ok()?;
+    {
+        // The private copy cannot change under validation, even if a concurrent
+        // writer replaces the entry. Release the mapping before truncating.
+        let bytes = unsafe { rustc_data_structures::memmap::Mmap::map(file.try_clone().ok()?) }.ok()?;
+        let (payload, digest) = bytes.split_at_checked(usize::try_from(len).ok()?)?;
+        if blake3::hash(payload).as_bytes() != digest || !complete_object(payload) {
+            return None;
+        }
+    }
+    file.set_len(len).ok()?;
+    Some(len)
 }
 
-/// Keeps the file `from` at `object` (copied whole, a clone where the
-/// filesystem has them, then renamed), and leaves the hint. Errors are not
-/// errors of the build.
-pub(crate) fn cache_put(object: &Path, hint: &Path, from: &Path) {
-    let Some(dir) = object.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
+/// Publish the payload and its checksum as one generation, so a reader
+/// cannot see a digest belonging to a different object.
+pub(crate) fn store_object(object: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let tmp = object.with_extension(format!("tmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut f = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        f.write_all(bytes)?;
+        f.write_all(blake3::hash(bytes).as_bytes())?;
+        drop(f);
+        std::fs::rename(&tmp, object)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    let tmp = object.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::copy(from, &tmp).is_ok() && std::fs::rename(&tmp, object).is_ok() {
+    result
+}
+
+pub(crate) fn cache_put(object: &Path, hint: &Path, bytes: &[u8]) {
+    if let Some(dir) = object.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+        && store_object(object, bytes).is_ok()
+    {
         cache_note(object, hint);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -1080,6 +1097,22 @@ fn cached_object_requires_the_whole_file() {
         });
         let bytes = obj.write().unwrap();
         assert!(complete_object(&bytes), "{format:?}");
+        // Same-length damage to the text section still parses as an object.
+        use object::{Object as _, ObjectSection as _};
+        let dir = std::env::temp_dir().join(format!("forge-object-integrity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (entry, output) = (dir.join("entry.o"), dir.join("out.o"));
+        store_object(&entry, &bytes).unwrap();
+        assert_eq!(cache_get(&entry, &output), Some(bytes.len() as u64));
+        assert_eq!(std::fs::read(&output).unwrap(), bytes);
+        let parsed = object::File::parse(bytes.as_slice()).unwrap();
+        let (offset, _) = parsed.sections().find(|s| s.kind() == object::SectionKind::Text).unwrap().file_range().unwrap();
+        let mut corrupt = std::fs::read(&entry).unwrap();
+        corrupt[offset as usize] ^= 1;
+        assert!(complete_object(&corrupt[..bytes.len()]));
+        std::fs::write(&entry, corrupt).unwrap();
+        assert_eq!(cache_get(&entry, &output), None);
+        std::fs::remove_dir_all(dir).unwrap();
         for end in 0..bytes.len() {
             assert!(!complete_object(&bytes[..end]), "{format:?} accepted {end}/{} bytes", bytes.len());
         }
