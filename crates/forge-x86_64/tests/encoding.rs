@@ -520,6 +520,16 @@ fn cases() -> Vec<Case> {
     t.c(test(B, rax, rax), "test al, al");
     t.c(test(B, rbx, r12), "test bl, r12b");
 
+    let testmi = |sz, mem, imm| MInst::TestMemImm { sz, mem, imm };
+    t.c(testmi(B, mb(r13, 0), 0x80), "test byte ptr [r13], 0x80");
+    t.c(testmi(W, mx(rax, r9, 2, 16), 0x100), "test word ptr [rax + r9*4 + 16], 0x100");
+    t.c(testmi(L, mb(rsp, 8), 0x10000), "test dword ptr [rsp + 8], 0x10000");
+    t.c(testmi(Q, mb(r12, -8), -2), "test qword ptr [r12 - 8], -2");
+
+    let avxmem = |opcode, mem| MInst::Avx2Mem { opcode, lo: x(9), hi: None, left: [x(3), x(2)], mem };
+    t.c(avxmem(0x174, mb(rax, 0)), "vinserti128 ymm9, ymm3, xmm2, 1; vpcmpeqb ymm9, ymm9, ymmword ptr [rax]; vzeroupper");
+    t.c(avxmem(0x229, mx(r12, r14, 2, 16)), "vinserti128 ymm9, ymm3, xmm2, 1; vpcmpeqq ymm9, ymm9, ymmword ptr [r12 + r14*4 + 16]; vzeroupper");
+
     let testi = |sz, rn, imm| MInst::TestImm { sz, rn, imm };
     t.c(testi(Q, rcx, 0x100), "test rcx, 0x100");
     t.c(testi(Q, r12, -2), "test r12, -2");

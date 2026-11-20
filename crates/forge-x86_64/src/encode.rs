@@ -72,6 +72,10 @@ pub fn rm(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, m: Mem, byte:
         code.push(rex);
     }
     put_opc(code, opc);
+    modrm_mem(code, reg, m)
+}
+
+fn modrm_mem(code: &mut Vec<u8>, reg: u8, m: Mem) -> usize {
     let r = (reg & 7) << 3;
     if m.base == NONE {
         code.push(r | 5);
@@ -106,18 +110,24 @@ pub fn rm(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, m: Mem, byte:
 /// Packed 256-bit VEX register form. The high byte of `op` selects
 /// the opcode map. A reserved vvvv field is encoded by passing zero.
 pub fn vex256_rr(code: &mut Vec<u8>, op: u16, prefix: u8, reg: u8, first: u8, rm: u8) {
-    vex256_prefix(code, op, prefix, reg, first, rm);
+    vex256_prefix(code, op, prefix, reg, first, rm, 0);
     code.push(0xc0 | (reg & 7) << 3 | (rm & 7));
 }
 
-fn vex256_prefix(code: &mut Vec<u8>, op: u16, pp: u8, reg: u8, first: u8, rm: u8) {
+pub fn vex256_rm(code: &mut Vec<u8>, op: u16, reg: u8, first: u8, mem: Mem) {
+    let index = if mem.index == NONE { 0 } else { mem.index };
+    vex256_prefix(code, op, 1, reg, first, mem.base, index);
+    modrm_mem(code, reg, mem);
+}
+
+fn vex256_prefix(code: &mut Vec<u8>, op: u16, pp: u8, reg: u8, first: u8, rm: u8, index: u8) {
     let map = (op >> 8) as u8;
     let r = (!reg & 8) << 4;
     let bits = (!first & 15) << 3 | 4 | pp;
-    if map == 1 && rm < 8 {
+    if map == 1 && rm < 8 && index < 8 {
         code.extend_from_slice(&[0xc5, r | bits]);
     } else {
-        code.extend_from_slice(&[0xc4, r | 0x40 | ((!rm & 8) << 2) | map, bits]);
+        code.extend_from_slice(&[0xc4, r | ((!index & 8) << 3) | ((!rm & 8) << 2) | map, bits]);
     }
     code.push(op as u8);
 }
