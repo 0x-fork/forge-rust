@@ -8517,6 +8517,34 @@ fn chain(name: &str, n: usize) -> String {
     s + &format!("  return v{}\n}}\n", 2 * n + 1)
 }
 
+/// A library without native code stops between the two phases: the module
+/// it wrote, read back and optimized, is the module the library would have
+/// compiled itself.
+#[test]
+fn a_module_stopped_between_the_phases_goes_on_to_the_same_code() {
+    let src = format!(
+        "decl @ext(i64) -> i64 import\n{}{}func @api(i64) -> i64 export {{\nblock0(v0: i64):\n  v1 = call @single(v0)\n  v2 = call @twice(v1)\n  v3 = call @twice(v2)\n  v4 = call @ext(v3)\n  return v4\n}}\n",
+        chain("single", 30),
+        chain("twice", 16)
+    );
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        let mut whole = parse(&src);
+        crate::optimize_module(&mut whole, level);
+        let mut early = parse(&src);
+        let mut text = String::new();
+        crate::optimize_module_early(&mut early, level, &mut |m: &Module| text = forge_ir::print::module_to_string(m));
+        assert!(!text.is_empty(), "the hook saw the module");
+        let mut back = parse(&text);
+        assert!(back.bodies.iter().flatten().all(|b| b.pre_opt), "{text}");
+        crate::optimize_module(&mut back, level);
+        // (The mark stays on a body that was read with it.)
+        for b in back.bodies.iter_mut().flatten() {
+            b.pre_opt = false;
+        }
+        assert_eq!(forge_ir::print::module_to_string(&back), forge_ir::print::module_to_string(&whole), "{level:?}");
+    }
+}
+
 /// The whole-program mode: a library writes its module between the two
 /// phases; in the executable, such a body takes the callee that became
 /// local with one call site, and no other (each crate judged its calls).

@@ -508,6 +508,14 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
 /// functions removed. That is what a library writes for the whole-program
 /// mode: the executable's optimizer does not redo that work.
 pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>) {
+    optimize_module_staged(m, level, after_inline, false)
+}
+
+/// [`optimize_module_hooked`]; with `stop_after_hook`, returns once
+/// `after_inline` has seen the module: the late pipeline is left to
+/// whoever compiles the module the hook wrote (its bodies stay marked
+/// [`Function::pre_opt`]).
+pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, stop_after_hook: bool) {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
     // In a whole program, most of what the libraries define for other
@@ -842,6 +850,9 @@ pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Opt
             b.pre_opt = true;
         }
         hook(m);
+        if stop_after_hook {
+            return;
+        }
         for b in m.bodies.iter_mut().flatten() {
             b.pre_opt = false;
         }

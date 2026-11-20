@@ -988,6 +988,58 @@ and link 0.36 → 0.45 s; `async_rt` (tokio, futures) 618 352 → 606 736
 0.22 → 0.25 s. The step grows with the program, not with what changed:
 a large binary that is relinked often may prefer `FORGE_LTO=0`.
 
+#### Libraries without native code
+
+The executable compiles its dependencies' bodies from their modules, and
+the objects in the rlibs are then never loaded: making them (the
+optimizer's second phase, code generation, the object) was close to half
+of a library's backend time. Under `forge` (`FORGE_LTO=auto`) a plain
+rlib of the target side stops once its module is written; its object is
+a stub that defines one marker symbol. The executable is the same file,
+byte for byte.
+
+Whatever links such an rlib without the whole-program step gets the code
+from the module: a test harness, a doc test, a `cdylib`, a `staticlib`,
+a `dylib`, an executable that could not link the modules. The plugin
+compiles the module into the object the library would have made, keeps
+it next to the module (`lib<name>.forge-native-*.o`) for the next link,
+and links it as one of the crate's own objects. The cache key includes
+the module contents and compiler configuration. The archive symbol and the
+module header share a content identifier. An interrupted build that leaves
+a missing or mismatched module triggers a retry with native libraries.
+
+A library keeps its native code in the following cases.
+
+* Cargo selects an rlib as a build product, or the command is `forge rustc`.
+  These builds keep native code throughout the dependency graph so plain
+  rustc can consume the rlib.
+
+* the same compilation makes another form of it (`["cdylib", "rlib"]`,
+  `["staticlib", "rlib"]`), it is a proc-macro, a test, part of the
+  standard library (`-Zbuild-std`), or its object is asked for
+  (`--emit=obj` or `-Csave-temps`);
+* the build is not `forge`'s automatic mode: plain `cargo` with the
+  plugin, `FORGE_LTO=1`, `FORGE_LTO=0`, debug and incremental builds
+  (the wrapper grants the mode per unit, the plugin never takes it by
+  itself);
+* the target is not Darwin (not measured elsewhere yet);
+* `FORGE_LAZY_LIBS=0` is set.
+
+A unit LLVM links cannot make that code: proc-macros and build scripts
+(they link the libraries cargo shares between the host and the target
+sides), a crate the plugin gave up on, doc tests when `rustdocflags` come
+from a cargo config. Cargo gives each unit its own output directory, so
+the wrapper reads from the command line of such a unit which libraries it
+can reach; if one of them has no native code (a host side that is
+optimized: `build-override`, a package's own `opt-level`), `forge` says
+so, builds again with whole libraries, and the next builds of that
+directory start that way. Host libraries are not optimized by default and
+always have their code. With cargo's older layout (one `deps` directory
+per side) only the units no host code can link qualify: the ones compiled
+with `--target` or `-C panic=abort`.
+
+`tests/run_forge_lazy_libs.sh` checks each of these.
+
 A real application, carnet (a Notion-like app on loro, tokio, sqlx and
 gpui; its perf bench is one program of 362 crates, 68 738 functions,
 5.6 s in the backend), 2026-11-16. Two of its dependencies (`rav1d`,
@@ -1196,6 +1248,7 @@ tests/corpus/run.py               # 185 registry crates + 13 programs, LLVM vs F
 bench/compile.py                  # syn, dev + release, both backends
 bench/compile.py --crate bench/realworld --run-args
 tests/run_forge_cargo.sh target/release/forge target/release/librustc_codegen_forge.dylib   # forge as cargo, end to end
+tests/run_forge_lazy_libs.sh target/release/forge target/release/librustc_codegen_forge.dylib   # libraries without native code
 bench/forge_cargo.py --forge target/release/forge --plugin target/release/librustc_codegen_forge.dylib
 CARGO_TARGET_DIR=target-backend-nightly ~/.cargo/bin/cargo +nightly test --release \
   -p forge-ir -p forge-opt -p forge-interp -p forge-codegen -p forge-aarch64 -p forge-object -p forge

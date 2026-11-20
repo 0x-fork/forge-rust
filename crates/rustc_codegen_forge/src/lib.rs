@@ -155,6 +155,7 @@ impl CodegenBackend for ForgeCodegenBackend {
                 }
                 lto::prefetch(&paths, hint.hex());
             }
+        driver::note_deferred_deps(tcx);
         driver::lower_ahead(tcx);
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx))
     }
@@ -164,13 +165,19 @@ impl CodegenBackend for ForgeCodegenBackend {
         ongoing_codegen: Box<dyn Any>,
         sess: &Session,
         incr_comp_session: Option<&IncrCompSession>,
-        _outputs: &OutputFilenames,
+        outputs: &OutputFilenames,
         crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        ongoing_codegen
+        let (mut modules, products) = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()
-            .join(sess, incr_comp_session, crate_info)
+            .join(sess, incr_comp_session, crate_info);
+        // The native code of the dependencies that left it to this link.
+        match driver::deferred_objects(outputs) {
+            Ok(more) => modules.modules.extend(more),
+            Err(e) => lto::missing_native_code(sess, e),
+        }
+        (modules, products)
     }
 
     fn link(

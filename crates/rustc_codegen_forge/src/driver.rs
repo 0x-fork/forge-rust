@@ -416,6 +416,102 @@ fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, Pat
     found
 }
 
+/// The dependencies' modules the whole-program step linked into this
+/// crate's object: their code needs nothing from the rlibs.
+static MERGED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// What [`deferred_objects`] needs, found while the `TyCtxt` is there.
+static DEFERRED: std::sync::Mutex<Option<(Vec<(String, PathBuf)>, crate::backend::CompileOptions)>> = std::sync::Mutex::new(None);
+
+/// Notes the dependencies whose rlibs carry no native code (see
+/// `crate::lto`, "libraries without native code").
+pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) {
+    let deps = crate::lto::deferred_deps(tcx);
+    if !deps.is_empty() {
+        *DEFERRED.lock().unwrap() = Some((deps, compile_options(tcx)));
+    }
+}
+
+/// The objects of the dependencies whose rlibs carry no native code and
+/// that the whole-program step did not link: compiled from their modules
+/// (or taken from an earlier link's), to be linked as this crate's own.
+pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
+    let Some((deps, opts)) = DEFERRED.lock().unwrap().take() else { return Ok(Vec::new()) };
+    let merged = std::mem::take(&mut *MERGED.lock().unwrap());
+    let todo: Vec<(String, PathBuf, PathBuf)> = deps
+        .into_iter()
+        .filter(|(_, module)| !merged.contains(module))
+        .enumerate()
+        .map(|(i, (krate, module))| {
+            let object = outputs.temp_path_for_cgu(OutputType::Object, &format!("forge-deferred.{krate}.{i}"));
+            (krate, module, object)
+        })
+        .collect();
+    if todo.is_empty() {
+        return Ok(Vec::new());
+    }
+    let t0 = Instant::now();
+    // A few modules at once (most are small, and a large one fans out per
+    // function by itself); the ones another process is compiling (see
+    // `lto::native_object`) come last, when it has likely finished.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let later: std::sync::Mutex<Vec<usize>> = Default::default();
+    let failed: std::sync::Mutex<Option<String>> = Default::default();
+    let config = std::env::var_os("__FORGE_CONFIG_ID");
+    let one = |i: usize, wait: bool| {
+        let (krate, module, object) = &todo[i];
+        let t = Instant::now();
+        match crate::lto::native_object(module, &opts, object, wait, config.as_deref()) {
+            Ok(true) => {
+                if crate::env_flag("FORGE_TIME") {
+                    eprintln!("[forge] native code of `{krate}` from {} in {:?}", module.display(), t.elapsed());
+                }
+            }
+            Ok(false) => later.lock().unwrap().push(i),
+            Err(e) => {
+                failed.lock().unwrap().get_or_insert(e);
+            }
+        }
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(todo.len());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= todo.len() || failed.lock().unwrap().is_some() {
+                        break;
+                    }
+                    one(i, false);
+                }
+            });
+        }
+    });
+    for i in std::mem::take(&mut *later.lock().unwrap()) {
+        one(i, true);
+    }
+    if let Some(e) = failed.into_inner().unwrap() {
+        return Err(e);
+    }
+    if crate::env_flag("FORGE_TIME") {
+        eprintln!("[forge] native code of {} dependencies in {:?}", todo.len(), t0.elapsed());
+    }
+    Ok(todo
+        .into_iter()
+        .enumerate()
+        .map(|(i, (krate, _, object))| CompiledModule {
+            name: format!("forge-deferred.{krate}.{i}"),
+            kind: ModuleKind::Regular,
+            object: Some(object),
+            global_asm_object: None,
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+        })
+        .collect())
+}
+
 /// The whole-program step (see `crate::lto`) of a whole-crate module.
 fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
     use crate::backend::ir::Linkage;
@@ -502,6 +598,7 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
                 }
             }
             m.decls.whole_program = true;
+            MERGED.lock().unwrap().extend(paths.iter().cloned());
             module.module = m;
             module.opts.threads = 0;
             if crate::env_flag("FORGE_TIME") {
@@ -614,6 +711,9 @@ fn emit_module(
             // Its age is what `forge store gc` goes by.
             let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             crate::lto::cache_note(object, hint);
+            if let crate::lto::Role::Link(paths) = &module.lto {
+                MERGED.lock().unwrap().extend(paths.iter().cloned());
+            }
             let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
             let asm_object = finish_assembly(output_filenames, &name, &tmp_file, asm_object, module.assembly_linker.as_deref(), &module.opts.triple, save_temps)?;
             if crate::env_flag("FORGE_TIME") {
@@ -643,25 +743,33 @@ fn emit_module(
     let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
     // A library's module for the whole-program mode: what the optimizer
     // made of it before the late pipeline.
-    let mut written: Option<Result<(), String>> = None;
-    let mut write_lto = |m: &crate::backend::ir::Module| {
-        if let crate::lto::Role::Write(path) = &module.lto {
-            let t = Instant::now();
-            written = Some(crate::lto::write(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level)));
-            if crate::env_flag("FORGE_TIME") {
-                eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
-            }
+    let stub = crate::lto::stub().filter(|_| module.whole_crate && !module.dump_ir && module.assembly_linker.is_none());
+    let write_lto = |m: &crate::backend::ir::Module| {
+        let crate::lto::Role::Write(path) = &module.lto else { return Err("missing library module path".into()) };
+        let t = Instant::now();
+        let target = stub.as_ref().map(|_| module.opts.triple.as_str());
+        let id = crate::lto::write_as(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level), target)?;
+        if crate::env_flag("FORGE_TIME") {
+            eprintln!("[forge] {name}: wrote LTO module {} in {:?}", path.display(), t.elapsed());
         }
+        Ok::<_, String>(id)
     };
-    let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> =
-        if module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module) { Some(&mut write_lto) } else { None };
-    let (bytes, _) = prof
-        .generic_activity_with_arg("forge compile module", &*name)
-        .run(|| crate::backend::compile_module_hooked(module.module, &module.opts, hook))
-        .map_err(|e| format!("forge failed to compile {name}: {e}"))?;
-    if let Some(w) = written {
-        w?;
-    }
+    let hooked = module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module);
+    let bytes = if let (true, Some(marker)) = (hooked, stub.as_deref()) {
+        let mut write_stub = |m: &crate::backend::ir::Module| write_lto(m).map(|id| format!("{marker}_{id}"));
+        prof.generic_activity_with_arg("forge compile module", &*name)
+            .run(|| crate::backend::compile_module_deferred_with_marker(module.module, &module.opts, &mut write_stub))
+            .map_err(|e| format!("forge failed to compile {name}: {e}"))?
+    } else {
+        let mut written = Ok(());
+        let mut hook = |m: &crate::backend::ir::Module| written = write_lto(m).map(drop);
+        let hook: Option<&mut dyn FnMut(&crate::backend::ir::Module)> = if hooked { Some(&mut hook) } else { None };
+        let (bytes, _) = prof.generic_activity_with_arg("forge compile module", &*name)
+            .run(|| crate::backend::compile_module_hooked(module.module, &module.opts, hook))
+            .map_err(|e| format!("forge failed to compile {name}: {e}"))?;
+        written?;
+        bytes
+    };
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
     // Only a whole program: without one (`whole_program` gave up on a

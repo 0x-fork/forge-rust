@@ -297,6 +297,81 @@ impl Invocation {
         links && self.emit.iter().any(|e| e == "link")
     }
 
+    /// Can a library of this unit's side of the build be without native
+    /// code (the plugin's "libraries without native code": its object is a
+    /// stub, and the crate that links compiles the module written next to
+    /// the rlib)? Only under the automatic whole-program mode
+    /// (`FORGE_LTO=auto`, where executables compile their dependencies'
+    /// modules anyway), and `FORGE_LAZY_LIBS=0` turns it off.
+    ///
+    /// A unit LLVM links cannot make that code: proc-macros and build
+    /// scripts are LLVM's, and link the libraries cargo shares between the
+    /// host and the target sides. Where cargo gives each unit its own
+    /// output directory ([`Invocation::per_unit_dirs`]), what such a unit
+    /// links is known when it is compiled
+    /// ([`Invocation::links_deferred`]) and the build goes back to whole
+    /// libraries then; in the one-directory layout only the units no host
+    /// code can link qualify: the ones compiled with `--target` or
+    /// `-C panic=abort`.
+    pub fn deferred_side(&self) -> bool {
+        self.deferred_side_with(std::env::var("FORGE_LTO").ok().as_deref(), std::env::var("FORGE_LAZY_LIBS").ok().as_deref())
+    }
+
+    /// [`Invocation::deferred_side`], given `FORGE_LTO` and `FORGE_LAZY_LIBS`.
+    fn deferred_side_with(&self, lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
+        (self.target.is_some() || self.panic_abort || self.per_unit_dirs()) && lto == Some("auto") && lazy_libs != Some("0")
+    }
+
+    /// Cargo's layout with one output directory per unit
+    /// (`<profile>/build/<package>/<hash>/out`): the `-L dependency=`
+    /// directories and the `--extern` files of a unit are then exactly the
+    /// crates it can link. (The older layout has one `deps` directory for
+    /// every unit of a side.)
+    pub fn per_unit_dirs(&self) -> bool {
+        self.out_dir.file_name().is_some_and(|n| n == "out")
+            && self.out_dir.parent().and_then(Path::parent).and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "build")
+    }
+
+    /// Does this unit link a library without native code? Check the archive
+    /// itself so a missing sidecar also leads to a native rebuild. Used with
+    /// [`Invocation::per_unit_dirs`].
+    pub fn links_deferred(&self) -> bool {
+        let dirs = self.dep_dirs.iter().map(PathBuf::from).chain(self.externs.iter().filter_map(|e| Some(Path::new(e.path.as_deref()?).parent()?.to_path_buf())));
+        let mut seen = std::collections::HashSet::new();
+        for dir in dirs.filter(|d| seen.insert(d.clone())) {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                if e.path().extension().is_some_and(|x| x == "rlib") && forge::deferred_symbol(&e.path(), None).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// LLVM links this unit: must the libraries of the build keep their
+    /// native code? `marked`: the plugin gave up on this unit (the other
+    /// units LLVM links are host code).
+    fn llvm_link_needs_whole_libraries(&self, marked: bool) -> bool {
+        if !self.is_link() || !self.deferred_side() {
+            return false;
+        }
+        if self.per_unit_dirs() { self.links_deferred() } else { marked }
+    }
+
+    /// A library Forge compiles without native code (see
+    /// [`Invocation::deferred_side`]): a plain rlib, not a test.
+    pub fn deferred_library(&self, uses_forge: bool) -> bool {
+        self.plain_library(uses_forge) && self.deferred_side()
+    }
+
+    fn plain_library(&self, uses_forge: bool) -> bool {
+        uses_forge
+            && !self.is_test
+            && !self.crate_types.is_empty()
+            && self.crate_types.iter().all(|t| matches!(t.as_str(), "lib" | "rlib"))
+    }
+
     /// Target code goes through Forge; proc-macros (dylibs loaded by rustc)
     /// stay on LLVM, and so does the host code of a `panic = "abort"`
     /// build (build scripts, proc-macro dependencies). With
@@ -898,6 +973,11 @@ fn note_backend_failure(ctx: &Ctx, inv: &Invocation, marker: &Path, code: Option
     let _ = fs::create_dir_all(marker.parent().unwrap());
     if fs::write(marker, format!("{}: {reason}\n", inv.crate_name)).is_ok() {
         session_log(ctx, "fallback", inv, 0, 0, &reason);
+        // LLVM will link this unit: the build the front-end runs next
+        // compiles the libraries whole (see `run_invocation`).
+        if inv.llvm_link_needs_whole_libraries(true) {
+            session_log(ctx, "eager", inv, 0, 0, "");
+        }
     }
 }
 
@@ -1671,7 +1751,24 @@ fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String]) -> i
         // every build that has it, a program is not all Forge's code.
         session_log(&ctx, "llvm", &inv, 0, 0, &marker_reason(m));
     }
+    // LLVM links this unit, and cannot make the native code its
+    // dependencies left to the link (see `Invocation::deferred_side`):
+    // the front-end runs cargo again, the libraries compiled whole.
+    if !uses_forge && ctx.backend.is_some() && inv.llvm_link_needs_whole_libraries(marker.is_some()) {
+        session_log(&ctx, "eager", &inv, 0, 0, "");
+        eprintln!("forge: `{}` is linked by LLVM: compiling its dependencies' native code first", inv.crate_name);
+        return 101;
+    }
     let marker = marker.filter(|_| uses_forge);
+    // Rustc does not manage Forge sidecars. In particular an LLVM compile
+    // or a store hit with no sidecar must retire the previous producer's IR.
+    if inv.crate_types.iter().any(|t| matches!(t.as_str(), "lib" | "rlib")) && inv.emit.iter().any(|e| e == "link") {
+        let path = inv.out_dir.join(format!("lib{}.forge-lto", inv.output_stem()));
+        if let Err(e) = fs::remove_file(&path) && e.kind() != io::ErrorKind::NotFound {
+            eprintln!("forge: cannot remove {}: {e}", path.display());
+            return 1;
+        }
+    }
     let code = run_unit(&ctx, &inv, rustc, rargs, marker.as_deref());
     if code == 0 {
         host_unit_done(&ctx, &inv, marker.as_deref());
@@ -1713,9 +1810,18 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], marker: 
     if uses_forge && is_sysroot_crate(rargs) && rargs.windows(2).any(|w| w[0] == "-C" && w[1] == "opt-level=3") {
         extra.push("-Copt-level=2".to_string());
     }
-    let hashed_extra = extra.clone();
+    let mut hashed_extra = extra.clone();
     if uses_forge {
         extra.push(format!("-Zcodegen-backend={}", ctx.backend.as_deref().unwrap()));
+    }
+    // What the plugin is told is part of the unit's key.
+    // SAFETY: the wrapper has one thread.
+    // (Not the standard library of `-Zbuild-std`: not tested.)
+    if inv.deferred_library(uses_forge) && !is_sysroot_crate(rargs) {
+        hashed_extra.push("forge:deferred-native-code".to_string());
+        unsafe { std::env::set_var("__FORGE_LAZY_LIB", "1") };
+    } else {
+        unsafe { std::env::remove_var("__FORGE_LAZY_LIB") };
     }
     let sdkroot = link_step(ctx, inv, rargs, &mut extra);
     let sdkroot = sdkroot.as_deref();
@@ -1922,6 +2028,62 @@ mod tests {
         assert!(reason.starts_with("the backend panicked at crates/forge-opt/src/lib.rs:390:13: forge-opt: pass `jump_thread`"), "{reason}");
         let log = fs::read_to_string(&session).unwrap();
         assert_eq!(log, format!("fallback\tfoo\t0\t0\t{reason}\n"));
+    }
+
+    #[test]
+    fn only_libraries_no_host_code_links_go_without_native_code() {
+        let parse = |line: &str| Invocation::parse(&args(line)).unwrap();
+        let base = "--crate-name foo --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir /t/deps";
+        let lib = parse(&format!("{base} --crate-type lib --target aarch64-apple-darwin"));
+        // Under the automatic whole-program mode only, and not when turned off.
+        assert!(lib.deferred_side_with(Some("auto"), None) && lib.plain_library(true));
+        assert!(!lib.deferred_side_with(Some("1"), None));
+        assert!(!lib.deferred_side_with(None, None));
+        assert!(!lib.deferred_side_with(Some("auto"), Some("0")));
+        assert!(!lib.plain_library(false), "a unit LLVM compiles");
+        // Without `--target` the library may be shared with proc-macros
+        // and build scripts, unless it aborts on panics (they never do).
+        let shared = parse(&format!("{base} --crate-type lib"));
+        assert!(!shared.deferred_side_with(Some("auto"), None));
+        let aborts = parse(&format!("{base} --crate-type lib -C panic=abort"));
+        assert!(aborts.deferred_side_with(Some("auto"), None) && aborts.plain_library(true));
+        // Every other form of a library keeps its code, and so do tests.
+        for types in ["cdylib", "staticlib", "dylib", "proc-macro", "bin", "cdylib --crate-type rlib", "lib,staticlib"] {
+            let inv = parse(&format!("{base} --crate-type {types} --target aarch64-apple-darwin"));
+            assert!(!inv.plain_library(true), "{types}");
+        }
+        assert!(!parse(&format!("{base} --crate-type lib --test --target aarch64-apple-darwin")).plain_library(true));
+        assert!(!parse(&format!("{base} --target aarch64-apple-darwin")).plain_library(true), "an executable");
+
+        // With one output directory per unit, the shared libraries too:
+        // what a unit LLVM links can reach is read from its command line.
+        let dir = std::env::temp_dir().join(format!("forge-wrapper-deferred-test-{}", std::process::id()));
+        let unit = |name: &str| dir.join(format!("release/build/{name}/0123/out"));
+        for name in ["a", "b", "c", "mac"] {
+            fs::create_dir_all(unit(name)).unwrap();
+        }
+        let per_unit = |name: &str, rest: &str| {
+            parse(&format!("--crate-name {name} --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir {} {rest}", unit(name).display()))
+        };
+        let lib = per_unit("a", "--crate-type lib");
+        assert!(lib.per_unit_dirs() && !shared.per_unit_dirs());
+        assert!(lib.deferred_side_with(Some("auto"), None) && !lib.deferred_side_with(Some("auto"), Some("0")));
+        // An actual stub with a missing sidecar must still cause a retry.
+        // One symbol in an ar (GNU) symbol index.
+        let mut table = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        table.extend_from_slice(b"___forge_deferred_native_code_b_1f\0");
+        let mut archive = format!("!<arch>\n{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", "/", 0, 0, 0, 644, table.len()).into_bytes();
+        archive.extend_from_slice(&table);
+        archive.push(b'\n');
+        fs::write(unit("b").join("libb-abc.rlib"), archive).unwrap();
+        fs::write(unit("c").join("libc-abc.rlib"), "!<arch>\n").unwrap();
+        let ext = |name: &str| format!("--extern {name}={}/lib{name}-abc.rlib", unit(name).display());
+        let dep = |name: &str| format!("-L dependency={}", unit(name).display());
+        let mac = |rest: &str| per_unit("mac", &format!("--crate-type proc-macro {rest}"));
+        assert!(!mac(&format!("{} {}", ext("a"), dep("c"))).links_deferred());
+        assert!(mac(&ext("b")).links_deferred(), "a direct dependency");
+        assert!(mac(&format!("{} {}", ext("a"), dep("b"))).links_deferred(), "a dependency of a dependency");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
