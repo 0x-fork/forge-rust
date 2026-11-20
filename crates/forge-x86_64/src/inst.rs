@@ -161,6 +161,8 @@ pub enum BitOp {
     Clz,
     /// Count trailing zeros (`bsf`, operand width when the input is 0).
     Ctz,
+    ClzNonZero,
+    CtzNonZero,
     Popcnt,
 }
 

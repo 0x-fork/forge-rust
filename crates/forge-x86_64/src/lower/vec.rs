@@ -218,6 +218,25 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// The byte sign mask of a comparison against zero is already in the input.
+    pub(super) fn byte_mask_reg(&mut self, arg: Value, user: Inst) -> Reg {
+        if let Some(i) = self.fusable(arg, user)
+            && let InstData::VIcmp { cc, shape: VecShape::I8x16, args: [a, b] } = *self.f.inst(i)
+        {
+            let pair = match cc {
+                IntCC::Slt => Some((a, b)),
+                IntCC::Sgt => Some((b, a)),
+                _ => None,
+            };
+            if let Some((v, z)) = pair && self.splat_const(z, VecShape::I8x16) == Some(0) {
+                self.fuse(i);
+                self.consume(z);
+                return self.reg(v);
+            }
+        }
+        self.reg(arg)
+    }
+
     /// The constant every lane of `v` holds when read as `shape`, if it is
     /// a constant splat there. A `splat` of another shape is one only if
     /// its lanes repeat at the width of `shape` too (`splat.i32x4
