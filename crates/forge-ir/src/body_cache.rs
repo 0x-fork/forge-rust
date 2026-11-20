@@ -35,6 +35,9 @@ struct Entry {
     body: Vec<u8>,
 }
 const MAX_BYTES: u64 = 256 << 20;
+// 0xff is reserved by bincode's variable-length integer encoding, so no
+// legacy snapshot (which starts with a map length) has this prefix.
+const PACKED: &[u8] = b"\xffLZ4";
 
 #[derive(Default)]
 struct Changes {
@@ -180,6 +183,7 @@ impl FunctionCache {
         else {
             return;
         };
+        drop(entries);
         let Some(dir) = self.path.parent() else {
             return;
         };
@@ -194,8 +198,9 @@ impl FunctionCache {
         ));
         let save = || -> std::io::Result<()> {
             let mut out = std::fs::File::create_new(&tmp)?;
-            out.write_all(blake3::hash(&bytes).as_bytes())?;
-            out.write_all(&bytes)?;
+            let payload = pack_snapshot(bytes);
+            out.write_all(blake3::hash(&payload).as_bytes())?;
+            out.write_all(&payload)?;
             drop(out);
             std::fs::rename(&tmp, &self.path)
         };
@@ -203,6 +208,24 @@ impl FunctionCache {
             let _ = std::fs::remove_file(tmp);
         }
     }
+}
+
+fn pack_snapshot(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() < 16 << 10 {
+        return bytes;
+    }
+    let mut packed = Vec::with_capacity(
+        PACKED.len() + 4 + lz4_flex::block::get_maximum_output_size(bytes.len()),
+    );
+    packed.extend_from_slice(PACKED);
+    packed.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let header = packed.len();
+    packed.resize(packed.capacity(), 0);
+    let Ok(len) = lz4_flex::block::compress_into(&bytes, &mut packed[header..]) else {
+        return bytes;
+    };
+    packed.truncate(header + len);
+    if packed.len() < bytes.len() { packed } else { bytes }
 }
 
 fn read_snapshot(path: &std::path::Path) -> Option<FxHashMap<FuncId, Entry>> {
@@ -218,6 +241,20 @@ fn read_snapshot(path: &std::path::Path) -> Option<FxHashMap<FuncId, Entry>> {
     if digest != blake3::hash(payload).as_bytes() {
         return None;
     }
+    let decoded;
+    let payload = if let Some(block) = payload.strip_prefix(PACKED) {
+        let (size, data) = lz4_flex::block::uncompressed_size(block).ok()?;
+        if size as u64 > MAX_BYTES || size > data.len().saturating_mul(255) {
+            return None;
+        }
+        decoded = lz4_flex::block::decompress(data, size).ok()?;
+        if decoded.len() != size {
+            return None;
+        }
+        &decoded
+    } else {
+        payload
+    };
     bincode::DefaultOptions::new()
         .with_limit(MAX_BYTES)
         .deserialize(payload)
@@ -228,6 +265,34 @@ fn read_snapshot(path: &std::path::Path) -> Option<FxHashMap<FuncId, Entry>> {
 mod tests {
     use super::*;
     use crate::{DataKind, DataReloc, Linkage, Signature};
+
+    #[test]
+    fn packed_and_legacy_snapshots_restore_the_same_entry() {
+        let dir = std::env::temp_dir().join(format!("forge-packed-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.early");
+        let id = FuncId::new(7);
+        let body = vec![42; 128 << 10];
+        let mut entries = FxHashMap::default();
+        entries.insert(id, Entry { key: [11; 32], body: body.clone() });
+        let raw = bincode::DefaultOptions::new().serialize(&entries).unwrap();
+        let packed = pack_snapshot(raw.clone());
+        assert!(packed.starts_with(PACKED));
+        assert!(packed.len() < raw.len() / 2);
+        let write = |payload: &[u8]| {
+            let digest = blake3::hash(payload);
+            std::fs::write(&path, [digest.as_bytes().as_slice(), payload].concat()).unwrap();
+        };
+        for payload in [&raw, &packed] {
+            write(payload);
+            assert_eq!(read_snapshot(&path).unwrap()[&id].body, body);
+        }
+        write(&packed[..packed.len() / 2]);
+        assert!(read_snapshot(&path).is_none());
+        write(&[PACKED, &u32::MAX.to_le_bytes(), &[0; 8]].concat());
+        assert!(read_snapshot(&path).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn snapshot_matches_the_function_and_its_transitive_inputs() {
