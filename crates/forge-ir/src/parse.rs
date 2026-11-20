@@ -73,7 +73,7 @@ fn lex_chunks(src: &str) -> Result<Vec<Lexed<'_>>, ParseError> {
     let want = (src.len() / PIECE).clamp(2, 4 * threads);
     let mut cuts = vec![0];
     for k in 1..want {
-        let at = src.len() * k / want;
+        let at = src.ceil_char_boundary(src.len() * k / want);
         let last = *cuts.last().unwrap();
         if at <= last {
             continue;
@@ -101,8 +101,17 @@ fn lex_chunks(src: &str) -> Result<Vec<Lexed<'_>>, ParseError> {
             });
         }
     });
-    out.into_inner().unwrap().into_iter().map(|r| r.expect("piece not lexed")).collect()
+    let chunks: Result<Vec<_>, _> = out.into_inner().unwrap().into_iter().map(|r| r.expect("piece not lexed")).collect();
+    // A multiline byte string can itself contain a line starting with
+    // `func @`. The preceding piece ends inside that string. Only retry
+    // that unusual case, keeping ordinary sidecars on the parallel path.
+    if pieces.len() > 1 && chunks.as_ref().is_err_and(|e| e.msg == UNTERMINATED_STRING) {
+        return Ok(vec![lex(src, "")?]);
+    }
+    chunks
 }
+
+const UNTERMINATED_STRING: &str = "unterminated string";
 
 fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
     let b = src.as_bytes();
@@ -148,9 +157,16 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                             i += 3;
                         }
                     } else {
+                        if b[i] == b'\n' {
+                            line += 1;
+                            line_starts.push(toks.len() + 1);
+                        }
                         s.push(b[i]);
                         i += 1;
                     }
+                }
+                if i >= b.len() {
+                    return Err(err(line, UNTERMINATED_STRING.into()));
                 }
                 i += 1;
                 toks.push(Tok::Str(strings.len()));
