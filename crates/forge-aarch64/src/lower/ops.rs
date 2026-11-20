@@ -439,7 +439,9 @@ impl<'a> Lower<'a> {
                         if let Some(c) = self.iconst(y) {
                             let c = c as i64;
                             // stack_addr + const
-                            if let Some(InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(x).copied() {
+                            if let Some(InstData::StackAddr { slot, offset: o }) = self.f.value_inst_data(x).copied()
+                                && i32::try_from(c).is_ok()
+                            {
                                 self.fuse(d);
                                 self.consume(y);
                                 self.consume(x);
@@ -448,7 +450,7 @@ impl<'a> Lower<'a> {
                             self.fuse(d);
                             self.consume(y);
                             let rn = self.reg(x);
-                            return AMode::RegOff { rn, off: c + offset };
+                            return AMode::RegOff { rn, off: c.wrapping_add(offset) };
                         }
                     }
                     if offset == 0 {

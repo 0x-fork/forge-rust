@@ -1965,10 +1965,10 @@ pub(crate) fn mem_effect(mi: &MInst) -> u8 {
 /// `b` addresses the `size` bytes right after `a` (same base).
 fn next_to(a: AMode, b: AMode, size: i64) -> bool {
     match (a, b) {
-        (AMode::RegOff { rn, off }, AMode::RegOff { rn: rn2, off: off2 }) => rn == rn2 && rn.is_virtual() && off2 == off + size,
-        (AMode::Slot { slot, off }, AMode::Slot { slot: s2, off: off2 }) => slot == s2 && off2 == off + size,
+        (AMode::RegOff { rn, off }, AMode::RegOff { rn: rn2, off: off2 }) => rn == rn2 && rn.is_virtual() && off.checked_add(size) == Some(off2),
+        (AMode::Slot { slot, off }, AMode::Slot { slot: s2, off: off2 }) => slot == s2 && off.checked_add(size) == Some(off2),
         (AMode::OutArg { off }, AMode::OutArg { off: off2 }) | (AMode::InArg { off }, AMode::InArg { off: off2 }) => {
-            off2 == off + size
+            off.checked_add(size) == Some(off2)
         }
         _ => false,
     }
@@ -1978,7 +1978,11 @@ fn next_to(a: AMode, b: AMode, size: i64) -> bool {
 /// two stack slots, two areas of the frame, or separate offsets off one
 /// base.
 fn disjoint(a: AMode, asize: i64, b: AMode, bsize: i64) -> bool {
-    let apart = |o1: i64, o2: i64| o1 + asize <= o2 || o2 + bsize <= o1;
+    // Offsets are relative to an arbitrary 64-bit base. Two nonempty
+    // accesses overlap if either start is inside the other, modulo 2^64.
+    let apart = |o1: i64, o2: i64| {
+        o2.wrapping_sub(o1) as u64 >= asize as u64 && o1.wrapping_sub(o2) as u64 >= bsize as u64
+    };
     match (a, b) {
         (AMode::Slot { slot, off }, AMode::Slot { slot: s2, off: off2 }) => slot != s2 || apart(off, off2),
         (AMode::OutArg { off }, AMode::OutArg { off: off2 }) | (AMode::InArg { off }, AMode::InArg { off: off2 }) => apart(off, off2),
@@ -2270,7 +2274,7 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
             let mut j = i + 1;
             while j < e {
                 if !gone[j] {
-                    if zero_pair(&insts[j]) != Some((rn, off0 + 16 * run.len() as i64)) {
+                    if !off0.checked_add(16 * run.len() as i64).is_some_and(|off| zero_pair(&insts[j]) == Some((rn, off))) {
                         break;
                     }
                     run.push(j);

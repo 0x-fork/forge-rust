@@ -40,9 +40,11 @@ impl Loc {
         if self.size == u64::MAX || o.size == u64::MAX {
             return true;
         }
-        let (a0, a1) = (self.off as i128, self.off as i128 + self.size as i128);
-        let (b0, b1) = (o.off as i128, o.off as i128 + o.size as i128);
-        a0 < b1 && b0 < a1
+        // decompose accumulates offsets modulo the pointer width. A byte
+        // after i64::MAX therefore has offset i64::MIN from the same base.
+        self.size != 0 && o.size != 0
+            && ((o.off.wrapping_sub(self.off) as u64) < self.size
+                || (self.off.wrapping_sub(o.off) as u64) < o.size)
     }
     /// True if `self` fully contains `o`.
     pub fn covers(&self, o: &Loc) -> bool {
