@@ -28,7 +28,8 @@
 //! ## Dependency identity
 //!
 //! Next to each output file `F` the wrapper leaves a small id file holding
-//! `H(K1, sha256(F))`. A dependent hashes that id for its `--extern`. Since
+//! `K1` and `sha256(F)`. A dependent verifies the bytes before using
+//! `H(K1, sha256(F))` as the id of its `--extern`. Since
 //! `K1` contains the ids of the unit's own dependencies, an id covers the
 //! whole dependency graph below it, object code included; that is what
 //! makes caching a link step (a binary, a proc-macro) sound. An extern
@@ -680,12 +681,11 @@ fn stamp(md: &fs::Metadata) -> String {
 }
 
 /// Records the identity of an output file next to it (see module doc).
-fn write_id(artifact: &Path, id: &str, complete: bool) {
-    let Ok(md) = fs::metadata(artifact) else { return };
+fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
     let path = id_file(artifact);
     let _ = fs::create_dir_all(path.parent().unwrap());
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if fs::write(&tmp, format!("1\t{}\t{id}\t{}\n", stamp(&md), complete as u8)).is_ok() {
+    if fs::write(&tmp, format!("2\t{sha}\t{k1}\t{}\n", complete as u8)).is_ok() {
         let _ = fs::rename(&tmp, &path);
     }
 }
@@ -693,14 +693,14 @@ fn write_id(artifact: &Path, id: &str, complete: bool) {
 /// The identity of a file passed as `--extern`, and whether it covers the
 /// object code of everything below it.
 fn extern_id(artifact: &Path) -> (String, bool) {
-    let Ok(md) = fs::metadata(artifact) else { return ("missing".into(), false) };
+    let Some(sha) = file_sha(artifact) else { return ("missing".into(), false) };
     if let Ok(text) = fs::read_to_string(id_file(artifact))
-        && let Some(rest) = text.trim_end().strip_prefix(&format!("1\t{}\t", stamp(&md)))
-        && let Some((id, complete)) = rest.split_once('\t')
+        && let Some(rest) = text.trim_end().strip_prefix(&format!("2\t{sha}\t"))
+        && let Some((k1, complete)) = rest.split_once('\t')
     {
-        return (id.to_string(), complete == "1");
+        return (unit_id(k1, &sha), complete == "1");
     }
-    (format!("raw:{}", file_sha(artifact).unwrap_or_default()), false)
+    (format!("raw:{sha}"), false)
 }
 
 fn unit_id(k1: &str, content_sha: &str) -> String {
@@ -1548,7 +1548,7 @@ impl Unit<'_> {
             if self.store.materialize(&o.sha, &dest, o.exec)? == Method::Copy {
                 method = Method::Copy;
             }
-            write_id(&dest, &unit_id(&self.k1, &o.sha), self.complete);
+            write_id(&dest, &self.k1, &o.sha, self.complete);
             bytes += o.size;
         }
         if let Some((name, text)) = dep {
@@ -1583,7 +1583,7 @@ impl Unit<'_> {
                 && let Some(path) = std::str::from_utf8(line).ok().and_then(|l| json_string_field(l, "artifact"))
                 && let Some(sha) = file_sha(Path::new(&path))
             {
-                write_id(Path::new(&path), &unit_id(&self.k1, &sha), self.complete);
+                write_id(Path::new(&path), &self.k1, &sha, self.complete);
             }
         };
         let mut run = run_rustc(rustc, args, extra, self.sdkroot, on_line);
@@ -1637,7 +1637,7 @@ impl Unit<'_> {
         for (rel, path) in &outputs {
             let Ok(data) = fs::read(path) else { continue };
             let sha = sha256::hex_of(&data);
-            write_id(path, &unit_id(&self.k1, &sha), self.complete);
+            write_id(path, &self.k1, &sha, self.complete);
             let size = data.len() as u64;
             // A compressed IR body can still name the old target directory.
             // Its content address covers the exact on-disk bytes.
@@ -2510,6 +2510,24 @@ mod tests {
     }
 
     #[test]
+    fn rewritten_externs_cannot_reuse_a_transitive_id_by_preserving_mtime() {
+        let f = Fixture::new("extern-bytes");
+        let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
+        fs::write(&dep, b"old").unwrap();
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "producer", &sha, true);
+        assert_eq!(extern_id(&dep), (unit_id("producer", &sha), true));
+        let metadata = dep.metadata().unwrap();
+        fs::write(&dep, b"new").unwrap();
+        fs::OpenOptions::new().write(true).open(&dep).unwrap().set_modified(metadata.modified().unwrap()).unwrap();
+        let raw = (format!("raw:{}", file_sha(&dep).unwrap()), false);
+        assert_eq!(extern_id(&dep), raw);
+        fs::write(id_file(&dep), format!("1\t{}\tlegacy\t1\n", stamp(&metadata))).unwrap();
+        assert_eq!(extern_id(&dep), raw);
+        fs::remove_dir_all(&f.dir).unwrap();
+    }
+
+    #[test]
     fn large_explicit_link_inputs_are_keyed_by_bytes() {
         let f = Fixture::new("link-input");
         let cmd = format!("{} -C link-arg=objects/large.o", f.cmdline());
@@ -2567,9 +2585,10 @@ mod tests {
         differs("a dependency's content", f.key_of(&base));
         // ... and so does one whose recorded identity changes.
         let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
-        write_id(&dep, "id-a", true);
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "id-a", &sha, true);
         differs("a dependency's id", f.key_of(&base));
-        write_id(&dep, "id-b", true);
+        write_id(&dep, "id-b", &sha, true);
         differs("a dependency's id (2)", f.key_of(&base));
         // An id that no longer describes the file on disk is ignored.
         let with_id = f.key_of(&base);
@@ -2706,9 +2725,10 @@ mod tests {
         let complete = |f: &Fixture| level1_key(&f.ctx, &inv, "/p", &f.paths, &f.env, &[], true).1;
         assert!(!complete(&f), "a dependency built outside forge has no id");
         let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
-        write_id(&dep, "id", false);
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "id", &sha, false);
         assert!(!complete(&f), "incompleteness propagates");
-        write_id(&dep, "id", true);
+        write_id(&dep, "id", &sha, true);
         assert!(complete(&f));
         let _ = fs::remove_dir_all(&f.dir);
     }
