@@ -438,20 +438,68 @@ pub(crate) fn note_deferred_deps(tcx: TyCtxt<'_>) {
 pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
     let Some((deps, opts)) = DEFERRED.lock().unwrap().take() else { return Ok(Vec::new()) };
     let merged = std::mem::take(&mut *MERGED.lock().unwrap());
-    let mut out = Vec::new();
-    for (krate, module) in deps {
-        if merged.contains(&module) {
-            continue;
+    let todo: Vec<(String, PathBuf, PathBuf)> = deps
+        .into_iter()
+        .filter(|(_, module)| !merged.contains(module))
+        .enumerate()
+        .map(|(i, (krate, module))| {
+            let object = outputs.temp_path_for_cgu(OutputType::Object, &format!("forge-deferred.{krate}.{i}"));
+            (krate, module, object)
+        })
+        .collect();
+    if todo.is_empty() {
+        return Ok(Vec::new());
+    }
+    let t0 = Instant::now();
+    // A few modules at once (most are small, and a large one fans out per
+    // function by itself); the ones another process is compiling (see
+    // `lto::native_object`) come last, when it has likely finished.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let later: std::sync::Mutex<Vec<usize>> = Default::default();
+    let failed: std::sync::Mutex<Option<String>> = Default::default();
+    let one = |i: usize, wait: bool| {
+        let (krate, module, object) = &todo[i];
+        let t = Instant::now();
+        match crate::lto::native_object(module, &opts, object, wait) {
+            Ok(true) => {
+                if crate::env_flag("FORGE_TIME") {
+                    eprintln!("[forge] native code of `{krate}` from {} in {:?}", module.display(), t.elapsed());
+                }
+            }
+            Ok(false) => later.lock().unwrap().push(i),
+            Err(e) => {
+                failed.lock().unwrap().get_or_insert(e);
+            }
         }
-        let t0 = Instant::now();
-        let name = format!("forge-deferred.{krate}.{}", out.len());
-        let object = outputs.temp_path_for_cgu(OutputType::Object, &name);
-        crate::lto::native_object(&module, &opts, &object)?;
-        if crate::env_flag("FORGE_TIME") {
-            eprintln!("[forge] native code of `{krate}` from {} in {:?}", module.display(), t0.elapsed());
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(todo.len());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= todo.len() || failed.lock().unwrap().is_some() {
+                        break;
+                    }
+                    one(i, false);
+                }
+            });
         }
-        out.push(CompiledModule {
-            name,
+    });
+    for i in std::mem::take(&mut *later.lock().unwrap()) {
+        one(i, true);
+    }
+    if let Some(e) = failed.into_inner().unwrap() {
+        return Err(e);
+    }
+    if crate::env_flag("FORGE_TIME") {
+        eprintln!("[forge] native code of {} dependencies in {:?}", todo.len(), t0.elapsed());
+    }
+    Ok(todo
+        .into_iter()
+        .enumerate()
+        .map(|(i, (krate, _, object))| CompiledModule {
+            name: format!("forge-deferred.{krate}.{i}"),
             kind: ModuleKind::Regular,
             object: Some(object),
             global_asm_object: None,
@@ -459,9 +507,8 @@ pub(crate) fn deferred_objects(outputs: &rustc_session::config::OutputFilenames)
             bytecode: None,
             assembly: None,
             llvm_ir: None,
-        });
-    }
-    Ok(out)
+        })
+        .collect())
 }
 
 /// The whole-program step (see `crate::lto`) of a whole-crate module.

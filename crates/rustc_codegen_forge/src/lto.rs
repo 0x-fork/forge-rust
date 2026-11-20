@@ -258,18 +258,34 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
 /// (an rlib without native code): what the library's own compilation
 /// would have made of it. Kept next to the module under a name that holds
 /// the module's size and time, for the other crates that link the rlib.
-pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions, out: &Path) -> Result<(), String> {
+///
+/// Cargo links several crates at once (the tests of a package), and each
+/// needs the same libraries: a lock file next to the module makes one of
+/// them compile it. Without `wait`, a module another process is compiling
+/// is left for later (`Ok(false)`): there are others to compile meanwhile.
+pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions, out: &Path, wait: bool) -> Result<bool, String> {
     let err = |e: std::io::Error| format!("{}: {e}", module.display());
     let md = module.metadata().map_err(err)?;
     let stamp = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     // (The plugin's identity under `forge`: another plugin, another object.)
     let plugin = name_hash(&std::env::var("__FORGE_BACKEND_ID").unwrap_or_default());
     let kept = module.with_extension(format!("forge-native-{:x}-{stamp:x}-{plugin:x}.o", md.len()));
-    if let Ok(bytes) = std::fs::read(&kept)
-        && complete_object(&bytes)
-        && std::fs::copy(&kept, out).is_ok()
-    {
-        return Ok(());
+    let take = || std::fs::read(&kept).is_ok_and(|bytes| complete_object(&bytes)) && std::fs::copy(&kept, out).is_ok();
+    if take() {
+        return Ok(true);
+    }
+    // A lock that cannot be had (a filesystem without them) only costs
+    // work done twice: the object is renamed into place whole.
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(module.with_extension("forge-native.lock")).ok();
+    if let Some(l) = &lock {
+        if wait {
+            let _ = l.lock();
+        } else if matches!(l.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            return Ok(false);
+        }
+        if take() {
+            return Ok(true);
+        }
     }
     let scan = scan(module, true)?;
     let m = ir::parse::parse_module(&scan.text[scan.ir..]).map_err(|e| format!("{}: {e}", module.display()))?;
@@ -302,7 +318,8 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &kept).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    drop(lock);
+    Ok(true)
 }
 
 fn note(tcx: TyCtxt<'_>, why: &str) -> Role {
