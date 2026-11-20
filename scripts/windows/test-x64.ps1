@@ -23,6 +23,7 @@ function Compare-Program([string]$source, [string]$strategy) {
     }
     foreach ($opt in $OptLevels) {
         $outputs = @{}
+        $errors = @{}
         foreach ($compiler in @('llvm', 'forge')) {
             $exe = Join-Path $dir "$name.O$opt.$compiler.exe"
             $options = @('--edition=2021', '--target', 'x86_64-pc-windows-gnu', "-Cpanic=$strategy", "-Copt-level=$opt")
@@ -38,6 +39,12 @@ function Compare-Program([string]$source, [string]$strategy) {
             # Windows PowerShell transcodes native streams. Let cmd copy the bytes.
             & cmd.exe /d /c "`"`"$exe`" $runArgs > `"$exe.stdout`" 2> `"$exe.stderr`"`""
             if ($LASTEXITCODE -ne $expected) { throw "$compiler $name O$opt exited $LASTEXITCODE, expected $expected. See $dir" }
+            # The panic hook includes an OS-assigned thread ID in these fixtures.
+            if ($name -in @('catch_inlined_cleanup', 'double_panic')) {
+                $errors[$compiler] = [IO.File]::ReadAllText("$exe.stderr") -replace '\(\d+\) panicked', '(tid) panicked'
+            } else {
+                $errors[$compiler] = (Get-FileHash "$exe.stderr").Hash
+            }
             if ($name -eq 'harness') {
                 $output = [IO.File]::ReadAllText("$exe.stdout")
                 $outputs[$compiler] = $output -replace '\(\d+\) panicked', '(tid) panicked' -replace 'finished in [0-9.]+s', 'finished'
@@ -46,6 +53,7 @@ function Compare-Program([string]$source, [string]$strategy) {
             }
         }
         if ($outputs.llvm -cne $outputs.forge) { throw "stdout differs for $name O$opt. See $dir" }
+        if ($errors.llvm -cne $errors.forge) { throw "stderr differs for $name O$opt. See $dir" }
         Write-Output "$name O$opt $strategy matched (exit $expected)"
     }
 }
