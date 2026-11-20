@@ -637,7 +637,7 @@ fn assemble_text(
     let object = output_filenames.temp_path_ext_for_cgu("asm.o", name);
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
-    let mut cmd = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".to_string()));
+    let mut cmd = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| if cfg!(windows) { "gcc" } else { "cc" }.to_string()));
     // Apple's `cc` is clang, an assembler for every target; elsewhere
     // `cc` is taken to be the target's own.
     if cfg!(target_vendor = "apple") || triple.contains("apple") {
