@@ -94,6 +94,7 @@ pub(crate) fn write(
 ) -> Result<Vec<u8>, ObjectError> {
     let amd64 = triple.arch == Arch::X86_64;
     let arch = if amd64 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let local_names = crate::local_names::local_names(decls, funcs);
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
     let (fcanon, dcanon) = fold_identical(decls, funcs, amd64 && opts.fold_identical);
@@ -121,7 +122,7 @@ pub(crate) fn write(
                 syms.funcs[funcs[rep].0.index()]
             } else {
                 Some(obj.add_symbol(Symbol {
-                    name: d.name.as_bytes().to_vec(),
+                    name: local_names.get(id).copied().unwrap_or(&d.name).as_bytes().to_vec(),
                     value: off,
                     size: cf.code.len() as u64,
                     kind: SymbolKind::Text,
@@ -157,7 +158,7 @@ pub(crate) fn write(
             obj.section_id(StandardSection::Text)
         };
         let sym = obj.add_symbol(Symbol {
-            name: d.name.as_bytes().to_vec(),
+            name: local_names.get(id).copied().unwrap_or(&d.name).as_bytes().to_vec(),
             value: 0,
             size: 0,
             kind: SymbolKind::Text,

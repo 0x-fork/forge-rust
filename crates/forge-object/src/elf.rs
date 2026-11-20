@@ -48,6 +48,7 @@ pub(crate) fn write(
     };
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
     let abs64 = if x86 { elf::R_X86_64_64 } else { elf::R_AARCH64_ABS64 };
+    let local_names = crate::local_names::local_names(decls, funcs);
     let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
 
@@ -69,7 +70,7 @@ pub(crate) fn write(
         }
         let (scope, weak) = scope_of(d.linkage);
         let sym = obj.add_symbol(Symbol {
-            name: d.name.as_bytes().to_vec(),
+            name: local_names.get(id).copied().unwrap_or(&d.name).as_bytes().to_vec(),
             value: 0,
             size: 0,
             kind: SymbolKind::Text,

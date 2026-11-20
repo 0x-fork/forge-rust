@@ -14,6 +14,7 @@ mod coff;
 mod dwarf;
 mod elf;
 mod fold;
+mod local_names;
 mod macho;
 mod symbols;
 

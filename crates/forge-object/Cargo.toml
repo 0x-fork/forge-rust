@@ -10,6 +10,7 @@ forge-ir.workspace = true
 forge-codegen.workspace = true
 object.workspace = true
 rustc-hash.workspace = true
+rustc-demangle = "0.1.28"
 
 [dev-dependencies]
 object = { workspace = true, features = ["read"] }
