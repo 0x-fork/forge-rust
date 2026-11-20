@@ -240,6 +240,15 @@ fn parse_header(line: &str) -> Option<Header<'_>> {
     Some(Header { private, asm, level, deferred, target })
 }
 
+// The rlib's symbol table selects the sidecar generation required by this
+// rustc invocation. Keep it through prefetch, native fallback and cache hits:
+// the target directory can receive another complete sidecar in the meantime.
+static ARCHIVE_IDS: std::sync::OnceLock<rustc_hash::FxHashMap<PathBuf, String>> = std::sync::OnceLock::new();
+
+fn archive_id(path: &Path) -> Option<&str> {
+    ARCHIVE_IDS.get()?.get(path).map(String::as_str)
+}
+
 /// The dependencies this crate links statically whose rlibs carry no
 /// native code: (crate name, module). Empty for a crate that links
 /// nothing (an rlib).
@@ -249,6 +258,7 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
     if !deferred_target(&tcx.sess.target) || !tcx.sess.opts.output_types.should_link() || tcx.crate_types() == [CrateType::Rlib] {
         return out;
     }
+    let mut archive_ids = rustc_hash::FxHashMap::default();
     let formats = tcx.dependency_formats(());
     for ty in tcx.crate_types().iter().filter(|t| **t != CrateType::Rlib) {
         let Some(list) = formats.get(ty) else { continue };
@@ -264,17 +274,17 @@ pub(crate) fn deferred_deps(tcx: TyCtxt<'_>) -> Vec<(String, PathBuf)> {
             }
             let marker = stub_marker(&format!("{}_{:x}", tcx.crate_name(cnum), tcx.stable_crate_id(cnum).as_u64()));
             if let Some(actual) = deferred_symbol(rlib, Some(&marker)) {
-                let id = deferred_identity(&ir);
-                let matches = id.as_deref().is_some_and(|id| {
+                let Some(id) = deferred_identity(&ir).filter(|id| {
                     if id.is_empty() { actual == marker } else { actual == format!("{marker}_{id}") }
-                });
-                if !matches {
+                }) else {
                     missing_native_code(tcx.sess, format!("{} requires a matching deferred module at {}", rlib.display(), ir.display()));
-                }
+                };
+                archive_ids.insert(ir.clone(), id);
                 out.push((tcx.crate_name(cnum).to_string(), ir));
             }
         }
     }
+    let _ = ARCHIVE_IDS.set(archive_ids);
     out.sort();
     out
 }
@@ -532,15 +542,23 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
 /// The key describes exactly the bytes passed to the scanner, including
 /// when another compiler replaces the path while we are reading it.
 fn read_text(path: &Path, keyed: bool) -> Result<(String, Option<String>), String> {
+    read_text_for(path, keyed, archive_id(path))
+}
+
+fn read_text_for(path: &Path, keyed: bool, expected: Option<&str>) -> Result<(String, Option<String>), String> {
     let err = |e| format!("cannot read {}: {e}", path.display());
     let bytes = std::fs::read(path).map_err(err)?;
-    let key = keyed.then(|| {
+    let key = if keyed || expected.is_some() {
         let header = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-        if let Some(id) = std::str::from_utf8(header).ok().and_then(parse_header).and_then(|h| h.deferred).filter(|id| !id.is_empty()) {
-            return format!("deferred-{id}");
+        let id = std::str::from_utf8(header).ok().and_then(parse_header).and_then(|h| h.deferred);
+        if expected.is_some() && id != expected {
+            return Err(format!("{}: deferred module no longer matches its rlib", path.display()));
         }
-        file_key(&bytes)
-    });
+        keyed.then(|| match id {
+            Some(id) if !id.is_empty() => format!("deferred-{id}"),
+            _ => file_key(&bytes),
+        })
+    } else { None };
     let bytes = forge_ir::sidecar::decode(bytes).map_err(err)?;
     let text = String::from_utf8(bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     Ok((text, key))
@@ -1006,7 +1024,10 @@ fn deps_key_of(paths: &[PathBuf]) -> Option<String> {
         // The stub names this identity. A cache miss validates the body
         // in `scan` before compiling it. A hit uses the object for that
         // exact generation, so the IR need not be read again.
-        if let Some(id) = deferred_identity(p).filter(|id| !id.is_empty()) {
+        let id = deferred_identity(p);
+        let expected = archive_id(p);
+        if expected.is_some() && expected != id.as_deref() { return None; }
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
             return Some(format!("deferred-{id}"));
         }
         Some(file_key(&std::fs::read(p).ok()?))
@@ -1297,4 +1318,22 @@ fn header_keys_and_ir_scans_accept_the_same_deferred_identity() {
         assert_eq!(parse_header(&h).unwrap().deferred, Some(""));
         assert!(scan_text(Path::new("module"), format!("{h}\n"), true).is_ok());
     }
+}
+
+#[test]
+fn a_replaced_sidecar_cannot_supply_code_for_an_earlier_archive() {
+    let dir = std::env::temp_dir().join(format!("forge-sidecar-archive-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("module");
+    let publish = |name| {
+        let m = ir::parse::parse_module(&format!("func @{name}() export {{\nblock0:\n  return\n}}\n")).unwrap();
+        write_as(&path, &m, &[], &[], 2, Some("aarch64-apple-darwin")).unwrap()
+    };
+    let original = publish("a");
+    let replacement = publish("b");
+    for keyed in [false, true] {
+        assert!(read_text_for(&path, keyed, Some(&original)).is_err());
+        assert!(read_text_for(&path, keyed, Some(&replacement)).is_ok());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
