@@ -1007,22 +1007,29 @@ and links it as one of the crate's own objects.
 
 A library keeps its native code when:
 
-* it can be linked by code another backend compiles: proc-macros and
-  build scripts are LLVM's and link the libraries cargo shares between
-  the host and the target sides, so only units compiled with `--target`
-  or `-C panic=abort` qualify (the wrapper decides, per unit);
 * the same compilation makes another form of it (`["cdylib", "rlib"]`,
   `["staticlib", "rlib"]`), it is a proc-macro, a test, part of the
   standard library (`-Zbuild-std`), or its object is asked for
   (`--emit=obj`);
 * the build is not `forge`'s automatic mode: plain `cargo` with the
-  plugin, `FORGE_LTO=1`, `FORGE_LTO=0`, debug and incremental builds;
+  plugin, `FORGE_LTO=1`, `FORGE_LTO=0`, debug and incremental builds
+  (the wrapper grants the mode per unit, the plugin never takes it by
+  itself);
 * the target is not Darwin (not measured elsewhere yet);
-* a unit that links is compiled by LLVM (a crate the plugin gave up on,
-  doc tests when `rustdocflags` come from a cargo config): `forge` builds
-  again with whole libraries, and the next builds of that directory start
-  that way;
 * `FORGE_LAZY_LIBS=0` is set.
+
+A unit LLVM links cannot make that code: proc-macros and build scripts
+(they link the libraries cargo shares between the host and the target
+sides), a crate the plugin gave up on, doc tests when `rustdocflags` come
+from a cargo config. Cargo gives each unit its own output directory, so
+the wrapper reads from the command line of such a unit which libraries it
+can reach; if one of them has no native code (a host side that is
+optimized: `build-override`, a package's own `opt-level`), `forge` says
+so, builds again with whole libraries, and the next builds of that
+directory start that way. Host libraries are not optimized by default and
+always have their code. With cargo's older layout (one `deps` directory
+per side) only the units no host code can link qualify: the ones compiled
+with `--target` or `-C panic=abort`.
 
 `tests/run_forge_lazy_libs.sh` checks each of these.
 

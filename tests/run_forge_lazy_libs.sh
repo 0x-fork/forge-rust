@@ -206,11 +206,33 @@ check "... in one attempt" 0 "$(echo "$log" | grep -c 'could not compile')"
 check "... without stubs" "" "$(stubs $D)"
 check "... and it runs" "$WANT" "$($D/app)"
 
-# --- no stub where host code can link the library, or without forge's wrapper
+# (That is remembered for the directory: forget it for what follows.)
+notes=$(ls $FORGE_HOME/store/v1/eager 2>/dev/null | wc -l | tr -d ' ')
+check "the directory is noted as one that keeps whole libraries" 1 "$notes"
+rm -rf $FORGE_HOME/store/v1/eager
+
+# --- without --target: the libraries are shared with the host side, and
+# --- what a proc-macro (LLVM's) links is checked when it is compiled
 rm -rf $W/target
 log=$($FORGE build --release -p app 2>&1); check "forge build --release without --target (unwinding)" 0 $?
-check "... no stub: the libraries are shared with the host side" "" "$(stubs $W/target/release)"
+check "... the target side's plain rlibs are stubs, the proc-macro's dependency is not (compiled without optimization)" "base mid" "$(stubs $W/target/release)"
 check "... runs" "$WANT" "$($W/target/release/app)"
+# The host side optimized too: the proc-macro (LLVM's) would link a stub.
+rm -rf $W/target
+printf '\n[profile.release.build-override]\nopt-level = 3\n' >> $W/Cargo.toml
+log=$($FORGE build --release -p app 2>&1); st=$?
+check "a proc-macro above an optimized library builds" 0 $st
+[ $st = 0 ] || echo "$log" | tail -20
+contains "... forge says why it builds again" 'forge: `mac` is linked by LLVM' "$log"
+check "... no stub is left" "" "$(stubs $W/target/release)"
+check "... runs" "$WANT" "$($W/target/release/app)"
+log=$($FORGE build --release -p app 2>&1); check "the next build too" 0 $?
+case "$log" in *"is linked by LLVM"*) echo "FAIL  ... without building twice"; fails=$((fails + 1)) ;; *) echo "ok    ... without building twice" ;; esac
+check "... no stub" "" "$(stubs $W/target/release)"
+sed -i '' '/build-override/,$d' $W/Cargo.toml
+rm -rf $FORGE_HOME/store/v1/eager
+
+# --- no stub without forge's wrapper, or outside the automatic mode
 rm -rf $W/target
 log=$(FORGE_LTO=auto RUSTFLAGS="-Zcodegen-backend=$FORGE_BACKEND" $CARGO build --release --target $TRIPLE -p app 2>&1); check "plain cargo with the plugin and FORGE_LTO=auto" 0 $?
 check "... no stub" "" "$(stubs $D)"
