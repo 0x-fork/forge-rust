@@ -520,6 +520,21 @@ impl MemFlags {
     pub fn without(self, other: MemFlags) -> MemFlags {
         MemFlags(self.0 & !other.0)
     }
+    /// Guarantees shared by both accesses. A scoped readonly guarantee
+    /// ends at the call boundary. Dropping its scope alone would make
+    /// that part of the access permanently readonly after inlining.
+    pub fn common(self, other: MemFlags) -> MemFlags {
+        let common = MemFlags(self.0 & other.0);
+        if self.contains(Self::SCOPED) != other.contains(Self::SCOPED) {
+            common.without(Self::READONLY)
+        } else {
+            common
+        }
+    }
+    /// Scalar alignment and the scalar boolean range do not cover a wide access.
+    pub fn widened(self) -> MemFlags {
+        self.without(Self::ALIGNED).without(Self::BOOL)
+    }
     pub fn trusted() -> Self {
         MemFlags(MemFlags::NOTRAP.0 | MemFlags::ALIGNED.0)
     }

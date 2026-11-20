@@ -387,6 +387,7 @@ impl<'a> Graph<'a> {
                     if b0 == Base::Unknown || self.lane_of.contains_key(&f.resolve(addr)) {
                         return None;
                     }
+                    let mut common = flags;
                     for (k, &i) in insts.iter().enumerate() {
                         let &InstData::Load { ty: t, flags: fl, addr: a, offset: o } = f.inst(i) else { return None };
                         if t != lt || fl.contains(MemFlags::VOLATILE) {
@@ -396,8 +397,9 @@ impl<'a> Graph<'a> {
                         if bk != b0 || ok != o0 + k as i64 * lt.bytes() as i64 {
                             return None;
                         }
+                        common = common.common(fl);
                     }
-                    let flags = MemFlags(flags.0 & !MemFlags::ALIGNED.0);
+                    let flags = common.widened();
                     let id = self.leaf(lanes.clone(), NK::Load { flags, addr: f.resolve(addr), offset }, ty);
                     for (k, (&i, &v)) in insts.iter().zip(lanes.iter()).enumerate() {
                         self.own(i, v, id, k as u8);
@@ -859,7 +861,10 @@ fn emit(f: &mut Function, blk: Block, lp: Option<&LoopCx>, g: Parts, plan: &Plan
         match *r {
             Root::Store { ref stores, node, at } => {
                 let &InstData::Store { flags, addr, offset, .. } = f.inst(stores[0]) else { unreachable!() };
-                let flags = MemFlags(flags.0 & !MemFlags::ALIGNED.0);
+                let flags = stores[1..].iter().fold(flags, |common, &i| {
+                    let &InstData::Store { flags, .. } = f.inst(i) else { unreachable!() };
+                    common.common(flags)
+                }).widened();
                 let si = f.make_inst(InstData::Store { flags, value: vecs[node as usize], addr, offset }, &[]);
                 put(&mut ins, &mut hoisted, at, false, si);
                 dead.extend(stores.iter().copied());

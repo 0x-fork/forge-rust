@@ -154,6 +154,12 @@ log=$($FORGE build --release 2>&1); check "include_str! file changed back" "$ref
 # path in this target dir, and a workspace member's paths are not remapped.)
 check "... and that came from the store, except the unit that embeds its path" 1 "$(compiled "$log")"
 APP_STAMP=v2 $FORGE build -q --release; check "env!() variable changed" "hello x data1 v2 42 false" "$(./target/release/app)"
+stamp='left\nright'
+APP_STAMP="$stamp" CARGO_TARGET_DIR="$T/env-literal" $FORGE build -q --release
+check "env!() preserves a literal backslash-n" "hello x data1 $stamp 42 false" "$("$T/env-literal/release/app")"
+stamp=$(printf 'left\\\nright')
+APP_STAMP="$stamp" CARGO_TARGET_DIR="$T/env-lines" $FORGE build -q --release
+check "a line break cannot reuse the literal backslash-n artifact" "hello x data1 $stamp 42 false" "$("$T/env-lines/release/app")"
 $FORGE build -q --release; check "env!() variable unset again" "$ref" "$(./target/release/app)"
 GREETING=bye $FORGE build -q --release; check "build script output changed" "bye x data1 none 42 false" "$(./target/release/app)"
 $FORGE build -q --release; check "build script output changed back" "$ref" "$(./target/release/app)"
@@ -359,6 +365,11 @@ if [ "$(uname -s)" = Darwin ]; then
   log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
   check "whole program: the dependency changed back, nothing new" "$((n + 1))" "$(wholes)"
   check "whole program: ... and the old code again" 41 "$(./target/release/wpapp)"
+  if "$HOME/.cargo/bin/rustup" target list --installed --toolchain nightly | grep -qx x86_64-apple-darwin; then
+    log=$($FORGE build --release --target x86_64-apple-darwin 2>&1)
+    check "Intel macOS uses Forge for the target library" yes "$(find target/x86_64-apple-darwin -name 'libwpdep-*.forge-lto' | grep -q . && echo yes)"
+    check "Intel macOS links the whole program" "$((n + 2))" "$(wholes)"
+  fi
   # A dependency whose `crate-type` asks for more than the rlib (a
   # staticlib, a cdylib of the same compilation) carries its Forge IR too:
   # the executable is still a whole program.

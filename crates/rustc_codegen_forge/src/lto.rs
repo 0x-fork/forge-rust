@@ -535,7 +535,6 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
     let text = &scan.text;
     // The names this module's functions keep for other objects.
     let internal: rustc_hash::FxHashSet<&str> = scan.private.iter().map(|n| n.as_str()).collect();
-    let asm: rustc_hash::FxHashSet<&str> = scan.asm_syms.iter().map(|n| n.as_str()).collect();
     let mut table: rustc_hash::FxHashMap<&str, u32> = Default::default();
     let syms = &mut scan.syms;
     let mut cur: Option<FuncItem> = None;
@@ -563,7 +562,7 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
             if defined {
                 s.root = match link {
                     ir::Linkage::Local => false,
-                    ir::Linkage::Hidden | ir::Linkage::Export => !internal.contains(name) || asm.contains(name),
+                    ir::Linkage::Hidden | ir::Linkage::Export => !internal.contains(name),
                     _ => true,
                 };
                 let brace = line.strip_suffix(" {").ok_or_else(bad)?.len() + pos;
@@ -603,6 +602,12 @@ fn scan(path: &Path, eager: bool) -> Result<Scan, String> {
     }
     if cur.is_some() {
         return Err(bad());
+    }
+    // Assembly is linked as a separate object. A sym operand can name a
+    // function defined in another sidecar without any IR declaration here.
+    for name in &scan.asm_syms {
+        let id = intern(&mut table, syms, name);
+        syms[id as usize].root = true;
     }
     Ok(scan)
 }

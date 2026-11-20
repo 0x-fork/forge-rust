@@ -157,7 +157,7 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r")
 }
 
-fn unesc(s: &str) -> String {
+pub(crate) fn unesc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -178,6 +178,17 @@ fn unesc(s: &str) -> String {
 
 fn valid_blob_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn verified_bytes(path: &Path, sha: &str) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
+    }
+    let bytes = fs::read(path)?;
+    if sha256::hex_of(&bytes) != sha {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,7 +228,12 @@ impl Manifest {
         }
         for (name, value) in &self.env {
             match value {
-                Some(v) => s += &format!("env\t{}\t{}\n", esc(name), esc(v)),
+                Some(v) => {
+                    // Older writers could mistake a literal backslash-n or
+                    // backslash-r for a line break when reading rustc dep-info.
+                    let kind = if v.contains(['\r', '\n']) { "env-multiline" } else { "env" };
+                    s += &format!("{kind}\t{}\t{}\n", esc(name), esc(v));
+                }
                 None => s += &format!("unset\t{}\n", esc(name)),
             }
         }
@@ -249,7 +265,14 @@ impl Manifest {
                     let sha = fields.next()?;
                     m.inputs.push((unesc(fields.next()?), sha.to_string()));
                 }
-                "env" => m.env.push((unesc(fields.next()?), Some(unesc(fields.next()?)))),
+                kind @ ("env" | "env-multiline") => {
+                    let name = unesc(fields.next()?);
+                    let value = unesc(fields.next()?);
+                    if kind == "env" && value.contains(['\r', '\n']) {
+                        return None;
+                    }
+                    m.env.push((name, Some(value)));
+                }
                 "unset" => m.env.push((unesc(fields.next()?), None)),
                 "out" => {
                     let sha = fields.next()?.to_string();
@@ -328,37 +351,46 @@ impl Store {
     /// Adds `file`, whose content hash is `sha`, to the store.
     pub fn ingest_file(&self, file: &Path, sha: &str) -> io::Result<Method> {
         let blob = self.blob_path(sha);
-        if blob.exists() {
-            return Ok(self.share_existing(file, &blob, sha));
+        if blob.exists() && let Ok(method) = self.share_existing(file, &blob, sha) {
+            return Ok(method);
         }
         fs::create_dir_all(blob.parent().unwrap())?;
         let tmp = self.tmp_path();
         let method = clone_or_copy(file, &tmp)?;
         // Two worktrees can produce the same bytes at once. Keep the first
         // blob so their outputs can share one set of blocks.
-        match fs::hard_link(&tmp, &blob) {
-            Ok(()) => {
-                let _ = fs::remove_file(&tmp);
-                Ok(method)
+        let result = (|| {
+            if let Err(e) = fs::hard_link(&tmp, &blob) {
+                if e.kind() == io::ErrorKind::AlreadyExists && let Ok(existing) = self.share_existing(file, &blob, sha) {
+                    return Ok(existing);
+                }
+                // Filesystems without hard links, or an existing damaged blob.
+                verified_bytes(&tmp, sha)?;
+                fs::rename(&tmp, &blob)?;
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let _ = fs::remove_file(&tmp);
-                Ok(self.share_existing(file, &blob, sha))
-            }
-            Err(_) => fs::rename(&tmp, &blob).map(|()| method),
-        }
+            Ok(method)
+        })();
+        let _ = fs::remove_file(&tmp);
+        result
     }
 
-    fn share_existing(&self, file: &Path, blob: &Path, sha: &str) -> Method {
-        // Keep it out of reach of a concurrent `gc` sweep.
-        let _ = fs::File::open(blob).and_then(|f| f.set_modified(SystemTime::now()));
+    fn share_existing(&self, file: &Path, blob: &Path, sha: &str) -> io::Result<Method> {
         #[cfg(target_os = "macos")]
-        if self.reclone_output(file, blob, sha).is_ok() {
-            return Method::Clone;
-        }
+        let shared = self.reclone_output(file, blob, sha).is_ok();
         #[cfg(not(target_os = "macos"))]
-        let _ = (file, sha);
-        Method::Copy
+        let shared = {
+            let _ = file;
+            false
+        };
+        let method = if shared {
+            Method::Clone
+        } else {
+            verified_bytes(blob, sha)?;
+            Method::Copy
+        };
+        // Keep a verified entry out of reach of a concurrent `gc` sweep.
+        let _ = fs::File::open(blob).and_then(|f| f.set_modified(SystemTime::now()));
+        Ok(method)
     }
 
     #[cfg(target_os = "macos")]
@@ -382,9 +414,7 @@ impl Store {
         let result = (|| {
             // A damaged store entry must never replace a successful compiler
             // output. Verify the temporary clone before publishing it.
-            if sha256::hex_of(&fs::read(&tmp)?) != sha {
-                return Err(io::Error::other("stored blob does not match its hash"));
-            }
+            verified_bytes(&tmp, sha)?;
             let clone = fs::File::options().write(true).open(&tmp)?;
             let cloned = clone.metadata()?;
             if cloned.uid() != md.uid() || cloned.gid() != md.gid()
@@ -411,7 +441,7 @@ impl Store {
     pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
         let sha = sha256::hex_of(data);
         let blob = self.blob_path(&sha);
-        if !blob.exists() {
+        if self.read_blob(&sha).is_err() {
             fs::create_dir_all(blob.parent().unwrap())?;
             let tmp = self.tmp_path();
             fs::write(&tmp, data)?;
@@ -421,16 +451,16 @@ impl Store {
     }
 
     pub fn read_blob(&self, sha: &str) -> io::Result<Vec<u8>> {
-        if sha.len() != 64 {
+        if !valid_blob_id(sha) {
             return Err(io::Error::other("bad blob name"));
         }
-        fs::read(self.blob_path(sha))
+        verified_bytes(&self.blob_path(sha), sha)
     }
 
     /// Puts blob `sha` at `dest`, replacing what is there. The file appears
     /// atomically and with a fresh mtime, as if rustc had just written it.
     pub fn materialize(&self, sha: &str, dest: &Path, exec: bool) -> io::Result<Method> {
-        if sha.len() != 64 {
+        if !valid_blob_id(sha) {
             return Err(io::Error::other("bad blob name"));
         }
         let blob = self.blob_path(sha);
@@ -443,6 +473,9 @@ impl Store {
         let _ = fs::remove_file(&tmp);
         let method = clone_or_copy(&blob, &tmp)?;
         let done = (|| {
+            // Verify the actual bytes about to be published, including
+            // a same-length file left by an interrupted or damaged cache.
+            verified_bytes(&tmp, sha)?;
             #[cfg(windows)]
             let _ = exec;
             #[cfg(unix)]
@@ -768,6 +801,11 @@ mod tests {
         let store = Store::open(&dir.join("store")).unwrap();
         let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "libx.rlib", b"hello");
         assert_eq!(Manifest::parse(&m.to_text()), Some(m.clone()));
+        let mut multiline = m.clone();
+        multiline.env.push(("STAMP".into(), Some("part\\\nend".into())));
+        let current = multiline.to_text();
+        assert_eq!(Manifest::parse(&current), Some(multiline));
+        assert!(Manifest::parse(&current.replace("env-multiline\t", "env\t")).is_none());
         assert_eq!(store.manifests(&"a".repeat(64)).collect::<Vec<_>>(), vec![(store.unit_dir(&"a".repeat(64)).join("b".repeat(64)), m.clone())]);
         // A truncated manifest (interrupted write) is not a manifest.
         let text = m.to_text();
@@ -806,6 +844,28 @@ mod tests {
         assert!(store.materialize(&"0".repeat(64), &dir.join("nope"), false).is_err());
         assert!(!dir.join("nope").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_blob_is_not_published_and_can_be_rebuilt() {
+        let dir = test_dir("damaged-blob");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let bytes = b"correct output";
+        let sha = store.ingest_bytes(bytes).unwrap();
+        let dest = dir.join("artifact");
+        fs::write(&dest, bytes).unwrap();
+        for damage in [&b"wrong contents"[..], b"short"] {
+            fs::write(store.blob_path(&sha), damage).unwrap();
+            assert!(store.read_blob(&sha).is_err());
+            assert!(store.materialize(&sha, &dest, false).is_err());
+            assert_eq!(fs::read(&dest).unwrap(), bytes);
+            store.ingest_file(&dest, &sha).unwrap();
+            assert_eq!(store.read_blob(&sha).unwrap(), bytes);
+        }
+        fs::write(store.blob_path(&sha), b"wrong contents").unwrap();
+        assert_eq!(store.ingest_bytes(bytes).unwrap(), sha);
+        assert_eq!(store.read_blob(&sha).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -857,7 +917,7 @@ mod tests {
             // Even same-sized corruption cannot overwrite a fresh output.
             fs::write(store.blob_path(&sha), vec![b'b'; bytes.len()]).unwrap();
             fs::write(&second, &bytes).unwrap();
-            assert_eq!(store.ingest_file(&second, &sha).unwrap(), Method::Copy);
+            store.ingest_file(&second, &sha).unwrap();
             assert_eq!(fs::read(&second).unwrap(), bytes);
         }
         let _ = fs::remove_dir_all(&dir);

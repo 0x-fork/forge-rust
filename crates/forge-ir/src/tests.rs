@@ -118,6 +118,15 @@ fn parse_errors_keep_source_lines_and_literals_across_chunks() {
 }
 
 #[test]
+fn quoted_data_reports_missing_end_and_counts_lines() {
+    let src = "data @s local rodata align 1 = \"first\nsecond";
+    let err = parse_module(src).unwrap_err();
+    assert_eq!((err.line, err.msg.as_str()), (2, "unterminated string"));
+    let err = parse_module(&format!("{src}\"\nunknown")).unwrap_err();
+    assert_eq!(err.line, 3);
+}
+
+#[test]
 fn parse_forward_reference_types() {
     // v9 is used (in block1) before it is defined (in block2): the inferred
     // result types must still come from the real operand types.

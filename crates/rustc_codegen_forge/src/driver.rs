@@ -562,7 +562,9 @@ fn whole_program(module: &mut ForgeModule, name: &str) -> Result<(), String> {
             // What the executable's own code names is what it can reach
             // of the dependencies.
             let decls = &module.module.decls;
-            let mut own = decls.funcs.iter().map(|d| d.name.as_str()).chain(decls.datas.iter().map(|d| d.name.as_str()));
+            let mut own = decls.funcs.iter().map(|d| d.name.as_str())
+                .chain(decls.datas.iter().map(|d| d.name.as_str()))
+                .chain(module.asm_syms.iter().map(String::as_str));
             let loaded = match crate::lto::take_or_read(&paths, &mut own) {
                 Ok(loaded) => loaded,
                 Err(e) if crate::lto::auto() => {

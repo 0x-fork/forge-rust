@@ -114,7 +114,7 @@ fn swap_loads(f: &mut Function) -> bool {
             };
             // Each pointer is read by one of the two loads whatever `c` is:
             // keep only the guarantees both loads had.
-            let flags = MemFlags(flags.0 & fl2.0);
+            let flags = flags.common(fl2);
             let (li_p, vp) = make1(f, InstData::Load { ty, flags, addr: p.0, offset: op }, ty);
             let (li_q, vq) = make1(f, InstData::Load { ty, flags, addr: q.0, offset: oq }, ty);
             let (s1, v1) = make1(f, InstData::Select { cond, args: [vq, vp] }, ty);
