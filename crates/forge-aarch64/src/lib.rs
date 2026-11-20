@@ -91,7 +91,7 @@ impl TargetIsa for Aarch64Isa {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
             let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, x18: self.x18, cur_block: 0 };
             l.run()?;
-            emit::finish(&mut s.lower, &mut s.emit, &self.env, func)
+            emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls)
         })();
         ctx.put_isa_scratch(s);
         r.map_err(|e| match e {

@@ -98,6 +98,9 @@ pub struct EmitCtx {
     live_blocks: Vec<usize>,
     pool: Vec<u128>,
     pool_fix: Vec<(u32, u32)>,
+    /// Calls, TLS sequences and explicit traps, in emission order. Branch
+    /// relaxation remaps these offsets along with the protected calls.
+    unwind_barriers: Vec<u32>,
     /// Branch relaxation scratch: `(start, end, target, fixup)` of every
     /// rel32 branch, which of them become short, the ends of those and
     /// the bytes removed up to each.
@@ -137,6 +140,7 @@ struct Emitter<'a> {
     relocs: &'a mut Vec<Reloc>,
     pool: &'a mut Vec<u128>,
     pool_fix: &'a mut Vec<(u32, u32)>,
+    unwind_barriers: &'a mut Vec<u32>,
     frame: &'a Frame,
     slot_off: &'a [u32],
     /// Offsets of the labels bound so far (NONE otherwise).
@@ -271,6 +275,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
             sites.push(forge_codegen::CallSite { start, len, pad, catch });
         }
+        forge_codegen::coalesce_call_sites(&mut sites, ec.code.len() as u32, |start, end| {
+            let i = ec.unwind_barriers.partition_point(|&at| at < start);
+            ec.unwind_barriers.get(i).is_none_or(|&at| at >= end)
+        });
         lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
     }
     Ok(CompiledFunction {
@@ -352,6 +360,7 @@ fn emit_once(
     ec.relocs.clear();
     ec.pool.clear();
     ec.pool_fix.clear();
+    ec.unwind_barriers.clear();
     ec.lines.clear();
     ec.label_off.clear();
     ec.label_off.resize(lc.num_mblock_ids as usize, NONE);
@@ -367,6 +376,7 @@ fn emit_once(
         relocs: &mut ec.relocs,
         pool: &mut ec.pool,
         pool_fix: &mut ec.pool_fix,
+        unwind_barriers: &mut ec.unwind_barriers,
         frame,
         slot_off,
         bound: vec![NONE; lc.num_mblock_ids as usize],
@@ -475,6 +485,9 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     }
     for f in ec.pool_fix.iter_mut() {
         map(&mut f.0);
+    }
+    for at in &mut ec.unwind_barriers {
+        map(at);
     }
     for c in call_sites.iter_mut() {
         map(&mut c.0);
@@ -1404,7 +1417,10 @@ impl Emitter<'_> {
         self.pool_fix.push((at as u32, idx));
     }
 
-    fn finish_call(&mut self, start: u32) {
+    fn finish_call(&mut self, start: u32, nounwind: bool) {
+        if !nounwind {
+            self.unwind_barriers.push(start);
+        }
         self.last_call = (start, self.pos() - start);
         if self.frame.win64 {
             // Windows classifies a frame by its return PC. If that address is
@@ -1503,6 +1519,7 @@ impl Emitter<'_> {
         let size = fr.locals;
         if size >= 4096 {
             self.mov_ri(hw(RAX), u64::from(size));
+            self.unwind_barriers.push(self.pos());
             self.b(0xe8);
             let at = self.code.len();
             enc::imm32(self.code, 0);
@@ -2377,6 +2394,7 @@ impl Emitter<'_> {
                 }
             }
             MInst::TlsAddr { target, .. } => {
+                self.unwind_barriers.push(self.pos());
                 if self.frame.win64 {
                     // eax = module TLS slot, rcx = TEB.ThreadLocalStoragePointer.
                     let at = self.code.len() + 2;
@@ -2423,10 +2441,11 @@ impl Emitter<'_> {
                 let at = self.code.len();
                 enc::imm32(self.code, 0);
                 self.reloc(at, RelocKind::X86CallPc32, target, 0);
-                self.finish_call(start);
+                self.finish_call(start, self.infos[info as usize].nounwind);
             }
             // rbx is callee-saved and `cpuid` writes it: r8 keeps it.
             MInst::RawCall { kind: 0, .. } => {
+                self.unwind_barriers.push(self.pos());
                 let (leaf, subleaf) = if self.frame.win64 { (RCX, RDX) } else { (RDI, RSI) };
                 self.mov_rr(Sz::L, hw(RAX), hw(leaf));
                 self.mov_rr(Sz::L, hw(RCX), hw(subleaf));
@@ -2443,6 +2462,7 @@ impl Emitter<'_> {
                 ]);
             }
             MInst::RawCall { .. } => {
+                self.unwind_barriers.push(self.pos());
                 if !self.frame.win64 { self.mov_rr(Sz::L, hw(RCX), hw(RDI)); }
                 self.code.extend_from_slice(&[
                 0x0F, 0x01, 0xD0, // xgetbv
@@ -2463,7 +2483,7 @@ impl Emitter<'_> {
                 let start = self.pos();
                 self.line_row(info);
                 enc::rr(self.code, 0, false, 0xFF, 2, r, 0);
-                self.finish_call(start);
+                self.finish_call(start, false);
             }
             MInst::Ret { .. } => {
                 // One copy of a long epilogue: the returns after the first
@@ -2547,6 +2567,7 @@ impl Emitter<'_> {
                 // Nothing after a call that does not return (as LLVM does
                 // for Rust): one instruction per panic site.
                 if !(after_noreturn && self.last_call.0 != NONE && self.last_call.0 + self.last_call.1 == self.pos()) {
+                    self.unwind_barriers.push(self.pos());
                     self.b(0x0F);
                     self.b(0x0B);
                 } else {
@@ -2806,6 +2827,7 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         relocs: &mut relocs,
         pool: &mut pool,
         pool_fix: &mut pool_fix,
+        unwind_barriers: &mut Vec::new(),
         frame: &frame,
         slot_off: &[],
         bound: vec![NONE; 4],

@@ -261,7 +261,7 @@ fn align_up(v: u32, a: u32) -> u32 {
 }
 
 /// Runs register allocation on the lowered function and emits machine code.
-pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -> R<CompiledFunction> {
+pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, decls: &forge_ir::ModuleDecls) -> R<CompiledFunction> {
     if dump_enabled() {
         eprintln!("== machine code of {} (before register allocation)", f.name);
         for mb in &lc.mblocks {
@@ -472,7 +472,16 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function) -
                     }
                     sites.push(forge_codegen::CallSite { start, len: 4, pad, catch });
                 }
-                coalesce_call_sites(&mut sites, &ec.code);
+                // A BL to a nounwind definition cannot start a language
+                // unwind. Other direct and indirect calls remain barriers.
+                let mut nounwind: Vec<_> = ec.relocs.iter().filter_map(|r| match r.target {
+                    RelocTarget::Func(id) if r.kind == RelocKind::Arm64Call26 && decls.func(id).nounwind => Some(r.offset),
+                    _ => None,
+                }).collect();
+                nounwind.sort_unstable();
+                forge_codegen::coalesce_call_sites(&mut sites, ec.code.len() as u32, |start, end| {
+                    non_call_gap(&ec.code[start as usize..end as usize], start, &nounwind)
+                });
                 lsda = forge_codegen::build_lsda(&mut sites, ec.code.len() as u32);
             }
             let mut lines = std::mem::take(&mut ec.lines);
@@ -522,10 +531,11 @@ fn position_independent(w: u32) -> bool {
 /// A64 data processing, loads/stores, and branches that do not set LR
 /// cannot be the call site of a synchronous exception. Keep calls,
 /// system instructions, traps and unknown encodings as range boundaries.
-fn non_call_gap(code: &[u8]) -> bool {
-    code.chunks_exact(4).all(|bytes| {
+fn non_call_gap(code: &[u8], start: u32, nounwind: &[u32]) -> bool {
+    code.chunks_exact(4).enumerate().all(|(i, bytes)| {
         let w = u32::from_le_bytes(bytes.try_into().unwrap());
         matches!((w >> 25) & 15, 4..=9 | 12..=15)
+            || w & 0xfc00_0000 == 0x9400_0000 && nounwind.binary_search(&(start + 4 * i as u32)).is_ok()
             || w & 0xfc00_0000 == 0x1400_0000 // B
             || w & 0xff00_0010 == 0x5400_0000 // B.cond
             || w & 0x7e00_0000 == 0x3400_0000 // CBZ / CBNZ
@@ -533,36 +543,6 @@ fn non_call_gap(code: &[u8]) -> bool {
             || w & 0xffff_fc1f == 0xd61f_0000 // BR
             || w & 0xffff_fc1f == 0xd65f_0000 // RET
     })
-}
-
-/// Include a gap that cannot unwind in a neighbouring call site's range.
-fn coalesce_call_sites(sites: &mut Vec<forge_codegen::CallSite>, code: &[u8]) {
-    sites.sort_unstable_by_key(|s| s.start);
-    let mut kept = 0;
-    let mut end = 0;
-    for i in 0..sites.len() {
-        let mut site = sites[i];
-        let next_end = site.start + site.len;
-        let gap = &code[end as usize..site.start as usize];
-        if non_call_gap(gap) {
-            if kept > 0 && (sites[kept - 1].pad, sites[kept - 1].catch) == (site.pad, site.catch) {
-                sites[kept - 1].len = next_end - sites[kept - 1].start;
-                end = next_end;
-                continue;
-            }
-            site.start = end;
-            site.len = next_end - end;
-        }
-        sites[kept] = site;
-        kept += 1;
-        end = next_end;
-    }
-    sites.truncate(kept);
-    if let Some(last) = sites.last_mut()
-        && non_call_gap(&code[end as usize..])
-    {
-        last.len = code.len() as u32 - last.start;
-    }
 }
 
 /// Nothing falls into the instruction at `at`: an unconditional branch, a
@@ -3908,8 +3888,21 @@ impl Emitter<'_> {
 
 #[cfg(test)]
 mod lsda_tests {
-    use super::coalesce_call_sites;
+    fn coalesce_call_sites(sites: &mut Vec<CallSite>, code: &[u8]) {
+        forge_codegen::coalesce_call_sites(sites, code.len() as u32, |start, end| {
+            super::non_call_gap(&code[start as usize..end as usize], start, &[])
+        });
+    }
     use forge_codegen::CallSite;
+
+    #[test]
+    fn only_a_known_nounwind_direct_call_can_join_a_gap() {
+        let bl = 0x9400_0000u32.to_le_bytes();
+        let blr = 0xd63f_0200u32.to_le_bytes();
+        assert!(super::non_call_gap(&bl, 12, &[12]));
+        assert!(!super::non_call_gap(&bl, 12, &[4]));
+        assert!(!super::non_call_gap(&blr, 12, &[12]));
+    }
 
     #[test]
     fn non_linking_branches_and_returns_need_no_exception_rows() {

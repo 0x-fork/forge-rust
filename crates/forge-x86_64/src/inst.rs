@@ -419,6 +419,8 @@ pub struct CallInfo {
     pub clobbers: PRegSet,
     /// `mov eax, n` before a variadic call (number of vector registers).
     pub vararg_xmm: Option<u8>,
+    /// A direct target whose IR declaration rules out unwinding.
+    pub nounwind: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
