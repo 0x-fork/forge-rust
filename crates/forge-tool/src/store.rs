@@ -499,7 +499,7 @@ impl Store {
 
     fn lto_objects(&self) -> impl Iterator<Item = (PathBuf, u64, SystemTime)> {
         shard_paths(&self.lto_dir())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "o"))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early"))
             .filter_map(cache_file)
     }
 

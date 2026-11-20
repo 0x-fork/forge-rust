@@ -14,7 +14,7 @@ use crate::entity::*;
 use crate::types::Type;
 
 /// A slice of the function's value pool.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct ValueList {
     pub start: u32,
     pub len: u32,
@@ -33,14 +33,14 @@ impl ValueList {
 }
 
 /// A branch target with its block arguments.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct BlockCall {
     pub block: Block,
     pub args: ValueList,
 }
 
 /// Result type is given explicitly in [`InstData::Unary::ty`].
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum UnaryOp {
     Ineg,
     Bnot,
@@ -128,7 +128,7 @@ impl UnaryOp {
 /// type. Shift/rotate amounts are taken modulo the bit width. Division and
 /// remainder are UB for a zero divisor and for signed `MIN / -1` (rustc
 /// always guards both with explicit checks).
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum BinaryOp {
     Iadd,
     Isub,
@@ -260,7 +260,7 @@ impl BinaryOp {
 }
 
 /// Arithmetic with overflow detection. Results: `(value, overflowed: i8)`.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum OverflowOp {
     Uadd,
     Sadd,
@@ -285,7 +285,7 @@ impl OverflowOp {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum IntCC {
     Eq,
     Ne,
@@ -355,7 +355,7 @@ impl IntCC {
 
 /// Float comparisons. `Ne` is *unordered or not equal* (Rust `!=`); all
 /// others are ordered (false if either operand is NaN).
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum FloatCC {
     Eq,
     Ne,
@@ -401,7 +401,7 @@ impl FloatCC {
 /// * `VReduce`: `iadd` (wrapping) `smin smax umin umax` on integer shapes;
 ///   `fadd` (strictly in lane order: `((l0 + l1) + l2) + l3`), `fmin fmax` on
 ///   float shapes.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum VecShape {
     I8x16,
     I16x8,
@@ -486,7 +486,7 @@ impl std::fmt::Display for VecShape {
 }
 
 /// Memory access flags.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct MemFlags(pub u8);
 
 impl MemFlags {
@@ -533,7 +533,7 @@ impl MemFlags {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum AtomicOrdering {
     Relaxed,
     Acquire,
@@ -561,7 +561,7 @@ impl AtomicOrdering {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum AtomicRmwOp {
     Xchg,
     Add,
@@ -599,7 +599,7 @@ impl AtomicRmwOp {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum MemOpKind {
     /// `memcpy(dst, src, len)`, non-overlapping.
     Copy,
@@ -620,7 +620,7 @@ impl MemOpKind {
 }
 
 /// A trap reason. Code 0 is `unreachable`/abort.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TrapCode(pub u16);
 
 /// Trap codes from this value up are the immediate of the trap instruction
@@ -628,7 +628,7 @@ pub struct TrapCode(pub u16);
 /// `__fastfail` (`brk 0xF003`). Smaller codes only tell traps apart.
 pub const TRAP_BRK_IMM: u16 = 0x100;
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct SwitchData {
     /// `(case value, target)`. Case values are compared against the
     /// selector's bit pattern zero-extended to u64. Must be unique. The
@@ -639,7 +639,7 @@ pub struct SwitchData {
 
 /// One instruction. The opcode-specific operands are inline; results live in
 /// [`crate::Function::results`].
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum InstData {
     /// Integer constant; the immediate is sign- or zero-agnostic bits,
     /// truncated to `ty`. I128 constants hold the low 64 bits sign-extended.

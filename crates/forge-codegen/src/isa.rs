@@ -11,7 +11,7 @@ use crate::triple::Triple;
 /// Runtime-library functions the backend may call on its own (memcpy for
 /// large copies, i128 division, ...). Names are C-level symbol names; the
 /// object writer adds the platform prefix (`_` on Mach-O).
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum LibCall {
     Memcpy,
     Memmove,
@@ -69,7 +69,7 @@ impl LibCall {
 }
 
 /// What a relocation points at.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum RelocTarget {
     Func(FuncId),
     Data(DataId),
@@ -79,7 +79,7 @@ pub enum RelocTarget {
 /// Relocation kinds. Names follow the instruction field being patched, not a
 /// particular object format; the object writer maps them to e.g.
 /// `ARM64_RELOC_*` (Mach-O) or `R_AARCH64_*` (ELF).
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum RelocKind {
     /// AArch64 `bl`/`b` imm26.
     Arm64Call26,
@@ -131,7 +131,7 @@ pub enum RelocKind {
     X86SecRel32,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Reloc {
     /// Byte offset in the function's code.
     pub offset: u32,
@@ -141,7 +141,7 @@ pub struct Reloc {
 }
 
 /// Unwind information for one function.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum UnwindInfo {
     #[default]
     None,
@@ -155,8 +155,9 @@ pub enum UnwindInfo {
 }
 
 /// The output of compiling one function.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct CompiledFunction {
+    #[serde(with = "serde_bytes")]
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
     /// Required alignment of the code in bytes.
@@ -167,6 +168,7 @@ pub struct CompiledFunction {
     /// Language-specific data area for the personality routine (the
     /// call-site table of the function's unwind edges, see [`build_lsda`]);
     /// empty when the function has no landing pads.
+    #[serde(with = "serde_bytes")]
     pub lsda: Vec<u8>,
     /// Line-table rows: `(code offset, packed source location)` by
     /// increasing offset; empty without debug info.

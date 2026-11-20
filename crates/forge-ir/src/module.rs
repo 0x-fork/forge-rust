@@ -5,7 +5,7 @@ use crate::function::Function;
 use crate::types::*;
 
 /// Symbol linkage and visibility.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Linkage {
     /// Defined elsewhere.
     Import,
@@ -57,7 +57,7 @@ impl Linkage {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub enum InlineHint {
     #[default]
     None,
@@ -66,7 +66,7 @@ pub enum InlineHint {
     Never,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, Clone, Debug)]
 pub struct FuncDecl {
     pub name: String,
     pub sig: Signature,
@@ -82,7 +82,7 @@ pub struct FuncDecl {
     pub drop_glue: bool,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum DataKind {
     /// Read-only constant data.
     ReadOnly,
@@ -127,20 +127,21 @@ impl DataKind {
 }
 
 /// An absolute pointer-sized relocation inside a data object.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct DataReloc {
     pub offset: u32,
     pub target: Symbol,
     pub addend: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, Clone, Debug)]
 pub struct DataDecl {
     pub name: String,
     pub linkage: Linkage,
     pub kind: DataKind,
     pub align: u32,
     /// Initial contents (pointer slots covered by `relocs` should be zero).
+    #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
 }
