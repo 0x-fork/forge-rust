@@ -240,12 +240,25 @@ fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
     use rustc_ast::expand::allocator::global_fn_name;
     use rustc_span::sym;
     use rustc_symbol_mangling::mangle_internal_symbol;
-    if !system_malloc_fast_path(tcx) || allocator_redirects(tcx).is_empty() {
+    // On glibc targets preserve std's size >= alignment test, including
+    // when a different malloc is interposed. An alignment of one always
+    // passes because the allocation contract requires nonzero size.
+    let malloc_align = if system_malloc_fast_path(tcx) {
+        16
+    } else if matches!(tcx.sess.target.llvm_target.as_ref(), "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu")
+        && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
+        && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == sym::std)
+    {
+        1
+    } else {
+        return None;
+    };
+    if allocator_redirects(tcx).is_empty() {
         return None;
     }
     Some(crate::backend::SystemAlloc {
         names: [sym::alloc, sym::dealloc, sym::realloc].map(|m| mangle_internal_symbol(tcx, &global_fn_name(m))),
-        malloc_align: 16,
+        malloc_align,
     })
 }
 

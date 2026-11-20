@@ -774,6 +774,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx) -> R<()> {
 fn slot_of(mi: &MInst) -> Option<u32> {
     match *mi {
         MInst::AluMem { mem, .. }
+        | MInst::TestMemImm { mem, .. }
         | MInst::CmpMemImm { mem, .. }
         | MInst::CmpMem { mem, .. }
         | MInst::Lea { mem, .. }
@@ -781,6 +782,7 @@ fn slot_of(mi: &MInst) -> Option<u32> {
         | MInst::Store { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::Prefetch { mem, .. }
+        | MInst::Avx2Mem { mem, .. }
         | MInst::VAluMem { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::LockXadd { mem, .. }
@@ -1132,11 +1134,11 @@ fn emit_body(
                 .iter()
                 .find(|m| m.reads_flags() || !m.keeps_flags())
                 .is_some_and(|m| m.reads_flags());
-            if matches!(mi, MInst::Avx2Binary { .. } | MInst::Avx2Mask { .. }) {
+            if matches!(mi, MInst::Avx2Binary { .. } | MInst::Avx2Mem { .. } | MInst::Avx2Mask { .. }) {
                 // An edit can spill or move either half. At a block boundary
                 // another predecessor can also supply different upper bits.
                 let more = i + 1 < mb.end
-                    && matches!(lc.insts[i as usize + 1], MInst::Avx2Binary { .. } | MInst::Avx2Mask { .. })
+                    && matches!(lc.insts[i as usize + 1], MInst::Avx2Binary { .. } | MInst::Avx2Mem { .. } | MInst::Avx2Mask { .. })
                     && edits.get(ek).is_none_or(|e| e.gap != i + 1);
                 em.num_insts += 1;
                 packed = em.avx2(mi, packed, more);
@@ -1995,6 +1997,16 @@ impl Emitter<'_> {
                 let m = self.amode(mem);
                 self.grp1_rm(7, sz, h(rn), m);
             }
+            MInst::TestMemImm { sz, mem, imm } => {
+                let m = self.amode(mem);
+                let opcode = if sz == Sz::B { 0xf6 } else { 0xf7 };
+                enc::rm(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opcode, 0, m, false);
+                match sz {
+                    Sz::B => enc::imm8(self.code, imm),
+                    Sz::W => enc::imm16(self.code, imm),
+                    _ => enc::imm32(self.code, imm),
+                }
+            }
             MInst::Test { sz, rn, rm } => self.test_rr(sz, h(rn), h(rm)),
             MInst::TestImm { sz, rn, imm } => {
                 let r = h(rn);
@@ -2581,7 +2593,7 @@ impl Emitter<'_> {
                 }
                 self.dead_end = self.pos();
             }
-            MInst::Avx2Binary { .. } | MInst::Avx2Mask { .. } => { self.avx2(*mi, None, false); }
+            MInst::Avx2Binary { .. } | MInst::Avx2Mem { .. } | MInst::Avx2Mask { .. } => { self.avx2(*mi, None, false); }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
         }
         Ok(())
@@ -2611,6 +2623,17 @@ impl Emitter<'_> {
                     (scratch, dest)
                 };
                 enc::vex256_rr(self.code, opcode, 1, dest, left, right);
+                if let Some(h) = hi {
+                    enc::vex256_rr(self.code, 0x339, 1, dest, 0, hwreg(h));
+                    self.b(1);
+                }
+                hi.filter(|&h| h != lo).map(|h| (lo, h))
+            }
+            MInst::Avx2Mem { opcode, lo, hi, left: [a, b], mem } => {
+                let dest = hwreg(lo);
+                let left = if packed == Some((a, b)) { hwreg(a) } else { pack(dest, a, b); dest };
+                let mem = self.amode(mem);
+                enc::vex256_rm(self.code, opcode, dest, left, mem);
                 if let Some(h) = hi {
                     enc::vex256_rr(self.code, 0x339, 1, dest, 0, hwreg(h));
                     self.b(1);

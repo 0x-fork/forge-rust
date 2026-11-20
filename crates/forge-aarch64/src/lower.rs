@@ -2176,7 +2176,7 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
                 continue;
             }
             match insts[i] {
-                MInst::Load { op: op @ (LoadOp::X64 | LoadOp::U32 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
+                MInst::Load { op: op @ (LoadOp::X64 | LoadOp::U32 | LoadOp::F32 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
                     let size = 1i64 << op.log2();
                     // The stores passed on the way down.
                     let mut stores: SmallVec<[(AMode, i64); 4]> = SmallVec::new();
@@ -2214,7 +2214,7 @@ fn pair_accesses(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut Vec<
                         }
                     }
                 }
-                MInst::Store { op: op @ (StoreOp::X64 | StoreOp::W32 | StoreOp::F64 | StoreOp::Q128), rt, mem }
+                MInst::Store { op: op @ (StoreOp::X64 | StoreOp::W32 | StoreOp::F32 | StoreOp::F64 | StoreOp::Q128), rt, mem }
                     if rt.is_virtual() || rt == zr() =>
                 {
                     let size = 1i64 << op.log2();

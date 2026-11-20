@@ -306,7 +306,12 @@ impl<'a> Lower<'a> {
             for &inst in f.block_insts(b) {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                if d.writes_memory() || matches!(d, InstData::Trap { .. }) {
+                // The AVX2 pseudo-calls lower to register operations. Loads
+                // can fold into them, including across another packed op.
+                let avx2 = matches!(*d, InstData::Call { callee, .. } if c.win64
+                    && self.decls.funcs.get(callee.index()).is_some_and(|decl|
+                        decl.linkage == Linkage::Import && decl.name.starts_with("__forge_x86_avx2_")));
+                if !avx2 && (d.writes_memory() || matches!(d, InstData::Trap { .. })) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
@@ -1188,6 +1193,21 @@ impl<'a> Lower<'a> {
         Some(self.emit_overflow(d, op, args[0], args[1]))
     }
 
+    /// A masked value is tested for zero. Only its selected bits matter,
+    /// so a byte mask fits the shorter byte form even for a wide integer.
+    fn test_mask(&mut self, value: Value, imm: i32, mask: Inst, at: Inst) {
+        let ty = self.ty(value);
+        let sz = if (0..=255).contains(&imm) { Sz::B } else { nat_sz(ty) };
+        if self.c.inst_color[mask.index()] == self.c.inst_color[at.index()]
+            && let Some(mem) = self.mem_operand(value, mask, ty)
+        {
+            self.emit(MInst::TestMemImm { sz, mem, imm });
+        } else {
+            let rn = self.reg(value);
+            self.emit(MInst::TestImm { sz, rn, imm });
+        }
+    }
+
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
         let same_color = |me: &Self, d: Inst| me.c.inst_color[d.index()] == me.c.inst_color[at.index()];
@@ -1210,8 +1230,7 @@ impl<'a> Lower<'a> {
             self.consume(b);
             if let Some(imm) = self.imm(m) {
                 self.consume(m);
-                let rn = self.reg(x);
-                self.emit(MInst::TestImm { sz, rn, imm });
+                self.test_mask(x, imm, d, at);
             } else {
                 let rn = self.reg(x);
                 let rm = self.reg(m);
@@ -1237,18 +1256,22 @@ impl<'a> Lower<'a> {
             self.emit(MInst::CmpImm { sz, rn, imm });
             return int_cc(cc);
         }
-        // cmp reg, [mem]
-        if let Some(u) = user
-            && let Some(d) = self.fusable(b, u)
-            && let InstData::Load { ty: lty, addr, offset, .. } = *self.f.inst(d)
-            && lty == ty
-            && same_color(self, d)
-        {
-            let rn = self.reg(a);
-            self.fuse(d);
-            let mem = self.amode(addr, offset as i64, d);
-            self.emit(MInst::CmpMem { sz, rn, mem });
-            return int_cc(cc);
+        // Either input can use the memory operand. Reverse the condition
+        // when the left input is loaded so flags retain their IR meaning.
+        if let Some(u) = user {
+            for (reg, loaded, condition) in [(a, b, cc), (b, a, cc.swap())] {
+                if let Some(d) = self.fusable(loaded, u)
+                    && let InstData::Load { ty: lty, addr, offset, .. } = *self.f.inst(d)
+                    && lty == ty
+                    && same_color(self, d)
+                {
+                    let rn = self.reg(reg);
+                    self.fuse(d);
+                    let mem = self.amode(addr, offset as i64, d);
+                    self.emit(MInst::CmpMem { sz, rn, mem });
+                    return int_cc(condition);
+                }
+            }
         }
         let rn = self.reg(a);
         let rm = self.reg(b);
@@ -1294,8 +1317,7 @@ impl<'a> Lower<'a> {
                     self.fuse(d);
                     if let Some(imm) = self.imm(m) {
                         self.consume(m);
-                        let rn = self.reg(x);
-                        self.emit(MInst::TestImm { sz, rn, imm });
+                        self.test_mask(x, imm, d, user);
                     } else {
                         let rn = self.reg(x);
                         let rm = self.reg(m);

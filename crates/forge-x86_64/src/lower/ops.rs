@@ -529,7 +529,7 @@ impl<'a> Lower<'a> {
 
     /// A single-use load of type `ty` that can be folded into `user` as a
     /// memory operand.
-    fn mem_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<AMode> {
+    pub(super) fn mem_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<AMode> {
         let d = self.fusable(v, user)?;
         let InstData::Load { ty: lty, addr, offset, .. } = *self.f.inst(d) else { return None };
         if lty != ty {
@@ -1266,6 +1266,21 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------- calls
 
+    /// One unaligned m256 operand for two adjacent, single-use XMM loads.
+    fn avx2_mem(&mut self, low: Value, high: Value, user: Inst) -> Option<AMode> {
+        let l = self.fusable(low, user)?;
+        let h = self.fusable(high, user)?;
+        let InstData::Load { ty: Type::V128, addr, offset, .. } = *self.f.inst(l) else { return None };
+        let InstData::Load { ty: Type::V128, addr: other, offset: end, .. } = *self.f.inst(h) else { return None };
+        if self.f.resolve(addr) != self.f.resolve(other) || offset.checked_add(16) != Some(end) {
+            return None;
+        }
+        self.fuse(l);
+        self.fuse(h);
+        self.consume(other);
+        Some(self.amode(addr, offset as i64, l))
+    }
+
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
@@ -1294,11 +1309,22 @@ impl<'a> Lower<'a> {
                 "pshufb" => 0x200, "pmulhuw" => 0x1e4, "pmulhw" => 0x1e5,
                 _ => return unsupported(format!("AVX2 intrinsic {op}")),
             };
-            let args = [args[0], args[1], args[2], args[3]].map(|v| self.reg(v));
             let lo = self.vreg(self.f.first_result(inst));
             let upper = self.f.result(inst, 1);
             let hi = (self.c.uses[upper.index()] > 0).then(|| self.vreg(upper));
-            self.emit(MInst::Avx2Binary { opcode, lo, hi, args });
+            let [a, b, c, d] = [args[0], args[1], args[2], args[3]];
+            let commutative = !matches!(op, "sub8" | "sub16" | "sub32" | "sub64" | "pshufb");
+            let folded = self.avx2_mem(c, d, inst).map(|mem| ([a, b], mem)).or_else(|| {
+                if !commutative { return None }
+                self.avx2_mem(a, b, inst).map(|mem| ([c, d], mem))
+            });
+            if let Some((left, mem)) = folded {
+                let left = left.map(|v| self.reg(v));
+                self.emit(MInst::Avx2Mem { opcode, lo, hi, left, mem });
+            } else {
+                let args = [a, b, c, d].map(|v| self.reg(v));
+                self.emit(MInst::Avx2Binary { opcode, lo, hi, args });
+            }
             return Ok(());
         }
         if let Ok(RelocTarget::Func(id)) = target

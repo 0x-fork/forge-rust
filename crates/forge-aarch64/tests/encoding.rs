@@ -282,6 +282,8 @@ fn cases() -> Vec<(String, Vec<u32>)> {
         c("ldp q1, q2, [x3, #-1024]", enc_ldp_stp_q(true, 1, 2, 3, -1024));
         c("stp q1, q2, [sp, #1008]", enc_ldp_stp_q(false, 1, 2, 31, 1008));
         c("ldp x1, x2, [x1, #504]", enc_ldp_stp(true, false, 2, 1, 2, 1, 504));
+        c("ldp s8, s7, [x11, #16]", enc_ldp_stp_32(true, true, 8, 7, 11, 16));
+        c("stp s3, s31, [sp, #-256]", enc_ldp_stp_32(false, true, 3, 31, 31, -256));
         c("ldp w8, w7, [x11, #16]", enc_ldp_stp_w(true, 8, 7, 11, 16));
         c("ldp w1, w2, [x1, #252]", enc_ldp_stp_w(true, 1, 2, 1, 252));
         c("stp w3, wzr, [sp, #-256]", enc_ldp_stp_w(false, 3, 31, 31, -256));

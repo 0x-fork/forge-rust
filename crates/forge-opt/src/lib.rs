@@ -26,6 +26,7 @@ pub mod cse;
 mod cold_args;
 mod cold_outline;
 mod fastpath;
+mod append_copy;
 mod loop_loads;
 pub mod dce;
 pub mod deadloop;
@@ -159,6 +160,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "loop_loads", run: loop_loads::run },
     Pass { name: "hoist", run: hoist::run },
     Pass { name: "bump", run: bump::run },
+    Pass { name: "append_copy", run: append_copy::run },
     Pass { name: "field_cursor", run: bump::field::run },
     Pass { name: "sink", run: sink::run },
     Pass { name: "fsched", run: fsched::run },
@@ -245,6 +247,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "slice_cmp",
             "small_copy",
             "fsched",
+            "append_copy",
             "field_cursor",
             "switch_branches",
             "merge_ends",
@@ -300,6 +303,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "slice_cmp",
             "small_copy",
             "fsched",
+            "append_copy",
             "field_cursor",
             "switch_branches",
             "merge_ends",

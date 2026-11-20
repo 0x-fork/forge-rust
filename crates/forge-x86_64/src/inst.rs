@@ -454,6 +454,7 @@ pub enum MInst {
     CmpMem { sz: Sz, rn: Reg, mem: AMode },
     Test { sz: Sz, rn: Reg, rm: Reg },
     TestImm { sz: Sz, rn: Reg, imm: i32 },
+    TestMemImm { sz: Sz, mem: AMode, imm: i32 },
     Un { op: UnOp, sz: Sz, rd: Reg, rn: Reg },
     /// rd = rn shifted by `cl` (rcx is an implicit use).
     Shift { op: ShOp, sz: Sz, rd: Reg, rn: Reg },
@@ -574,6 +575,7 @@ pub enum MInst {
     Trap { code: u16, after_noreturn: bool },
     /// One packed AVX2 operation with the emitter's volatile YMM scratch.
     Avx2Binary { opcode: u16, lo: Reg, hi: Option<Reg>, args: [Reg; 4] },
+    Avx2Mem { opcode: u16, lo: Reg, hi: Option<Reg>, left: [Reg; 2], mem: AMode },
     Avx2Mask { rd: Reg, lo: Reg, hi: Reg },
     /// Inline memcpy/memmove/memset of `len` constant bytes. For `Set`,
     /// `src` holds the byte replicated to 64 bits.
@@ -651,7 +653,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } => v(rn, Use),
-            MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
+            MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::CmpMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)
@@ -740,6 +742,12 @@ impl MInst {
                 v(lo, Def);
                 if let Some(hi) = hi { v(hi, Def); }
                 for reg in args { v(reg, Use); }
+            }
+            MInst::Avx2Mem { lo, hi, left, mem, .. } => {
+                v(lo, Def);
+                if let Some(hi) = hi { v(hi, Def); }
+                for reg in left { v(reg, Use); }
+                amode(mem, &mut v);
             }
             MInst::Avx2Mask { rd, lo, hi } => { v(rd, Def); v(lo, Use); v(hi, Use); }
             MInst::MemInline { dst, src, .. } => {
