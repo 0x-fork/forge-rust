@@ -135,10 +135,7 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
                         let id = data_id_for_static(fx.mcx, def_id, false);
                         if fx.tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL) {
                             fx.bcx.tls_addr(id)
-                        } else if fx.tcx.sess.target.is_like_windows
-                            && fx.tcx.is_foreign_item(def_id)
-                            && fx.tcx.native_library(def_id).is_some_and(|lib| lib.kind.is_dllimport())
-                        {
+                        } else if dllimport_static(fx.tcx, def_id) {
                             // The DLL's import library provides an address slot for data.
                             // Load the base first so field offsets apply to the pointee.
                             let name = format!("__imp_{}", fx.mcx.module.decls.data(id).name);
@@ -197,6 +194,22 @@ pub(crate) fn vtable_addr<'tcx>(
     let alloc_id = fx.tcx.vtable_allocation((ty, trait_ref));
     let id = data_id_for_alloc_id(fx.mcx, alloc_id, Mutability::Not);
     fx.symbol_addr(IrSym::Data(id))
+}
+
+fn dllimport_static(tcx: ty::TyCtxt<'_>, def_id: DefId) -> bool {
+    if !tcx.sess.target.is_like_windows {
+        return false;
+    }
+    if tcx.is_foreign_item(def_id)
+        && !tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM)
+    {
+        return tcx.native_library(def_id).is_some_and(|lib| lib.kind.is_dllimport());
+    }
+    // An upstream Rust crate can be linked as either an rlib or a DLL.
+    tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+        && !def_id.is_local()
+        && !tcx.sess.opts.cg.linker_plugin_lto.enabled()
+        && !tcx.is_codegened_item(def_id)
 }
 
 fn static_linkage(tcx: ty::TyCtxt<'_>, def_id: DefId) -> Linkage {
@@ -335,6 +348,21 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
                     && mcx.module.decls.data(id).kind == DataKind::ReadOnly
                 {
                     mcx.module.decls.datas[id.index()].kind = DataKind::Writable;
+                }
+                // The same import works with static linkage: the rlib supplies
+                // an address cell for each externally visible definition.
+                let decl = mcx.module.decls.data(id);
+                if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+                    && !tcx.sess.opts.cg.linker_plugin_lto.enabled()
+                    && (tcx.crate_types().contains(&rustc_structures::CrateType::Rlib)
+                        || tcx.sess.lto() == rustc_session::config::Lto::Thin)
+                    && matches!(decl.linkage, Linkage::Export | Linkage::Weak | Linkage::Hidden)
+                    && decl.kind != DataKind::ThreadLocal
+                {
+                    let name = format!("__imp_{}", decl.name);
+                    let cell = mcx.module.declare_data(&name, decl.linkage, DataKind::Writable);
+                    let reloc = DataReloc { offset: 0, target: IrSym::Data(id), addend: 0 };
+                    mcx.module.decls.define_data(cell, 8, vec![0; 8], vec![reloc]);
                 }
                 (id, alloc)
             }
