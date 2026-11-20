@@ -730,14 +730,56 @@ fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
     h.hex()
 }
 
+/// Cargo's local metadata already contains the selected workspace's packages,
+/// default members and target kinds. Asking for --no-deps leaves registry
+/// access, lockfile resolution and downloads to the actual build.
+fn workspace_rlib_selection(tc: &Toolchain, dir: &Path, workspace: bool, packages: &[&str]) -> Option<bool> {
+    if workspace && !packages.is_empty() {
+        return None;
+    }
+    let output = Command::new(&tc.cargo).env("RUSTC", &tc.rustc)
+        .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"])
+        .arg(dir.join("Cargo.toml")).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let defaults = metadata["workspace_default_members"].as_array()?;
+    let mut matched = HashSet::new();
+    let mut publishes = false;
+    for package in metadata["packages"].as_array()? {
+        let name = package["name"].as_str()?;
+        if !packages.is_empty() {
+            if !packages.contains(&name) {
+                continue;
+            }
+            matched.insert(name);
+        } else if !workspace && !defaults.contains(&package["id"]) {
+            continue;
+        }
+        for target in package["targets"].as_array()? {
+            // An example can have crate-type rlib without publishing a library.
+            if target["kind"].as_array()?.iter().any(|k| k == "lib" || k == "rlib") {
+                if target.get("required-features").is_some_and(|f| f.as_array().is_none_or(|a| !a.is_empty())) {
+                    return None;
+                }
+                publishes = true;
+            }
+        }
+    }
+    // Globs, package IDs and non-workspace packages need Cargo's full selector.
+    packages.iter().all(|name| matched.contains(name)).then_some(publishes)
+}
+
 /// Decide simple root selections from the local manifest. A unit-graph
 /// query would resolve the registry and download packages before the actual
 /// build, even when its only question is whether src/lib.rs is a root.
-fn local_rlib_selection(args: &[String], dir: &Path) -> Option<bool> {
+fn local_rlib_selection(args: &[String], dir: &Path, workspace_selection: impl FnOnce(bool, &[&str]) -> Option<bool>) -> Option<bool> {
     let mut args = args.iter().map(String::as_str);
     let mut bins = false;
     let mut lib = false;
-    let mut package_selection = false;
+    let mut packages = Vec::new();
+    let mut workspace = false;
     while let Some(arg) = args.next() {
         let (flag, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
         let mut value = || inline.or_else(|| args.next());
@@ -750,7 +792,8 @@ fn local_rlib_selection(args: &[String], dir: &Path) -> Option<bool> {
             "--bins" if inline.is_none() => bins = true,
             "--bin" if value().is_some() => bins = true,
             "--lib" if inline.is_none() => lib = true,
-            "-p" | "--package" if value().is_some() => package_selection = true,
+            "-p" | "--package" => packages.push(value()?),
+            "--workspace" | "--all" if inline.is_none() => workspace = true,
             _ if arg.starts_with("-j") && arg.len() > 2 && arg[2..].bytes().all(|c| c.is_ascii_digit()) => {}
             _ => return None,
         }
@@ -758,18 +801,15 @@ fn local_rlib_selection(args: &[String], dir: &Path) -> Option<bool> {
     if bins && !lib {
         return Some(false);
     }
-    if package_selection {
-        return None;
+    if workspace || !packages.is_empty() {
+        return workspace_selection(workspace, &packages);
     }
     let doc = toml_edit::Document::parse(fs::read_to_string(dir.join("Cargo.toml")).ok()?).ok()?;
-    let package = doc.get("package")?.as_table()?;
-    if doc.get("workspace").is_some_and(|w| w.get("default-members").is_some()) {
-        return None;
+    let package = doc.get("package").and_then(|p| p.as_table());
+    if package.is_none() || doc.contains_key("lib") || doc.get("workspace").is_some_and(|w| w.get("default-members").is_some()) {
+        return workspace_selection(false, &[]);
     }
-    // An explicit [lib] can be a proc macro or publish several crate types.
-    if doc.contains_key("lib") {
-        return None;
-    }
+    let package = package?;
     let implicit = package.get("autolib").and_then(|v| v.as_bool()) != Some(false) && dir.join("src/lib.rs").is_file();
     Some(implicit)
 }
@@ -785,7 +825,7 @@ fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path) -> bool
         Some("b" | "build") => {}
         _ => return false,
     }
-    if let Some(publishes) = local_rlib_selection(&parsed.cargo, dir) {
+    if let Some(publishes) = local_rlib_selection(&parsed.cargo, dir, |all, names| workspace_rlib_selection(toolchain, dir, all, names)) {
         return publishes;
     }
     let graph = Command::new(&toolchain.cargo).env("RUSTC", &toolchain.rustc).args(&parsed.cargo).args(["-Zunstable-options", "--unit-graph"]).output();
@@ -1371,7 +1411,7 @@ mod tests {
         let dir = crate::store::test_dir("local-rlib");
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("Cargo.toml"), "[package]\nname='example'\nversion='1.0.0'\n").unwrap();
-        let selection = |cmd: &str| local_rlib_selection(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>(), &dir);
+        let selection = |cmd: &str| local_rlib_selection(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>(), &dir, |_, _| None);
         assert_eq!(selection("build --release -j4 --features=one,two"), Some(false));
         fs::write(dir.join("src/lib.rs"), "").unwrap();
         assert_eq!(selection("build -j 4 --manifest-path Cargo.toml --all-features"), Some(true));
@@ -1380,6 +1420,10 @@ mod tests {
         assert_eq!(selection("b --bins --bin=other"), Some(false));
         assert_eq!(selection("build --all-targets --bins"), None);
         assert_eq!(selection("build --package=example"), None);
+        for (flags, all, names) in [("build --workspace", true, vec![]), ("build -p a --package=b", false, vec!["a", "b"])] {
+            let args = flags.split_whitespace().map(String::from).collect::<Vec<_>>();
+            assert_eq!(local_rlib_selection(&args, &dir, |w, p| Some(w == all && p == names)), Some(true));
+        }
         fs::write(dir.join("Cargo.toml"), "[package]\nautolib=false\n").unwrap();
         assert_eq!(selection("build"), Some(false));
         fs::write(dir.join("Cargo.toml"), "[package]\n[lib]\nproc-macro=true\n").unwrap();
