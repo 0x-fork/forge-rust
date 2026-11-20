@@ -116,6 +116,8 @@ struct Frame {
     needs_frame: bool,
     /// Callee-saved registers in push order.
     saved: Vec<PReg>,
+    /// Nonvolatile XMM registers and their offsets above the final rsp.
+    saved_xmm: Vec<(u8, u32)>,
     /// Bytes below the callee-saved area.
     locals: u32,
     realign: u32,
@@ -787,7 +789,16 @@ fn slot_of(mi: &MInst) -> Option<u32> {
 fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     let used = ec.ra_out.used;
     let saved: Vec<PReg> = saved_gprs(lc.win64).iter().copied().filter(|&p| used.contains(p)).collect();
-    let outgoing = align_up(lc.outgoing_size, 16);
+    let mut outgoing = align_up(lc.outgoing_size, 16);
+    let mut saved_xmm = Vec::new();
+    if lc.win64 {
+        for r in 6..15 {
+            if used.contains(xmm(r)) {
+                saved_xmm.push((r, outgoing));
+                outgoing += 16;
+            }
+        }
+    }
     let nunits = ec.ra_out.num_spill_slots as usize;
     // Spill units: accesses, and whether unit s+1 goes with unit s (both
     // halves of a vector).
@@ -901,7 +912,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     if needs_frame && saved.len() % 2 == 1 {
         locals += 8;
     }
-    Ok(Frame { win64: lc.win64, xscratch: if lc.win64 { 5 } else { 15 }, needs_frame, saved, locals, realign, spill_off })
+    Ok(Frame { win64: lc.win64, xscratch: if lc.win64 { 5 } else { 15 }, needs_frame, saved, saved_xmm, locals, realign, spill_off })
 }
 
 /// `FORGE_X86_FRAME_ORDER=1` keeps spill units and slots in their order (for A/B checks).
@@ -1255,6 +1266,25 @@ impl Emitter<'_> {
     fn store64(&mut self, s: u8, m: Mem) {
         enc::rm(self.code, 0, true, 0x89, s, m, false);
     }
+    /// Returns the displacement offset for a RIP-relative operand.
+    fn load_reg(&mut self, op: LoadOp, d: u8, m: Mem) -> usize {
+        let c = &mut *self.code;
+        match op {
+            LoadOp::U8 => enc::rm(c, 0, false, 0x0FB6, d, m, false),
+            LoadOp::U16 => enc::rm(c, 0, false, 0x0FB7, d, m, false),
+            LoadOp::U32 => enc::rm(c, 0, false, 0x8B, d, m, false),
+            LoadOp::S8L => enc::rm(c, 0, false, 0x0FBE, d, m, false),
+            LoadOp::S8Q => enc::rm(c, 0, true, 0x0FBE, d, m, false),
+            LoadOp::S16L => enc::rm(c, 0, false, 0x0FBF, d, m, false),
+            LoadOp::S16Q => enc::rm(c, 0, true, 0x0FBF, d, m, false),
+            LoadOp::S32Q => enc::rm(c, 0, true, 0x63, d, m, false),
+            LoadOp::Q64 => enc::rm(c, 0, true, 0x8B, d, m, false),
+            LoadOp::F32 => enc::rm(c, 0xF3, false, 0x0F10, d, m, false),
+            LoadOp::F64 => enc::rm(c, 0xF2, false, 0x0F10, d, m, false),
+            LoadOp::V128 => enc::rm(c, 0, false, 0x0F10, d, m, false),
+        }
+    }
+
     /// Store of the low `sz` bytes of a GPR.
     fn store(&mut self, sz: Sz, s: u8, m: Mem) {
         match sz {
@@ -1481,19 +1511,34 @@ impl Emitter<'_> {
         if size != 0 {
             self.grp1_ri(5, Sz::Q, RSPH, size as i32);
         }
+        let allocation_end = self.pos() as u8;
+        let mut saves = Vec::new();
+        for &(reg, off) in &fr.saved_xmm {
+            self.sse_m(sse::MOVUPS_ST, reg, self.sp_mem(i64::from(off)));
+            saves.push((self.pos() as u8, reg, off));
+        }
         let end = self.pos() as u8;
         let rec = &mut self.seh_record;
         rec.clear();
         rec.extend_from_slice(&[1, end, 0, 0]); // version, prologue length, count, frame register
+        for (pc, reg, offset) in saves.into_iter().rev() {
+            if let Ok(scaled) = u16::try_from(offset / 16) {
+                rec.extend_from_slice(&[pc, reg << 4 | 8]); // UWOP_SAVE_XMM128
+                rec.extend_from_slice(&scaled.to_le_bytes());
+            } else {
+                rec.extend_from_slice(&[pc, reg << 4 | 9]); // UWOP_SAVE_XMM128_FAR
+                rec.extend_from_slice(&offset.to_le_bytes());
+            }
+        }
         match size {
             0 => {}
-            8..=128 => rec.extend_from_slice(&[end, (((size / 8 - 1) as u8) << 4) | 2]), // ALLOC_SMALL
+            8..=128 => rec.extend_from_slice(&[allocation_end, (((size / 8 - 1) as u8) << 4) | 2]), // ALLOC_SMALL
             129..=524280 => {
-                rec.extend_from_slice(&[end, 1]); // ALLOC_LARGE, scaled u16
+                rec.extend_from_slice(&[allocation_end, 1]); // ALLOC_LARGE, scaled u16
                 rec.extend_from_slice(&((size / 8) as u16).to_le_bytes());
             }
             _ => {
-                rec.extend_from_slice(&[end, 0x11]); // ALLOC_LARGE, unscaled u32
+                rec.extend_from_slice(&[allocation_end, 0x11]); // ALLOC_LARGE, unscaled u32
                 rec.extend_from_slice(&size.to_le_bytes());
             }
         }
@@ -1510,6 +1555,9 @@ impl Emitter<'_> {
             return;
         }
         if fr.win64 {
+            for &(reg, off) in &fr.saved_xmm {
+                self.sse_m(sse::MOVUPS, reg, self.sp_mem(i64::from(off)));
+            }
             // The x64 unwinder recognizes add rsp, imm; pop...; ret.
             if fr.locals > 0 { self.grp1_ri(0, Sz::Q, RSPH, fr.locals as i32); }
         } else if fr.locals > 0 || fr.realign > 0 {
@@ -1988,23 +2036,11 @@ impl Emitter<'_> {
                 enc::rm(self.code, 0, false, 0x0F18, hint, m, false);
             }
             MInst::Load { op, rd, mem } => {
-                let m = self.amode(mem);
-                let d = h(rd);
-                let c = &mut *self.code;
-                match op {
-                    LoadOp::U8 => enc::rm(c, 0, false, 0x0FB6, d, m, false),
-                    LoadOp::U16 => enc::rm(c, 0, false, 0x0FB7, d, m, false),
-                    LoadOp::U32 => enc::rm(c, 0, false, 0x8B, d, m, false),
-                    LoadOp::S8L => enc::rm(c, 0, false, 0x0FBE, d, m, false),
-                    LoadOp::S8Q => enc::rm(c, 0, true, 0x0FBE, d, m, false),
-                    LoadOp::S16L => enc::rm(c, 0, false, 0x0FBF, d, m, false),
-                    LoadOp::S16Q => enc::rm(c, 0, true, 0x0FBF, d, m, false),
-                    LoadOp::S32Q => enc::rm(c, 0, true, 0x63, d, m, false),
-                    LoadOp::Q64 => enc::rm(c, 0, true, 0x8B, d, m, false),
-                    LoadOp::F32 => enc::rm(c, 0xF3, false, 0x0F10, d, m, false),
-                    LoadOp::F64 => enc::rm(c, 0xF2, false, 0x0F10, d, m, false),
-                    LoadOp::V128 => enc::rm(c, 0, false, 0x0F10, d, m, false),
-                };
+                self.load_reg(op, h(rd), self.amode(mem));
+            }
+            MInst::LoadSymbol { op, rd, target, offset } => {
+                let at = self.load_reg(op, h(rd), Mem::rip());
+                self.reloc(at, RelocKind::X86PcRel32, target, i64::from(offset));
             }
             MInst::Store { op, rs, mem } => {
                 let m = self.amode(mem);
@@ -2518,6 +2554,29 @@ impl Emitter<'_> {
                 }
                 self.dead_end = self.pos();
             }
+            MInst::Avx2Binary { opcode, lo, hi, args } => {
+                // Only the low halves live across this instruction. Assemble
+                // lhs first: the destination may overlap any input.
+                let y = self.frame.xscratch;
+                let [a, b, c, d] = args.map(h);
+                enc::vex256_rr(self.code, 0x338, 1, y, a, b); // vinserti128
+                self.b(1);
+                enc::vex256_rr(self.code, 0x338, 1, h(lo), c, d);
+                self.b(1);
+                enc::vex256_rr(self.code, opcode, 1, h(lo), y, h(lo));
+                if let Some(hi) = hi {
+                    enc::vex256_rr(self.code, 0x339, 1, h(lo), 0, h(hi)); // vextracti128
+                    self.b(1);
+                }
+                self.code.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+            }
+            MInst::Avx2Mask { rd, lo, hi } => {
+                let y = self.frame.xscratch;
+                enc::vex256_rr(self.code, 0x338, 1, y, h(lo), h(hi));
+                self.b(1);
+                enc::vex256_rr(self.code, 0x1d7, 1, h(rd), 0, y); // vpmovmskb
+                self.code.extend_from_slice(&[0xc5, 0xf8, 0x77]);
+            }
             MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len as i32),
         }
         Ok(())
@@ -2731,7 +2790,7 @@ impl Emitter<'_> {
 /// literal-pool constants get zero displacements). For encoding tests.
 /// `flags_live`: the condition flags are read after the instruction.
 pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError> {
-    let frame = Frame { win64: false, xscratch: 15, needs_frame: false, saved: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
+    let frame = Frame { win64: false, xscratch: 15, needs_frame: false, saved: Vec::new(), saved_xmm: Vec::new(), locals: 0, realign: 0, spill_off: Vec::new() };
     let infos = [CallInfo::default()];
     let (mut code, mut fixups, mut relocs, mut pool, mut pool_fix) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();

@@ -22,3 +22,7 @@ rustc_private = true
 default = ["backend"]
 # Link the real Forge backend. Disable to type-check the frontend alone.
 backend = ["dep:forge"]
+
+[target.'cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))'.build-dependencies]
+object = { workspace = true, features = ["read_core", "archive", "unaligned"] }
+ar_archive_writer = "0.5"

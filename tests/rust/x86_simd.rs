@@ -55,6 +55,14 @@ mod sse2 {
             let unsigned: [u16; 16] = std::mem::transmute(_mm256_mulhi_epu16(x, y));
             let signed: [i16; 16] = std::mem::transmute(_mm256_mulhi_epi16(x, y));
             check_packed(a, mask, &shuffled, &unsigned, &signed);
+            let sum: [u8; 32] = std::mem::transmute(_mm256_add_epi8(x, y));
+            let diff: [u8; 32] = std::mem::transmute(_mm256_sub_epi8(x, y));
+            assert_eq!(sum, std::array::from_fn(|i| a[i].wrapping_add(mask[i])));
+            assert_eq!(diff, std::array::from_fn(|i| a[i].wrapping_sub(mask[i])));
+            let bits = _mm256_movemask_epi8(x) as u32;
+            let expected = a.iter().enumerate().fold(0, |m, (i, b)| m | (u32::from(b >> 7) << i));
+            assert_eq!(bits, expected);
+            assert_eq!(_mm256_movemask_epi8(_mm256_cmpeq_epi64(x, x)), -1);
         }
     }
 

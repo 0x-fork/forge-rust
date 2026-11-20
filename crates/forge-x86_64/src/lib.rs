@@ -87,8 +87,12 @@ impl X64Isa {
             env.allocatable[0].retain(|r| !matches!(*r, regs::RSI | regs::RDI));
             env.allocatable[0].extend([regs::RSI, regs::RDI]);
             env.callee_saved = env.callee_saved.with(regs::RSI).with(regs::RDI);
-            // XMM5 is scratch. XMM6..15 stay untouched.
-            env.allocatable[1].retain(|r| *r < regs::xmm(5));
+            // XMM5 is the emitter's volatile scratch. Win64 preserves the
+            // low 128 bits of XMM6..15, enough for every Forge vector.
+            env.allocatable[1] = (0..5).rev().chain(6..15).map(regs::xmm).collect();
+            for r in 6..15 {
+                env.callee_saved.insert(regs::xmm(r));
+            }
         }
         X64Isa { triple, env, darwin }
     }

@@ -103,6 +103,25 @@ pub fn rm(code: &mut Vec<u8>, pfx: u8, w: bool, opc: u32, reg: u8, m: Mem, byte:
     0
 }
 
+/// Packed 256-bit VEX register form. The high byte of `op` selects
+/// the opcode map. A reserved vvvv field is encoded by passing zero.
+pub fn vex256_rr(code: &mut Vec<u8>, op: u16, prefix: u8, reg: u8, first: u8, rm: u8) {
+    vex256_prefix(code, op, prefix, reg, first, rm);
+    code.push(0xc0 | (reg & 7) << 3 | (rm & 7));
+}
+
+fn vex256_prefix(code: &mut Vec<u8>, op: u16, pp: u8, reg: u8, first: u8, rm: u8) {
+    let map = (op >> 8) as u8;
+    let r = (!reg & 8) << 4;
+    let bits = (!first & 15) << 3 | 4 | pp;
+    if map == 1 && rm < 8 {
+        code.extend_from_slice(&[0xc5, r | bits]);
+    } else {
+        code.extend_from_slice(&[0xc4, r | 0x40 | ((!rm & 8) << 2) | map, bits]);
+    }
+    code.push(op as u8);
+}
+
 /// `[index << shift + disp32]` without a base register (for `lea`).
 pub fn rm_index_only(code: &mut Vec<u8>, w: bool, opc: u32, reg: u8, index: u8, shift: u8, disp: i32) {
     let rex = 0x40 | (w as u8) << 3 | (reg >> 3) << 2 | (index >> 3) << 1;

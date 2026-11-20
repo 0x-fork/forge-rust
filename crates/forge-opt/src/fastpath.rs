@@ -158,16 +158,16 @@ fn reaches_return(f: &Function, set: &BitSet) -> BitSet {
 /// would use the address of a stack slot ([`split_address_edges`] may help).
 const ADDRESSES: &str = "stack addresses";
 
-fn plan(f: &Function, max_cost: usize) -> Result<Plan, &'static str> {
+fn plan(f: &Function, max_cost: usize, win64: bool) -> Result<Plan, &'static str> {
     let entry = f.entry_block().ok_or("no body")?;
     if f.block_insts(entry).iter().any(|&i| needs_frame(f, i)) {
         return Err("the entry needs a frame");
     }
     let mut addresses = false;
-    plan_in(f, entry, max_cost, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
+    plan_in(f, entry, max_cost, win64, &mut addresses).map_err(|why| if addresses { ADDRESSES } else { why })
 }
 
-fn plan_in(f: &Function, entry: Block, max_cost: usize, addresses: &mut bool) -> Result<Plan, &'static str> {
+fn plan_in(f: &Function, entry: Block, max_cost: usize, win64: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
     let n = f.blocks.len();
     // The blocks the entry reaches through blocks that need no frame and
     // are not cold. Only those, and the ones they leave for, are looked at:
@@ -395,6 +395,12 @@ fn plan_in(f: &Function, entry: Block, max_cost: usize, addresses: &mut bool) ->
     // Everything travels in registers, or the call is no tail call. An own
     // parameter no target hands over goes first when there are too many.
     let fits = |params: &[AbiParam]| {
+        if win64 {
+            // The optional selector shares one of the four positional slots.
+            // Win64 passes vector arguments through temporaries in the caller.
+            return params.len() + usize::from(targets.len() > 1) <= 4
+                && params.iter().all(|p| !matches!(p.ty, Type::I128 | Type::V128));
+        }
         let fps = params.iter().filter(|p| p.ty.uses_fp_regs()).count();
         let ints = params.len() - fps + usize::from(targets.len() > 1);
         ints <= MAX_REGS && fps <= MAX_REGS && params.iter().all(|p| p.ty != Type::I128)
@@ -662,12 +668,12 @@ fn split_address_edges(f: &mut Function) -> bool {
     changed
 }
 
-pub fn run(m: &mut Module, level: OptLevel) -> bool {
-    !disabled() && run_with(m, level, max_cost())
+pub fn run(m: &mut Module, level: OptLevel, win64: bool) -> bool {
+    !disabled() && run_with(m, level, max_cost(), win64)
 }
 
 /// [`run`] with what a split may cost.
-pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize) -> bool {
+pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize, win64: bool) -> bool {
     let mut changed = false;
     for k in 0..m.bodies.len() {
         let id = FuncId::new(k);
@@ -677,13 +683,13 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, max_cost: usize) -> bool
         }
         let nounwind = d.nounwind;
         let mut f = m.bodies[k].take().unwrap();
-        let mut p = plan(&f, max_cost);
+        let mut p = plan(&f, max_cost, win64);
         // An edge that hands a stack address to the rest keeps its block
         // from being kept: try with such edges in blocks of their own.
         if p.as_ref().is_err_and(|&why| why == ADDRESSES) && passes_address(&f) {
             let mut split = f.clone();
             split_address_edges(&mut split);
-            if let Ok(q) = plan(&split, max_cost) {
+            if let Ok(q) = plan(&split, max_cost, win64) {
                 f = split;
                 p = Ok(q);
             }

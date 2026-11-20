@@ -27,6 +27,7 @@ function Compare-Program([string]$source, [string]$strategy) {
         foreach ($compiler in @('llvm', 'forge')) {
             $exe = Join-Path $dir "$name.O$opt.$compiler.exe"
             $options = @('--edition=2021', '--target', 'x86_64-pc-windows-gnu', "-Cpanic=$strategy", "-Copt-level=$opt")
+            if ($opt -eq 3) { $options += "-Cstrip=debuginfo" }
             if ($compiler -eq 'forge') { $options += "-Zcodegen-backend=$dll" }
             $runArgs = ''
             if ($name -eq 'harness') {

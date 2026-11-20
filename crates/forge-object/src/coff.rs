@@ -98,7 +98,10 @@ pub(crate) fn write(
         }
         let sec = if own_section(d.linkage) {
             let sec = if amd64 && d.linkage != Linkage::Weak {
-                obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text)
+                // MinGW concatenates dollar-suffixed subsections after ordinary
+                // .text. Keep abort and explicitly cold functions off hot pages.
+                let name = if decls.whole_program && (d.cold || d.noreturn) { b".text$z".as_slice() } else { b".text" };
+                obj.add_section(Vec::new(), name.to_vec(), SectionKind::Text)
             } else {
                 obj.add_subsection(StandardSection::Text, d.name.as_bytes())
             };

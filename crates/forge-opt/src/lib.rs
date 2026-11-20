@@ -533,6 +533,11 @@ pub fn optimize_module(module: &mut Module, level: OptLevel) {
 /// [`optimize_module`], with a look at the module between inlining and the
 /// late pipeline (see [`inline::optimize_module_hooked`]). Not called at O0.
 pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>) {
+    optimize_module_hooked_for_target(module, level, after_inline, "");
+}
+
+/// Optimize using the target's register argument limits when outlining a tail call.
+pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, triple: &str) {
     if level == OptLevel::O0 {
         return;
     }
@@ -542,7 +547,7 @@ pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));
         }
-        fastpath::run(module, level);
+        fastpath::run(module, level, triple == "x86_64-pc-windows-gnu");
         merge_funcs::run(module);
         cold_args::run(module);
         if options().verify_each {

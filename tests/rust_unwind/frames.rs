@@ -116,8 +116,29 @@ fn run(title: &str, f: impl FnOnce() -> u64) {
     }
 }
 
+// Both stack frames keep floating-point values live across the call.
+// Unwinding the inner one must recover the outer nonvolatile XMM values.
+#[inline(never)]
+fn float_frame(seed: f64, call: impl FnOnce()) -> f64 {
+    let x = black_box(seed + 1.0);
+    let y = black_box(seed + 2.0);
+    let z = black_box(seed + 3.0);
+    let w = black_box(seed + 4.0);
+    call();
+    x * y + z * w
+}
+
 fn main() {
     panic::set_hook(Box::new(|_| {}));
+    for throws in [false, true] {
+        let result = float_frame(black_box(2.0), || {
+            let inner = panic::catch_unwind(|| float_frame(black_box(10.0), || {
+                if black_box(throws) { panic!("floating-point frame"); }
+            }));
+            assert_eq!(inner.ok(), (!throws).then_some(314.0));
+        });
+        assert_eq!(result, 42.0);
+    }
     for at in 0..7 {
         run(&format!("many_live({at})"), || many_live(at, black_box(11), black_box(22), black_box(33), black_box(44)));
     }

@@ -1405,6 +1405,25 @@ compilation. Target dependencies publish Forge IR and defer native compilation
 until a link needs it. The nightly's precompiled standard library still links
 as native code.
 
+For optimized Windows GNU executables with debug information stripped, Forge
+can link individual functions and data from the installed `std`, `core` and
+`alloc` rlibs. When building the backend DLL, the optional nightly
+`llvm-tools` component supplies `llc` to emit function and data sections
+from each rlib's own optimized bitcode. The build script packages the native
+COFF sections as separate archive members, keeping each function with its
+unwind and jump tables. The ordinary MinGW linker extracts only the members
+it needs. For example, a program that uses neither sockets nor the Windows
+profile-directory API can avoid loading WS2_32.dll and USERENV.dll at startup.
+The DLL checks the installed archive before using its packaged copy. Missing
+tools, unrecognized archive layouts, changed inputs and debug links use the
+original rlibs. Application builds use the installed rustc sysroot.
+
+AVX2-enabled Windows functions can use 256-bit integer arithmetic, bitwise
+operations, equality, byte shuffle, high-half 16-bit multiply and byte masks.
+Forge splits live vector results into 128-bit halves and emits `vzeroupper`
+before ordinary code resumes. Win64 functions save and describe the low 128
+bits of any nonvolatile XMM registers they allocate in the unwind record.
+
 From a native Windows GNU PowerShell, select the same nightly for the DLL and
 its clients. The November 13 nightly was used for these tests.
 
