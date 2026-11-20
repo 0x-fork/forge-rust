@@ -1272,7 +1272,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
             let Ok(store) = open() else { return 1 };
             let st = store.status();
             println!("store            {}", root.display());
-            println!("compiled units   {}", st.units);
+            println!("compiled units   {} ({} of manifests)", st.units, human(st.manifest_bytes));
             println!("files            {} ({})", st.blobs, human(st.blob_bytes));
             println!("reused           {} times, {:.1} s of rustc skipped", st.hits, st.hit_ms as f64 / 1000.0);
             println!("space saved      {} cloned into target dirs instead of rebuilt and stored again", human(st.hit_bytes_cloned));
