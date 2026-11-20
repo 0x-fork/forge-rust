@@ -41,6 +41,7 @@ pub(crate) fn write(
 ) -> Result<Vec<u8>, ObjectError> {
     let x86 = triple.arch == Arch::X86_64;
     let arch = if x86 { Architecture::X86_64 } else { Architecture::Aarch64 };
+    let local_names = crate::local_names::local_names(decls, funcs);
     let mut obj = Object::new(BinaryFormat::MachO, arch, Endianness::Little);
     obj.set_subsections_via_symbols();
     let mut bv = MachOBuildVersion::default();
@@ -127,7 +128,12 @@ pub(crate) fn write(
             defined[i] && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local
                 && d.inline == forge_ir::InlineHint::Never && decls.func_by_name(p).is_some_and(|id| defined[id.index()])
         });
-        let name = parent.map_or_else(|| d.name.as_bytes().to_vec(), |p| format!("slow._{p}").into_bytes());
+        let symbol_name = local_names.get(&FuncId::new(i)).copied().unwrap_or(&d.name);
+        let name = parent.map_or_else(|| symbol_name.as_bytes().to_vec(), |parent| {
+            let parent_id = decls.func_by_name(parent).unwrap();
+            let parent = local_names.get(&parent_id).copied().unwrap_or(parent);
+            format!("slow._{parent}").into_bytes()
+        });
         let sym = obj.add_symbol(Symbol {
             name,
             value: 0,

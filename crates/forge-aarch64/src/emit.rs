@@ -18,6 +18,7 @@
 //! Leaf functions that need no stack and no callee-saved registers get no
 //! frame at all.
 
+use forge_codegen::{Literal, append_literals, intern_literal};
 use forge_codegen::regalloc::{
     INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
@@ -67,26 +68,6 @@ struct Fixup {
     at: u32,
     label: u32,
     kind: FixKind,
-}
-
-/// A literal shared by all loads of its low bits, at their widest width.
-struct Literal {
-    bits: u128,
-    size: u32,
-    offset: u32,
-}
-
-fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal]) -> u32 {
-    let align = pool.iter().map(|c| c.size).max().unwrap_or(4);
-    code.resize(code.len().next_multiple_of(align as usize), 0);
-    // Widest first keeps every narrower entry naturally aligned.
-    for size in [16, 8, 4] {
-        for c in pool.iter_mut().filter(|c| c.size == size) {
-            c.offset = code.len() as u32;
-            code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
-        }
-    }
-    align
 }
 
 /// Per-thread emission scratch.
@@ -430,7 +411,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         }
         let mut align = 4;
         if ok && !ec.pool.is_empty() {
-            align = append_literals(&mut ec.code, &mut ec.pool);
+            align = append_literals(&mut ec.code, &mut ec.pool, 0);
             for &(at, idx) in ec.pool_fix.iter() {
                 let at = at as usize;
                 let word = u32::from_le_bytes(ec.code[at..at + 4].try_into().unwrap());
@@ -3105,17 +3086,8 @@ impl Emitter<'_> {
     /// `ldr` (s/d/q per `log2`) of `bits` from the literal pool.
     fn literal(&mut self, rd: u32, bits: u128, log2: u32) {
         let size = 1 << log2;
-        let idx = match self.pool.iter().position(|c| c.bits == bits) {
-            Some(i) => {
-                self.pool[i].size = self.pool[i].size.max(size);
-                i
-            }
-            None => {
-                self.pool.push(Literal { bits, size, offset: 0 });
-                self.pool.len() - 1
-            }
-        };
-        self.pool_fix.push((self.pos(), idx as u32));
+        let idx = intern_literal(self.pool, bits, size);
+        self.pool_fix.push((self.pos(), idx));
         self.put(enc_ldr_fp_literal(log2, rd, 0));
     }
 
@@ -3974,12 +3946,12 @@ block0(p: ptr):
         let entry = |size| Literal { bits: u128::MAX, size, offset: 0 };
         let mut entries = [entry(4), entry(16), entry(8), entry(4)];
         let mut code = vec![0; 12];
-        assert_eq!(append_literals(&mut code, &mut entries), 16);
+        assert_eq!(append_literals(&mut code, &mut entries, 0), 16);
         assert_eq!(entries.map(|c| c.offset), [40, 16, 32, 44]);
         assert_eq!(code.len(), 48);
         let mut entries = [entry(4)];
         let mut code = vec![0; 12];
-        assert_eq!(append_literals(&mut code, &mut entries), 4);
+        assert_eq!(append_literals(&mut code, &mut entries, 0), 4);
         assert_eq!(code.len(), 16);
         assert_eq!(&code[12..], &[255; 4]);
     }
