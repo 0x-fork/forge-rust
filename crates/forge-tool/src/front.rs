@@ -1257,7 +1257,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 r.blobs_removed,
                 human(r.bytes_freed),
                 r.units_kept,
-                human(store.status().blob_bytes)
+                human(r.bytes_left)
             );
         }
         Some(other) => {
