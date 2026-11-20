@@ -359,6 +359,11 @@ if [ "$(uname -s)" = Darwin ]; then
   log=$($FORGE build --release 2>&1) || echo "$log" | tail -5
   check "whole program: the dependency changed back, nothing new" "$((n + 1))" "$(wholes)"
   check "whole program: ... and the old code again" 41 "$(./target/release/wpapp)"
+  if "$HOME/.cargo/bin/rustup" target list --installed --toolchain nightly | grep -qx x86_64-apple-darwin; then
+    log=$($FORGE build --release --target x86_64-apple-darwin 2>&1)
+    check "Intel macOS uses Forge for the target library" yes "$(find target/x86_64-apple-darwin -name 'libwpdep-*.forge-lto' | grep -q . && echo yes)"
+    check "Intel macOS links the whole program" "$((n + 2))" "$(wholes)"
+  fi
   # A dependency whose `crate-type` asks for more than the rlib (a
   # staticlib, a cdylib of the same compilation) carries its Forge IR too:
   # the executable is still a whole program.
