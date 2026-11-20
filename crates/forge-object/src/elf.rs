@@ -516,7 +516,7 @@ fn cie(data: &mut Vec<u8>, personality: bool, x86: bool) -> Option<u64> {
 /// slot (`DW.ref.<personality>`, a hidden weak data object like the ones
 /// GCC and LLVM emit, so the read-only `.eh_frame` needs no dynamic
 /// relocation), and each FDE points to the function's LSDA, which lives in
-/// its own `.gcc_except_table.<function>` section.
+/// a garbage-collectable section shared by functions with identical tables.
 fn eh_frame(
     obj: &mut Object<'_>,
     decls: &ModuleDecls,
@@ -532,6 +532,7 @@ fn eh_frame(
     let lsda_cie = data.len();
     let personality_at = if funcs.iter().any(|(_, cf)| has_lsda(cf)) { cie(&mut data, true, x86) } else { None };
 
+    let mut tables = rustc_hash::FxHashMap::default();
     // (offset in .eh_frame, section the 32-bit pc-relative field points to)
     let mut relocs: Vec<(u64, SectionId)> = Vec::with_capacity(funcs.len());
     for (k, (id, cf)) in funcs.iter().enumerate() {
@@ -552,10 +553,15 @@ fn eh_frame(
         data.extend_from_slice(&0u32.to_le_bytes()); // pc begin (relocated)
         data.extend_from_slice(&(cf.code.len() as u32).to_le_bytes()); // pc range
         if lsda {
-            let mut name = b".gcc_except_table.".to_vec();
-            name.extend_from_slice(decls.func(*id).name.as_bytes());
-            let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
-            obj.set_section_data(et, cf.lsda.clone(), 4);
+            // Forge encodes call sites relative to their function. Equal tables
+            // have no function-specific relocation and can share one section.
+            let et = *tables.entry(cf.lsda.as_slice()).or_insert_with(|| {
+                let mut name = b".gcc_except_table.".to_vec();
+                name.extend_from_slice(decls.func(*id).name.as_bytes());
+                let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
+                obj.set_section_data(et, cf.lsda.clone(), 4);
+                et
+            });
             data.push(4); // augmentation data length
             relocs.push((data.len() as u64, et));
             data.extend_from_slice(&0u32.to_le_bytes()); // LSDA (relocated)
@@ -1031,7 +1037,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
         let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
         assert_eq!(obj.section_by_name(".gcc_except_table.g").unwrap().data().unwrap(), table);
-        assert_eq!(obj.section_by_name(".gcc_except_table.l").unwrap().data().unwrap(), table);
+        assert!(obj.section_by_name(".gcc_except_table.l").is_none());
         assert!(obj.section_by_name(".gcc_except_table.f").is_none());
 
         // The personality slot: hidden, weak, 8 bytes pointing to the routine.
@@ -1078,7 +1084,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             (fdes[1].0 + 8, prel, ".text.g".to_string()),
             (fdes[1].0 + 17, prel, ".gcc_except_table.g".to_string()),
             (fdes[2].0 + 8, prel, ".text.l".to_string()),
-            (fdes[2].0 + 17, prel, ".gcc_except_table.l".to_string()),
+            (fdes[2].0 + 17, prel, ".gcc_except_table.g".to_string()),
             (c1 + 19, prel, "DW.ref.rust_eh_personality".to_string()),
         ];
         // In address order (GNU ld needs that to build `.eh_frame_hdr`).
