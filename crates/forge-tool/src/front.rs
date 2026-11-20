@@ -813,9 +813,9 @@ fn config_id(cmd: &Command) -> String {
 }
 
 /// Runs the cargo command `parsed` with the backend, the store and the
-/// parallel frontend set up. With `capture`, cargo's standard output is
-/// returned instead of printed.
-pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
+/// parallel frontend set up. A path install builds only its selected
+/// binaries and consumes Cargo's JSON artifact messages.
+pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun {
     let note = |msg: &str| {
         if !parsed.quiet {
             eprintln!("forge: {msg}");
@@ -946,6 +946,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
             if lto_mode.as_deref() == Some(OsStr::new("auto"))
                 && std::env::var_os("FORGE_LAZY_LIBS").as_deref() != Some(OsStr::new("0"))
                 && (targets.is_empty() || targets.iter().any(|t| t.contains("-apple-")))
+                && !install_bins
                 && publishes_rlib(parsed, &tc, &dir) {
                 cmd.env("FORGE_LAZY_LIBS", "0");
             }
@@ -986,7 +987,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
                     }
                 }
             }
-            if !capture && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
+            if !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
                 match build_std_args(parsed, &tc, &targets) {
                     Ok(args) => cargo_args = args,
                     Err(why) => note(&format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
@@ -1037,7 +1038,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, capture: bool) -> CargoRun {
     // wrapper records it, and cargo is run again with LLVM for that crate.
     let mut stdout = String::new();
     let mut spawn = |cmd: &mut Command| -> std::io::Result<std::process::ExitStatus> {
-        if !capture {
+        if !install_bins {
             return cmd.status();
         }
         let mut child = cmd.stdout(Stdio::piped()).spawn()?;
