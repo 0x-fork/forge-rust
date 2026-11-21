@@ -11090,3 +11090,36 @@ block5:
     let with_guard = passes(&aliases_fields, &["append_copy"]);
     check_runs(&aliases_fields, &with_guard, &[("copy", [0, 8, 8, 8].map(Val::i64).to_vec())]);
 }
+
+#[test]
+fn reflected_crc_byte_uses_the_target_crc_or_one_nibble_table() {
+    use std::fmt::Write;
+
+    for poly in [0xedb8_8320u32, 0x82f6_3b78] {
+        for wrong_bit in [false, true] {
+            let mut src = format!("func @update(i32, i8) -> i32 export {{\nblock0(v0: i32, v1: i8):\n  v2 = uext.i32 v1\n  v3 = bxor v0, v2\n  v4 = iconst.i32 1\n  v5 = iconst.i32 {poly}\n");
+            let mut state = 3;
+            for i in 0..8 {
+                let shift = 6 + i * 5;
+                let tested = if wrong_bit && i == 3 { 0 } else { state };
+                writeln!(src, "  v{shift} = ushr v{state}, v4").unwrap();
+                writeln!(src, "  v{} = band v{tested}, v4", shift + 1).unwrap();
+                writeln!(src, "  v{} = ineg.i32 v{}", shift + 2, shift + 1).unwrap();
+                writeln!(src, "  v{} = band v5, v{}", shift + 3, shift + 2).unwrap();
+                state = shift + 4;
+                writeln!(src, "  v{state} = bxor v{shift}, v{}", shift + 3).unwrap();
+            }
+            writeln!(src, "  return v{state}\n}}").unwrap();
+            let runs: Vec<_> = (0..=u8::MAX)
+                .map(|b| ("update", vec![Val::i32((b as i32).wrapping_mul(0x1020_4081)), Val::i8(b as i8)]))
+                .collect();
+            for target in ["x86_64-pc-windows-gnu", "aarch64-apple-darwin"] {
+                let mut m = parse(&src);
+                optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, target);
+                verify_module(&m).unwrap();
+                assert_eq!(m.decls.datas.len(), usize::from(!wrong_bit && target.starts_with("x86_64")));
+                check_runs(&src, &m, &runs);
+            }
+        }
+    }
+}

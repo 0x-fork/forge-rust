@@ -646,14 +646,20 @@ fn eight_reflected_crc_steps_use_one_crc_instruction_on_apple_silicon() {
     use std::fmt::Write;
 
     for (poly, op) in [(0xedb8_8320u32, AluOp::Crc32b), (0x82f6_3b78, AluOp::Crc32cb)] {
-        for (triple, wrong_bit, expect_crc) in [
-            ("aarch64-apple-darwin", false, true),
-            ("aarch64-apple-darwin", true, false),
-            ("aarch64-unknown-linux-gnu", false, false),
+        for (triple, wrong_bit, expect_crc, byte) in [
+            ("aarch64-apple-darwin", false, true, false),
+            ("aarch64-apple-darwin", false, true, true),
+            ("aarch64-apple-darwin", true, false, false),
+            ("aarch64-unknown-linux-gnu", false, false, false),
         ] {
-            let mut ir = format!("func @update(i32) -> i32 export {{\nblock0(v0: i32):\n  v1 = iconst.i32 1\n  v2 = iconst.i32 {poly}\n");
+            let (args, params) = if byte { ("i32, i8", "v0: i32, v43: i8") } else { ("i32", "v0: i32") };
+            let mut ir = format!("func @update({args}) -> i32 export {{\nblock0({params}):\n  v1 = iconst.i32 1\n  v2 = iconst.i32 {poly}\n");
             let mut state = 0;
-            let mut bit_source = 0;
+            if byte {
+                ir.push_str("  v44 = uext.i32 v43\n  v45 = bxor v0, v44\n");
+                state = 45;
+            }
+            let mut bit_source = state;
             for i in 0..8 {
                 let s = 3 + i * 5;
                 if wrong_bit && i == 4 {
@@ -672,7 +678,7 @@ fn eight_reflected_crc_steps_use_one_crc_instruction_on_apple_silicon() {
             let isa = forge_aarch64::isa(Triple::parse(triple).unwrap());
             let f = m.body(m.decls.func_by_name("update").unwrap()).unwrap();
             let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
-            let crc = enc_alu_rrr(op, Size::W, 0, 0, 31);
+            let crc = enc_alu_rrr(op, Size::W, 0, 0, if byte { 1 } else { 31 });
             let count = code.chunks_exact(4).filter(|bytes| u32::from_le_bytes((*bytes).try_into().unwrap()) & !0x3ff == crc).count();
             assert_eq!(count, usize::from(expect_crc), "{triple} wrong_bit={wrong_bit}");
             if expect_crc { assert_eq!(code.len(), 8, "crc32b and ret"); }
