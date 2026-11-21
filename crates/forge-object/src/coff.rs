@@ -150,9 +150,16 @@ pub(crate) fn write(
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
     let (fcanon, dcanon) = fold_identical(decls, funcs, amd64 && opts.fold_identical);
-    let defined_datas = decls.datas.iter().filter(|d| d.linkage != Linkage::Import).count();
-    // One COMDAT section per symbol unless that needs too many sections.
-    let fine = 3 * funcs.len() + defined_datas + 16 < MAX_SECTIONS;
+    // Count canonical definitions. A frameless leaf has no unwind sections, and a
+    // folded alias adds a symbol to its representative's existing section.
+    let defined_datas = decls.datas.iter().enumerate().filter(|(i, d)| d.linkage != Linkage::Import && dcanon[*i] as usize == *i).count();
+    let mut max_sections = defined_datas + 16;
+    for (k, (_, cf)) in funcs.iter().enumerate() {
+        if fcanon[k] as usize == k {
+            max_sections += 1 + if opts.unwind_info && !matches!(cf.unwind, UnwindInfo::None) { 2 } else { 0 };
+        }
+    }
+    let fine = max_sections < MAX_SECTIONS;
     let comdat = |obj: &mut Object<'_>, l: Linkage, symbol: SymbolId, sections: Vec<SectionId>| {
         let kind = if l == Linkage::Weak { ComdatKind::Any } else { ComdatKind::NoDuplicates };
         obj.add_comdat(Comdat { kind, symbol, sections });
@@ -273,11 +280,15 @@ pub(crate) fn write(
         let sec = if let Some(sec) = existing {
             sec
         } else if own {
-            let sec = if anon {
-                let (name, kind) = if d.kind == DataKind::ReadOnly {
-                    (b".rdata".as_slice(), SectionKind::ReadOnlyData)
-                } else {
-                    (b".data".as_slice(), SectionKind::Data)
+            let compact = anon || (amd64 && decls.whole_program && decls.debug.is_none() && d.linkage != Linkage::Weak);
+            let sec = if compact {
+                // Each strong definition already supplies its own COMDAT key.
+                // A second copy of its name in the section table is redundant.
+                let (name, kind) = match d.kind {
+                    DataKind::ReadOnly => (b".rdata".as_slice(), SectionKind::ReadOnlyData),
+                    DataKind::Writable => (b".data".as_slice(), SectionKind::Data),
+                    DataKind::Zeroed => (b".bss".as_slice(), SectionKind::UninitializedData),
+                    _ => unreachable!(),
                 };
                 obj.add_section(Vec::new(), name.to_vec(), kind)
             } else {
