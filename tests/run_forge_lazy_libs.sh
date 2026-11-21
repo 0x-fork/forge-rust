@@ -48,6 +48,16 @@ pkg() { # pkg <name> <deps lines> [lib lines]
   printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n%s\n[dependencies]\n%s\n' "$1" "${3:-}" "$2" > $W/$1/Cargo.toml
 }
 pkg base ""
+mkdir -p "$W/base/examples"
+cat >> "$W/base/Cargo.toml" <<'EOF'
+[features]
+publish-example = []
+[[example]]
+name = "published"
+crate-type = ["rlib"]
+required-features = ["publish-example"]
+EOF
+echo 'pub fn answer() -> String { base::describe(2) }' > "$W/base/examples/published.rs"
 cat > $W/base/src/lib.rs <<'EOF'
 use std::sync::atomic::{AtomicU32, Ordering};
 pub static COUNTER: AtomicU32 = AtomicU32::new(40);
@@ -216,6 +226,21 @@ base_dir=$(dirname "$(find "$D" -name 'libbase-*.rlib' -not -path '*/.forge-ids/
 "$HOME/.cargo/bin/rustc" +nightly --edition=2021 "$T/external.rs" --extern mid="$(find "$D" -name 'libmid-*.rmeta' -not -path '*/.forge-ids/*' | head -1)" --extern mid="$(find "$D" -name 'libmid-*.rlib' -not -path '*/.forge-ids/*' | head -1)" -L "dependency=$base_dir" -o "$T/external"
 check "plain rustc links the published library" 0 $?
 check "... its transitive library runs" "two/9/7" "$("$T/external" 2>&1)"
+
+# A selected feature-gated rlib example also publishes its dependencies.
+example_target="$T/example-target"
+log=$(CARGO_TARGET_DIR="$example_target" $FORGE build --release --target "$TRIPLE" -p base --example published --features publish-example 2>&1)
+st=$?; check "publish a feature-gated rlib example" 0 $st
+[ $st = 0 ] || echo "$log" | tail -15
+example_rlib=$(find "$example_target" -name 'libpublished-*.rlib' -not -path '*/.forge-ids/*' | head -1)
+base_dir=$(dirname "$(find "$example_target" -name 'libbase-*.rlib' -not -path '*/.forge-ids/*' | head -1)")
+echo 'fn main() { println!("{}", published::answer()); }' > "$T/example-main.rs"
+set -- --extern "published=$example_rlib"
+[ ! -f "${example_rlib%.rlib}.rmeta" ] || set -- "$@" --extern "published=${example_rlib%.rlib}.rmeta"
+"$HOME/.cargo/bin/rustc" +nightly --edition=2021 "$T/example-main.rs" "$@" -L "dependency=$base_dir" -o "$T/example-main"
+check "plain rustc links the rlib example with its dependency" 0 $?
+check "the external example consumer runs" "two" "$("$T/example-main" 2>&1)"
+
 log=$($FORGE test --release --target $TRIPLE -p mid 2>&1); st=$?
 check "unit, integration and doc tests above stubs pass" 0 $st
 [ $st = 0 ] || echo "$log" | tail -20

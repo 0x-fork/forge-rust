@@ -515,22 +515,33 @@ impl Store {
         tmp.push(format!(".forge-tmp-{}", std::process::id()));
         let tmp = PathBuf::from(tmp);
         let _ = fs::remove_file(&tmp);
-        let method = clone_or_copy(&blob, &tmp)?;
         let done = (|| {
-            // Verify the actual bytes about to be published, including
-            // a same-length file left by an interrupted or damaged cache.
-            verified_bytes(&tmp, sha)?;
-            #[cfg(windows)]
-            let _ = exec;
-            #[cfg(unix)]
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
-            fs::File::options().write(true).open(&tmp)?.set_modified(SystemTime::now())?;
-            fs::rename(&tmp, dest)
+            // Writing verified data directly speeds up NTFS artifact replay.
+            // Keep the system copy for PE images: Cargo executes or loads
+            // them immediately, and their end-to-end restore is faster that way.
+            let method = if cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"))
+            {
+                let data = verified_bytes(&blob, sha)?;
+                fs::File::create_new(&tmp)?.write_all(&data)?;
+                Method::Copy
+            } else {
+                let method = clone_or_copy(&blob, &tmp)?;
+                verified_bytes(&tmp, sha)?;
+                #[cfg(unix)]
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
+                #[cfg(not(unix))]
+                let _ = exec;
+                fs::File::options().write(true).open(&tmp)?.set_modified(SystemTime::now())?;
+                method
+            };
+            fs::rename(&tmp, dest)?;
+            Ok(method)
         })();
         if done.is_err() {
             let _ = fs::remove_file(&tmp);
         }
-        done.map(|()| method)
+        done
     }
 
     fn unit_dir(&self, k1: &str) -> PathBuf {
@@ -566,27 +577,26 @@ impl Store {
         }
     }
 
-    fn manifest_paths(&self) -> impl Iterator<Item = PathBuf> {
-        shard_paths(&self.root.join("units")).flat_map(|k1| read_dir_paths(&k1))
+    fn manifest_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
+        shard_entries(&self.root.join("units")).flat_map(|unit| read_dir_entries(&unit.path()))
     }
 
-    fn all_blobs(&self) -> impl Iterator<Item = (PathBuf, u64, SystemTime)> {
-        shard_paths(&self.root.join("blobs")).filter_map(cache_file)
+    fn all_blobs(&self) -> impl Iterator<Item = fs::DirEntry> {
+        shard_entries(&self.root.join("blobs"))
     }
 
-    fn lto_objects(&self) -> impl Iterator<Item = (PathBuf, u64, SystemTime)> {
-        shard_paths(&self.lto_dir())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early"))
-            .filter_map(cache_file)
+    fn lto_objects(&self) -> impl Iterator<Item = fs::DirEntry> {
+        shard_entries(&self.lto_dir())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early"))
     }
 
     pub fn status(&self) -> Status {
         let mut st = Status::default();
-        for (_, len, _) in self.manifest_paths().filter_map(cache_file) {
+        for len in self.manifest_entries().filter_map(|e| entry_size(&e)) {
             st.units += 1;
             st.manifest_bytes += len;
         }
-        for (_, len, _) in self.all_blobs().chain(self.lto_objects()) {
+        for len in self.all_blobs().chain(self.lto_objects()).filter_map(|e| entry_size(&e)) {
             st.blobs += 1;
             st.blob_bytes += len;
         }
@@ -626,7 +636,7 @@ impl Store {
         let now = SystemTime::now();
         let mut report = GcReport::default();
         let mut kept = Vec::new();
-        for (path, len, mtime) in self.manifest_paths().filter_map(cache_file) {
+        for (path, len, mtime) in self.manifest_entries().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             let expired = opts.all || opts.older_than.is_some_and(|limit| age >= limit);
             // A successfully evicted unit has no live references to trace.
@@ -646,7 +656,7 @@ impl Store {
             }
         }
         let mut lto = Vec::new();
-        for (path, len, mtime) in self.lto_objects() {
+        for (path, len, mtime) in self.lto_objects().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&path).is_ok() {
                 report.blobs_removed += 1;
@@ -660,7 +670,7 @@ impl Store {
             // Evict units and whole-program objects in the same LRU order.
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let sizes: HashMap<String, u64> =
-                self.all_blobs().filter_map(|(p, len, _)| Some((p.file_name()?.to_str()?.to_string(), len))).collect();
+                self.all_blobs().filter_map(|e| Some((e.file_name().into_string().ok()?, entry_size(&e)?))).collect();
             for (_, _, _, blobs) in &kept {
                 for sha in blobs {
                     refs.entry(sha.clone()).or_insert((0, sizes.get(sha).copied().unwrap_or(0))).0 += 1;
@@ -703,7 +713,7 @@ impl Store {
         }
         report.units_kept = kept.len() as u64;
         let live: std::collections::HashSet<&str> = kept.iter().flat_map(|(_, _, _, blobs)| blobs.iter().map(String::as_str)).collect();
-        for (path, len, mtime) in self.all_blobs() {
+        for (path, len, mtime) in self.all_blobs().filter_map(cache_file) {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let young = now.duration_since(mtime).unwrap_or(Duration::ZERO) < opts.blob_grace;
             if live.contains(name) || (young && !opts.all) {
@@ -757,11 +767,24 @@ fn read_dir_paths(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
 }
 
-fn shard_paths(root: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    read_dir_paths(root).into_iter().flat_map(|shard| read_dir_paths(&shard))
+fn read_dir_entries(dir: &Path) -> Vec<fs::DirEntry> {
+    fs::read_dir(dir).map(|rd| rd.flatten().collect()).unwrap_or_default()
 }
 
-fn cache_file(path: PathBuf) -> Option<(PathBuf, u64, SystemTime)> {
+fn shard_entries(root: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
+    read_dir_paths(root).into_iter().flat_map(|shard| read_dir_entries(&shard))
+}
+
+// On Windows the directory enumeration already supplies regular file sizes.
+// Preserve the existing accounting for links. Eviction reads live timestamps.
+fn entry_size(entry: &fs::DirEntry) -> Option<u64> {
+    let md = entry.metadata().ok()?;
+    let md = if md.is_symlink() { fs::metadata(entry.path()).ok()? } else { md };
+    md.is_file().then_some(md.len())
+}
+
+fn cache_file(entry: fs::DirEntry) -> Option<(PathBuf, u64, SystemTime)> {
+    let path = entry.path();
     let md = fs::metadata(&path).ok()?;
     md.is_file().then(|| (path, md.len(), md.modified().unwrap_or(UNIX_EPOCH)))
 }

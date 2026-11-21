@@ -148,7 +148,7 @@ was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
 `FORGE_NO_PROBE_CACHE=1` (cargo's questions to rustc, `-vV` and
 `--print=cfg`, go to rustc every time instead of `$FORGE_HOME/cache`).
 
-Forge automatically uses `ccache` when it is on `PATH` to cache C and C++
+On Unix, Forge automatically uses `ccache` when it is on `PATH` to cache C and C++
 objects produced by Cargo build scripts. This covers compiler calls that
 resolve `cc`, `c++`, `clang`, `clang++`, `gcc` or `g++` through `PATH`.
 Cargo still runs build scripts in a fresh target directory. A script
@@ -167,6 +167,27 @@ CC_aarch64_apple_darwin="ccache $(xcrun --find clang)" \
 CXX_aarch64_apple_darwin="ccache $(xcrun --find clang++)" \
 CCACHE_COMPILERCHECK=content CCACHE_NODIRECT=1 FORGE_NATIVE_CACHE=0 \
 forge build --release
+```
+
+On Windows, a project using cc-rs with MinGW `gcc` and `g++` can opt in
+for that target from PowerShell. This configuration preprocesses headers on
+each build and includes the compiler driver, C and C++ frontends, and
+assembler contents in the native cache check.
+
+```powershell
+$env:CC_x86_64_pc_windows_gnu = 'ccache gcc'
+$env:CXX_x86_64_pc_windows_gnu = 'ccache g++'
+$env:CCACHE_COMPILERCHECK = 'content'
+$env:CCACHE_NODIRECT = '1'
+$helpers = @(
+    gcc -print-prog-name=cc1
+    g++ -print-prog-name=cc1plus
+    gcc -print-prog-name=as
+)
+$env:CCACHE_EXTRAFILES = ($helpers | ForEach-Object {
+    (Resolve-Path -LiteralPath $_ -ErrorAction Stop).Path
+}) -join ';'
+forge build --release --target x86_64-pc-windows-gnu
 ```
 
 `FORGE_BUILD_STD=1 forge build` (or `run`) also compiles the standard library
