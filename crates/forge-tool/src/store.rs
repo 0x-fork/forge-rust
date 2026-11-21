@@ -331,6 +331,11 @@ pub struct Store {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn temp_sibling(path: &Path) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".forge-tmp-{}-{n}", std::process::id()))
+}
+
 impl Store {
     pub fn default_root() -> PathBuf {
         if let Some(s) = std::env::var_os("FORGE_STORE") {
@@ -517,8 +522,7 @@ impl Store {
         let direct_write = cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"));
         let (tmp, new_file) = loop {
-            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp = dest.with_file_name(format!(".forge-tmp-{}-{n}", std::process::id()));
+            let tmp = temp_sibling(dest);
             if tmp == dest { continue; }
             if !direct_write && try_clone(&blob, &tmp) {
                 break (tmp, None);

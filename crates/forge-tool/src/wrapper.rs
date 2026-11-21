@@ -672,6 +672,28 @@ fn stamp(md: &fs::Metadata) -> String {
     format!("{}\t{mtime}", md.len())
 }
 
+/// Publish a small per-artifact record. Its final name can occupy the
+/// entire filesystem component, so stage it under an independent name.
+fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    let (tmp, mut file) = loop {
+        let tmp = store::temp_sibling(path);
+        if tmp == path { continue; }
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(text.as_bytes());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 /// Records the identity of an output file next to it (see module doc).
 fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
     // The plugin reads the Forge IR directly. Cargo never passes it as
@@ -679,12 +701,7 @@ fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
     if artifact.extension().is_some_and(|ext| ext == "forge-lto") {
         return;
     }
-    let path = id_file(artifact);
-    let _ = fs::create_dir_all(path.parent().unwrap());
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if fs::write(&tmp, format!("2\t{sha}\t{k1}\t{}\n", complete as u8)).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    }
+    let _ = write_artifact_record(&id_file(artifact), &format!("2\t{sha}\t{k1}\t{}\n", complete as u8));
 }
 
 /// The identity of a file passed as `--extern`, and whether it covers the
@@ -1168,15 +1185,11 @@ impl HostRecord {
     fn write(&self) {
         let Ok(md) = fs::metadata(self.artifact()) else { return };
         let path = Self::file(&self.dir, &self.lib);
-        let _ = fs::create_dir_all(path.parent().unwrap());
         let mut text = format!("1\t{}\t{}\t{}\t{}\n", if self.proc_macro { "proc-macro" } else { "lib" }, self.crate_name, self.marker, stamp(&md));
         for e in &self.externs {
             text += &format!("{}\n", e.display());
         }
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
+        let _ = write_artifact_record(&path, &text);
     }
 }
 
@@ -2597,6 +2610,16 @@ mod tests {
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
+    }
+
+    #[test]
+    fn full_length_library_names_keep_their_transitive_identity() {
+        let f = Fixture::new("long-extern");
+        let dep = Path::new(&f.paths.out_dir).join(format!("{}.rlib", "x".repeat(250)));
+        fs::write(&dep, b"metadata").unwrap();
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "producer", &sha, true);
+        assert_eq!(extern_id(&dep), (unit_id("producer", &sha), true));
     }
 
     #[test]
