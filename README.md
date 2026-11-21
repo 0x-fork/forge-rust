@@ -1464,6 +1464,7 @@ For release builds, package the GNU driver and backend with detached debug
 symbols. Forge fingerprints the entire backend DLL on each Cargo invocation.
 Keeping DWARF beside the DLL reduces that read. The package includes both
 debug files and their GNU debug links for GDB. Choose a fresh output directory.
+Running `forge setup` from the package also installs both debug files.
 
 ```powershell
 cargo build --release -p rustc_codegen_forge -p forge-tool

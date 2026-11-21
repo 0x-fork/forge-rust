@@ -1428,17 +1428,9 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     let step = || -> std::io::Result<()> {
         fs::create_dir_all(home.join("backend"))?;
         fs::create_dir_all(&bin_dir)?;
-        if plugin.canonicalize()? != dest.canonicalize().unwrap_or_default() {
-            let _ = fs::remove_file(&dest);
-            fs::copy(&plugin, &dest)?;
-        }
+        install_binary(&plugin, &dest)?;
         fs::write(version_marker(&dest), &tc.version)?;
-        let exe = std::env::current_exe()?;
-        if exe.canonicalize()? != bin.canonicalize().unwrap_or_default() {
-            let _ = fs::remove_file(&bin);
-            fs::copy(&exe, &bin)?;
-        }
-        Ok(())
+        install_binary(&std::env::current_exe()?, &bin)
     };
     if let Err(e) = step() {
         eprintln!("forge: setup failed: {e}");
@@ -1448,6 +1440,26 @@ pub fn setup_cmd(args: &[String]) -> i32 {
     println!("forge    {}  (add {} to PATH)", bin.display(), bin_dir.display());
     println!("store    {}", Store::default_root().display());
     0
+}
+
+fn install_binary(source: &Path, dest: &Path) -> std::io::Result<()> {
+    if source.canonicalize()? == dest.canonicalize().unwrap_or_default() {
+        return Ok(());
+    }
+    let copy = |from: &Path, to: &Path| {
+        let _ = fs::remove_file(to);
+        fs::copy(from, to)
+    };
+    copy(source, dest)?;
+    // The GNU release package keeps the matching DWARF beside each binary.
+    #[cfg(windows)]
+    {
+        let debug = source.with_added_extension("debug");
+        if debug.is_file() {
+            copy(&debug, &dest.with_added_extension("debug"))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
