@@ -123,12 +123,26 @@ Design-import process cycles in millions for each complete round, rounded to one
 
 With the full size stack, the design-import minimum rose from 3,478,857,867 to 3,547,841,083 cycles (+1.983%, 6 interleaved pairs). The earlier result was +6.97%. Adding incoming home-space allocation in `1381b39` changed design import by +2.333% for the minima (+2.664% median of 6 paired changes). Adding cleanup inlining in `f4e7206` changed it by +0.293% for the minima (+0.830% median of 6 paired changes). The intervening AArch64 change has no x86 emitter effect.
 
-Every Windows prefix and the padding-only build exceeded the +0.5% limit in at least one original scenario. The isolated AArch64 literal-pool change and cleanup inlining separately missed the Mac limit. No size change was selected. The Windows release executable therefore stays at 19,787,413 bytes, for 0 bytes saved.
+Every Windows prefix and the padding-only build exceeded the +0.5% limit in at least one original scenario. The isolated AArch64 literal-pool change and cleanup inlining separately missed the Mac limit. No size change was selected. The Windows release executable therefore stays at 19,787,413 bytes, for 0 bytes saved. The search covered cumulative prefixes and the reported isolated variants, so other subsets remain unmeasured.
 
-The retained Windows compiler passed O0/O3 smoke fixtures, C ABI and assembly object checks, mixed Rust ABI checks.
+The retained Windows compiler passed O0/O3 smoke fixtures, C ABI and assembly object checks and mixed Rust ABI checks.
+
+### Fixed design input
+
+Across 6 further alternating rounds, all three prefixes used the same serialized 10,000-node snapshot and the same three streams of 1,000 remote updates. Each process verified that its reader and writer produced identical documents. These runs isolate the design workloads and are reported separately from the seven-scenario selection.
+
+| Prefix | Design-import minimum cycles | Change vs previous minimum | Median paired change |
+|---|---:|---:|---:|
+| `c9d2015` | 3,527,415,843 | — | — |
+| `1381b39` | 3,574,419,024 | +1.333% | +2.246% |
+| `f4e7206` | 3,630,154,234 | +1.559% | -1.835% |
+
+The home-space increment stayed above the +0.5% threshold on this fixed input (+1.333%).
+
+Cleanup inlining raised the fixed-input minimum by 1.559% while the median paired change was -1.835%. Its direction is less consistent across comparisons than the home-space result.
 
 ## Remaining leads
 
-1. Profile the Windows design-import replay with and without incoming home-space allocation. Use the same serialized snapshot and updates on both sides and inspect the hottest frame accesses.
+1. Profile the home-space and cleanup-inlining steps across multiple serialized design snapshots. Compare the hottest frame accesses and inlined call sites on each snapshot.
 2. Isolate the compact instruction forms on the Rosetta typing path. Compact encoding alone raised typing instructions by 3.361%, while the prefix with register reuse met the Intel Mac limit.
 3. Attribute the small quiet-PC cold-build difference by timing the final link and cache writes separately, alternating the old compiler, current compiler and cache revert. The later control changed the wall-time ranking.
