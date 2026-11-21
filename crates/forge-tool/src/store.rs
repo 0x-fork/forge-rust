@@ -511,22 +511,38 @@ impl Store {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut tmp = dest.as_os_str().to_owned();
-        tmp.push(format!(".forge-tmp-{}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
-        let _ = fs::remove_file(&tmp);
+        // Keep the temporary name independent of the artifact: a valid
+        // 255-character filename has no room for a suffix. Reserve a new
+        // sibling even when another restore is running in this process.
+        let direct_write = cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"));
+        let (tmp, new_file) = loop {
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = dest.with_file_name(format!(".forge-tmp-{}-{n}", std::process::id()));
+            if tmp == dest { continue; }
+            if !direct_write && try_clone(&blob, &tmp) {
+                break (tmp, None);
+            }
+            match fs::File::create_new(&tmp) {
+                Ok(file) => break (tmp, Some(file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
         let done = (|| {
-            // Writing verified data directly speeds up NTFS artifact replay.
-            // Keep the system copy for PE images: Cargo executes or loads
-            // them immediately, and their end-to-end restore is faster that way.
-            let method = if cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"))
-            {
-                let data = verified_bytes(&blob, sha)?;
-                fs::File::create_new(&tmp)?.write_all(&data)?;
+            // Windows can restore ordinary artifacts from verified bytes.
+            // Keep the native file copy for executables and DLLs.
+            let method = if direct_write {
+                new_file.unwrap().write_all(&verified_bytes(&blob, sha)?)?;
                 Method::Copy
             } else {
-                let method = clone_or_copy(&blob, &tmp)?;
+                let method = if new_file.is_some() {
+                    drop(new_file);
+                    fs::copy(&blob, &tmp)?;
+                    Method::Copy
+                } else {
+                    Method::Clone
+                };
                 verified_bytes(&tmp, sha)?;
                 #[cfg(unix)]
                 fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
@@ -923,6 +939,22 @@ mod tests {
         assert!(store.materialize(&"0".repeat(64), &dir.join("nope"), false).is_err());
         assert!(!dir.join("nope").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_supports_long_paths_and_full_length_artifact_names() {
+        let dir = test_dir("long-restore");
+        let deep = dir.join("project".repeat(15)).join("worktree".repeat(16));
+        let store = Store::open(&deep.join("store")).unwrap();
+        let bytes = b"compiled artifact";
+        let sha = store.ingest_bytes(bytes).unwrap();
+        for suffix in [".rlib", ".exe"] {
+            let name = "x".repeat(255 - suffix.len()) + suffix;
+            let dest = deep.join("target/release/deps").join(name);
+            store.materialize(&sha, &dest, true).unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), bytes);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
