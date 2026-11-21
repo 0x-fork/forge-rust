@@ -44,7 +44,7 @@ pub(crate) enum Role {
     /// Write the crate module to this path.
     Write(PathBuf),
     /// Link the modules at these paths into the crate module.
-    Link(Vec<PathBuf>),
+    Link { paths: Vec<PathBuf>, localize_statics: bool },
 }
 
 pub(crate) fn enabled() -> bool {
@@ -141,7 +141,13 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         }
     }
     deps.sort();
-    if deps.is_empty() { Role::None } else { Role::Link(deps) }
+    if deps.is_empty() { return Role::None; }
+    let localize_statics = tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+        && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::None
+        && tcx.sess.opts.cg.link_dead_code != Some(true)
+        && !tcx.sess.opts.unstable_opts.export_executable_symbols
+        && tcx.sess.opts.cg.link_args.is_empty();
+    Role::Link { paths: deps, localize_statics }
 }
 
 // ---- libraries without native code ----

@@ -30,6 +30,7 @@ mod stub {
         pub verify: bool,
         pub threads: usize,
         pub function_sections: bool,
+        pub private_statics: Vec<String>,
         pub import_redirects: Vec<(String, String)>,
         pub system_alloc: Option<SystemAlloc>,
     }

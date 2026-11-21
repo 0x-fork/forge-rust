@@ -59,3 +59,12 @@ pub extern "sysv64" fn weighted(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, 
 pub extern "C" fn invoke_sysv(f: extern "sysv64" fn(u64, u64, u64, u64, u64, u64, u64, f64) -> u64) -> u64 {
     f(1, 2, 3, 4, 5, 6, 7, 11.0)
 }
+
+static ASM_WORD: u64 = 0x1234_5678;
+
+#[inline(never)]
+pub fn private_asm_word() -> u64 {
+    let value: u64;
+    unsafe { core::arch::asm!("mov {value}, [rip + {word}]", value = out(reg) value, word = sym ASM_WORD, options(readonly, nostack, preserves_flags)) };
+    value
+}

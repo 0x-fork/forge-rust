@@ -148,7 +148,7 @@ impl CodegenBackend for ForgeCodegenBackend {
             panic!("FORGE_TEST_PANIC: asked to panic in this crate");
         }
         driver::note_deferred_deps(tcx);
-        if let lto::Role::Link(paths) = driver::lto_role(tcx)
+        if let lto::Role::Link { paths, .. } = driver::lto_role(tcx)
             && std::env::var_os("FORGE_LTO_ONLY").is_none() {
                 // The crate's source, as rustc hashed it while reading: all
                 // the cache needs to guess that nothing changed.

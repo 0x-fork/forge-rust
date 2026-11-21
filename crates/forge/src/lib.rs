@@ -34,6 +34,10 @@ pub struct CompileOptions {
     /// allocator: calls whose alignment is known to be small enough (after
     /// optimization) call the C function directly.
     pub system_alloc: Option<SystemAlloc>,
+    /// Rust statics visible to other input modules but private to the final
+    /// executable. Resolve them after optimization to preserve its inlining
+    /// decisions for code that remains live.
+    pub private_statics: Vec<String>,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -60,6 +64,7 @@ impl Default for CompileOptions {
             threads: 0,
             function_sections: true,
             import_redirects: Vec::new(),
+            private_statics: Vec::new(),
             system_alloc: None,
         }
     }
@@ -171,6 +176,14 @@ pub fn compile_module_hooked(
     }
     for (from, to) in &opts.import_redirects {
         module.decls.redirect_import(from, to);
+    }
+    if !opts.private_statics.is_empty() {
+        for name in &opts.private_statics {
+            if let Some(id) = module.decls.data_by_name(name) {
+                module.decls.datas[id.index()].linkage = ir::Linkage::Local;
+            }
+        }
+        forge_opt::inline::remove_dead_functions(&mut module);
     }
     lap("prepare");
     let (funcs, mut stats) = compile_functions(&*isa, &module, opts.threads)?;
