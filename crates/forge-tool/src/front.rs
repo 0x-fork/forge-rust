@@ -18,7 +18,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::sha256::{self, Sha256};
+use crate::sha256::Sha256;
 use crate::store::{self, GcOpts, Store, human};
 use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
 
@@ -435,6 +435,22 @@ fn find_plugin() -> Option<PathBuf> {
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| e.parent().map(Path::to_path_buf));
     let candidates = [exe_dir.map(|d| d.join(PLUGIN)), Some(store::forge_home().join("backend").join(PLUGIN))];
     candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+/// Hash the entire backend on each invocation. BLAKE3 streams efficiently
+/// on x86, including CPUs without SHA extensions.
+#[cfg(target_arch = "x86_64")]
+fn backend_digest(plugin: &Path) -> std::io::Result<String> {
+    let file = fs::File::open(plugin)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file)?;
+    Ok(format!("blake3-{}", hash.finalize().to_hex()))
+}
+
+// Keep the native SHA-256 fast path and its existing cache generation on Arm.
+#[cfg(not(target_arch = "x86_64"))]
+fn backend_digest(plugin: &Path) -> std::io::Result<String> {
+    fs::read(plugin).map(|data| crate::sha256::hex_of(&data))
 }
 
 fn version_marker(plugin: &Path) -> PathBuf {
@@ -1030,7 +1046,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             } else {
                 cmd.env_remove("__FORGE_UNWIND");
             }
-            let hash = fs::read(&plugin).map(|d| sha256::hex_of(&d)).unwrap_or_default();
+            let hash = backend_digest(&plugin).unwrap_or_default();
             let backend_id = format!("forge:{hash}");
             cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", &backend_id);
             // Host code is compiled for the machine that builds: the one
