@@ -515,22 +515,31 @@ impl Store {
         tmp.push(format!(".forge-tmp-{}", std::process::id()));
         let tmp = PathBuf::from(tmp);
         let _ = fs::remove_file(&tmp);
-        let method = clone_or_copy(&blob, &tmp)?;
         let done = (|| {
-            // Verify the actual bytes about to be published, including
-            // a same-length file left by an interrupted or damaged cache.
-            verified_bytes(&tmp, sha)?;
             #[cfg(windows)]
-            let _ = exec;
-            #[cfg(unix)]
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
-            fs::File::options().write(true).open(&tmp)?.set_modified(SystemTime::now())?;
-            fs::rename(&tmp, dest)
+            let method = {
+                // A new NTFS file needs a private copy. Hash the bytes we
+                // write instead of copying the blob and reading it again.
+                let data = verified_bytes(&blob, sha)?;
+                fs::File::create_new(&tmp)?.write_all(&data)?;
+                let _ = exec;
+                Method::Copy
+            };
+            #[cfg(not(windows))]
+            let method = {
+                let method = clone_or_copy(&blob, &tmp)?;
+                verified_bytes(&tmp, sha)?;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
+                fs::File::options().write(true).open(&tmp)?.set_modified(SystemTime::now())?;
+                method
+            };
+            fs::rename(&tmp, dest)?;
+            Ok(method)
         })();
         if done.is_err() {
             let _ = fs::remove_file(&tmp);
         }
-        done.map(|()| method)
+        done
     }
 
     fn unit_dir(&self, k1: &str) -> PathBuf {
