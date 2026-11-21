@@ -1731,7 +1731,42 @@ fn is_sysroot_crate(args: &[String]) -> bool {
 /// Is standard input the null device (nothing to read)?
 #[cfg(windows)]
 fn stdin_is_null() -> bool {
-    false // Skip caching probes that depend on stdin.
+    use std::os::windows::io::AsRawHandle;
+    windows_null_handle(io::stdin().as_raw_handle())
+}
+
+#[cfg(windows)]
+fn windows_null_handle(handle: std::os::windows::io::RawHandle) -> bool {
+    use std::ffi::c_void;
+    // GetFileType also identifies consoles and serial ports as character
+    // devices. Query the existing handle's object name without reading it.
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn GetFileType(handle: *mut c_void) -> u32; }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryObject(handle: *mut c_void, class: i32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
+    }
+    const FILE_TYPE_CHAR: u32 = 2;
+    const OBJECT_NAME_INFORMATION: i32 = 1;
+    // OBJECT_NAME_INFORMATION starts with a UNICODE_STRING, followed by
+    // the UTF-16 name. A longer name cannot match and the query may fail.
+    #[repr(C)]
+    struct Name {
+        len: u16,
+        capacity: u16,
+        buffer: *const u16,
+        text: [u16; 13],
+    }
+    let mut name = Name { len: 0, capacity: 0, buffer: std::ptr::null(), text: [0; 13] };
+    // The synchronous call writes into this aligned buffer. Compare only
+    // when the returned string designates the inline storage we provided.
+    unsafe {
+        GetFileType(handle) == FILE_TYPE_CHAR
+            && NtQueryObject(handle, OBJECT_NAME_INFORMATION, (&raw mut name).cast(), size_of::<Name>() as u32, std::ptr::null_mut()) == 0
+            && name.buffer == name.text.as_ptr()
+            && name.len == 24
+            && name.text[..12].iter().copied().eq(r"\Device\Null".encode_utf16())
+    }
 }
 
 #[cfg(unix)]
@@ -1749,13 +1784,26 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     let version = args.len() == 1 && args[0] == "-vV";
     // `rustc - --crate-name ___ --print=file-names --print=cfg ...
     // [--target T] [RUSTFLAGS]`: the crate is the (empty) standard input.
-    let mut target_info = args.first().is_some_and(|a| a == "-") && args.iter().any(|a| a.starts_with("--print"));
+    let mut target_info = args.first().is_some_and(|a| a == "-");
+    let mut prints = false;
     let mut i = 1;
     while target_info && i < args.len() {
         let a = args[i].as_str();
         i += 1;
-        let two = matches!(a, "--crate-name" | "--crate-type" | "--target" | "--cfg" | "--check-cfg" | "-C" | "-Z" | "--print");
-        let one = ["--print=", "--crate-type=", "--target=", "--cfg=", "--check-cfg=", "-C", "-Z", "-W", "-A"].iter().any(|p| a.starts_with(p));
+        // A print request may write to a named output file. Cargo only asks
+        // for these stdout answers on an empty input.
+        if a == "--print" || a.starts_with("--print=") {
+            let value = a.strip_prefix("--print=").or_else(|| {
+                let value = args.get(i)?;
+                i += 1;
+                Some(value.as_str())
+            });
+            target_info = matches!(value, Some("file-names" | "sysroot" | "split-debuginfo" | "crate-name" | "cfg"));
+            prints = true;
+            continue;
+        }
+        let two = matches!(a, "--crate-name" | "--crate-type" | "--target" | "--cfg" | "--check-cfg" | "-C" | "-Z");
+        let one = ["--crate-type=", "--target=", "--cfg=", "--check-cfg=", "-C", "-Z", "-W", "-A"].iter().any(|p| a.starts_with(p));
         if two && i < args.len() {
             i += 1;
         } else if !one {
@@ -1764,7 +1812,7 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     }
     // `-C target-cpu=native` asks about this machine, and the answers may
     // be on a disk that several machines share.
-    if !(version || target_info) || args.iter().any(|a| a.contains("native")) {
+    if !(version || (target_info && prints)) || args.iter().any(|a| a.contains("native")) {
         return None;
     }
     let mut h = Sha256::new();
@@ -1783,6 +1831,11 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     // What rustc itself reads from the environment (`RUSTC_BOOTSTRAP`,
     // ...). Target specifications found through `RUST_TARGET_PATH` are
     // files no argument names.
+    #[cfg(windows)]
+    let env = env.map(|(mut name, value)| {
+        name.make_ascii_uppercase();
+        (name, value)
+    });
     let env: BTreeMap<String, String> = env.filter(|(k, _)| k.starts_with("RUST") || k.ends_with("_DEPLOYMENT_TARGET")).collect();
     if env.contains_key("RUST_TARGET_PATH") {
         return None;
@@ -2665,6 +2718,18 @@ mod tests {
         fs::remove_dir_all(&f.dir).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn only_the_null_device_can_replay_a_stdin_probe() {
+        use std::os::windows::io::AsRawHandle;
+        let null = fs::File::open("NUL").unwrap();
+        assert!(windows_null_handle(null.as_raw_handle()));
+        let file = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(!windows_null_handle(file.as_raw_handle()));
+        let (pipe, _writer) = io::pipe().unwrap();
+        assert!(!windows_null_handle(pipe.as_raw_handle()));
+    }
+
     #[test]
     fn probes_are_cargos_questions_and_nothing_else() {
         let f = Fixture::new("probe");
@@ -2691,11 +2756,17 @@ mod tests {
         // option this does not know, this machine's CPU.
         assert!(key(&f.cmdline(), &[]).is_none());
         assert!(key("src/lib.rs --crate-name foo --print=file-names", &[]).is_none());
+        assert!(key("- --print cfg", &[]).is_some());
+        assert!(key("- --print=cfg=result.txt", &[]).is_none());
+        assert!(key("- --print cfg=result.txt", &[]).is_none());
+        assert!(key("- --crate-type=bin", &[]).is_none());
         assert!(key("--version", &[]).is_none());
         assert!(key("-vV --sysroot /x", &[]).is_none());
         assert!(key(&format!("{info} --sysroot /x"), &[]).is_none());
         assert!(key(&format!("{info} -C target-cpu=native"), &[]).is_none());
         assert!(key(info, &[("RUST_TARGET_PATH", "/specs")]).is_none());
+        #[cfg(windows)]
+        assert!(key(info, &[("Rust_Target_Path", "/specs")]).is_none());
         let _ = fs::remove_dir_all(&f.dir);
     }
 
