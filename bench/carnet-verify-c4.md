@@ -1,5 +1,9 @@
 # Cycle 4 Carnet verification
 
+**Selection.** Keep the build cache in `4c98fa4`. Select zero size commits. The full stack saved 332,040 bytes on Windows and raised design-import cycles by 1.983% across six interleaved pairs. Every measured size configuration missed the +0.5% gate on at least one platform.
+
+On the quiet Windows PC, three interleaved cold pairs gave a 1.04% wall-time increase and a 0.89% CPU increase. Reverting the cache failed to make cold builds consistently faster and increased minimum edit CPU from 16.188 to 18.547 s.
+
 ## Quiet-PC cold builds
 
 The native Windows x64 GNU PC used the pinned 13 November nightly, 12 Cargo jobs, a pre-fetched private Cargo home shared by both compilers, and `--locked --offline`. Before each cold build the runner removed the target, Forge store and Forge home. Source, compiler installation, output and temp paths were fixed. The old compiler retained its release symbols and the new compiler used the project's release packaging. Each cold build was followed by a no-op and the same final-crate literal edit. `bench/windows/measure.c` timed wall and process-tree CPU. PE timestamp insertion was disabled for this build-time experiment.
@@ -36,6 +40,14 @@ Both series completed seven rounds. The full stack met the +0.5% limit on both M
 
 On arm64, the baseline, padding-only and register-reuse prefix benchmarks had identical full-file SHA-256 hashes. Sixteen alternating rounds of these identical binaries gave sync changes of +0.662% and +0.505% respectively. Even identical code can cross the stated gate on this concurrent scenario.
 
+### Ordinary Mac executable sizes
+
+| Target | Baseline bytes | Through register reuse | Full stack | Full-stack bytes saved |
+|---|---:|---:|---:|---:|
+| aarch64 | 13,172,208 | — | 13,129,056 | 43,152 |
+| x86_64 | 15,880,496 | 15,831,344 | 15,799,248 | 81,248 |
+
+
 ## Mac build-cache comparison
 
 Three alternating rounds used an empty store, target and home for each cold build. Each build was followed by a final-crate literal edit. The current cache writes the selected dependency IR. A trial stored the byte ranges of omitted bodies and a digest of the source module, then reconstructed the selection from the original sidecars. Another compiler reverted only `4c98fa4`. All nine cold executables had the same full-file SHA-256, as did all nine edited executables. The first round shared the host with other compiler builds.
@@ -71,3 +83,52 @@ Across seven more interleaved realworld no-op pairs, current and revert minima w
 The cumulative x86 compiler through `c9d2015` passed release tests for the touched backend and optimizer crates, the driver and the rustc plugin. It matched LLVM stdout and exit status for all 24 standalone Rust programs at O0 and O3 on both Macs and both glibc Linux targets. The Linux arm64 inline-assembly fixture used its required CRC feature. The x64 Linux atomic128 fixture used a CX16 target specification with 128-bit atomics, rebuilt standard libraries and libatomic. Both Linux end-to-end suites, both 40-case Linux unwind runs and the Intel Mac end-to-end suite passed. The exact cache-revert trial separately passed both the Forge Cargo and lazy-library integration suites.
 
 The standalone padding change passed the same Mac and Linux fixture, release, end-to-end and unwind checks as the register-reuse prefix. Both Linux workloads matched LLVM stdout. On x86_64 Linux, adding the prefix reduced realworld from 2,253,568 to 2,249,472 bytes and kept synbench at 1,278,064 bytes. On arm64 Linux, realworld stayed at 1,997,560 bytes and synbench at 1,214,416 bytes.
+
+## Native Windows runtime bisection
+
+The first five candidates are successive prefixes of the size branch on `110f62b`. The AArch64 literal pool changes only the AArch64 emitter and is included in the full stack. The last column applies the Win64 padding change alone. The seven original scenarios used process cycles from `QueryProcessCycleTime`, with `bench/windows/measure.c` wrapping each executable. The size and runtime builds used default Forge flags. Timestamp suppression was confined to the separate build-time experiment.
+
+The compact-only and compact-plus-padding stages already missed the Intel Mac gate. They stopped at four full Windows rounds under the deadline. The other columns continued with their common baseline. Percentages use only the rounds shared by each pair.
+
+| Scenario | Baseline min (4) | Baseline min (all) | Compact | Add padding change | Add register reuse | Add home space | Full stack | Padding alone |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Page open | 226,395,782 | 226,395,782 | +0.979% | +0.392% | +0.733% | +0.608% | +0.038% | +1.668% |
+| Typing | 80,325 | 78,021 | -8.606% | -3.279% | +0.420% | +0.420% | -1.268% | -8.862% |
+| Sync | 67,464,978,712 | 67,464,978,712 | -2.730% | -1.067% | -0.577% | -0.769% | -0.315% | -0.808% |
+| Compaction | 282,545,488 | 282,545,488 | -1.430% | -1.614% | -1.595% | -2.550% | -1.395% | -1.412% |
+| Design open | 503,489,340 | 503,489,340 | +1.784% | +0.870% | +1.577% | +0.755% | +0.701% | +2.347% |
+| Design import | 3,478,857,867 | 3,478,857,867 | -0.868% | -0.909% | -0.633% | +1.685% | +1.983% | +0.664% |
+| Local edit | 204,434 | 203,775 | +1.287% | +2.898% | +0.323% | -0.162% | -1.939% | +0.808% |
+
+| Compared with preceding stage | Complete pairs | Import change of minima | Median paired import change | Ordinary executable bytes | Bytes saved vs baseline |
+|---|---:|---:|---:|---:|---:|
+| Baseline | — | — | — | 19,787,413 | 0 |
+| `181b4ba` | 4 | -0.868% | -0.273% | 19,772,565 | 14,848 |
+| `42279c5` | 4 | -0.041% | +0.650% | 19,624,085 | 163,328 |
+| `c9d2015` | 4 | +0.278% | +0.066% | 19,575,553 | 211,860 |
+| `1381b39` | 6 | +2.333% | +2.664% | 19,490,703 | 296,710 |
+| `f4e7206` | 6 | +0.293% | +0.830% | 19,455,373 | 332,040 |
+| `42279c5 alone` | 6 | +0.664% | +0.870% | 19,638,933 | 148,480 |
+
+Design-import process cycles in millions for each complete round, rounded to one decimal.
+
+| Round | Baseline | Through register reuse | Add home space | Full stack |
+|---:|---:|---:|---:|---:|
+| 1 | 3,566.7 | 3,465.6 | 3,537.5 | 3,600.0 |
+| 2 | 3,491.9 | 3,516.6 | 3,671.0 | 3,956.3 |
+| 3 | 3,478.9 | 3,456.8 | 3,551.7 | 3,547.8 |
+| 4 | 3,574.0 | 3,578.1 | 3,670.6 | 3,614.4 |
+| 5 | 3,567.8 | 3,534.7 | 3,714.3 | 3,861.6 |
+| 6 | 5,914.8 | 3,591.6 | 3,683.6 | 3,647.2 |
+
+With the full size stack, the design-import minimum rose from 3,478,857,867 to 3,547,841,083 cycles (+1.983%, 6 interleaved pairs). The earlier result was +6.97%. Adding incoming home-space allocation in `1381b39` changed design import by +2.333% for the minima (+2.664% median of 6 paired changes). Adding cleanup inlining in `f4e7206` changed it by +0.293% for the minima (+0.830% median of 6 paired changes). The intervening AArch64 change has no x86 emitter effect.
+
+Every Windows prefix and the padding-only build exceeded the +0.5% limit in at least one original scenario. The isolated AArch64 literal-pool change and cleanup inlining separately missed the Mac limit. No size change was selected. The Windows release executable therefore stays at 19,787,413 bytes, for 0 bytes saved.
+
+The retained Windows compiler passed O0/O3 smoke fixtures, C ABI and assembly object checks, mixed Rust ABI checks.
+
+## Remaining leads
+
+1. Profile the Windows design-import replay with and without incoming home-space allocation. Use the same serialized snapshot and updates on both sides and inspect the hottest frame accesses.
+2. Isolate the compact instruction forms on the Rosetta typing path. Compact encoding alone raised typing instructions by 3.361%, while the prefix with register reuse met the Intel Mac limit.
+3. Attribute the small quiet-PC cold-build difference by timing the final link and cache writes separately, alternating the old compiler, current compiler and cache revert. The later control changed the wall-time ranking.
