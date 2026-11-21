@@ -27,7 +27,7 @@
 //!
 //! ## Dependency identity
 //!
-//! Next to each output file `F` the wrapper leaves a small id file holding
+//! Next to a Rust dependency artifact `F` the wrapper leaves a small id file holding
 //! `K1` and `sha256(F)`. A dependent verifies the bytes before using
 //! `H(K1, sha256(F))` as the id of its `--extern`. Since
 //! `K1` contains the ids of the unit's own dependencies, an id covers the
@@ -682,6 +682,11 @@ fn stamp(md: &fs::Metadata) -> String {
 
 /// Records the identity of an output file next to it (see module doc).
 fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
+    // The plugin reads the Forge IR directly. Cargo never passes it as
+    // --extern, so no downstream wrapper will consult an id for it.
+    if artifact.extension().is_some_and(|ext| ext == "forge-lto") {
+        return;
+    }
     let path = id_file(artifact);
     let _ = fs::create_dir_all(path.parent().unwrap());
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
