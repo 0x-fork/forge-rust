@@ -560,7 +560,7 @@ fn eh_frame(
                 let mut name = b".gcc_except_table.".to_vec();
                 name.extend_from_slice(decls.func(*id).name.as_bytes());
                 let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
-                obj.set_section_data(et, cf.lsda.clone(), 4);
+                obj.set_section_data(et, cf.lsda.clone(), crate::lsda_align(&cf.lsda));
                 et
             });
             data.push(4); // augmentation data length

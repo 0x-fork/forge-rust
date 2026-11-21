@@ -28,6 +28,7 @@ fn main() {
         function_sections: false,
         import_redirects: Vec::new(),
         system_alloc: None,
+        private_statics: Vec::new(),
     };
     let (mut wall, mut cpu) = (f64::MAX, f64::MAX);
     let mut object = Vec::new();

@@ -502,7 +502,7 @@ pub(crate) fn write(
                     });
                     // Linker-private: not in the linked symbol table.
                     obj.symbol_mut(sym).name = format!("lGCC_except_table{k}").into_bytes();
-                    obj.add_symbol_data(sym, et, table, 4);
+                    obj.add_symbol_data(sym, et, table, crate::lsda_align(table));
                     sym
                 });
                 obj.add_relocation(cu, Relocation { offset: at, symbol: sym, addend: 0, flags: abs })

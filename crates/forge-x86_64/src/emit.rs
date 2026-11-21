@@ -1151,6 +1151,17 @@ fn emit_body(
                 packed = em.avx2(mi, packed, more);
             } else {
                 em.emit_inst(&mi, next, forward, &lc.jt_targets, flags_live)?;
+                if em.frame.win64 && matches!(mi, MInst::Call { .. } | MInst::CallInd { .. }) {
+                    // The Windows unwinder classifies a caller by its return PC.
+                    // Keep a byte before an epilogue or a block boundary. These
+                    // instructions always emit body code, even without RA edits.
+                    let body_follows = i + 1 < mb.end && matches!(lc.insts[i as usize + 1],
+                        MInst::Load { .. } | MInst::Store { .. } | MInst::StoreImm { .. }
+                        | MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::CmpMem { .. } | MInst::CmpMemImm { .. }
+                        | MInst::Test { .. } | MInst::TestImm { .. } | MInst::TestMemImm { .. }
+                        | MInst::Call { .. } | MInst::CallInd { .. });
+                    if !body_follows { em.b(0x90); }
+                }
             }
         }
     }
@@ -1432,11 +1443,6 @@ impl Emitter<'_> {
             self.unwind_barriers.push(start);
         }
         self.last_call = (start, self.pos() - start);
-        if self.frame.win64 {
-            // Windows classifies a frame by its return PC. If that address is
-            // in an epilogue or past the function, it can skip the handler.
-            self.b(0x90);
-        }
     }
 
     // ------------------------------------------------------------ frame

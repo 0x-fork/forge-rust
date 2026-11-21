@@ -1539,3 +1539,30 @@ fn alt_cases(t: &mut Table) {
 fn encodings_match_the_assembler() {
     check("main", &cases());
 }
+
+#[test]
+fn win64_return_pc_stays_outside_the_epilogue() {
+    // Taking a stack address prevents the final call from becoming a tail jump.
+    let ir = r#"
+decl @use(ptr) import
+decl @step() import
+func @calls() export {
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  call @use(p)
+  call @step()
+  return
+}
+"#;
+    let module = forge_ir::parse::parse_module(ir).unwrap();
+    let isa = forge_x86_64::isa(forge_codegen::Triple::parse("x86_64-pc-windows-gnu").unwrap());
+    let id = module.decls.func_by_name("calls").unwrap();
+    let body = module.bodies[id.index()].as_ref().unwrap();
+    let code = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap();
+    let return_pcs: Vec<_> = code.relocs.iter()
+        .filter(|r| r.kind == forge_codegen::RelocKind::X86CallPc32)
+        .map(|r| code.code[r.offset as usize + 4])
+        .collect();
+    assert_eq!(return_pcs, [0xe8, 0x90]);
+}

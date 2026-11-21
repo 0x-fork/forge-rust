@@ -40,16 +40,20 @@ pub(crate) fn local_names<'a>(
             && decls.func_by_name(path).is_none()
             && decls.data_by_name(path).is_none()
         {
+            // Reserve the shortened name for one definition. Keeping the
+            // longest removable suffix saves the most string-table bytes.
             owners
                 .entry(path)
-                .and_modify(|owner| *owner = None)
-                .or_insert(Some(*id));
+                .and_modify(|owner| {
+                    if decls.func(*owner).name.len() < d.name.len() {
+                        *owner = *id;
+                    }
+                })
+                .or_insert(*id);
         }
     }
     for (name, owner) in owners {
-        if let Some(id) = owner {
-            names.insert(id, name);
-        }
+        names.insert(owner, name);
     }
     names
 }
@@ -81,7 +85,11 @@ mod tests {
             })
             .collect();
         let short = local_names(&m.decls, &funcs);
-        assert_eq!(short.len(), 2);
+        assert_eq!(short.len(), 3);
+        // One of the instantiations can use the path. Its sibling retains
+        // its full spelling, so addresses remain distinguishable by name.
+        assert_eq!(short[&funcs[2].0], "_RNvC3foo3dup");
+        assert!(!short.contains_key(&funcs[3].0));
         for (i, expected) in ["_RNvC3foo3one", "_RNvC3foo3two"].iter().enumerate() {
             let value = short[&funcs[i].0];
             assert_eq!(value, *expected);

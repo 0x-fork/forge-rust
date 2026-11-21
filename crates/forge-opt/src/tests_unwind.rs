@@ -66,6 +66,35 @@ decl @sink(i64) import nounwind
 decl @opaque(i64) -> i64 import
 "#;
 
+#[test]
+fn final_nounwind_proofs_stop_at_interposable_definitions() {
+    let mut m = parse(r#"
+unwind
+func @leaf() local {
+block0:
+  return
+}
+func @private_caller() local {
+block0:
+  call @leaf()
+  return
+}
+func @replaceable() weak {
+block0:
+  return
+}
+func @calls_replaceable() local {
+block0:
+  call @replaceable()
+  return
+}
+"#);
+    fnattr::mark_local_nounwind(&mut m);
+    let proven = |name| m.decls.func(m.decls.func_by_name(name).unwrap()).nounwind;
+    assert!(proven("leaf") && proven("private_caller"));
+    assert!(!proven("replaceable") && !proven("calls_replaceable"));
+}
+
 fn vals(xs: &[u64]) -> Vec<Val> {
     xs.iter().map(|&x| Val::u64(x)).collect()
 }

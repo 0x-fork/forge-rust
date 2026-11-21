@@ -2,7 +2,7 @@
 //! This runs while building Forge. Compiling user code uses only native
 //! COFF archive members and the ordinary MinGW linker and import libraries.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
@@ -146,7 +146,6 @@ fn split(native: &object::File<'_>, bytes: &[u8], id: u64, members: &mut Members
     let mut groups = BTreeMap::<String, Vec<object::SectionIndex>>::new();
     let mut names = HashMap::new();
     let mut definitions = HashMap::<_, Vec<_>>::new();
-    let mut targets = HashSet::new();
     for sec in f.sections() {
         let name = sec.name()?;
         if name.starts_with(".debug") {
@@ -170,11 +169,36 @@ fn split(native: &object::File<'_>, bytes: &[u8], id: u64, members: &mut Members
             }
         };
         groups.entry(key).or_default().push(sec.index());
-        for (_, r) in sec.relocations() {
+    }
+    // LLVM's .pdata commonly refers to a section symbol at the same
+    // address as the function. Keep one relocation target at that address.
+    let mut named = HashMap::new();
+    for sym in f.symbols().filter(|s| s.is_definition()) {
+        let location = (sym.section_index(), sym.address());
+        if sym.is_global() {
+            named.insert(location, sym.index());
+        } else if sym.kind() == SymbolKind::Text {
+            named.entry(location).or_insert(sym.index());
+        }
+    }
+    let owner: HashMap<_, _> = groups.values().enumerate()
+        .flat_map(|(n, sections)| sections.iter().map(move |&s| (s, n))).collect();
+    let mut canonical = HashMap::new();
+    let mut targets = HashMap::<_, bool>::new();
+    for (&sec, &source) in &owner {
+        for (_, r) in f.section_by_index(sec)?.relocations() {
             let RelocationTarget::Symbol(i) = r.target() else {
                 return Err("non-symbol relocation".into());
             };
-            targets.insert(i);
+            let sym = f.symbol_by_index(i)?;
+            let target = if sym.is_local() {
+                named.get(&(sym.section_index(), sym.address())).copied().unwrap_or(i)
+            } else {
+                i
+            };
+            canonical.insert(i, target);
+            let cross_member = sym.section_index().and_then(|s| owner.get(&s)) != Some(&source);
+            *targets.entry(target).or_default() |= cross_member;
         }
     }
     for sym in f.symbols() {
@@ -182,13 +206,16 @@ fn split(native: &object::File<'_>, bytes: &[u8], id: u64, members: &mut Members
         if sym.is_weak() || sym.is_common() {
             return Err("unsupported weak or common symbol".into());
         }
-        if sym.is_local() && !targets.contains(&i) {
+        if sym.is_local() && !targets.contains_key(&i) {
             if sym.kind() == SymbolKind::Text && sym.is_definition() {
                 definitions.entry(sym.section_index().unwrap()).or_default().push(i);
             }
             continue;
         }
-        let name = if sym.is_local() {
+        let name = if sym.is_local() && !targets[&i] {
+            // Only cross-member references need an archive-index entry.
+            if sym.kind() == SymbolKind::Text { sym.name_bytes()?.to_vec() } else { b".Ls".to_vec() }
+        } else if sym.is_local() {
             format!("__forge_std_{id:x}_{:x}", i.0).into_bytes()
         } else {
             sym.name_bytes()?.to_vec()
@@ -220,17 +247,18 @@ fn split(native: &object::File<'_>, bytes: &[u8], id: u64, members: &mut Members
             for &i in definitions.get(&index).into_iter().flatten() {
                 let sym = f.symbol_by_index(i)?;
                 let kind = if s.kind() == SectionKind::Text { SymbolKind::Text } else { SymbolKind::Data };
-                if sym.is_local() && sym.kind() == SymbolKind::Text {
+                if sym.is_local() && sym.kind() == SymbolKind::Text && targets.get(&i) != Some(&false) {
                     let mut label =
                         external(sym.name_bytes()?.into(), kind, SymbolSection::Section(dest), sym.address());
                     label.scope = SymbolScope::Compilation;
                     w.add_symbol(label);
                 }
                 if let Some(name) = names.get(&i) {
-                    symbols.insert(
-                        i,
-                        w.add_symbol(external(name.clone(), kind, SymbolSection::Section(dest), sym.address())),
-                    );
+                    let mut label = external(name.clone(), kind, SymbolSection::Section(dest), sym.address());
+                    if sym.is_local() && !targets[&i] {
+                        label.scope = SymbolScope::Compilation;
+                    }
+                    symbols.insert(i, w.add_symbol(label));
                 }
             }
             sections_out.push((s, dest));
@@ -238,6 +266,7 @@ fn split(native: &object::File<'_>, bytes: &[u8], id: u64, members: &mut Members
         for (s, dest) in sections_out {
             for (offset, r) in s.relocations() {
                 let RelocationTarget::Symbol(i) = r.target() else { unreachable!() };
+                let i = canonical[&i];
                 let name = names.get(&i).ok_or("unhandled relocation target")?;
                 let sym = *symbols.entry(i).or_insert_with(|| {
                     w.add_symbol(external(name.clone(), SymbolKind::Unknown, SymbolSection::Undefined, 0))

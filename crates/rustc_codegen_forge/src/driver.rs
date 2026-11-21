@@ -151,7 +151,7 @@ pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> crate::lto::Role {
     ROLE.get_or_init(|| crate::lto::role(tcx)).clone()
 }
 
-/// Whether a function rustc gave `Hidden` visibility can only be referenced
+/// Whether an item rustc gave `Hidden` visibility can only be referenced
 /// from this crate: rustc's own `can_be_internalized` (it makes such a
 /// function internal itself when one CGU holds all its users). Not the
 /// symbols the linker resolves across crates: std-internal symbols
@@ -210,6 +210,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         threads: 1,
         function_sections: tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections),
         import_redirects: allocator_redirects(tcx),
+        private_statics: Vec::new(),
         system_alloc: system_alloc(tcx),
     }
 }
@@ -338,7 +339,28 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
                 crate::asm::codegen_naked_fn(&mut mcx, instance, data.linkage, data.visibility)
             }
             MonoItem::Fn(instance) => crate::base::codegen_fn(&mut mcx, instance),
-            MonoItem::Static(def_id) => crate::constant::codegen_static(&mut mcx, def_id),
+            MonoItem::Static(def_id) => {
+                crate::constant::codegen_static(&mut mcx, def_id);
+                if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+                    && !matches!(lto, crate::lto::Role::None) && !is_compiler_builtins
+                    && tcx.sess.opts.cg.link_dead_code != Some(true)
+                    && def_id.as_local().is_some_and(|id| !tcx.effective_visibilities(()).is_exported(id))
+                    && matches!(data.linkage, RLinkage::Internal | RLinkage::External)
+                {
+                    let instance = rustc_middle::ty::Instance::mono(tcx, def_id);
+                    let attrs = tcx.codegen_fn_attrs(def_id);
+                    if attrs.link_section.is_none() && !attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL)
+                        && crate_private(tcx, instance)
+                    {
+                        let name = tcx.symbol_name(instance).name;
+                        lto_private.push(name.to_owned());
+                        let cell = format!("__imp_{name}");
+                        if mcx.module.decls.data_by_name(&cell).is_some_and(|id| mcx.module.decls.data(id).linkage != crate::backend::ir::Linkage::Import) {
+                            lto_private.push(cell);
+                        }
+                    }
+                }
+            }
             MonoItem::GlobalAsm(item_id) => crate::asm::codegen_global_asm(&mut mcx, item_id),
         }
     }
@@ -408,7 +430,7 @@ fn lto_raw(module: &ForgeModule) -> bool {
 /// local or keeps, the assembly, the options, and the identity of rustc
 /// and of the plugin (`__FORGE_LTO_CACHE_ID`).
 fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, PathBuf)> {
-    let crate::lto::Role::Link(paths) = &module.lto else { return None };
+    let crate::lto::Role::Link { paths, localize_statics } = &module.lto else { return None };
     if !module.whole_crate || module.dump_ir {
         return None;
     }
@@ -420,6 +442,7 @@ fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, Pat
     k.field(std::env::var_os("__FORGE_LTO_CACHE_ID")?.as_encoded_bytes());
     k.field(std::env::var_os("FORGE_LTO").unwrap_or_default().as_encoded_bytes());
     k.field(name.as_bytes());
+    k.field(&[u8::from(*localize_statics)]);
     let o = &module.opts;
     k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc)).as_bytes());
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
@@ -563,7 +586,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 }
             }
         }
-        crate::lto::Role::Link(paths) => {
+        crate::lto::Role::Link { paths, localize_statics } => {
             // Debugging aid (with FORGE_LTO_NO_INTERNALIZE=1): link only the
             // dependencies whose path contains one of these words.
             let only: Option<Vec<String>> = std::env::var("FORGE_LTO_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
@@ -629,6 +652,17 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 {
                     d.linkage = Linkage::Local;
                     internalized += 1;
+                }
+            }
+            // Rust statics and MinGW's companion import cells have the
+            // same closed set of users once the Rust modules are linked.
+            if internalize && *localize_statics && only.is_none() {
+                for d in &m.decls.datas {
+                    if matches!(d.linkage, Linkage::Hidden | Linkage::Export)
+                        && private.contains(&d.name) && !asm_syms.contains(&d.name)
+                    {
+                        module.opts.private_statics.push(d.name.clone());
+                    }
                 }
             }
             m.decls.whole_program = true;
@@ -776,7 +810,7 @@ fn emit_module(
             // Its age is what `forge store gc` goes by.
             let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             crate::lto::cache_note(object, hint);
-            if let crate::lto::Role::Link(paths) = &module.lto {
+            if let crate::lto::Role::Link { paths, .. } = &module.lto {
                 MERGED.lock().unwrap().extend(paths.iter().cloned());
             }
             let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;

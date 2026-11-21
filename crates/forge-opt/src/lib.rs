@@ -558,6 +558,9 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("late module optimization: {e}"));
         }
     }
+    if module.decls.whole_program && module.decls.unwind {
+        fnattr::mark_local_nounwind(module);
+    }
     if options().time {
         print_timings();
     }

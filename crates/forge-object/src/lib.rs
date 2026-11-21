@@ -40,6 +40,12 @@ pub struct ObjectOptions {
     pub fold_identical: bool,
 }
 
+/// Cleanup-only tables contain a byte header and ULEB128 fields. Keep the
+/// usual word alignment for tables that reference catch types.
+fn lsda_align(table: &[u8]) -> u64 {
+    if table.starts_with(&[0xff, 0xff, 0x01]) { 1 } else { 4 }
+}
+
 /// Writes an object file for `triple` containing the compiled `funcs` and
 /// every data object defined in `decls`. Functions declared in `decls` but
 /// not present in `funcs` become undefined (imported) symbols.

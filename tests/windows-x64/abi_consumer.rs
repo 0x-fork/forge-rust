@@ -2,6 +2,7 @@
 use abi_provider::*;
 
 fn main() {
+    assert_eq!(private_asm_word(), 0x1234_5678);
     assert_eq!(weighted(1, 2, 3, 4, 5, 6, 7, 11.0), 151);
     assert_eq!(invoke_sysv(core::hint::black_box(weighted)), 151);
     let record = core::hint::black_box(records as extern "C" fn(Three, Large, f64, u64, Three) -> Large);

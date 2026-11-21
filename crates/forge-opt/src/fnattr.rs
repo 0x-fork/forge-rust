@@ -127,9 +127,10 @@ pub fn body_nounwind(f: &Function, me: FuncId, decls: &ModuleDecls, known: &dyn 
 }
 
 /// [`body_nounwind`] for a whole module, cycles included (greatest fixpoint).
-fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls) -> Vec<bool> {
+fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only: bool) -> Vec<bool> {
     let n = decls.funcs.len();
-    let mut nu: Vec<bool> = (0..n).map(|i| bodies.get(i).is_some_and(|b| b.is_some())).collect();
+    let mut nu: Vec<bool> = (0..n).map(|i| bodies.get(i).is_some_and(|b| b.is_some())
+        && (!locals_only || decls.funcs[i].linkage == Linkage::Local)).collect();
     if !decls.unwind {
         return vec![false; n];
     }
@@ -145,6 +146,14 @@ fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls) -> Vec<bool>
         if !changed {
             return nu;
         }
+    }
+}
+
+/// Publish final local proofs for the machine unwind-table writer.
+pub(crate) fn mark_local_nounwind(m: &mut Module) {
+    let proofs = solve_nounwind(&m.bodies, &m.decls, true);
+    for (d, proven) in m.decls.funcs.iter_mut().zip(proofs) {
+        d.nounwind |= proven;
     }
 }
 
@@ -597,7 +606,7 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
             }
         }
     }
-    let nounwind = solve_nounwind(bodies, decls).into_iter().map(std::sync::atomic::AtomicBool::new).collect();
+    let nounwind = solve_nounwind(bodies, decls, false).into_iter().map(std::sync::atomic::AtomicBool::new).collect();
     let out = Summaries { v: (0..n).map(|_| AtomicU64::new(0)).collect(), abi, nounwind };
     for (i, s) in cur.iter().enumerate() {
         if let Some(s) = s {
