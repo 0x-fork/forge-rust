@@ -351,6 +351,23 @@ fn gen_big(n: usize) -> String {
     s
 }
 
+fn rustc_like(arg: &str) -> bool {
+    let name = std::path::Path::new(arg).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case("rustc.exe") || name.eq_ignore_ascii_case("clippy-driver.exe")
+    } else {
+        matches!(name, "rustc" | "clippy-driver")
+    }
+}
+
+#[test]
+fn wrapper_recognizes_native_compiler_names() {
+    assert!(rustc_like(&format!("bin/rustc{}", std::env::consts::EXE_SUFFIX)));
+    assert_eq!(rustc_like("bin/Rustc.EXE"), cfg!(windows));
+    assert_eq!(rustc_like("bin/CLIPPY-driver.Exe"), cfg!(windows));
+    assert!(!rustc_like("bin/rustc.exe.bak"));
+}
+
 fn main() -> ExitCode {
     let code = |c: i32| ExitCode::from(c.clamp(0, 255) as u8);
     let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -367,11 +384,7 @@ fn main() -> ExitCode {
         return code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
     // Cargo runs us as `forge <rustc> <args>` during a `forge build`.
-    let rustc_like = |a: &String| {
-        let name = std::path::Path::new(a).file_name().and_then(|n| n.to_str()).unwrap_or("");
-        matches!(name.strip_suffix(std::env::consts::EXE_SUFFIX), Some("rustc" | "clippy-driver"))
-    };
-    if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.get(1).is_some_and(rustc_like) {
+    if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.get(1).is_some_and(|arg| rustc_like(arg)) {
         return code(wrapper::run(&argv[1..]));
     }
     let fir = |i: usize| argv.get(i).is_some_and(|a| a.ends_with(".fir"));
