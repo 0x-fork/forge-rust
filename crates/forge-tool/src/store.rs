@@ -516,21 +516,22 @@ impl Store {
         let tmp = PathBuf::from(tmp);
         let _ = fs::remove_file(&tmp);
         let done = (|| {
-            #[cfg(windows)]
-            let method = {
-                // A new NTFS file needs a private copy. Hash the bytes we
-                // write instead of copying the blob and reading it again.
+            // Writing verified data directly speeds up NTFS artifact replay.
+            // Keep the system copy for PE images: Cargo executes or loads
+            // them immediately, and their end-to-end restore is faster that way.
+            let method = if cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"))
+            {
                 let data = verified_bytes(&blob, sha)?;
                 fs::File::create_new(&tmp)?.write_all(&data)?;
-                let _ = exec;
                 Method::Copy
-            };
-            #[cfg(not(windows))]
-            let method = {
+            } else {
                 let method = clone_or_copy(&blob, &tmp)?;
                 verified_bytes(&tmp, sha)?;
                 #[cfg(unix)]
                 fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
+                #[cfg(not(unix))]
+                let _ = exec;
                 fs::File::options().write(true).open(&tmp)?.set_modified(SystemTime::now())?;
                 method
             };
