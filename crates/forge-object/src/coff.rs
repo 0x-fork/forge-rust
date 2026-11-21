@@ -5,7 +5,7 @@
 //!   Weak definitions use ANY selection, strong definitions NODUPLICATES.
 //!   On AMD64 the COMDAT key already names the function, so strong text
 //!   sections only need the name `.text`. Anonymous data uses short local
-//!   keys. Read-only constants with the same sole referrer may share a COMDAT.
+//!   keys. Read-only constants with identical referrers may share a COMDAT.
 //!   Near the 16-bit COFF section limit only weak
 //!   definitions have their own sections.
 //! * COFF relocations have no addend field: the addend of an `adrp` / `add`
@@ -41,49 +41,101 @@ fn err<T>(m: impl Into<String>) -> Result<T, ObjectError> {
     Err(ObjectError(m.into()))
 }
 
-#[derive(Clone, Copy)]
-enum Referrer {
-    Unseen,
-    One(IrSymbol),
-    Several,
-}
-
-/// Track the live input sections that can retain each allocation. Folding
-/// redirects references to the representative and removes the other bodies.
-fn data_referrers(
+/// Compute sets of atoms that the linker must retain or discard together.
+/// A private atom with just one referring atom lives exactly as long as
+/// that referrer. Collapsing these pairs exposes more pairs further down
+/// a chain. Equal sets of several referrers imply the same liveness too.
+fn retention_groups(
     decls: &ModuleDecls,
     funcs: &[(FuncId, CompiledFunction)],
     fcanon: &[u32],
     dcanon: &[u32],
-) -> Vec<Referrer> {
-    let mut owners = vec![Referrer::Unseen; dcanon.len()];
-    let mut record = |id: forge_ir::DataId, source| {
-        let owner = &mut owners[dcanon[id.index()] as usize];
-        match *owner {
-            Referrer::Unseen => *owner = Referrer::One(source),
-            Referrer::One(prev) if prev != source => *owner = Referrer::Several,
-            _ => {}
+) -> Vec<usize> {
+    let nf = funcs.len();
+    let n = nf + dcanon.len();
+    let mut function = vec![None; decls.funcs.len()];
+    let mut independent = vec![false; n];
+    for (k, (id, _)) in funcs.iter().enumerate() {
+        let rep = fcanon[k] as usize;
+        function[id.index()] = Some(rep);
+        independent[rep] |= decls.func(*id).linkage != Linkage::Local;
+    }
+    // Unwind tables and libcalls can name definitions implicitly.
+    if let Some(id) = decls.personality.or_else(|| decls.func_by_name("rust_eh_personality"))
+        && let Some(k) = function[id.index()]
+    {
+        independent[k] = true;
+    }
+    let mut refs = vec![Vec::new(); n];
+    let mut record = |source, target: Option<usize>| {
+        if let Some(target) = target && source != target && refs[target].last() != Some(&source) {
+            refs[target].push(source);
         }
     };
-    for (k, (fid, cf)) in funcs.iter().enumerate() {
-        if fcanon[k] == k as u32 {
-            for r in &cf.relocs {
-                if let RelocTarget::Data(id) = r.target {
-                    record(id, IrSymbol::Func(*fid));
+    for (k, (_, cf)) in funcs.iter().enumerate() {
+        if fcanon[k] as usize != k { continue; }
+        for r in &cf.relocs {
+            match r.target {
+                RelocTarget::Func(f) => record(k, function[f.index()]),
+                RelocTarget::Data(d) => record(k, Some(nf + dcanon[d.index()] as usize)),
+                RelocTarget::LibCall(call) => {
+                    if let Some(i) = decls.func_by_name(call.symbol_name()).and_then(|f| function[f.index()]) {
+                        independent[i] = true;
+                    }
+                    if let Some(d) = decls.data_by_name(call.symbol_name()) {
+                        independent[nf + dcanon[d.index()] as usize] = true;
+                    }
                 }
             }
         }
     }
     for (i, d) in decls.datas.iter().enumerate() {
-        if dcanon[i] == i as u32 {
-            for r in &d.relocs {
-                if let IrSymbol::Data(id) = r.target {
-                    record(id, IrSymbol::Data(forge_ir::DataId::new(i)));
-                }
-            }
+        if dcanon[i] as usize != i { continue; }
+        independent[nf + i] |= d.linkage != Linkage::Local || !d.name.starts_with(ANON_DATA_PREFIX)
+            || !matches!(d.kind, DataKind::ReadOnly | DataKind::Writable);
+        for r in &d.relocs {
+            let target = match r.target {
+                IrSymbol::Func(f) => function[f.index()],
+                IrSymbol::Data(d) => Some(nf + dcanon[d.index()] as usize),
+            };
+            record(nf + i, target);
         }
     }
-    owners
+    fn root(group: &mut [usize], mut i: usize) -> usize {
+        while group[i] != i {
+            group[i] = group[group[i]];
+            i = group[i];
+        }
+        i
+    }
+    let mut group: Vec<_> = (0..n).collect();
+    // Bound work on adversarial graphs. Every completed union is valid,
+    // so early termination just leaves more sections for the linker.
+    for _ in 0..8 {
+        let mut changed = false;
+        for (i, sources) in refs.iter().enumerate() {
+            if independent[i] || group[i] != i { continue; }
+            let mut incoming = sources.iter().map(|&s| root(&mut group, s)).filter(|&s| s != i);
+            if let Some(first) = incoming.next() && incoming.all(|s| s == first) {
+                group[i] = first;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    // Distinct roots can also have the very same incoming sections.
+    let mut sets = rustc_hash::FxHashMap::default();
+    for i in 0..n {
+        if independent[i] || group[i] != i { continue; }
+        let mut incoming: Vec<_> = refs[i].iter().map(|&s| root(&mut group, s)).filter(|&s| s != i).collect();
+        incoming.sort_unstable();
+        incoming.dedup();
+        if !incoming.is_empty() {
+            group[i] = *sets.entry(incoming).or_insert(i);
+        }
+    }
+    for i in 0..n { group[i] = root(&mut group, i); }
+    group
 }
 
 pub(crate) fn write(
@@ -107,6 +159,9 @@ pub(crate) fn write(
     };
     let own_section = |l: Linkage| fine || l == Linkage::Weak;
 
+    let groups = if amd64 && fine { retention_groups(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
+    let mut text_by_group = rustc_hash::FxHashMap::default();
+    let mut text_leader = Vec::with_capacity(funcs.len());
     // Functions. A COMDAT section's own symbol must come before the symbol
     // that names the group.
     let mut placements: Vec<(SectionId, u64)> = Vec::with_capacity(funcs.len());
@@ -133,6 +188,7 @@ pub(crate) fn write(
                 }))
             };
             placements.push((sec, off));
+            text_leader.push(text_leader[rep]);
             continue;
         }
         // Addends go into the instructions.
@@ -143,11 +199,18 @@ pub(crate) fn write(
                     .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
             }
         }
-        let sec = if own_section(d.linkage) {
+        let cold = decls.whole_program && (d.cold || d.noreturn);
+        let pack = amd64 && fine && decls.whole_program && decls.debug.is_none() && d.linkage == Linkage::Local;
+        let key = pack.then(|| (groups[k], cold));
+        let leader = key.map_or(k, |key| *text_by_group.entry(key).or_insert(k));
+        text_leader.push(leader);
+        let sec = if leader != k {
+            placements[leader].0
+        } else if own_section(d.linkage) {
             let sec = if amd64 && d.linkage != Linkage::Weak {
                 // MinGW concatenates dollar-suffixed subsections after ordinary
                 // .text. Keep abort and explicitly cold functions off hot pages.
-                let name = if decls.whole_program && (d.cold || d.noreturn) { b".text$z".as_slice() } else { b".text" };
+                let name = if cold { b".text$z".as_slice() } else { b".text" };
                 obj.add_section(Vec::new(), name.to_vec(), SectionKind::Text)
             } else {
                 obj.add_subsection(StandardSection::Text, d.name.as_bytes())
@@ -172,9 +235,8 @@ pub(crate) fn write(
         placements.push((sec, off));
     }
 
-    // Two private constants reached only from the same section survive GC
+    // Private constants reached from the same set of sections survive GC
     // together. One COMDAT suffices, including its section symbol and aux record.
-    let owners = if amd64 && fine { data_referrers(decls, funcs, &fcanon, &dcanon) } else { Vec::new() };
     let mut by_owner = rustc_hash::FxHashMap::default();
     // A packed allocation can use its section symbol plus its byte offset.
     let mut section_addends = vec![0i64; decls.datas.len()];
@@ -205,10 +267,8 @@ pub(crate) fn write(
         // neither the section nor its private key needs a long IR name.
         let anon = amd64 && d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX)
             && matches!(d.kind, DataKind::ReadOnly | DataKind::Writable);
-        let group = match owners.get(i) {
-            Some(Referrer::One(owner)) if anon && d.kind == DataKind::ReadOnly && !d.bytes.is_empty() => Some((*owner, align)),
-            _ => None,
-        };
+        let group = groups.get(funcs.len() + i).filter(|_| anon && d.kind == DataKind::ReadOnly && !d.bytes.is_empty())
+            .map(|&owner| (owner, align));
         let existing = group.and_then(|key| by_owner.get(&key).copied());
         let sec = if let Some(sec) = existing {
             sec
@@ -337,11 +397,12 @@ pub(crate) fn write(
         }
     }
     let mut recipes = rustc_hash::FxHashMap::default();
+    let mut associated = vec![(None, None); funcs.len()];
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
         if fcanon[k] != k as u32 { continue; }
         let fsym = syms.funcs[id.index()].unwrap();
-        let mut group = vec![placements[k].0];
+        let leader = text_leader[k];
         let record = match cf.unwind {
             UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => {
                 let mut record = record.clone();
@@ -358,14 +419,12 @@ pub(crate) fn write(
         };
         if let Some(record) = record {
             let own = own_section(d.linkage);
-            let section = |obj: &mut Object<'_>, name: &[u8], shared: &mut Option<SectionId>| {
-                if own {
+            let section = |obj: &mut Object<'_>, name: &[u8], slot: &mut Option<SectionId>| {
+                *slot.get_or_insert_with(|| {
                     let s = obj.add_section(Vec::new(), name.to_vec(), SectionKind::ReadOnlyData);
-                    obj.section_symbol(s);
+                    if own { obj.section_symbol(s); }
                     s
-                } else {
-                    *shared.get_or_insert_with(|| obj.add_section(Vec::new(), name.to_vec(), SectionKind::ReadOnlyData))
-                }
+                })
             };
             let recipe = match &cf.unwind {
                 UnwindInfo::WindowsX64 { record, .. } if cf.lsda.is_empty() && (fine || !own)
@@ -375,7 +434,9 @@ pub(crate) fn write(
             let (xsec, xoff) = if let Some(placement) = recipe.and_then(|r| recipes.get(r).copied()) {
                 placement
             } else {
-                let sec = section(&mut obj, b".xdata", &mut shared_xdata);
+                let mut standalone = None;
+                let slot = if !own { &mut shared_xdata } else if recipe.is_some() { &mut standalone } else { &mut associated[leader].0 };
+                let sec = section(&mut obj, b".xdata", slot);
                 let off = obj.append_section_data(sec, &record, 4);
                 if let Some(recipe) = recipe {
                     if own {
@@ -390,7 +451,7 @@ pub(crate) fn write(
                 }
                 (sec, off)
             };
-            let psec = section(&mut obj, b".pdata", &mut shared_pdata);
+            let psec = section(&mut obj, b".pdata", if own { &mut associated[leader].1 } else { &mut shared_pdata });
             // ADDR32NB encodes the offset in place. A shared .xdata needs
             // just its section symbol, even when it holds thousands of records.
             let xsym = obj.section_symbol(xsec);
@@ -419,15 +480,15 @@ pub(crate) fn write(
                 nb(&mut obj, psec, at, fsym, 0)?;
                 nb(&mut obj, psec, at + 4, xsym, xoff as i64)?;
             }
-            if own {
-                if recipe.is_none() {
-                    group.push(xsec);
-                }
-                group.push(psec);
-            }
         }
-        if own_section(d.linkage) {
-            comdat(&mut obj, d.linkage, fsym, group);
+    }
+    for (k, (id, _)) in funcs.iter().enumerate() {
+        let d = decls.func(*id);
+        if text_leader[k] == k && own_section(d.linkage) {
+            let mut group = vec![placements[k].0];
+            group.extend(associated[k].0);
+            group.extend(associated[k].1);
+            comdat(&mut obj, d.linkage, syms.funcs[id.index()].unwrap(), group);
         }
     }
 
@@ -671,6 +732,48 @@ mod tests {
     }
 
     #[test]
+    fn packed_private_functions_keep_their_own_runtime_ranges() {
+        let mut m = forge_ir::Module::new();
+        m.decls.whole_program = true;
+        let first = m.declare_func("first", Default::default(), Linkage::Local);
+        let second = m.declare_func("second", Default::default(), Linkage::Local);
+        let alias = m.declare_func("alias", Default::default(), Linkage::Export);
+        let distinct = m.declare_func("distinct", Default::default(), Linkage::Export);
+        let leaf = CompiledFunction {
+            code: vec![0xc3], align: 4,
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1 },
+            ..Default::default()
+        };
+        let caller = CompiledFunction {
+            code: vec![0xe8, 0, 0, 0, 0, 0xc3],
+            relocs: vec![Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(second), addend: 0 }],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6 },
+            ..leaf.clone()
+        };
+        let independent = CompiledFunction { code: vec![0xcc, 0xc3], ..leaf.clone() };
+        let funcs = [(first, caller.clone()), (second, leaf), (alias, caller), (distinct, independent)];
+        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        let opts = ObjectOptions { fold_identical: true, unwind_info: true };
+        let bytes = write(&target, &m.decls, &funcs, &opts).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let sym = |n| obj.symbol_by_name(n).unwrap();
+        let first = sym("first");
+        let second = sym("second");
+        assert_eq!(first.section_index(), second.section_index());
+        assert_eq!(first.section_index(), sym("alias").section_index());
+        assert_eq!(first.address(), sym("alias").address());
+        assert_eq!(second.address(), 8);
+        assert_ne!(first.section_index(), sym("distinct").section_index());
+        let ranges = obj.sections().find(|s| s.name() == Ok(".pdata") && s.size() == 24).unwrap();
+        let bounds: Vec<_> = ranges.relocations().filter(|(off, _)| off % 12 != 8).map(|(off, r)| {
+            let object::RelocationTarget::Symbol(id) = r.target() else { panic!() };
+            let addend = &ranges.data().unwrap()[off as usize..][..4];
+            obj.symbol_by_index(id).unwrap().address() + u64::from(u32::from_le_bytes(addend.try_into().unwrap()))
+        }).collect();
+        assert_eq!(bounds, [0, 6, 8, 9]);
+    }
+
+    #[test]
     fn amd64_anonymous_data_keeps_a_discardable_section() {
         let mut m = forge_ir::Module::new();
         let name = "__forge_alloc.0123456789";
@@ -695,8 +798,9 @@ data @__forge_alloc.c local rodata align 1 = "c"
 data @__forge_alloc.d local rodata align 1 = "d"
 data @__forge_alloc.e local rodata align 1 = "a"
 data @__forge_alloc.f local rodata align 1 = "f"
-data @first export rodata align 8 zero 32 reloc 0 @__forge_alloc.a reloc 8 @__forge_alloc.b reloc 16 @__forge_alloc.c reloc 24 @__forge_alloc.f
-data @second export rodata align 8 zero 16 reloc 0 @__forge_alloc.d reloc 8 @__forge_alloc.c
+data @__forge_alloc.g local rodata align 1 = "g"
+data @first export rodata align 8 zero 48 reloc 0 @__forge_alloc.a reloc 8 @__forge_alloc.b reloc 16 @__forge_alloc.c reloc 24 @__forge_alloc.f reloc 32 @__forge_alloc.g reloc 40 @__forge_alloc.g
+data @second export rodata align 8 zero 24 reloc 0 @__forge_alloc.d reloc 8 @__forge_alloc.g reloc 16 @__forge_alloc.c
 data @third export rodata align 8 zero 8 reloc 0 @__forge_alloc.e
 "#).unwrap();
         let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
@@ -704,7 +808,7 @@ data @third export rodata align 8 zero 8 reloc 0 @__forge_alloc.e
         let obj = object::File::parse(&*bytes).unwrap();
         // The reference to the folded copy of a in third also keeps a.
         let sections: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".rdata")).map(|s| s.data().unwrap()).collect();
-        assert_eq!(sections, [b"a".as_slice(), b"bf", b"c", b"d"]);
+        assert_eq!(sections, [b"a".as_slice(), b"bf", b"cg", b"d"]);
         // The pointer to f names the packed section plus one byte.
         let first = obj.section_by_name(".rdata$first").unwrap();
         assert_eq!(&first.data().unwrap()[24..32], &1u64.to_le_bytes());
