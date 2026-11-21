@@ -534,6 +534,8 @@ pub enum MInst {
     // ---------------------------------------------------------- atomics
     /// `lock cmpxchg [mem], rnew`: rax = expected in, old value out.
     LockCmpxchg { sz: Sz, mem: AMode, rnew: Reg },
+    /// Locked update with an immediate and no register result.
+    LockAluImm { sz: Sz, op: AluOp, mem: AMode, imm: i32 },
     /// rd = old value of [mem]; [mem] += rs (`sub`: -= rs).
     LockXadd { sz: Sz, sub: bool, rd: Reg, rs: Reg, mem: AMode },
     /// rd = old value of [mem]; [mem] = rs.
@@ -653,7 +655,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } => v(rn, Use),
-            MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
+            MInst::LockAluImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::CmpMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)

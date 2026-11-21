@@ -25,6 +25,7 @@ pub mod compact;
 pub mod cse;
 mod cold_args;
 mod cold_outline;
+mod crc;
 mod fastpath;
 mod append_copy;
 mod loop_loads;
@@ -547,6 +548,10 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
     }
     inline::optimize_module_hooked(module, level, after_inline);
     if level >= OptLevel::O2 {
+        // Apple arm64 already turns these bit steps into a single hardware CRC.
+        if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
+            crc::run(module, level);
+        }
         cold_outline::run(module);
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("cold outlining: {e}"));

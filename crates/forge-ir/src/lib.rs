@@ -16,6 +16,7 @@
 pub mod analysis;
 pub mod body_cache;
 pub mod builder;
+pub mod crc;
 mod entity;
 mod function;
 mod inst;

@@ -785,6 +785,7 @@ fn slot_of(mi: &MInst) -> Option<u32> {
         | MInst::Avx2Mem { mem, .. }
         | MInst::VAluMem { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
+        | MInst::LockAluImm { mem, .. }
         | MInst::LockXadd { mem, .. }
         | MInst::Xchg { mem, .. }
         | MInst::AtomicRmwLoop { mem, .. } => match mem {
@@ -2353,6 +2354,19 @@ impl Emitter<'_> {
             MInst::LockCmpxchg { sz, mem, rnew } => {
                 let m = self.amode(mem);
                 self.lock_cmpxchg(sz, m, h(rnew));
+            }
+            MInst::LockAluImm { sz, op, mem, imm } => {
+                let m = self.amode(mem);
+                self.b(0xf0);
+                // INC and DEC set the signed and zero flags used by
+                // the fused comparison. No caller of this form reads CF.
+                if imm == 1 && matches!(op, AluOp::Add | AluOp::Sub) {
+                    let opcode = if sz == Sz::B { 0xfe } else { 0xff };
+                    enc::rm(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q,
+                        opcode, u8::from(op == AluOp::Sub), m, false);
+                } else {
+                    self.grp1_mi(op as u8, sz, m, imm);
+                }
             }
             MInst::LockXadd { sz, sub, rd, rs, mem } => {
                 let m = self.amode(mem);

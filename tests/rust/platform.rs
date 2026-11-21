@@ -61,6 +61,22 @@ fn atomics() {
     let w = AtomicU16::new(65530);
     println!("u8 {} {} u16 {} {}", b.fetch_add(10, Relaxed), b.load(Relaxed), w.fetch_add(10, Relaxed), w.load(Relaxed));
     println!("umax {} umin {} {}", b.fetch_max(200, SeqCst), b.fetch_min(9, SeqCst), b.load(SeqCst));
+    // The reference-count overflow check uses the sign of the old word.
+    // Check both signed overflow and unsigned wrap in the locked increment.
+    for initial in 0..=u8::MAX {
+        let count = AtomicU8::new(std::hint::black_box(initial));
+        assert_eq!(count.fetch_add(1, Relaxed) > i8::MAX as u8, initial > 127);
+        assert_eq!(count.fetch_sub(1, Release) == 1, initial == 0);
+        assert_eq!(count.load(Acquire), initial);
+    }
+    // The subtraction must still precede an intervening access to the word.
+    w.store(1, Relaxed);
+    let old = w.fetch_sub(1, Relaxed);
+    let observed = w.load(Relaxed);
+    assert_eq!(old == 1, observed == 0);
+    w.fetch_or(0x8100, Relaxed);
+    w.fetch_xor(0x0100, AcqRel);
+    assert_eq!(w.load(Relaxed), (observed | 0x8100) ^ 0x0100);
     let flag = AtomicBool::new(false);
     println!("flag {} {} {}", flag.swap(true, SeqCst), flag.fetch_and(false, SeqCst), flag.load(SeqCst));
 }
