@@ -280,7 +280,10 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let loc = fx.get_caller_location(source_info);
             ret.write_cvalue(fx, loc);
         }
-        _ if name.starts_with("atomic_fence") || name.starts_with("atomic_singlethreadfence") => {
+        sym::atomic_fence => {
+            fx.bcx.fence(atomic_order(generic_args, 0));
+        }
+        sym::atomic_singlethreadfence => {
             fx.bcx.fence(AtomicOrdering::SeqCst);
         }
         sym::atomic_load => {
