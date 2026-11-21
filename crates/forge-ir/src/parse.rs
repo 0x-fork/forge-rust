@@ -49,9 +49,9 @@ struct Lexed<'a> {
     strings: Vec<Vec<u8>>,
     /// Preceding chunks are counted only when a diagnostic needs an absolute line.
     prefix: &'a str,
-    first_line: std::sync::OnceLock<u32>,
-    /// Token positions immediately after real newlines, used for diagnostics.
-    line_starts: Vec<usize>,
+    /// Raw newlines inside byte strings have no Newline token of their own.
+    string_newlines: Vec<usize>,
+    lines: std::sync::OnceLock<(u32, Vec<usize>)>,
 }
 
 impl<'a> Lexed<'a> {
@@ -137,31 +137,59 @@ fn parallel_lexer_keeps_multiline_data_and_utf8_intact() {
     }
 }
 
+#[test]
+fn diagnostic_lines_include_previous_chunks_and_multiline_strings() {
+    let chunk = lex("\"one\ntwo\nthree\"\nunknown", "previous\n").unwrap();
+    let lines: Vec<_> = (0..chunk.toks.len()).map(|pos| P { lexed: &chunk, pos }.line()).collect();
+    assert_eq!(lines, [2, 4, 5, 5]);
+    assert_eq!(lex("\"one\ntwo\\f", "previous\n").err().unwrap().line, 3);
+}
+
+// A serialized module contains many mangled symbols. Classify each byte
+// of a word with one lookup, including the non-ASCII bytes allowed in symbols.
+const IDENT: u8 = 1;
+const SYMBOL: u8 = 2;
+const WORD_BYTES: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let b = i as u8;
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+            table[i] |= IDENT;
+        }
+        if !matches!(b, b' ' | b'\t' | b'\n' | b'(' | b')' | b',' | b'+' | b'-' | b'\r') {
+            table[i] |= SYMBOL;
+        }
+        i += 1;
+    }
+    table
+};
+
 fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
     let b = src.as_bytes();
     let mut i = 0;
-    let mut line = 1u32;
     // About one token per 5.6 bytes of a crate's module (loro_internal):
     // sized ahead, the tokens are not copied again and
     // again as the vector grows.
     let mut toks = Vec::with_capacity(src.len() / 5 + 16);
     let mut integers = Vec::new();
     let mut strings = Vec::new();
-    let mut line_starts = Vec::new();
+    let mut string_newlines = Vec::new();
     let mut opens = Vec::new();
     let mut long_names = FxHashMap::default();
     let mut name_len = |at, end| u32::try_from(end - at).unwrap_or_else(|_| {
         long_names.insert(at, end - at);
         u32::MAX
     });
-    let err = |line, msg: String| ParseError { line: line + prefix.bytes().filter(|&b| b == b'\n').count() as u32, msg };
+    let err = |at: usize, msg| ParseError {
+        line: 1 + prefix.as_bytes().iter().chain(&b[..at.min(b.len())]).filter(|&&b| b == b'\n').count() as u32,
+        msg,
+    };
     while i < b.len() {
         let c = b[i];
         match c {
             b'\n' => {
                 toks.push(Tok::Newline);
-                line_starts.push(toks.len());
-                line += 1;
                 i += 1;
             }
             b' ' | b'\t' | b'\r' => i += 1,
@@ -175,27 +203,26 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                 let mut s = Vec::new();
                 while i < b.len() && b[i] != b'"' {
                     if b[i] == b'\\' {
-                        let n = *b.get(i + 1).ok_or_else(|| err(line, "bad escape".into()))?;
+                        let n = *b.get(i + 1).ok_or_else(|| err(i, "bad escape".into()))?;
                         if n == b'"' || n == b'\\' {
                             s.push(n);
                             i += 2;
                         } else {
                             let hex = std::str::from_utf8(&b[i + 1..(i + 3).min(b.len())]).unwrap_or("");
-                            let v = u8::from_str_radix(hex, 16).map_err(|_| err(line, format!("bad escape \\{hex}")))?;
+                            let v = u8::from_str_radix(hex, 16).map_err(|_| err(i, format!("bad escape \\{hex}")))?;
                             s.push(v);
                             i += 3;
                         }
                     } else {
                         if b[i] == b'\n' {
-                            line += 1;
-                            line_starts.push(toks.len() + 1);
+                            string_newlines.push(toks.len() + 1);
                         }
                         s.push(b[i]);
                         i += 1;
                     }
                 }
                 if i >= b.len() {
-                    return Err(err(line, UNTERMINATED_STRING.into()));
+                    return Err(err(i, UNTERMINATED_STRING.into()));
                 }
                 i += 1;
                 toks.push(Tok::Str(strings.len()));
@@ -204,7 +231,7 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
             b'@' => {
                 i += 1;
                 let st = i;
-                while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'(' | b')' | b',' | b'+' | b'-' | b'\r') {
+                while i < b.len() && WORD_BYTES[b[i] as usize] & SYMBOL != 0 {
                     i += 1
                 }
                 toks.push(Tok::Sym(st, name_len(st, i)));
@@ -229,22 +256,22 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                     while i < b.len() && b[i].is_ascii_hexdigit() {
                         i += 1
                     }
-                    i128::from_str_radix(&src[hs..i], 16).map_err(|e| err(line, e.to_string()))?
+                    i128::from_str_radix(&src[hs..i], 16).map_err(|e| err(i, e.to_string()))?
                 } else {
                     while i < b.len() && b[i].is_ascii_digit() {
                         i += 1
                     }
                     if st == i {
-                        return Err(err(line, "expected number".into()));
+                        return Err(err(i, "expected number".into()));
                     }
-                    src[st..i].parse::<i128>().map_err(|e| err(line, e.to_string()))?
+                    src[st..i].parse::<i128>().map_err(|e| err(i, e.to_string()))?
                 };
                 toks.push(Tok::Int(integers.len()));
                 integers.push(if neg { -v } else { v });
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let st = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                while i < b.len() && WORD_BYTES[b[i] as usize] & IDENT != 0 {
                     i += 1
                 }
                 toks.push(Tok::Ident(st, name_len(st, i)));
@@ -265,11 +292,11 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                 toks.push(Tok::Punct('}'));
                 i += 1;
             }
-            _ => return Err(err(line, format!("unexpected character {:?}", c as char))),
+            _ => return Err(err(i, format!("unexpected character {:?}", c as char))),
         }
     }
     toks.push(Tok::Newline);
-    Ok(Lexed { toks, src, long_names, integers, strings, prefix, first_line: Default::default(), line_starts })
+    Ok(Lexed { toks, src, long_names, integers, strings, prefix, string_newlines, lines: Default::default() })
 }
 
 struct P<'a> {
@@ -284,8 +311,15 @@ impl<'a> P<'a> {
         if self.pos >= self.lexed.toks.len() {
             return 0;
         }
-        let first = self.lexed.first_line.get_or_init(|| 1 + self.lexed.prefix.bytes().filter(|&b| b == b'\n').count() as u32);
-        first + self.lexed.line_starts.partition_point(|&start| start <= self.pos) as u32
+        let (first, newlines) = self.lexed.lines.get_or_init(|| {
+            let first = 1 + self.lexed.prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+            let newlines = self.lexed.toks.iter().enumerate()
+                .filter_map(|(pos, tok)| (*tok == Tok::Newline).then_some(pos + 1))
+                .collect();
+            (first, newlines)
+        });
+        first + (newlines.partition_point(|&start| start <= self.pos)
+            + self.lexed.string_newlines.partition_point(|&start| start <= self.pos)) as u32
     }
     fn err<T>(&self, msg: impl Into<String>) -> R<T> {
         Err(ParseError { line: self.line(), msg: msg.into() })
@@ -630,7 +664,6 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         let mut p = P { lexed: &chunks[ci], pos };
         parse_body(&mut p, &m.decls, m.decls.func(id))
     };
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let parsed: Vec<R<Function>> = if bodies.len() < 256 || threads < 2 {
         bodies.iter().map(parse_one).collect()
     } else {
