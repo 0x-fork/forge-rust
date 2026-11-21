@@ -382,17 +382,18 @@ pub(crate) fn write(
         .map_err(|e| ObjectError(e.to_string()))
     };
     let (mut shared_xdata, mut shared_pdata) = (None, None);
-    // Handler-free x64 recipes contain just prologue offsets and operations.
-    // An independent COMDAT can serve any number of live functions.
+    // Both prologue operations and LSDA ranges are function-relative. All
+    // handlers in the module use the same personality. One complete record
+    // can therefore serve each live function with this pair of byte strings.
     let mut seen = rustc_hash::FxHashSet::default();
     let mut repeated = rustc_hash::FxHashSet::default();
     if amd64 && opts.unwind_info {
         for (k, (_, cf)) in funcs.iter().enumerate() {
-            if fcanon[k] == k as u32 && cf.lsda.is_empty()
+            if fcanon[k] == k as u32
                 && let UnwindInfo::WindowsX64 { record, .. } = &cf.unwind
-                && !seen.insert(record.as_slice())
+                && !seen.insert((record.as_slice(), cf.lsda.as_slice()))
             {
-                repeated.insert(record.as_slice());
+                repeated.insert((record.as_slice(), cf.lsda.as_slice()));
             }
         }
     }
@@ -427,17 +428,34 @@ pub(crate) fn write(
                 })
             };
             let recipe = match &cf.unwind {
-                UnwindInfo::WindowsX64 { record, .. } if cf.lsda.is_empty() && (fine || !own)
-                    && repeated.contains(record.as_slice()) => Some(record.as_slice()),
+                UnwindInfo::WindowsX64 { record, .. } if fine || !own => {
+                    let key = (record.as_slice(), cf.lsda.as_slice());
+                    repeated.contains(&key).then_some(key)
+                }
                 _ => None,
             };
-            let (xsec, xoff) = if let Some(placement) = recipe.and_then(|r| recipes.get(r).copied()) {
+            let (xsec, xoff) = if let Some(placement) = recipe.as_ref().and_then(|r| recipes.get(r).copied()) {
                 placement
             } else {
                 let mut standalone = None;
                 let slot = if !own { &mut shared_xdata } else if recipe.is_some() { &mut standalone } else { &mut associated[leader].0 };
                 let sec = section(&mut obj, b".xdata", slot);
                 let off = obj.append_section_data(sec, &record, 4);
+                if !cf.lsda.is_empty() {
+                    let handler = *personality.get_or_insert_with(|| {
+                        if let Some(id) = decls.personality.or_else(|| decls.func_by_name("rust_eh_personality")) {
+                            return syms.func(&mut obj, id);
+                        }
+                        obj.add_symbol(Symbol {
+                            name: b"rust_eh_personality".to_vec(), value: 0, size: 0, kind: SymbolKind::Text,
+                            scope: SymbolScope::Linkage, weak: false, section: SymbolSection::Undefined, flags: SymbolFlags::None,
+                        })
+                    });
+                    let at = obj.append_section_data(sec, &[0; 4], 4);
+                    nb(&mut obj, sec, at, handler, 0)?;
+                    // MinGW passes the bytes immediately following the handler RVA as LSDA.
+                    obj.append_section_data(sec, &cf.lsda, 1);
+                }
                 if let Some(recipe) = recipe {
                     if own {
                         let key = obj.add_symbol(Symbol {
@@ -456,21 +474,6 @@ pub(crate) fn write(
             // just its section symbol, even when it holds thousands of records.
             let xsym = obj.section_symbol(xsec);
             if let UnwindInfo::WindowsX64 { code_len, .. } = cf.unwind {
-                if !cf.lsda.is_empty() {
-                    let handler = *personality.get_or_insert_with(|| {
-                        if let Some(id) = decls.personality.or_else(|| decls.func_by_name("rust_eh_personality")) {
-                            return syms.func(&mut obj, id);
-                        }
-                        obj.add_symbol(Symbol {
-                            name: b"rust_eh_personality".to_vec(), value: 0, size: 0, kind: SymbolKind::Text,
-                            scope: SymbolScope::Linkage, weak: false, section: SymbolSection::Undefined, flags: SymbolFlags::None,
-                        })
-                    });
-                    let at = obj.append_section_data(xsec, &[0; 4], 4);
-                    nb(&mut obj, xsec, at, handler, 0)?;
-                    // MinGW passes the bytes immediately following the handler RVA as LSDA.
-                    obj.append_section_data(xsec, &cf.lsda, 1);
-                }
                 let at = obj.append_section_data(psec, &[0; 12], 4);
                 nb(&mut obj, psec, at, fsym, 0)?;
                 nb(&mut obj, psec, at + 4, fsym, i64::from(code_len))?;
@@ -703,6 +706,40 @@ mod tests {
         let xdata = section(".xdata").data().unwrap();
         assert_eq!(xdata[0], 1 | (3 << 3));
         assert_eq!(&xdata[12..], &[0xff, 0xff, 1, 0]);
+    }
+
+    #[test]
+    fn amd64_shared_exception_records_include_the_handler_and_lsda() {
+        let mut m = forge_ir::Module::new();
+        let mut funcs = Vec::new();
+        for (name, landing_pad) in [("a", 4), ("b", 4), ("c", 8)] {
+            let id = m.declare_func(name, Default::default(), Linkage::Export);
+            funcs.push((id, CompiledFunction {
+                code: vec![0x90; 12],
+                unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12 },
+                lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite {
+                    start: 0, len: 4, pad: landing_pad, catch: false,
+                }], 12),
+                ..Default::default()
+            }));
+        }
+        let t = Triple::parse("x86_64-pc-windows-gnu").unwrap();
+        let bytes = write(&t, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let records: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".pdata")).map(|s| {
+            let (_, r) = s.relocations().find(|&(off, _)| off == 8).unwrap();
+            let object::RelocationTarget::Symbol(id) = r.target() else { panic!() };
+            obj.symbol_by_index(id).unwrap().section_index().unwrap()
+        }).collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0], records[1]);
+        assert_ne!(records[0], records[2]);
+        for (i, sec) in records.into_iter().enumerate() {
+            let x = obj.section_by_index(sec).unwrap();
+            assert_eq!(x.data().unwrap()[0], 1 | (3 << 3));
+            assert_eq!(&x.data().unwrap()[8..], funcs[i].1.lsda);
+            assert_eq!(x.relocations().map(|(off, _)| off).collect::<Vec<_>>(), [4]);
+        }
     }
 
     #[test]
