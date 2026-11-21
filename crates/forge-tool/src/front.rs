@@ -400,6 +400,16 @@ fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String> {
         return make(cargo, rustc).ok_or_else(|| "FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain".to_string());
     }
     let rustup_home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".rustup"));
+    // Like rustup itself, an explicit `+toolchain` wins, then RUSTUP_TOOLCHAIN.
+    // Without this, a newer `nightly-<host>` directory installed next to a
+    // pinned nightly would silently replace the rustc the plugin was built for.
+    // The plugin needs a nightly, so a stable selection keeps the nightly default.
+    let from_env = std::env::var("RUSTUP_TOOLCHAIN").ok().filter(|name| name.contains("nightly"));
+    find_rustup_toolchain(&rustup_home, explicit.or(from_env.as_deref()))
+}
+
+fn find_rustup_toolchain(rustup_home: &Path, selected: Option<&str>) -> Result<Toolchain, String> {
+    let make = |cargo: PathBuf, rustc: PathBuf| rustc_version(&rustc).map(|version| Toolchain { cargo, rustc, version });
     let direct = |name: &str| {
         let host = HOST_TARGET;
         [format!("{name}-{host}"), name.to_string()].into_iter().find_map(|dir| {
@@ -420,7 +430,7 @@ fn find_toolchain(explicit: Option<&str>) -> Result<Toolchain, String> {
         };
         make(which("cargo")?, which("rustc")?)
     };
-    match explicit {
+    match selected {
         Some(name) => direct(name).or_else(|| via_rustup(Some(name))).ok_or_else(|| format!("toolchain `{name}` not found")),
         None => direct("nightly").or_else(|| via_rustup(None)).ok_or_else(|| "no Rust toolchain found (is rustup installed?)".to_string()),
     }
@@ -1503,6 +1513,27 @@ mod tests {
         drop(owner);
         assert!(!path.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_rustup_toolchain_wins_over_a_newer_nightly_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = store::test_dir("rustup-selection");
+        for (dir, release) in [("nightly", "1.102.0-nightly"), ("nightly-2026-11-13", "1.101.0-nightly")] {
+            let bin = home.join("toolchains").join(format!("{dir}-{HOST_TARGET}")).join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let rustc = bin.join("rustc");
+            fs::write(&rustc, format!("#!/bin/sh\necho 'rustc {release}'\necho 'host: {HOST_TARGET}'\necho 'release: {release}'\n")).unwrap();
+            fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(bin.join("cargo"), "").unwrap();
+        }
+        let pinned = find_rustup_toolchain(&home, Some("nightly-2026-11-13")).unwrap();
+        assert!(pinned.version.contains("release: 1.101.0-nightly"), "{}", pinned.version);
+        let full = format!("nightly-2026-11-13-{HOST_TARGET}");
+        assert!(find_rustup_toolchain(&home, Some(&full)).unwrap().version.contains("1.101.0"));
+        assert!(find_rustup_toolchain(&home, None).unwrap().version.contains("1.102.0"));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
