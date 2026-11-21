@@ -905,7 +905,7 @@ fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, det
 
 fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, detail: &str) {
     let Some(path) = &ctx.session else { return };
-    if let Ok(mut f) = fs::File::options().create(true).append(true).open(path) {
+    if let Ok(mut f) = fs::File::options().create(!cfg!(windows)).append(true).open(path) {
         let _ = f.write_all(format!("{kind}\t{crate_name}\t{bytes}\t{ms}\t{detail}\n").as_bytes());
     }
 }
@@ -2255,6 +2255,16 @@ mod tests {
         assert_ne!(key, f.key_of(&f.cmdline()));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn late_wrapper_does_not_recreate_finished_session() {
+        let mut f = Fixture::new("finished-session");
+        let session = f.dir.join("session");
+        f.ctx.session = Some(session.clone());
+        session_line(&f.ctx, "hit", "foo", 1, 0, "");
+        assert!(!session.exists());
+    }
+
     #[test]
     fn the_first_panic_of_the_plugin_is_the_reason_of_a_fallback() {
         let stderr = "{\"$message_type\":\"diagnostic\",\"message\":\"unused\"}\n\
@@ -2277,6 +2287,7 @@ mod tests {
         // The marker keeps it, and the session log of a later build has it.
         let mut f = Fixture::new("panic-reason");
         let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
         f.ctx.session = Some(session.clone());
         let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
         let marker = llvm_only_marker(&f.ctx, &inv);
@@ -2464,6 +2475,7 @@ mod tests {
         let mut f = Fixture::new("host-fallback");
         f.ctx.host_macros = true;
         let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
         f.ctx.session = Some(session.clone());
         let t = f.paths.target_dir.clone();
         let generation = |f: &Fixture| host_generation(&f.ctx.store_root, &f.ctx.rustc_id, &f.ctx.backend_id);
@@ -2892,6 +2904,7 @@ mod tests {
     fn link_steps_use_what_the_front_end_found() {
         let mut f = Fixture::new("linkstep");
         let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
         f.ctx.session = Some(session.clone());
         let step = |f: &Fixture, cmdline: &str| {
             let a = args(cmdline);
