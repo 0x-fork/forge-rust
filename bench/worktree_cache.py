@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,20 @@ import tempfile
 import time
 
 
+def filesystem_path(path):
+    """Let Python traverse deep Cargo trees even with MAX_PATH in effect."""
+    if os.name != "nt":
+        return path
+    absolute = os.path.abspath(path)
+    if absolute.startswith("\\\\?\\"):
+        return Path(absolute)
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
+
+
 def tree_bytes(root):
+    root = filesystem_path(root)
     return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
 
 
@@ -111,7 +125,7 @@ def measure(work, pair, checkouts, command, run, label, network, timer):
         if phase == "cold":
             for cache in (target, store, work / "forge-home", work / "ccache"):
                 if cache.exists():
-                    shutil.rmtree(cache)
+                    shutil.rmtree(filesystem_path(cache))
     return digests
 
 
@@ -140,15 +154,20 @@ def main():
     variants = [(name, binaries(getattr(args, name).resolve())) for name in ("before", "after")]
     if any(not f.is_file() for _, pair in variants for f in pair):
         parser.error("each Forge directory must contain the executable and its backend")
-    args.work.mkdir(parents=True, exist_ok=True)
+    parent = args.work.resolve()
+    filesystem_path(parent).mkdir(parents=True, exist_ok=True)
     # Reuse the same absolute paths for both variants. Only this newly
     # allocated directory and its children belong to the benchmark.
-    with tempfile.TemporaryDirectory(prefix="forge-cache-", dir=args.work.resolve()) as name:
-        work = Path(name) / "run"
+    with tempfile.TemporaryDirectory(prefix="forge-cache-", dir=filesystem_path(parent)) as name:
+        # Keep the extended-length prefix inside Python. Cargo, GCC and
+        # the measured command receive ordinary absolute paths.
+        root = parent / Path(name).name
+        work = root / "run"
         timer = None
         if os.name == "nt":
-            from cargo_vs_forge import WindowsMeasure
-            timer = WindowsMeasure(Path(name))
+            # Embedded Python omits the script directory from sys.path.
+            timing = runpy.run_path(str(Path(__file__).with_name("cargo_vs_forge.py")))
+            timer = timing["WindowsMeasure"](root)
         for run in range(1, args.runs + 1):
             reference = None
             order = variants if run % 2 else reversed(variants)
@@ -162,7 +181,7 @@ def main():
                         if reference is not None and files != reference[phase]:
                             raise SystemExit(f"executable hashes differ in run {run}, {phase}: {reference[phase]} vs {files}")
                     reference = digests
-                shutil.rmtree(work)
+                shutil.rmtree(filesystem_path(work))
 
 
 if __name__ == "__main__":
