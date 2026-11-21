@@ -368,8 +368,30 @@ fn wrapper_recognizes_native_compiler_names() {
     assert!(!rustc_like("bin/rustc.exe.bak"));
 }
 
+fn child_exit_code(code: i32) -> ExitCode {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitCodeExt;
+        // ExitStatus::code exposes the DWORD as i32, including NTSTATUS
+        // failures with the high bit set. Preserve all 32 bits for Cargo.
+        ExitCode::from_raw(code as u32)
+    }
+    #[cfg(not(windows))]
+    {
+        ExitCode::from(code.clamp(0, 255) as u8)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn child_status_preserves_the_windows_exit_code() {
+    use std::os::windows::process::ExitCodeExt;
+    for raw in [0, 101, 256, 0xc000_0005, 0xc000_0409] {
+        assert_eq!(child_exit_code(raw as i32), ExitCode::from_raw(raw));
+    }
+}
+
 fn main() -> ExitCode {
-    let code = |c: i32| ExitCode::from(c.clamp(0, 255) as u8);
     let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     #[cfg(unix)]
     if let Some(status) = native_cache::run(&os_args) {
@@ -381,11 +403,11 @@ fn main() -> ExitCode {
         let wrapped = std::env::var_os("__FORGE_WRAPPER").is_some() && os_args.len() > 1;
         let mut cmd = if wrapped { Command::new(&os_args[1]) } else { Command::new("cargo") };
         let status = cmd.args(&os_args[if wrapped { 2 } else { 1 }..]).status();
-        return code(status.ok().and_then(|s| s.code()).unwrap_or(1));
+        return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
     // Cargo runs us as `forge <rustc> <args>` during a `forge build`.
     if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.get(1).is_some_and(|arg| rustc_like(arg)) {
-        return code(wrapper::run(&argv[1..]));
+        return child_exit_code(wrapper::run(&argv[1..]));
     }
     let fir = |i: usize| argv.get(i).is_some_and(|a| a.ends_with(".fir"));
     match argv.get(1).map(String::as_str) {
@@ -395,10 +417,10 @@ fn main() -> ExitCode {
         // `forge bench x.fir` benchmarks the code generator; `forge bench`
         // is `cargo bench`.
         Some("bench") if fir(2) => {}
-        Some("store") => return code(front::store_cmd(&argv[2..])),
-        Some("du") => return code(front::du_cmd(&argv[2..])),
-        Some("setup") => return code(front::setup_cmd(&argv[2..])),
-        Some(_) => return code(front::cargo(&argv[1..])),
+        Some("store") => return child_exit_code(front::store_cmd(&argv[2..])),
+        Some("du") => return child_exit_code(front::du_cmd(&argv[2..])),
+        Some("setup") => return child_exit_code(front::setup_cmd(&argv[2..])),
+        Some(_) => return child_exit_code(front::cargo(&argv[1..])),
     }
     let Some(a) = parse_args() else { return usage() };
     match run(a) {
