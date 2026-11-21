@@ -688,6 +688,10 @@ fn lookup_sym(m: &Module, name: &str) -> Option<Symbol> {
 
 /// The names of a body (slices of the source).
 struct FnCtx<'a> {
+    // The printer names SSA values v0, v1, ... . Sparse or hand-written
+    // names use the map so a single large suffix cannot size an allocation.
+    numbered: Vec<Value>,
+    number_limit: usize,
     vals: FxHashMap<&'a str, Value>,
     /// Placeholders created by forward references.
     pending: FxHashMap<&'a str, Value>,
@@ -704,29 +708,54 @@ impl<'a> FnCtx<'a> {
     fn block(&mut self, f: &mut Function, name: &'a str) -> &mut NamedBlock {
         self.blocks.entry(name).or_insert_with(|| NamedBlock { block: f.create_block(), defined: false })
     }
+    fn number(&self, name: &str) -> Option<usize> {
+        let digits = name.strip_prefix('v')?;
+        if digits.starts_with('0') && digits.len() != 1 {
+            return None;
+        }
+        digits.parse::<usize>().ok().filter(|&i| i < self.number_limit)
+    }
+
     fn use_val(&mut self, f: &mut Function, name: &'a str) -> Value {
-        if let Some(&v) = self.vals.get(name) {
+        let defined = match self.number(name) {
+            Some(i) => self.numbered.get(i).copied().filter(|v| v.is_valid()),
+            None => self.vals.get(name).copied(),
+        };
+        if let Some(v) = defined {
             return v;
         }
         self.forward_values = true;
         *self.pending.entry(name).or_insert_with(|| f.make_value(Type::I64, ValueDef::Alias(Value::INVALID)))
     }
     fn define(&mut self, f: &mut Function, name: &'a str, v: Value) -> Result<(), String> {
-        let std::collections::hash_map::Entry::Vacant(entry) = self.vals.entry(name) else {
-            return Err(format!("value {name} defined twice"));
+        let entry = match self.number(name) {
+            Some(i) => {
+                if i >= self.numbered.len() {
+                    self.numbered.resize(i + 1, Value::INVALID);
+                }
+                &mut self.numbered[i]
+            }
+            None => self.vals.entry(name).or_insert(Value::INVALID),
         };
+        if entry.is_valid() {
+            return Err(format!("value {name} defined twice"));
+        }
+        *entry = v;
         if let Some(ph) = self.pending.remove(name) {
             f.values[ph.index()].ty = f.value_type(v);
             f.values[ph.index()].def = ValueDef::Alias(v);
         }
-        entry.insert(v);
         Ok(())
     }
 }
 
 fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function> {
     let mut f = Function::new(decl.name.clone(), decl.sig.clone());
-    let mut cx = FnCtx { vals: FxHashMap::default(), pending: FxHashMap::default(), blocks: FxHashMap::default(), forward_values: false };
+    let number_limit = match p.lexed.toks[p.pos - 1] {
+        Tok::OpenBrace(Some(end)) => end.get() - p.pos,
+        _ => 0,
+    };
+    let mut cx = FnCtx { numbered: Vec::new(), number_limit, vals: FxHashMap::default(), pending: FxHashMap::default(), blocks: FxHashMap::default(), forward_values: false };
     let mut cur: Option<Block> = None;
     let mut loc = 0u32;
     let mut results = Vec::new();
