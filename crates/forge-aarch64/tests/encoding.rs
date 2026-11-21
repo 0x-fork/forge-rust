@@ -1,30 +1,36 @@
 //! Compares our encoder against the system assembler (`cc -c -x assembler`,
 //! i.e. LLVM's integrated assembler) instruction by instruction.
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use forge_aarch64::encode::*;
 use forge_aarch64::inst::*;
 use object::{Object, ObjectSection};
 
 fn assemble(asm: &str) -> Option<Vec<u32>> {
-    let dir = std::env::temp_dir().join(format!("forge-enc-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    let s = dir.join("t.s");
-    let o = dir.join("t.o");
-    std::fs::write(&s, asm).ok()?;
-    let out = Command::new("cc")
-        .args(["-c", "-x", "assembler", "-arch", "arm64", "-march=armv8.1-a+lse"])
-        .arg(&s)
-        .arg("-o")
-        .arg(&o)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        panic!("assembler failed:\n{}", String::from_utf8_lossy(&out.stderr));
-    }
-    let data = std::fs::read(&o).ok()?;
-    let file = object::File::parse(&*data).unwrap();
+    let compiler = if cfg!(target_os = "macos") { "cc" } else { "clang" };
+    let mut child = match Command::new(compiler)
+        .args(["-target", "arm64-apple-darwin", "-c", "-x", "assembler", "-march=armv8.1-a+lse", "-", "-o", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("cannot run {compiler}: {e}"),
+    };
+    // Drain diagnostics even if the assembler rejects a large input.
+    let mut stdin = child.stdin.take().unwrap();
+    let out = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(asm.as_bytes()));
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "assembler failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        writer.join().unwrap().unwrap();
+        out
+    });
+    let file = object::File::parse(out.stdout.as_slice()).unwrap();
     let text = file.section_by_name("__text").unwrap();
     let bytes = text.data().unwrap();
     Some(bytes.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())

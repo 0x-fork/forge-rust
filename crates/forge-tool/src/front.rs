@@ -923,6 +923,17 @@ fn config_id(cmd: &Command) -> String {
     compilation_config(vars.into_iter().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))))
 }
 
+#[cfg(windows)]
+fn windows_session(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    // Windows closes this non-inherited handle even when the front-end is
+    // terminated before Cargo exits. A live wrapper can still append.
+    fs::File::options().write(true).create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path)
+        .or_else(|_| fs::File::create_new(path))
+}
+
 /// Runs the cargo command `parsed` with the backend, the store and the
 /// parallel frontend set up. A path install builds only its selected
 /// binaries and consumes Cargo's JSON artifact messages.
@@ -940,8 +951,15 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         }
     };
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let session = std::env::temp_dir().join(format!("forge-session-{}-{nanos}", std::process::id()));
-    let link_tools = LinkTools::find(&session);
+    let session_path = std::env::temp_dir().join(format!("forge-session-{}-{nanos}", std::process::id()));
+    let link_tools = LinkTools::find(&session_path);
+    #[cfg(windows)]
+    let owner = windows_session(&session_path).ok();
+    #[cfg(windows)]
+    let session = owner.as_ref().map(|_| session_path.as_path());
+    #[cfg(not(windows))]
+    let session = Some(session_path.as_path());
+    let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
     let mut cargo_args = parsed.cargo.clone();
     // Run the toolchain's binaries directly: no rustup proxy in front of
@@ -1138,7 +1156,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 note(&format!("replacing RUSTC_WRAPPER={} for this build", other.to_string_lossy()));
             }
             cmd.env("RUSTC_WRAPPER", exe).env("__FORGE_WRAPPER", "1");
-            cmd.env("__FORGE_STORE", Store::default_root()).env("__FORGE_SESSION", &session);
+            cmd.env("__FORGE_STORE", Store::default_root());
+            if let Some(path) = session {
+                cmd.env("__FORGE_SESSION", path);
+            } else {
+                cmd.env_remove("__FORGE_SESSION");
+            }
             if parsed.no_store {
                 cmd.env("__FORGE_NO_STORE", "1");
             }
@@ -1161,7 +1184,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     let mut status = spawn(&mut cmd);
     let mut fallbacks = 0;
     let mut warned: Vec<String> = Vec::new();
-    let mut log = fs::read_to_string(&session).unwrap_or_default();
+    let mut log = read_log();
     let mut eager = false;
     for _ in 0..100 {
         let new: Vec<&str> = log.lines().filter(|l| l.starts_with("fallback\t")).skip(fallbacks).collect();
@@ -1198,7 +1221,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             cmd.env("__FORGE_CONFIG_ID", config);
         }
         status = spawn(&mut cmd);
-        log = fs::read_to_string(&session).unwrap_or_default();
+        log = read_log();
     }
     // The units an earlier build gave up on are compiled with LLVM without
     // another attempt: say it in every build that has them.
@@ -1257,7 +1280,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     {
         eprintln!("{s}");
     }
-    let _ = fs::remove_file(&session);
+    if let Some(path) = session {
+        let _ = fs::remove_file(path);
+    }
     link_tools.remove();
     if let Some(dir) = temp_target {
         // The store keeps what was compiled.
@@ -1453,6 +1478,20 @@ pub fn setup_cmd(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn session_handle_removes_log_without_frontend_cleanup() {
+        use std::io::Write;
+        let dir = store::test_dir("session-owner");
+        let path = dir.join("session");
+        let owner = windows_session(&path).unwrap();
+        fs::File::options().append(true).open(&path).unwrap().write_all(b"unit").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"unit");
+        drop(owner);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn local_library_selection_skips_resolution_only_for_known_roots() {

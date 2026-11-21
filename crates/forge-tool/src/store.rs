@@ -331,6 +331,11 @@ pub struct Store {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn temp_sibling(path: &Path) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".forge-tmp-{}-{n}", std::process::id()))
+}
+
 impl Store {
     pub fn default_root() -> PathBuf {
         if let Some(s) = std::env::var_os("FORGE_STORE") {
@@ -511,22 +516,37 @@ impl Store {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut tmp = dest.as_os_str().to_owned();
-        tmp.push(format!(".forge-tmp-{}", std::process::id()));
-        let tmp = PathBuf::from(tmp);
-        let _ = fs::remove_file(&tmp);
+        // Keep the temporary name independent of the artifact: a valid
+        // 255-character filename has no room for a suffix. Reserve a new
+        // sibling even when another restore is running in this process.
+        let direct_write = cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"));
+        let (tmp, new_file) = loop {
+            let tmp = temp_sibling(dest);
+            if tmp == dest { continue; }
+            if !direct_write && try_clone(&blob, &tmp) {
+                break (tmp, None);
+            }
+            match fs::File::create_new(&tmp) {
+                Ok(file) => break (tmp, Some(file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
         let done = (|| {
-            // Writing verified data directly speeds up NTFS artifact replay.
-            // Keep the system copy for PE images: Cargo executes or loads
-            // them immediately, and their end-to-end restore is faster that way.
-            let method = if cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"))
-            {
-                let data = verified_bytes(&blob, sha)?;
-                fs::File::create_new(&tmp)?.write_all(&data)?;
+            // Windows can restore ordinary artifacts from verified bytes.
+            // Keep the native file copy for executables and DLLs.
+            let method = if direct_write {
+                new_file.unwrap().write_all(&verified_bytes(&blob, sha)?)?;
                 Method::Copy
             } else {
-                let method = clone_or_copy(&blob, &tmp)?;
+                let method = if new_file.is_some() {
+                    drop(new_file);
+                    fs::copy(&blob, &tmp)?;
+                    Method::Copy
+                } else {
+                    Method::Clone
+                };
                 verified_bytes(&tmp, sha)?;
                 #[cfg(unix)]
                 fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
@@ -578,7 +598,7 @@ impl Store {
     }
 
     fn manifest_entries(&self) -> impl Iterator<Item = fs::DirEntry> {
-        shard_entries(&self.root.join("units")).flat_map(|unit| read_dir_entries(&unit.path()))
+        shard_entries(&self.root.join("units")).flat_map(child_entries)
     }
 
     fn all_blobs(&self) -> impl Iterator<Item = fs::DirEntry> {
@@ -728,20 +748,21 @@ impl Store {
             }
         }
         // Empty directories and leftovers of interrupted builds.
-        for shard in read_dir_paths(&self.root.join("units")) {
-            for k1 in read_dir_paths(&shard) {
-                let _ = fs::remove_dir(&k1);
-            }
+        for unit in shard_entries(&self.root.join("units")).filter(is_directory) {
+            let _ = fs::remove_dir(unit.path());
         }
-        for tmp in read_dir_paths(&self.root.join("tmp")) {
+        for entry in root_entries(&self.root.join("tmp")) {
+            let tmp = entry.path();
             let old = fs::metadata(&tmp).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= opts.blob_grace);
             if old || opts.all {
                 let _ = fs::remove_file(&tmp);
             }
         }
         // Clean up LTO hints and temporary files by age.
-        for dir in read_dir_paths(&self.lto_dir()) {
-            for path in read_dir_paths(&dir) {
+        for dir in root_entries(&self.lto_dir()).into_iter().filter(is_directory) {
+            let dir = dir.path();
+            for entry in read_dir_entries(&dir) {
+                let path = entry.path();
                 if path.extension().is_some_and(|ext| ext == "o") {
                     continue;
                 }
@@ -763,16 +784,30 @@ impl Store {
     }
 }
 
-fn read_dir_paths(dir: &Path) -> Vec<PathBuf> {
-    fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
-}
-
 fn read_dir_entries(dir: &Path) -> Vec<fs::DirEntry> {
     fs::read_dir(dir).map(|rd| rd.flatten().collect()).unwrap_or_default()
 }
 
+// The configured store is the root. Its inventory and GC must not descend
+// through directory links (including Windows junctions) inside the store.
+fn root_entries(dir: &Path) -> Vec<fs::DirEntry> {
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        read_dir_entries(dir)
+    } else {
+        Vec::new()
+    }
+}
+
+fn is_directory(entry: &fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|t| t.is_dir())
+}
+
+fn child_entries(entry: fs::DirEntry) -> Vec<fs::DirEntry> {
+    if is_directory(&entry) { read_dir_entries(&entry.path()) } else { Vec::new() }
+}
+
 fn shard_entries(root: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
-    read_dir_paths(root).into_iter().flat_map(|shard| read_dir_entries(&shard))
+    root_entries(root).into_iter().flat_map(child_entries)
 }
 
 // On Windows the directory enumeration already supplies regular file sizes.
@@ -926,6 +961,22 @@ mod tests {
     }
 
     #[test]
+    fn restore_supports_long_paths_and_full_length_artifact_names() {
+        let dir = test_dir("long-restore");
+        let deep = dir.join("project".repeat(15)).join("worktree".repeat(16));
+        let store = Store::open(&deep.join("store")).unwrap();
+        let bytes = b"compiled artifact";
+        let sha = store.ingest_bytes(bytes).unwrap();
+        for suffix in [".rlib", ".exe"] {
+            let name = "x".repeat(255 - suffix.len()) + suffix;
+            let dest = deep.join("target/release/deps").join(name);
+            store.materialize(&sha, &dest, true).unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), bytes);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn damaged_blob_is_not_published_and_can_be_rebuilt() {
         let dir = test_dir("damaged-blob");
         let store = Store::open(&dir.join("store")).unwrap();
@@ -1029,6 +1080,23 @@ mod tests {
             assert_eq!(fs::read(&second).unwrap(), bytes);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inventory_counts_each_real_shard_once() {
+        let dir = test_dir("shard-inventory");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let sha = store.ingest_bytes(b"one blob").unwrap();
+        let shard = store.blob_path(&sha).parent().unwrap().to_owned();
+        let alias = shard.with_file_name("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&shard, &alias).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/j"])
+            .arg(&alias).arg(&shard).status().unwrap().success());
+        assert_eq!(store.status().blobs, 1);
+        assert!(root_entries(&alias).is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -672,6 +672,28 @@ fn stamp(md: &fs::Metadata) -> String {
     format!("{}\t{mtime}", md.len())
 }
 
+/// Publish a small per-artifact record. Its final name can occupy the
+/// entire filesystem component, so stage it under an independent name.
+fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    let (tmp, mut file) = loop {
+        let tmp = store::temp_sibling(path);
+        if tmp == path { continue; }
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(text.as_bytes());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 /// Records the identity of an output file next to it (see module doc).
 fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
     // The plugin reads the Forge IR directly. Cargo never passes it as
@@ -679,12 +701,7 @@ fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
     if artifact.extension().is_some_and(|ext| ext == "forge-lto") {
         return;
     }
-    let path = id_file(artifact);
-    let _ = fs::create_dir_all(path.parent().unwrap());
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if fs::write(&tmp, format!("2\t{sha}\t{k1}\t{}\n", complete as u8)).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    }
+    let _ = write_artifact_record(&id_file(artifact), &format!("2\t{sha}\t{k1}\t{}\n", complete as u8));
 }
 
 /// The identity of a file passed as `--extern`, and whether it covers the
@@ -905,7 +922,7 @@ fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, det
 
 fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, detail: &str) {
     let Some(path) = &ctx.session else { return };
-    if let Ok(mut f) = fs::File::options().create(true).append(true).open(path) {
+    if let Ok(mut f) = fs::File::options().create(!cfg!(windows)).append(true).open(path) {
         let _ = f.write_all(format!("{kind}\t{crate_name}\t{bytes}\t{ms}\t{detail}\n").as_bytes());
     }
 }
@@ -1168,15 +1185,11 @@ impl HostRecord {
     fn write(&self) {
         let Ok(md) = fs::metadata(self.artifact()) else { return };
         let path = Self::file(&self.dir, &self.lib);
-        let _ = fs::create_dir_all(path.parent().unwrap());
         let mut text = format!("1\t{}\t{}\t{}\t{}\n", if self.proc_macro { "proc-macro" } else { "lib" }, self.crate_name, self.marker, stamp(&md));
         for e in &self.externs {
             text += &format!("{}\n", e.display());
         }
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
+        let _ = write_artifact_record(&path, &text);
     }
 }
 
@@ -1799,8 +1812,21 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
             prints = true;
             continue;
         }
-        let two = matches!(a, "--crate-name" | "--crate-type" | "--target" | "--cfg" | "--check-cfg" | "-C" | "-Z");
-        let one = ["--crate-type=", "--target=", "--cfg=", "--check-cfg=", "-C", "-Z", "-W", "-A"].iter().any(|p| a.starts_with(p));
+        // Profiling and other unstable options can produce files or
+        // per-invocation diagnostics even for a --print-only command.
+        if let Some(option) = a.strip_prefix("-Z") {
+            let option = if option.is_empty() {
+                let value = args.get(i)?;
+                i += 1;
+                value.as_str()
+            } else {
+                option
+            };
+            target_info = matches!(option.split('=').next(), Some("threads" | "unstable-options"));
+            continue;
+        }
+        let two = matches!(a, "--crate-name" | "--crate-type" | "--target" | "--cfg" | "--check-cfg" | "-C");
+        let one = ["--crate-type=", "--target=", "--cfg=", "--check-cfg=", "-C", "-W", "-A"].iter().any(|p| a.starts_with(p));
         if two && i < args.len() {
             i += 1;
         } else if !one {
@@ -1844,6 +1870,13 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     Some(h.hex())
 }
 
+/// The cache record is a decimal stdout length, newline, stdout, stderr.
+fn probe_streams(record: &[u8]) -> Option<(&[u8], &[u8])> {
+    let newline = record.iter().position(|&b| b == b'\n')?;
+    let length = std::str::from_utf8(&record[..newline]).ok()?.parse().ok()?;
+    record[newline + 1..].split_at_checked(length)
+}
+
 /// In a new target directory, before it compiles anything, cargo asks
 /// rustc four questions, one after the other: its version (`-vV`, twice)
 /// and what the host and the target are like (`--print=cfg` and others):
@@ -1866,18 +1899,11 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
     }
     let dir = store::forge_home().join("cache");
     let file = dir.join(format!("probe-{}", &key[..32]));
-    // The answer: the length of standard output on the first line, then
-    // standard output, then standard error.
-    let split = |data: &[u8]| -> Option<(usize, usize)> {
-        let nl = data.iter().position(|&b| b == b'\n')?;
-        let n: usize = std::str::from_utf8(&data[..nl]).ok()?.parse().ok()?;
-        (nl + 1 + n <= data.len()).then_some((nl + 1, nl + 1 + n))
-    };
     if let Ok(data) = fs::read(&file)
-        && let Some((start, end)) = split(&data)
+        && let Some((stdout, stderr)) = probe_streams(&data)
     {
-        let _ = io::stdout().write_all(&data[start..end]);
-        let _ = io::stderr().write_all(&data[end..]);
+        let _ = io::stdout().write_all(stdout);
+        let _ = io::stderr().write_all(stderr);
         return Some(0);
     }
     let out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
@@ -2156,6 +2182,22 @@ mod tests {
         env: BTreeMap<String, String>,
     }
 
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Preserve the original assertion when unwinding a failing test.
+            let result = fs::remove_dir_all(&self.dir);
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_removes_its_outputs_on_drop() {
+        let dir = Fixture::new("cleanup").dir.clone();
+        assert!(!dir.exists());
+    }
+
     impl Fixture {
         fn new(name: &str) -> Fixture {
             let dir = store::test_dir(name);
@@ -2224,7 +2266,16 @@ mod tests {
         fs::write(&stdout, script).unwrap();
         fs::write(output.join("generated.rs"), "const ANSWER: u32 = 42;").unwrap();
         assert_ne!(key, f.key_of(&f.cmdline()));
-        fs::remove_dir_all(&f.dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn late_wrapper_does_not_recreate_finished_session() {
+        let mut f = Fixture::new("finished-session");
+        let session = f.dir.join("session");
+        f.ctx.session = Some(session.clone());
+        session_line(&f.ctx, "hit", "foo", 1, 0, "");
+        assert!(!session.exists());
     }
 
     #[test]
@@ -2249,6 +2300,7 @@ mod tests {
         // The marker keeps it, and the session log of a later build has it.
         let mut f = Fixture::new("panic-reason");
         let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
         f.ctx.session = Some(session.clone());
         let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
         let marker = llvm_only_marker(&f.ctx, &inv);
@@ -2333,7 +2385,6 @@ mod tests {
         // Incremental units are compiled but never stored.
         let inc = Invocation::parse(&args(&format!("{} -C incremental=/x/incremental", f.cmdline()))).unwrap();
         assert_eq!(inc.uncacheable, Some("incremental"));
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2357,7 +2408,6 @@ mod tests {
         assert!(!forge(&format!("{base} --target wasm32-wasip1")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
         assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     /// A unit of host code as cargo asks for it, in a directory of its own.
@@ -2431,7 +2481,6 @@ mod tests {
         assert_eq!(key(&abort, &script), key(&on(&abort), &script));
         assert_eq!(key(&abort, &f.cmdline()), key(&on(&abort), &f.cmdline()));
         assert_eq!(key(&on(&abort), &mac), key(&on(&cross), &mac), "a proc-macro is the same unit whatever the target");
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2439,6 +2488,7 @@ mod tests {
         let mut f = Fixture::new("host-fallback");
         f.ctx.host_macros = true;
         let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
         f.ctx.session = Some(session.clone());
         let t = f.paths.target_dir.clone();
         let generation = |f: &Fixture| host_generation(&f.ctx.store_root, &f.ctx.rustc_id, &f.ctx.backend_id);
@@ -2560,7 +2610,16 @@ mod tests {
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
-        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn full_length_library_names_keep_their_transitive_identity() {
+        let f = Fixture::new("long-extern");
+        let dep = Path::new(&f.paths.out_dir).join(format!("{}.rlib", "x".repeat(250)));
+        fs::write(&dep, b"metadata").unwrap();
+        let sha = file_sha(&dep).unwrap();
+        write_id(&dep, "producer", &sha, true);
+        assert_eq!(extern_id(&dep), (unit_id("producer", &sha), true));
     }
 
     #[test]
@@ -2578,7 +2637,6 @@ mod tests {
         assert_eq!(extern_id(&dep), raw);
         fs::write(id_file(&dep), format!("1\t{}\tlegacy\t1\n", stamp(&metadata))).unwrap();
         assert_eq!(extern_id(&dep), raw);
-        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[test]
@@ -2597,7 +2655,6 @@ mod tests {
         file.set_modified(mtime).unwrap();
         assert_ne!(key(), original);
         drop(file);
-        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[test]
@@ -2669,7 +2726,6 @@ mod tests {
         fs::create_dir_all(out.parent().unwrap().join("run")).unwrap();
         fs::write(out.parent().unwrap().join("run/stdout"), "cargo:rustc-env=SECRET=1\n").unwrap();
         differs("what the build script told cargo", f.key_of(&base));
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2688,7 +2744,6 @@ mod tests {
         assert_ne!(key().0, first);
         fs::write(&archive, b"!<thin>\n").unwrap();
         assert!(key().2.is_some());
-        fs::remove_dir_all(f.dir).unwrap();
     }
 
     #[test]
@@ -2716,7 +2771,6 @@ mod tests {
         assert_ne!(second, f.key_of(&cmd));
         symlink(&out, native.join("parent")).unwrap();
         assert_eq!(tree_hash(&out), None);
-        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[cfg(windows)]
@@ -2729,6 +2783,14 @@ mod tests {
         assert!(!windows_null_handle(file.as_raw_handle()));
         let (pipe, _writer) = io::pipe().unwrap();
         assert!(!windows_null_handle(pipe.as_raw_handle()));
+    }
+
+    #[test]
+    fn probe_record_length_must_fit_the_payload() {
+        assert_eq!(probe_streams(b"2\nokwarning"), Some((&b"ok"[..], &b"warning"[..])));
+        assert_eq!(probe_streams(b"0\n"), Some((&b""[..], &b""[..])));
+        assert!(probe_streams(b"4\nabc").is_none());
+        assert!(probe_streams(format!("{}\n", usize::MAX).as_bytes()).is_none());
     }
 
     #[test]
@@ -2758,6 +2820,9 @@ mod tests {
         assert!(key(&f.cmdline(), &[]).is_none());
         assert!(key("src/lib.rs --crate-name foo --print=file-names", &[]).is_none());
         assert!(key("- --print cfg", &[]).is_some());
+        assert!(key("- --print cfg -Zthreads=4 -Z unstable-options", &[]).is_some());
+        assert!(key("- --print cfg -Z self-profile", &[]).is_none());
+        assert!(key("- --print cfg -Zself-profile=profiles", &[]).is_none());
         assert!(key("- --print=cfg=result.txt", &[]).is_none());
         assert!(key("- --print cfg=result.txt", &[]).is_none());
         assert!(key("- --crate-type=bin", &[]).is_none());
@@ -2768,7 +2833,6 @@ mod tests {
         assert!(key(info, &[("RUST_TARGET_PATH", "/specs")]).is_none());
         #[cfg(windows)]
         assert!(key(info, &[("Rust_Target_Path", "/specs")]).is_none());
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2783,9 +2847,6 @@ mod tests {
         let inv = Invocation::parse(&args(&a.cmdline())).unwrap();
         let k = |cwd: &str| level1_key(&a.ctx, &inv, cwd, &a.paths, &a.env, &[], true).0;
         assert_ne!(k("/home/me/project-one"), k("/home/me/project-two"));
-        for f in [a, b] {
-            let _ = fs::remove_dir_all(&f.dir);
-        }
     }
 
     #[test]
@@ -2802,7 +2863,6 @@ mod tests {
         assert!(!complete(&f), "incompleteness propagates");
         write_id(&dep, "id", &sha, true);
         assert!(complete(&f));
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2867,6 +2927,7 @@ mod tests {
     fn link_steps_use_what_the_front_end_found() {
         let mut f = Fixture::new("linkstep");
         let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
         f.ctx.session = Some(session.clone());
         let step = |f: &Fixture, cmdline: &str| {
             let a = args(cmdline);
@@ -2894,7 +2955,6 @@ mod tests {
         // An answer that is not a path is no answer.
         fs::write(link_tools_file(&session), "\n/sdks/MacOSX.sdk\n").unwrap();
         assert_eq!(step(&f, &bin), (String::new(), sdk));
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2910,6 +2970,5 @@ mod tests {
         assert_eq!(names, ["foo-abc.1.rcgu.o", "libfoo-abc.rlib", "libfoo-abc.rmeta"]);
         // Files older than the compilation are leftovers, not outputs.
         assert!(collect_outputs(&inv, SystemTime::now() + std::time::Duration::from_secs(5), None).unwrap().is_empty());
-        let _ = fs::remove_dir_all(&f.dir);
     }
 }
