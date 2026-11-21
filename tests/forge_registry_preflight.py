@@ -35,6 +35,8 @@ def main(forge, target):
             '[profile.release]\npanic = "abort"\n[workspace]\n'
         )
         (project / "src/lib.rs").write_text("pub fn app() {}\n")
+        (project / "examples").mkdir()
+        (project / "examples/demo.rs").write_text("fn main() {}\n")
         checksum = "0" * 64
         lock = (
             'version = 4\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = ["dep"]\n'
@@ -46,7 +48,7 @@ def main(forge, target):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for selection in ("--lib", "--tests"):
+            for selection in ("--lib", "--tests", "--example=demo", "--examples", "--all-targets"):
                 requests.clear()
                 env = dict(os.environ, CARGO_HOME=str(root / selection), CARGO_NET_OFFLINE="false", CARGO_HTTP_PROXY="",
                            FORGE_HOME=str(root / "forge"), FORGE_STORE=str(root / "store"),
