@@ -2156,6 +2156,22 @@ mod tests {
         env: BTreeMap<String, String>,
     }
 
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Preserve the original assertion when unwinding a failing test.
+            let result = fs::remove_dir_all(&self.dir);
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_removes_its_outputs_on_drop() {
+        let dir = Fixture::new("cleanup").dir.clone();
+        assert!(!dir.exists());
+    }
+
     impl Fixture {
         fn new(name: &str) -> Fixture {
             let dir = store::test_dir(name);
@@ -2224,7 +2240,6 @@ mod tests {
         fs::write(&stdout, script).unwrap();
         fs::write(output.join("generated.rs"), "const ANSWER: u32 = 42;").unwrap();
         assert_ne!(key, f.key_of(&f.cmdline()));
-        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[test]
@@ -2333,7 +2348,6 @@ mod tests {
         // Incremental units are compiled but never stored.
         let inc = Invocation::parse(&args(&format!("{} -C incremental=/x/incremental", f.cmdline()))).unwrap();
         assert_eq!(inc.uncacheable, Some("incremental"));
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2357,7 +2371,6 @@ mod tests {
         assert!(!forge(&format!("{base} --target wasm32-wasip1")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
         assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     /// A unit of host code as cargo asks for it, in a directory of its own.
@@ -2431,7 +2444,6 @@ mod tests {
         assert_eq!(key(&abort, &script), key(&on(&abort), &script));
         assert_eq!(key(&abort, &f.cmdline()), key(&on(&abort), &f.cmdline()));
         assert_eq!(key(&on(&abort), &mac), key(&on(&cross), &mac), "a proc-macro is the same unit whatever the target");
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2560,7 +2572,6 @@ mod tests {
         assert!(HostRecord::of_artifact(&dylib).is_none());
         let off = Ctx { host_macros: false, ..f.ctx.clone() };
         assert!(!note_host_failure(&off, &both, None, KILLED, b"", before));
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2578,7 +2589,6 @@ mod tests {
         assert_eq!(extern_id(&dep), raw);
         fs::write(id_file(&dep), format!("1\t{}\tlegacy\t1\n", stamp(&metadata))).unwrap();
         assert_eq!(extern_id(&dep), raw);
-        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[test]
@@ -2597,7 +2607,6 @@ mod tests {
         file.set_modified(mtime).unwrap();
         assert_ne!(key(), original);
         drop(file);
-        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[test]
@@ -2669,7 +2678,6 @@ mod tests {
         fs::create_dir_all(out.parent().unwrap().join("run")).unwrap();
         fs::write(out.parent().unwrap().join("run/stdout"), "cargo:rustc-env=SECRET=1\n").unwrap();
         differs("what the build script told cargo", f.key_of(&base));
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2688,7 +2696,6 @@ mod tests {
         assert_ne!(key().0, first);
         fs::write(&archive, b"!<thin>\n").unwrap();
         assert!(key().2.is_some());
-        fs::remove_dir_all(f.dir).unwrap();
     }
 
     #[test]
@@ -2716,7 +2723,6 @@ mod tests {
         assert_ne!(second, f.key_of(&cmd));
         symlink(&out, native.join("parent")).unwrap();
         assert_eq!(tree_hash(&out), None);
-        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[cfg(windows)]
@@ -2768,7 +2774,6 @@ mod tests {
         assert!(key(info, &[("RUST_TARGET_PATH", "/specs")]).is_none());
         #[cfg(windows)]
         assert!(key(info, &[("Rust_Target_Path", "/specs")]).is_none());
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2783,9 +2788,6 @@ mod tests {
         let inv = Invocation::parse(&args(&a.cmdline())).unwrap();
         let k = |cwd: &str| level1_key(&a.ctx, &inv, cwd, &a.paths, &a.env, &[], true).0;
         assert_ne!(k("/home/me/project-one"), k("/home/me/project-two"));
-        for f in [a, b] {
-            let _ = fs::remove_dir_all(&f.dir);
-        }
     }
 
     #[test]
@@ -2802,7 +2804,6 @@ mod tests {
         assert!(!complete(&f), "incompleteness propagates");
         write_id(&dep, "id", &sha, true);
         assert!(complete(&f));
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2894,7 +2895,6 @@ mod tests {
         // An answer that is not a path is no answer.
         fs::write(link_tools_file(&session), "\n/sdks/MacOSX.sdk\n").unwrap();
         assert_eq!(step(&f, &bin), (String::new(), sdk));
-        let _ = fs::remove_dir_all(&f.dir);
     }
 
     #[test]
@@ -2910,6 +2910,5 @@ mod tests {
         assert_eq!(names, ["foo-abc.1.rcgu.o", "libfoo-abc.rlib", "libfoo-abc.rmeta"]);
         // Files older than the compilation are leftovers, not outputs.
         assert!(collect_outputs(&inv, SystemTime::now() + std::time::Duration::from_secs(5), None).unwrap().is_empty());
-        let _ = fs::remove_dir_all(&f.dir);
     }
 }
