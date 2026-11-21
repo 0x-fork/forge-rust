@@ -633,23 +633,15 @@ fn external_archive_dir(dir: &Path) -> Option<String> {
 
 fn build_script_directives(text: &str) -> String {
     let mut directives = String::new();
-    let mut rerun = Vec::new();
     for line in text.lines() {
         let Some(directive) = line.trim_ascii_start().strip_prefix("cargo:") else { continue };
         let instruction = directive.strip_prefix(':').unwrap_or(directive);
+        // Cargo has already run the script when the wrapper sees this unit.
+        // Watches select the next script run. Only its results affect rustc.
         if instruction.starts_with("rerun-if-changed=") || instruction.starts_with("rerun-if-env-changed=") {
-            rerun.push(line);
-        } else {
-            // Linker arguments and other directives can depend on their order.
-            directives.push_str(line);
-            directives.push('\n');
+            continue;
         }
-    }
-    // Cargo watches a set of inputs. Parallel build helpers can report the
-    // same watches in different orders, interleaved with diagnostic text.
-    rerun.sort_unstable();
-    rerun.dedup();
-    for line in rerun {
+        // Linker arguments and other directives can depend on their order.
         directives.push_str(line);
         directives.push('\n');
     }
@@ -2208,7 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn build_script_key_ignores_log_order_but_tracks_link_order_and_generated_files() {
+    fn build_script_key_tracks_compiler_inputs_across_different_cargo_watches() {
         let mut f = Fixture::new("build-script-directives");
         let unit = f.dir.join("proj/target/release/build/foo");
         let output = unit.join("out");
@@ -2222,6 +2214,10 @@ mod tests {
         let key = f.key_of(&f.cmdline());
         let reordered = "cargo:rerun-if-changed=src/a.c\nsecond diagnostic\ncargo::rustc-link-lib=alpha\ncargo:rerun-if-env-changed=CC\ncargo:rerun-if-env-changed=CC\ncargo:rustc-link-lib=beta\n";
         fs::write(&stdout, reordered).unwrap();
+        assert_eq!(key, f.key_of(&f.cmdline()));
+        let different_watches = script.replace("=CC", "=CC_KNOWN_WRAPPER_CUSTOM")
+            .replace("cargo:rerun-if-changed=src/a.c", "cargo::rerun-if-changed=src/b.c");
+        fs::write(&stdout, different_watches).unwrap();
         assert_eq!(key, f.key_of(&f.cmdline()));
         fs::write(&stdout, script.replace("=alpha", "=beta").replace("cargo:rustc-link-lib=beta", "cargo:rustc-link-lib=alpha")).unwrap();
         assert_ne!(key, f.key_of(&f.cmdline()));
