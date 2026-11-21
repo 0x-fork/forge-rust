@@ -11,7 +11,9 @@ fn byte_step(f: &Function, args: [Value; 2]) -> Option<(Value, u32)> {
 }
 
 fn table(decls: &mut ModuleDecls, poly: u32) -> DataId {
-    let mut name = format!("__forge_crc4_{poly:08x}");
+    // The table address never escapes. Let object writers fold it like other
+    // anonymous read-only allocations and omit its local symbol.
+    let mut name = format!("__forge_alloc.crc4_{poly:08x}");
     while decls.data_by_name(&name).is_some() || decls.func_by_name(&name).is_some() {
         name.push('_');
     }
@@ -147,13 +149,9 @@ pub fn run(m: &mut Module, level: OptLevel) {
             replace(f, b, i, state, id);
         }
         f.resolve_all_aliases();
-        dce::run(
-            f,
-            &PassCtx {
-                decls: &m.decls,
-                level,
-                attrs: None,
-            },
-        );
+        let cx = PassCtx { decls: &m.decls, level, attrs: None };
+        dce::run(f, &cx);
+        // The late rewrite introduces a symbol address after the usual LICM pass.
+        crate::licm::run(f, &cx);
     }
 }
