@@ -1470,7 +1470,7 @@ Running `forge setup` from the package also installs both debug files.
 cargo build --release -p rustc_codegen_forge -p forge-tool
 .\scripts\windows\package-release.ps1 -Destination .\target\forge-dist
 $env:FORGE_BACKEND = (Resolve-Path .\target\forge-dist\rustc_codegen_forge.dll).Path
-.\target\forge-dist\forge.exe build --release --target x86_64-pc-windows-gnu
+.\target\forge-dist\forge.exe "+$tc" build --release --manifest-path bench/realworld/Cargo.toml --target x86_64-pc-windows-gnu
 ```
 
 Use these commands from the checkout for differential testing. The Rust suite
