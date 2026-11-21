@@ -529,6 +529,7 @@ impl Store {
             let method = {
                 let method = clone_or_copy(&blob, &tmp)?;
                 verified_bytes(&tmp, sha)?;
+                #[cfg(unix)]
                 fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
                 fs::File::options().write(true).open(&tmp)?.set_modified(SystemTime::now())?;
                 method
