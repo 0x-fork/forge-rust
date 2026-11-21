@@ -159,6 +159,22 @@ impl<'a> Lower<'a> {
                 }
                 let rd = self.vreg(f.first_result(inst));
                 let sz = nat_sz(ty);
+                if self.c.uses[f.first_result(inst).index()] == 0
+                    && let Some(imm) = self.imm(value)
+                    && let Some(op) = match op {
+                        AtomicRmwOp::Add => Some(AluOp::Add),
+                        AtomicRmwOp::Sub => Some(AluOp::Sub),
+                        AtomicRmwOp::And => Some(AluOp::And),
+                        AtomicRmwOp::Or => Some(AluOp::Or),
+                        AtomicRmwOp::Xor => Some(AluOp::Xor),
+                        _ => None,
+                    }
+                {
+                    self.consume(value);
+                    let mem = self.amode(addr, 0, inst);
+                    self.emit(MInst::LockAluImm { sz, op, mem, imm });
+                    return Ok(());
+                }
                 let rs = self.reg(value);
                 let mem = self.amode(addr, 0, inst);
                 let lop = match op {

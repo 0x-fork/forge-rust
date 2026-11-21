@@ -1213,6 +1213,46 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Test the flags of a locked update when the old value is consumed
+    /// only by its adjacent comparison (Arc clone and last-reference drop).
+    fn atomic_cmp_flags(&mut self, cc: IntCC, old: Value, rhs: Value, cmp: Inst) -> Option<Cc> {
+        let f = self.f;
+        let old = f.resolve(old);
+        let d = f.value_inst(old)?;
+        let InstData::AtomicRmw { op, addr, value, ty, .. } = *f.inst(d) else { return None };
+        if self.c.uses[old.index()] != 1 || self.c.fused[d.index()] {
+            return None;
+        }
+        let imm = self.imm(value)?;
+        let k = self.iconst(rhs)?;
+        let sign = 1u64 << (ty.bits() - 1);
+        let (op, flags) = match op {
+            // old - k is zero exactly when old == k.
+            AtomicRmwOp::Sub if k == self.iconst(value)? && matches!(cc, IntCC::Eq | IntCC::Ne) => (AluOp::Sub, int_cc(cc)),
+            // INC's signed LE means old + 1 <= 0. SF xor OF makes this
+            // true exactly for negative old values, including wraparound.
+            AtomicRmwOp::Add if imm == 1 => (AluOp::Add, match (cc, k) {
+                (IntCC::Ugt, n) if n == sign - 1 => Cc::Le,
+                (IntCC::Ule, n) if n == sign - 1 => Cc::G,
+                (IntCC::Slt, 0) => Cc::Le,
+                (IntCC::Sge, 0) => Cc::G,
+                _ => return None,
+            }),
+            _ => return None,
+        };
+        // Sinking an RMW across even a plain load can change its value.
+        let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
+        if preceding.iter().rev().find(|&&i| i != cmp && !matches!(f.inst(i), InstData::Iconst { .. })) != Some(&d) {
+            return None;
+        }
+        self.fuse(d);
+        self.consume(rhs);
+        self.consume(value);
+        let mem = self.amode(addr, 0, d);
+        self.emit(MInst::LockAluImm { sz: nat_sz(ty), op, mem, imm });
+        Some(flags)
+    }
+
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
         let same_color = |me: &Self, d: Inst| me.c.inst_color[d.index()] == me.c.inst_color[at.index()];
@@ -1222,6 +1262,9 @@ impl<'a> Lower<'a> {
         if self.iconst(a).is_some() && self.iconst(b).is_none() {
             std::mem::swap(&mut a, &mut b);
             cc = cc.swap();
+        }
+        if let Some(cmp) = user && let Some(flags) = self.atomic_cmp_flags(cc, a, b, cmp) {
+            return flags;
         }
         // (x & y) ==/!= 0: test
         if matches!(cc, IntCC::Eq | IntCC::Ne)
