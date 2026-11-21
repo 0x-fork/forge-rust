@@ -1460,6 +1460,18 @@ $env:FORGE_BACKEND = (Resolve-Path target/debug/rustc_codegen_forge.dll).Path
 .\target\debug\forge.exe "+$tc" build --manifest-path bench/realworld/Cargo.toml --release -j 16
 ```
 
+For release builds, package the GNU driver and backend with detached debug
+symbols. Forge fingerprints the entire backend DLL on each Cargo invocation.
+Keeping DWARF beside the DLL reduces that read. The package includes both
+debug files and their GNU debug links for GDB. Choose a fresh output directory.
+
+```powershell
+cargo build --release -p rustc_codegen_forge -p forge-tool
+.\scripts\windows\package-release.ps1 -Destination .\target\forge-dist
+$env:FORGE_BACKEND = (Resolve-Path .\target\forge-dist\rustc_codegen_forge.dll).Path
+.\target\forge-dist\forge.exe build --release --target x86_64-pc-windows-gnu
+```
+
 Use these commands from the checkout for differential testing. The Rust suite
 checks stdout, stderr and expected exit codes at O0 and O3. Panic messages
 normalize thread IDs and the deliberately failing libtest harness also normalizes
