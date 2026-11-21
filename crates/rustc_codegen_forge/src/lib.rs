@@ -156,7 +156,8 @@ impl CodegenBackend for ForgeCodegenBackend {
                 for f in tcx.sess.source_map().files().iter().filter(|f| f.cnum == rustc_hir::def_id::LOCAL_CRATE) {
                     hint.field(format!("{:?}", f.src_hash).as_bytes());
                 }
-                lto::prefetch(&paths, hint.hex());
+                let program = format!("{:x}", tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64());
+                lto::prefetch(&paths, hint.hex(), program);
             }
         driver::lower_ahead(tcx);
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::ForgeDriver, tcx))

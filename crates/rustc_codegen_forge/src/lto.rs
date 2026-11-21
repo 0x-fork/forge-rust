@@ -26,6 +26,8 @@
 //! object in next to the module's copy: the executable is then built
 //! without the whole-program step.
 
+mod pruned;
+
 use std::path::{Path, PathBuf};
 
 use rustc_hir::def_id::LOCAL_CRATE;
@@ -799,45 +801,41 @@ impl Scans {
     /// `FORGE_LTO_NO_PRUNE=1` (a debugging aid) parses every body;
     /// `FORGE_LTO_PRUNE=1` takes this path whatever the size of the
     /// modules (see [`EAGER_MAX`]).
-    fn load(self, own: &mut dyn Iterator<Item = &str>) -> Result<Vec<Loaded>, String> {
-        let live = if crate::env_flag("FORGE_LTO_NO_PRUNE") || crate::env_flag("FORGE_LTO_NO_INTERNALIZE") { None } else { Some(self.live(own)) };
-        self.parse(live)
+    fn load(self, own: &[&str], snapshot: Option<pruned::Location>) -> Result<Vec<Loaded>, String> {
+        let live = if crate::env_flag("FORGE_LTO_NO_PRUNE") || crate::env_flag("FORGE_LTO_NO_INTERNALIZE") { None } else { Some(self.live(&mut own.iter().copied())) };
+        self.parse(live, snapshot.map(|s| (s, pruned::root_key(own))))
     }
 
-    /// [`Scans::load`], given the nodes that are reached (`None`: all).
-    fn parse(self, live: Option<Vec<bool>>) -> Result<Vec<Loaded>, String> {
+    fn parse(self, live: Option<Vec<bool>>, snapshot: Option<(pruned::Location, [u8; 32])>) -> Result<Vec<Loaded>, String> {
         let (live, nodes) = (&live, &self.nodes);
-        par_map(self.files, |fi, f| {
-            {
-                {
-                    {
-                    {
-                        let dead = |item: &FuncItem| live.as_ref().is_some_and(|l| !l[nodes[fi][item.sym as usize] as usize]);
-                        let module = if f.funcs.iter().any(dead) {
-                            let mut text = String::with_capacity(f.text.len() - f.ir);
-                            let mut at = f.ir;
-                            for item in f.funcs.iter().filter(|i| dead(i)) {
-                                text.push_str(&f.text[at..item.start]);
-                                text.push_str("decl");
-                                text.push_str(&f.text[item.start + 4..item.brace]);
-                                text.push('\n');
-                                at = item.end;
-                            }
-                            text.push_str(&f.text[at..]);
-                            ir::parse::parse_module(&text)
-                        } else {
-                            ir::parse::parse_module(&f.text[f.ir..])
-                        };
-                        let module = module.map_err(|e| format!("a Forge LTO module: {e}"))?;
-                        Ok(Loaded { module, private: f.private, asm_syms: f.asm_syms, level: f.level })
-                    }
-                    }
+        let packer = pruned::Packer::new();
+        let results = par_map(self.files, |fi, f| {
+            let dead = |item: &FuncItem| live.as_ref().is_some_and(|l| !l[nodes[fi][item.sym as usize] as usize]);
+            let mut pruned = String::new();
+            let text = if f.funcs.iter().any(dead) {
+                let mut at = f.ir;
+                for item in f.funcs.iter().filter(|i| dead(i)) {
+                    pruned.push_str(&f.text[at..item.start]);
+                    pruned.push_str("decl");
+                    pruned.push_str(&f.text[item.start + 4..item.brace]);
+                    pruned.push('\n');
+                    at = item.end;
                 }
-            }
-        })
-        .into_iter()
-        .map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
-        .collect()
+                pruned.push_str(&f.text[at..]);
+                &pruned
+            } else {
+                &f.text[f.ir..]
+            };
+            let module = ir::parse::parse_module(text).map_err(|e| format!("a Forge LTO module: {e}"))?;
+            let block = snapshot.as_ref().and_then(|_| packer.block(&f, text));
+            Ok((Loaded { module, private: f.private, asm_syms: f.asm_syms, level: f.level }, block))
+        }).into_iter().map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
+            .collect::<Result<Vec<_>, String>>()?;
+        let (modules, blocks): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+        if let Some((snapshot, roots)) = snapshot && let Some(blocks) = blocks.into_iter().collect() {
+            snapshot.write(roots, blocks);
+        }
+        Ok(modules)
     }
 }
 
@@ -876,7 +874,7 @@ fn fetch(paths: &[PathBuf], keyed: bool, eager_max: u64) -> Result<(Option<Strin
         .into_iter().map(|r| r.unwrap_or_else(|| Err("scanning a Forge LTO module panicked".into())))
         .collect::<Result<_, _>>()?;
     let scans = make_scans(files);
-    let deps = if eager { Deps::Parsed(scans.parse(None)?) } else { Deps::Scanned(scans) };
+    let deps = if eager { Deps::Parsed(scans.parse(None, None)?) } else { Deps::Scanned(scans) };
     Ok((keyed.then(|| keys.hex()), deps))
 }
 
@@ -884,9 +882,13 @@ fn fetch(paths: &[PathBuf], keyed: bool, eager_max: u64) -> Result<(Option<Strin
 struct Fetched {
     /// The key of the dependencies' modules, when the build has a cache.
     deps_key: Option<String>,
-    /// The modules; `None` when the cache is expected to have the result
-    /// (see [`prefetch`]) and nothing was read.
-    loaded: Option<Result<Deps, String>>,
+    inputs: Inputs,
+}
+
+enum Inputs {
+    ObjectHint,
+    Pruned(pruned::Snapshot),
+    Fresh(Result<Deps, String>),
 }
 
 enum Fetch {
@@ -897,14 +899,14 @@ enum Fetch {
 impl Fetch {
     fn wait(self) -> Fetched {
         match self {
-            Fetch::Running(h) => h.join().unwrap_or_else(|_| Fetched { deps_key: None, loaded: Some(Err("reading a Forge LTO module panicked".into())) }),
+            Fetch::Running(h) => h.join().unwrap_or_else(|_| Fetched { deps_key: None, inputs: Inputs::Fresh(Err("reading a Forge LTO module panicked".into())) }),
             Fetch::Done(f) => f,
         }
     }
 }
 
-/// What identifies the executable's source to [`prefetch`]: rustc's hash
-/// of the crate.
+/// The executable across source edits, and its current source generation.
+static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static HINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 pub(crate) fn hint() -> &'static str {
@@ -919,20 +921,29 @@ static PREFETCH: std::sync::Mutex<Option<(Vec<PathBuf>, Fetch)>> = std::sync::Mu
 /// it scans them, or, when the last build of the same source (`hint`)
 /// left its result in the cache, before, and then it only scans them if
 /// they are not the ones that build read.
-pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
+pub(crate) fn prefetch(paths: &[PathBuf], hint: String, program: String) {
+    let _ = PROGRAM.set(program.clone());
     let _ = HINT.set(hint.clone());
     let owned = paths.to_vec();
     let handle = std::thread::spawn(move || {
         let root = cache_root();
-        if let Some(expected) = root.as_ref().and_then(|r| std::fs::read_to_string(hint_path(r, &hint)).ok())
-            && let Some(key) = deps_key_of(&owned)
-            && key == expected.trim()
-        {
-            return Fetched { deps_key: Some(key), loaded: None };
+        if let Some(root) = &root {
+            let object_hint = std::fs::read_to_string(hint_path(root, &hint)).ok();
+            let selection = std::fs::read_to_string(pruned::Location::hint(root, &program)).ok();
+            if (object_hint.is_some() || selection.is_some()) && let Some(key) = deps_key_of(&owned) {
+                if object_hint.as_deref() == Some(&key) {
+                    return Fetched { deps_key: Some(key), inputs: Inputs::ObjectHint };
+                }
+                if selection.as_deref() == Some(&key)
+                    && let Some(snapshot) = pruned::Location::for_deps(&key).and_then(|loc| loc.read(owned.len()))
+                {
+                    return Fetched { deps_key: Some(key), inputs: Inputs::Pruned(snapshot) };
+                }
+            }
         }
         match fetch(&owned, root.is_some(), EAGER_MAX) {
-            Ok((deps_key, deps)) => Fetched { deps_key, loaded: Some(Ok(deps)) },
-            Err(e) => Fetched { deps_key: None, loaded: Some(Err(e)) },
+            Ok((deps_key, deps)) => Fetched { deps_key, inputs: Inputs::Fresh(Ok(deps)) },
+            Err(e) => Fetched { deps_key: None, inputs: Inputs::Fresh(Err(e)) },
         }
     });
     *PREFETCH.lock().unwrap() = Some((paths.to_vec(), Fetch::Running(handle)));
@@ -943,17 +954,27 @@ pub(crate) fn prefetch(paths: &[PathBuf], hint: String) {
 /// names `own`.
 pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str>) -> Result<(Vec<Loaded>, Option<String>), String> {
     let pending = PREFETCH.lock().unwrap().take();
-    let prepared = pending.filter(|(p, _)| p == paths).and_then(|(_, f)| {
-        let f = f.wait();
-        f.loaded.map(|r| r.map(|deps| (f.deps_key, deps)))
-    });
+    let prepared = pending.filter(|(p, _)| p == paths).map(|(_, f)| f.wait());
+    let own: Vec<_> = own.collect();
     let (key, deps) = match prepared {
-        Some(r) => r?,
-        None => fetch(paths, cache_root().is_some(), 0)?,
+        Some(Fetched { deps_key, inputs: Inputs::Fresh(result) }) => (deps_key, result?),
+        Some(Fetched { deps_key, inputs: Inputs::Pruned(snapshot) }) => {
+            if snapshot.roots == pruned::root_key(&own) && let Some(loaded) = snapshot.parse(paths) {
+                if crate::env_flag("FORGE_TIME") { eprintln!("[forge] reused pruned dependency modules"); }
+                return Ok((loaded, deps_key));
+            }
+            drop(snapshot);
+            fetch(paths, cache_root().is_some(), EAGER_MAX)?
+        }
+        _ => fetch(paths, cache_root().is_some(), 0)?,
     };
     let loaded = match deps {
         Deps::Parsed(loaded) => loaded,
-        Deps::Scanned(scans) => scans.load(own)?,
+        Deps::Scanned(scans) => {
+            let large = scans.files.iter().map(|f| f.text.len() as u64).sum::<u64>() > EAGER_MAX;
+            let snapshot = key.as_deref().filter(|_| large).and_then(pruned::Location::for_deps);
+            scans.load(&own, snapshot)?
+        }
     };
     Ok((loaded, key))
 }
@@ -1301,7 +1322,7 @@ fn prefetch_uses_decoded_size_and_keys_the_parsed_generation() {
     assert_ne!(old_key, new_key);
     assert_eq!(key, old_key);
     let Deps::Scanned(scans) = old else { panic!("eager budget must count uncompressed bytes") };
-    let modules = scans.load(&mut std::iter::empty()).unwrap();
+    let modules = scans.load(&[], None).unwrap();
     assert!(modules[0].module.to_string().contains("iconst.i64 1"));
     // An object predicted by the old hint was evicted. The fallback read
     // must carry its own key so the publisher can reject the stale one.

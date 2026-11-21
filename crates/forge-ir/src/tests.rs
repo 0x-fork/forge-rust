@@ -150,6 +150,16 @@ block2:
 }
 
 #[test]
+fn numbered_ssa_names_remain_distinct_from_sparse_and_named_values() {
+    let src = "func @f(i64, i64) -> i64 export {\nblock0(v1: i64, v01: i64):\n  v999999999999999999999 = isub v1, v01\n  return v999999999999999999999\n}\n";
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let printed = m.to_string();
+    assert!(printed.contains("isub v0, v1"));
+    assert!(parse_module(&src.replace("v01: i64", "v1: i64")).unwrap_err().msg.contains("defined twice"));
+}
+
+#[test]
 fn merge_modules_links_like_a_linker() {
     use crate::parse::parse_module;
     let a = parse_module(

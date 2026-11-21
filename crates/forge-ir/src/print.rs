@@ -20,7 +20,13 @@ use crate::module::*;
 use crate::types::*;
 
 pub fn sig_to_string(sig: &Signature) -> String {
-    let mut s = String::from("(");
+    let mut s = String::new();
+    write_sig(&mut s, sig);
+    s
+}
+
+fn write_sig(s: &mut String, sig: &Signature) {
+    s.push('(');
     for (i, p) in sig.params.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
@@ -28,7 +34,7 @@ pub fn sig_to_string(sig: &Signature) -> String {
         if sig.variadic_from == Some(i as u16) {
             s.push_str("... ");
         }
-        write_param(&mut s, p);
+        write_param(s, p);
     }
     if sig.variadic_from.map(usize::from) == Some(sig.params.len()) {
         if !sig.params.is_empty() {
@@ -43,7 +49,7 @@ pub fn sig_to_string(sig: &Signature) -> String {
             if i > 0 {
                 s.push_str(", ");
             }
-            write_param(&mut s, p);
+            write_param(s, p);
         }
     }
     match sig.call_conv {
@@ -52,7 +58,6 @@ pub fn sig_to_string(sig: &Signature) -> String {
         CallConv::Cold => s.push_str(" coldcc"),
         CallConv::SysV64 => s.push_str(" sysv64"),
     }
-    s
 }
 
 fn write_param(s: &mut String, p: &AbiParam) {
@@ -75,6 +80,11 @@ fn write_param(s: &mut String, p: &AbiParam) {
 
 pub fn escape_bytes(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() + 2);
+    write_bytes(&mut s, bytes);
+    s
+}
+
+fn write_bytes(s: &mut String, bytes: &[u8]) {
     s.push('"');
     for &b in bytes {
         match b {
@@ -90,7 +100,6 @@ pub fn escape_bytes(bytes: &[u8]) -> String {
         }
     }
     s.push('"');
-    s
 }
 
 /// Prints a whole module. The functions of a large module are printed on
@@ -169,14 +178,20 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
         if has_body(FuncId::new(i)) {
             continue;
         }
-        writeln!(out, "decl @{}{} {}{}", f.name, sig_to_string(&f.sig), f.linkage.name(), func_attrs(f))?;
+        write!(out, "decl @{}", f.name)?;
+        write_sig(out, &f.sig);
+        out.push(' ');
+        out.push_str(f.linkage.name());
+        write_func_attrs(out, f);
+        out.push('\n');
     }
     for dd in &d.datas {
         write!(out, "data @{} {} {} align {}", dd.name, dd.linkage.name(), dd.kind.name(), dd.align)?;
         if dd.kind == DataKind::Zeroed {
             writeln!(out, " zero {}", dd.bytes.len())?;
         } else {
-            write!(out, " = {}", escape_bytes(&dd.bytes))?;
+            out.push_str(" = ");
+            write_bytes(out, &dd.bytes);
             for r in &dd.relocs {
                 write!(out, " reloc {} @{}", r.offset, d.symbol_name(r.target))?;
                 if r.addend != 0 {
@@ -189,8 +204,7 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     Ok(())
 }
 
-fn func_attrs(f: &FuncDecl) -> String {
-    let mut s = String::new();
+fn write_func_attrs(s: &mut String, f: &FuncDecl) {
     match f.inline {
         InlineHint::None => {}
         InlineHint::Hint => s.push_str(" inlinehint"),
@@ -209,7 +223,6 @@ fn func_attrs(f: &FuncDecl) -> String {
     if f.drop_glue {
         s.push_str(" dropglue");
     }
-    s
 }
 
 pub fn function_to_string(f: &Function, decls: Option<&ModuleDecls>) -> String {
@@ -219,11 +232,17 @@ pub fn function_to_string(f: &Function, decls: Option<&ModuleDecls>) -> String {
 }
 
 pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, id: Option<FuncId>) -> fmt::Result {
-    let (linkage, attrs) = match (decls, id) {
-        (Some(d), Some(id)) => (d.func(id).linkage.name(), func_attrs(d.func(id))),
-        _ => ("local", String::new()),
-    };
-    writeln!(out, "func @{}{} {}{} {{", f.name, sig_to_string(&f.sig), linkage, attrs)?;
+    write!(out, "func @{}", f.name)?;
+    write_sig(out, &f.sig);
+    out.push(' ');
+    if let (Some(d), Some(id)) = (decls, id) {
+        let decl = d.func(id);
+        out.push_str(decl.linkage.name());
+        write_func_attrs(out, decl);
+    } else {
+        out.push_str("local");
+    }
+    out.push_str(" {\n");
     let pairs = |out: &mut String, kw: &str, l: &[(u32, u32)]| -> fmt::Result {
         if !l.is_empty() {
             write!(out, "  {kw}")?;
@@ -253,7 +272,9 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         writeln!(out, "  ss{} = slot {} align {}", i, s.size, s.align)?;
     }
     for (i, s) in f.sigs.iter().enumerate() {
-        writeln!(out, "  sig{} = {}", i, sig_to_string(s))?;
+        write!(out, "  sig{i} = ")?;
+        write_sig(out, s);
+        out.push('\n');
     }
     // The source location of the instructions that follow (`loc 0`: none).
     let mut loc = 0u32;
@@ -291,14 +312,15 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
     writeln!(out, "}}")
 }
 
-fn sym_name(decls: Option<&ModuleDecls>, s: Symbol) -> String {
-    match decls {
-        Some(d) => format!("@{}", d.symbol_name(s)),
-        None => match s {
-            Symbol::Func(f) => format!("@{f}"),
-            Symbol::Data(d) => format!("@{d}"),
-        },
-    }
+fn sym_name(decls: Option<&ModuleDecls>, s: Symbol) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        out.write_char('@')?;
+        match (decls, s) {
+            (Some(d), _) => out.write_str(d.symbol_name(s)),
+            (None, Symbol::Func(id)) => write!(out, "{id}"),
+            (None, Symbol::Data(id)) => write!(out, "{id}"),
+        }
+    })
 }
 
 fn write_list(out: &mut String, f: &Function, l: ValueList) -> fmt::Result {
@@ -330,8 +352,8 @@ fn write_flags(out: &mut String, flags: MemFlags) {
     }
 }
 
-fn off(o: i64) -> String {
-    if o == 0 { String::new() } else { format!("{o:+}") }
+fn off(o: i64) -> impl fmt::Display {
+    fmt::from_fn(move |out| if o == 0 { Ok(()) } else { write!(out, "{o:+}") })
 }
 
 pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, inst: Inst) -> fmt::Result {
