@@ -587,7 +587,7 @@ impl Store {
 
     fn lto_objects(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.lto_dir())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned"))
     }
 
     pub fn status(&self) -> Status {
@@ -1084,7 +1084,7 @@ mod tests {
         let unit_path = store.unit_dir(&"a".repeat(64)).join("1".repeat(64));
         let objects = store.lto_dir().join("deps-key");
         fs::create_dir_all(&objects).unwrap();
-        let old = objects.join("old.o");
+        let old = objects.join("old.pruned");
         let recent = objects.join("recent.o");
         fs::write(&old, [0; 150]).unwrap();
         fs::write(&recent, [0; 40]).unwrap();
