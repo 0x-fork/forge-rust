@@ -1799,8 +1799,21 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
             prints = true;
             continue;
         }
-        let two = matches!(a, "--crate-name" | "--crate-type" | "--target" | "--cfg" | "--check-cfg" | "-C" | "-Z");
-        let one = ["--crate-type=", "--target=", "--cfg=", "--check-cfg=", "-C", "-Z", "-W", "-A"].iter().any(|p| a.starts_with(p));
+        // Profiling and other unstable options can produce files or
+        // per-invocation diagnostics even for a --print-only command.
+        if let Some(option) = a.strip_prefix("-Z") {
+            let option = if option.is_empty() {
+                let value = args.get(i)?;
+                i += 1;
+                value.as_str()
+            } else {
+                option
+            };
+            target_info = matches!(option.split('=').next(), Some("threads" | "unstable-options"));
+            continue;
+        }
+        let two = matches!(a, "--crate-name" | "--crate-type" | "--target" | "--cfg" | "--check-cfg" | "-C");
+        let one = ["--crate-type=", "--target=", "--cfg=", "--check-cfg=", "-C", "-W", "-A"].iter().any(|p| a.starts_with(p));
         if two && i < args.len() {
             i += 1;
         } else if !one {
@@ -1844,6 +1857,13 @@ fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = 
     Some(h.hex())
 }
 
+/// The cache record is a decimal stdout length, newline, stdout, stderr.
+fn probe_streams(record: &[u8]) -> Option<(&[u8], &[u8])> {
+    let newline = record.iter().position(|&b| b == b'\n')?;
+    let length = std::str::from_utf8(&record[..newline]).ok()?.parse().ok()?;
+    record[newline + 1..].split_at_checked(length)
+}
+
 /// In a new target directory, before it compiles anything, cargo asks
 /// rustc four questions, one after the other: its version (`-vV`, twice)
 /// and what the host and the target are like (`--print=cfg` and others):
@@ -1866,18 +1886,11 @@ fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
     }
     let dir = store::forge_home().join("cache");
     let file = dir.join(format!("probe-{}", &key[..32]));
-    // The answer: the length of standard output on the first line, then
-    // standard output, then standard error.
-    let split = |data: &[u8]| -> Option<(usize, usize)> {
-        let nl = data.iter().position(|&b| b == b'\n')?;
-        let n: usize = std::str::from_utf8(&data[..nl]).ok()?.parse().ok()?;
-        (nl + 1 + n <= data.len()).then_some((nl + 1, nl + 1 + n))
-    };
     if let Ok(data) = fs::read(&file)
-        && let Some((start, end)) = split(&data)
+        && let Some((stdout, stderr)) = probe_streams(&data)
     {
-        let _ = io::stdout().write_all(&data[start..end]);
-        let _ = io::stderr().write_all(&data[end..]);
+        let _ = io::stdout().write_all(stdout);
+        let _ = io::stderr().write_all(stderr);
         return Some(0);
     }
     let out = Command::new(rustc).args(args).stdin(Stdio::null()).output().ok()?;
@@ -2738,6 +2751,14 @@ mod tests {
     }
 
     #[test]
+    fn probe_record_length_must_fit_the_payload() {
+        assert_eq!(probe_streams(b"2\nokwarning"), Some((&b"ok"[..], &b"warning"[..])));
+        assert_eq!(probe_streams(b"0\n"), Some((&b""[..], &b""[..])));
+        assert!(probe_streams(b"4\nabc").is_none());
+        assert!(probe_streams(format!("{}\n", usize::MAX).as_bytes()).is_none());
+    }
+
+    #[test]
     fn probes_are_cargos_questions_and_nothing_else() {
         let f = Fixture::new("probe");
         let key = |cmdline: &str, env: &[(&str, &str)]| {
@@ -2764,6 +2785,9 @@ mod tests {
         assert!(key(&f.cmdline(), &[]).is_none());
         assert!(key("src/lib.rs --crate-name foo --print=file-names", &[]).is_none());
         assert!(key("- --print cfg", &[]).is_some());
+        assert!(key("- --print cfg -Zthreads=4 -Z unstable-options", &[]).is_some());
+        assert!(key("- --print cfg -Z self-profile", &[]).is_none());
+        assert!(key("- --print cfg -Zself-profile=profiles", &[]).is_none());
         assert!(key("- --print=cfg=result.txt", &[]).is_none());
         assert!(key("- --print cfg=result.txt", &[]).is_none());
         assert!(key("- --crate-type=bin", &[]).is_none());
