@@ -2145,10 +2145,11 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
         why_not = why_not.or(Some("a dependency was not built by forge"));
     }
     let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra, sdkroot) };
-    // The whole-program step of an executable keeps its result in the
-    // store, under what it read (the plugin's `lto` module): the key of
-    // this unit holds the project's path, that one does not.
-    if uses_forge && inv.is_link() {
+    // The backend keys whole-program objects and local library outputs on
+    // their IR. Rustc still generates metadata specific to each checkout.
+    let local_library = inv.crate_types.iter().any(|ty| matches!(ty.as_str(), "lib" | "rlib"))
+        && inv.hashed.iter().any(|(flag, value)| flag == "input" && Path::new(value).is_relative());
+    if uses_forge && (inv.is_link() || local_library) {
         let mut h = Sha256::new();
         h.field("forge-lto-cache-v1");
         h.field(&ctx.rustc_id);

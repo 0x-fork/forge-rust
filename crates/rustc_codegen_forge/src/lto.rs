@@ -26,6 +26,7 @@
 //! object in next to the module's copy: the executable is then built
 //! without the whole-program step.
 
+pub(crate) mod library;
 mod pruned;
 
 use std::path::{Path, PathBuf};

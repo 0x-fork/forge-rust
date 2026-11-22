@@ -435,6 +435,8 @@ check "forge test --llvm: doc tests stay on LLVM" 0 "$($FORGE test --llvm -v -p 
 
 python3 "$ROOT/tests/forge_registry_preflight.py" "$FORGE" "$HOST"
 check "a configured build only requests an unavailable registry once" 0 $?
+python3 "$ROOT/tests/forge_library_cache.py" "$FORGE" "$HOST"
+check "a reused library matches clean code and metadata in the new checkout" 0 $?
 
 echo
 [ $fails -eq 0 ] && echo "all forge cargo tests passed" || echo "$fails FAILED"

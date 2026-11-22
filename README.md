@@ -398,6 +398,13 @@ replaced by placeholders in keys, dep-info and diagnostics, and the
 `OUT_DIR` of dependencies is remapped (`--remap-path-prefix`), which is what
 lets a registry crate with a build script be shared between projects.
 
+For a local release library, rustc regenerates checkout-specific metadata.
+If its lowered IR, target, compiler and code-generation options match, the
+backend reuses its optimized IR and native object. The record refers to the
+verified IR blob already in the build store. A missing blob triggers a
+normal compile. These partial hits appear with `FORGE_TIME=1`. The store
+summary counts complete rustc units.
+
 **The store** holds one file per distinct content (`blobs/<sha256>`) and
 one manifest per unit. Files enter and leave it with APFS `clonefile`:
 `target/` and the store share disk blocks, copy-on-write, so neither can

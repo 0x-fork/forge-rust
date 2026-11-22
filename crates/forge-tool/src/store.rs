@@ -607,7 +607,7 @@ impl Store {
 
     fn lto_objects(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.lto_dir())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library"))
     }
 
     pub fn status(&self) -> Status {
@@ -1153,21 +1153,23 @@ mod tests {
         let objects = store.lto_dir().join("deps-key");
         fs::create_dir_all(&objects).unwrap();
         let old = objects.join("old.pruned");
+        let library = objects.join("cache.library");
         let recent = objects.join("recent.o");
         fs::write(&old, [0; 150]).unwrap();
+        fs::write(&library, [0; 12]).unwrap();
         fs::write(&recent, [0; 40]).unwrap();
         let now = SystemTime::now();
-        for (path, seconds_ago) in [(&old, 30), (&unit_path, 20), (&recent, 10)] {
+        for (path, seconds_ago) in [(&library, 40), (&old, 30), (&unit_path, 20), (&recent, 10)] {
             fs::File::options().write(true).open(path).unwrap()
                 .set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
         }
 
         // Status includes objects and ordinary blobs, including diagnostics.
-        assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 40);
+        assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 12 + 40);
         let budget = 112 + fs::metadata(&unit_path).unwrap().len();
         let mut opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false, blob_grace: Duration::ZERO };
         let report = store.gc(&opts);
-        assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 1, 150));
+        assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 2, 162));
         assert_eq!(report.bytes_left, budget);
         assert!(store.read_blob(&unit.outputs[0].sha).is_ok());
         assert!(!old.exists());

@@ -854,7 +854,21 @@ fn emit_module(
         Ok::<_, String>(id)
     };
     let hooked = module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module);
-    let bytes = if let (true, Some(marker)) = (hooked, stub.as_deref()) {
+    let mut library = match &module.lto {
+        crate::lto::Role::Write(path) if hooked && !module.dump_ir => {
+            crate::lto::library::Entry::for_module(
+                &module.module, &module.opts, &name, stub.as_deref(), &module.lto_private, &module.asm_syms,
+            ).map(|entry| (entry, path))
+        }
+        _ => None,
+    };
+    let bytes = if let Some(bytes) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
+        library = None;
+        if crate::env_flag("FORGE_TIME") {
+            eprintln!("[forge] {name}: reused optimized library IR");
+        }
+        bytes
+    } else if let (true, Some(marker)) = (hooked, stub.as_deref()) {
         let mut write_stub = |m: &crate::backend::ir::Module| write_lto(m).map(|id| format!("{marker}_{id}"));
         prof.generic_activity_with_arg("forge compile module", &*name)
             .run(|| crate::backend::compile_module_deferred_with_marker(module.module, &module.opts, &mut write_stub))
@@ -876,6 +890,9 @@ fn emit_module(
         written?;
         bytes
     };
+    if let Some((entry, path)) = library {
+        entry.publish(path, &bytes);
+    }
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     std::fs::write(&tmp_file, &bytes).map_err(|e| format!("error writing object file: {e}"))?;
     // Only a whole program: without one (`whole_program` gave up on a
