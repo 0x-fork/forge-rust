@@ -234,9 +234,8 @@ pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
 }
 
 /// The names of `__rust_alloc`, `__rust_dealloc` and `__rust_realloc` when
-/// they end in std's `System` allocator (see `allocator_redirects`) and
-/// that has a `malloc` fast path: it is then called directly, as LTO
-/// inlines `__rdl_alloc` into its callers.
+/// the executable owns the shim and low-alignment calls can reach libc
+/// or the Windows process heap with a reduced argument list.
 fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
     use rustc_ast::expand::allocator::global_fn_name;
     use rustc_span::sym;
@@ -244,7 +243,13 @@ fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
     // On glibc targets preserve std's size >= alignment test, including
     // when a different malloc is interposed. An alignment of one always
     // passes because the allocation contract requires nonzero size.
-    let malloc_align = if system_malloc_fast_path(tcx) {
+    // A dynamically linked dependency may supply the allocator shim, even
+    // for an executable using the default allocator. Only our own static
+    // shim defines the reduced-argument Windows entries.
+    let windows_heap = windows_heap_shim(tcx)
+        && rustc_codegen_ssa::base::allocator_kind_for_codegen(tcx).is_some()
+        && !crate::env_flag("FORGE_NO_ALLOC_REDIRECT");
+    let malloc_align = if windows_heap || system_malloc_fast_path(tcx) {
         16
     } else if matches!(tcx.sess.target.llvm_target.as_ref(), "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu")
         && !crate::env_flag("FORGE_NO_ALLOC_FAST_PATH")
@@ -254,7 +259,7 @@ fn system_alloc(tcx: TyCtxt<'_>) -> Option<crate::backend::SystemAlloc> {
     } else {
         return None;
     };
-    if allocator_redirects(tcx).is_empty() {
+    if !windows_heap && allocator_redirects(tcx).is_empty() {
         return None;
     }
     Some(crate::backend::SystemAlloc {
