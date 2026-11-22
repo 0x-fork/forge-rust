@@ -526,37 +526,43 @@ impl Paths {
 }
 
 /// Cargo marks the root of a target directory with `CACHEDIR.TAG`.
-fn find_target_dir(out_dir: &Path, target: Option<&str>) -> Option<PathBuf> {
+fn find_target_dir(out_dir: &Path) -> Option<PathBuf> {
     if let Some(tagged) = out_dir.ancestors().skip(1).take(8).find(|d| d.join("CACHEDIR.TAG").is_file()) {
         return Some(tagged.to_owned());
     }
-    // Cargo only tags directories it creates. CI and build harnesses often
-    // create CARGO_TARGET_DIR first. Check the active Cargo profile layout
-    // before using an untagged path as a substitution prefix.
-    let root = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR")?);
+    // Cargo only tags directories it creates. A target selected by an
+    // argument or config file need not appear in the wrapper's environment.
     let cwd = std::env::current_dir().ok()?;
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
-    if let Some(target) = target
-        && Path::new(target).file_name() == Some(target.as_ref())
-        && let Some(root) = untagged_target(out_dir, &root.join(target), &cwd, &manifest)
-    {
-        return Some(root);
-    }
-    untagged_target(out_dir, &root, &cwd, &manifest)
+    untagged_target(out_dir, &cwd, &manifest)
 }
 
-fn untagged_target(out: &Path, root: &Path, cwd: &Path, manifest: &Path) -> Option<PathBuf> {
-    if !root.is_absolute() || root.parent().is_none() || cwd.starts_with(root) || manifest.starts_with(root) {
+fn untagged_target(out: &Path, cwd: &Path, manifest: &Path) -> Option<PathBuf> {
+    if !out.is_absolute() {
         return None;
     }
-    let relative = out.strip_prefix(root).ok()?;
-    let mut parts = relative.iter();
-    let profile = root.join(parts.next()?);
-    let subdir = parts.next()?;
-    if subdir != "build" && subdir != "deps" {
+    // Both Cargo layouts put rustc outputs in profile/deps or under
+    // profile/build. Identify the profile with Cargo's own bookkeeping.
+    let profile = out.ancestors().take(6).find_map(|dir| {
+        let name = dir.file_name()?;
+        if name != "build" && name != "deps" {
+            return None;
+        }
+        let profile = dir.parent()?;
+        (profile.join(".cargo-lock").is_file()
+            && (profile.join(".cargo-build-lock").is_file() || profile.join(".fingerprint").is_dir()))
+            .then_some(profile)
+    })?;
+    let root = profile.parent()?;
+    let canonical = root.canonicalize().ok()?;
+    if canonical.parent().is_none()
+        || cwd.canonicalize().ok()?.starts_with(&canonical)
+        || manifest.canonicalize().ok()?.starts_with(&canonical)
+    {
         return None;
     }
-    profile.join(".cargo-lock").is_file().then(|| root.to_owned())
+    // Rustc's arguments and dep-info use Cargo's original path spelling.
+    Some(root.to_owned())
 }
 
 /// Is `s` safe to substitute textually in dep-info (which escapes spaces)
@@ -2130,7 +2136,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
 
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let out_dir = inv.out_dir.to_string_lossy().into_owned();
-    let target_dir = find_target_dir(&inv.out_dir, inv.target.as_deref()).map(|p| p.to_string_lossy().into_owned());
+    let target_dir = find_target_dir(&inv.out_dir).map(|p| p.to_string_lossy().into_owned());
     let mut why_not = inv.uncacheable;
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
@@ -2188,12 +2194,19 @@ mod tests {
         let root = dir.join("target");
         let out = root.join("release/build/dep/hash/out");
         fs::create_dir_all(&out).unwrap();
-        assert!(untagged_target(&out, &root, &dir, &dir).is_none());
+        let source = root.join("workspace");
+        fs::create_dir(&source).unwrap();
+        assert!(untagged_target(&out, &dir, &dir).is_none());
         fs::write(root.join("release/.cargo-lock"), []).unwrap();
-        assert_eq!(untagged_target(&out, &root, &dir, &dir), Some(root.clone()));
-        assert!(untagged_target(&out, &root, &dir, &root.join("workspace")).is_none());
-        assert!(untagged_target(&out, &dir, &dir, &dir).is_none());
-        assert!(untagged_target(&root.join("release/src"), &root, &dir, &dir).is_none());
+        assert!(untagged_target(&out, &dir, &dir).is_none());
+        fs::write(root.join("release/.cargo-build-lock"), []).unwrap();
+        assert_eq!(untagged_target(&out, &dir, &dir), Some(root.clone()));
+        assert!(untagged_target(&out, &dir, &source).is_none());
+        assert!(untagged_target(&out, &source, &dir).is_none());
+        assert!(untagged_target(&root.join("release/src"), &dir, &dir).is_none());
+        fs::remove_file(root.join("release/.cargo-build-lock")).unwrap();
+        fs::create_dir(root.join("release/.fingerprint")).unwrap();
+        assert_eq!(untagged_target(&root.join("release/deps"), &dir, &dir), Some(root));
         fs::remove_dir_all(dir).unwrap();
     }
 
