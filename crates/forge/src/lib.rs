@@ -30,8 +30,9 @@ pub struct CompileOptions {
     /// wrappers by name). For wrappers the caller knows to only forward,
     /// such as the allocator shim of the crate being linked.
     pub import_redirects: Vec<(String, String)>,
-    /// The system allocator entry points when the final executable owns its
-    /// shim. A known alignment allows a call using only the heap arguments.
+    /// The allocator entry points, when they are known to end in the C
+    /// allocator: calls whose alignment is known to be small enough (after
+    /// optimization) call the C function directly.
     pub system_alloc: Option<SystemAlloc>,
     /// Rust statics visible to other input modules but private to the final
     /// executable. Resolve them after optimization to preserve its inlining
@@ -39,14 +40,15 @@ pub struct CompileOptions {
     pub private_statics: Vec<String>,
 }
 
-/// Entry points backed by Rust's system allocator. Eligible calls use libc
-/// on Unix and the executable's process-heap shims on Windows GNU x64.
+/// Allocator entry points that end in the C allocator the way Rust's
+/// `System` does on Unix: `malloc(size)` / `realloc(ptr, new_size)` when
+/// `align <= 16 && align <= size`, `free(ptr)` always.
 #[derive(Clone, Debug)]
 pub struct SystemAlloc {
     /// Symbol names of `alloc(size, align)`, `dealloc(ptr, size, align)`
     /// and `realloc(ptr, old_size, align, new_size)`.
     pub names: [String; 3],
-    /// The alignment the heap gives blocks of every size (16 on Windows and Apple
+    /// The alignment `malloc` gives blocks of every size (16 on Apple
     /// platforms; 1 when only `align <= size` is known to be enough, and
     /// then a constant size is needed for alignments above 1: a size of
     /// zero is not allowed by the entry points' contract).
@@ -170,7 +172,7 @@ pub fn compile_module_hooked(
         }
     }
     if let Some(sa) = &opts.system_alloc {
-        call_system_allocator(&mut module, sa, opts.triple == "x86_64-pc-windows-gnu");
+        call_system_allocator(&mut module, sa);
     }
     for (from, to) in &opts.import_redirects {
         module.decls.redirect_import(from, to);
@@ -273,16 +275,10 @@ pub fn stub_object(isa: &dyn TargetIsa, marker: &str) -> Result<Vec<u8>, Error> 
 }
 
 /// See [`CompileOptions::system_alloc`].
-fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc, windows_heap: bool) {
+fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc) {
     use ir::{InstData, Linkage, Signature, Type};
     let (names, malloc_align) = (&sa.names, sa.malloc_align.max(1));
-    let heap_targets;
-    let targets = if windows_heap {
-        heap_targets = names.each_ref().map(|name| format!("{name}.small"));
-        heap_targets.each_ref().map(String::as_str)
-    } else {
-        ["malloc", "free", "realloc"]
-    };
+    const LIBC: [&str; 3] = ["malloc", "free", "realloc"];
     let signature = |k| match k {
         0 => Signature::new(&[Type::PTR], &[Type::PTR]),
         1 => Signature::new(&[Type::PTR], &[]),
@@ -291,11 +287,11 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc, windows_heap
     let ids = [0, 1, 2].map(|k| {
         // A CGU may only take the symbol's address, or have its own local
         // definition with this spelling. Such a declaration cannot serve as
-        // the target of the specialized allocator call.
+        // the target of the C allocator call.
         let d = &module.decls;
         let wrapper = d.func_by_name(&names[k]).filter(|&id| d.func(id).linkage == Linkage::Import)?;
-        if d.data_by_name(targets[k]).is_some()
-            || d.func_by_name(targets[k]).is_some_and(|id| {
+        if d.data_by_name(LIBC[k]).is_some()
+            || d.func_by_name(LIBC[k]).is_some_and(|id| {
                 let target = d.func(id);
                 target.linkage != Linkage::Import || target.sig != signature(k)
             })
@@ -307,7 +303,7 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc, windows_heap
     if ids.iter().all(|i| i.is_none()) {
         return;
     }
-    let mut specialized: [Option<ir::FuncId>; 3] = [None; 3];
+    let mut libc: [Option<ir::FuncId>; 3] = [None; 3];
     let decls = &mut module.decls;
     let mut todo: Vec<(ir::Inst, usize)> = Vec::new();
     for body in module.bodies.iter_mut().flatten() {
@@ -337,7 +333,7 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc, windows_heap
             };
             let ok = match k {
                 0 => a.len() == 2 && body.num_results(i) == 1 && small(a[1], a[0]),
-                1 => a.len() == 3 && body.num_results(i) == 0 && (!windows_heap || small(a[2], a[1])),
+                1 => a.len() == 3 && body.num_results(i) == 0,
                 _ => a.len() == 4 && body.num_results(i) == 1 && small(a[2], a[3]),
             };
             if ok {
@@ -352,8 +348,8 @@ fn call_system_allocator(module: &mut ir::Module, sa: &SystemAlloc, windows_heap
                 1 => ([a[0], a[0]], 1),
                 _ => ([a[0], a[3]], 2),
             };
-            let id = *specialized[k].get_or_insert_with(|| {
-                let id = decls.declare_func(targets[k], signature(k), Linkage::Import);
+            let id = *libc[k].get_or_insert_with(|| {
+                let id = decls.declare_func(LIBC[k], signature(k), Linkage::Import);
                 let nounwind = decls.func(old).nounwind;
                 decls.funcs[id.index()].nounwind |= nounwind;
                 id
@@ -465,7 +461,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allocator_fast_path_respects_alignment_and_existing_declarations() {
+    fn allocator_fast_path_respects_existing_libc_declarations() {
         let source = r#"
 decl @alloc(i64, i64) -> i64 import
 decl @dealloc(i64, i64, i64) import
@@ -480,18 +476,14 @@ block0:
 }
 "#;
         let sa = SystemAlloc { names: ["alloc", "dealloc", "resize"].map(str::to_owned), malloc_align: 1 };
-        for (windows, alignment, additional, expected) in [
-            (false, "16", "", ["malloc", "realloc", "free"]),
-            (false, "16", "decl @malloc() import", ["alloc", "realloc", "free"]),
-            (false, "16", "decl @realloc(i64, i64) -> f64 import", ["malloc", "resize", "free"]),
-            (false, "16", "data @free local rodata align 1 = \"x\"", ["malloc", "realloc", "dealloc"]),
-            (true, "16", "", ["alloc.small", "resize.small", "dealloc.small"]),
-            (true, "32", "", ["alloc", "resize", "dealloc"]),
-            (true, "16", "decl @dealloc.small() import", ["alloc.small", "resize.small", "dealloc"]),
+        for (additional, expected) in [
+            ("", ["malloc", "realloc", "free"]),
+            ("decl @malloc() import", ["alloc", "realloc", "free"]),
+            ("decl @realloc(i64, i64) -> f64 import", ["malloc", "resize", "free"]),
+            ("data @free local rodata align 1 = \"x\"", ["malloc", "realloc", "dealloc"]),
         ] {
-            let source = source.replace("iconst.i64 16", &format!("iconst.i64 {alignment}"));
             let mut m = ir::parse::parse_module(&format!("{additional}\n{source}")).unwrap();
-            call_system_allocator(&mut m, &sa, windows);
+            call_system_allocator(&mut m, &sa);
             ir::verify::verify_module(&m).unwrap();
             let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
             let calls: Vec<_> = f.layout_insts().filter_map(|(_, inst)| match *f.inst(inst) {

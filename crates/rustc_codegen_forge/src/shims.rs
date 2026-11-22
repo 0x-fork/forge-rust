@@ -143,9 +143,6 @@ fn create_windows_heap_wrapper(
     mcx.module.decls.define_data(cache, 8, vec![0; 8], Vec::new());
     let get_heap = mcx.module.declare_func("GetProcessHeap", Signature::new(&[], &[p]), Linkage::Import);
     let api = mcx.module.declare_func(name, Signature::new(params, &[result]), Linkage::Import);
-    if !matches!(method, AllocZeroed) && !crate::env_flag("FORGE_NO_ALLOC_REDIRECT") {
-        create_small_heap_op(mcx, wrapper, cache, get_heap, api, method);
-    }
     let slow_id = mcx.module.declare_func(slow, sig.clone(), Linkage::Import);
     let id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
     let rets: Vec<_> = sig.returns.iter().map(|v| v.ty).collect();
@@ -208,75 +205,6 @@ fn create_windows_heap_wrapper(
     if rets.is_empty() { b.ret(&[]); } else { b.ret(&[value]); }
     b.finalize();
     mcx.module.define_func(id, func);
-}
-
-/// The Windows heap directly supports these layouts. Give call sites that
-/// prove the alignment a reduced signature. A cache miss may occur on a
-/// block allocated by std, even on the first free or realloc. Those inputs
-/// already require a valid process heap. Like std, only allocation checks
-/// for a null handle. Keeping initialization in a cold function lets the
-/// hot exit tail-call the Windows heap API without saving its arguments.
-fn create_small_heap_op(
-    mcx: &mut ModuleCx<'_>, wrapper: &str, cache: forge_ir::DataId, get_heap: forge_ir::FuncId,
-    api: forge_ir::FuncId, method: SpecialAllocatorMethod,
-) {
-    use forge_ir::AtomicOrdering;
-    use SpecialAllocatorMethod::{Alloc, Dealloc, Realloc};
-    let p = Type::PTR;
-    let params: &[Type] = if matches!(method, Realloc) { &[p, p] } else { &[p] };
-    let returns: &[Type] = if matches!(method, Dealloc) { &[] } else { &[p] };
-    let sig = Signature::new(params, returns);
-    let name = format!("{wrapper}.small");
-    let init_name = format!("{name}.init");
-    let init = mcx.module.declare_func(&init_name, sig.clone(), Linkage::Local);
-    mcx.module.decls.funcs[init.index()].cold = true;
-    mcx.module.decls.funcs[init.index()].inline = forge_ir::InlineHint::Never;
-    let fast = mcx.module.declare_func(&name, sig.clone(), Linkage::Export);
-    for (id, name) in [(init, init_name), (fast, name)] {
-        let mut f = Function::new(name, sig.clone());
-        let mut b = FunctionBuilder::new(&mut f, &mut mcx.ssa);
-        let entry = b.create_block();
-        let args: Vec<_> = params.iter().map(|&ty| b.append_block_param(entry, ty)).collect();
-        b.switch_to_block(entry);
-        b.seal_block(entry);
-        let addr = b.symbol_addr(IrSym::Data(cache), 0);
-        let heap = if id == init {
-            let call = b.call(get_heap, &[], &[p]);
-            let h = b.func.first_result(call);
-            b.atomic_store(AtomicOrdering::Relaxed, h, addr);
-            if matches!(method, Alloc) {
-                let (valid, failed) = (b.create_block(), b.create_block());
-                b.brif(h, valid, &[], failed, &[]);
-                b.switch_to_block(failed);
-                b.seal_block(failed);
-                b.ret(&[h]);
-                b.switch_to_block(valid);
-                b.seal_block(valid);
-            }
-            h
-        } else {
-            let cached = b.atomic_load(p, AtomicOrdering::Relaxed, addr);
-            let (hit, miss) = (b.create_block(), b.create_block());
-            b.brif(cached, hit, &[], miss, &[]);
-            b.switch_to_block(miss);
-            b.seal_block(miss);
-            let call = b.call(init, &args, returns);
-            let values: Vec<_> = b.func.inst_results(call).collect();
-            b.ret(&values);
-            b.switch_to_block(hit);
-            b.seal_block(hit);
-            cached
-        };
-        let flags = b.iconst(Type::I32, 0);
-        let mut api_args = vec![heap, flags];
-        api_args.extend_from_slice(&args);
-        let result = if matches!(method, Dealloc) { Type::I32 } else { p };
-        let call = b.call(api, &api_args, &[result]);
-        let value = b.func.first_result(call);
-        if returns.is_empty() { b.ret(&[]); } else { b.ret(&[value]); }
-        b.finalize();
-        mcx.module.define_func(id, f);
-    }
 }
 
 /// `wrapper(args)`: `fast(args[fast_args])` when the argument `align` (if
