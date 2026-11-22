@@ -11111,7 +11111,8 @@ fn reflected_crc_byte_uses_the_target_crc_or_one_nibble_table() {
             }
             writeln!(src, "  return v{state}\n}}").unwrap();
             let runs: Vec<_> = (0..=u8::MAX)
-                .map(|b| ("update", vec![Val::i32((b as i32).wrapping_mul(0x1020_4081)), Val::i8(b as i8)]))
+                .flat_map(|b| [0, -1, 0x1234_5678, (b as i32).wrapping_mul(0x1020_4081)].map(|state|
+                    ("update", vec![Val::i32(state), Val::i8(b as i8)])))
                 .collect();
             for target in ["x86_64-pc-windows-gnu", "aarch64-apple-darwin"] {
                 let mut m = parse(&src);

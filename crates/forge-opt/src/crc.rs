@@ -30,7 +30,7 @@ fn table(decls: &mut ModuleDecls, poly: u32) -> DataId {
     id
 }
 
-fn replace(f: &mut Function, block: Block, end: Inst, mut state: Value, table: DataId) {
+fn replace(f: &mut Function, block: Block, end: Inst, mut state: Value, table: DataId, poly: u32) {
     let mut seq = Vec::new();
     let mut emit = |d, ty| {
         let (inst, value) = make1(f, d, ty);
@@ -65,11 +65,22 @@ fn replace(f: &mut Function, block: Block, end: Inst, mut state: Value, table: D
         },
         Type::PTR,
     );
-    for _ in 0..2 {
+    // One step is s' = (s >> 4) ^ table[s & 15]. For IEEE, the
+    // low nibble of table[i] is (i << 2) & 15. Compute the second
+    // index from the original state so the loads can issue together.
+    let second = if poly == 0xedb8_8320 {
+        let two = emit(InstData::Iconst { ty: Type::I32, imm: 2 }, Type::I32);
+        let low = emit(InstData::Binary { op: BinaryOp::Ishl, args: [state, two] }, Type::I32);
+        let high = emit(InstData::Binary { op: BinaryOp::Ushr, args: [state, four] }, Type::I32);
+        Some(emit(InstData::Binary { op: BinaryOp::Bxor, args: [low, high] }, Type::I32))
+    } else {
+        None
+    };
+    for index in [None, second] {
         let nibble = emit(
             InstData::Binary {
                 op: BinaryOp::Band,
-                args: [state, mask],
+                args: [index.unwrap_or(state), mask],
             },
             Type::I32,
         );
@@ -146,7 +157,7 @@ pub fn run(m: &mut Module, level: OptLevel) {
             let id = *tables
                 .entry(poly)
                 .or_insert_with(|| table(&mut m.decls, poly));
-            replace(f, b, i, state, id);
+            replace(f, b, i, state, id, poly);
         }
         f.resolve_all_aliases();
         let cx = PassCtx { decls: &m.decls, level, attrs: None };
