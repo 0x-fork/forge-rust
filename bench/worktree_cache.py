@@ -56,7 +56,7 @@ def child_cpu():
     return usage.ru_utime + usage.ru_stime
 
 
-def measure(work, pair, checkouts, command, run, label, network, timer):
+def measure(work, pair, checkouts, command, run, label, network, timer, precreate_seed_target):
     forge, backend = pair
     cargo, store = work / "cargo", work / "store"
     env = dict(os.environ, CARGO_HOME=str(cargo), FORGE_STORE=str(store),
@@ -76,6 +76,8 @@ def measure(work, pair, checkouts, command, run, label, network, timer):
         phases.append(("clone", checkouts[2], "clone-target"))
     for phase, checkout, directory in phases:
         target = work / directory
+        if precreate_seed_target and phase in ("cold", "warm"):
+            target.mkdir()
         if phase != "cold":
             env["CARGO_NET_OFFLINE"] = "true"
         env["CARGO_TARGET_DIR"] = str(target)
@@ -137,6 +139,7 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--verify", action="store_true", help="require matching executable hashes per checkout and phase")
     parser.add_argument("--network", action="store_true", help="count HTTP GETs and reported response content lengths")
+    parser.add_argument("--precreate-seed-target", action="store_true", help="create the empty first-checkout target before starting Cargo")
     parser.add_argument("cargo", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
@@ -173,7 +176,7 @@ def main():
             order = variants if run % 2 else reversed(variants)
             for label, pair in order:
                 work.mkdir()
-                digests = measure(work, pair, checkouts, command, run, label, args.network, timer)
+                digests = measure(work, pair, checkouts, command, run, label, args.network, timer, args.precreate_seed_target)
                 if args.verify:
                     for phase, files in digests.items():
                         if not files:
