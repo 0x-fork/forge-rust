@@ -148,7 +148,7 @@ pub struct DataDecl {
 
 /// Source-level debug information of a module: what the object writer
 /// turns into DWARF line tables.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, Clone, Debug, Default)]
 pub struct DebugInfo {
     pub producer: String,
     /// Name of the compile unit.
@@ -160,7 +160,7 @@ pub struct DebugInfo {
     pub funcs: Vec<DebugFunc>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, Clone, Debug)]
 pub struct DebugFunc {
     pub func: FuncId,
     /// Source-level name.
@@ -189,7 +189,7 @@ pub fn unpack_loc(loc: u32) -> (u32, u32) {
 
 /// Declarations of everything a module can reference. Shared read-only by
 /// all function compilations, so codegen can run on many threads at once.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, Clone, Debug, Default)]
 pub struct ModuleDecls {
     pub funcs: Vec<FuncDecl>,
     pub datas: Vec<DataDecl>,
@@ -334,7 +334,7 @@ impl ModuleDecls {
 }
 
 /// A compilation unit: declarations plus function bodies.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, Clone, Debug, Default)]
 pub struct Module {
     pub decls: ModuleDecls,
     /// Indexed by `FuncId`; `None` for imports and not-yet-defined functions.

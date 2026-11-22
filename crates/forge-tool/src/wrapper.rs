@@ -527,7 +527,42 @@ impl Paths {
 
 /// Cargo marks the root of a target directory with `CACHEDIR.TAG`.
 fn find_target_dir(out_dir: &Path) -> Option<PathBuf> {
-    out_dir.ancestors().skip(1).take(8).find(|d| d.join("CACHEDIR.TAG").is_file()).map(Path::to_path_buf)
+    if let Some(tagged) = out_dir.ancestors().skip(1).take(8).find(|d| d.join("CACHEDIR.TAG").is_file()) {
+        return Some(tagged.to_owned());
+    }
+    // Cargo only tags directories it creates. A target selected by an
+    // argument or config file need not appear in the wrapper's environment.
+    let cwd = std::env::current_dir().ok()?;
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
+    untagged_target(out_dir, &cwd, &manifest)
+}
+
+fn untagged_target(out: &Path, cwd: &Path, manifest: &Path) -> Option<PathBuf> {
+    if !out.is_absolute() {
+        return None;
+    }
+    // Both Cargo layouts put rustc outputs in profile/deps or under
+    // profile/build. Identify the profile with Cargo's own bookkeeping.
+    let profile = out.ancestors().take(6).find_map(|dir| {
+        let name = dir.file_name()?;
+        if name != "build" && name != "deps" {
+            return None;
+        }
+        let profile = dir.parent()?;
+        (profile.join(".cargo-lock").is_file()
+            && (profile.join(".cargo-build-lock").is_file() || profile.join(".fingerprint").is_dir()))
+            .then_some(profile)
+    })?;
+    let root = profile.parent()?;
+    let canonical = root.canonicalize().ok()?;
+    if canonical.parent().is_none()
+        || cwd.canonicalize().ok()?.starts_with(&canonical)
+        || manifest.canonicalize().ok()?.starts_with(&canonical)
+    {
+        return None;
+    }
+    // Rustc's arguments and dep-info use Cargo's original path spelling.
+    Some(root.to_owned())
 }
 
 /// Is `s` safe to substitute textually in dep-info (which escapes spaces)
@@ -2116,10 +2151,11 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
         why_not = why_not.or(Some("a dependency was not built by forge"));
     }
     let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra, sdkroot) };
-    // The whole-program step of an executable keeps its result in the
-    // store, under what it read (the plugin's `lto` module): the key of
-    // this unit holds the project's path, that one does not.
-    if uses_forge && inv.is_link() {
+    // The backend keys whole-program objects and local library outputs on
+    // their IR. Rustc still generates metadata specific to each checkout.
+    let local_library = inv.crate_types.iter().any(|ty| matches!(ty.as_str(), "lib" | "rlib"))
+        && inv.hashed.iter().any(|(flag, value)| flag == "input" && Path::new(value).is_relative());
+    if uses_forge && (inv.is_link() || local_library) {
         let mut h = Sha256::new();
         h.field("forge-lto-cache-v1");
         h.field(&ctx.rustc_id);
@@ -2151,6 +2187,28 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precreated_target_requires_a_cargo_profile_outside_source_dirs() {
+        let dir = store::test_dir("untagged-target");
+        let root = dir.join("target");
+        let out = root.join("release/build/dep/hash/out");
+        fs::create_dir_all(&out).unwrap();
+        let source = root.join("workspace");
+        fs::create_dir(&source).unwrap();
+        assert!(untagged_target(&out, &dir, &dir).is_none());
+        fs::write(root.join("release/.cargo-lock"), []).unwrap();
+        assert!(untagged_target(&out, &dir, &dir).is_none());
+        fs::write(root.join("release/.cargo-build-lock"), []).unwrap();
+        assert_eq!(untagged_target(&out, &dir, &dir), Some(root.clone()));
+        assert!(untagged_target(&out, &dir, &source).is_none());
+        assert!(untagged_target(&out, &source, &dir).is_none());
+        assert!(untagged_target(&root.join("release/src"), &dir, &dir).is_none());
+        fs::remove_file(root.join("release/.cargo-build-lock")).unwrap();
+        fs::create_dir(root.join("release/.fingerprint")).unwrap();
+        assert_eq!(untagged_target(&root.join("release/deps"), &dir, &dir), Some(root));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn config_dependency_preserves_sources_and_replaces_an_old_digest() {

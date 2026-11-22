@@ -91,6 +91,18 @@ fn hash_value(value: &impl serde::Serialize) -> Digest {
     })
 }
 
+/// Fingerprint the original IR, including SSA numbering and unused entries
+/// that the text printer can omit. Stream large modules in bounded space.
+pub fn module_digest(module: &Module, context: impl serde::Serialize) -> Option<[u8; 32]> {
+    use std::io::{BufWriter, Write};
+    let mut digest = blake3::Hasher::new();
+    let mut writer = BufWriter::new(&mut digest);
+    bincode::DefaultOptions::new().serialize_into(&mut writer, &(context, module)).ok()?;
+    writer.flush().ok()?;
+    drop(writer);
+    Some(*digest.finalize().as_bytes())
+}
+
 impl FunctionCache {
     pub fn open<C: serde::Serialize>(
         module: &Module,
