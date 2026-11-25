@@ -894,7 +894,7 @@ impl<'a> Lower<'a> {
                     BinaryOp::Umin => Cond::Lo,
                     _ => Cond::Hi,
                 };
-                self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd, rn, rm });
+                self.emit(MInst::CSel { op: CselOp::Csel, sz, cond, rd, rn, rm });
             }
             BinaryOp::Fadd
             | BinaryOp::Fsub
@@ -1554,7 +1554,7 @@ impl<'a> Lower<'a> {
                     self.reg(b)
                 };
                 let c = self.cond_flags(cond, inst);
-                self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: c, rd, rn, rm });
+                self.emit(MInst::CSel { op: CselOp::Csel, sz: size_of(ty), cond: c, rd, rn, rm });
             }
         }
         Ok(())

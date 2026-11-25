@@ -758,3 +758,18 @@ fn left_shifts_discard_the_bits_added_by_an_extension() {
         }
     }
 }
+
+#[test]
+fn word_selections_need_no_separate_zero_extension() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for operation in ["select flag, a, b", "smin a, b", "umax a, b"] {
+        let m = parse_module(&format!("func @choose(i32, i32, i8) -> i64 export {{\nblock0(a: i32, b: i32, flag: i8):\n  chosen = {operation}\n  wide = uext.i64 chosen\n  return wide\n}}\n")).unwrap();
+        let f = m.body(m.decls.func_by_name("choose").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let copies = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .filter(|w| w & 0xffe0_ffe0 == 0x2a00_03e0).count();
+        assert_eq!(copies, 0, "{operation}: {code:02x?}");
+    }
+}

@@ -1880,3 +1880,28 @@ fn shifted_extensions_preserve_only_the_surviving_low_bits() {
         assert_eq!(common::run_opt("shifted_extensions", &ir, &c, opt), "ok\n", "{opt:?}");
     }
 }
+
+#[test]
+fn word_selections_clear_dirty_upper_bits() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for (name, operation, expected) in [
+        ("choose", "select flag, a, b", "flag ? (uint32_t)x : (uint32_t)y"),
+        ("min_s", "smin a, b", "(int32_t)x < (int32_t)y ? (uint32_t)x : (uint32_t)y"),
+        ("max_s", "smax a, b", "(int32_t)x > (int32_t)y ? (uint32_t)x : (uint32_t)y"),
+        ("min_u", "umin a, b", "(uint32_t)x < (uint32_t)y ? (uint32_t)x : (uint32_t)y"),
+        ("max_u", "umax a, b", "(uint32_t)x > (uint32_t)y ? (uint32_t)x : (uint32_t)y"),
+    ] {
+        ir.push_str(&format!("func @{name}(i64, i64, i8) -> i64 export {{\nblock0(x: i64, y: i64, flag: i8):\n  a = trunc.i32 x\n  b = trunc.i32 y\n  chosen = {operation}\n  wide = uext.i64 chosen\n  return wide\n}}\n"));
+        c.push_str(&format!("uint64_t {name}(uint64_t, uint64_t, uint8_t);\n"));
+        checks.push_str(&format!("if ({name}(x,y,flag) != (uint64_t)({expected})) return 1;\n"));
+    }
+    c.push_str("int main(void) { uint64_t values[] = {0, 1, 0xffff0000ffff0080, 0xffffffff, 0x80000000, UINT64_MAX}; for(int i=0;i<6;i++) for(int j=0;j<6;j++) for(int flag=0;flag<2;flag++) { uint64_t x=values[i], y=values[j];\n");
+    c.push_str(&checks);
+    c.push_str("} puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("word_selections", &ir, &c, opt), "ok\n", "{opt:?}");
+    }
+}

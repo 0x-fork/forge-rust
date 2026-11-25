@@ -830,6 +830,8 @@ impl<'a> Lower<'a> {
                 InstData::Unary { op: UnaryOp::Uext, .. } => true,
                 InstData::Iconst { .. } => true,
                 InstData::Overflow { .. } => n == 1,
+                InstData::Select { .. } => ty == Type::I32,
+                InstData::Binary { op: BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax, .. } => ty == Type::I32,
                 InstData::AtomicLoad { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
                 // umov / fmov w, s / reductions zero the upper bits.
                 InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => !shape.is_float(),
