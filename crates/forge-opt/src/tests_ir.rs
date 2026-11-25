@@ -11557,3 +11557,60 @@ fn optimized_loop_budget_inlines_medium_nonallocating_helpers() {
     let high = opt(&src, OptLevel::O3, &runs);
     assert_not(&whole(&high, "repeat"), "call @mix");
 }
+
+#[test]
+fn niche_equality_tests_raw_tags_when_the_collapsed_arm_requires_it() {
+    let template = r#"
+func @same(i32, i32) -> i8 export {
+block0(a: i32, b: i32):
+  bias = iconst.i32 -9
+  limit = iconst.i32 5
+  one = iconst.i64 1
+  zero = iconst.i64 0
+  ra = iadd a, bias
+  rb = iadd b, bias
+  ga = icmp ule ra, limit
+  gb = icmp ule rb, limit
+  wa = uext.i64 ra
+  wb = uext.i64 rb
+  ta = iadd wa, one
+  tb = iadd wb, one
+  da = select ga, ta, zero
+  db = select gb, tb, zero
+  equal = icmp eq da, db
+  brif equal, block1, block5
+block1:
+  switch da, block4 [0: block2]
+block2:
+  brif gb, block4, block3
+block3:
+  aa = uext.i64 a
+  bb = uext.i64 b
+  raw_equal = icmp eq aa, bb
+  RAW_BRANCH
+block4:
+  yes = iconst.i8 1
+  return yes
+block5:
+  no = iconst.i8 0
+  return no
+}
+"#;
+    for (raw_test, reversed) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut src = template.replace("RAW_BRANCH", if raw_test { "brif raw_equal, block4, block5" } else { "jump block4" });
+        if reversed {
+            src = src.replace("rb = iadd b, bias", "rb = iadd bias, b")
+                .replace("gb = icmp ule rb, limit", "gb = icmp uge limit, rb")
+                .replace("tb = iadd wb, one", "tb = iadd one, wb");
+        }
+        let m = passes(&src, &["eqprop"]);
+        let f = m.body(m.decls.func_by_name("same").unwrap()).unwrap();
+        let entry = f.layout[0];
+        let forge_ir::InstData::Brif { cond, .. } = *f.inst(f.terminator(entry).unwrap()) else { panic!() };
+        let forge_ir::InstData::Icmp { args, .. } = *f.value_inst_data(cond).unwrap() else { panic!() };
+        assert_eq!(args.as_slice() == f.block_params(entry), raw_test, "{}", text(&m, "same"));
+        let values = [0,1,7,8,9,10,11,14,15,16,255,u32::MAX as u128];
+        let runs = values.iter().flat_map(|&a| values.iter().map(move |&b| ("same", vec![Val::new(forge_ir::Type::I32,a),Val::new(forge_ir::Type::I32,b)]))).collect::<Vec<_>>();
+        check_runs(&src, &m, &runs);
+    }
+}

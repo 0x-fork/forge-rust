@@ -20,7 +20,7 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let a = value_eq_run(f) | eq_run(f, cx);
+    let a = niche_eq_run(f) | value_eq_run(f) | eq_run(f, cx);
     ult_run(f) | a
 }
 
@@ -303,4 +303,119 @@ fn constant_under(f: &Function, v: Value, memo: &mut rustc_hash::FxHashMap<Value
     })();
     memo.insert(v, value);
     value
+}
+
+/// A niche decoder maps one interval injectively and everything else to
+/// one tag. If equality of that tag is followed by equality of the raw
+/// values on the collapsed arm, comparing the raw values first is enough.
+#[derive(Clone, Copy)]
+struct NicheTag {
+    raw: Value,
+    relative: Value,
+    guard: Value,
+    offset: u128,
+    max: u128,
+    delta: u128,
+    fallback: u128,
+}
+
+fn niche_tag(f: &Function, value: Value, distinct: bool) -> Option<NicheTag> {
+    let InstData::Select { cond, args: [tagged, other] } = *f.value_inst_data(f.resolve(value))? else { return None };
+    let fallback = iconst_of(f, other)?.1;
+    let (relative, limit) = match *f.value_inst_data(cond)? {
+        InstData::Icmp { cc: IntCC::Ule, args: [v, k] } | InstData::Icmp { cc: IntCC::Uge, args: [k, v] } => (v, k),
+        _ => return None,
+    };
+    let add_const = |a, b| iconst_of(f, b).map(|(_, k)| (a, k)).or_else(|| iconst_of(f, a).map(|(_, k)| (b, k)));
+    let max = iconst_of(f, limit)?.1;
+    let (tagged, delta) = match *f.value_inst_data(tagged)? {
+        InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } => add_const(a, b)?,
+        _ => (tagged, 0),
+    };
+    let tagged = match f.value_inst_data(tagged) {
+        Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) => arg,
+        _ => tagged,
+    };
+    if f.resolve(tagged) != f.resolve(relative) { return None; }
+    let top = max.checked_add(delta)?;
+    if top > f.value_type(value).mask() as u128 || (distinct && (delta..=top).contains(&fallback)) { return None; }
+    let (raw, offset) = match f.value_inst_data(relative) {
+        Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) => add_const(a, b)?,
+        _ => (relative, 0),
+    };
+    Some(NicheTag { raw: f.resolve(raw), relative: f.resolve(relative), guard: f.resolve(cond), offset, max, delta, fallback })
+}
+
+fn niche_eq_run(f: &mut Function) -> bool {
+    fn eval(f: &Function, v: Value, known: &[(Value, u128)], raw: [Value; 2], depth: u32) -> Option<u128> {
+        if depth == 0 { return None; }
+        let v = f.resolve(v);
+        if let Some(&(_, k)) = known.iter().find(|&&(x, _)| x == v) { return Some(k); }
+        if let Some((_, k)) = iconst_of(f, v) { return Some(k); }
+        let get = |x| eval(f, x, known, raw, depth - 1);
+        match *f.value_inst_data(v)? {
+            InstData::Unary { op, ty, arg } => crate::fold::unary(op, f.value_type(arg), ty, get(arg)?),
+            InstData::Binary { op, args: [a, b] } => crate::fold::binary(op, f.value_type(v), get(a)?, get(b)?),
+            InstData::Icmp { cc, args: [a, b] } => {
+                let strip = |mut x| {
+                    while let Some(&InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. }) = f.value_inst_data(f.resolve(x)) { x = arg; }
+                    f.resolve(x)
+                };
+                if matches!(cc, IntCC::Eq | IntCC::Ne) && ((strip(a) == raw[0] && strip(b) == raw[1]) || (strip(a) == raw[1] && strip(b) == raw[0])) {
+                    // The two casts must have the same extension semantics.
+                    if f.value_type(a) == f.value_type(raw[0]) && f.value_type(b) == f.value_type(raw[1]) {
+                        return Some(u128::from(cc == IntCC::Ne));
+                    }
+                    if let (Some(&InstData::Unary { op: ao, .. }), Some(&InstData::Unary { op: bo, .. })) = (f.value_inst_data(a), f.value_inst_data(b)) {
+                        if ao == bo { return Some(u128::from(cc == IntCC::Ne)); }
+                    }
+                }
+                Some(crate::fold::icmp(cc, f.value_type(a), get(a)?, get(b)?) as u128)
+            }
+            InstData::Select { cond, args: [a, b] } => get(if get(cond)? != 0 { a } else { b }),
+            _ => None,
+        }
+    }
+    let mut changed = false;
+    for block in f.layout.clone() {
+        let Some(term) = f.terminator(block) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { continue };
+        let Some(&InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] }) = f.value_inst_data(cond) else { continue };
+        let (Some(x), Some(y)) = (niche_tag(f, a, true), niche_tag(f, b, true)) else { continue };
+        if x.raw == y.raw || f.value_type(x.raw) != f.value_type(y.raw) || f.value_type(a) != f.value_type(b)
+            || (x.offset, x.max, x.delta, x.fallback) != (y.offset, y.max, y.delta, y.fallback)
+            || f.value_type(x.relative) != f.value_type(y.relative) { continue; }
+        let (equal, unequal) = if cc == IntCC::Eq { (then_dest, else_dest) } else { (else_dest, then_dest) };
+        if !equal.args.is_empty() || !unequal.args.is_empty() { continue; }
+        let known = [(f.resolve(a), x.fallback), (f.resolve(b), y.fallback), (x.guard, 0), (y.guard, 0)];
+        let mut at = equal;
+        let mut proven = false;
+        for _ in 0..8 {
+            if at.block == unequal.block && at.args.is_empty() { proven = true; break; }
+            if !at.args.is_empty() { break; }
+            let Some((&last, body)) = f.block_insts(at.block).split_last() else { break };
+            if !body.iter().all(|&i| f.inst(i).is_pure()) { break; }
+            at = match *f.inst(last) {
+                InstData::Jump { dest } => dest,
+                InstData::Brif { cond, then_dest, else_dest } => {
+                    let Some(k) = eval(f, cond, &known, [x.raw, y.raw], 12) else { break };
+                    if k != 0 { then_dest } else { else_dest }
+                }
+                InstData::Switch { arg, table } => {
+                    let Some(k) = eval(f, arg, &known, [x.raw, y.raw], 12) else { break };
+                    let data = &f.switches[table.index()];
+                    data.cases.iter().find(|c| c.0 as u128 == k).map_or(data.default, |c| c.1)
+                }
+                _ => break,
+            };
+        }
+        if proven {
+            let (cmp, value) = make1(f, InstData::Icmp { cc, args: [x.raw, y.raw] }, Type::I8);
+            let insts = &mut f.blocks[block.index()].insts;
+            insts.insert(insts.len() - 1, cmp);
+            f.insts[term.index()] = InstData::Brif { cond: value, then_dest, else_dest };
+            changed = true;
+        }
+    }
+    changed
 }
