@@ -11334,3 +11334,93 @@ block0(a: i64, b: i64, c: i64):
     assert_not(&whole(&m, "views"), "store");
     check_runs(src, &m, &runs);
 }
+
+#[test]
+fn equal_values_share_switch_facts_only_below_the_proven_edge() {
+    let src = r#"
+func @tags(i8, i8) -> i8 export {
+block0(a: i8, b: i8):
+  equal = icmp eq a, b
+  brif equal, block1, block4
+block1:
+  switch a, block4 [2: block2]
+block2:
+  two = iconst.i8 2
+  again = icmp eq b, two
+  return again
+block4:
+  return b
+}
+func @not_equal(i8, i8) -> i8 export {
+block0(a: i8, b: i8):
+  different = icmp ne a, b
+  brif different, block2, block1
+block1:
+  difference = bxor a, b
+  return difference
+block2:
+  return b
+}
+func @join(i8, i8) -> i8 export {
+block0(a: i8, b: i8):
+  equal = icmp eq a, b
+  brif equal, block1, block2
+block1:
+  jump block3
+block2:
+  jump block3
+block3:
+  return b
+}
+"#;
+    for extension in [None, Some("uext"), Some("sext")] {
+        let extended;
+        let src = if let Some(op) = extension {
+            extended = src.replace("equal = icmp eq a, b", &format!("wide_a = {op}.i64 a\n  wide_b = {op}.i64 b\n  equal = icmp eq wide_a, wide_b"));
+            extended.as_str()
+        } else { src };
+        let m = passes(src, &["eqprop", "instcombine", "dce"]);
+        let tags = whole(&m, "tags");
+        assert_eq!(tags.matches("icmp eq").count(), 1);
+        assert_has(&tags, "return v1");
+        let ne = whole(&m, "not_equal");
+        assert_has(&ne, "iconst.i8 0");
+        assert_has(&ne, "return v1");
+        assert_has(&whole(&m, "join"), "return v1");
+        let runs: Vec<_> = ["tags", "not_equal", "join"].into_iter().flat_map(|name| {
+            [0, 1, 2, 255].into_iter().flat_map(move |a| {
+                [0, 1, 2, 255].into_iter().map(move |b| (name, vec![Val::new(forge_ir::Type::I8, a), Val::new(forge_ir::Type::I8, b)]))
+            })
+        }).collect();
+        check_runs(src, &m, &runs);
+    }
+}
+
+#[test]
+fn equality_propagation_resolves_aliases_before_replacing_uses() {
+    let src = "func @equal(i64, i64) -> i8 export {\nblock0(a: i64, b: i64):\n  zero = iconst.i64 0\n  alias = iadd b, zero\n  same = icmp eq a, b\n  brif same, block1, block2\nblock1:\n  difference = icmp ne a, alias\n  return difference\nblock2:\n  no = iconst.i8 0\n  return no\n}\n";
+    let mut m = parse(src);
+    let decls = m.decls.clone();
+    let f = m.bodies.iter_mut().flatten().next().unwrap();
+    let alias_inst = f.layout_insts().find(|(_, i)| matches!(f.inst(*i), forge_ir::InstData::Binary { op: forge_ir::BinaryOp::Iadd, .. })).unwrap().1;
+    f.replace_uses(f.first_result(alias_inst), f.block_params(f.layout[0])[1]);
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    crate::eqprop::run(f, &cx);
+    let xor = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+        forge_ir::InstData::Icmp { cc: forge_ir::IntCC::Ne, args } => Some(args), _ => None,
+    }).unwrap();
+    assert_eq!(f.resolve(xor[0]), f.resolve(xor[1]));
+    let runs = [(0,0),(7,7),(1,2),(u64::MAX,u64::MAX)].into_iter().map(|(a,b)| ("equal",vec![Val::u64(a),Val::u64(b)])).collect::<Vec<_>>();
+    check_runs(src,&m,&runs);
+}
+
+#[test]
+fn equality_propagation_keeps_arithmetic_live_ranges() {
+    let mut m = parse("func @ranges(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  same = icmp eq x, y\n  brif same, block1, block2\nblock1:\n  one = iconst.i64 1\n  sum = iadd y, one\n  return sum\nblock2:\n  return x\n}\n");
+    let id = m.decls.func_by_name("ranges").unwrap();
+    let before = text(&m, "ranges");
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    crate::eqprop::run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+    assert_eq!(text(&m, "ranges"), before);
+}

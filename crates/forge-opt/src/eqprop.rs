@@ -20,7 +20,7 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let a = eq_run(f, cx);
+    let a = value_eq_run(f) | eq_run(f, cx);
     ult_run(f) | a
 }
 
@@ -210,6 +210,60 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
         }
         if budget == 0 {
             break;
+        }
+    }
+    changed
+}
+
+fn value_eq_run(f: &mut Function) -> bool {
+    let mut facts = Vec::new();
+    for &b in &f.layout {
+        let Some(term) = f.terminator(b) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { continue };
+        if then_dest.block == else_dest.block { continue; }
+        let Some(&InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [x, y] }) = f.value_inst_data(cond) else { continue };
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        if x == y || iconst_of(f, x).is_some() || iconst_of(f, y).is_some() { continue; }
+        let target = if cc == IntCC::Eq { then_dest.block } else { else_dest.block };
+        let (mut x, mut y) = (x, y);
+        loop {
+            let (from, to) = if x.index() > y.index() { (x, y) } else { (y, x) };
+            if from != to { facts.push((target, from, to)); }
+            // Equal injective extensions also prove the narrow operands
+            // equal. Match lowering commonly compares extended enum tags
+            // but switches on their original byte values.
+            match (f.value_inst_data(x), f.value_inst_data(y)) {
+                (Some(&InstData::Unary { op: op1 @ (UnaryOp::Uext | UnaryOp::Sext), arg: a, .. }),
+                 Some(&InstData::Unary { op: op2, arg: b, .. }))
+                    if op1 == op2 && f.value_type(a) == f.value_type(b) => {
+                        x = f.resolve(a);
+                        y = f.resolve(b);
+                    }
+                _ => break,
+            }
+        }
+    }
+    if facts.is_empty() { return false; }
+    let ana = analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut changed = false;
+    let mut budget = 200_000usize;
+    for (target, from, to) in facts {
+        if cfg.preds(target).len() != 1 || dt.idom(target).is_none() { continue; }
+        let mut stack = vec![target];
+        while let Some(b) = stack.pop() {
+            for idx in 0..f.blocks[b.index()].insts.len() {
+                if budget == 0 { return changed; }
+                budget -= 1;
+                let i = f.blocks[b.index()].insts[idx];
+                resolve_args(f, i);
+                let cancels = matches!(f.inst(i), InstData::Binary { op: BinaryOp::Bxor | BinaryOp::Isub, args: [a, b] }
+                    if (*a == from && *b == to) || (*a == to && *b == from));
+                if cancels || matches!(f.inst(i), InstData::Icmp { .. } | InstData::Switch { .. }) {
+                    f.map_args(i, |v| if v == from { changed = true; to } else { v });
+                }
+            }
+            stack.extend(dt.children[b.index()].iter().copied());
         }
     }
     changed
