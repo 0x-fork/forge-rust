@@ -1240,6 +1240,52 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             fx.bcx.fence(forge_ir::AtomicOrdering::SeqCst);
         }
         "hint" | "yield" => {}
+        // Structured loads return an aggregate of vectors. Use the actual
+        // field layout (including padding), and read only the requested lanes.
+        // ldN de-interleaves; ld1xN reads N consecutive vectors.
+        "ld2" | "ld3" | "ld4" | "ld1x2" | "ld1x3" | "ld1x4" => {
+            let n = base.as_bytes()[base.len() - 1] - b'0';
+            let addr = op(fx, 0).load_scalar(fx);
+            let src = Pointer::new(addr);
+            // Stage the entire result before writing ret, which may alias src.
+            let tmp = CPlace::new_stack_slot(fx, ret.layout());
+            for field in 0..n {
+                let dst = tmp.place_field(fx, rustc_abi::FieldIdx::from_usize(field as usize));
+                let l = lanes(fx, dst.layout().ty);
+                for i in 0..l.count {
+                    let index = if base.starts_with("ld1x") {
+                        u64::from(field) * l.count + i
+                    } else {
+                        i * u64::from(n) + u64::from(field)
+                    };
+                    let v = read_lane(fx, src, &l, index);
+                    write_lane(fx, dst.to_ptr(), &l, i, v);
+                }
+            }
+            let value = tmp.to_cvalue(fx);
+            ret.write_cvalue(fx, value);
+        }
+        // LLVM passes the vectors first and the destination pointer last.
+        "st2" | "st3" | "st4" => {
+            let n = args.len() - 1;
+            let addr = op(fx, n).load_scalar(fx);
+            let dst = Pointer::new(addr);
+            // Load all operands before writing memory, including when the
+            // destination overlaps the memory holding an operand.
+            let mut values = Vec::new();
+            for field in 0..n {
+                let v = op(fx, field);
+                let l = lanes(fx, v.layout().ty);
+                let src = mem(fx, v);
+                for i in 0..l.count {
+                    let value = read_lane(fx, src, &l, i);
+                    values.push((l.layout.size.bytes(), i * n as u64 + field as u64, value));
+                }
+            }
+            for (size, index, value) in values {
+                dst.offset_i64(fx, (index * size) as i64).store(fx, value, MemFlags::default());
+            }
+        }
         // Stores of 2..4 vectors one after the other (`vst1q_u16_x2`): the
         // last operand is the address, with no alignment beyond a lane's.
         "st1x2" | "st1x3" | "st1x4" => {
