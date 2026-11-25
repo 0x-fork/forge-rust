@@ -824,3 +824,41 @@ fn ordinary_returns_do_not_branch_to_a_shared_epilogue() {
     let returns = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).filter(|&w| w == 0xd65f03c0).count();
     assert_eq!(returns, 2, "{code:02x?}");
 }
+
+#[test]
+fn large_field_offsets_use_a_shifted_page_and_small_displacement() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for ty in ["i8", "i16", "i32", "i64", "f64"] {
+        for off in [0x123458i64, -0x123458, 0x123003, 0x123ffe] {
+            for store in [false, true] {
+                let body = if store { format!("  store value, p{off:+}\n  return\n") }
+                    else { format!("  value = load.{ty} p{off:+}\n  return value\n") };
+                let sig = if store { format!("i64, {ty}) export {{\nblock0(p: i64, value: {ty}):") }
+                    else { format!("i64) -> {ty} export {{\nblock0(p: i64):") };
+                let m = parse_module(&format!("func @access({sig}\n{body}}}\n")).unwrap();
+                let f = m.body(m.decls.func_by_name("access").unwrap()).unwrap();
+                let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+                assert_eq!(code.len(), 12, "{ty} {off} store={store}: {code:02x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn large_addends_use_two_immediates_when_the_constant_is_not_shared() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for ty in ["i32", "i64"] {
+        for k in [0x123458i64, -0x123458] {
+            for op in ["iadd", "isub"] {
+                let m = parse_module(&format!("func @offset({ty}) -> {ty} export {{\nblock0(p: {ty}):\n  k = iconst.{ty} {k}\n  r = {op} p, k\n  return r\n}}\n")).unwrap();
+                let f = m.body(m.decls.func_by_name("offset").unwrap()).unwrap();
+                let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+                assert_eq!(code.len(), 12, "{ty} {op} {k}: {code:02x?}");
+            }
+        }
+    }
+}

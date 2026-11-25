@@ -981,6 +981,17 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::AluRRImm12 { op, sz, rd, rn, imm, lsl12 });
                 return;
             }
+            // A single-use large addend takes two immediate operations,
+            // rather than two constant moves and a register operation.
+            if mag < (1 << 24) && const_cost(c, sz) > 1 && !self.is_hoisted(b) && self.fusable(b, inst).is_some() {
+                self.consume(b);
+                let rn = self.reg(a);
+                let tmp = self.new_int();
+                let op = if pos { AluOp::Add } else { AluOp::Sub };
+                self.emit(MInst::AluRRImm12 { op, sz, rd: tmp, rn, imm: (mag >> 12) as u16, lsl12: true });
+                self.emit(MInst::AluRRImm12 { op, sz, rd, rn: tmp, imm: (mag & 4095) as u16, lsl12: false });
+                return;
+            }
         }
         // Conditional increment: x + uext(cmp) is cinc.
         if is_add {

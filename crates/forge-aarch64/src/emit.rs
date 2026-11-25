@@ -3187,10 +3187,33 @@ impl Emitter<'_> {
                 self.put(enc_ldp_stp(true, false, 1, 16, 31, 31, 16));
                 return Ok(());
             }
+            // Large fields often fit a shifted add/sub plus the load's
+            // displacement. Avoid constructing a multi-instruction constant.
+            // Try both adjacent pages so unaligned accesses near a page end
+            // can use a negative unscaled displacement.
+            let page = off.div_euclid(4096);
+            for high in [page, page + 1] {
+                if high.unsigned_abs() > 4095 {
+                    continue;
+                }
+                let low = off - high * 4096;
+                let scaled = low >= 0 && low % size == 0 && low / size < 4096;
+                if scaled || (-256..256).contains(&low) {
+                    self.address_page(base, high);
+                    self.put(if scaled { enc_ldst_uimm(base_word, rt, 17, (low / size) as u32) }
+                        else { enc_ldst_simm9(base_word, rt, 17, low as i32) });
+                    return Ok(());
+                }
+            }
             materialize_const(17, off as u64, Size::X, |w| self.put(w));
             self.put(enc_ldst_reg(base_word, rt, base, 17, 3, false));
         }
         Ok(())
+    }
+
+    fn address_page(&mut self, base: u32, high: i64) {
+        let op = if high < 0 { AluOp::Sub } else { AluOp::Add };
+        self.put(enc_alu_imm12(op, Size::X, 17, base, high.unsigned_abs() as u16, true));
     }
 
     fn load(&mut self, op: LoadOp, rt: u32, base: u32, off: i64) -> R<()> {

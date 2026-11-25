@@ -1981,3 +1981,20 @@ int main(void) {
         assert_eq!(common::run_opt("index_increment", ir, c, opt), "ok\n");
     }
 }
+
+#[test]
+fn large_positive_and_negative_field_displacements() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\nstatic unsigned char data[0x400000];\n");
+    let mut checks = String::new();
+    for (i, off) in [0x123458i64, -0x123458, 0x123003, 0x123ffe].into_iter().enumerate() {
+        ir += &format!("func @field{i}(i64, i64) -> i64 export {{\nblock0(p: i64, v: i64):\n  old = load.i64 p{off:+}\n  store v, p{off:+}\n  return old\n}}\n");
+        c += &format!("uint64_t field{i}(void *, uint64_t);\n");
+        checks += &format!("{{ uint64_t x = 0x123456789abcdef0ull, y; unsigned char *p = data + 0x200000; memcpy(p + ({off}), &x, 8); if (field{i}(p, ~x) != x) puts(\"bad read\"); memcpy(&y, p + ({off}), 8); if (y != ~x) puts(\"bad write\"); }}\n");
+    }
+    c += &format!("int main(void) {{ {checks} puts(\"ok\"); }}\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("large_fields", &ir, &c, opt), "ok\n");
+    }
+}
