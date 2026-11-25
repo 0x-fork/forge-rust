@@ -773,3 +773,16 @@ fn word_selections_need_no_separate_zero_extension() {
         assert_eq!(copies, 0, "{operation}: {code:02x?}");
     }
 }
+
+#[test]
+fn loop_parameters_keep_their_zero_extended_registers() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @count(i64, i32) -> i64 export {\nblock0(p: i64, limit: i32):\n  seed = load.i32 p\n  jump block1(seed)\nblock1(n: i32):\n  one = iconst.i32 1\n  next = iadd n, one\n  more = icmp ult next, limit\n  brif more, block1(next), block2(n)\nblock2(result: i32):\n  wide = uext.i64 result\n  return wide\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("count").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let copies = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .filter(|w| w & 0xffe0_ffe0 == 0x2a00_03e0).count();
+    assert_eq!(copies, 0, "{code:02x?}");
+}

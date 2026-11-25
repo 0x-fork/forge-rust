@@ -46,6 +46,8 @@ pub struct LowerCtx {
     alias: Vec<u32>,
     /// Block params known to be zero-extended (see `find_zext_params`).
     zext_param: Vec<bool>,
+    /// Block params whose whole 64-bit register is zero-extended.
+    zext64_param: Vec<bool>,
     zext_edges: Vec<(Value, Value)>,
     // per inst
     fused: Vec<bool>,
@@ -823,6 +825,9 @@ impl<'a> Lower<'a> {
     fn known_zext(&self, v: Value) -> bool {
         let v = self.f.resolve(v);
         let ty = self.ty(v);
+        if self.c.zext64_param.get(v.index()).copied().unwrap_or(false) {
+            return true;
+        }
         match self.f.value_def(v) {
             ValueDef::Result(i, n) => match self.f.inst(i) {
                 InstData::Load { ty, .. } => ty.is_int(),
@@ -856,8 +861,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Marks the 8- and 16-bit block params that only receive values
-    /// zero-extended in the low 32 bits of their registers (the moves into
+    /// Tracks narrow block params that only receive zero-extended values:
+    /// separately for the low 32 bits and the full register (the moves into
     /// a param copy whole registers): a drop flag, a `bool` merged from
     /// constants, compare results and other such params. Testing one is
     /// then `cbz w` instead of `tst w, #0xff; b.eq`. Not the params of the
@@ -867,6 +872,8 @@ impl<'a> Lower<'a> {
         let f = self.f;
         self.c.zext_param.clear();
         self.c.zext_param.resize(f.values.len(), false);
+        self.c.zext64_param.clear();
+        self.c.zext64_param.resize(f.values.len(), false);
         self.c.zext_edges.clear();
         let entry = f.entry_block();
         let mut any = false;
@@ -877,8 +884,9 @@ impl<'a> Lower<'a> {
             }
             for &p in f.block_params(b) {
                 let ty = f.value_type(p);
-                if ty.is_int() && ty.bits() < 32 {
-                    self.c.zext_param[p.index()] = true;
+                if ty.is_int() && ty.bits() <= 32 {
+                    self.c.zext_param[p.index()] = ty.bits() < 32;
+                    self.c.zext64_param[p.index()] = true;
                     any = true;
                 }
             }
@@ -894,10 +902,13 @@ impl<'a> Lower<'a> {
             f.for_each_dest(t, |bc| {
                 let args = f.list(bc.args);
                 for (k, &p) in f.block_params(bc.block).iter().enumerate() {
-                    if c.zext_param[p.index()] {
+                    if c.zext_param[p.index()] || c.zext64_param[p.index()] {
                         match args.get(k) {
                             Some(&a) if !invoke => c.zext_edges.push((p, f.resolve(a))),
-                            _ => c.zext_param[p.index()] = false,
+                            _ => {
+                                c.zext_param[p.index()] = false;
+                                c.zext64_param[p.index()] = false;
+                            }
                         }
                     }
                 }
@@ -907,6 +918,10 @@ impl<'a> Lower<'a> {
             let mut changed = false;
             for k in 0..self.c.zext_edges.len() {
                 let (p, a) = self.c.zext_edges[k];
+                if self.c.zext64_param[p.index()] && !self.known_zext(a) {
+                    self.c.zext64_param[p.index()] = false;
+                    changed = true;
+                }
                 if self.c.zext_param[p.index()] && !self.known_zext32(a) {
                     self.c.zext_param[p.index()] = false;
                     changed = true;

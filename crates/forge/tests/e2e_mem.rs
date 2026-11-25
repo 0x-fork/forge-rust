@@ -1905,3 +1905,26 @@ fn word_selections_clear_dirty_upper_bits() {
         assert_eq!(common::run_opt("word_selections", &ir, &c, opt), "ok\n", "{opt:?}");
     }
 }
+
+#[test]
+fn loop_extension_facts_reject_dirty_incoming_bits() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for bits in [8, 16, 32] {
+        for loaded in [false, true] {
+            let name = format!("loop_{bits}_{loaded}");
+            let seed = if loaded { format!("seed = load.i{bits} p") } else { format!("seed = trunc.i{bits} x") };
+            ir.push_str(&format!("func @{name}(i64, i64, i64) -> i64 export {{\nblock0(p: i64, x: i64, count: i64):\n  {seed}\n  jump block1(seed, count)\nblock1(v: i{bits}, n: i64):\n  brif n, block2, block3\nblock2:\n  one = iconst.i64 1\n  left = isub n, one\n  jump block1(v, left)\nblock3:\n  result = uext.i64 v\n  return result\n}}\n"));
+            c.push_str(&format!("uint64_t {name}(void*, uint64_t, uint64_t);\n"));
+            checks.push_str(&format!("if ({name}(&x,x,n) != (uint{bits}_t)x) return 1;\n"));
+        }
+    }
+    c.push_str("int main(void) { uint64_t values[] = {0, 1, 127, 128, 0xffff0000ffff0080, 0xffffffff, 0x80000000, UINT64_MAX}; for(int i=0;i<8;i++) for(int n=0;n<5;n++) { uint64_t x=values[i];\n");
+    c.push_str(&checks);
+    c.push_str("} puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("loop_extension_facts", &ir, &c, opt), "ok\n", "{opt:?}");
+    }
+}
