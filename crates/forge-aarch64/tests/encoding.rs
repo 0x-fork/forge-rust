@@ -691,3 +691,30 @@ fn eight_reflected_crc_steps_use_one_crc_instruction_on_apple_silicon() {
         }
     }
 }
+
+#[test]
+fn negated_scaled_index_uses_shifted_subtraction() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (ty, sz) in [("i32", Size::W), ("i64", Size::X)] {
+        for (operation, opcode) in [("iadd", AluOp::Sub), ("isub", AluOp::Add)] {
+            for k in [0, 1, 3, if ty == "i32" { 31 } else { 63 }] {
+                let m = parse_module(&format!("func @index({ty}, {ty}) -> {ty} export {{
+block0(v0: {ty}, v1: {ty}):
+  v2 = ineg.{ty} v1
+  v3 = iconst.{ty} {k}
+  v4 = ishl v2, v3
+  v5 = {operation} v0, v4
+  return v5
+}}")).unwrap();
+                let f = m.body(m.decls.func_by_name("index").unwrap()).unwrap();
+                let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+                let registers = (31 << 16) | (31 << 5) | 31;
+                let expected = enc_alu_rrr_shift(opcode, sz, 0, 0, 0, ShiftOp::Lsl, k as u8);
+                assert_eq!(code.len(), 8, "{ty} {operation} {k}: {code:02x?}");
+                assert_eq!(u32::from_le_bytes(code[..4].try_into().unwrap()) & !registers, expected);
+            }
+        }
+    }
+}

@@ -1035,6 +1035,26 @@ impl<'a> Lower<'a> {
         // Shifted second operand.
         let cands: &[(Value, Value)] = if is_add { &[(a, b), (b, a)] } else { &[(a, b)] };
         for &(x, y) in cands {
+            // Negation commutes with a left shift in modular arithmetic.
+            // A descending power-of-two index needs one shifted subtraction,
+            // without materializing the negative index first. Right shifts
+            // do not have this property.
+            if let Some(d) = self.fusable(y, inst)
+                && let InstData::Binary { op: BinaryOp::Ishl, args } = *self.f.inst(d)
+                && let Some(k) = self.iconst(args[1])
+                && let Some(n) = self.fusable(args[0], d)
+                && let InstData::Unary { op: UnaryOp::Ineg, arg, .. } = *self.f.inst(n)
+            {
+                self.fuse(d);
+                self.fuse(n);
+                self.consume(args[1]);
+                let rn = self.reg(x);
+                let rm = self.reg(arg);
+                let op = if is_add { AluOp::Sub } else { AluOp::Add };
+                let amt = (k & (bits as u64 - 1)) as u8;
+                self.emit(MInst::AluRRRShift { op, sz, rd, rn, rm, shift: ShiftOp::Lsl, amt });
+                return;
+            }
             if let Some((rm, shift, amt)) = self.shifted_operand(y, inst, ty) {
                 let rn = self.reg(x);
                 self.emit(MInst::AluRRRShift { op, sz, rd, rn, rm, shift, amt });

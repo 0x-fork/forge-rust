@@ -1,0 +1,391 @@
+{
+  "rustc_commit": "8eb778d04094d3af4b26580cab327e0413eb1e02",
+  "forge_baseline": "cb20d7e",
+  "workload": {
+    "crate": "regex-syntax 0.8.12",
+    "mode": "direct rustc --emit=metadata --crate-type=lib --edition=2021",
+    "features": [
+      "std",
+      "unicode",
+      "unicode-age",
+      "unicode-bool",
+      "unicode-case",
+      "unicode-gencat",
+      "unicode-perl",
+      "unicode-script",
+      "unicode-segment"
+    ],
+    "sysroot": "matching nightly standard library"
+  },
+  "method": "Nine interleaved LLVM/before/after runs; warm-up after each driver swap. macOS /usr/bin/time -l counters on rustc itself. Minima are reported; cycle timing remains noisy.",
+  "runtime": [
+    {
+      "kind": "llvm",
+      "run": 0,
+      "instructions retired": 6829069210,
+      "cycles elapsed": 2127828279
+    },
+    {
+      "kind": "before",
+      "run": 0,
+      "instructions retired": 7240930429,
+      "cycles elapsed": 2212555775
+    },
+    {
+      "kind": "after",
+      "run": 0,
+      "instructions retired": 7236628694,
+      "cycles elapsed": 2280700740
+    },
+    {
+      "kind": "after",
+      "run": 1,
+      "instructions retired": 7238815749,
+      "cycles elapsed": 2214766994
+    },
+    {
+      "kind": "before",
+      "run": 1,
+      "instructions retired": 7276315196,
+      "cycles elapsed": 2300733853
+    },
+    {
+      "kind": "llvm",
+      "run": 1,
+      "instructions retired": 6850959006,
+      "cycles elapsed": 2178590524
+    },
+    {
+      "kind": "llvm",
+      "run": 2,
+      "instructions retired": 6849950192,
+      "cycles elapsed": 2061073888
+    },
+    {
+      "kind": "before",
+      "run": 2,
+      "instructions retired": 7258549544,
+      "cycles elapsed": 2276036232
+    },
+    {
+      "kind": "after",
+      "run": 2,
+      "instructions retired": 7250790203,
+      "cycles elapsed": 2210990400
+    },
+    {
+      "kind": "after",
+      "run": 3,
+      "instructions retired": 7238389869,
+      "cycles elapsed": 2308324737
+    },
+    {
+      "kind": "before",
+      "run": 3,
+      "instructions retired": 7251548796,
+      "cycles elapsed": 2264593398
+    },
+    {
+      "kind": "llvm",
+      "run": 3,
+      "instructions retired": 6846522074,
+      "cycles elapsed": 2186253724
+    },
+    {
+      "kind": "llvm",
+      "run": 4,
+      "instructions retired": 6852689289,
+      "cycles elapsed": 2190617396
+    },
+    {
+      "kind": "before",
+      "run": 4,
+      "instructions retired": 7253283529,
+      "cycles elapsed": 2305679768
+    },
+    {
+      "kind": "after",
+      "run": 4,
+      "instructions retired": 7253076329,
+      "cycles elapsed": 2277969963
+    },
+    {
+      "kind": "after",
+      "run": 5,
+      "instructions retired": 7239232913,
+      "cycles elapsed": 2310754088
+    },
+    {
+      "kind": "before",
+      "run": 5,
+      "instructions retired": 7238825769,
+      "cycles elapsed": 2181140335
+    },
+    {
+      "kind": "llvm",
+      "run": 5,
+      "instructions retired": 6835277882,
+      "cycles elapsed": 2045147586
+    },
+    {
+      "kind": "llvm",
+      "run": 6,
+      "instructions retired": 6831949868,
+      "cycles elapsed": 2053836754
+    },
+    {
+      "kind": "before",
+      "run": 6,
+      "instructions retired": 7240382239,
+      "cycles elapsed": 2209724129
+    },
+    {
+      "kind": "after",
+      "run": 6,
+      "instructions retired": 7233300426,
+      "cycles elapsed": 2198478626
+    },
+    {
+      "kind": "after",
+      "run": 7,
+      "instructions retired": 7233108846,
+      "cycles elapsed": 2230330831
+    },
+    {
+      "kind": "before",
+      "run": 7,
+      "instructions retired": 7240179960,
+      "cycles elapsed": 2250210103
+    },
+    {
+      "kind": "llvm",
+      "run": 7,
+      "instructions retired": 6830016195,
+      "cycles elapsed": 2036152449
+    },
+    {
+      "kind": "llvm",
+      "run": 8,
+      "instructions retired": 6827101727,
+      "cycles elapsed": 2061982267
+    },
+    {
+      "kind": "before",
+      "run": 8,
+      "instructions retired": 7237952594,
+      "cycles elapsed": 2161784473
+    },
+    {
+      "kind": "after",
+      "run": 8,
+      "instructions retired": 7233211576,
+      "cycles elapsed": 2195590849
+    }
+  ],
+  "benchmarks": [
+    {
+      "name": "fannkuch",
+      "before": [
+        {
+          "instructions retired": 964428101,
+          "cycles elapsed": 535981630
+        },
+        {
+          "instructions retired": 969993260,
+          "cycles elapsed": 548820030
+        },
+        {
+          "instructions retired": 967229128,
+          "cycles elapsed": 546329447
+        },
+        {
+          "instructions retired": 966426123,
+          "cycles elapsed": 547134807
+        },
+        {
+          "instructions retired": 968966457,
+          "cycles elapsed": 551590952
+        },
+        {
+          "instructions retired": 966030284,
+          "cycles elapsed": 544090941
+        },
+        {
+          "instructions retired": 963631714,
+          "cycles elapsed": 537190897
+        }
+      ],
+      "after": [
+        {
+          "instructions retired": 941924016,
+          "cycles elapsed": 532821220
+        },
+        {
+          "instructions retired": 941241902,
+          "cycles elapsed": 532876912
+        },
+        {
+          "instructions retired": 942799824,
+          "cycles elapsed": 539065874
+        },
+        {
+          "instructions retired": 941438083,
+          "cycles elapsed": 536403190
+        },
+        {
+          "instructions retired": 945407082,
+          "cycles elapsed": 543113685
+        },
+        {
+          "instructions retired": 945083329,
+          "cycles elapsed": 541628740
+        },
+        {
+          "instructions retired": 942232491,
+          "cycles elapsed": 535111937
+        }
+      ]
+    },
+    {
+      "name": "hashmap",
+      "before": [
+        {
+          "instructions retired": 1206497791,
+          "cycles elapsed": 470052352
+        },
+        {
+          "instructions retired": 1206430421,
+          "cycles elapsed": 467353500
+        },
+        {
+          "instructions retired": 1231559502,
+          "cycles elapsed": 561458165
+        },
+        {
+          "instructions retired": 1216584340,
+          "cycles elapsed": 504165774
+        },
+        {
+          "instructions retired": 1208205318,
+          "cycles elapsed": 480303741
+        },
+        {
+          "instructions retired": 1221980281,
+          "cycles elapsed": 566080111
+        },
+        {
+          "instructions retired": 1228226220,
+          "cycles elapsed": 570991926
+        }
+      ],
+      "after": [
+        {
+          "instructions retired": 1201207519,
+          "cycles elapsed": 467569074
+        },
+        {
+          "instructions retired": 1206998606,
+          "cycles elapsed": 519784659
+        },
+        {
+          "instructions retired": 1218753077,
+          "cycles elapsed": 518731055
+        },
+        {
+          "instructions retired": 1213145580,
+          "cycles elapsed": 520307427
+        },
+        {
+          "instructions retired": 1224029539,
+          "cycles elapsed": 547721856
+        },
+        {
+          "instructions retired": 1217518308,
+          "cycles elapsed": 560453106
+        },
+        {
+          "instructions retired": 1229507347,
+          "cycles elapsed": 572940971
+        }
+      ]
+    },
+    {
+      "name": "sort",
+      "before": [
+        {
+          "instructions retired": 4107021108,
+          "cycles elapsed": 1322017282
+        },
+        {
+          "instructions retired": 4104735768,
+          "cycles elapsed": 1332931707
+        },
+        {
+          "instructions retired": 4104596014,
+          "cycles elapsed": 1361673355
+        },
+        {
+          "instructions retired": 4093626737,
+          "cycles elapsed": 1290252432
+        },
+        {
+          "instructions retired": 4100391963,
+          "cycles elapsed": 1303144836
+        },
+        {
+          "instructions retired": 4096390850,
+          "cycles elapsed": 1306855659
+        },
+        {
+          "instructions retired": 4096047619,
+          "cycles elapsed": 1338421237
+        }
+      ],
+      "after": [
+        {
+          "instructions retired": 4090470746,
+          "cycles elapsed": 1325809854
+        },
+        {
+          "instructions retired": 4090731662,
+          "cycles elapsed": 1339614051
+        },
+        {
+          "instructions retired": 4089405988,
+          "cycles elapsed": 1327221446
+        },
+        {
+          "instructions retired": 4084234539,
+          "cycles elapsed": 1259447512
+        },
+        {
+          "instructions retired": 4077451031,
+          "cycles elapsed": 1268907868
+        },
+        {
+          "instructions retired": 4085000614,
+          "cycles elapsed": 1314793671
+        },
+        {
+          "instructions retired": 4080788978,
+          "cycles elapsed": 1203609550
+        }
+      ]
+    }
+  ],
+  "unchanged_benchmarks": [
+    "binary_trees",
+    "mandelbrot",
+    "matmul",
+    "nbody",
+    "push_bytes",
+    "sieve",
+    "spectral_norm",
+    "strings"
+  ],
+  "validation": {
+    "tests_passed": 572,
+    "regression_failed_before_fix": true
+  },
+  "remaining_gap": "Parity is not reached. Profile leads: CtxtInterners::intern_ty, TyKind::eq, bound-predicate hashing. Sampling counts are exploratory, not a precise attribution of the gap."
+}
