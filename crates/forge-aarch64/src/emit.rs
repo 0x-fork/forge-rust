@@ -3079,10 +3079,10 @@ impl Emitter<'_> {
         };
         match to {
             Loc::Reg(p) if is_fpr(p) => self.fp_const(hw(p), bits, if sz == Size::W { FSize::S } else { FSize::D }),
-            Loc::Reg(p) => materialize_const(hw(p), bits, sz, |w| self.put(w)),
-            Loc::Scratch => materialize_const(16, bits, Size::X, |w| self.put(w)),
+            Loc::Reg(p) => self.int_const(hw(p), bits, sz),
+            Loc::Scratch => self.int_const(16, bits, Size::X),
             Loc::Stack(s) => {
-                materialize_const(17, bits, Size::X, |w| self.put(w));
+                self.int_const(17, bits, Size::X);
                 let off = self.spill_off(s);
                 self.store(StoreOp::X64, 17, 31, off)?;
             }
@@ -3090,6 +3090,20 @@ impl Emitter<'_> {
         }
         let _ = is_float;
         Ok(())
+    }
+
+    /// Three or four dependent moves cost more than a cached literal load.
+    /// Keep cheap constants in instructions and retain the existing fallback
+    /// for functions whose literal pool is out of range.
+    fn int_const(&mut self, rd: u32, bits: u64, sz: Size) {
+        if !self.no_pool && const_cost(bits, sz) >= 3 {
+            let bits = if sz == Size::W { bits & 0xffff_ffff } else { bits };
+            let idx = intern_literal(self.pool, bits as u128, if sz == Size::W { 4 } else { 8 });
+            self.pool_fix.push((self.pos(), idx));
+            self.put(enc_ldr_int_literal(sz, rd, 0));
+        } else {
+            materialize_const(rd, bits, sz, |w| self.put(w));
+        }
     }
 
     /// Materializes a scalar float constant into `rd`: `movi`/`fmov #imm`,
@@ -3397,7 +3411,7 @@ impl Emitter<'_> {
             MInst::BitRR { op, sz, rd, rn } => self.put(enc_bit(op, sz, h(rd), h(rn))),
             MInst::Bfm { signed, sz, rd, rn, immr, imms } => self.put(enc_bfm(signed, sz, h(rd), h(rn), immr, imms)),
             MInst::Extr { sz, rd, rn, rm, lsb } => self.put(enc_extr(sz, h(rd), h(rn), h(rm), lsb)),
-            MInst::LoadConst { sz, rd, value } => materialize_const(h(rd), value, sz, |w| self.put(w)),
+            MInst::LoadConst { sz, rd, value } => self.int_const(h(rd), value, sz),
             MInst::Mov { rd, rm } => self.mov_preg(rd.to_preg(), rm.to_preg()),
             MInst::FMov { rd, rn } => self.mov_preg(rd.to_preg(), rn.to_preg()),
             MInst::VMov { rd, rn } => self.vmov(rd.to_preg(), rn.to_preg()),

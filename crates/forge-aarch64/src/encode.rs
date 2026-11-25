@@ -861,6 +861,12 @@ pub fn enc_ldr_fp_literal(log2: u32, rt: u32, off: i64) -> u32 {
     0x1C00_0000 | (opc << 30) | ((((off >> 2) as u32) & 0x7ffff) << 5) | rt
 }
 
+/// ldr wt / xt, <pc + off> (literal).
+pub fn enc_ldr_int_literal(sz: Size, rt: u32, off: i64) -> u32 {
+    let base = if sz == Size::X { 0x5800_0000 } else { 0x1800_0000 };
+    base | (((off / 4) as u32 & 0x7ffff) << 5) | rt
+}
+
 /// Patches the 19-bit offset of an `ldr` literal; None if out of range.
 pub fn patch_literal(word: u32, off: i64) -> Option<u32> {
     if off % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&off) {

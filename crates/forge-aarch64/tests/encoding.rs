@@ -40,6 +40,8 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     use AluOp::*;
     let mut v: Vec<(String, Vec<u32>)> = Vec::new();
     let mut c = |asm: &str, w: u32| v.push((asm.to_string(), vec![w]));
+    c("ldr x7, .+8", enc_ldr_int_literal(Size::X, 7, 8));
+    c("ldr w3, .-4", enc_ldr_int_literal(Size::W, 3, -4));
     // add/sub/logical register
     c("add x1, x2, x3", enc_alu_rrr(Add, Size::X, 1, 2, 3));
     c("add w1, w2, w3", enc_alu_rrr(Add, Size::W, 1, 2, 3));
@@ -885,4 +887,19 @@ fn adjusted_field_addresses_survive_a_single_predecessor_branch() {
     let bases = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .filter(|w| w & 0xffc0_001f == 0x9140_0011).count();
     assert_eq!(bases, 1, "{code:02x?}");
+}
+
+#[test]
+fn expensive_integer_constants_use_one_literal_load() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let bits = 0x1234_5678_9abc_def0u64;
+    let m = parse_module(&format!("func @constant() -> i64 export {{\nblock0:\n  v = iconst.i64 {bits}\n  return v\n}}\n")).unwrap();
+    let f = m.body(m.decls.func_by_name("constant").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let word = u32::from_le_bytes(code[..4].try_into().unwrap());
+    assert_eq!(word & 0xff00_0000, 0x5800_0000, "{code:02x?}");
+    let offset = (((word >> 5) & 0x7ffff) * 4) as usize;
+    assert_eq!(u64::from_le_bytes(code[offset..offset + 8].try_into().unwrap()), bits);
 }
