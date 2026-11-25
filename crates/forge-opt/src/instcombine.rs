@@ -81,7 +81,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
     let ana = crate::util::analyses_rpo(f);
     let order = ana.rpo();
-    let mut changed = false;
+    let mut changed = remainder_zero_tests(f);
     if order.len() != f.layout.len() {
         // Unreachable blocks are dropped so every remaining use is visited
         // after its definition (RPO) and gets resolved below.
@@ -150,6 +150,54 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
         }
         old.clear();
         f.blocks[b.index()].insts = std::mem::replace(&mut out, old);
+    }
+    changed
+}
+
+/// Recognize divisibility before the forward walk expands signed remainder
+/// into division and subtraction. A power-of-two divisor divides both signs
+/// exactly when the low bits are zero. Other uses keep the original remainder.
+fn remainder_zero_tests(f: &mut Function) -> bool {
+    let mut changed = false;
+    for b in f.layout.clone() {
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut out = Vec::with_capacity(old.len());
+        for i in old {
+            let tested = match *f.inst(i) {
+                InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [a, z] } => {
+                    if iconst_of(f, z).is_some_and(|(_, k)| k == 0) { Some(a) }
+                    else if iconst_of(f, a).is_some_and(|(_, k)| k == 0) { Some(z) }
+                    else { None }
+                }
+                InstData::Brif { cond, .. } => Some(cond),
+                InstData::Switch { arg, table } if matches!(f.switches[table.index()].cases.as_slice(), [(0, _)]) => Some(arg),
+                _ => None,
+            };
+            if let Some(a) = tested
+                && let Some(&InstData::Binary { op: op @ (BinaryOp::Srem | BinaryOp::Urem), args: [x, d] }) = f.value_inst_data(f.resolve(a))
+                && let Some((ty, k)) = iconst_of(f, d)
+                && ty.bits() <= 64
+            {
+                let divisor = if op == BinaryOp::Srem { sext(ty, k).unsigned_abs() } else { k };
+                if divisor.is_power_of_two()
+                    && let Some((ki, kv)) = make_const(f, ty, divisor - 1)
+                {
+                    let (mi, mv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [x, kv] }, ty);
+                    out.extend([ki, mi]);
+                    match &mut f.insts[i.index()] {
+                        InstData::Icmp { args, .. } => {
+                            for v in args { if *v == a { *v = mv; } }
+                        }
+                        InstData::Brif { cond, .. } => *cond = mv,
+                        InstData::Switch { arg, .. } => *arg = mv,
+                        _ => unreachable!(),
+                    }
+                    changed = true;
+                }
+            }
+            out.push(i);
+        }
+        f.blocks[b.index()].insts = out;
     }
     changed
 }

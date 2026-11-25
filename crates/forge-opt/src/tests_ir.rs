@@ -11279,3 +11279,35 @@ fn lookup_loops_keep_variant_field_loads_in_their_dispatch_arms() {
     let runs = (0..4).flat_map(|tag| (0..4).map(move |n| ("lookup",vec![Val::u64(tag),Val::u64(n)]))).collect::<Vec<_>>();
     check_runs(&src,&m,&runs);
 }
+
+#[test]
+fn signed_power_of_two_divisibility_uses_a_mask() {
+    for divisor in [2, -8, -128] {
+        for cc in ["eq", "ne"] {
+            let src = format!("func @divisible(i8) -> i8 export {{\nblock0(x: i8):\n  d = iconst.i8 {divisor}\n  r = srem x, d\n  z = iconst.i8 0\n  result = icmp {cc} r, z\n  return result\n}}\n");
+            let runs: Vec<_> = (0..256).map(|x| ("divisible", vec![Val::i8(x as i8)])).collect();
+            let m = opt(&src, OptLevel::O2, &runs);
+            let t = text(&m, "divisible");
+            assert_has(&t, "band");
+            for op in ["srem", "sdiv", "sshr", "isub"] { assert_not(&t, &format!("= {op} ")); }
+        }
+    }
+}
+
+#[test]
+fn remainder_branch_uses_a_bit_test() {
+    let src = "func @parity(i32) -> i32 export {\nblock0(x: i32):\n  two = iconst.i32 2\n  remainder = srem x, two\n  brif remainder, block2, block1\nblock1:\n  yes = iconst.i32 17\n  return yes\nblock2:\n  no = iconst.i32 23\n  return no\n}\n";
+    let runs = [i32::MIN, i32::MIN+1, -3, -2, -1, 0, 1, 2, 3, i32::MAX].into_iter().map(|x| ("parity",vec![Val::i32(x)])).collect::<Vec<_>>();
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "parity");
+    assert_has(&t, "band");
+    assert_not(&t, "sshr");
+}
+
+#[test]
+fn remainder_truth_does_not_change_edge_arguments() {
+    let src = "func @forward(i8) -> i8 export {\nblock0(x: i8):\n  divisor = iconst.i8 8\n  remainder = srem x, divisor\n  brif remainder, block1(remainder), block2(remainder)\nblock1(a: i8):\n  one = iconst.i8 1\n  result = iadd a, one\n  return result\nblock2(b: i8):\n  return b\n}\n";
+    let m = passes(src, &["instcombine"]);
+    let runs = (0..256).map(|x| ("forward",vec![Val::i8(x as i8)])).collect::<Vec<_>>();
+    check_runs(src, &m, &runs);
+}
