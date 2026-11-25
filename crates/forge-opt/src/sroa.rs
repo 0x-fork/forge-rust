@@ -282,6 +282,11 @@ pub fn sroa(f: &mut Function) -> bool {
         an = analyze(f, rpo);
         regions = restrict(f, cfg, &mut an);
     }
+    if split_overlapping_words(f, &an, &regions) {
+        changed = true;
+        an = analyze(f, rpo);
+        regions = restrict(f, cfg, &mut an);
+    }
     changed |= promote(f, &an, cfg, ana.dt(), &regions);
     if changed {
         crate::dce::dce(f);
@@ -422,6 +427,59 @@ fn expand_memops(f: &mut Function, an: &Analysis) -> bool {
         f.blocks[b.index()].insts = out;
     }
     changed
+}
+
+/// An enum's views can contain 64-bit accesses at offsets 0, 4, 8, ... .
+/// Their overlap connects the entire record, exceeding the integer field
+/// limit. Split only accesses crossing an eight-byte boundary into words;
+/// aligned accesses keep their original width. Restrict
+/// this to local slots: no wider stores are introduced on escape edges.
+fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
+    let mut todo = BitSet::new(f.insts.len());
+    for (si, su) in an.slots.iter().enumerate() {
+        if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128
+            || su.accesses.iter().any(|a| a.off % 4 != 0 || !matches!(a.ty, Type::I32 | Type::I64))
+            || su.accesses.iter().any(|a| matches!(*f.inst(a.inst), InstData::Load { offset, .. } | InstData::Store { offset, .. } if offset.checked_add(4).is_none()))
+            || partition(&su.accesses).is_some() { continue; }
+        for a in &su.accesses {
+            if a.ty == Type::I64 && a.off % 8 != 0 { todo.insert(a.inst.index()); }
+        }
+    }
+    if todo.is_empty() { return false; }
+    for b in f.layout.clone() {
+        if !f.block_insts(b).iter().any(|i| todo.contains(i.index())) { continue; }
+        let old = std::mem::take(&mut f.blocks[b.index()].insts);
+        let mut out = Vec::with_capacity(old.len());
+        for i in old {
+            if !todo.contains(i.index()) { out.push(i); continue; }
+            match *f.inst(i) {
+                InstData::Load { flags, addr, offset, .. } => {
+                    let flags = flags.widened();
+                    let lo = push1(f, &mut out, InstData::Load { ty: Type::I32, flags, addr, offset }, Type::I32);
+                    let hi = push1(f, &mut out, InstData::Load { ty: Type::I32, flags, addr, offset: offset + 4 }, Type::I32);
+                    let lo = push1(f, &mut out, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: lo }, Type::I64);
+                    let hi = push1(f, &mut out, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: hi }, Type::I64);
+                    let (ci, shift) = make_const(f, Type::I64, 32).unwrap();
+                    out.push(ci);
+                    let hi = push1(f, &mut out, InstData::Binary { op: BinaryOp::Ishl, args: [hi, shift] }, Type::I64);
+                    let value = push1(f, &mut out, InstData::Binary { op: BinaryOp::Bor, args: [lo, hi] }, Type::I64);
+                    f.replace_uses(f.first_result(i), value);
+                }
+                InstData::Store { flags, value, addr, offset } => {
+                    let value = f.resolve(value);
+                    for n in [0, 4] {
+                        let word = extract_bits(f, &mut out, value, n as u32 * 8, Type::I32);
+                        let si = f.make_inst(InstData::Store { flags: flags.widened(), value: word, addr, offset: offset + n }, &[]);
+                        out.push(si);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        f.blocks[b.index()].insts = out;
+    }
+    resolve_aliases(f);
+    true
 }
 
 // ---------------------------------------------------------------- promotion

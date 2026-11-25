@@ -11311,3 +11311,26 @@ fn remainder_truth_does_not_change_edge_arguments() {
     let runs = (0..256).map(|x| ("forward",vec![Val::i8(x as i8)])).collect::<Vec<_>>();
     check_runs(src, &m, &runs);
 }
+
+#[test]
+fn overlapping_word_views_of_a_local_record_promote_to_scalars() {
+    let src = r#"
+func @views(i64, i64, i64) -> i64, i64 export {
+  ss0 = slot 24 align 8
+block0(a: i64, b: i64, c: i64):
+  p = stack_addr ss0
+  store a, p
+  store b, p+8
+  store c, p+16
+  x = load.i64 p+4
+  y = load.i64 p+12
+  return x, y
+}
+"#;
+    let runs: Vec<_> = [(0, 1, 2), (0x123456789abcdef0, 0xfedcba9876543210, u64::MAX), (u64::MAX, 0, 0x8000000000000000)].into_iter()
+        .map(|(a,b,c)| ("views", vec![Val::u64(a), Val::u64(b), Val::u64(c)])).collect();
+    let m = passes(src, &["sroa", "instcombine", "dce"]);
+    assert_not(&whole(&m, "views"), "load");
+    assert_not(&whole(&m, "views"), "store");
+    check_runs(src, &m, &runs);
+}
