@@ -462,6 +462,19 @@ the final crate: 0.23 s with either for realworld, 0.28 s vs 0.27 s for
 synbench: no gain). `split-debuginfo=unpacked` is
 already cargo's default for dev builds on macOS.
 
+**Comparing frontend costs.** Cargo's timing sections measure elapsed time,
+including scheduling waits, rather than CPU consumption. Summing frontend
+sections and dividing by the core count does not recover wall time, especially
+with `-Zthreads=4`. A faster backend can also start more frontend units within
+a fixed time window. Compare the same units (including separate compilations
+of the same package), toolchain and frontend thread setting. Use
+`forge --llvm` to isolate the backend and `FORGE_THREADS=1` to isolate the
+parallel frontend. On macOS, `/usr/bin/time -l` around Cargo reports cumulative
+CPU time, but its hardware counters do not include all descendant processes:
+measure each rustc process separately before summing cycles and instructions.
+See the [frontend measurement controls](bench/frontend-overhead.md) for a
+repeated comparison with both backends and frontend thread settings.
+
 **The critical path of a cold build** (`forge build --release --timings`,
 2026-11-15; times from a loaded machine, so read them as proportions).
 For realworld it is the proc-macro chain, host code that LLVM compiles at
