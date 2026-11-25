@@ -246,6 +246,10 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 if !const_copies.is_empty() {
                     f.map_args(i, |v| const_copies.get(&v).copied().unwrap_or(v));
                 }
+                // Not run on every trip that enters the loop: no `bool` promise.
+                if is_load && !exiting.iter().all(|&e| dt.dominates(b, e)) {
+                    crate::util::drop_speculation_unsafe_flags(f, &[i]);
+                }
                 iblock[i.index()] = ph;
                 hoisted_set.insert(i.index());
                 hoisted.push(i);
@@ -264,4 +268,51 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         insts.push(term);
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `bool` load that only runs when the tag says the byte is a `bool`
+    /// loses that promise when it is hoisted to the preheader: there the
+    /// byte can hold any other variant's value (here 2).
+    #[test]
+    fn a_hoisted_conditional_bool_load_drops_its_range() {
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f(i64, i64) -> i64 export {
+  ro_args 0 3
+  deref_args 0 3
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2)
+block1(v3: i64):
+  v4 = icmp eq v3, v1
+  brif v4, block4, block2
+block2:
+  v5 = load.i8 notrap readonly scoped v0
+  v6 = iconst.i8 7
+  v7 = icmp eq v5, v6
+  v8 = iconst.i64 1
+  v9 = iadd v3, v8
+  brif v7, block3, block1(v9)
+block3:
+  v10 = load.i8 notrap readonly scoped bool v0+2
+  v11 = iconst.i8 0
+  v12 = icmp ne v10, v11
+  brif v12, block4, block1(v9)
+block4:
+  v13 = uext.i64 v10
+  return v13
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(licm(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+        let text = forge_ir::print::function_to_string(f, None);
+        let preheader = text.split("block1(").next().unwrap();
+        assert!(preheader.contains("v0+2"), "the load is hoisted:\n{text}");
+        assert!(!preheader.contains("bool"), "{text}");
+    }
 }

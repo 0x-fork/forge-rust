@@ -672,3 +672,14 @@ pub fn mark_ro_arg_loads(f: &mut Function) -> bool {
     }
     true
 }
+
+/// Loads that now run on paths where they did not (hoisted out of a branch
+/// or out of a loop that may not reach them): a `bool` load only promises
+/// 0 or 1 where the program read a `bool`, so the promise goes.
+pub(crate) fn drop_speculation_unsafe_flags(f: &mut Function, insts: &[Inst]) {
+    for &i in insts {
+        if let InstData::Load { flags, .. } = &mut f.insts[i.index()] {
+            *flags = flags.without(MemFlags::BOOL);
+        }
+    }
+}

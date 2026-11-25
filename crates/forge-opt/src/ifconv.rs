@@ -376,6 +376,7 @@ pub fn ifconv(f: &mut Function) -> bool {
                 }
             }
             let args = f.make_list(&vals);
+            crate::util::drop_speculation_unsafe_flags(f, &moved);
             let insts = &mut f.blocks[h.index()].insts;
             insts.pop();
             insts.extend(moved);
@@ -453,6 +454,7 @@ pub fn ifconv(f: &mut Function) -> bool {
             }
         }
         let dest = f.block_call(join, &vals);
+        crate::util::drop_speculation_unsafe_flags(f, &moved);
         let insts = &mut f.blocks[h.index()].insts;
         insts.pop();
         insts.extend(moved);
@@ -504,4 +506,39 @@ fn subst(f: &Function, s: Block, branch_args: ValueList, join_args: ValueList) -
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The side block's load runs unconditionally once it is a select arm:
+    /// it can no longer promise a `bool`.
+    #[test]
+    fn a_speculated_bool_load_drops_its_range() {
+        let mut module = forge_ir::parse::parse_module(r#"
+func @f(i64, i64) -> i64 export {
+  ro_args 0 3
+  deref_args 0 3
+block0(v0: i64, v1: i64):
+  v2 = iconst.i8 0
+  v3 = load.i16 notrap readonly v0
+  v8 = iconst.i16 7
+  v4 = icmp eq v3, v8
+  brif v4, block1, block2(v2)
+block1:
+  v5 = load.i8 notrap readonly bool v0+1
+  jump block2(v5)
+block2(v6: i8):
+  v7 = uext.i64 v6
+  return v7
+}
+"#).unwrap();
+        let f = module.bodies[0].as_mut().unwrap();
+        assert!(ifconv(f));
+        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+        let text = forge_ir::print::function_to_string(f, None);
+        assert!(text.contains("select"), "{text}");
+        assert!(!text.contains("bool"), "{text}");
+    }
 }
