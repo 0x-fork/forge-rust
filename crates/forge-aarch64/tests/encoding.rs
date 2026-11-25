@@ -786,3 +786,16 @@ fn loop_parameters_keep_their_zero_extended_registers() {
         .filter(|w| w & 0xffe0_ffe0 == 0x2a00_03e0).count();
     assert_eq!(copies, 0, "{code:02x?}");
 }
+
+#[test]
+fn loop_increment_reuses_the_index_register_after_address_uses() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @equal_words(i64, i64, i64) -> i8 export {\nblock0(a: i64, b: i64, n: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  shift = iconst.i64 3\n  jump block1(zero)\nblock1(i: i64):\n  more = icmp ult i, n\n  brif more, block2, block3\nblock2:\n  next = iadd i, one\n  offset = ishl i, shift\n  ap = iadd a, offset\n  bp = iadd b, offset\n  av = load.i64 ap\n  bv = load.i64 bp\n  same = icmp eq av, bv\n  brif same, block1(next), block4\nblock3:\n  yes = iconst.i8 1\n  return yes\nblock4:\n  no = iconst.i8 0\n  return no\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("equal_words").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let copies = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .filter(|w| w & 0xffe0_ffe0 == 0xaa00_03e0).count();
+    assert_eq!(copies, 0, "{code:02x?}");
+}

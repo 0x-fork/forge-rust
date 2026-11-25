@@ -1928,3 +1928,56 @@ fn loop_extension_facts_reject_dirty_incoming_bits() {
         assert_eq!(common::run_opt("loop_extension_facts", &ir, &c, opt), "ok\n", "{opt:?}");
     }
 }
+
+#[test]
+fn delayed_index_increment_preserves_comparison_loop_exits() {
+    require_cc!();
+    let ir = r#"
+func @equal_words(i64, i64, i64) -> i8 export {
+block0(a: i64, b: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  shift = iconst.i64 3
+  jump block1(zero)
+block1(i: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  next = iadd i, one
+  offset = ishl i, shift
+  ap = iadd a, offset
+  bp = iadd b, offset
+  av = load.i64 ap
+  bv = load.i64 bp
+  same = icmp eq av, bv
+  brif same, block1(next), block4
+block3:
+  yes = iconst.i8 1
+  return yes
+block4:
+  no = iconst.i8 0
+  return no
+}
+"#;
+    let c = r#"
+#include <stdint.h>
+#include <stdio.h>
+uint8_t equal_words(const uint64_t *, const uint64_t *, uint64_t);
+int main(void) {
+    uint64_t a[64], b[64];
+    for (int i = 0; i < 64; i++) a[i] = b[i] = (uint64_t)i * 0x123456789abcdefull;
+    for (int n = 0; n <= 64; n++) {
+        if (!equal_words(a, b, n)) return 1;
+        for (int i = 0; i < n; i++) {
+            b[i] ^= 1;
+            if (equal_words(a, b, n)) return 2;
+            b[i] ^= 1;
+        }
+    }
+    puts("ok");
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("index_increment", ir, c, opt), "ok\n");
+    }
+}

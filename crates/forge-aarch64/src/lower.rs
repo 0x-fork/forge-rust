@@ -376,6 +376,7 @@ impl<'a> Lower<'a> {
         reuse_consts(&mut c.insts, &mut c.mblocks, &mut c.args_pool, &c.call_infos, &c.fresh_const, &mut c.pair_gone);
         combine_extracts(c);
         pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class);
+        sink_edge_increments(c);
         self.plan_emission(entry);
         Ok(())
     }
@@ -2090,6 +2091,38 @@ fn access_of(mi: &MInst) -> Option<(AMode, i64)> {
         MInst::LoadPair { op, mem, .. } => Some((mem, 2 << op.log2())),
         MInst::StorePair { op, mem, .. } => Some((mem, 2 << op.log2())),
         _ => None,
+    }
+}
+
+/// Delay a loop-carried increment until after the old index's address uses.
+/// Otherwise both versions overlap during allocation, forcing an extra copy
+/// on the back edge. Only non-flag-setting immediate arithmetic is moved,
+/// within a block and before its result's first use or any control barrier.
+fn sink_edge_increments(c: &mut LowerCtx) {
+    let mut edge = vec![false; c.vreg_class.len()];
+    for v in &c.args_pool { edge[v.0 as usize] = true; }
+    for b in &c.mblocks {
+        let end = b.end as usize;
+        for i in b.start as usize..end {
+            let (rd, rn) = match c.insts[i] {
+                MInst::AluRRImm12 { op: AluOp::Add | AluOp::Sub, rd, rn, .. }
+                    if rd.is_virtual() && rn.is_virtual() && edge[rd.as_vreg().unwrap().0 as usize] => (rd, rn),
+                _ => continue,
+            };
+            let mut last = i;
+            for j in i + 1..end.min(i + 33) {
+                let mut next = c.insts[j];
+                if mem_effect(&next) == 2 && !matches!(next, MInst::Store { .. } | MInst::StorePair { .. }) { break; }
+                let (mut reads_old, mut blocked) = (false, false);
+                next.visit_operands(&c.call_infos, &mut |r, kind| {
+                    blocked |= *r == rd || (*r == rn && kind != OperandKind::Use);
+                    reads_old |= *r == rn && kind == OperandKind::Use;
+                });
+                if blocked { break; }
+                if reads_old { last = j; }
+            }
+            if last != i { c.insts[i..=last].rotate_left(1); }
+        }
     }
 }
 
