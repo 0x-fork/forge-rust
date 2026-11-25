@@ -11295,13 +11295,12 @@ fn signed_power_of_two_divisibility_uses_a_mask() {
 }
 
 #[test]
-fn remainder_branch_uses_a_bit_test() {
+fn remainder_branch_keeps_its_signed_arithmetic_shape() {
     let src = "func @parity(i32) -> i32 export {\nblock0(x: i32):\n  two = iconst.i32 2\n  remainder = srem x, two\n  brif remainder, block2, block1\nblock1:\n  yes = iconst.i32 17\n  return yes\nblock2:\n  no = iconst.i32 23\n  return no\n}\n";
     let runs = [i32::MIN, i32::MIN+1, -3, -2, -1, 0, 1, 2, 3, i32::MAX].into_iter().map(|x| ("parity",vec![Val::i32(x)])).collect::<Vec<_>>();
     let m = opt(src, OptLevel::O2, &runs);
     let t = text(&m, "parity");
-    assert_has(&t, "band");
-    assert_not(&t, "sshr");
+    assert_has(&t, "sshr");
 }
 
 #[test]

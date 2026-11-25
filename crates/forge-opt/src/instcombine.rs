@@ -157,6 +157,8 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
 /// Recognize divisibility before the forward walk expands signed remainder
 /// into division and subtraction. A power-of-two divisor divides both signs
 /// exactly when the low bits are zero. Other uses keep the original remainder.
+/// Leave direct truth tests alone: folding them before if-conversion changed
+/// loop schedules and regressed cycles despite reducing instruction counts.
 fn remainder_zero_tests(f: &mut Function) -> bool {
     let mut changed = false;
     for b in f.layout.clone() {
@@ -169,8 +171,6 @@ fn remainder_zero_tests(f: &mut Function) -> bool {
                     else if iconst_of(f, a).is_some_and(|(_, k)| k == 0) { Some(z) }
                     else { None }
                 }
-                InstData::Brif { cond, .. } => Some(cond),
-                InstData::Switch { arg, table } if matches!(f.switches[table.index()].cases.as_slice(), [(0, _)]) => Some(arg),
                 _ => None,
             };
             if let Some(a) = tested
@@ -188,8 +188,6 @@ fn remainder_zero_tests(f: &mut Function) -> bool {
                         InstData::Icmp { args, .. } => {
                             for v in args { if *v == a { *v = mv; } }
                         }
-                        InstData::Brif { cond, .. } => *cond = mv,
-                        InstData::Switch { arg, .. } => *arg = mv,
                         _ => unreachable!(),
                     }
                     changed = true;
