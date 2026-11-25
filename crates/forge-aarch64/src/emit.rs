@@ -210,6 +210,12 @@ fn far_base_of(off: i64, size: i64) -> (i64, u32) {
 /// x16), or integer data processing into another register. Conservative:
 /// false for everything else.
 fn keeps_address_regs(w: u32, scratch: u32, base: u32) -> bool {
+    // Direct branches preserve both registers. A successor may use this
+    // fact only when this is its sole predecessor.
+    if w & 0xfc00_0000 == 0x1400_0000 || w & 0xff00_0010 == 0x5400_0000
+        || w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000 {
+        return true;
+    }
     let (rt, rt2) = (w & 31, w >> 10 & 31);
     let gpr = w & (1 << 26) == 0;
     // A memory instruction's register 31 denotes ZR, never SP.
@@ -2045,6 +2051,12 @@ fn emit_body(
             npreds[t as usize] += 1;
         }
     }
+    // A landing pad can also have ordinary predecessors; an unwind edge
+    // invalidates any register state inherited from the preceding block.
+    let mut pads = vec![false; lc.num_mblock_ids as usize];
+    for mi in &lc.insts {
+        if let MInst::Invoke { pad, .. } = *mi { pads[forward[pad as usize] as usize] = true; }
+    }
     let mut prev_targets: Vec<u32> = Vec::new();
     // Block id -> index in `mblocks`.
     let mut index_of = vec![NONE; label_off.len()];
@@ -2055,9 +2067,11 @@ fn emit_body(
     }
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
-        // Branches lead here.
-        em.far_base = None;
-        em.page_base = None;
+        let inherits = pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id) && !pads[mb.id as usize];
+        if !inherits {
+            em.far_base = None;
+            em.page_base = None;
+        }
         em.blk_end = mb.end;
         ek = edits.partition_point(|e| e.gap < mb.start);
         // A block that only traps: one per function. Later ones are the
@@ -3941,6 +3955,9 @@ mod lsda_tests {
         let load = |rd| enc_ldst_uimm(ldst_base_load(LoadOp::X64), rd, 17, 0);
         assert!(super::keeps_address_regs(load(3), 17, 1));
         for rd in [1, 17] { assert!(!super::keeps_address_regs(load(rd), 17, 1)); }
+        for instruction in [0x1400_0000, 0x5400_0000, 0xb400_0000, 0x3600_0000] {
+            assert!(super::keeps_address_regs(instruction, 17, 1));
+        }
         for instruction in [0x9400_0000, 0xd65f_03c0] {
             assert!(!super::keeps_address_regs(instruction, 17, 1));
         }

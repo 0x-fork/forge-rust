@@ -873,3 +873,16 @@ fn nearby_large_fields_share_the_adjusted_base() {
     let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
     assert_eq!(code.len(), 16, "{code:02x?}");
 }
+
+#[test]
+fn adjusted_field_addresses_survive_a_single_predecessor_branch() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @fields(i64, i64) -> i64 export {\nblock0(p: i64, tag: i64):\n  a = load.i64 p+1191936\n  brif tag, block1, block2\nblock1:\n  b = load.i64 p+1191968\n  c = iadd a, b\n  return c\nblock2:\n  return a\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("fields").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let bases = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .filter(|w| w & 0xffc0_001f == 0x9140_0011).count();
+    assert_eq!(bases, 1, "{code:02x?}");
+}
