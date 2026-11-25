@@ -356,6 +356,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.slot_off = slot_off;
         r?;
         num_insts -= merge_jump_tails(ec, long != 0);
+        num_insts -= fold_uniform_jump_tables(ec);
         // Resolve fixups.
         let mut ok = true;
         let mut short_test = false;
@@ -1439,6 +1440,52 @@ fn fuse_pre_index(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, stat
         state[m.0 as usize / 4] = 1;
     }
     remove_code(ec, merges, state)
+}
+
+/// Tail merging can make every entry of a jump table lead to the same
+/// instruction. Keep any preceding bounds guard, but replace the table's
+/// address/load/add/indirect-branch sequence with one direct branch.
+fn fold_uniform_jump_tables(ec: &mut EmitCtx) -> u32 {
+    let entry = |kind: FixKind| match kind {
+        FixKind::Jt8 { base, .. } => Some((base, 1)),
+        FixKind::Jt16 { base, .. } => Some((base, 2)),
+        FixKind::Jt32 { base } => Some((base, 4)),
+        _ => None,
+    };
+    let mut cuts = Vec::new();
+    let mut branches = Vec::new();
+    let mut k = 0;
+    while k < ec.fixups.len() {
+        let Some((base, width)) = entry(ec.fixups[k].kind) else { k += 1; continue };
+        let first = k;
+        let label = ec.fixups[k].label;
+        let target = ec.label_off[ec.forward[label as usize] as usize];
+        let mut same = target != NONE;
+        while k < ec.fixups.len() && entry(ec.fixups[k].kind) == Some((base, width)) {
+            same &= ec.label_off[ec.forward[ec.fixups[k].label as usize] as usize] == target;
+            k += 1;
+        }
+        if !same || base < 16 { continue; }
+        let end = align_up(ec.fixups[k - 1].at + width, 4);
+        let start = base - 12;
+        // The table and the three instructions following ADR have no
+        // independently reachable labels. Be conservative if that changes.
+        if ec.label_off.iter().any(|&p| start <= p && p < end) { continue; }
+        let adr = base - 16;
+        let w = u32::from_le_bytes(ec.code[adr as usize..adr as usize + 4].try_into().unwrap());
+        if w != enc_adr(16, 16) { continue; }
+        ec.code[adr as usize..adr as usize + 4].copy_from_slice(&enc_b(0).to_le_bytes());
+        for fx in &mut ec.fixups[first..k] { fx.kind = FixKind::Gone; }
+        branches.push(Fixup { at: adr, label, kind: FixKind::B26 });
+        cuts.push((start, end, start, start));
+    }
+    if cuts.is_empty() { return 0; }
+    cuts.sort_unstable();
+    let mut state = vec![0; ec.code.len() / 4];
+    for &(start, end, _, _) in &cuts { state[start as usize / 4..end as usize / 4].fill(1); }
+    ec.fixups.extend(branches);
+    remove_code(ec, &cuts, &state);
+    3 * cuts.len() as u32
 }
 
 /// Removes the code of `merges` (by position: start and end of the removed

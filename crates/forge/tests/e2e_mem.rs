@@ -2008,3 +2008,30 @@ fn exhaustive_jump_table_dispatches_every_valid_tag() {
         assert_eq!(common::run_opt("exhaustive_dispatch", ir, c, opt), "ok\n");
     }
 }
+
+#[test]
+fn merged_jump_tables_preserve_defaults_and_distinct_arguments() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for (name, tags, values) in [
+        ("uniform", [0,1,2,3], [42,42,42,42]),
+        ("hole", [0,1,3,4], [42,42,42,42]),
+        ("distinct", [0,1,2,3], [42,43,44,45]),
+    ] {
+        ir.push_str(&format!("func @{name}(i64) -> i64 export {{\nblock0(tag: i64):\n  switch tag, block5 [{}: block1, {}: block2, {}: block3, {}: block4]\n", tags[0],tags[1],tags[2],tags[3]));
+        for (i,v) in values.iter().enumerate() { ir.push_str(&format!("block{}:\n  v{i} = iconst.i64 {v}\n  jump block6(v{i})\n",i+1)); }
+        ir.push_str("block5:\n  miss = iconst.i64 7\n  return miss\nblock6(result: i64):\n  return result\n}\n");
+        c.push_str(&format!("uint64_t {name}(uint64_t);\n"));
+        let mut expected = String::from("7");
+        for (t,v) in tags.into_iter().zip(values).rev() { expected = format!("(x=={t} ? {v} : {expected})"); }
+        checks.push_str(&format!("if ({name}(x) != {expected}) return 1;\n"));
+    }
+    c.push_str("int main(void) { for(uint64_t x=0;x<8;x++) {\n");
+    c.push_str(&checks);
+    c.push_str("} if(uniform(UINT64_MAX)!=7 || hole(UINT64_MAX)!=7 || distinct(UINT64_MAX)!=7) return 2; puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("merged_jump_tables", &ir, &c, opt), "ok\n", "{opt:?}");
+    }
+}

@@ -919,3 +919,16 @@ fn exhaustive_jump_tables_do_not_test_the_unreachable_default() {
         assert_eq!(bounds, usize::from(!unreachable), "{code:02x?}");
     }
 }
+
+#[test]
+fn identical_jump_table_targets_collapse_after_tail_merging() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @dispatch(i64) -> i64 export {\nblock0(tag: i64):\n  switch tag, block5 [0: block1, 1: block2, 2: block3, 3: block4]\nblock1:\n  a = iconst.i64 42\n  jump block6(a)\nblock2:\n  b = iconst.i64 42\n  jump block6(b)\nblock3:\n  c = iconst.i64 42\n  jump block6(c)\nblock4:\n  d = iconst.i64 42\n  jump block6(d)\nblock5:\n  miss = iconst.i64 7\n  return miss\nblock6(result: i64):\n  return result\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("dispatch").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let indirect = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .filter(|w| w & 0xffff_fc1f == 0xd61f_0000).count();
+    assert_eq!(indirect, 0, "{code:02x?}");
+}
