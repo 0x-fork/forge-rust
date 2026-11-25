@@ -3532,9 +3532,17 @@ impl Emitter<'_> {
                 self.put(enc_cbz(true, Size::W, 16, off));
             }
             MInst::AtomicCas { size, ord, rd, rexp, rnew, rn, .. } => {
-                self.put(enc_alu_rrr(AluOp::Orr, Size::X, 16, 31, h(rexp)));
-                self.put(enc_cas(size, ord, 16, h(rnew), h(rn)));
-                self.put(enc_alu_rrr(AluOp::Orr, Size::X, h(rd), 31, 16));
+                // CAS ties its expected input to its result. The allocated
+                // result may overlap a dying address or desired input, so
+                // keep the scratch path for those layouts only.
+                let result = if h(rd) != 31 && h(rd) != h(rnew) && h(rd) != h(rn) { h(rd) } else { 16 };
+                if result != h(rexp) {
+                    self.put(enc_alu_rrr(AluOp::Orr, Size::X, result, 31, h(rexp)));
+                }
+                self.put(enc_cas(size, ord, result, h(rnew), h(rn)));
+                if h(rd) != result {
+                    self.put(enc_alu_rrr(AluOp::Orr, Size::X, h(rd), 31, result));
+                }
             }
             MInst::AtomicNand { size, ord, rd, rn, rv, .. } => {
                 let lop = match size {

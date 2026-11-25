@@ -1836,3 +1836,21 @@ int main(void) { printf("%d %d\n", perm(100) == ref(100), perm(3) == ref(3)); re
         assert_eq!(common::run_opt("perm", &ir, c, opt), "1 1\n", "{opt:?}");
     }
 }
+
+#[test]
+fn compare_exchange_result_can_share_the_expected_argument() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for (ty, bits, cty) in [("i8", 8, "uint8_t"), ("i16", 16, "uint16_t"), ("i32", 32, "uint32_t"), ("i64", 64, "uint64_t")] {
+        ir += &format!("func @swap_{ty}(i64, i64, i64) -> i64 export {{\nblock0(expected: i64, desired: i64, address: i64):\n  e = trunc.{ty} expected\n  d = trunc.{ty} desired\n  old = atomic_cas.{ty} acqrel address, e, d\n  result = uext.i64 old\n  return result\n}}\n")
+            .replace("trunc.i64 expected", "band expected, expected")
+            .replace("trunc.i64 desired", "band desired, desired")
+            .replace("uext.i64 old", if bits == 64 { "band old, old" } else { "uext.i64 old" });
+        c += &format!("uint64_t swap_{ty}(uint64_t, uint64_t, void *);\n");
+        checks += &format!("{{ {cty} x = 128; uint64_t old = swap_{ty}(128 | ({bits} < 64 ? 0xbeef000000000000ull : 0), 7, &x); if (old != 128 || x != 7) puts(\"bad success {ty}\"); old = swap_{ty}(128, 9, &x); if (old != 7 || x != 7) puts(\"bad failure {ty}\"); }}\n");
+    }
+    c += &format!("int main(void) {{ {checks} puts(\"ok\"); }}\n");
+    assert_eq!(common::run("cas_result_expected", &ir, &c), "ok\n");
+}

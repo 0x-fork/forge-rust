@@ -718,3 +718,16 @@ block0(v0: {ty}, v1: {ty}):
         }
     }
 }
+
+#[test]
+fn lse_compare_exchange_uses_the_result_register_when_safe() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (expected, new, address, instructions) in [(0, 1, 2, 2), (1, 0, 2, 4), (1, 2, 0, 4)] {
+        let m = parse_module(&format!("func @swap(i64, i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64, v2: i64):\n  old = atomic_cas.i64 acqrel v{address}, v{expected}, v{new}\n  return old\n}}\n")).unwrap();
+        let f = m.body(m.decls.func_by_name("swap").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        assert_eq!(code.len(), instructions * 4, "{expected} {new} {address}: {code:02x?}");
+    }
+}
