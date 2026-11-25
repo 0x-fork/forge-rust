@@ -1823,10 +1823,9 @@ impl<'a> Lower<'a> {
         let [dst, src, len] = args;
         let limit = match kind {
             MemOpKind::Move => 16,
-            // Rust moves values of a few hundred bytes (syn's `Expr`, 176–352
-            // bytes) by memcpy; a call clobbers the caller-saved registers.
-            // Above 192 a call is as fast and shorter (synbench: 160 costs
-            // 1.6% of the instructions, 192 nothing measurable).
+            MemOpKind::Copy => 384,
+            // Copying a medium record inline avoids call clobbers and the
+            // resulting spills. Keep the smaller limit for other operations.
             _ => 192,
         };
         if let Some(n) = self.iconst(len)

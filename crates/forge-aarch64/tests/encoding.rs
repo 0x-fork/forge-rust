@@ -731,3 +731,14 @@ fn lse_compare_exchange_uses_the_result_register_when_safe() {
         assert_eq!(code.len(), instructions * 4, "{expected} {new} {address}: {code:02x?}");
     }
 }
+
+#[test]
+fn medium_record_copies_keep_caller_registers_live() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @copy(i64, i64) export {\nblock0(dst: i64, src: i64):\n  bytes = iconst.i64 256\n  memcpy dst, src, bytes\n  return\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("copy").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap();
+    assert!(code.relocs.is_empty(), "{:?}", code.relocs);
+}

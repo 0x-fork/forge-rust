@@ -252,7 +252,7 @@ int main(void) {
 fn memops_inline_and_libcall() {
     require_cc!();
     let mut ir = String::new();
-    let sizes = [1u32, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 100, 127, 128, 129, 1000];
+    let sizes = [1u32, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 100, 127, 128, 129, 192, 193, 255, 256, 383, 384, 385, 1000];
     for &n in &sizes {
         ir += &format!(
             "func @cpy{n}(i64, i64) export {{\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 {n}\n  memcpy v0, v1, v2\n  return\n}}\n\
