@@ -11424,3 +11424,15 @@ fn equality_propagation_keeps_arithmetic_live_ranges() {
     crate::eqprop::run(m.bodies[id.index()].as_mut().unwrap(), &cx);
     assert_eq!(text(&m, "ranges"), before);
 }
+
+#[test]
+fn inlining_cost_uses_cleanup_after_equality_propagation() {
+    use std::fmt::Write;
+    let mut src = String::from("func @helper(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  same = icmp eq a, b\n  brif same, block1, block2\nblock1:\n  x0 = bxor a, b\n");
+    for i in 1..100 { writeln!(src, "  x{i} = imul x{}, a", i - 1).unwrap(); }
+    src.push_str("  return x99\nblock2:\n  return a\n}\nfunc @caller(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  r = call @helper(a, b)\n  return r\n}\n");
+    let runs: Vec<_> = [(0, 0), (1, 1), (255, 255), (3, 7), (u64::MAX, 1)].into_iter()
+        .map(|(a,b)| ("caller", vec![Val::u64(a), Val::u64(b)])).collect();
+    let m = opt(&src, OptLevel::O2, &runs);
+    assert_not(&whole(&m, "caller"), "call @helper");
+}
