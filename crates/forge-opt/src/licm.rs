@@ -200,6 +200,22 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
             }
             matches!(crate::alias::decompose(f, addr, offset as i64).0, crate::alias::Base::Sym(_) | crate::alias::Base::Slot(_))
         };
+        // A wide dispatch in a lookup loop executes only one arm. Hoisting
+        // every arm's field loads adds work even on a one-iteration hit and
+        // keeps all variants live together, increasing register pressure.
+        let mut dispatch_arms = Vec::new();
+        for &block in &l.blocks {
+            if let Some(term) = f.terminator(block)
+                && matches!(f.inst(term), InstData::Switch { .. })
+            {
+                let mut successors = f.successors(block);
+                successors.sort_unstable();
+                successors.dedup();
+                if successors.len() >= 4 {
+                    dispatch_arms.extend(successors.into_iter().filter(|s| in_loop.contains(s.index()) && cfg.preds(*s).len() == 1));
+                }
+            }
+        }
         let mut hoisted: Vec<Inst> = Vec::new();
         let mut const_copies: FxHashMap<Value, Value> = FxHashMap::default();
         let mut hoisted_set = BitSet::new(f.insts.len());
@@ -210,6 +226,10 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 let i = f.blocks[b.index()].insts[k];
                 let d = *f.inst(i);
                 let is_load = matches!(d, InstData::Load { .. });
+                if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b))
+                    && !exiting.iter().all(|&e| dt.dominates(b, e)) {
+                    continue;
+                }
                 if !(hoistable(f, &d) && anywhere(f, i, b)) && !(is_load && plain_load_ok(f, i)) {
                     continue;
                 }

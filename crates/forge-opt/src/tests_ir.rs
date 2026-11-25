@@ -11265,3 +11265,17 @@ block0(a: i32, b: i32, c: i32):
         opt(src, level, &[("run", vec![Val::i32(0x12345678), Val::i32(0x31415926), Val::i32(-1)])]);
     }
 }
+
+#[test]
+fn lookup_loops_keep_variant_field_loads_in_their_dispatch_arms() {
+    use std::fmt::Write;
+    let mut src = String::from("func @lookup(i64, i64) -> i64 export {\n  ss0 = slot 32 align 8\nblock0(tag: i64, count: i64):\n  p = stack_addr ss0\n  one = iconst.i64 1\n  two = iconst.i64 2\n  three = iconst.i64 3\n  four = iconst.i64 4\n  store one, p\n  store two, p+8\n  store three, p+16\n  store four, p+24\n  jump block1(count, one)\nblock1(left: i64, sum: i64):\n  brif left, block2, block7\nblock2:\n  switch tag, block3 [1: block4, 2: block5, 3: block6]\n");
+    for k in 0..4 { writeln!(src,"block{}:\n  v{k} = load.i64 notrap readonly p+{}\n  jump block8(v{k})",k+3,k*8).unwrap(); }
+    src.push_str("block7:\n  return sum\nblock8(v: i64):\n  next = isub left, one\n  total = iadd sum, v\n  jump block1(next, total)\n}\n");
+    let m = passes(&src, &["licm"]);
+    let f = m.body(m.decls.func_by_name("lookup").unwrap()).unwrap();
+    let pre = f.block_insts(f.layout[0]);
+    assert!(!pre.iter().any(|&i| matches!(f.inst(i), forge_ir::InstData::Load { .. })), "{}", text(&m,"lookup"));
+    let runs = (0..4).flat_map(|tag| (0..4).map(move |n| ("lookup",vec![Val::u64(tag),Val::u64(n)]))).collect::<Vec<_>>();
+    check_runs(&src,&m,&runs);
+}
