@@ -69,7 +69,9 @@ impl<'a> Lower<'a> {
     /// viewed as `shape`): results of float arithmetic are quiet.
     pub(super) fn never_snan(&self, v: Value, shape: Option<VecShape>) -> bool {
         let is_snan = |bits: u64, ty: Type| {
-            if ty == Type::F32 {
+            if ty == Type::F16 {
+                bits & 0x7c00 == 0x7c00 && bits & 0x3ff != 0 && bits & 0x200 == 0
+            } else if ty == Type::F32 {
                 let b = bits as u32;
                 b & 0x7f80_0000 == 0x7f80_0000 && b & 0x007f_ffff != 0 && b & 0x0040_0000 == 0
             } else {

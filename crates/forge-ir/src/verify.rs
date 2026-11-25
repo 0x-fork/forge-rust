@@ -337,8 +337,8 @@ fn check_unary(op: UnaryOp, from: Type, to: Type) -> Option<String> {
         Fneg | Fabs | Sqrt | Floor | Ceil | FTrunc | Nearest | Round => from.is_float() && from == to,
         SToF | UToF => from.is_int() && to.is_float(),
         FToSSat | FToUSat => from.is_float() && to.is_int(),
-        FPromote => from == Type::F32 && to == Type::F64,
-        FDemote => from == Type::F64 && to == Type::F32,
+        FPromote => from.is_float() && to.is_float() && from.bits() < to.bits(),
+        FDemote => from.is_float() && to.is_float() && from.bits() > to.bits(),
         Bitcast => {
             from.bits() == to.bits()
                 && (from.is_float() != to.is_float() || (from.is_vector() && to == Type::I128) || (to.is_vector() && from == Type::I128))

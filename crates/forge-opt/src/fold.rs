@@ -34,6 +34,7 @@ fn mulhi_u128(a: u128, b: u128) -> u128 {
 }
 
 pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
+    if from == Type::F16 || to == Type::F16 { return None; }
     use UnaryOp::*;
     let w = from.bits();
     let x = if from.is_int() { mask(from, x) } else { x };
@@ -119,6 +120,7 @@ pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
 
 /// Folds a binary op; `None` for undefined behaviour.
 pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
+    if ty == Type::F16 { return None; }
     use BinaryOp::*;
     let w = ty.bits();
     if matches!(op, Fmin | Fmax) {
@@ -327,7 +329,27 @@ pub fn icmp(cc: IntCC, ty: Type, a: u128, b: u128) -> bool {
 }
 
 pub fn fcmp(cc: FloatCC, ty: Type, a: u128, b: u128) -> bool {
-    let (x, y) = if ty == Type::F32 { (f32b(a) as f64, f32b(b) as f64) } else { (f64b(a), f64b(b)) };
+    // Decode binary16 numerically; its raw bits are not a binary64 value.
+    let half = |v: u128| {
+        let b = v as u16;
+        let e = (b >> 10) & 31;
+        let m = (b & 1023) as f64;
+        let x = if e == 31 {
+            if m == 0.0 { f64::INFINITY } else { f64::NAN }
+        } else if e == 0 {
+            m * 2f64.powi(-24)
+        } else {
+            (1024.0 + m) * 2f64.powi(e as i32 - 25)
+        };
+        if b & 0x8000 != 0 { -x } else { x }
+    };
+    let (x, y) = if ty == Type::F16 {
+        (half(a), half(b))
+    } else if ty == Type::F32 {
+        (f32b(a) as f64, f32b(b) as f64)
+    } else {
+        (f64b(a), f64b(b))
+    };
     match cc {
         FloatCC::Eq => x == y,
         FloatCC::Ne => x != y,
@@ -444,4 +466,17 @@ pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> Option<u128> {
 pub fn splat_value(shape: VecShape, v: u128) -> Option<u128> {
     let x = lane(shape, v, 0);
     (vsplat(shape, x) == v).then_some(x)
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::*;
+    #[test]
+    fn half_constants_are_not_double_bits() {
+        assert_eq!(unary(UnaryOp::Fneg, Type::F16, Type::F16, 0x3c00), None);
+        assert_eq!(binary(BinaryOp::Fadd, Type::F16, 0x3c00, 0x3c00), None);
+        assert!(fcmp(FloatCC::Lt, Type::F16, 0xbc00, 0));
+        assert!(fcmp(FloatCC::Eq, Type::F16, 0x8000, 0));
+        assert!(fcmp(FloatCC::Uno, Type::F16, 0x7c01, 0));
+    }
 }

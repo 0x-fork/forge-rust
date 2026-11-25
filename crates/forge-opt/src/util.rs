@@ -86,6 +86,7 @@ pub fn const_of(f: &Function, v: Value) -> Option<(Type, u128)> {
 /// not fit the sign-extended 64-bit immediate.
 pub fn const_data(ty: Type, bits: u128) -> Option<InstData> {
     match ty {
+        Type::F16 => Some(InstData::Fconst { ty, bits: bits as u16 as u64 }),
         Type::F32 => Some(InstData::Fconst { ty, bits: bits as u32 as u64 }),
         Type::F64 => Some(InstData::Fconst { ty, bits: bits as u64 }),
         Type::I128 => {

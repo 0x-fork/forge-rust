@@ -17,6 +17,7 @@ pub enum Type {
     /// `i128`; the lane-wise vector instructions (`VBinary`, `Splat`, ...)
     /// give it a lane layout per instruction (`VecShape`).
     V128,
+    F16,
 }
 
 impl Type {
@@ -26,7 +27,7 @@ impl Type {
     pub fn bits(self) -> u32 {
         match self {
             Type::I8 => 8,
-            Type::I16 => 16,
+            Type::I16 | Type::F16 => 16,
             Type::I32 | Type::F32 => 32,
             Type::I64 | Type::F64 => 64,
             Type::I128 | Type::V128 => 128,
@@ -51,7 +52,7 @@ impl Type {
     }
     #[inline]
     pub fn is_float(self) -> bool {
-        matches!(self, Type::F32 | Type::F64)
+        matches!(self, Type::F16 | Type::F32 | Type::F64)
     }
     pub fn int(bits: u32) -> Option<Type> {
         Some(match bits {
@@ -65,6 +66,7 @@ impl Type {
     }
     pub fn float(bits: u32) -> Option<Type> {
         Some(match bits {
+            16 => Type::F16,
             32 => Type::F32,
             64 => Type::F64,
             _ => return None,
@@ -73,6 +75,7 @@ impl Type {
     /// The integer type with the same width (identity for integers).
     pub fn as_int(self) -> Type {
         match self {
+            Type::F16 => Type::I16,
             Type::F32 => Type::I32,
             Type::F64 => Type::I64,
             Type::V128 => Type::I128,
@@ -91,6 +94,7 @@ impl Type {
             Type::I32 => "i32",
             Type::I64 => "i64",
             Type::I128 => "i128",
+            Type::F16 => "f16",
             Type::F32 => "f32",
             Type::F64 => "f64",
             Type::V128 => "v128",
@@ -103,6 +107,7 @@ impl Type {
             "i32" => Type::I32,
             "i64" | "ptr" => Type::I64,
             "i128" => Type::I128,
+            "f16" => Type::F16,
             "f32" => Type::F32,
             "f64" => Type::F64,
             "v128" => Type::V128,
@@ -115,6 +120,7 @@ impl Type {
 /// order negative zero before positive zero. Preserve the selected payload.
 pub fn float_minmax_bits(ty: Type, a: u128, b: u128, maximum: bool) -> u128 {
     let (infinity, quiet) = match ty {
+        Type::F16 => (0x7c00, 0x200),
         Type::F32 => (f32::INFINITY.to_bits() as u128, 1 << 22),
         Type::F64 => (f64::INFINITY.to_bits() as u128, 1 << 51),
         _ => unreachable!("floating-point min/max requires f32 or f64"),
@@ -224,5 +230,20 @@ impl Signature {
             call_conv: CallConv::Default,
             variadic_from: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::*;
+    #[test]
+    fn half_type_and_minmax() {
+        assert_eq!(Type::float(16), Some(Type::F16));
+        assert_eq!(Type::from_name("f16"), Some(Type::F16));
+        assert_eq!(Type::F16.bytes(), 2);
+        assert_eq!(Type::F16.as_int(), Type::I16);
+        assert!(Type::F16.uses_fp_regs());
+        assert_eq!(float_minmax_bits(Type::F16, 0, 0x8000, false), 0x8000);
+        assert_eq!(float_minmax_bits(Type::F16, 0x7c01, 0x3c00, true), 0x3c00);
     }
 }

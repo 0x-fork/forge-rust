@@ -188,6 +188,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::V128,
         Type::I128 => unreachable!(),
+        Type::F16 => unreachable!("scalar f16 is not implemented on x86_64"),
     }
 }
 
@@ -201,6 +202,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::V128,
         Type::I128 => unreachable!(),
+        Type::F16 => unreachable!("scalar f16 is not implemented on x86_64"),
     }
 }
 

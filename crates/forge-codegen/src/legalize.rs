@@ -112,6 +112,7 @@ pub fn legalize_i128(f: &Function, decls: &ModuleDecls, s: &mut LegalizeScratch)
         return Ok(None);
     }
     let mut l = Legalizer { old: f, decls, new: Function::new(f.name.clone(), f.sig.clone()), map: std::mem::take(&mut s.map) };
+    l.new.aarch64_fp16 = f.aarch64_fp16;
     let r = l.run();
     s.map = std::mem::take(&mut l.map);
     r.map(|()| Some(l.new)).map_err(|e| CodegenError::Unsupported(format!("{}: {e}", f.name)))
@@ -1029,5 +1030,16 @@ block2:
         assert!(g.values.iter().all(|v| v.ty != Type::I128));
         assert_eq!(g.layout, f.layout);
         assert_eq!(g.emit_order, f.emit_order);
+    }
+}
+
+#[cfg(test)]
+mod half_feature_tests {
+    #[test]
+    fn legalization_preserves_half_capability() {
+        let m = forge_ir::parse::parse_module("func @id(i128) -> i128 export {\n aarch64_fp16 0\n block0(v0: i128):\n return v0\n}\n").unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let g = super::legalize_i128(f, &m.decls, &mut super::LegalizeScratch::default()).unwrap().unwrap();
+        assert_eq!(g.aarch64_fp16, Some(false));
     }
 }

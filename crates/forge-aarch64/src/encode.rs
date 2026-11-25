@@ -66,6 +66,7 @@ pub fn logical_imm(imm: u64, reg_bits: u32) -> Option<u16> {
 /// The 8-bit `fmov` immediate for `bits` (raw IEEE), if representable.
 pub fn fp_imm8(bits: u64, sz: FSize) -> Option<u8> {
     match sz {
+        FSize::H => None,
         FSize::D => {
             if bits & 0xffff_ffff_ffff != 0 {
                 return None;
@@ -340,6 +341,7 @@ pub fn ldst_base_load(op: LoadOp) -> u32 {
         LoadOp::U32 => 0xB940_0000,
         LoadOp::S32 => 0xB980_0000,
         LoadOp::X64 => 0xF940_0000,
+        LoadOp::F16 => 0x7D40_0000,
         LoadOp::F32 => 0xBD40_0000,
         LoadOp::F64 => 0xFD40_0000,
         LoadOp::Q128 => 0x3DC0_0000,
@@ -351,6 +353,7 @@ pub fn ldst_base_store(op: StoreOp) -> u32 {
         StoreOp::H16 => 0x7900_0000,
         StoreOp::W32 => 0xB900_0000,
         StoreOp::X64 => 0xF900_0000,
+        StoreOp::F16 => 0x7D00_0000,
         StoreOp::F32 => 0xBD00_0000,
         StoreOp::F64 => 0xFD00_0000,
         StoreOp::Q128 => 0x3D80_0000,
@@ -403,7 +406,9 @@ pub fn enc_fpu_rr(op: FpuOp1, sz: FSize, rd: u32, rn: u32) -> u32 {
         FpuOp1::Abs => 0b000001,
         FpuOp1::Neg => 0b000010,
         FpuOp1::Sqrt => 0b000011,
+        FpuOp1::CvtTo(to) => 0b000100 | to.ftype(),
         FpuOp1::Cvt => match sz {
+            FSize::H => 0b000100,
             FSize::S => 0b000101, // to double
             FSize::D => 0b000100, // to single
         },
@@ -501,6 +506,7 @@ pub fn enc_movi_zero(rd: u32) -> u32 {
 /// fmov s/d <- w/x
 pub fn enc_mov_to_fpu(sz: FSize, rd: u32, rn: u32) -> u32 {
     match sz {
+        FSize::H => 0x1EE7_0000 | (rn << 5) | rd,
         FSize::S => 0x1E27_0000 | (rn << 5) | rd,
         FSize::D => 0x9E67_0000 | (rn << 5) | rd,
     }
@@ -508,6 +514,7 @@ pub fn enc_mov_to_fpu(sz: FSize, rd: u32, rn: u32) -> u32 {
 /// fmov w/x <- s/d
 pub fn enc_mov_from_fpu(sz: FSize, rd: u32, rn: u32) -> u32 {
     match sz {
+        FSize::H => 0x1EE6_0000 | (rn << 5) | rd,
         FSize::S => 0x1E26_0000 | (rn << 5) | rd,
         FSize::D => 0x9E66_0000 | (rn << 5) | rd,
     }
@@ -920,4 +927,19 @@ pub fn vec_modimm(bits: u128) -> Option<(u8, u8, u8)> {
 pub fn enc_vec_modimm(rd: u32, op: u8, cmode: u8, imm8: u8) -> u32 {
     let (abc, defgh) = ((imm8 >> 5) as u32, (imm8 & 31) as u32);
     0x4F00_0400 | ((op as u32) << 29) | (abc << 16) | ((cmode as u32) << 12) | (defgh << 5) | rd
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::*;
+    #[test]
+    fn scalar_half_encodings() {
+        assert_eq!(enc_fpu_rrr(FpuOp2::Add, FSize::H, 0, 1, 2), 0x1ee22820);
+        assert_eq!(enc_fpu_rr(FpuOp1::CvtTo(FSize::H), FSize::D, 0, 1), 0x1e63c020);
+        assert_eq!(enc_fpu_rr(FpuOp1::CvtTo(FSize::D), FSize::H, 0, 1), 0x1ee2c020);
+        assert_eq!(enc_mov_to_fpu(FSize::H, 0, 1), 0x1ee70020);
+        assert_eq!(ldst_base_load(LoadOp::F16), 0x7d400000);
+        assert_eq!(ldst_base_store(StoreOp::F16), 0x7d000000);
+        assert_eq!(LoadOp::F16.log2(), 1);
+    }
 }

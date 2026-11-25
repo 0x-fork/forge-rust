@@ -255,6 +255,13 @@ pub(crate) fn codegen_float_binop<'tcx>(
         BinOp::Mul => fx.bcx.binary(BinaryOp::Fmul, a, b),
         BinOp::Div => fx.bcx.binary(BinaryOp::Fdiv, a, b),
         BinOp::Rem => {
+            if ty == Type::F16 {
+                let a = fx.bcx.unary(UnaryOp::FPromote, Type::F32, a);
+                let b = fx.bcx.unary(UnaryOp::FPromote, Type::F32, b);
+                let v = fx.lib_call("fmodf", &[Type::F32, Type::F32], &[Type::F32], &[a, b])[0];
+                let v = fx.bcx.unary(UnaryOp::FDemote, Type::F16, v);
+                return CValue::by_val(v, lhs.layout());
+            }
             let name = if ty == Type::F32 { "fmodf" } else { "fmod" };
             fx.lib_call(name, &[ty, ty], &[ty], &[a, b])[0]
         }
@@ -402,6 +409,14 @@ pub(crate) fn int_or_float_cast(
     to_signed: bool,
 ) -> Value {
     let from_ty = fx.bcx.ty(from);
+    if from_ty == Type::F16 && (to == Type::I128 || to == Type::V128) {
+        let from = fx.bcx.unary(UnaryOp::FPromote, Type::F32, from);
+        return int_or_float_cast(fx, from, from_signed, to, to_signed);
+    }
+    if to == Type::F16 && (from_ty == Type::I128 || from_ty == Type::V128) {
+        let wide = int_or_float_cast(fx, from, from_signed, Type::F64, false);
+        return fx.bcx.unary(UnaryOp::FDemote, Type::F16, wide);
+    }
     if from_ty == Type::V128 || to == Type::V128 {
         return quad_cast(fx, from, from_signed, to, to_signed);
     }

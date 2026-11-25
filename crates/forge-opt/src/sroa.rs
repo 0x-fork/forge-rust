@@ -686,7 +686,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
 
     // Zero values for reads of never-written bytes.
     let entry = dt.rpo[0];
-    let mut zero_of: [Option<Value>; 8] = [None; 8];
+    let mut zero_of: [Option<Value>; 9] = [None; 9];
     let mut entry_prefix: Vec<Inst> = Vec::new();
     let mut cur: Vec<Value> = Vec::with_capacity(nvars);
     for &ty in &var_ty {

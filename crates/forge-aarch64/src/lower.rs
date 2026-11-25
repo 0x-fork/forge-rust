@@ -141,6 +141,7 @@ pub struct Lower<'a> {
     pub lse: bool,
     /// Hardware CRC32 is part of the target baseline.
     pub crc: bool,
+    pub fp16: bool,
     /// x18 is an ordinary caller-saved register (not reserved by the platform).
     pub x18: bool,
     /// IR block being lowered (index).
@@ -199,7 +200,7 @@ fn float_cond(cc: FloatCC) -> Cond {
 /// Register class of a value of type `ty`.
 fn class_of(ty: Type) -> RegClass {
     match ty {
-        Type::F32 | Type::F64 => RegClass::Float,
+        Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
         Type::V128 => RegClass::Vector,
         _ => RegClass::Int,
     }
@@ -607,7 +608,79 @@ impl<'a> Lower<'a> {
 
     #[inline]
     fn emit(&mut self, i: MInst) {
+        if !self.fp16 {
+            match i {
+                MInst::FpuRR { op: FpuOp1::Neg | FpuOp1::Abs, sz: FSize::H, rd, rn } => {
+                    let op = if matches!(i, MInst::FpuRR { op: FpuOp1::Neg, .. }) { AluOp::Eor } else { AluOp::And };
+                    let t = self.new_int();
+                    let u = self.new_int();
+                    self.emit(MInst::MovFromFpu { sz: FSize::S, rd: t, rn });
+                    self.emit(MInst::AluRRImmLogic { op, sz: Size::W, rd: u, rn: t, bits: logical_imm(if op == AluOp::Eor { 0x8000 } else { 0x7fff }, 32).unwrap() });
+                    self.emit(MInst::MovToFpu { sz: FSize::S, rd, rn: u });
+                    return;
+                }
+                MInst::FpuRR { op, sz: FSize::H, rd, rn } if !matches!(op, FpuOp1::Cvt | FpuOp1::CvtTo(_)) => {
+                    let rn = self.promote_half(rn);
+                    let t = self.new_vreg(RegClass::Float);
+                    self.emit(MInst::FpuRR { op, sz: FSize::S, rd: t, rn });
+                    self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(FSize::H), sz: FSize::S, rd, rn: t });
+                    return;
+                }
+                MInst::FpuRRR { op, sz: FSize::H, rd, rn, rm } => {
+                    let rn = self.promote_half(rn);
+                    let rm = self.promote_half(rm);
+                    let t = self.new_vreg(RegClass::Float);
+                    self.emit(MInst::FpuRRR { op, sz: FSize::S, rd: t, rn, rm });
+                    self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(FSize::H), sz: FSize::S, rd, rn: t });
+                    return;
+                }
+                MInst::FpuCmp { sz: FSize::H, rn, rm } => {
+                    let rn = self.promote_half(rn);
+                    let rm = self.promote_half(rm);
+                    self.emit(MInst::FpuCmp { sz: FSize::S, rn, rm });
+                    return;
+                }
+                MInst::FpuCsel { sz: FSize::H, cond, rd, rn, rm } => {
+                    self.emit(MInst::FpuCsel { sz: FSize::S, cond, rd, rn, rm }); return;
+                }
+                MInst::MovToFpu { sz: FSize::H, rd, rn } => {
+                    self.emit(MInst::MovToFpu { sz: FSize::S, rd, rn }); return;
+                }
+                MInst::MovFromFpu { sz: FSize::H, rd, rn } => {
+                    let t = self.new_int();
+                    self.emit(MInst::MovFromFpu { sz: FSize::S, rd: t, rn });
+                    self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd, rn: t, bits: logical_imm(0xffff, 32).unwrap() }); return;
+                }
+                MInst::FpuToInt { signed, isz, fsz: FSize::H, rd, rn } => {
+                    let rn = self.promote_half(rn);
+                    self.emit(MInst::FpuToInt { signed, isz, fsz: FSize::S, rd, rn }); return;
+                }
+                MInst::IntToFpu { signed, isz, fsz: FSize::H, rd, rn } => {
+                    // f64 exactly represents every integer near a half rounding boundary.
+                    let t = self.new_vreg(RegClass::Float);
+                    self.emit(MInst::IntToFpu { signed, isz, fsz: FSize::D, rd: t, rn });
+                    self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(FSize::H), sz: FSize::D, rd, rn: t }); return;
+                }
+                MInst::FCopysign { sz: FSize::H, rd, rn, rm } => {
+                    let a = self.new_int(); let b = self.new_int();
+                    let am = self.new_int(); let bm = self.new_int(); let joined = self.new_int();
+                    self.emit(MInst::MovFromFpu { sz: FSize::S, rd: a, rn });
+                    self.emit(MInst::MovFromFpu { sz: FSize::S, rd: b, rn: rm });
+                    self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd: am, rn: a, bits: logical_imm(0x7fff, 32).unwrap() });
+                    self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd: bm, rn: b, bits: logical_imm(0x8000, 32).unwrap() });
+                    self.emit(MInst::AluRRR { op: AluOp::Orr, sz: Size::W, rd: joined, rn: am, rm: bm });
+                    self.emit(MInst::MovToFpu { sz: FSize::S, rd, rn: joined }); return;
+                }
+                _ => {}
+            }
+        }
         self.c.cur.push(i);
+    }
+
+    fn promote_half(&mut self, rn: Reg) -> Reg {
+        let rd = self.new_vreg(RegClass::Float);
+        self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(FSize::S), sz: FSize::H, rd, rn });
+        rd
     }
 
     fn new_vreg(&mut self, class: RegClass) -> Reg {
@@ -665,7 +738,7 @@ impl<'a> Lower<'a> {
                 self.iconst(v).is_some_and(|c| const_cost(c, size_of(self.ty(v))) <= 1)
             }
             Some(InstData::Fconst { ty, bits }) => {
-                let sz = if *ty == Type::F32 { FSize::S } else { FSize::D };
+                let sz = ops::fsize(*ty);
                 *bits == 0 || fp_imm8(*bits, sz).is_some()
             }
             _ => false,
@@ -684,7 +757,7 @@ impl<'a> Lower<'a> {
             if ty.is_float() {
                 let Some(InstData::Fconst { bits, .. }) = self.f.value_inst_data(v).copied() else { unreachable!() };
                 let r = self.new_vreg(RegClass::Float);
-                let sz = if ty == Type::F32 { FSize::S } else { FSize::D };
+                let sz = if ty == Type::F16 { FSize::H } else if ty == Type::F32 { FSize::S } else { FSize::D };
                 self.emit(MInst::FpuLoadConst { sz, rd: r, bits });
                 return r;
             }
@@ -1703,7 +1776,7 @@ impl<'a> Lower<'a> {
     }
 
     fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Cond {
-        let sz = if self.ty(a) == Type::F32 { FSize::S } else { FSize::D };
+        let sz = ops::fsize(self.ty(a));
         let rn = self.reg(a);
         let rm = self.reg(b);
         self.emit(MInst::FpuCmp { sz, rn, rm });
@@ -2398,6 +2471,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::I16 => LoadOp::U16,
         Type::I32 => LoadOp::U32,
         Type::I64 => LoadOp::X64,
+        Type::F16 => LoadOp::F16,
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::Q128,
@@ -2411,6 +2485,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::I16 => StoreOp::H16,
         Type::I32 => StoreOp::W32,
         Type::I64 => StoreOp::X64,
+        Type::F16 => StoreOp::F16,
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::Q128,

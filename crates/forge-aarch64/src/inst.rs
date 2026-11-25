@@ -40,6 +40,7 @@ impl Size {
 /// Scalar float size.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FSize {
+    H,
     S,
     D,
 }
@@ -48,6 +49,7 @@ impl FSize {
     #[inline]
     pub fn ftype(self) -> u32 {
         match self {
+            FSize::H => 3,
             FSize::S => 0,
             FSize::D => 1,
         }
@@ -283,6 +285,7 @@ pub enum LoadOp {
     /// ldrsw
     S32,
     X64,
+    F16,
     F32,
     F64,
     /// ldr q (128-bit vector)
@@ -294,7 +297,7 @@ impl LoadOp {
     pub fn log2(self) -> u32 {
         match self {
             LoadOp::U8 | LoadOp::S8W | LoadOp::S8X => 0,
-            LoadOp::U16 | LoadOp::S16W | LoadOp::S16X => 1,
+            LoadOp::F16 | LoadOp::U16 | LoadOp::S16W | LoadOp::S16X => 1,
             LoadOp::U32 | LoadOp::S32 | LoadOp::F32 => 2,
             LoadOp::X64 | LoadOp::F64 => 3,
             LoadOp::Q128 => 4,
@@ -308,6 +311,7 @@ pub enum StoreOp {
     H16,
     W32,
     X64,
+    F16,
     F32,
     F64,
     /// str q (128-bit vector)
@@ -318,7 +322,7 @@ impl StoreOp {
     pub fn log2(self) -> u32 {
         match self {
             StoreOp::B8 => 0,
-            StoreOp::H16 => 1,
+            StoreOp::H16 | StoreOp::F16 => 1,
             StoreOp::W32 | StoreOp::F32 => 2,
             StoreOp::X64 | StoreOp::F64 => 3,
             StoreOp::Q128 => 4,
@@ -362,6 +366,7 @@ pub enum FpuOp1 {
     RintA,
     /// fcvt to the other size (the `sz` is the source size)
     Cvt,
+    CvtTo(FSize),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

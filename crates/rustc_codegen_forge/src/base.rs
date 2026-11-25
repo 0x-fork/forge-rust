@@ -292,6 +292,8 @@ pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
             Integer::I128 => Type::I128,
         },
         Primitive::Float(f) => match f {
+            Float::F16 if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => Type::F16,
+            Float::F16 => tcx.dcx().fatal("Forge scalar f16 is currently supported only on AArch64; x86_64 f16 lowering is not implemented"),
             Float::F32 => Type::F32,
             Float::F64 => Type::F64,
             Float::F128 if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" => Type::V128,
@@ -441,6 +443,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     pub fn iconst_bits(&mut self, ty: Type, bits: u128) -> Value {
         match ty {
             Type::V128 => self.bcx.vconst(bits),
+            Type::F16 => self.bcx.fconst_bits(Type::F16, bits as u16 as u64),
             Type::F32 => self.bcx.fconst_bits(Type::F32, bits as u32 as u64),
             Type::F64 => self.bcx.fconst_bits(Type::F64, bits as u64),
             Type::I128 => {
@@ -631,6 +634,15 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     let sig = mcx.module.decls.func(func_id).sig.clone();
 
     let mut func = forge_ir::Function::new(symbol_name.clone(), sig);
+    if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+        let baseline = tcx.asm_target_features(instance.def_id()).iter().any(|f| f.as_str() == "fp16");
+        let explicit = tcx.sess.opts.cg.target_feature.split(',').rev().find_map(|f| match f {
+            "+fp16" => Some(true),
+            "-fp16" => Some(false),
+            _ => None,
+        });
+        func.aarch64_fp16 = Some(explicit.unwrap_or(baseline));
+    }
     if mcx.module.decls.debug.is_some() {
         record_debug_fn(mcx, instance, func_id, &symbol_name, mir.span);
     }

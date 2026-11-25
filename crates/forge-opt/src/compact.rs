@@ -20,6 +20,7 @@ pub fn compact(f: &mut Function) {
     g.heap_promoted = f.heap_promoted;
     g.opt_cap = f.opt_cap;
     g.pre_opt = f.pre_opt;
+    g.aarch64_fp16 = f.aarch64_fp16;
     let nb = f.blocks.len();
     // The new function's tables are filled to known sizes: allocate once.
     let ninsts: usize = f.layout.iter().map(|&b| f.block_insts(b).len()).sum();
@@ -188,5 +189,16 @@ fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
         | InstData::Switch { .. }
         | InstData::Invoke { .. }
         | InstData::Return { .. } => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod half_feature_tests {
+    #[test]
+    fn compaction_preserves_half_capability() {
+        let mut f = forge_ir::Function::new("half", forge_ir::Signature::default());
+        f.aarch64_fp16 = Some(false);
+        super::compact(&mut f);
+        assert_eq!(f.aarch64_fp16, Some(false));
     }
 }

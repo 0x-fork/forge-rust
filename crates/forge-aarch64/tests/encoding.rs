@@ -613,7 +613,7 @@ fn masked_shift_selects_a_bitfield_extract() {
         )).unwrap();
         let f = m.body(m.decls.func_by_name("length").unwrap()).unwrap();
         let mut c = LowerCtx::default();
-        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, x18: false, cur_block: 0 }.run().unwrap();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
         assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::Bfm { signed: false, sz: Size::X, immr: 4, imms: 7, .. })), extract);
     }
 }

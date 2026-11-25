@@ -19,7 +19,7 @@ impl<'a> Lower<'a> {
                 let r = f.first_result(inst);
                 {
                     let rd = self.vreg(r);
-                    let sz = if ty == Type::F32 { FSize::S } else { FSize::D };
+                    let sz = if ty == Type::F16 { FSize::H } else if ty == Type::F32 { FSize::S } else { FSize::D };
                     self.emit(MInst::FpuLoadConst { sz, rd, bits });
                 }
             }
@@ -734,11 +734,11 @@ impl<'a> Lower<'a> {
             }
             UnaryOp::FPromote => {
                 let rn = self.reg(arg);
-                self.emit(MInst::FpuRR { op: FpuOp1::Cvt, sz: FSize::S, rd, rn });
+                self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(fsize(ty)), sz: fsize(aty), rd, rn });
             }
             UnaryOp::FDemote => {
                 let rn = self.reg(arg);
-                self.emit(MInst::FpuRR { op: FpuOp1::Cvt, sz: FSize::D, rd, rn });
+                self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(fsize(ty)), sz: fsize(aty), rd, rn });
             }
             UnaryOp::Bitcast => {
                 // The bits of a value read from memory (`f64::to_bits` of a
@@ -746,7 +746,7 @@ impl<'a> Lower<'a> {
                 // kind of register, instead of a load and a move between
                 // the two.
                 if ty.is_int() != aty.is_int()
-                    && matches!(ty, Type::I32 | Type::I64 | Type::F32 | Type::F64)
+                    && matches!(ty, Type::I32 | Type::I64 | Type::F16 | Type::F32 | Type::F64)
                     && let Some(d) = self.fusable(arg, inst)
                     && let InstData::Load { ty: lty, addr, offset, .. } = *f.inst(d)
                     && lty == aty
@@ -1578,6 +1578,17 @@ impl<'a> Lower<'a> {
     /// crypto extensions each, emitted by the Rust frontend for the
     /// `llvm.aarch64.*` intrinsics behind `core::arch`.
     fn lower_a64_intrinsic(&mut self, inst: Inst, name: &str, args: &[Value]) -> R<()> {
+        if name == "fma16" {
+            let rd = self.vreg(self.f.first_result(inst));
+            let mut regs = [rd, self.reg(args[0]), self.reg(args[1]), self.reg(args[2])];
+            if !self.fp16 {
+                regs[0] = self.new_vreg(RegClass::Float);
+                for r in &mut regs[1..] { *r = self.promote_half(*r); }
+            }
+            self.emit(MInst::Raw { enc: if self.fp16 { 0x1fc00000 } else { 0x1f000000 }, regs, shifts: [0,5,16,10], n: 4, ndef: 1, tied: 0 });
+            if !self.fp16 { self.emit(MInst::FpuRR { op: FpuOp1::CvtTo(FSize::H), sz: FSize::S, rd, rn: regs[0] }); }
+            return Ok(());
+        }
         if let Some(spec) = name.strip_prefix("raw_") {
             return self.lower_a64_raw(inst, spec, args);
         }
@@ -1714,7 +1725,7 @@ impl<'a> Lower<'a> {
                 self.reg(a)
             };
             // A float passed in an integer register (Windows variadic calls).
-            let (r, ty) = if !is_fpr(p) && matches!(ty, Type::F32 | Type::F64) {
+            let (r, ty) = if !is_fpr(p) && matches!(ty, Type::F16 | Type::F32 | Type::F64) {
                 let t = self.new_int();
                 self.emit(MInst::MovFromFpu { sz: fsize(ty), rd: t, rn: r });
                 (t, Type::I64)
@@ -1899,7 +1910,7 @@ impl<'a> Lower<'a> {
 }
 
 pub(super) fn fsize(ty: Type) -> FSize {
-    if ty == Type::F32 { FSize::S } else { FSize::D }
+    if ty == Type::F16 { FSize::H } else if ty == Type::F32 { FSize::S } else { FSize::D }
 }
 
 use forge_codegen::LibCall;
