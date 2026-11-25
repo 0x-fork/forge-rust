@@ -219,6 +219,7 @@ struct ModInfo {
 struct Done {
     body: Function,
     cost: usize,
+    predicate_path: Option<usize>,
     /// The body calls `__rust_alloc` itself.
     allocs: bool,
     /// The body calls `__rust_dealloc` itself.
@@ -230,6 +231,46 @@ struct Done {
     /// Callees of direct calls the early pipeline made out of indirect
     /// ones, here or in a body inlined here (see [`inline_late_calls`]).
     late: SmallVec<[FuncId; 2]>,
+}
+
+impl Done {
+    fn fits(&self, limit: usize) -> bool {
+        self.cost <= limit || (self.cost <= limit.saturating_mul(4) && self.predicate_path.is_some_and(|c| c <= limit))
+    }
+}
+
+/// A wide, read-only predicate executes one match arm, not their sum.
+/// Keep the ordinary size cost for growth limits; this is only a decision
+/// cost for acyclic leaf predicates with a bounded total footprint.
+fn predicate_path_cost(f: &Function) -> Option<usize> {
+    if f.sig.params.len() != 2
+        || !matches!(f.sig.returns.as_slice(), [r] if r.ty == Type::I8)
+        || f.layout.len() > 512
+        || !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Switch { table, .. } if f.switches[table.index()].cases.len() >= 4)) {
+        return None;
+    }
+    for (_, i) in f.layout_insts() {
+        match f.inst(i) {
+            InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE) => {},
+            InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Return { .. } | InstData::Trap { .. } => {},
+            d if d.is_pure() => {},
+            _ => return None,
+        }
+    }
+    fn visit(f: &Function, b: Block, state: &mut [u8], memo: &mut [usize]) -> Option<usize> {
+        match state[b.index()] { 1 => return None, 2 => return Some(memo[b.index()]), _ => {} }
+        state[b.index()] = 1;
+        let own: usize = f.block_insts(b).iter().map(|&i| {
+            if matches!(f.inst(i), InstData::Switch { .. }) { 6 } else { inst_cost(f, i) }
+        }).sum();
+        let mut longest = 0;
+        for next in f.successors(b) { longest = longest.max(visit(f, next, state, memo)?); }
+        let cost = own + longest;
+        state[b.index()] = 2;
+        memo[b.index()] = cost;
+        Some(cost)
+    }
+    visit(f, f.entry_block()?, &mut vec![0; f.blocks.len()], &mut vec![0; f.blocks.len()])
 }
 
 /// Inline only the entry block and the cheap side of its branch; the other
@@ -714,7 +755,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let allocs = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_alloc")));
         let frees = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc")));
         let cold_tail = if level >= OptLevel::O2 && partial.is_none() && decls.whole_program { cold_tail_plan(&body, cost, decls) } else { None };
-        let _ = done[fid.index()].set(Done { body, cost, allocs, frees, partial, cold_tail, late });
+        let predicate_path = predicate_path_cost(&body);
+        let _ = done[fid.index()].set(Done { body, cost, predicate_path, allocs, frees, partial, cold_tail, late });
     };
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
@@ -1096,7 +1138,9 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         let call = 2 + b.block_params(b.entry_block().unwrap()).len() / 2;
         if d.inline == InlineHint::Always || (cost > call + TINY_SLACK && cost <= hint * LATE_THRESHOLD) {
             bodies.insert(g, (b.clone(), false));
-        } else if cost > call + TINY_SLACK && cost <= hint * LATE_LOOP_THRESHOLD {
+        } else if cost > call + TINY_SLACK
+            && (cost <= hint * LATE_LOOP_THRESHOLD
+                || (cost <= 8 * LATE_LOOP_THRESHOLD && predicate_path_cost(b).is_some_and(|path| path <= hint * LATE_LOOP_THRESHOLD))) {
             bodies.insert(g, (b.clone(), true));
         }
     }
@@ -1481,7 +1525,7 @@ fn should_inline(
     if dropped {
         threshold = threshold.max(DROPPED_RESULT_THRESHOLD);
     }
-    if cd.cost <= threshold && !pruned_only {
+    if cd.fits(threshold) && !pruned_only {
         return Some((cd.cost, false));
     }
     // What the constant arguments leave of the body.
@@ -1862,7 +1906,7 @@ fn inline_into(
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     let limit = O2_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
-                    choice = choice.filter(|&(cost, _)| cost <= limit || single || d.inline == InlineHint::Always);
+                    choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))) || single || d.inline == InlineHint::Always);
                 }
                 // A large caller, outside its loops (see `BIG_CALLER`).
                 if level >= OptLevel::O3 && lvl_depth == 0 && size > BIG_CALLER && choice.is_some_and(|(cost, _)| cost > BIG_CALLER_THRESHOLD) {
@@ -1873,8 +1917,8 @@ fn inline_into(
                     if ci.settled && !(ci.single && size <= BIG_SINGLE_CALLER) && !single && d.inline != InlineHint::Always && !(ends_meet(dn, ci) && choice.is_some_and(|(cost, _)| cost <= BIG_CALLER_MEET)) {
                         let limit = BIG_CALLER_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
                         choice = match choice {
-                            Some((cost, false)) if cost > limit => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
-                            c => c.filter(|&(cost, _)| cost <= limit),
+                            Some((_, false)) if !dn.fits(limit) => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
+                            c => c.filter(|&(cost, partial)| cost <= limit || (!partial && dn.fits(limit))),
                         };
                     }
                 }
@@ -1905,7 +1949,8 @@ fn inline_into(
                 }
                 // A callee with many call sites (see `MANY_SITES`).
                 if lvl_depth == 0 && info.call_sites[callee.index()] >= MANY_SITES && decls.func(callee).inline != InlineHint::Always {
-                    choice = choice.filter(|&(cost, _)| cost <= MANY_SITES_THRESHOLD + 4 * nconst);
+                    let limit = MANY_SITES_THRESHOLD + 4 * nconst;
+                    choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))));
                 }
                 let mut dropped = false;
                 let inner = nested.contains(&b);

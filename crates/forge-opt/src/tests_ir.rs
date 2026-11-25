@@ -11491,3 +11491,56 @@ fn inlining_does_not_charge_for_zero_extensions_of_word_loads() {
     let m = opt(&src, OptLevel::O2, &[]);
     assert_not(&whole(&m, "caller"), "call @words");
 }
+
+#[test]
+fn wide_readonly_predicate_inlines_without_charging_for_every_arm() {
+    use std::fmt::Write;
+    for (cases, volatile, inline) in [(24, "", true), (24, "volatile ", false), (96, "", false)] {
+    let mut src = String::from("func @matches(i64, i64) -> i8 export {\n  ro_args 0 16 1 16\nblock0(a: i64, b: i64):\n  tag = load.i8 a\n  switch tag, block99 [");
+    for i in 0..cases { if i != 0 { src.push_str(", "); } write!(src, "{}: block{}", 97 + i, i + 1).unwrap(); }
+    src.push_str("]\n");
+    for i in 0..cases {
+        writeln!(src, "block{}:\n  a{i} = load.i64 {volatile}a+8\n  b{i} = load.i64 b+8\n  k{i} = iconst.i64 {}\n  x{i} = band a{i}, k{i}\n  y{i} = band b{i}, k{i}\n  e{i} = icmp eq x{i}, y{i}\n  return e{i}", i+1, i+1).unwrap();
+    }
+    src.push_str("block99:\n  trap 1\n}\nfunc @probe(i64, i64) -> i8 export {\nblock0(a: i64, b: i64):\n  r = call @matches(a, b)\n  return r\n}\ndata @left local rodata align 8 = \"a123456789abcdef\"\ndata @right local rodata align 8 = \"b123456788abcdef\"\nfunc @run() -> i8 export {\nblock0:\n  a = symbol_addr @left\n  b = symbol_addr @right\n  r = call @probe(a, b)\n  return r\n}\n");
+    let m = opt(&src, OptLevel::O2, &[("run", vec![])]);
+    if inline { assert_not(&whole(&m, "probe"), "call @matches"); }
+    else { assert_has(&whole(&m, "probe"), "call @matches"); }
+    }
+}
+
+#[test]
+fn late_readonly_match_predicate_inlines_in_probe_loops() {
+    use std::fmt::Write;
+    for (cases, volatile, inlined, extra) in [(24, "", true, 0), (24, "", false, 64), (24, "", false, 100), (24, "volatile ", false, 0), (96, "", false, 0)] {
+        let mut predicate = String::from("func @eq(i64, i64) -> i8 local {\nblock0(env: i64, index: i64):\n  key = load.i64 env\n  mask = iconst.i64 31\n  tag = band index, mask\n  switch tag, block999 [");
+        for i in 0..cases {
+            if i != 0 { predicate.push_str(", "); }
+            write!(predicate, "{i}: block{}", i + 1).unwrap();
+        }
+        predicate.push_str("]\n");
+        for i in 0..cases {
+            writeln!(predicate, "block{}:\n  a{i} = load.i64 {volatile}key\n  b{i} = load.i64 key+8\n  k{i} = iconst.i64 {}\n  x{i} = bxor a{i}, k{i}\n  y{i} = iadd b{i}, index\n  e{i} = icmp eq x{i}, y{i}\n  return e{i}", i + 1, i + 1).unwrap();
+        }
+        predicate.push_str("block999:\n  no = iconst.i8 0\n  return no\n}\n");
+        let mut prefix = String::from("  mix0 = bxor env, index\n");
+        for i in 1..=extra { writeln!(prefix, "  mix{i} = imul mix{}, index", i - 1).unwrap(); }
+        if extra != 0 {
+            predicate = predicate.replace("  mask = iconst.i64 31", &(prefix + "  mask = iconst.i64 31"));
+            for i in 0..cases {
+                predicate = predicate.replace(&format!("  x{i} = bxor a{i}, k{i}"), &format!("  mixa{i} = bxor a{i}, mix{extra}\n  x{i} = bxor mixa{i}, k{i}"));
+            }
+        }
+        let src = late_call_with_eq_of(16);
+        let start = src.find("func @eq(").unwrap();
+        let end = src.find("func @inner(").unwrap();
+        let src = format!("{}{}{}", &src[..start], predicate, &src[end..]);
+        let runs = [("outer", vec![Val::u64(0)]), ("outer", vec![Val::u64(7)]), ("outer", vec![Val::u64(40)]), ("once", vec![Val::u64(5)])];
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let m = opt(&src, level, &runs);
+            if inlined { assert_not(&text(&m, "outer"), "call @eq"); }
+            else { assert_has(&text(&m, "outer"), "call @eq"); }
+            assert_has(&text(&m, "once"), "call @eq");
+        }
+    }
+}
