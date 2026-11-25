@@ -932,3 +932,18 @@ fn identical_jump_table_targets_collapse_after_tail_merging() {
         .filter(|w| w & 0xffff_fc1f == 0xd61f_0000).count();
     assert_eq!(indirect, 0, "{code:02x?}");
 }
+
+#[test]
+fn boolean_comparisons_use_conditional_compare() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for op in ["band", "bor"] {
+        let m = parse_module(&format!("func @compare(i64, i64, i64, i64) -> i8 export {{\nblock0(a: i64, b: i64, c: i64, d: i64):\n  x = icmp slt a, b\n  y = icmp uge c, d\n  z = {op} x, y\n  return z\n}}\n")).unwrap();
+        let f = m.body(m.decls.func_by_name("compare").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let ccmp = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .filter(|w| w & 0x7fe0_0c10 == 0x7a40_0000).count();
+        assert_eq!(ccmp, 1, "{op}: {code:02x?}");
+    }
+}

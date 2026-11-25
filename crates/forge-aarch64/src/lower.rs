@@ -1478,6 +1478,10 @@ impl<'a> Lower<'a> {
             return k;
         }
         if let Some(d) = self.fusable(cond, user) {
+            if let Some(c) = self.boolean_compare_flags(d) {
+                self.fuse(d);
+                return CondBrKind::Cond(c);
+            }
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {
                     self.fuse(d);
@@ -1833,10 +1837,53 @@ impl<'a> Lower<'a> {
         float_cond(cc)
     }
 
+    /// Combine two single-use scalar comparisons without materializing
+    /// their booleans. Both comparisons already execute unconditionally.
+    fn boolean_compare_flags(&mut self, inst: Inst) -> Option<Cond> {
+        let (a, b, or, invert, constant) = match *self.f.inst(inst) {
+            InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [a, b] } => (a, b, op == BinaryOp::Bor, false, None),
+            InstData::Select { cond, args: [a, b] } => match (self.iconst(a), self.iconst(b)) {
+                (_, Some(0)) => (cond, a, false, false, Some(b)),
+                (Some(0), _) => (cond, b, false, true, Some(a)),
+                (_, Some(1)) => (cond, a, true, true, Some(b)),
+                (Some(1), _) => (cond, b, true, false, Some(a)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let ia = self.fusable(a, inst)?;
+        let ib = self.fusable(b, inst)?;
+        let InstData::Icmp { cc: ca, args: aa } = *self.f.inst(ia) else { return None };
+        let InstData::Icmp { cc: cb, args: ab } = *self.f.inst(ib) else { return None };
+        if self.ty(aa[0]).bits() > 64 || self.ty(ab[0]).bits() > 64 {
+            return None;
+        }
+        self.fuse(ia);
+        self.fuse(ib);
+        // Materialize all operands before setting NZCV. In particular,
+        // a rematerialized operand must not overwrite the first compare.
+        if let Some(v) = constant { self.consume(v); }
+        let narrow = self.ty(ab[0]).bits() < 32;
+        let rn = if narrow { self.ext32(ab[0], cb.is_signed()) } else { self.reg(ab[0]) };
+        let rm = if narrow { self.ext32(ab[1], cb.is_signed()) } else { self.reg(ab[1]) };
+        let first = self.emit_icmp(ca, aa[0], aa[1], Some(ia));
+        let first = if invert { first.invert() } else { first };
+        let second = int_cond(cb);
+        const TRUE: [u8; 14] = [4, 0, 2, 0, 8, 0, 1, 0, 2, 0, 0, 8, 0, 4];
+        let cond = if or { first.invert() } else { first };
+        let nzcv = TRUE[if or { second as usize } else { second.invert() as usize }];
+        self.emit(MInst::CCmp { sz: size_of(self.ty(ab[0])), rn, rm, nzcv, cond });
+        Some(second)
+    }
+
     /// Sets flags for a select/branch condition value; returns the condition
     /// that is true when `cond` is nonzero.
     fn cond_flags(&mut self, cond: Value, user: Inst) -> Cond {
         if let Some(d) = self.fusable(cond, user) {
+            if let Some(c) = self.boolean_compare_flags(d) {
+                self.fuse(d);
+                return c;
+            }
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {
                     self.fuse(d);

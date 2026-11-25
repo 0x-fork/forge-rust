@@ -1166,6 +1166,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_logic(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
+        if let Some(c) = self.boolean_compare_flags(inst) {
+            self.cset(rd, c);
+            return;
+        }
         let sz = size_of(ty);
         if self.crc && op == BinaryOp::Bxor && ty == Type::I32 && self.lower_crc_byte(rd, a, b) {
             return;
@@ -1505,6 +1509,10 @@ impl<'a> Lower<'a> {
             return unsupported("select on v128");
         }
         let rd = self.vreg(f.first_result(inst));
+        if let Some(c) = self.boolean_compare_flags(inst) {
+            self.cset(rd, c);
+            return Ok(());
+        }
         if ty.is_float() {
             let rn = self.reg(a);
             let rm = self.reg(b);

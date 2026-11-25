@@ -2035,3 +2035,37 @@ fn merged_jump_tables_preserve_defaults_and_distinct_arguments() {
         assert_eq!(common::run_opt("merged_jump_tables", &ir, &c, opt), "ok\n", "{opt:?}");
     }
 }
+
+#[test]
+fn boolean_compare_flags_preserve_signed_unsigned_and_narrow_results() {
+    require_cc!();
+    let conditions = [("eq", "==", false), ("ne", "!=", false), ("slt", "<", true), ("sle", "<=", true), ("sgt", ">", true), ("sge", ">=", true), ("ult", "<", false), ("ule", "<=", false), ("ugt", ">", false), ("uge", ">=", false)];
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for bits in [8, 32, 64] {
+        for (n, &(cc, cmp, signed)) in conditions.iter().enumerate() {
+            let (cc2, cmp2, signed2) = conditions[(n + 3) % conditions.len()];
+            for form in 0..6 {
+                let name = format!("compare_{bits}_{n}_{form}");
+                let op = match form {
+                    0 => "band x, y", 1 => "bor x, y", 2 => "select x, y, zero",
+                    3 => "select x, zero, y", 4 => "select x, y, one", _ => "select x, one, y",
+                };
+                ir.push_str(&format!("func @{name}(i{bits}, i{bits}, i{bits}, i{bits}) -> i8 export {{\nblock0(a: i{bits}, b: i{bits}, c: i{bits}, d: i{bits}):\n  x = icmp {cc} a, b\n  y = icmp {cc2} c, d\n  zero = iconst.i8 0\n  one = iconst.i8 1\n  z = {op}\n  return z\n}}\n"));
+                let ty = format!("uint{bits}_t");
+                c.push_str(&format!("uint8_t {name}({ty}, {ty}, {ty}, {ty});\n"));
+                let t1 = format!("{}int{bits}_t", if signed { "" } else { "u" });
+                let t2 = format!("{}int{bits}_t", if signed2 { "" } else { "u" });
+                let expected = match form { 0 => "x && y", 1 => "x || y", 2 => "x ? y : 0", 3 => "x ? 0 : y", 4 => "x ? y : 1", _ => "x ? 1 : y" };
+                checks.push_str(&format!("{{ int x = ({t1})a {cmp} ({t1})b; int y = ({t2})c {cmp2} ({t2})d; if ({name}(a,b,c,d) != ({expected})) return 1; }}\n"));
+            }
+        }
+    }
+    c.push_str("int main(void) { uint64_t values[] = {0, 1, 127, 128, 255, 256, 0x7fffffff, 0x80000000, 0xffffffff, 0x7fffffffffffffff, 0x8000000000000000, UINT64_MAX};\nfor(int i=0;i<12;i++) for(int j=0;j<12;j++) for(int k=0;k<12;k++) { uint64_t a=values[i], b=values[j], c=values[k], d=values[(i+j+k)%12];\n");
+    c.push_str(&checks);
+    c.push_str("} puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("boolean_compares", &ir, &c, opt), "ok\n", "{opt:?}");
+    }
+}

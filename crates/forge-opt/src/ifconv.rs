@@ -156,10 +156,27 @@ fn side_block(f: &Function, b: Block, npreds: &[u32], h: Block, an: &mut Option<
     if dest.block == b || dest.block == h {
         return None;
     }
-    if !body.iter().all(|&i| f.inst(i).is_pure() || covered_load(f, i, dest.block) || loaded_before_cached(f, i, h, an)) {
+    if !body.iter().all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i) || covered_load(f, i, dest.block) || loaded_before_cached(f, i, h, an)) {
         return None;
     }
     Some(dest)
+}
+
+/// Reference argument guarantees hold throughout this function, including
+/// paths on which the original conditional load was not executed.
+fn dereferenceable_load(f: &Function, i: Inst) -> bool {
+    use crate::alias::{Base, decompose};
+    let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
+    if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
+        return false;
+    }
+    let (Base::Val(base), off) = decompose(f, addr, offset as i64) else { return false };
+    let Some(entry) = f.entry_block() else { return false };
+    let params = f.block_params(entry);
+    off >= 0 && f.deref_args.iter().chain(&f.ro_args).any(|&(arg, size)| {
+        params.get(arg as usize).is_some_and(|&p| f.resolve(p) == base)
+            && off <= i64::from(size) - ty.bytes() as i64
+    })
 }
 
 /// A load that may run early: the join block loads a range covering it
@@ -483,7 +500,7 @@ fn side_return(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<Value
         return None;
     }
     let (&last, body) = insts.split_last()?;
-    if !body.iter().all(|&i| f.inst(i).is_pure()) {
+    if !body.iter().all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i)) {
         return None;
     }
     match *f.inst(last) {
@@ -511,6 +528,34 @@ fn subst(f: &Function, s: Block, branch_args: ValueList, join_args: ValueList) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_fields_can_be_compared_without_short_circuit_branches() {
+        for (bytes, flags, expected) in [(16, "notrap", true), (8, "notrap", false), (16, "notrap volatile", false)] {
+            let src = format!(r#"
+func @f(i64, i64) -> i8 export {{
+  deref_args 0 {bytes} 1 {bytes}
+block0(v0: i64, v1: i64):
+  v2 = load.i64 notrap v0
+  v3 = load.i64 notrap v1
+  v4 = icmp eq v2, v3
+  brif v4, block1, block2
+block1:
+  v5 = load.i64 {flags} v0+8
+  v6 = load.i64 {flags} v1+8
+  v7 = icmp eq v5, v6
+  return v7
+block2:
+  v8 = iconst.i8 0
+  return v8
+}}
+"#);
+            let mut module = forge_ir::parse::parse_module(&src).unwrap();
+            let f = module.bodies[0].as_mut().unwrap();
+            assert_eq!(ifconv(f), expected, "{src}");
+            forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+        }
+    }
 
     /// The side block's load runs unconditionally once it is a select arm:
     /// it can no longer promise a `bool`.
