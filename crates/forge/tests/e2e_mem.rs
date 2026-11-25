@@ -1998,3 +1998,13 @@ fn large_positive_and_negative_field_displacements() {
         assert_eq!(common::run_opt("large_fields", &ir, &c, opt), "ok\n");
     }
 }
+
+#[test]
+fn exhaustive_jump_table_dispatches_every_valid_tag() {
+    require_cc!();
+    let ir = "unreachable_traps\nfunc @dispatch(i64, i64) -> i64 export {\nblock0(tag: i64, p: i64):\n  switch tag, block5 [7: block1, 8: block2, 10: block3, 11: block4]\nblock1:\n  a = load.i64 p\n  return a\nblock2:\n  b = load.i64 p+8\n  return b\nblock3:\n  c = load.i64 p+16\n  return c\nblock4:\n  d = load.i64 p+24\n  return d\nblock5:\n  trap 1\n}\n";
+    let c = "#include <stdint.h>\n#include <stdio.h>\nuint64_t dispatch(uint64_t, const uint64_t *);\nint main(void) { uint64_t v[] = {17,3,91,42}; uint64_t tags[] = {7,8,10,11}; for (int i=0;i<4;i++) if(dispatch(tags[i],v)!=v[i]) return 1; puts(\"ok\"); }\n";
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("exhaustive_dispatch", ir, c, opt), "ok\n");
+    }
+}

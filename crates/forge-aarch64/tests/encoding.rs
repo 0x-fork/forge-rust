@@ -903,3 +903,19 @@ fn expensive_integer_constants_use_one_literal_load() {
     let offset = (((word >> 5) & 0x7ffff) * 4) as usize;
     assert_eq!(u64::from_le_bytes(code[offset..offset + 8].try_into().unwrap()), bits);
 }
+
+#[test]
+fn exhaustive_jump_tables_do_not_test_the_unreachable_default() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for unreachable in [false, true] {
+        let mut m = parse_module("func @dispatch(i64, i64) -> i64 export {\nblock0(tag: i64, p: i64):\n  switch tag, block5 [0: block1, 1: block2, 2: block3, 3: block4]\nblock1:\n  a = load.i64 p\n  return a\nblock2:\n  b = load.i64 p+8\n  return b\nblock3:\n  c = load.i64 p+16\n  return c\nblock4:\n  d = load.i64 p+24\n  return d\nblock5:\n  trap 1\n}\n").unwrap();
+        m.decls.unreachable_traps = unreachable;
+        let f = m.body(m.decls.func_by_name("dispatch").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let bounds = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .filter(|w| w & 0xff00_0010 == 0x5400_0000).count();
+        assert_eq!(bounds, usize::from(!unreachable), "{code:02x?}");
+    }
+}

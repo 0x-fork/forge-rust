@@ -11465,3 +11465,15 @@ block3:
     assert_has(&whole(&m, "hash"), "imul");
     check_runs(&fallback, &m, &runs);
 }
+
+#[test]
+fn dense_exhaustive_dispatch_preserves_its_unreachable_default() {
+    let src = "unreachable_traps\nfunc @dispatch(i64) -> i64 export {\nblock0(tag: i64):\n  switch tag, block5 [0: block1, 1: block2, 2: block3, 3: block4]\nblock1:\n  a = iconst.i64 17\n  return a\nblock2:\n  b = iconst.i64 3\n  return b\nblock3:\n  c = iconst.i64 91\n  return c\nblock4:\n  d = iconst.i64 42\n  return d\nblock5:\n  trap 1\n}\n";
+    let m = passes(src, &["switch_branches"]);
+    assert_has(&text(&m, "dispatch"), "switch");
+    let f = m.body(m.decls.func_by_name("dispatch").unwrap()).unwrap();
+    let forge_ir::InstData::Switch { table, .. } = *f.inst(f.terminator(f.layout[0]).unwrap()) else { panic!("expected switch") };
+    assert_eq!(f.switches[table.index()].cases.len(), 4);
+    let runs = (0..4).map(|k| ("dispatch", vec![Val::new(forge_ir::Type::I64, k)])).collect::<Vec<_>>();
+    check_runs(src, &m, &runs);
+}

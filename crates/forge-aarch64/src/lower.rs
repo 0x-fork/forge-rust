@@ -1926,7 +1926,12 @@ impl<'a> Lower<'a> {
         let max = cases[cases.len() - 1].0;
         let range = max.wrapping_sub(min).wrapping_add(1);
         if n >= 4 && range != 0 && range <= 3 * n && range <= 1 << 16 {
-            // Dense: bounds check + jump table.
+            // Dense: bounds check + jump table, unless the front end
+            // guarantees that the default can never be reached.
+            let default_insts = f.block_insts(default.block);
+            let exhaustive = self.decls.unreachable_traps && f.list(default.args).is_empty()
+                && default_insts.len() == 1
+                && matches!(*f.inst(default_insts[0]), InstData::Trap { code } if code.0 == 1);
             let sel = self.ext64(arg, false);
             let idx = if min == 0 {
                 sel
@@ -1940,13 +1945,17 @@ impl<'a> Lower<'a> {
                 }
                 rd
             };
-            let def_main = self.edge_target_ex(default, true);
-            let jt_id = self.new_mblock_id();
-            self.cmp_imm(idx, range - 1, Size::X);
-            self.emit(MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: def_main, not_taken: jt_id });
-            // Jump-table block.
-            let main_cur = std::mem::take(&mut self.c.cur);
-            self.dup_args(default);
+            let guarded = if exhaustive {
+                None
+            } else {
+                let def_main = self.edge_target_ex(default, true);
+                let jt_id = self.new_mblock_id();
+                self.cmp_imm(idx, range - 1, Size::X);
+                self.emit(MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: def_main, not_taken: jt_id });
+                let main_cur = std::mem::take(&mut self.c.cur);
+                self.dup_args(default);
+                Some((jt_id, main_cur))
+            };
             let def_jt = self.edge_target_ex(default, true);
             let start = self.c.jt_targets.len() as u32;
             let mut ci = 0;
@@ -1961,10 +1970,10 @@ impl<'a> Lower<'a> {
                 self.c.jt_targets.push(t);
             }
             self.emit(MInst::JumpTable { idx, start, len: range as u32 });
-            // The jump-table block must come before the edge blocks it
-            // created? Order does not matter for correctness.
-            self.push_aux(jt_id, (0, 0));
-            self.c.cur = main_cur;
+            if let Some((jt_id, main_cur)) = guarded {
+                self.push_aux(jt_id, (0, 0));
+                self.c.cur = main_cur;
+            }
         } else if self.ty(arg).bits() <= 32 && cases.iter().all(|c| c.0 <= u32::MAX as u64) {
             // The tests of a selector of at most 32 bits are `w` compares:
             // it only has to be extended to 32 bits, which a 32-bit value

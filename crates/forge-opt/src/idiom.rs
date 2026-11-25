@@ -422,6 +422,16 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
         return false;
     }
     let same = |f: &Function, a: &BlockCall, b: &BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
+    // Preserve the unreachable default of a dense, multi-way dispatch.
+    // The backend can omit its bounds check. Replacing it with a real
+    // destination would lose that proof and require a test on every entry.
+    let mut ordered = data.cases.clone();
+    ordered.sort_by_key(|c| c.0);
+    let range = ordered.last().unwrap().0.wrapping_sub(ordered[0].0).wrapping_add(1);
+    let clusters = 1 + ordered.windows(2).filter(|w| !same(f, &w[0].1, &w[1].1)).count();
+    if clusters >= 4 && range != 0 && range <= 3 * ordered.len() as u64 && range <= 1 << 16 {
+        return false;
+    }
     // The destination of the most cases (the last one among equals).
     let mut best = (0usize, data.cases[0].1);
     for &(_, bc) in data.cases.iter() {
