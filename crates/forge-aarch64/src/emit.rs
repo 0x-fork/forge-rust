@@ -226,10 +226,9 @@ fn keeps_x16(w: u32) -> bool {
     false
 }
 
-/// Shortest epilogue (instructions, `ret` included) kept in one copy:
-/// the returns after the first branch to it. Shorter ones are repeated at
-/// every return (a branch saves little, and costs a taken branch).
-const SHARED_EPILOGUE_MIN: u32 = 4;
+/// Ordinary returns restore their frame directly, avoiding a taken branch.
+/// Share only epilogues of at least this many instructions, including ret.
+const SHARED_EPILOGUE_MIN: u32 = 12;
 
 type R<T> = Result<T, CodegenError>;
 

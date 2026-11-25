@@ -812,3 +812,15 @@ fn low_half_comparisons_do_not_duplicate_the_unused_high_half() {
         assert_eq!(code.len(), bytes, "lane {lane}: {code:02x?}");
     }
 }
+
+#[test]
+fn ordinary_returns_do_not_branch_to_a_shared_epilogue() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("decl @observe(i64) -> i64 import\nfunc @choose(i64, i64, i64, i64) -> i64 export {\nblock0(x: i64, y: i64, z: i64, w: i64):\n  flag = call @observe(x)\n  brif flag, block1, block2\nblock1:\n  a = iadd y, z\n  return a\nblock2:\n  b = iadd z, w\n  return b\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("choose").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let returns = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).filter(|&w| w == 0xd65f03c0).count();
+    assert_eq!(returns, 2, "{code:02x?}");
+}
