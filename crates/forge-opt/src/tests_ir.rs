@@ -7009,10 +7009,10 @@ fn callee_whose_result_is_dropped_at_once_is_inlined() {
     // into `peek` all the same, and the allocation disappears there.
     use forge_interp::Val;
     let mut chain = String::new();
-    for k in 0..160 {
+    for k in 0..500 {
         chain.push_str(&format!("  v{} = imul v{}, v9\n  v{} = iadd v{}, v1\n", 20 + 2 * k, 18 + 2 * k + 1, 21 + 2 * k, 20 + 2 * k));
     }
-    let last = 21 + 2 * 159;
+    let last = 21 + 2 * 499;
     let src = format!(
         r#"
 decl @__rust_alloc(i64, i64) -> i64 import
@@ -7077,10 +7077,10 @@ block0(v0: i64, v1: i64):
 /// `peek` frees itself, or (`own` false) gets it from `fresh`.
 fn dropped_result_src(own: bool, callers: usize) -> String {
     let mut chain = String::new();
-    for k in 0..160 {
+    for k in 0..500 {
         chain.push_str(&format!("  v{} = imul v{}, v9\n  v{} = iadd v{}, v1\n", 20 + 2 * k, 18 + 2 * k + 1, 21 + 2 * k, 20 + 2 * k));
     }
-    let last = 21 + 2 * 159;
+    let last = 21 + 2 * 499;
     let alloc = if own { "v5 = call @__rust_alloc(v3, v4)" } else { "v5 = call @fresh(v3, v4)" };
     let mut src = format!(
         r#"
@@ -7154,15 +7154,15 @@ fn dropped_result_callee_that_does_not_allocate_stays_a_call() {
 
 #[test]
 fn hinted_callee_with_many_call_sites_stays_a_call_above_the_plain_threshold() {
-    // `mid` costs 160: `inlinehint` brings it into its three callers, not
+    // `mid` costs 300: `inlinehint` brings it into its three callers, not
     // into sixteen.
     use forge_interp::Val;
     let module = |callers: usize| {
         let mut chain = String::new();
-        for k in 0..80 {
+        for k in 0..150 {
             chain.push_str(&format!("  v{} = imul v{}, v0\n  v{} = iadd v{}, v1\n", 20 + 2 * k, 18 + 2 * k + 1, 21 + 2 * k, 20 + 2 * k));
         }
-        let last = 21 + 2 * 79;
+        let last = 21 + 2 * 149;
         let mut src = format!("func @mid(i64, i64) -> i64 local inlinehint {{\nblock0(v0: i64, v1: i64):\n  v19 = iadd v0, v1\n{chain}  return v{last}\n}}\n");
         for k in 0..callers {
             src.push_str(&format!("func @c{k}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 {k}\n  v3 = iadd v1, v2\n  v4 = call @mid(v0, v3)\n  return v4\n}}\n"));
@@ -8414,7 +8414,7 @@ block0(v0: i64, v1: i64):
 
 #[test]
 fn a_large_caller_takes_small_callees_only_outside_its_loops() {
-    // `helper` costs 60, `small` 8. `big` has 160 instructions of its own
+    // `helper` costs 220, `small` 8. `big` has 160 instructions of its own
     // before it calls them: only `small` is taken. `helper` is taken by a
     // small caller, in a loop of a large one, by a recursive one, by a
     // large one that the recursive one calls (`leaf`), and by a large one
@@ -8481,7 +8481,7 @@ block0(v0: i64, v1: i64):
   return v2
 }}
 "#,
-        h = stores(60, 200),
+        h = stores(220, 200),
         s = stores(8, 300),
         b = stores(160, 0)
     );
@@ -11543,4 +11543,17 @@ fn late_readonly_match_predicate_inlines_in_probe_loops() {
             assert_has(&text(&m, "once"), "call @eq");
         }
     }
+}
+
+#[test]
+fn optimized_loop_budget_inlines_medium_nonallocating_helpers() {
+    use std::fmt::Write;
+    let mut src = String::from("func @mix(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  v0 = bxor x, y\n");
+    for k in 0..120 { writeln!(src, "  a{k} = imul v{k}, y\n  v{} = iadd a{k}, x", k + 1).unwrap(); }
+    src.push_str("  return v120\n}\nfunc @repeat(i64, i64) -> i64 export {\nblock0(x: i64, n: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero, x)\nblock1(i: i64, sum: i64):\n  more = icmp ult i, n\n  brif more, block2, block3\nblock2:\n  value = call @mix(sum, n)\n  next = iadd i, one\n  jump block1(next, value)\nblock3:\n  return sum\n}\n");
+    let runs = [("repeat", vec![Val::u64(7), Val::u64(0)]), ("repeat", vec![Val::u64(7), Val::u64(2)])];
+    let low = opt(&src, OptLevel::O2, &runs);
+    assert_has(&whole(&low, "repeat"), "call @mix");
+    let high = opt(&src, OptLevel::O3, &runs);
+    assert_not(&whole(&high, "repeat"), "call @mix");
 }

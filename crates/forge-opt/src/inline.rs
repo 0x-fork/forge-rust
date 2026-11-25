@@ -1407,6 +1407,7 @@ const BIG_CALLER: usize = 150;
 const XCRATE_THRESHOLD: usize = 8;
 
 const BIG_CALLER_THRESHOLD: usize = 45;
+const BIG_PLAIN_CALLER_THRESHOLD: usize = 180;
 const BIG_SINGLE_CALLER: usize = 500;
 const BIG_CALLER_MEET: usize = 110;
 
@@ -1500,7 +1501,9 @@ fn should_inline(
         OptLevel::O0 => return None,
         OptLevel::O1 => 6,
         OptLevel::O2 => O2_THRESHOLD,
-        OptLevel::O3 => 110,
+        // Runtime measurements favor a larger loop budget; cold and large
+        // callers still use the separate limits below.
+        OptLevel::O3 => 880,
     };
     let base = crate::options().inline_threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
     let mut threshold = base;
@@ -1579,7 +1582,7 @@ const DROPPED_RESULT_NESTED: usize = 400;
 /// (syn's and quote's token functions, 100 to 112): with 45 from 8 sites
 /// on, synbench ran 7% more instructions.
 const MANY_SITES: u32 = 16;
-const MANY_SITES_THRESHOLD: usize = 125;
+const MANY_SITES_THRESHOLD: usize = 250;
 
 /// What [`dropped_at_once`] needs of a function (rebuilt after every inlining).
 struct DropInfo {
@@ -1915,7 +1918,8 @@ fn inline_into(
                     let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
                     let dn = done[callee.index()].get().unwrap();
                     if ci.settled && !(ci.single && size <= BIG_SINGLE_CALLER) && !single && d.inline != InlineHint::Always && !(ends_meet(dn, ci) && choice.is_some_and(|(cost, _)| cost <= BIG_CALLER_MEET)) {
-                        let limit = BIG_CALLER_THRESHOLD * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
+                        let base = if dn.allocs || dn.frees { BIG_CALLER_THRESHOLD } else { BIG_PLAIN_CALLER_THRESHOLD };
+                        let limit = base * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
                         choice = match choice {
                             Some((_, false)) if !dn.fits(limit) => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
                             c => c.filter(|&(cost, partial)| cost <= limit || (!partial && dn.fits(limit))),
