@@ -23,6 +23,7 @@ fn reg_to_types(reg: Reg) -> SmallVec<[Type; 2]> {
         (RegKind::Integer, 3..=4) => smallvec![Type::I32],
         (RegKind::Integer, 5..=8) => smallvec![Type::I64],
         (RegKind::Integer, 9..=16) => smallvec![Type::I128],
+        (RegKind::Float, 2) => smallvec![Type::F16],
         (RegKind::Float, 4) => smallvec![Type::F32],
         // Short vector members use the same FP-register carriers as a
         // standalone SIMD argument. No floating-point conversion takes place.

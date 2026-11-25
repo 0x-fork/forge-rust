@@ -253,6 +253,9 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         }
         Ok(())
     };
+    if let Some(enabled) = f.aarch64_fp16 {
+        writeln!(out, "  aarch64_fp16 {}", u8::from(enabled))?;
+    }
     if f.opt_cap != 0 {
         writeln!(out, "  opt_cap {}", f.opt_cap)?;
     }
@@ -372,7 +375,9 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
     match *d {
         InstData::Iconst { ty, imm } => write!(out, "iconst.{ty} {imm}"),
         InstData::Fconst { ty, bits } => {
-            if ty == Type::F32 {
+            if ty == Type::F16 {
+                write!(out, "fconst.f16 {:#x}", bits as u16)
+            } else if ty == Type::F32 {
                 write!(out, "fconst.f32 {:#x} ; {}", bits as u32, f32::from_bits(bits as u32))
             } else {
                 write!(out, "fconst.f64 {:#x} ; {}", bits, f64::from_bits(bits))

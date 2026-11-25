@@ -82,7 +82,7 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
             let Some(group) = sig.params.get(i..i + n) else {
                 return Err(CodegenError::Abi("incomplete AArch64 composite argument".into()));
             };
-            if !(1..=4).contains(&n) || !matches!(stride, 4 | 8 | 16)
+            if !(1..=4).contains(&n) || !matches!(stride, 2 | 4 | 8 | 16)
                 || group.iter().any(|p| p.ty.bytes() > stride || p.ty == Type::I128 || p.ty.uses_fp_regs() != ty.uses_fp_regs())
             {
                 return Err(CodegenError::Abi("invalid AArch64 composite argument".into()));
@@ -193,4 +193,21 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
         }
     }
     Ok(info)
+}
+
+#[cfg(test)]
+mod half_tests {
+    use super::*;
+    #[test]
+    fn half_hfa_and_darwin_variadic_slots() {
+        let mut sig = Signature::new(&[Type::F16; 4], &[Type::F16]);
+        sig.params[0].purpose = ArgPurpose::Aggregate { members: 4, stride: 2 };
+        let abi = classify(&sig, &[], Platform::Darwin).unwrap();
+        assert_eq!(abi.args.as_slice(), &[ArgLoc::Reg(v(0)), ArgLoc::Reg(v(1)), ArgLoc::Reg(v(2)), ArgLoc::Reg(v(3))]);
+        assert_eq!(abi.rets.as_slice(), &[ArgLoc::Reg(v(0))]);
+        let mut sig = Signature::new(&[Type::F16, Type::F64], &[]);
+        sig.variadic_from = Some(1);
+        let abi = classify(&sig, &[], Platform::Darwin).unwrap();
+        assert_eq!(abi.args.as_slice(), &[ArgLoc::Reg(v(0)), ArgLoc::Stack(0)]);
+    }
 }

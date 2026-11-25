@@ -51,6 +51,7 @@ fn candidate(f: &Function, b: Block, decls: &ModuleDecls, outside: &[bool]) -> O
         return None;
     }
     let mut helper = Function::new("", Signature::default());
+    helper.aarch64_fp16 = f.aarch64_fp16;
     let entry = helper.append_block();
     helper.blocks[entry.index()].cold = true;
     let mut map: FxHashMap<Value, Value> = FxHashMap::default();

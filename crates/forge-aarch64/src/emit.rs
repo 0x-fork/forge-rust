@@ -3074,6 +3074,10 @@ impl Emitter<'_> {
     /// a single `mov` + `fmov`, else an `ldr s|d` literal (one instruction,
     /// which keeps rematerialization under register pressure cheap).
     fn fp_const(&mut self, rd: u32, bits: u64, sz: FSize) {
+        if sz == FSize::H {
+            self.fp_const(rd, bits & 0xffff, FSize::S);
+            return;
+        }
         let (bits, isz) = if sz == FSize::S { (bits & 0xffff_ffff, Size::W) } else { (bits, Size::X) };
         if bits == 0 {
             self.put(enc_movi_zero(rd));

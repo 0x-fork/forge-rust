@@ -99,7 +99,7 @@ impl CodegenBackend for ForgeCodegenBackend {
     fn target_config(&self, sess: &EarlySession) -> TargetConfig {
         let target_features = match sess.target.arch {
             Arch::AArch64 => match &sess.target.os {
-                Os::MacOs => vec![sym::neon, sym::aes, sym::sha2, sym::sha3, Symbol::intern("fp-armv8"), Symbol::intern("lse")],
+                Os::MacOs => vec![sym::neon, sym::aes, sym::sha2, sym::sha3, Symbol::intern("fp-armv8"), Symbol::intern("fp16"), Symbol::intern("lse")],
                 Os::IOs | Os::TvOs | Os::WatchOs | Os::VisionOs => {
                     let mut features = vec![sym::neon, sym::aes, sym::sha2, Symbol::intern("fp-armv8")];
                     if sess.target.env == Env::Sim || sess.target.os == Os::VisionOs {

@@ -17,6 +17,10 @@ run = "~/.cargo/bin/cargo +nightly build --workspace --release --locked --target
 run_windows = "cargo +nightly build --workspace --release --locked --target-dir target"
 
 [tasks.clean]
-description = "Remove this checkout's Cargo build and test artifacts"
-run = "~/.cargo/bin/cargo +nightly clean --target-dir target"
+description = "Remove this checkout's Cargo build and f16 validation artifacts"
+run = """
+~/.cargo/bin/cargo +nightly clean --target-dir target
+~/.cargo/bin/cargo +nightly clean --target-dir target-plugin
+~/.cargo/bin/cargo +nightly clean --target-dir rp-target
+"""
 run_windows = "cargo +nightly clean --target-dir target"

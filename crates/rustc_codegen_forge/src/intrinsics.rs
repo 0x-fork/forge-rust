@@ -743,6 +743,8 @@ fn codegen_float_intrinsic<'tcx>(
             return None;
         }
         (name, t)
+    } else if let Some(b) = name.strip_suffix("f16") {
+        (b, Type::F16)
     } else if let Some(b) = name.strip_suffix("f32") {
         (b, Type::F32)
     } else {
@@ -756,7 +758,12 @@ fn codegen_float_intrinsic<'tcx>(
         fx.bcx.unary(op, ty, a)
     };
     let libcall = |fx: &mut FunctionCx<'_, '_, 'tcx>, n32: &str, n64: &str, nargs: usize| -> Value {
-        let vals: Vec<Value> = args[..nargs].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+        let mut vals: Vec<Value> = args[..nargs].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+        if ty == Type::F16 {
+            for v in &mut vals { *v = fx.bcx.unary(UnaryOp::FPromote, Type::F32, *v); }
+            let v = fx.lib_call(n32, &vec![Type::F32; nargs], &[Type::F32], &vals)[0];
+            return fx.bcx.unary(UnaryOp::FDemote, Type::F16, v);
+        }
         let tys = vec![ty; nargs];
         fx.lib_call(if f32 { n32 } else { n64 }, &tys, &[ty], &vals)[0]
     };
@@ -796,10 +803,19 @@ fn codegen_float_intrinsic<'tcx>(
         "powi" => {
             let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
             let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
+            if ty == Type::F16 {
+                let a = fx.bcx.unary(UnaryOp::FPromote, Type::F32, a);
+                let v = fx.lib_call("__powisf2", &[Type::F32, Type::I32], &[Type::F32], &[a, b])[0];
+                return Some(fx.bcx.unary(UnaryOp::FDemote, Type::F16, v));
+            }
             let n = if f32 { "__powisf2" } else { "__powidf2" };
             fx.lib_call(n, &[ty, Type::I32], &[ty], &[a, b])[0]
         }
         "pow" | "powf" => libcall(fx, "powf", "pow", 2),
+        "fma" | "fmuladd" if ty == Type::F16 => {
+            let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+            fx.lib_call("__forge_a64_fma16", &[ty; 3], &[ty], &vals)[0]
+        }
         "fma" | "fmuladd" => libcall(fx, "fmaf", "fma", 3),
         "exp" => libcall(fx, "expf", "exp", 1),
         "exp2" => libcall(fx, "exp2f", "exp2", 1),

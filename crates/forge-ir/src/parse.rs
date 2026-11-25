@@ -782,6 +782,12 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             f.create_stack_slot(size, align);
             continue;
         }
+        if first == "aarch64_fp16" && cur.is_none() {
+            let enabled: u8 = p.integer("FP16 capability")?;
+            if enabled > 1 { return p.err("invalid FP16 capability"); }
+            f.aarch64_fp16 = Some(enabled != 0);
+            continue;
+        }
         if first == "opt_cap" && cur.is_none() {
             f.opt_cap = p.integer("optimization level")?;
             if f.opt_cap > 3 { return p.err("invalid optimization level"); }
@@ -1348,5 +1354,19 @@ mod metadata_tests {
             } else { src };
             assert!(parse_module(&src).is_err(), "{item}");
         }
+    }
+}
+
+#[cfg(test)]
+mod half_roundtrip_tests {
+    #[test]
+    fn half_constants_and_target_capability_roundtrip() {
+        let src = "func @half() -> f16 export {\n aarch64_fp16 0\n block0:\n v0 = fconst.f16 0x3555\n return v0\n}\n";
+        let m = super::parse_module(src).unwrap();
+        let text = crate::print::module_to_string(&m);
+        let again = super::parse_module(&text).unwrap();
+        let (_, f) = again.defined_funcs().next().unwrap();
+        assert_eq!(f.aarch64_fp16, Some(false));
+        assert!(text.contains("fconst.f16 0x3555"));
     }
 }

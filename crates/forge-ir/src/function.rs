@@ -47,6 +47,8 @@ pub struct StackSlotData {
 pub struct Function {
     pub name: String,
     pub sig: Signature,
+    /// Per-function AArch64 FP16 capability; None uses the ISA baseline.
+    pub aarch64_fp16: Option<bool>,
     pub insts: Vec<InstData>,
     /// Indexed by `Inst`.
     pub results: Vec<Results>,
