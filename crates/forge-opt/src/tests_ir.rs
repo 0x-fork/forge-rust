@@ -3531,6 +3531,55 @@ fn heap_clone_compared_then_dropped_is_not_copied() {
 }
 
 #[test]
+fn heap_clone_keeps_source_local_to_nonempty_branch() {
+    // A clone joins a constant empty pointer. Its source exists only on
+    // the nonempty arm, so it cannot replace the joined pointer's users.
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @__rust_dealloc(i64, i64, i64) import
+decl @memcmp(i64, i64, i64) -> i32 import
+func @f(i64, i64) -> i32 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  brif v1, block1, block2(v2)
+block1:
+  v3 = nonnull.i64 v0
+  v4 = call @__rust_alloc(v1, v2)
+  memcpy v4, v3, v1
+  jump block2(v4)
+block2(v5: i64):
+  v6 = nonnull.i64 v5
+  v7 = call @memcmp(v6, v0, v1)
+  return v7
+}
+"#;
+    let m = passes(src, &["heapfwd"]);
+    assert_has(&text(&m, "f"), "__rust_alloc");
+}
+
+#[test]
+fn heap_clone_source_parameter_must_dominate_allocation() {
+    // The copy source is a later block parameter, not an instruction result.
+    let src = r#"
+decl @__rust_alloc(i64, i64) -> i64 import
+decl @memcmp(i64, i64, i64) -> i32 import
+func @f(i64, i64) -> i32 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = call @__rust_alloc(v1, v2)
+  v4 = nonnull.i64 v3
+  jump block1(v0)
+block1(v5: i64):
+  memcpy v4, v5, v1
+  v6 = call @memcmp(v4, v0, v1)
+  return v6
+}
+"#;
+    let m = passes(src, &["heapfwd"]);
+    assert_has(&text(&m, "f"), "__rust_alloc");
+}
+
+#[test]
 fn str_match_chain_skips_known_length_tests() {
     // match s { "_" | "as" | "fn" | "abstract" => 0, _ => 1 }: after a
     // failed content compare the length is known; later length tests on

@@ -289,19 +289,31 @@ fn try_one(f: &mut Function, cx: &PassCtx, ix: &Index, ab: Block, ai: Inst) -> b
         }
     }
     let Some((cb, ci, src)) = copy else { return false };
-    // `src` must be available at the allocation.
+    // `src` must be available at the allocation AND every rewritten use.
+    // Joining the allocation with a constant empty pointer can extend the
+    // pointer set beyond the region dominated by the source definition.
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
-    if let Some(si) = f.value_inst(src) {
-        let Some(sb) = f.layout.iter().copied().find(|&b| f.block_insts(b).contains(&si)) else { return false };
-        if sb == ab {
-            let ins = f.block_insts(ab);
-            if ins.iter().position(|&x| x == si).unwrap() > ins.iter().position(|&x| x == ai).unwrap() {
-                return false;
-            }
-        } else if !dt.dominates(sb, ab) {
-            return false;
+    let (sb, si) = match f.value_def(src) {
+        ValueDef::Param(b, _) => (b, None),
+        ValueDef::Result(i, _) => {
+            let Some(b) = f.layout.iter().copied().find(|&b| f.block_insts(b).contains(&i)) else { return false };
+            (b, Some(i))
         }
+        ValueDef::Alias(_) => unreachable!(),
+    };
+    let available = |b: Block, i: Inst| {
+        if sb != b {
+            dt.dominates(sb, b)
+        } else if let Some(si) = si {
+            let ins = f.block_insts(b);
+            ins.iter().position(|&x| x == si).unwrap() < ins.iter().position(|&x| x == i).unwrap()
+        } else {
+            true
+        }
+    };
+    if !available(ab, ai) || set.iter().any(|&v| ix.users(v).any(|(b, i)| !available(b, i))) {
+        return false;
     }
     // Every read must be after the copy, and no path from the copy to a read
     // may write `src` or call anything.
