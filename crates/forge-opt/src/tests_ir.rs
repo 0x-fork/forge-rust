@@ -11436,3 +11436,32 @@ fn inlining_cost_uses_cleanup_after_equality_propagation() {
     let m = opt(&src, OptLevel::O2, &runs);
     assert_not(&whole(&m, "caller"), "call @helper");
 }
+
+#[test]
+fn equality_facts_fold_values_computed_before_the_branch() {
+    let src = r#"
+func @hash(i8) -> i64 export {
+block0(tag: i8):
+  wide = uext.i64 tag
+  multiplier = iconst.i64 17316035218449499589
+  seed = imul wide, multiplier
+  switch tag, block3 [1: block1, 2: block2]
+block1:
+  return seed
+block2:
+  return seed
+block3:
+  zero = iconst.i64 0
+  return zero
+}
+"#;
+    let m = passes(src, &["eqprop", "instcombine", "dce"]);
+    assert_not(&whole(&m, "hash"), "imul");
+    let runs: Vec<_> = (0..=255).map(|n| ("hash", vec![Val::new(forge_ir::Type::I8, n)])).collect();
+    check_runs(src, &m, &runs);
+    // The default does not inherit either case's fact.
+    let fallback = src.replace("return zero", "return seed");
+    let m = passes(&fallback, &["eqprop", "instcombine", "dce"]);
+    assert_has(&whole(&m, "hash"), "imul");
+    check_runs(&fallback, &m, &runs);
+}

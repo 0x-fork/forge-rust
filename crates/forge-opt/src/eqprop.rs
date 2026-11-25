@@ -185,7 +185,14 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
         if cfg.preds(target).len() != 1 || dt.idom(target).is_none() {
             continue;
         }
+        let x = f.resolve(x);
         let Some((ci, cv)) = make_const(f, ty, k) else { continue };
+        let mut memo = rustc_hash::FxHashMap::default();
+        memo.insert(x, Some(k));
+        let mut constants = vec![ci];
+        let mut replacements = rustc_hash::FxHashMap::default();
+        replacements.insert(x, cv);
+        let mut eval_budget = 4096;
         let mut used = false;
         stack.clear();
         stack.push(target);
@@ -193,19 +200,26 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
             for idx in 0..f.blocks[b.index()].insts.len() {
                 let i = f.blocks[b.index()].insts[idx];
                 budget = budget.saturating_sub(1);
-                f.map_args(i, |v| {
-                    if v == x {
-                        used = true;
-                        cv
-                    } else {
-                        v
+                resolve_args(f, i);
+                let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                f.for_each_arg(i, |v| args.push(v));
+                for v in args {
+                    if replacements.contains_key(&v) || iconst_of(f, v).is_some() { continue; }
+                    if let Some(bits) = constant_under(f, v, &mut memo, 16, &mut eval_budget)
+                        && let Some((inst, value)) = make_const(f, f.value_type(v), bits) {
+                        constants.push(inst);
+                        replacements.insert(v, value);
                     }
+                }
+                f.map_args(i, |v| match replacements.get(&v) {
+                    Some(&value) => { used = true; value },
+                    None => v,
                 });
             }
             stack.extend(dt.children[b.index()].iter().copied());
         }
         if used {
-            f.blocks[target.index()].insts.insert(0, ci);
+            f.blocks[target.index()].insts.splice(0..0, constants);
             changed = true;
         }
         if budget == 0 {
@@ -267,4 +281,26 @@ fn value_eq_run(f: &mut Function) -> bool {
         }
     }
     changed
+}
+
+fn constant_under(f: &Function, v: Value, memo: &mut rustc_hash::FxHashMap<Value, Option<u128>>, depth: u32, budget: &mut usize) -> Option<u128> {
+    let v = f.resolve(v);
+    if let Some(&value) = memo.get(&v) { return value; }
+    if let Some((_, k)) = iconst_of(f, v) { return Some(k); }
+    if depth == 0 || *budget == 0 || !f.value_type(v).is_int() { return None; }
+    *budget -= 1;
+    let value = (|| {
+        let data = *f.value_inst_data(v)?;
+        if !data.is_pure() { return None; }
+        let mut get = |a| constant_under(f, a, memo, depth - 1, budget);
+        match data {
+            InstData::Unary { op, ty, arg } => crate::fold::unary(op, f.value_type(arg), ty, get(arg)?),
+            InstData::Binary { op, args: [a, b] } => crate::fold::binary(op, f.value_type(v), get(a)?, get(b)?),
+            InstData::Icmp { cc, args: [a, b] } => Some(crate::fold::icmp(cc, f.value_type(a), get(a)?, get(b)?) as u128),
+            InstData::Select { cond, args: [a, b] } => { let c = get(cond)?; get(if c != 0 { a } else { b }) },
+            _ => None,
+        }
+    })();
+    memo.insert(v, value);
+    value
 }
