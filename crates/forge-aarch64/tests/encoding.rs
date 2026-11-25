@@ -799,3 +799,16 @@ fn loop_increment_reuses_the_index_register_after_address_uses() {
         .filter(|w| w & 0xffe0_ffe0 == 0xaa00_03e0).count();
     assert_eq!(copies, 0, "{code:02x?}");
 }
+
+#[test]
+fn low_half_comparisons_do_not_duplicate_the_unused_high_half() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (lane, bytes) in [(0, 8), (1, 16)] {
+        let m = parse_module(&format!("func @compare(f64, v128) -> f64 export {{\nblock0(word: f64, mask: v128):\n  v = splat.f64x2 word\n  c = vicmp.i8x16 eq v, mask\n  r = extractlane.f64x2 c, {lane}\n  return r\n}}\n")).unwrap();
+        let f = m.body(m.decls.func_by_name("compare").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        assert_eq!(code.len(), bytes, "lane {lane}: {code:02x?}");
+    }
+}

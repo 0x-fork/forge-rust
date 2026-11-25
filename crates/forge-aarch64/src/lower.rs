@@ -46,6 +46,8 @@ pub struct LowerCtx {
     alias: Vec<u32>,
     /// Block params known to be zero-extended (see `find_zext_params`).
     zext_param: Vec<bool>,
+    /// Vector values whose upper 64 bits reach an observable use.
+    high_vector: Vec<bool>,
     /// Block params whose whole 64-bit register is zero-extended.
     zext64_param: Vec<bool>,
     zext_edges: Vec<(Value, Value)>,
@@ -347,6 +349,7 @@ impl<'a> Lower<'a> {
             }
         }
 
+        self.find_high_vector_uses();
         self.plan_constant_hoisting();
 
         self.find_zext_params();
@@ -487,6 +490,35 @@ impl<'a> Lower<'a> {
         c.insts = out;
         c.late_consts = consts;
         c.late_consts.clear();
+    }
+
+    /// Integer comparisons act independently on each lane. A chain ending
+    /// only in low-half extracts does not need the upper half of its inputs.
+    /// Every other vector use is conservatively treated as reading all lanes.
+    fn find_high_vector_uses(&mut self) {
+        let f = self.f;
+        self.c.high_vector.clear();
+        self.c.high_vector.resize(f.values.len(), false);
+        let mut work = Vec::new();
+        let mark = |v: Value, high: &mut Vec<bool>, work: &mut Vec<Value>| {
+            let v = f.resolve(v);
+            if f.value_type(v) == Type::V128 && !high[v.index()] {
+                high[v.index()] = true;
+                work.push(v);
+            }
+        };
+        for (_, i) in f.layout_insts() {
+            match f.inst(i) {
+                InstData::VIcmp { .. } => {},
+                InstData::ExtractLane { shape, lane, .. } if (*lane as u32 + 1) * shape.lane_bits() <= 64 => {},
+                _ => f.for_each_arg(i, |v| mark(v, &mut self.c.high_vector, &mut work)),
+            }
+        }
+        while let Some(v) = work.pop() {
+            if let Some(&InstData::VIcmp { args, .. }) = f.value_inst_data(v) {
+                for a in args { mark(a, &mut self.c.high_vector, &mut work); }
+            }
+        }
     }
 
     /// Loop-invariant constant hoisting (forge-opt leaves constants in

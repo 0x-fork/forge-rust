@@ -217,6 +217,11 @@ impl<'a> Lower<'a> {
     fn lower_splat(&mut self, inst: Inst, shape: VecShape, arg: Value, res: Value) {
         let rd = self.vreg(res);
         let size = esize(shape);
+        if shape == VecShape::F64x2 && !self.c.high_vector[res.index()] {
+            let rn = self.reg(arg);
+            self.emit(MInst::VecLane0 { rd, rn });
+            return;
+        }
         if let Some(c) = self.scalar_const_bits(arg) {
             self.consume(arg);
             self.emit(MInst::VecLoadConst { rd, bits: halves(splat_bits(shape.lane_bits(), c)) });
