@@ -1854,3 +1854,29 @@ fn compare_exchange_result_can_share_the_expected_argument() {
     c += &format!("int main(void) {{ {checks} puts(\"ok\"); }}\n");
     assert_eq!(common::run("cas_result_expected", &ir, &c), "ok\n");
 }
+
+#[test]
+fn shifted_extensions_preserve_only_the_surviving_low_bits() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for bits in [8, 16, 32] {
+        for signed in [false, true] {
+            for shift in [63 - bits, 64 - bits, 63] {
+                let ext = if signed { "sext" } else { "uext" };
+                let name = format!("shift_{bits}_{ext}_{shift}");
+                ir.push_str(&format!("func @{name}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  low = trunc.i{bits} x\n  wide = {ext}.i64 low\n  amount = iconst.i64 {shift}\n  moved = ishl wide, amount\n  result = bor moved, y\n  return result\n}}\n"));
+                c.push_str(&format!("uint64_t {name}(uint64_t, uint64_t);\n"));
+                let ty = format!("{}int{bits}_t", if signed { "" } else { "u" });
+                checks.push_str(&format!("if ({name}(x,y) != (((uint64_t)({ty})x << {shift}) | y)) return 1;\n"));
+            }
+        }
+    }
+    c.push_str("int main(void) { uint64_t values[] = {0, 1, 127, 128, 0xffff0000ffff0080, 0xffffffff, 0x80000000, UINT64_MAX}; for(int i=0;i<8;i++) for(int j=0;j<8;j++) { uint64_t x=values[i], y=values[j];\n");
+    c.push_str(&checks);
+    c.push_str("} puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("shifted_extensions", &ir, &c, opt), "ok\n", "{opt:?}");
+    }
+}

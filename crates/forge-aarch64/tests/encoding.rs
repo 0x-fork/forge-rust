@@ -742,3 +742,19 @@ fn medium_record_copies_keep_caller_registers_live() {
     let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap();
     assert!(code.relocs.is_empty(), "{:?}", code.relocs);
 }
+
+#[test]
+fn left_shifts_discard_the_bits_added_by_an_extension() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for extension in ["uext", "sext"] {
+        for combine in [false, true] {
+            let tail = if combine { "  result = bor y, shifted\n  return result" } else { "  return shifted" };
+            let m = parse_module(&format!("func @pack(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  low = trunc.i32 x\n  wide = {extension}.i64 low\n  amount = iconst.i64 32\n  shifted = ishl wide, amount\n{tail}\n}}\n")).unwrap();
+            let f = m.body(m.decls.func_by_name("pack").unwrap()).unwrap();
+            let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+            assert_eq!(code.len(), 8, "{extension} combine={combine}: {code:02x?}");
+        }
+    }
+}

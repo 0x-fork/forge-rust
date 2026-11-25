@@ -309,6 +309,20 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ helpers
 
+    /// A left shift can discard every bit introduced by an extension.
+    /// Read the original register when those high bits cannot survive.
+    fn left_shift_input(&mut self, value: Value, user: Inst, bits: u32, shift: u32) -> Reg {
+        if matches!(bits, 32 | 64)
+            && let Some(d) = self.fusable(value, user)
+            && let InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } = *self.f.inst(d)
+            && shift >= bits - self.ty(arg).bits()
+        {
+            self.fuse(d);
+            return self.reg(arg);
+        }
+        self.reg(value)
+    }
+
     /// A shift by a constant that can be folded into the second operand of
     /// an ALU instruction operating on `ty`.
     pub(super) fn shifted_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<(Reg, ShiftOp, u8)> {
@@ -327,7 +341,7 @@ impl<'a> Lower<'a> {
         }
         self.fuse(d);
         self.consume(args[1]);
-        let r = self.reg(args[0]);
+        let r = if sh == ShiftOp::Lsl { self.left_shift_input(args[0], d, bits, k as u32) } else { self.reg(args[0]) };
         Some((r, sh, k as u8))
     }
 
@@ -1235,7 +1249,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            let rn = self.reg(a);
+            let rn = if op == BinaryOp::Ishl { self.left_shift_input(a, inst, bits, k) } else { self.reg(a) };
             if k == 0 {
                 self.emit(MInst::Mov { rd, rm: rn });
                 return;
