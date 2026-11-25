@@ -862,3 +862,14 @@ fn large_addends_use_two_immediates_when_the_constant_is_not_shared() {
         }
     }
 }
+
+#[test]
+fn nearby_large_fields_share_the_adjusted_base() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @fields(i64, i64, i64, i64, i64) -> i64, i64, i64, i64 export {\nblock0(x0: i64, x1: i64, x2: i64, x3: i64, p: i64):\n  a = load.i64 p+1191936\n  b = load.i64 p+1191944\n  c = load.i64 p+1191968\n  d = load.i64 p+1191976\n  return a, b, c, d\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("fields").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    assert_eq!(code.len(), 16, "{code:02x?}");
+}

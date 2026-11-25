@@ -182,6 +182,8 @@ struct Emitter<'a> {
     dead_ends: &'a mut Vec<u32>,
     /// `Some(b)`: x16 holds `sp + b` (see [`Emitter::far_disp`]).
     far_base: Option<i64>,
+    /// x17 holds this register plus this signed page displacement.
+    page_base: Option<(u32, i64)>,
     /// The instruction being emitted and the end of its block.
     at: u32,
     blk_end: u32,
@@ -207,21 +209,23 @@ fn far_base_of(off: i64, size: i64) -> (i64, u32) {
 /// runs after it only: a load or store with a plain offset (not into
 /// x16), or integer data processing into another register. Conservative:
 /// false for everything else.
-fn keeps_x16(w: u32) -> bool {
+fn keeps_address_regs(w: u32, scratch: u32, base: u32) -> bool {
     let (rt, rt2) = (w & 31, w >> 10 & 31);
     let gpr = w & (1 << 26) == 0;
+    // A memory instruction's register 31 denotes ZR, never SP.
+    let keeps = |r| r != scratch && (base == 31 || r != base);
     // ldp/stp, signed offset.
     if w & 0x3b80_0000 == 0x2900_0000 {
-        return !gpr || (rt != 16 && rt2 != 16);
+        return !gpr || (keeps(rt) && keeps(rt2));
     }
     // Unsigned scaled offset, unscaled offset, register offset.
     if w & 0x3b00_0000 == 0x3900_0000 || w & 0x3b20_0c00 == 0x3800_0000 || w & 0x3b20_0c00 == 0x3820_0800 {
-        return !gpr || rt != 16;
+        return !gpr || keeps(rt);
     }
     // Data processing, immediate or register: writes its rd only (31 may
     // be sp).
     if w & 0x1c00_0000 == 0x1000_0000 || w & 0x0e00_0000 == 0x0a00_0000 {
-        return rt != 16 && rt != 31;
+        return rt != scratch && rt != base;
     }
     false
 }
@@ -337,6 +341,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             block_cold: &mut ec.block_cold,
             dead_ends: &mut ec.dead_ends,
             far_base: None,
+            page_base: None,
             at: 0,
             blk_end: 0,
         };
@@ -2052,6 +2057,7 @@ fn emit_body(
         let mb = &lc.mblocks[li];
         // Branches lead here.
         em.far_base = None;
+        em.page_base = None;
         em.blk_end = mb.end;
         ek = edits.partition_point(|e| e.gap < mb.start);
         // A block that only traps: one per function. Later ones are the
@@ -2654,8 +2660,11 @@ impl Emitter<'_> {
 
     #[inline]
     fn put(&mut self, w: u32) {
-        if self.far_base.is_some() && !keeps_x16(w) {
+        if self.far_base.is_some() && !keeps_address_regs(w, 16, 31) {
             self.far_base = None;
+        }
+        if self.page_base.is_some_and(|(base, _)| !keeps_address_regs(w, 17, base)) {
+            self.page_base = None;
         }
         self.code.extend_from_slice(&w.to_le_bytes());
         self.num_insts += 1;
@@ -2842,7 +2851,7 @@ impl Emitter<'_> {
     /// The offset from x16 of a pair at `sp + off` that neither sp nor x29
     /// reaches. x16 is the scratch register of the emitter: it holds
     /// `sp + far_base` from the `add` emitted here until an instruction
-    /// that is not known to keep it ([`keeps_x16`], checked by `put`), or
+    /// that is not known to keep it ([`keeps_address_regs`], checked by `put`), or
     /// the end of the block. The `add` is emitted when `more(base)`, the
     /// pairs that follow within reach of that base, pay for it:
     ///
@@ -3212,8 +3221,11 @@ impl Emitter<'_> {
     }
 
     fn address_page(&mut self, base: u32, high: i64) {
-        let op = if high < 0 { AluOp::Sub } else { AluOp::Add };
-        self.put(enc_alu_imm12(op, Size::X, 17, base, high.unsigned_abs() as u16, true));
+        if self.page_base != Some((base, high)) {
+            let op = if high < 0 { AluOp::Sub } else { AluOp::Add };
+            self.put(enc_alu_imm12(op, Size::X, 17, base, high.unsigned_abs() as u16, true));
+            self.page_base = Some((base, high));
+        }
     }
 
     fn load(&mut self, op: LoadOp, rt: u32, base: u32, off: i64) -> R<()> {
@@ -3290,6 +3302,19 @@ impl Emitter<'_> {
             let d = d as i32;
             self.put(pair(16, d));
             return Ok(());
+        }
+        if base != 17 && (fp || (r1 != 17 && r2 != 17)) && (off < -256 || off / size >= 4096) {
+            let page = off.div_euclid(4096);
+            for high in [page, page + 1] {
+                if high.unsigned_abs() <= 4095 {
+                    let low = off - high * 4096;
+                    if pair_fits(low, size) {
+                        self.address_page(base, high);
+                        self.put(pair(17, low as i32));
+                        return Ok(());
+                    }
+                }
+            }
         }
         // A load overwriting the base register goes last.
         if load && r1 == base && !fp {
@@ -3904,6 +3929,22 @@ mod lsda_tests {
         });
     }
     use forge_codegen::CallSite;
+
+    #[test]
+    fn cached_address_is_invalidated_by_register_writes_and_calls() {
+        use crate::encode::*;
+        use crate::inst::*;
+        let add = |rd| enc_alu_imm12(AluOp::Add, Size::X, rd, 1, 8, false);
+        assert!(super::keeps_address_regs(add(3), 17, 1));
+        for rd in [1, 17] { assert!(!super::keeps_address_regs(add(rd), 17, 1)); }
+        assert!(!super::keeps_address_regs(add(31), 17, 31));
+        let load = |rd| enc_ldst_uimm(ldst_base_load(LoadOp::X64), rd, 17, 0);
+        assert!(super::keeps_address_regs(load(3), 17, 1));
+        for rd in [1, 17] { assert!(!super::keeps_address_regs(load(rd), 17, 1)); }
+        for instruction in [0x9400_0000, 0xd65f_03c0] {
+            assert!(!super::keeps_address_regs(instruction, 17, 1));
+        }
+    }
 
     #[test]
     fn removed_code_takes_its_line_rows() {
