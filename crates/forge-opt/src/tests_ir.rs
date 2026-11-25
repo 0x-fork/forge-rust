@@ -11614,3 +11614,42 @@ block5:
         check_runs(&src, &m, &runs);
     }
 }
+
+#[test]
+fn niche_dispatch_switches_on_the_raw_tag() {
+    let src = r#"
+func @dispatch(i32) -> i64 export {
+block0(raw: i32):
+  offset = iconst.i32 4294967287
+  relative = iadd raw, offset
+  limit = iconst.i32 5
+  inside = icmp ule relative, limit
+  wide = uext.i64 relative
+  one = iconst.i64 1
+  tagged = iadd wide, one
+  zero = iconst.i64 0
+  tag = select inside, tagged, zero
+  switch tag, block4 [0: block1, 1: block2, 3: block3]
+block1:
+  a = iconst.i64 17
+  return a
+block2:
+  b = iconst.i64 23
+  return b
+block3:
+  c = iconst.i64 41
+  return c
+block4:
+  d = iconst.i64 99
+  return d
+}
+"#;
+    for src in [src.to_owned(), src.replace("4294967287", "2"), src.replace("zero = iconst.i64 0", "zero = iconst.i64 1")] {
+        let m = passes(&src, &["eqprop", "dce"]);
+        let result = whole(&m, "dispatch");
+        assert_not(&result, "select");
+        assert_has(&result, "switch v0");
+        let runs: Vec<_> = (0..20).chain([u32::MAX - 8, u32::MAX]).map(|n| ("dispatch", vec![Val::new(forge_ir::Type::I32, n as u128)])).collect();
+        check_runs(&src, &m, &runs);
+    }
+}

@@ -20,7 +20,7 @@ use crate::PassCtx;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let a = niche_eq_run(f) | value_eq_run(f) | eq_run(f, cx);
+    let a = niche_eq_run(f) | niche_switch_run(f) | value_eq_run(f) | eq_run(f, cx);
     ult_run(f) | a
 }
 
@@ -416,6 +416,32 @@ fn niche_eq_run(f: &mut Function) -> bool {
             f.insts[term.index()] = InstData::Brif { cond: value, then_dest, else_dest };
             changed = true;
         }
+    }
+    changed
+}
+
+fn niche_switch_run(f: &mut Function) -> bool {
+    let mut changed = false;
+    for block in f.layout.clone() {
+        let Some(term) = f.terminator(block) else { continue };
+        let InstData::Switch { arg, table } = *f.inst(term) else { continue };
+        let Some(tag) = niche_tag(f, arg, false) else { continue };
+        if tag.max > 32 || f.value_type(tag.raw).bits() > 64 { continue; }
+        let old = &f.switches[table.index()];
+        let dest = |value: u128| old.cases.iter().find(|c| c.0 as u128 == value).map_or(old.default, |c| c.1);
+        let default = dest(tag.fallback);
+        let mask = f.value_type(tag.raw).mask() as u128;
+        let mut cases = Vec::new();
+        for relative in 0..=tag.max {
+            let target = dest(relative + tag.delta);
+            if target != default {
+                cases.push(((relative.wrapping_sub(tag.offset) & mask) as u64, target));
+            }
+        }
+        cases.sort_unstable_by_key(|c| c.0);
+        let table = f.create_switch(SwitchData { cases, default });
+        f.insts[term.index()] = InstData::Switch { arg: tag.raw, table };
+        changed = true;
     }
     changed
 }
