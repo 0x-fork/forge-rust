@@ -1118,7 +1118,10 @@ fn marker_reason(marker: &Path) -> String {
 /// happen here, behind cargo's back.
 fn note_backend_failure(ctx: &Ctx, inv: &Invocation, marker: &Path, code: Option<i32>, stderr: &[u8]) {
     let text = String::from_utf8_lossy(stderr);
-    let blamed = text.lines().find(|l| l.contains("rustc_codegen_forge"));
+    // The plugin names itself in what it does not support; a failure of
+    // Forge's own code generation (register allocation, encoding...) says
+    // `forge failed to compile <module>`.
+    let blamed = text.lines().find(|l| l.contains("rustc_codegen_forge") || l.contains("forge failed to compile "));
     let crashed = code.is_none() || text.contains("internal compiler error") || text.contains("the compiler unexpectedly panicked");
     if blamed.is_none() && !crashed {
         return;
@@ -2334,6 +2337,22 @@ mod tests {
         f.ctx.session = Some(session.clone());
         session_line(&f.ctx, "hit", "foo", 1, 0, "");
         assert!(!session.exists());
+    }
+
+    #[test]
+    fn a_failure_of_forge_code_generation_falls_back_to_llvm() {
+        let stderr = "{\"$message_type\":\"diagnostic\",\"message\":\"forge failed to compile foo.abc-cgu.0: register allocation failed: f: vreg %55 is live into the entry block\"}\n\
+            error: could not compile `foo` (lib) due to 1 previous error\n";
+        let f = Fixture::new("codegen-failure");
+        let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
+        let marker = llvm_only_marker(&f.ctx, &inv);
+        note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr.as_bytes());
+        assert_eq!(marker_reason(&marker), "forge failed to compile foo.abc-cgu.0: register allocation failed: f: vreg %55 is live into the entry block");
+        // An error of the crate itself is not the backend's.
+        let other = Fixture::new("crate-error");
+        let marker = llvm_only_marker(&other.ctx, &inv);
+        note_backend_failure(&other.ctx, &inv, &marker, Some(1), b"{\"message\":\"mismatched types\"}\n");
+        assert!(!marker.exists());
     }
 
     #[test]
