@@ -11477,3 +11477,17 @@ fn dense_exhaustive_dispatch_preserves_its_unreachable_default() {
     let runs = (0..4).map(|k| ("dispatch", vec![Val::new(forge_ir::Type::I64, k)])).collect::<Vec<_>>();
     check_runs(src, &m, &runs);
 }
+
+#[test]
+fn inlining_does_not_charge_for_zero_extensions_of_word_loads() {
+    use std::fmt::Write;
+    let mut src = String::from("func @words(i64) -> i64 export {\nblock0(p: i64):\n");
+    for i in 0..16 {
+        writeln!(src, "  w{i} = load.i32 p+{}\n  x{i} = uext.i64 w{i}", i * 4).unwrap();
+    }
+    src.push_str("  s1 = bxor x0, x1\n");
+    for i in 2..16 { writeln!(src, "  s{i} = bxor s{}, x{i}", i - 1).unwrap(); }
+    src.push_str("  return s15\n}\nfunc @caller(i64) -> i64 export {\nblock0(p: i64):\n  r = call @words(p)\n  return r\n}\n");
+    let m = opt(&src, OptLevel::O2, &[]);
+    assert_not(&whole(&m, "caller"), "call @words");
+}

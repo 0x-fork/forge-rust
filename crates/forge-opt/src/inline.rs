@@ -85,6 +85,13 @@ fn inst_cost(f: &Function, i: Inst) -> usize {
     match f.inst(i) {
         // (An `invoke` falls through to its normal edge.)
         InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } | InstData::Invoke { .. } => 0,
+        // These annotations and narrowing operations share the input's
+        // register. Integer loads and comparisons already clear their high
+        // bits, so widening their result adds no instruction either.
+        InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Trunc, .. } => 0,
+        InstData::Unary { op: UnaryOp::Uext, arg, .. }
+            if matches!(f.value_inst_data(*arg), Some(InstData::Load { ty, .. }) if ty.is_int() && ty.bits() <= 32)
+                || matches!(f.value_inst_data(*arg), Some(InstData::Icmp { .. })) => 0,
         InstData::Call { args, .. } => 2 + args.len() / 2,
         InstData::CallIndirect { args, .. } => 3 + args.len() / 2,
         InstData::Switch { table, .. } => 2 + f.switches[table.index()].cases.len() / 2,
