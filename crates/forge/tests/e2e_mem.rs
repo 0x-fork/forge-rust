@@ -1785,3 +1785,54 @@ int main(void) {
         assert_eq!(common::run_opt("partial_alias_wrap", ir, c, opt).trim(), "1", "{opt:?}");
     }
 }
+
+/// Values spilled across a call and permuted around a loop, in a frame far
+/// over 32 KB: the parallel moves go stack to stack (and constants into
+/// spill slots) at offsets beyond the `ldr`/`str` immediate, through x17.
+#[test]
+fn spill_moves_in_a_frame_over_32k() {
+    require_cc!();
+    // Over 4096 spill slots: the slots at the top are past 32 KB from sp.
+    let n = 4200;
+    let vals = |p: &str| (0..n).map(|k| format!("{p}{k}")).collect::<Vec<_>>();
+    let mut ir = String::from("decl @c_fill(i64) -> i64 import\nfunc @perm(i64) -> i64 export {\n  ss0 = slot 64 align 8\nblock0(cnt: i64):\n  zi = iconst.i64 0\n");
+    for k in 0..n {
+        ir += &format!("  c{k} = iconst.i64 {}\n", k + 1);
+    }
+    ir += &format!("  jump block1(zi, {})\n", vals("c").join(", "));
+    ir += &format!("block1(i: i64, {}):\n", vals("a").iter().map(|a| format!("{a}: i64")).collect::<Vec<_>>().join(", "));
+    ir += "  p = stack_addr ss0+8\n  store i, p\n  r = call @c_fill(p)\n  t = iadd a0, r\n  one = iconst.i64 1\n  i1 = iadd i, one\n  more = icmp slt i1, cnt\n";
+    let mut next = vals("a")[1..].to_vec();
+    next.push("t".into());
+    ir += &format!("  brif more, block2, block3\nblock2:\n  jump block1(i1, {})\nblock3:\n", next.join(", "));
+    ir += "  s0 = iadd a0, i1\n";
+    for k in 1..n {
+        ir += &format!("  m{k} = imul a{k}, c{}\n  s{k} = iadd s{}, m{k}\n", k % 7, k - 1);
+    }
+    ir += &format!("  return s{}\n}}\n", n - 1);
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t perm(int64_t);
+int64_t c_fill(int64_t *p) { return *p * 3 + 1; }
+static int64_t ref(int64_t cnt) {
+  int64_t a[4200], c[4200];
+  for (int k = 0; k < 4200; k++) c[k] = a[k] = k + 1;
+  int64_t i = 0;
+  for (;;) {
+    int64_t t = a[0] + i * 3 + 1;
+    i++;
+    if (!(i < cnt)) break;
+    for (int k = 0; k < 4199; k++) a[k] = a[k + 1];
+    a[4199] = t;
+  }
+  int64_t s = a[0] + i;
+  for (int k = 1; k < 4200; k++) s += a[k] * c[k % 7];
+  return s;
+}
+int main(void) { printf("%d %d\n", perm(100) == ref(100), perm(3) == ref(3)); return 0; }
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("perm", &ir, c, opt), "1 1\n", "{opt:?}");
+    }
+}

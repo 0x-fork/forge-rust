@@ -1478,6 +1478,10 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
                 c.0 = shift(c.0);
             }
         }
+        // A line-table row of removed code goes with it: `shift` would leave
+        // it past the code that now ends there (a removed tail at the end
+        // of the function: past the end of the function).
+        ec.lines.retain(|l| merges.get(merges.partition_point(|m| m.1 <= l.0)).is_none_or(|m| l.0 < m.0));
         for l in ec.lines.iter_mut() {
             l.0 = shift(l.0);
         }
@@ -3165,7 +3169,20 @@ impl Emitter<'_> {
         } else {
             // (bit 26 set: rt is a SIMD&FP register, v17 does not clash.)
             if (rt == 17 && base_word & (1 << 26) == 0) || base == 17 {
-                return err(format!("internal: x17 used as data register in a large-offset access (off {off})"));
+                // x17 is the data or the base (a stack-to-stack move or a
+                // rematerialized constant, in a frame over 32 KB): the
+                // offset goes in x16, which may hold the scratch value of
+                // the same parallel move, so it is saved below sp around
+                // the access. (Lowering sp keeps the frame above it safe.)
+                if rt == 16 && base_word & (1 << 26) == 0 {
+                    return err(format!("internal: x16 and x17 both taken in a large-offset access (off {off})"));
+                }
+                let off = if base == 31 { off + 16 } else { off };
+                self.put(enc_ldp_stp(false, false, 3, 16, 31, 31, -16));
+                materialize_const(16, off as u64, Size::X, |w| self.put(w));
+                self.put(enc_ldst_reg(base_word, rt, base, 16, 3, false));
+                self.put(enc_ldp_stp(true, false, 1, 16, 31, 31, 16));
+                return Ok(());
             }
             materialize_const(17, off as u64, Size::X, |w| self.put(w));
             self.put(enc_ldst_reg(base_word, rt, base, 17, 3, false));
@@ -3853,6 +3870,19 @@ mod lsda_tests {
         });
     }
     use forge_codegen::CallSite;
+
+    #[test]
+    fn removed_code_takes_its_line_rows() {
+        // 18 words; the last three (a tail merged into a copy elsewhere)
+        // go. A line row inside them would point past the new end.
+        let mut ec = super::EmitCtx { code: [0xd503_201fu32; 18].into_iter().flat_map(u32::to_le_bytes).collect(), ..Default::default() };
+        ec.lines = vec![(0, 1), (40, 2), (60, 3), (68, 4), (72, 5)];
+        let mut state = vec![0u8; 18];
+        state[15..].fill(1);
+        assert_eq!(super::remove_code(&mut ec, &[(60, 72, 60, 60)], &state), 12);
+        assert_eq!(ec.code.len(), 60);
+        assert_eq!(ec.lines, vec![(0, 1), (40, 2), (60, 5)]);
+    }
 
     #[test]
     fn only_a_known_nounwind_direct_call_can_join_a_gap() {
