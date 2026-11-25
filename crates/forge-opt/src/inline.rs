@@ -1874,7 +1874,9 @@ fn inline_into(
                 if pad && decls.func(callee).inline != InlineHint::Always {
                     choice = choice.filter(|&(cost, partial)| !partial && cost <= CLEANUP_THRESHOLD);
                 }
-                if xcrate(callee) && decls.func(callee).inline != InlineHint::Always {
+                // This only caps an accepted candidate. A rejected call may
+                // name a cycle head whose body is intentionally not ready.
+                if choice.is_some() && xcrate(callee) && decls.func(callee).inline != InlineHint::Always {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     if !single {

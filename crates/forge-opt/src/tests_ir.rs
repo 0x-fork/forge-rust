@@ -8877,6 +8877,67 @@ fn a_pre_optimized_body_takes_what_its_crate_could_not_see() {
     assert_has(&whole(&m, "check"), "call @boom");
 }
 
+/// A cycle head is deliberately processed after its caller. Cross-module
+/// cost limits must only inspect bodies already accepted for inlining.
+#[test]
+fn cross_crate_inline_keeps_an_unprocessed_cycle_head() {
+    let caller = parse(r#"
+decl @recur(i64) -> i64 import
+decl @leaf(i64) -> i64 import
+func @entry(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  positive = icmp sgt n, z
+  brif positive, block1, block2
+block1:
+  r = call @recur(n)
+  return r
+block2:
+  v = call @leaf(n)
+  return v
+}
+"#);
+    // Make recur larger than entry so cycle breaking selects it as the
+    // head. The leaf dependency makes entry enter the inlining walk.
+    let callees = parse(r#"
+decl @entry(i64) -> i64 import
+func @recur(i64) -> i64 hidden {
+block0(n: i64):
+  one = iconst.i64 1
+  a = isub n, one
+  b = iadd a, one
+  c = isub b, one
+  d = iadd c, one
+  e = isub d, one
+  f = iadd e, one
+  g = isub f, one
+  r = call @entry(g)
+  return r
+}
+func @leaf(i64) -> i64 hidden {
+block0(n: i64):
+  return n
+}
+"#);
+    let orig = forge_ir::merge_modules(vec![caller, callees]);
+    for level in [OptLevel::O2, OptLevel::O3] {
+        let mut m = orig.clone();
+        for body in m.bodies.iter_mut().flatten() {
+            body.pre_opt = true;
+        }
+        crate::optimize_module_hooked(&mut m, level, Some(&mut |m: &Module| {
+            assert_has(&text(m, "entry"), "call @recur");
+            assert_not(&text(m, "entry"), "call @leaf");
+        }));
+        verify_module(&m).unwrap();
+        let entry = m.decls.func_by_name("entry").unwrap();
+        for n in [0, 1, 3] {
+            let args = [Val::i64(n)];
+            check_refines(&run_outcome(&orig, entry, &args, 10000), &run_outcome(&m, entry, &args, 10000)).unwrap();
+        }
+    }
+}
+
 /// In a whole program, the calls of functions nothing reaches do not count:
 /// the callee has one call site, moves into its caller and disappears.
 #[test]
