@@ -11234,3 +11234,34 @@ fn reflected_crc_byte_uses_the_target_crc_or_one_nibble_table() {
         }
     }
 }
+
+#[test]
+fn assembled_loads_are_reused_until_a_write_invalidates_them() {
+    let src = r#"
+func @read(i64, i32) -> i64, i64, i64 export {
+block0(p: i64, new: i32):
+  low = load.i32 p
+  high = load.i32 p+4
+  first = load.i64 p
+  second = load.i64 p
+  store new, p+4
+  third = load.i64 p
+  return first, second, third
+}
+func @run(i32, i32, i32) -> i64, i64, i64 export {
+  ss0 = slot 8 align 8
+block0(a: i32, b: i32, c: i32):
+  p = stack_addr ss0
+  store a, p
+  store b, p+4
+  x, y, z = call @read(p, c)
+  return x, y, z
+}
+"#;
+    let m = passes(src, &["cse"]);
+    let t = text(&m, "read");
+    assert_eq!(count(&t, "bor "), 2, "{t}");
+    for level in [OptLevel::O2, OptLevel::O3] {
+        opt(src, level, &[("run", vec![Val::i32(0x12345678), Val::i32(0x31415926), Val::i32(-1)])]);
+    }
+}
