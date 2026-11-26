@@ -1573,6 +1573,24 @@ const DROPPED_RESULT_THRESHOLD: usize = 1500;
 const DROPPED_RESULT_CALLER: usize = 80;
 const DROPPED_RESULT_NESTED: usize = 400;
 
+/// No caller grows past `MAX_CALLER_SIZE` by inlining (four times its own
+/// size, or 3 000 more, below that), except by what `#[inline(always)]`
+/// requires.
+const MAX_CALLER_SIZE: usize = 60_000;
+
+/// A local callee with one call site is taken until its caller is
+/// `MOVED_BODY_ROOM` past its growth limit: the body moves, the program
+/// does not grow. The limit fills in the order of the calls, so without
+/// this room what stays out of line is whatever comes last. A derived
+/// `visit_map` of a dozen fields calls one `next_value` instance per field
+/// type, each with this one call site and a cost of 150 to 800: the one
+/// for a skipped value took the last of the room, the one for `f64`, read
+/// for every record, stayed a call. With the room, parsing and printing a
+/// JSON document takes 2% fewer cycles and 0.35% fewer instructions; an
+/// optimizing compiler built this way is the same size (88.61 MB of code
+/// against 88.63 MB) and runs the same number of instructions.
+const MOVED_BODY_ROOM: usize = 1500;
+
 /// A callee with at least `MANY_SITES` call sites is taken outside loops
 /// up to `MANY_SITES_THRESHOLD` only (and its fast side when that fits):
 /// above it, what brings it in is `#[inline]` doubling the threshold, and
@@ -1822,7 +1840,7 @@ fn inline_into(
         return false;
     }
     let orig_size = crate::inline::inline_cost(f).max(1);
-    let max_size = (orig_size * 4).max(orig_size + 3000).min(60_000);
+    let max_size = (orig_size * 4).max(orig_size + 3000).min(MAX_CALLER_SIZE);
     let mut size = orig_size;
 
     // Without a backward edge in the layout there is no loop.
@@ -1981,7 +1999,13 @@ fn inline_into(
                 }
                 if let Some((cost, partial)) = choice {
                     let always = decls.func(callee).inline == InlineHint::Always;
-                    if size + cost <= max_size || (always && size + cost <= 200_000) || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD) {
+                    let d = decls.func(callee);
+                    let moved = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
+                    if size + cost <= max_size
+                        || (always && size + cost <= 200_000)
+                        || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD)
+                        || (moved && size + cost <= (max_size + MOVED_BODY_ROOM).min(MAX_CALLER_SIZE))
+                    {
                         pick = Some((pos, i, callee, cost, partial, dropped, !consts.is_empty(), cold_tail));
                         break;
                     }

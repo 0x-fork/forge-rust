@@ -11738,3 +11738,26 @@ block0(v0: i64):
     assert_has(&text(&m, "restored"), "store notrap v2, v0");
     assert_has(&text(&m, "narrow"), "store notrap v2, v0+4");
 }
+
+#[test]
+fn a_callee_with_one_call_site_gets_room_past_the_growth_limit() {
+    // Six local functions of about 800 with one call site each, in a
+    // caller that may grow by 3 000: the limit is reached after three.
+    // The next two still move into the caller, the sixth stays a call.
+    use std::fmt::Write;
+    let mut src = String::new();
+    for p in 0..6 {
+        writeln!(src, "func @p{p}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n  k = iconst.i64 {}\n  v0 = bxor x, k", p + 3).unwrap();
+        for k in 0..400 {
+            writeln!(src, "  a{k} = imul v{k}, y\n  v{} = iadd a{k}, x", k + 1).unwrap();
+        }
+        src.push_str("  return v400\n}\n");
+    }
+    src.push_str("func @all(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  r0 = call @p0(x, y)\n");
+    for p in 1..6 {
+        writeln!(src, "  r{p} = call @p{p}(r{}, y)", p - 1).unwrap();
+    }
+    src.push_str("  return r5\n}\n");
+    let m = opt(&src, OptLevel::O3, &[("all", vec![Val::u64(7), Val::u64(3)])]);
+    assert_eq!(count(&text(&m, "all"), "call @p"), 1, "{}", text(&m, "all").lines().filter(|l| l.contains("call")).collect::<Vec<_>>().join("\n"));
+}
