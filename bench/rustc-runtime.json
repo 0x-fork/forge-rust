@@ -11196,5 +11196,71 @@
       }
     ],
     "limitation": "Inlining differs between the compilers. These samples identify investigation leads; they do not precisely attribute the cycle gap, and function families may overlap."
-  }
+  },
+  "rounds": [
+    {
+      "base": "942936e",
+      "rustc_source": "8eb778d04094d3af4b26580cab327e0413eb1e02",
+      "method": "Fresh stage-1 rustc builds. Nine interleaved metadata compilations of each offline cargo check workload. Separate executables and two warmups per lane. Independent minima from /usr/bin/time -l. Crate versions and effective features match the prior round.",
+      "ratios_against_reference": {
+        "regex-syntax": {
+          "before": {
+            "cycles": 1.00783,
+            "instructions": 0.98873
+          },
+          "after": {
+            "cycles": 1.00104,
+            "instructions": 0.98654
+          }
+        },
+        "syn": {
+          "before": {
+            "cycles": 1.03819,
+            "instructions": 1.00149
+          },
+          "after": {
+            "cycles": 0.99377,
+            "instructions": 1.00114
+          }
+        },
+        "serde_json": {
+          "before": {
+            "cycles": 1.04114,
+            "instructions": 1.00508
+          },
+          "after": {
+            "cycles": 1.04738,
+            "instructions": 1.00538
+          }
+        },
+        "hashbrown": {
+          "before": {
+            "cycles": 1.05051,
+            "instructions": 1.00071
+          },
+          "after": {
+            "cycles": 1.02025,
+            "instructions": 1.00128
+          }
+        }
+      },
+      "parity_reached": false,
+      "retained_fixes": [],
+      "reproducibility": "Two launchers sharing the exact Forge driver differed by up to 4.3% in minimum cycles with separate executables. The before and after batches use the same compiler code. Early driver-swap batches were excluded from decisions after instruction counts varied with reloads.",
+      "profiling": {
+        "syn_instruction_delivery": "Five alternating CPU counter traces. P-core cycles rose by 902M in aggregate. The cycle-weighted delivery category rose by 584M, about 65% of that increase. The driver text occupied 88.9 MB versus 56.4 MB. Equal-sized execution samples touched 834 versus 709 distinct 16 KiB code pages.",
+        "syn_type_interning_and_trait_search": "Estimated inclusive cycles across five traces rose by 69M for intern_ty and 103M for evaluate_goal. Probe callbacks accounted for 171M estimated self cycles in Forge. Callback and caller boundaries differ between builds.",
+        "syn_drop_checking": "Estimated self cycles rose from 111M to 166M. Inclusive cycles fell from 1,133M to 952M. The hot drop-check helper grew from 2.1 KB to 6.7 KB.",
+        "hashbrown": "Three alternating traces. P-core cycles rose by 207M and the cycle-weighted delivery category rose by 123M. Interner probe callbacks accounted for 43M estimated self cycles in Forge. Inclusive cycles attributed to trait search and intern_ty were similar across builds.",
+        "limitation": "The delivery category and sampled code addresses are indirect evidence. The available template did not expose direct L1I misses, instruction TLB misses or branch mispredict counts."
+      },
+      "screened": {
+        "layout": "Function and loop alignment, jump tables after code, literal placement, cold block placement, and call clustering gave mixed workload results. A separate section moved 2.44 MB of cold functions out of the primary text section. Profiled function ordering and cold section placement gave mixed workload results.",
+        "inlining_and_frames": "Smaller large-function budgets, sharing cold inline paths, probe callback inlining, leaner frames, redirected tail calls, and adjacent saves failed the cycle gate or the confirmation batch. Disabling fast-path splitting or doubling its budget also failed the gate.",
+        "dependencies_and_dispatch": "Conditional stack materialization removed stores and reloads on a trait-search skip path. Probe-mask deferral, shorter dispatch, and bit-test fusion changed native code. Endpoint simplification and selective long bit branches improved three workloads in their first batch and failed to reproduce the gains."
+      },
+      "workspace_release_tests": "passed",
+      "benchmark_output_check": "All 11 standalone programs and both application benchmarks matched the reference output."
+    }
+  ]
 }
