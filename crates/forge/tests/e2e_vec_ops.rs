@@ -479,6 +479,10 @@ fn composite_cases() -> Vec<Case> {
         scase("m = vimul.i32x4 a, b\n  s = viadd.i32x4 m, c\n  r = vreduce_iadd.i32x4 s", Type::I32),
         scase("m = vfmul.f64x2 a, b\n  s = vfadd.f64x2 m, c\n  r = vreduce_fadd.f64x2 s", Type::F64),
         scase("m = vfmul.f32x4 a, a\n  r = vreduce_fadd.f32x4 m", Type::F32),
+        // A byte comparison may observe only one half of a duplicated word.
+        scase("word = extractlane.f64x2 a, 0\n  dup = splat.f64x2 word\n  mask = vicmp.i8x16 eq dup, b\n  r = extractlane.f64x2 mask, 0", Type::F64),
+        scase("word = extractlane.f64x2 a, 0\n  dup = splat.f64x2 word\n  mask = vicmp.i8x16 eq dup, b\n  r = extractlane.f64x2 mask, 1", Type::F64),
+        scase("word = extractlane.f64x2 a, 0\n  dup = splat.f64x2 word\n  first = vicmp.i8x16 eq dup, b\n  second = vicmp.i8x16 slt dup, c\n  lo = extractlane.i64x2 first, 0\n  hi = extractlane.i64x2 second, 1\n  r = bxor lo, hi", Type::I64),
         // compare -> select -> reduce
         scase("m = vicmp.i16x8 sgt a, b\n  x = vselect m, a, b\n  r = vreduce_smax.i16x8 x", Type::I16),
         // conversions round trip

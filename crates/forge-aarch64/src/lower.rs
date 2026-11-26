@@ -46,6 +46,10 @@ pub struct LowerCtx {
     alias: Vec<u32>,
     /// Block params known to be zero-extended (see `find_zext_params`).
     zext_param: Vec<bool>,
+    /// Vector values whose upper 64 bits reach an observable use.
+    high_vector: Vec<bool>,
+    /// Block params whose whole 64-bit register is zero-extended.
+    zext64_param: Vec<bool>,
     zext_edges: Vec<(Value, Value)>,
     // per inst
     fused: Vec<bool>,
@@ -345,6 +349,7 @@ impl<'a> Lower<'a> {
             }
         }
 
+        self.find_high_vector_uses();
         self.plan_constant_hoisting();
 
         self.find_zext_params();
@@ -374,6 +379,7 @@ impl<'a> Lower<'a> {
         reuse_consts(&mut c.insts, &mut c.mblocks, &mut c.args_pool, &c.call_infos, &c.fresh_const, &mut c.pair_gone);
         combine_extracts(c);
         pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class);
+        sink_edge_increments(c);
         self.plan_emission(entry);
         Ok(())
     }
@@ -484,6 +490,35 @@ impl<'a> Lower<'a> {
         c.insts = out;
         c.late_consts = consts;
         c.late_consts.clear();
+    }
+
+    /// Integer comparisons act independently on each lane. A chain ending
+    /// only in low-half extracts does not need the upper half of its inputs.
+    /// Every other vector use is conservatively treated as reading all lanes.
+    fn find_high_vector_uses(&mut self) {
+        let f = self.f;
+        self.c.high_vector.clear();
+        self.c.high_vector.resize(f.values.len(), false);
+        let mut work = Vec::new();
+        let mark = |v: Value, high: &mut Vec<bool>, work: &mut Vec<Value>| {
+            let v = f.resolve(v);
+            if f.value_type(v) == Type::V128 && !high[v.index()] {
+                high[v.index()] = true;
+                work.push(v);
+            }
+        };
+        for (_, i) in f.layout_insts() {
+            match f.inst(i) {
+                InstData::VIcmp { .. } => {},
+                InstData::ExtractLane { shape, lane, .. } if (*lane as u32 + 1) * shape.lane_bits() <= 64 => {},
+                _ => f.for_each_arg(i, |v| mark(v, &mut self.c.high_vector, &mut work)),
+            }
+        }
+        while let Some(v) = work.pop() {
+            if let Some(&InstData::VIcmp { args, .. }) = f.value_inst_data(v) {
+                for a in args { mark(a, &mut self.c.high_vector, &mut work); }
+            }
+        }
     }
 
     /// Loop-invariant constant hoisting (forge-opt leaves constants in
@@ -823,6 +858,9 @@ impl<'a> Lower<'a> {
     fn known_zext(&self, v: Value) -> bool {
         let v = self.f.resolve(v);
         let ty = self.ty(v);
+        if self.c.zext64_param.get(v.index()).copied().unwrap_or(false) {
+            return true;
+        }
         match self.f.value_def(v) {
             ValueDef::Result(i, n) => match self.f.inst(i) {
                 InstData::Load { ty, .. } => ty.is_int(),
@@ -830,6 +868,8 @@ impl<'a> Lower<'a> {
                 InstData::Unary { op: UnaryOp::Uext, .. } => true,
                 InstData::Iconst { .. } => true,
                 InstData::Overflow { .. } => n == 1,
+                InstData::Select { .. } => ty == Type::I32,
+                InstData::Binary { op: BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax, .. } => ty == Type::I32,
                 InstData::AtomicLoad { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } => true,
                 // umov / fmov w, s / reductions zero the upper bits.
                 InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => !shape.is_float(),
@@ -854,8 +894,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Marks the 8- and 16-bit block params that only receive values
-    /// zero-extended in the low 32 bits of their registers (the moves into
+    /// Tracks narrow block params that only receive zero-extended values:
+    /// separately for the low 32 bits and the full register (the moves into
     /// a param copy whole registers): a drop flag, a `bool` merged from
     /// constants, compare results and other such params. Testing one is
     /// then `cbz w` instead of `tst w, #0xff; b.eq`. Not the params of the
@@ -865,6 +905,8 @@ impl<'a> Lower<'a> {
         let f = self.f;
         self.c.zext_param.clear();
         self.c.zext_param.resize(f.values.len(), false);
+        self.c.zext64_param.clear();
+        self.c.zext64_param.resize(f.values.len(), false);
         self.c.zext_edges.clear();
         let entry = f.entry_block();
         let mut any = false;
@@ -875,8 +917,9 @@ impl<'a> Lower<'a> {
             }
             for &p in f.block_params(b) {
                 let ty = f.value_type(p);
-                if ty.is_int() && ty.bits() < 32 {
-                    self.c.zext_param[p.index()] = true;
+                if ty.is_int() && ty.bits() <= 32 {
+                    self.c.zext_param[p.index()] = ty.bits() < 32;
+                    self.c.zext64_param[p.index()] = true;
                     any = true;
                 }
             }
@@ -892,10 +935,13 @@ impl<'a> Lower<'a> {
             f.for_each_dest(t, |bc| {
                 let args = f.list(bc.args);
                 for (k, &p) in f.block_params(bc.block).iter().enumerate() {
-                    if c.zext_param[p.index()] {
+                    if c.zext_param[p.index()] || c.zext64_param[p.index()] {
                         match args.get(k) {
                             Some(&a) if !invoke => c.zext_edges.push((p, f.resolve(a))),
-                            _ => c.zext_param[p.index()] = false,
+                            _ => {
+                                c.zext_param[p.index()] = false;
+                                c.zext64_param[p.index()] = false;
+                            }
                         }
                     }
                 }
@@ -905,6 +951,10 @@ impl<'a> Lower<'a> {
             let mut changed = false;
             for k in 0..self.c.zext_edges.len() {
                 let (p, a) = self.c.zext_edges[k];
+                if self.c.zext64_param[p.index()] && !self.known_zext(a) {
+                    self.c.zext64_param[p.index()] = false;
+                    changed = true;
+                }
                 if self.c.zext_param[p.index()] && !self.known_zext32(a) {
                     self.c.zext_param[p.index()] = false;
                     changed = true;
@@ -1428,6 +1478,10 @@ impl<'a> Lower<'a> {
             return k;
         }
         if let Some(d) = self.fusable(cond, user) {
+            if let Some(c) = self.boolean_compare_flags(d) {
+                self.fuse(d);
+                return CondBrKind::Cond(c);
+            }
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {
                     self.fuse(d);
@@ -1783,10 +1837,53 @@ impl<'a> Lower<'a> {
         float_cond(cc)
     }
 
+    /// Combine two single-use scalar comparisons without materializing
+    /// their booleans. Both comparisons already execute unconditionally.
+    fn boolean_compare_flags(&mut self, inst: Inst) -> Option<Cond> {
+        let (a, b, or, invert, constant) = match *self.f.inst(inst) {
+            InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [a, b] } => (a, b, op == BinaryOp::Bor, false, None),
+            InstData::Select { cond, args: [a, b] } => match (self.iconst(a), self.iconst(b)) {
+                (_, Some(0)) => (cond, a, false, false, Some(b)),
+                (Some(0), _) => (cond, b, false, true, Some(a)),
+                (_, Some(1)) => (cond, a, true, true, Some(b)),
+                (Some(1), _) => (cond, b, true, false, Some(a)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let ia = self.fusable(a, inst)?;
+        let ib = self.fusable(b, inst)?;
+        let InstData::Icmp { cc: ca, args: aa } = *self.f.inst(ia) else { return None };
+        let InstData::Icmp { cc: cb, args: ab } = *self.f.inst(ib) else { return None };
+        if self.ty(aa[0]).bits() > 64 || self.ty(ab[0]).bits() > 64 {
+            return None;
+        }
+        self.fuse(ia);
+        self.fuse(ib);
+        // Materialize all operands before setting NZCV. In particular,
+        // a rematerialized operand must not overwrite the first compare.
+        if let Some(v) = constant { self.consume(v); }
+        let narrow = self.ty(ab[0]).bits() < 32;
+        let rn = if narrow { self.ext32(ab[0], cb.is_signed()) } else { self.reg(ab[0]) };
+        let rm = if narrow { self.ext32(ab[1], cb.is_signed()) } else { self.reg(ab[1]) };
+        let first = self.emit_icmp(ca, aa[0], aa[1], Some(ia));
+        let first = if invert { first.invert() } else { first };
+        let second = int_cond(cb);
+        const TRUE: [u8; 14] = [4, 0, 2, 0, 8, 0, 1, 0, 2, 0, 0, 8, 0, 4];
+        let cond = if or { first.invert() } else { first };
+        let nzcv = TRUE[if or { second as usize } else { second.invert() as usize }];
+        self.emit(MInst::CCmp { sz: size_of(self.ty(ab[0])), rn, rm, nzcv, cond });
+        Some(second)
+    }
+
     /// Sets flags for a select/branch condition value; returns the condition
     /// that is true when `cond` is nonzero.
     fn cond_flags(&mut self, cond: Value, user: Inst) -> Cond {
         if let Some(d) = self.fusable(cond, user) {
+            if let Some(c) = self.boolean_compare_flags(d) {
+                self.fuse(d);
+                return c;
+            }
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {
                     self.fuse(d);
@@ -1876,7 +1973,12 @@ impl<'a> Lower<'a> {
         let max = cases[cases.len() - 1].0;
         let range = max.wrapping_sub(min).wrapping_add(1);
         if n >= 4 && range != 0 && range <= 3 * n && range <= 1 << 16 {
-            // Dense: bounds check + jump table.
+            // Dense: bounds check + jump table, unless the front end
+            // guarantees that the default can never be reached.
+            let default_insts = f.block_insts(default.block);
+            let exhaustive = self.decls.unreachable_traps && f.list(default.args).is_empty()
+                && default_insts.len() == 1
+                && matches!(*f.inst(default_insts[0]), InstData::Trap { code } if code.0 == 1);
             let sel = self.ext64(arg, false);
             let idx = if min == 0 {
                 sel
@@ -1890,13 +1992,17 @@ impl<'a> Lower<'a> {
                 }
                 rd
             };
-            let def_main = self.edge_target_ex(default, true);
-            let jt_id = self.new_mblock_id();
-            self.cmp_imm(idx, range - 1, Size::X);
-            self.emit(MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: def_main, not_taken: jt_id });
-            // Jump-table block.
-            let main_cur = std::mem::take(&mut self.c.cur);
-            self.dup_args(default);
+            let guarded = if exhaustive {
+                None
+            } else {
+                let def_main = self.edge_target_ex(default, true);
+                let jt_id = self.new_mblock_id();
+                self.cmp_imm(idx, range - 1, Size::X);
+                self.emit(MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: def_main, not_taken: jt_id });
+                let main_cur = std::mem::take(&mut self.c.cur);
+                self.dup_args(default);
+                Some((jt_id, main_cur))
+            };
             let def_jt = self.edge_target_ex(default, true);
             let start = self.c.jt_targets.len() as u32;
             let mut ci = 0;
@@ -1911,10 +2017,10 @@ impl<'a> Lower<'a> {
                 self.c.jt_targets.push(t);
             }
             self.emit(MInst::JumpTable { idx, start, len: range as u32 });
-            // The jump-table block must come before the edge blocks it
-            // created? Order does not matter for correctness.
-            self.push_aux(jt_id, (0, 0));
-            self.c.cur = main_cur;
+            if let Some((jt_id, main_cur)) = guarded {
+                self.push_aux(jt_id, (0, 0));
+                self.c.cur = main_cur;
+            }
         } else if self.ty(arg).bits() <= 32 && cases.iter().all(|c| c.0 <= u32::MAX as u64) {
             // The tests of a selector of at most 32 bits are `w` compares:
             // it only has to be extended to 32 bits, which a 32-bit value
@@ -2073,6 +2179,38 @@ fn access_of(mi: &MInst) -> Option<(AMode, i64)> {
         MInst::LoadPair { op, mem, .. } => Some((mem, 2 << op.log2())),
         MInst::StorePair { op, mem, .. } => Some((mem, 2 << op.log2())),
         _ => None,
+    }
+}
+
+/// Delay a loop-carried increment until after the old index's address uses.
+/// Otherwise both versions overlap during allocation, forcing an extra copy
+/// on the back edge. Only non-flag-setting immediate arithmetic is moved,
+/// within a block and before its result's first use or any control barrier.
+fn sink_edge_increments(c: &mut LowerCtx) {
+    let mut edge = vec![false; c.vreg_class.len()];
+    for v in &c.args_pool { edge[v.0 as usize] = true; }
+    for b in &c.mblocks {
+        let end = b.end as usize;
+        for i in b.start as usize..end {
+            let (rd, rn) = match c.insts[i] {
+                MInst::AluRRImm12 { op: AluOp::Add | AluOp::Sub, rd, rn, .. }
+                    if rd.is_virtual() && rn.is_virtual() && edge[rd.as_vreg().unwrap().0 as usize] => (rd, rn),
+                _ => continue,
+            };
+            let mut last = i;
+            for j in i + 1..end.min(i + 33) {
+                let mut next = c.insts[j];
+                if mem_effect(&next) == 2 && !matches!(next, MInst::Store { .. } | MInst::StorePair { .. }) { break; }
+                let (mut reads_old, mut blocked) = (false, false);
+                next.visit_operands(&c.call_infos, &mut |r, kind| {
+                    blocked |= *r == rd || (*r == rn && kind != OperandKind::Use);
+                    reads_old |= *r == rn && kind == OperandKind::Use;
+                });
+                if blocked { break; }
+                if reads_old { last = j; }
+            }
+            if last != i { c.insts[i..=last].rotate_left(1); }
+        }
     }
 }
 

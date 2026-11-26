@@ -182,6 +182,8 @@ struct Emitter<'a> {
     dead_ends: &'a mut Vec<u32>,
     /// `Some(b)`: x16 holds `sp + b` (see [`Emitter::far_disp`]).
     far_base: Option<i64>,
+    /// x17 holds this register plus this signed page displacement.
+    page_base: Option<(u32, i64)>,
     /// The instruction being emitted and the end of its block.
     at: u32,
     blk_end: u32,
@@ -207,29 +209,36 @@ fn far_base_of(off: i64, size: i64) -> (i64, u32) {
 /// runs after it only: a load or store with a plain offset (not into
 /// x16), or integer data processing into another register. Conservative:
 /// false for everything else.
-fn keeps_x16(w: u32) -> bool {
+fn keeps_address_regs(w: u32, scratch: u32, base: u32) -> bool {
+    // Direct branches preserve both registers. A successor may use this
+    // fact only when this is its sole predecessor.
+    if w & 0xfc00_0000 == 0x1400_0000 || w & 0xff00_0010 == 0x5400_0000
+        || w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000 {
+        return true;
+    }
     let (rt, rt2) = (w & 31, w >> 10 & 31);
     let gpr = w & (1 << 26) == 0;
+    // A memory instruction's register 31 denotes ZR, never SP.
+    let keeps = |r| r != scratch && (base == 31 || r != base);
     // ldp/stp, signed offset.
     if w & 0x3b80_0000 == 0x2900_0000 {
-        return !gpr || (rt != 16 && rt2 != 16);
+        return !gpr || (keeps(rt) && keeps(rt2));
     }
     // Unsigned scaled offset, unscaled offset, register offset.
     if w & 0x3b00_0000 == 0x3900_0000 || w & 0x3b20_0c00 == 0x3800_0000 || w & 0x3b20_0c00 == 0x3820_0800 {
-        return !gpr || rt != 16;
+        return !gpr || keeps(rt);
     }
     // Data processing, immediate or register: writes its rd only (31 may
     // be sp).
     if w & 0x1c00_0000 == 0x1000_0000 || w & 0x0e00_0000 == 0x0a00_0000 {
-        return rt != 16 && rt != 31;
+        return rt != scratch && rt != base;
     }
     false
 }
 
-/// Shortest epilogue (instructions, `ret` included) kept in one copy:
-/// the returns after the first branch to it. Shorter ones are repeated at
-/// every return (a branch saves little, and costs a taken branch).
-const SHARED_EPILOGUE_MIN: u32 = 4;
+/// Ordinary returns restore their frame directly, avoiding a taken branch.
+/// Share only epilogues of at least this many instructions, including ret.
+const SHARED_EPILOGUE_MIN: u32 = 12;
 
 type R<T> = Result<T, CodegenError>;
 
@@ -338,6 +347,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             block_cold: &mut ec.block_cold,
             dead_ends: &mut ec.dead_ends,
             far_base: None,
+            page_base: None,
             at: 0,
             blk_end: 0,
         };
@@ -346,6 +356,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.slot_off = slot_off;
         r?;
         num_insts -= merge_jump_tails(ec, long != 0);
+        num_insts -= fold_uniform_jump_tables(ec);
         // Resolve fixups.
         let mut ok = true;
         let mut short_test = false;
@@ -1431,6 +1442,52 @@ fn fuse_pre_index(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, stat
     remove_code(ec, merges, state)
 }
 
+/// Tail merging can make every entry of a jump table lead to the same
+/// instruction. Keep any preceding bounds guard, but replace the table's
+/// address/load/add/indirect-branch sequence with one direct branch.
+fn fold_uniform_jump_tables(ec: &mut EmitCtx) -> u32 {
+    let entry = |kind: FixKind| match kind {
+        FixKind::Jt8 { base, .. } => Some((base, 1)),
+        FixKind::Jt16 { base, .. } => Some((base, 2)),
+        FixKind::Jt32 { base } => Some((base, 4)),
+        _ => None,
+    };
+    let mut cuts = Vec::new();
+    let mut branches = Vec::new();
+    let mut k = 0;
+    while k < ec.fixups.len() {
+        let Some((base, width)) = entry(ec.fixups[k].kind) else { k += 1; continue };
+        let first = k;
+        let label = ec.fixups[k].label;
+        let target = ec.label_off[ec.forward[label as usize] as usize];
+        let mut same = target != NONE;
+        while k < ec.fixups.len() && entry(ec.fixups[k].kind) == Some((base, width)) {
+            same &= ec.label_off[ec.forward[ec.fixups[k].label as usize] as usize] == target;
+            k += 1;
+        }
+        if !same || base < 16 { continue; }
+        let end = align_up(ec.fixups[k - 1].at + width, 4);
+        let start = base - 12;
+        // The table and the three instructions following ADR have no
+        // independently reachable labels. Be conservative if that changes.
+        if ec.label_off.iter().any(|&p| start <= p && p < end) { continue; }
+        let adr = base - 16;
+        let w = u32::from_le_bytes(ec.code[adr as usize..adr as usize + 4].try_into().unwrap());
+        if w != enc_adr(16, 16) { continue; }
+        ec.code[adr as usize..adr as usize + 4].copy_from_slice(&enc_b(0).to_le_bytes());
+        for fx in &mut ec.fixups[first..k] { fx.kind = FixKind::Gone; }
+        branches.push(Fixup { at: adr, label, kind: FixKind::B26 });
+        cuts.push((start, end, start, start));
+    }
+    if cuts.is_empty() { return 0; }
+    cuts.sort_unstable();
+    let mut state = vec![0; ec.code.len() / 4];
+    for &(start, end, _, _) in &cuts { state[start as usize / 4..end as usize / 4].fill(1); }
+    ec.fixups.extend(branches);
+    remove_code(ec, &cuts, &state);
+    3 * cuts.len() as u32
+}
+
 /// Removes the code of `merges` (by position: start and end of the removed
 /// words, end of the tail whose labels move, end of its copy), the words
 /// `state` marks 1, and moves every recorded position. Returns the number
@@ -2041,6 +2098,12 @@ fn emit_body(
             npreds[t as usize] += 1;
         }
     }
+    // A landing pad can also have ordinary predecessors; an unwind edge
+    // invalidates any register state inherited from the preceding block.
+    let mut pads = vec![false; lc.num_mblock_ids as usize];
+    for mi in &lc.insts {
+        if let MInst::Invoke { pad, .. } = *mi { pads[forward[pad as usize] as usize] = true; }
+    }
     let mut prev_targets: Vec<u32> = Vec::new();
     // Block id -> index in `mblocks`.
     let mut index_of = vec![NONE; label_off.len()];
@@ -2051,8 +2114,11 @@ fn emit_body(
     }
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
-        // Branches lead here.
-        em.far_base = None;
+        let inherits = pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id) && !pads[mb.id as usize];
+        if !inherits {
+            em.far_base = None;
+            em.page_base = None;
+        }
         em.blk_end = mb.end;
         ek = edits.partition_point(|e| e.gap < mb.start);
         // A block that only traps: one per function. Later ones are the
@@ -2655,8 +2721,11 @@ impl Emitter<'_> {
 
     #[inline]
     fn put(&mut self, w: u32) {
-        if self.far_base.is_some() && !keeps_x16(w) {
+        if self.far_base.is_some() && !keeps_address_regs(w, 16, 31) {
             self.far_base = None;
+        }
+        if self.page_base.is_some_and(|(base, _)| !keeps_address_regs(w, 17, base)) {
+            self.page_base = None;
         }
         self.code.extend_from_slice(&w.to_le_bytes());
         self.num_insts += 1;
@@ -2843,7 +2912,7 @@ impl Emitter<'_> {
     /// The offset from x16 of a pair at `sp + off` that neither sp nor x29
     /// reaches. x16 is the scratch register of the emitter: it holds
     /// `sp + far_base` from the `add` emitted here until an instruction
-    /// that is not known to keep it ([`keeps_x16`], checked by `put`), or
+    /// that is not known to keep it ([`keeps_address_regs`], checked by `put`), or
     /// the end of the block. The `add` is emitted when `more(base)`, the
     /// pairs that follow within reach of that base, pay for it:
     ///
@@ -3057,10 +3126,10 @@ impl Emitter<'_> {
         };
         match to {
             Loc::Reg(p) if is_fpr(p) => self.fp_const(hw(p), bits, if sz == Size::W { FSize::S } else { FSize::D }),
-            Loc::Reg(p) => materialize_const(hw(p), bits, sz, |w| self.put(w)),
-            Loc::Scratch => materialize_const(16, bits, Size::X, |w| self.put(w)),
+            Loc::Reg(p) => self.int_const(hw(p), bits, sz),
+            Loc::Scratch => self.int_const(16, bits, Size::X),
             Loc::Stack(s) => {
-                materialize_const(17, bits, Size::X, |w| self.put(w));
+                self.int_const(17, bits, Size::X);
                 let off = self.spill_off(s);
                 self.store(StoreOp::X64, 17, 31, off)?;
             }
@@ -3068,6 +3137,20 @@ impl Emitter<'_> {
         }
         let _ = is_float;
         Ok(())
+    }
+
+    /// Three or four dependent moves cost more than a cached literal load.
+    /// Keep cheap constants in instructions and retain the existing fallback
+    /// for functions whose literal pool is out of range.
+    fn int_const(&mut self, rd: u32, bits: u64, sz: Size) {
+        if !self.no_pool && const_cost(bits, sz) >= 3 {
+            let bits = if sz == Size::W { bits & 0xffff_ffff } else { bits };
+            let idx = intern_literal(self.pool, bits as u128, if sz == Size::W { 4 } else { 8 });
+            self.pool_fix.push((self.pos(), idx));
+            self.put(enc_ldr_int_literal(sz, rd, 0));
+        } else {
+            materialize_const(rd, bits, sz, |w| self.put(w));
+        }
     }
 
     /// Materializes a scalar float constant into `rd`: `movi`/`fmov #imm`,
@@ -3188,10 +3271,36 @@ impl Emitter<'_> {
                 self.put(enc_ldp_stp(true, false, 1, 16, 31, 31, 16));
                 return Ok(());
             }
+            // Large fields often fit a shifted add/sub plus the load's
+            // displacement. Avoid constructing a multi-instruction constant.
+            // Try both adjacent pages so unaligned accesses near a page end
+            // can use a negative unscaled displacement.
+            let page = off.div_euclid(4096);
+            for high in [page, page + 1] {
+                if high.unsigned_abs() > 4095 {
+                    continue;
+                }
+                let low = off - high * 4096;
+                let scaled = low >= 0 && low % size == 0 && low / size < 4096;
+                if scaled || (-256..256).contains(&low) {
+                    self.address_page(base, high);
+                    self.put(if scaled { enc_ldst_uimm(base_word, rt, 17, (low / size) as u32) }
+                        else { enc_ldst_simm9(base_word, rt, 17, low as i32) });
+                    return Ok(());
+                }
+            }
             materialize_const(17, off as u64, Size::X, |w| self.put(w));
             self.put(enc_ldst_reg(base_word, rt, base, 17, 3, false));
         }
         Ok(())
+    }
+
+    fn address_page(&mut self, base: u32, high: i64) {
+        if self.page_base != Some((base, high)) {
+            let op = if high < 0 { AluOp::Sub } else { AluOp::Add };
+            self.put(enc_alu_imm12(op, Size::X, 17, base, high.unsigned_abs() as u16, true));
+            self.page_base = Some((base, high));
+        }
     }
 
     fn load(&mut self, op: LoadOp, rt: u32, base: u32, off: i64) -> R<()> {
@@ -3269,6 +3378,19 @@ impl Emitter<'_> {
             self.put(pair(16, d));
             return Ok(());
         }
+        if base != 17 && (fp || (r1 != 17 && r2 != 17)) && (off < -256 || off / size >= 4096) {
+            let page = off.div_euclid(4096);
+            for high in [page, page + 1] {
+                if high.unsigned_abs() <= 4095 {
+                    let low = off - high * 4096;
+                    if pair_fits(low, size) {
+                        self.address_page(base, high);
+                        self.put(pair(17, low as i32));
+                        return Ok(());
+                    }
+                }
+            }
+        }
         // A load overwriting the base register goes last.
         if load && r1 == base && !fp {
             self.access(base_word, log2, r2, base, off + size)?;
@@ -3336,7 +3458,7 @@ impl Emitter<'_> {
             MInst::BitRR { op, sz, rd, rn } => self.put(enc_bit(op, sz, h(rd), h(rn))),
             MInst::Bfm { signed, sz, rd, rn, immr, imms } => self.put(enc_bfm(signed, sz, h(rd), h(rn), immr, imms)),
             MInst::Extr { sz, rd, rn, rm, lsb } => self.put(enc_extr(sz, h(rd), h(rn), h(rm), lsb)),
-            MInst::LoadConst { sz, rd, value } => materialize_const(h(rd), value, sz, |w| self.put(w)),
+            MInst::LoadConst { sz, rd, value } => self.int_const(h(rd), value, sz),
             MInst::Mov { rd, rm } => self.mov_preg(rd.to_preg(), rm.to_preg()),
             MInst::FMov { rd, rn } => self.mov_preg(rd.to_preg(), rn.to_preg()),
             MInst::VMov { rd, rn } => self.vmov(rd.to_preg(), rn.to_preg()),
@@ -3532,9 +3654,17 @@ impl Emitter<'_> {
                 self.put(enc_cbz(true, Size::W, 16, off));
             }
             MInst::AtomicCas { size, ord, rd, rexp, rnew, rn, .. } => {
-                self.put(enc_alu_rrr(AluOp::Orr, Size::X, 16, 31, h(rexp)));
-                self.put(enc_cas(size, ord, 16, h(rnew), h(rn)));
-                self.put(enc_alu_rrr(AluOp::Orr, Size::X, h(rd), 31, 16));
+                // CAS ties its expected input to its result. The allocated
+                // result may overlap a dying address or desired input, so
+                // keep the scratch path for those layouts only.
+                let result = if h(rd) != 31 && h(rd) != h(rnew) && h(rd) != h(rn) { h(rd) } else { 16 };
+                if result != h(rexp) {
+                    self.put(enc_alu_rrr(AluOp::Orr, Size::X, result, 31, h(rexp)));
+                }
+                self.put(enc_cas(size, ord, result, h(rnew), h(rn)));
+                if h(rd) != result {
+                    self.put(enc_alu_rrr(AluOp::Orr, Size::X, h(rd), 31, result));
+                }
             }
             MInst::AtomicNand { size, ord, rd, rn, rv, .. } => {
                 let lop = match size {
@@ -3874,6 +4004,25 @@ mod lsda_tests {
         });
     }
     use forge_codegen::CallSite;
+
+    #[test]
+    fn cached_address_is_invalidated_by_register_writes_and_calls() {
+        use crate::encode::*;
+        use crate::inst::*;
+        let add = |rd| enc_alu_imm12(AluOp::Add, Size::X, rd, 1, 8, false);
+        assert!(super::keeps_address_regs(add(3), 17, 1));
+        for rd in [1, 17] { assert!(!super::keeps_address_regs(add(rd), 17, 1)); }
+        assert!(!super::keeps_address_regs(add(31), 17, 31));
+        let load = |rd| enc_ldst_uimm(ldst_base_load(LoadOp::X64), rd, 17, 0);
+        assert!(super::keeps_address_regs(load(3), 17, 1));
+        for rd in [1, 17] { assert!(!super::keeps_address_regs(load(rd), 17, 1)); }
+        for instruction in [0x1400_0000, 0x5400_0000, 0xb400_0000, 0x3600_0000] {
+            assert!(super::keeps_address_regs(instruction, 17, 1));
+        }
+        for instruction in [0x9400_0000, 0xd65f_03c0] {
+            assert!(!super::keeps_address_regs(instruction, 17, 1));
+        }
+    }
 
     #[test]
     fn removed_code_takes_its_line_rows() {

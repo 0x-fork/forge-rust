@@ -40,6 +40,8 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     use AluOp::*;
     let mut v: Vec<(String, Vec<u32>)> = Vec::new();
     let mut c = |asm: &str, w: u32| v.push((asm.to_string(), vec![w]));
+    c("ldr x7, .+8", enc_ldr_int_literal(Size::X, 7, 8));
+    c("ldr w3, .-4", enc_ldr_int_literal(Size::W, 3, -4));
     // add/sub/logical register
     c("add x1, x2, x3", enc_alu_rrr(Add, Size::X, 1, 2, 3));
     c("add w1, w2, w3", enc_alu_rrr(Add, Size::W, 1, 2, 3));
@@ -689,5 +691,259 @@ fn eight_reflected_crc_steps_use_one_crc_instruction_on_apple_silicon() {
             assert_eq!(count, usize::from(expect_crc), "{triple} wrong_bit={wrong_bit}");
             if expect_crc { assert_eq!(code.len(), 8, "crc32b and ret"); }
         }
+    }
+}
+
+#[test]
+fn negated_scaled_index_uses_shifted_subtraction() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (ty, sz) in [("i32", Size::W), ("i64", Size::X)] {
+        for (operation, opcode) in [("iadd", AluOp::Sub), ("isub", AluOp::Add)] {
+            for k in [0, 1, 3, if ty == "i32" { 31 } else { 63 }] {
+                let m = parse_module(&format!("func @index({ty}, {ty}) -> {ty} export {{
+block0(v0: {ty}, v1: {ty}):
+  v2 = ineg.{ty} v1
+  v3 = iconst.{ty} {k}
+  v4 = ishl v2, v3
+  v5 = {operation} v0, v4
+  return v5
+}}")).unwrap();
+                let f = m.body(m.decls.func_by_name("index").unwrap()).unwrap();
+                let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+                let registers = (31 << 16) | (31 << 5) | 31;
+                let expected = enc_alu_rrr_shift(opcode, sz, 0, 0, 0, ShiftOp::Lsl, k as u8);
+                assert_eq!(code.len(), 8, "{ty} {operation} {k}: {code:02x?}");
+                assert_eq!(u32::from_le_bytes(code[..4].try_into().unwrap()) & !registers, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn lse_compare_exchange_uses_the_result_register_when_safe() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (expected, new, address, instructions) in [(0, 1, 2, 2), (1, 0, 2, 4), (1, 2, 0, 4)] {
+        let m = parse_module(&format!("func @swap(i64, i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64, v2: i64):\n  old = atomic_cas.i64 acqrel v{address}, v{expected}, v{new}\n  return old\n}}\n")).unwrap();
+        let f = m.body(m.decls.func_by_name("swap").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        assert_eq!(code.len(), instructions * 4, "{expected} {new} {address}: {code:02x?}");
+    }
+}
+
+#[test]
+fn medium_record_copies_keep_caller_registers_live() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @copy(i64, i64) export {\nblock0(dst: i64, src: i64):\n  bytes = iconst.i64 256\n  memcpy dst, src, bytes\n  return\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("copy").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap();
+    assert!(code.relocs.is_empty(), "{:?}", code.relocs);
+}
+
+#[test]
+fn left_shifts_discard_the_bits_added_by_an_extension() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for extension in ["uext", "sext"] {
+        for combine in [false, true] {
+            let tail = if combine { "  result = bor y, shifted\n  return result" } else { "  return shifted" };
+            let m = parse_module(&format!("func @pack(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  low = trunc.i32 x\n  wide = {extension}.i64 low\n  amount = iconst.i64 32\n  shifted = ishl wide, amount\n{tail}\n}}\n")).unwrap();
+            let f = m.body(m.decls.func_by_name("pack").unwrap()).unwrap();
+            let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+            assert_eq!(code.len(), 8, "{extension} combine={combine}: {code:02x?}");
+        }
+    }
+}
+
+#[test]
+fn word_selections_need_no_separate_zero_extension() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for operation in ["select flag, a, b", "smin a, b", "umax a, b"] {
+        let m = parse_module(&format!("func @choose(i32, i32, i8) -> i64 export {{\nblock0(a: i32, b: i32, flag: i8):\n  chosen = {operation}\n  wide = uext.i64 chosen\n  return wide\n}}\n")).unwrap();
+        let f = m.body(m.decls.func_by_name("choose").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let copies = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .filter(|w| w & 0xffe0_ffe0 == 0x2a00_03e0).count();
+        assert_eq!(copies, 0, "{operation}: {code:02x?}");
+    }
+}
+
+#[test]
+fn loop_parameters_keep_their_zero_extended_registers() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @count(i64, i32) -> i64 export {\nblock0(p: i64, limit: i32):\n  seed = load.i32 p\n  jump block1(seed)\nblock1(n: i32):\n  one = iconst.i32 1\n  next = iadd n, one\n  more = icmp ult next, limit\n  brif more, block1(next), block2(n)\nblock2(result: i32):\n  wide = uext.i64 result\n  return wide\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("count").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let copies = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .filter(|w| w & 0xffe0_ffe0 == 0x2a00_03e0).count();
+    assert_eq!(copies, 0, "{code:02x?}");
+}
+
+#[test]
+fn loop_increment_reuses_the_index_register_after_address_uses() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @equal_words(i64, i64, i64) -> i8 export {\nblock0(a: i64, b: i64, n: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  shift = iconst.i64 3\n  jump block1(zero)\nblock1(i: i64):\n  more = icmp ult i, n\n  brif more, block2, block3\nblock2:\n  next = iadd i, one\n  offset = ishl i, shift\n  ap = iadd a, offset\n  bp = iadd b, offset\n  av = load.i64 ap\n  bv = load.i64 bp\n  same = icmp eq av, bv\n  brif same, block1(next), block4\nblock3:\n  yes = iconst.i8 1\n  return yes\nblock4:\n  no = iconst.i8 0\n  return no\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("equal_words").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let copies = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .filter(|w| w & 0xffe0_ffe0 == 0xaa00_03e0).count();
+    assert_eq!(copies, 0, "{code:02x?}");
+}
+
+#[test]
+fn low_half_comparisons_do_not_duplicate_the_unused_high_half() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for (lane, bytes) in [(0, 8), (1, 16)] {
+        let m = parse_module(&format!("func @compare(f64, v128) -> f64 export {{\nblock0(word: f64, mask: v128):\n  v = splat.f64x2 word\n  c = vicmp.i8x16 eq v, mask\n  r = extractlane.f64x2 c, {lane}\n  return r\n}}\n")).unwrap();
+        let f = m.body(m.decls.func_by_name("compare").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        assert_eq!(code.len(), bytes, "lane {lane}: {code:02x?}");
+    }
+}
+
+#[test]
+fn ordinary_returns_do_not_branch_to_a_shared_epilogue() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("decl @observe(i64) -> i64 import\nfunc @choose(i64, i64, i64, i64) -> i64 export {\nblock0(x: i64, y: i64, z: i64, w: i64):\n  flag = call @observe(x)\n  brif flag, block1, block2\nblock1:\n  a = iadd y, z\n  return a\nblock2:\n  b = iadd z, w\n  return b\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("choose").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let returns = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).filter(|&w| w == 0xd65f03c0).count();
+    assert_eq!(returns, 2, "{code:02x?}");
+}
+
+#[test]
+fn large_field_offsets_use_a_shifted_page_and_small_displacement() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for ty in ["i8", "i16", "i32", "i64", "f64"] {
+        for off in [0x123458i64, -0x123458, 0x123003, 0x123ffe] {
+            for store in [false, true] {
+                let body = if store { format!("  store value, p{off:+}\n  return\n") }
+                    else { format!("  value = load.{ty} p{off:+}\n  return value\n") };
+                let sig = if store { format!("i64, {ty}) export {{\nblock0(p: i64, value: {ty}):") }
+                    else { format!("i64) -> {ty} export {{\nblock0(p: i64):") };
+                let m = parse_module(&format!("func @access({sig}\n{body}}}\n")).unwrap();
+                let f = m.body(m.decls.func_by_name("access").unwrap()).unwrap();
+                let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+                assert_eq!(code.len(), 12, "{ty} {off} store={store}: {code:02x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn large_addends_use_two_immediates_when_the_constant_is_not_shared() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for ty in ["i32", "i64"] {
+        for k in [0x123458i64, -0x123458] {
+            for op in ["iadd", "isub"] {
+                let m = parse_module(&format!("func @offset({ty}) -> {ty} export {{\nblock0(p: {ty}):\n  k = iconst.{ty} {k}\n  r = {op} p, k\n  return r\n}}\n")).unwrap();
+                let f = m.body(m.decls.func_by_name("offset").unwrap()).unwrap();
+                let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+                assert_eq!(code.len(), 12, "{ty} {op} {k}: {code:02x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn nearby_large_fields_share_the_adjusted_base() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @fields(i64, i64, i64, i64, i64) -> i64, i64, i64, i64 export {\nblock0(x0: i64, x1: i64, x2: i64, x3: i64, p: i64):\n  a = load.i64 p+1191936\n  b = load.i64 p+1191944\n  c = load.i64 p+1191968\n  d = load.i64 p+1191976\n  return a, b, c, d\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("fields").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    assert_eq!(code.len(), 16, "{code:02x?}");
+}
+
+#[test]
+fn adjusted_field_addresses_survive_a_single_predecessor_branch() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @fields(i64, i64) -> i64 export {\nblock0(p: i64, tag: i64):\n  a = load.i64 p+1191936\n  brif tag, block1, block2\nblock1:\n  b = load.i64 p+1191968\n  c = iadd a, b\n  return c\nblock2:\n  return a\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("fields").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let bases = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .filter(|w| w & 0xffc0_001f == 0x9140_0011).count();
+    assert_eq!(bases, 1, "{code:02x?}");
+}
+
+#[test]
+fn expensive_integer_constants_use_one_literal_load() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let bits = 0x1234_5678_9abc_def0u64;
+    let m = parse_module(&format!("func @constant() -> i64 export {{\nblock0:\n  v = iconst.i64 {bits}\n  return v\n}}\n")).unwrap();
+    let f = m.body(m.decls.func_by_name("constant").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let word = u32::from_le_bytes(code[..4].try_into().unwrap());
+    assert_eq!(word & 0xff00_0000, 0x5800_0000, "{code:02x?}");
+    let offset = (((word >> 5) & 0x7ffff) * 4) as usize;
+    assert_eq!(u64::from_le_bytes(code[offset..offset + 8].try_into().unwrap()), bits);
+}
+
+#[test]
+fn exhaustive_jump_tables_do_not_test_the_unreachable_default() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for unreachable in [false, true] {
+        let mut m = parse_module("func @dispatch(i64, i64) -> i64 export {\nblock0(tag: i64, p: i64):\n  switch tag, block5 [0: block1, 1: block2, 2: block3, 3: block4]\nblock1:\n  a = load.i64 p\n  return a\nblock2:\n  b = load.i64 p+8\n  return b\nblock3:\n  c = load.i64 p+16\n  return c\nblock4:\n  d = load.i64 p+24\n  return d\nblock5:\n  trap 1\n}\n").unwrap();
+        m.decls.unreachable_traps = unreachable;
+        let f = m.body(m.decls.func_by_name("dispatch").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let bounds = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .filter(|w| w & 0xff00_0010 == 0x5400_0000).count();
+        assert_eq!(bounds, usize::from(!unreachable), "{code:02x?}");
+    }
+}
+
+#[test]
+fn identical_jump_table_targets_collapse_after_tail_merging() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let m = parse_module("func @dispatch(i64) -> i64 export {\nblock0(tag: i64):\n  switch tag, block5 [0: block1, 1: block2, 2: block3, 3: block4]\nblock1:\n  a = iconst.i64 42\n  jump block6(a)\nblock2:\n  b = iconst.i64 42\n  jump block6(b)\nblock3:\n  c = iconst.i64 42\n  jump block6(c)\nblock4:\n  d = iconst.i64 42\n  jump block6(d)\nblock5:\n  miss = iconst.i64 7\n  return miss\nblock6(result: i64):\n  return result\n}\n").unwrap();
+    let f = m.body(m.decls.func_by_name("dispatch").unwrap()).unwrap();
+    let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+    let indirect = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .filter(|w| w & 0xffff_fc1f == 0xd61f_0000).count();
+    assert_eq!(indirect, 0, "{code:02x?}");
+}
+
+#[test]
+fn boolean_comparisons_use_conditional_compare() {
+    use forge_codegen::{CodegenContext, Triple};
+    use forge_ir::parse::parse_module;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    for op in ["band", "bor"] {
+        let m = parse_module(&format!("func @compare(i64, i64, i64, i64) -> i8 export {{\nblock0(a: i64, b: i64, c: i64, d: i64):\n  x = icmp slt a, b\n  y = icmp uge c, d\n  z = {op} x, y\n  return z\n}}\n")).unwrap();
+        let f = m.body(m.decls.func_by_name("compare").unwrap()).unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        let ccmp = code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .filter(|w| w & 0x7fe0_0c10 == 0x7a40_0000).count();
+        assert_eq!(ccmp, 1, "{op}: {code:02x?}");
     }
 }

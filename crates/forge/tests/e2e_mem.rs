@@ -252,7 +252,7 @@ int main(void) {
 fn memops_inline_and_libcall() {
     require_cc!();
     let mut ir = String::new();
-    let sizes = [1u32, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 100, 127, 128, 129, 1000];
+    let sizes = [1u32, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 100, 127, 128, 129, 192, 193, 255, 256, 383, 384, 385, 1000];
     for &n in &sizes {
         ir += &format!(
             "func @cpy{n}(i64, i64) export {{\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 {n}\n  memcpy v0, v1, v2\n  return\n}}\n\
@@ -1834,5 +1834,238 @@ int main(void) { printf("%d %d\n", perm(100) == ref(100), perm(3) == ref(3)); re
 "#;
     for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
         assert_eq!(common::run_opt("perm", &ir, c, opt), "1 1\n", "{opt:?}");
+    }
+}
+
+#[test]
+fn compare_exchange_result_can_share_the_expected_argument() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for (ty, bits, cty) in [("i8", 8, "uint8_t"), ("i16", 16, "uint16_t"), ("i32", 32, "uint32_t"), ("i64", 64, "uint64_t")] {
+        ir += &format!("func @swap_{ty}(i64, i64, i64) -> i64 export {{\nblock0(expected: i64, desired: i64, address: i64):\n  e = trunc.{ty} expected\n  d = trunc.{ty} desired\n  old = atomic_cas.{ty} acqrel address, e, d\n  result = uext.i64 old\n  return result\n}}\n")
+            .replace("trunc.i64 expected", "band expected, expected")
+            .replace("trunc.i64 desired", "band desired, desired")
+            .replace("uext.i64 old", if bits == 64 { "band old, old" } else { "uext.i64 old" });
+        c += &format!("uint64_t swap_{ty}(uint64_t, uint64_t, void *);\n");
+        checks += &format!("{{ {cty} x = 128; uint64_t old = swap_{ty}(128 | ({bits} < 64 ? 0xbeef000000000000ull : 0), 7, &x); if (old != 128 || x != 7) puts(\"bad success {ty}\"); old = swap_{ty}(128, 9, &x); if (old != 7 || x != 7) puts(\"bad failure {ty}\"); }}\n");
+    }
+    c += &format!("int main(void) {{ {checks} puts(\"ok\"); }}\n");
+    assert_eq!(common::run("cas_result_expected", &ir, &c), "ok\n");
+}
+
+#[test]
+fn shifted_extensions_preserve_only_the_surviving_low_bits() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for bits in [8, 16, 32] {
+        for signed in [false, true] {
+            for shift in [63 - bits, 64 - bits, 63] {
+                let ext = if signed { "sext" } else { "uext" };
+                let name = format!("shift_{bits}_{ext}_{shift}");
+                ir.push_str(&format!("func @{name}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  low = trunc.i{bits} x\n  wide = {ext}.i64 low\n  amount = iconst.i64 {shift}\n  moved = ishl wide, amount\n  result = bor moved, y\n  return result\n}}\n"));
+                c.push_str(&format!("uint64_t {name}(uint64_t, uint64_t);\n"));
+                let ty = format!("{}int{bits}_t", if signed { "" } else { "u" });
+                checks.push_str(&format!("if ({name}(x,y) != (((uint64_t)({ty})x << {shift}) | y)) return 1;\n"));
+            }
+        }
+    }
+    c.push_str("int main(void) { uint64_t values[] = {0, 1, 127, 128, 0xffff0000ffff0080, 0xffffffff, 0x80000000, UINT64_MAX}; for(int i=0;i<8;i++) for(int j=0;j<8;j++) { uint64_t x=values[i], y=values[j];\n");
+    c.push_str(&checks);
+    c.push_str("} puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("shifted_extensions", &ir, &c, opt), "ok\n", "{opt:?}");
+    }
+}
+
+#[test]
+fn word_selections_clear_dirty_upper_bits() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for (name, operation, expected) in [
+        ("choose", "select flag, a, b", "flag ? (uint32_t)x : (uint32_t)y"),
+        ("min_s", "smin a, b", "(int32_t)x < (int32_t)y ? (uint32_t)x : (uint32_t)y"),
+        ("max_s", "smax a, b", "(int32_t)x > (int32_t)y ? (uint32_t)x : (uint32_t)y"),
+        ("min_u", "umin a, b", "(uint32_t)x < (uint32_t)y ? (uint32_t)x : (uint32_t)y"),
+        ("max_u", "umax a, b", "(uint32_t)x > (uint32_t)y ? (uint32_t)x : (uint32_t)y"),
+    ] {
+        ir.push_str(&format!("func @{name}(i64, i64, i8) -> i64 export {{\nblock0(x: i64, y: i64, flag: i8):\n  a = trunc.i32 x\n  b = trunc.i32 y\n  chosen = {operation}\n  wide = uext.i64 chosen\n  return wide\n}}\n"));
+        c.push_str(&format!("uint64_t {name}(uint64_t, uint64_t, uint8_t);\n"));
+        checks.push_str(&format!("if ({name}(x,y,flag) != (uint64_t)({expected})) return 1;\n"));
+    }
+    c.push_str("int main(void) { uint64_t values[] = {0, 1, 0xffff0000ffff0080, 0xffffffff, 0x80000000, UINT64_MAX}; for(int i=0;i<6;i++) for(int j=0;j<6;j++) for(int flag=0;flag<2;flag++) { uint64_t x=values[i], y=values[j];\n");
+    c.push_str(&checks);
+    c.push_str("} puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("word_selections", &ir, &c, opt), "ok\n", "{opt:?}");
+    }
+}
+
+#[test]
+fn loop_extension_facts_reject_dirty_incoming_bits() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for bits in [8, 16, 32] {
+        for loaded in [false, true] {
+            let name = format!("loop_{bits}_{loaded}");
+            let seed = if loaded { format!("seed = load.i{bits} p") } else { format!("seed = trunc.i{bits} x") };
+            ir.push_str(&format!("func @{name}(i64, i64, i64) -> i64 export {{\nblock0(p: i64, x: i64, count: i64):\n  {seed}\n  jump block1(seed, count)\nblock1(v: i{bits}, n: i64):\n  brif n, block2, block3\nblock2:\n  one = iconst.i64 1\n  left = isub n, one\n  jump block1(v, left)\nblock3:\n  result = uext.i64 v\n  return result\n}}\n"));
+            c.push_str(&format!("uint64_t {name}(void*, uint64_t, uint64_t);\n"));
+            checks.push_str(&format!("if ({name}(&x,x,n) != (uint{bits}_t)x) return 1;\n"));
+        }
+    }
+    c.push_str("int main(void) { uint64_t values[] = {0, 1, 127, 128, 0xffff0000ffff0080, 0xffffffff, 0x80000000, UINT64_MAX}; for(int i=0;i<8;i++) for(int n=0;n<5;n++) { uint64_t x=values[i];\n");
+    c.push_str(&checks);
+    c.push_str("} puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("loop_extension_facts", &ir, &c, opt), "ok\n", "{opt:?}");
+    }
+}
+
+#[test]
+fn delayed_index_increment_preserves_comparison_loop_exits() {
+    require_cc!();
+    let ir = r#"
+func @equal_words(i64, i64, i64) -> i8 export {
+block0(a: i64, b: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  shift = iconst.i64 3
+  jump block1(zero)
+block1(i: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  next = iadd i, one
+  offset = ishl i, shift
+  ap = iadd a, offset
+  bp = iadd b, offset
+  av = load.i64 ap
+  bv = load.i64 bp
+  same = icmp eq av, bv
+  brif same, block1(next), block4
+block3:
+  yes = iconst.i8 1
+  return yes
+block4:
+  no = iconst.i8 0
+  return no
+}
+"#;
+    let c = r#"
+#include <stdint.h>
+#include <stdio.h>
+uint8_t equal_words(const uint64_t *, const uint64_t *, uint64_t);
+int main(void) {
+    uint64_t a[64], b[64];
+    for (int i = 0; i < 64; i++) a[i] = b[i] = (uint64_t)i * 0x123456789abcdefull;
+    for (int n = 0; n <= 64; n++) {
+        if (!equal_words(a, b, n)) return 1;
+        for (int i = 0; i < n; i++) {
+            b[i] ^= 1;
+            if (equal_words(a, b, n)) return 2;
+            b[i] ^= 1;
+        }
+    }
+    puts("ok");
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("index_increment", ir, c, opt), "ok\n");
+    }
+}
+
+#[test]
+fn large_positive_and_negative_field_displacements() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\nstatic unsigned char data[0x400000];\n");
+    let mut checks = String::new();
+    for (i, off) in [0x123458i64, -0x123458, 0x123003, 0x123ffe].into_iter().enumerate() {
+        ir += &format!("func @field{i}(i64, i64) -> i64 export {{\nblock0(p: i64, v: i64):\n  old = load.i64 p{off:+}\n  store v, p{off:+}\n  return old\n}}\n");
+        c += &format!("uint64_t field{i}(void *, uint64_t);\n");
+        checks += &format!("{{ uint64_t x = 0x123456789abcdef0ull, y; unsigned char *p = data + 0x200000; memcpy(p + ({off}), &x, 8); if (field{i}(p, ~x) != x) puts(\"bad read\"); memcpy(&y, p + ({off}), 8); if (y != ~x) puts(\"bad write\"); }}\n");
+    }
+    c += &format!("int main(void) {{ {checks} puts(\"ok\"); }}\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("large_fields", &ir, &c, opt), "ok\n");
+    }
+}
+
+#[test]
+fn exhaustive_jump_table_dispatches_every_valid_tag() {
+    require_cc!();
+    let ir = "unreachable_traps\nfunc @dispatch(i64, i64) -> i64 export {\nblock0(tag: i64, p: i64):\n  switch tag, block5 [7: block1, 8: block2, 10: block3, 11: block4]\nblock1:\n  a = load.i64 p\n  return a\nblock2:\n  b = load.i64 p+8\n  return b\nblock3:\n  c = load.i64 p+16\n  return c\nblock4:\n  d = load.i64 p+24\n  return d\nblock5:\n  trap 1\n}\n";
+    let c = "#include <stdint.h>\n#include <stdio.h>\nuint64_t dispatch(uint64_t, const uint64_t *);\nint main(void) { uint64_t v[] = {17,3,91,42}; uint64_t tags[] = {7,8,10,11}; for (int i=0;i<4;i++) if(dispatch(tags[i],v)!=v[i]) return 1; puts(\"ok\"); }\n";
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("exhaustive_dispatch", ir, c, opt), "ok\n");
+    }
+}
+
+#[test]
+fn merged_jump_tables_preserve_defaults_and_distinct_arguments() {
+    require_cc!();
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for (name, tags, values) in [
+        ("uniform", [0,1,2,3], [42,42,42,42]),
+        ("hole", [0,1,3,4], [42,42,42,42]),
+        ("distinct", [0,1,2,3], [42,43,44,45]),
+    ] {
+        ir.push_str(&format!("func @{name}(i64) -> i64 export {{\nblock0(tag: i64):\n  switch tag, block5 [{}: block1, {}: block2, {}: block3, {}: block4]\n", tags[0],tags[1],tags[2],tags[3]));
+        for (i,v) in values.iter().enumerate() { ir.push_str(&format!("block{}:\n  v{i} = iconst.i64 {v}\n  jump block6(v{i})\n",i+1)); }
+        ir.push_str("block5:\n  miss = iconst.i64 7\n  return miss\nblock6(result: i64):\n  return result\n}\n");
+        c.push_str(&format!("uint64_t {name}(uint64_t);\n"));
+        let mut expected = String::from("7");
+        for (t,v) in tags.into_iter().zip(values).rev() { expected = format!("(x=={t} ? {v} : {expected})"); }
+        checks.push_str(&format!("if ({name}(x) != {expected}) return 1;\n"));
+    }
+    c.push_str("int main(void) { for(uint64_t x=0;x<8;x++) {\n");
+    c.push_str(&checks);
+    c.push_str("} if(uniform(UINT64_MAX)!=7 || hole(UINT64_MAX)!=7 || distinct(UINT64_MAX)!=7) return 2; puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("merged_jump_tables", &ir, &c, opt), "ok\n", "{opt:?}");
+    }
+}
+
+#[test]
+fn boolean_compare_flags_preserve_signed_unsigned_and_narrow_results() {
+    require_cc!();
+    let conditions = [("eq", "==", false), ("ne", "!=", false), ("slt", "<", true), ("sle", "<=", true), ("sgt", ">", true), ("sge", ">=", true), ("ult", "<", false), ("ule", "<=", false), ("ugt", ">", false), ("uge", ">=", false)];
+    let mut ir = String::new();
+    let mut c = String::from("#include <stdint.h>\n#include <stdio.h>\n");
+    let mut checks = String::new();
+    for bits in [8, 32, 64] {
+        for (n, &(cc, cmp, signed)) in conditions.iter().enumerate() {
+            let (cc2, cmp2, signed2) = conditions[(n + 3) % conditions.len()];
+            for form in 0..6 {
+                let name = format!("compare_{bits}_{n}_{form}");
+                let op = match form {
+                    0 => "band x, y", 1 => "bor x, y", 2 => "select x, y, zero",
+                    3 => "select x, zero, y", 4 => "select x, y, one", _ => "select x, one, y",
+                };
+                ir.push_str(&format!("func @{name}(i{bits}, i{bits}, i{bits}, i{bits}) -> i8 export {{\nblock0(a: i{bits}, b: i{bits}, c: i{bits}, d: i{bits}):\n  x = icmp {cc} a, b\n  y = icmp {cc2} c, d\n  zero = iconst.i8 0\n  one = iconst.i8 1\n  z = {op}\n  return z\n}}\n"));
+                let ty = format!("uint{bits}_t");
+                c.push_str(&format!("uint8_t {name}({ty}, {ty}, {ty}, {ty});\n"));
+                let t1 = format!("{}int{bits}_t", if signed { "" } else { "u" });
+                let t2 = format!("{}int{bits}_t", if signed2 { "" } else { "u" });
+                let expected = match form { 0 => "x && y", 1 => "x || y", 2 => "x ? y : 0", 3 => "x ? 0 : y", 4 => "x ? y : 1", _ => "x ? 1 : y" };
+                checks.push_str(&format!("{{ int x = ({t1})a {cmp} ({t1})b; int y = ({t2})c {cmp2} ({t2})d; if ({name}(a,b,c,d) != ({expected})) return 1; }}\n"));
+            }
+        }
+    }
+    c.push_str("int main(void) { uint64_t values[] = {0, 1, 127, 128, 255, 256, 0x7fffffff, 0x80000000, 0xffffffff, 0x7fffffffffffffff, 0x8000000000000000, UINT64_MAX};\nfor(int i=0;i<12;i++) for(int j=0;j<12;j++) for(int k=0;k<12;k++) { uint64_t a=values[i], b=values[j], c=values[k], d=values[(i+j+k)%12];\n");
+    c.push_str(&checks);
+    c.push_str("} puts(\"ok\"); return 0; }\n");
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("boolean_compares", &ir, &c, opt), "ok\n", "{opt:?}");
     }
 }

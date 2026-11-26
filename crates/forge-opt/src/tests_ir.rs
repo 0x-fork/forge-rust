@@ -7009,10 +7009,10 @@ fn callee_whose_result_is_dropped_at_once_is_inlined() {
     // into `peek` all the same, and the allocation disappears there.
     use forge_interp::Val;
     let mut chain = String::new();
-    for k in 0..160 {
+    for k in 0..500 {
         chain.push_str(&format!("  v{} = imul v{}, v9\n  v{} = iadd v{}, v1\n", 20 + 2 * k, 18 + 2 * k + 1, 21 + 2 * k, 20 + 2 * k));
     }
-    let last = 21 + 2 * 159;
+    let last = 21 + 2 * 499;
     let src = format!(
         r#"
 decl @__rust_alloc(i64, i64) -> i64 import
@@ -7077,10 +7077,10 @@ block0(v0: i64, v1: i64):
 /// `peek` frees itself, or (`own` false) gets it from `fresh`.
 fn dropped_result_src(own: bool, callers: usize) -> String {
     let mut chain = String::new();
-    for k in 0..160 {
+    for k in 0..500 {
         chain.push_str(&format!("  v{} = imul v{}, v9\n  v{} = iadd v{}, v1\n", 20 + 2 * k, 18 + 2 * k + 1, 21 + 2 * k, 20 + 2 * k));
     }
-    let last = 21 + 2 * 159;
+    let last = 21 + 2 * 499;
     let alloc = if own { "v5 = call @__rust_alloc(v3, v4)" } else { "v5 = call @fresh(v3, v4)" };
     let mut src = format!(
         r#"
@@ -7154,15 +7154,15 @@ fn dropped_result_callee_that_does_not_allocate_stays_a_call() {
 
 #[test]
 fn hinted_callee_with_many_call_sites_stays_a_call_above_the_plain_threshold() {
-    // `mid` costs 160: `inlinehint` brings it into its three callers, not
+    // `mid` costs 300: `inlinehint` brings it into its three callers, not
     // into sixteen.
     use forge_interp::Val;
     let module = |callers: usize| {
         let mut chain = String::new();
-        for k in 0..80 {
+        for k in 0..150 {
             chain.push_str(&format!("  v{} = imul v{}, v0\n  v{} = iadd v{}, v1\n", 20 + 2 * k, 18 + 2 * k + 1, 21 + 2 * k, 20 + 2 * k));
         }
-        let last = 21 + 2 * 79;
+        let last = 21 + 2 * 149;
         let mut src = format!("func @mid(i64, i64) -> i64 local inlinehint {{\nblock0(v0: i64, v1: i64):\n  v19 = iadd v0, v1\n{chain}  return v{last}\n}}\n");
         for k in 0..callers {
             src.push_str(&format!("func @c{k}(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 {k}\n  v3 = iadd v1, v2\n  v4 = call @mid(v0, v3)\n  return v4\n}}\n"));
@@ -8414,7 +8414,7 @@ block0(v0: i64, v1: i64):
 
 #[test]
 fn a_large_caller_takes_small_callees_only_outside_its_loops() {
-    // `helper` costs 60, `small` 8. `big` has 160 instructions of its own
+    // `helper` costs 220, `small` 8. `big` has 160 instructions of its own
     // before it calls them: only `small` is taken. `helper` is taken by a
     // small caller, in a loop of a large one, by a recursive one, by a
     // large one that the recursive one calls (`leaf`), and by a large one
@@ -8481,7 +8481,7 @@ block0(v0: i64, v1: i64):
   return v2
 }}
 "#,
-        h = stores(60, 200),
+        h = stores(220, 200),
         s = stores(8, 300),
         b = stores(160, 0)
     );
@@ -11232,5 +11232,423 @@ fn reflected_crc_byte_uses_the_target_crc_or_one_nibble_table() {
                 check_runs(&src, &m, &runs);
             }
         }
+    }
+}
+
+#[test]
+fn assembled_loads_are_reused_until_a_write_invalidates_them() {
+    let src = r#"
+func @read(i64, i32) -> i64, i64, i64 export {
+block0(p: i64, new: i32):
+  low = load.i32 p
+  high = load.i32 p+4
+  first = load.i64 p
+  second = load.i64 p
+  store new, p+4
+  third = load.i64 p
+  return first, second, third
+}
+func @run(i32, i32, i32) -> i64, i64, i64 export {
+  ss0 = slot 8 align 8
+block0(a: i32, b: i32, c: i32):
+  p = stack_addr ss0
+  store a, p
+  store b, p+4
+  x, y, z = call @read(p, c)
+  return x, y, z
+}
+"#;
+    let m = passes(src, &["cse"]);
+    let t = text(&m, "read");
+    assert_eq!(count(&t, "bor "), 2, "{t}");
+    for level in [OptLevel::O2, OptLevel::O3] {
+        opt(src, level, &[("run", vec![Val::i32(0x12345678), Val::i32(0x31415926), Val::i32(-1)])]);
+    }
+}
+
+#[test]
+fn lookup_loops_keep_variant_field_loads_in_their_dispatch_arms() {
+    use std::fmt::Write;
+    let mut src = String::from("func @lookup(i64, i64) -> i64 export {\n  ss0 = slot 32 align 8\nblock0(tag: i64, count: i64):\n  p = stack_addr ss0\n  one = iconst.i64 1\n  two = iconst.i64 2\n  three = iconst.i64 3\n  four = iconst.i64 4\n  store one, p\n  store two, p+8\n  store three, p+16\n  store four, p+24\n  jump block1(count, one)\nblock1(left: i64, sum: i64):\n  brif left, block2, block7\nblock2:\n  switch tag, block3 [1: block4, 2: block5, 3: block6]\n");
+    for k in 0..4 { writeln!(src,"block{}:\n  v{k} = load.i64 notrap readonly p+{}\n  jump block8(v{k})",k+3,k*8).unwrap(); }
+    src.push_str("block7:\n  return sum\nblock8(v: i64):\n  next = isub left, one\n  total = iadd sum, v\n  jump block1(next, total)\n}\n");
+    let m = passes(&src, &["licm"]);
+    let f = m.body(m.decls.func_by_name("lookup").unwrap()).unwrap();
+    let pre = f.block_insts(f.layout[0]);
+    assert!(!pre.iter().any(|&i| matches!(f.inst(i), forge_ir::InstData::Load { .. })), "{}", text(&m,"lookup"));
+    let runs = (0..4).flat_map(|tag| (0..4).map(move |n| ("lookup",vec![Val::u64(tag),Val::u64(n)]))).collect::<Vec<_>>();
+    check_runs(&src,&m,&runs);
+}
+
+#[test]
+fn signed_power_of_two_divisibility_uses_a_mask() {
+    for divisor in [2, -8, -128] {
+        for cc in ["eq", "ne"] {
+            let src = format!("func @divisible(i8) -> i8 export {{\nblock0(x: i8):\n  d = iconst.i8 {divisor}\n  r = srem x, d\n  z = iconst.i8 0\n  result = icmp {cc} r, z\n  return result\n}}\n");
+            let runs: Vec<_> = (0..256).map(|x| ("divisible", vec![Val::i8(x as i8)])).collect();
+            let m = opt(&src, OptLevel::O2, &runs);
+            let t = text(&m, "divisible");
+            assert_has(&t, "band");
+            for op in ["srem", "sdiv", "sshr", "isub"] { assert_not(&t, &format!("= {op} ")); }
+        }
+    }
+}
+
+#[test]
+fn remainder_branch_keeps_its_signed_arithmetic_shape() {
+    let src = "func @parity(i32) -> i32 export {\nblock0(x: i32):\n  two = iconst.i32 2\n  remainder = srem x, two\n  brif remainder, block2, block1\nblock1:\n  yes = iconst.i32 17\n  return yes\nblock2:\n  no = iconst.i32 23\n  return no\n}\n";
+    let runs = [i32::MIN, i32::MIN+1, -3, -2, -1, 0, 1, 2, 3, i32::MAX].into_iter().map(|x| ("parity",vec![Val::i32(x)])).collect::<Vec<_>>();
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "parity");
+    assert_has(&t, "sshr");
+}
+
+#[test]
+fn remainder_truth_does_not_change_edge_arguments() {
+    let src = "func @forward(i8) -> i8 export {\nblock0(x: i8):\n  divisor = iconst.i8 8\n  remainder = srem x, divisor\n  brif remainder, block1(remainder), block2(remainder)\nblock1(a: i8):\n  one = iconst.i8 1\n  result = iadd a, one\n  return result\nblock2(b: i8):\n  return b\n}\n";
+    let m = passes(src, &["instcombine"]);
+    let runs = (0..256).map(|x| ("forward",vec![Val::i8(x as i8)])).collect::<Vec<_>>();
+    check_runs(src, &m, &runs);
+}
+
+#[test]
+fn overlapping_word_views_of_a_local_record_promote_to_scalars() {
+    let src = r#"
+func @views(i64, i64, i64) -> i64, i64 export {
+  ss0 = slot 24 align 8
+block0(a: i64, b: i64, c: i64):
+  p = stack_addr ss0
+  store a, p
+  store b, p+8
+  store c, p+16
+  x = load.i64 p+4
+  y = load.i64 p+12
+  return x, y
+}
+"#;
+    let runs: Vec<_> = [(0, 1, 2), (0x123456789abcdef0, 0xfedcba9876543210, u64::MAX), (u64::MAX, 0, 0x8000000000000000)].into_iter()
+        .map(|(a,b,c)| ("views", vec![Val::u64(a), Val::u64(b), Val::u64(c)])).collect();
+    let m = passes(src, &["sroa", "instcombine", "dce"]);
+    assert_not(&whole(&m, "views"), "load");
+    assert_not(&whole(&m, "views"), "store");
+    check_runs(src, &m, &runs);
+}
+
+#[test]
+fn equal_values_share_switch_facts_only_below_the_proven_edge() {
+    let src = r#"
+func @tags(i8, i8) -> i8 export {
+block0(a: i8, b: i8):
+  equal = icmp eq a, b
+  brif equal, block1, block4
+block1:
+  switch a, block4 [2: block2]
+block2:
+  two = iconst.i8 2
+  again = icmp eq b, two
+  return again
+block4:
+  return b
+}
+func @not_equal(i8, i8) -> i8 export {
+block0(a: i8, b: i8):
+  different = icmp ne a, b
+  brif different, block2, block1
+block1:
+  difference = bxor a, b
+  return difference
+block2:
+  return b
+}
+func @join(i8, i8) -> i8 export {
+block0(a: i8, b: i8):
+  equal = icmp eq a, b
+  brif equal, block1, block2
+block1:
+  jump block3
+block2:
+  jump block3
+block3:
+  return b
+}
+"#;
+    for extension in [None, Some("uext"), Some("sext")] {
+        let extended;
+        let src = if let Some(op) = extension {
+            extended = src.replace("equal = icmp eq a, b", &format!("wide_a = {op}.i64 a\n  wide_b = {op}.i64 b\n  equal = icmp eq wide_a, wide_b"));
+            extended.as_str()
+        } else { src };
+        let m = passes(src, &["eqprop", "instcombine", "dce"]);
+        let tags = whole(&m, "tags");
+        assert_eq!(tags.matches("icmp eq").count(), 1);
+        assert_has(&tags, "return v1");
+        let ne = whole(&m, "not_equal");
+        assert_has(&ne, "iconst.i8 0");
+        assert_has(&ne, "return v1");
+        assert_has(&whole(&m, "join"), "return v1");
+        let runs: Vec<_> = ["tags", "not_equal", "join"].into_iter().flat_map(|name| {
+            [0, 1, 2, 255].into_iter().flat_map(move |a| {
+                [0, 1, 2, 255].into_iter().map(move |b| (name, vec![Val::new(forge_ir::Type::I8, a), Val::new(forge_ir::Type::I8, b)]))
+            })
+        }).collect();
+        check_runs(src, &m, &runs);
+    }
+}
+
+#[test]
+fn equality_propagation_resolves_aliases_before_replacing_uses() {
+    let src = "func @equal(i64, i64) -> i8 export {\nblock0(a: i64, b: i64):\n  zero = iconst.i64 0\n  alias = iadd b, zero\n  same = icmp eq a, b\n  brif same, block1, block2\nblock1:\n  difference = icmp ne a, alias\n  return difference\nblock2:\n  no = iconst.i8 0\n  return no\n}\n";
+    let mut m = parse(src);
+    let decls = m.decls.clone();
+    let f = m.bodies.iter_mut().flatten().next().unwrap();
+    let alias_inst = f.layout_insts().find(|(_, i)| matches!(f.inst(*i), forge_ir::InstData::Binary { op: forge_ir::BinaryOp::Iadd, .. })).unwrap().1;
+    f.replace_uses(f.first_result(alias_inst), f.block_params(f.layout[0])[1]);
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    crate::eqprop::run(f, &cx);
+    let xor = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+        forge_ir::InstData::Icmp { cc: forge_ir::IntCC::Ne, args } => Some(args), _ => None,
+    }).unwrap();
+    assert_eq!(f.resolve(xor[0]), f.resolve(xor[1]));
+    let runs = [(0,0),(7,7),(1,2),(u64::MAX,u64::MAX)].into_iter().map(|(a,b)| ("equal",vec![Val::u64(a),Val::u64(b)])).collect::<Vec<_>>();
+    check_runs(src,&m,&runs);
+}
+
+#[test]
+fn equality_propagation_keeps_arithmetic_live_ranges() {
+    let mut m = parse("func @ranges(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  same = icmp eq x, y\n  brif same, block1, block2\nblock1:\n  one = iconst.i64 1\n  sum = iadd y, one\n  return sum\nblock2:\n  return x\n}\n");
+    let id = m.decls.func_by_name("ranges").unwrap();
+    let before = text(&m, "ranges");
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    crate::eqprop::run(m.bodies[id.index()].as_mut().unwrap(), &cx);
+    assert_eq!(text(&m, "ranges"), before);
+}
+
+#[test]
+fn inlining_cost_uses_cleanup_after_equality_propagation() {
+    use std::fmt::Write;
+    let mut src = String::from("func @helper(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  same = icmp eq a, b\n  brif same, block1, block2\nblock1:\n  x0 = bxor a, b\n");
+    for i in 1..100 { writeln!(src, "  x{i} = imul x{}, a", i - 1).unwrap(); }
+    src.push_str("  return x99\nblock2:\n  return a\n}\nfunc @caller(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  r = call @helper(a, b)\n  return r\n}\n");
+    let runs: Vec<_> = [(0, 0), (1, 1), (255, 255), (3, 7), (u64::MAX, 1)].into_iter()
+        .map(|(a,b)| ("caller", vec![Val::u64(a), Val::u64(b)])).collect();
+    let m = opt(&src, OptLevel::O2, &runs);
+    assert_not(&whole(&m, "caller"), "call @helper");
+}
+
+#[test]
+fn equality_facts_fold_values_computed_before_the_branch() {
+    let src = r#"
+func @hash(i8) -> i64 export {
+block0(tag: i8):
+  wide = uext.i64 tag
+  multiplier = iconst.i64 17316035218449499589
+  seed = imul wide, multiplier
+  switch tag, block3 [1: block1, 2: block2]
+block1:
+  return seed
+block2:
+  return seed
+block3:
+  zero = iconst.i64 0
+  return zero
+}
+"#;
+    let m = passes(src, &["eqprop", "instcombine", "dce"]);
+    assert_not(&whole(&m, "hash"), "imul");
+    let runs: Vec<_> = (0..=255).map(|n| ("hash", vec![Val::new(forge_ir::Type::I8, n)])).collect();
+    check_runs(src, &m, &runs);
+    // The default does not inherit either case's fact.
+    let fallback = src.replace("return zero", "return seed");
+    let m = passes(&fallback, &["eqprop", "instcombine", "dce"]);
+    assert_has(&whole(&m, "hash"), "imul");
+    check_runs(&fallback, &m, &runs);
+}
+
+#[test]
+fn dense_exhaustive_dispatch_preserves_its_unreachable_default() {
+    let src = "unreachable_traps\nfunc @dispatch(i64) -> i64 export {\nblock0(tag: i64):\n  switch tag, block5 [0: block1, 1: block2, 2: block3, 3: block4]\nblock1:\n  a = iconst.i64 17\n  return a\nblock2:\n  b = iconst.i64 3\n  return b\nblock3:\n  c = iconst.i64 91\n  return c\nblock4:\n  d = iconst.i64 42\n  return d\nblock5:\n  trap 1\n}\n";
+    let m = passes(src, &["switch_branches"]);
+    assert_has(&text(&m, "dispatch"), "switch");
+    let f = m.body(m.decls.func_by_name("dispatch").unwrap()).unwrap();
+    let forge_ir::InstData::Switch { table, .. } = *f.inst(f.terminator(f.layout[0]).unwrap()) else { panic!("expected switch") };
+    assert_eq!(f.switches[table.index()].cases.len(), 4);
+    let runs = (0..4).map(|k| ("dispatch", vec![Val::new(forge_ir::Type::I64, k)])).collect::<Vec<_>>();
+    check_runs(src, &m, &runs);
+}
+
+#[test]
+fn inlining_does_not_charge_for_zero_extensions_of_word_loads() {
+    use std::fmt::Write;
+    let mut src = String::from("func @words(i64) -> i64 export {\nblock0(p: i64):\n");
+    for i in 0..16 {
+        writeln!(src, "  w{i} = load.i32 p+{}\n  x{i} = uext.i64 w{i}", i * 4).unwrap();
+    }
+    src.push_str("  s1 = bxor x0, x1\n");
+    for i in 2..16 { writeln!(src, "  s{i} = bxor s{}, x{i}", i - 1).unwrap(); }
+    src.push_str("  return s15\n}\nfunc @caller(i64) -> i64 export {\nblock0(p: i64):\n  r = call @words(p)\n  return r\n}\n");
+    let m = opt(&src, OptLevel::O2, &[]);
+    assert_not(&whole(&m, "caller"), "call @words");
+}
+
+#[test]
+fn wide_readonly_predicate_inlines_without_charging_for_every_arm() {
+    use std::fmt::Write;
+    for (cases, volatile, inline) in [(24, "", true), (24, "volatile ", false), (96, "", false)] {
+    let mut src = String::from("func @matches(i64, i64) -> i8 export {\n  ro_args 0 16 1 16\nblock0(a: i64, b: i64):\n  tag = load.i8 a\n  switch tag, block99 [");
+    for i in 0..cases { if i != 0 { src.push_str(", "); } write!(src, "{}: block{}", 97 + i, i + 1).unwrap(); }
+    src.push_str("]\n");
+    for i in 0..cases {
+        writeln!(src, "block{}:\n  a{i} = load.i64 {volatile}a+8\n  b{i} = load.i64 b+8\n  k{i} = iconst.i64 {}\n  x{i} = band a{i}, k{i}\n  y{i} = band b{i}, k{i}\n  e{i} = icmp eq x{i}, y{i}\n  return e{i}", i+1, i+1).unwrap();
+    }
+    src.push_str("block99:\n  trap 1\n}\nfunc @probe(i64, i64) -> i8 export {\nblock0(a: i64, b: i64):\n  r = call @matches(a, b)\n  return r\n}\ndata @left local rodata align 8 = \"a123456789abcdef\"\ndata @right local rodata align 8 = \"b123456788abcdef\"\nfunc @run() -> i8 export {\nblock0:\n  a = symbol_addr @left\n  b = symbol_addr @right\n  r = call @probe(a, b)\n  return r\n}\n");
+    let m = opt(&src, OptLevel::O2, &[("run", vec![])]);
+    if inline { assert_not(&whole(&m, "probe"), "call @matches"); }
+    else { assert_has(&whole(&m, "probe"), "call @matches"); }
+    }
+}
+
+#[test]
+fn late_readonly_match_predicate_inlines_in_probe_loops() {
+    use std::fmt::Write;
+    for (cases, volatile, inlined, extra) in [(24, "", true, 0), (24, "", false, 64), (24, "", false, 100), (24, "volatile ", false, 0), (96, "", false, 0)] {
+        let mut predicate = String::from("func @eq(i64, i64) -> i8 local {\nblock0(env: i64, index: i64):\n  key = load.i64 env\n  mask = iconst.i64 31\n  tag = band index, mask\n  switch tag, block999 [");
+        for i in 0..cases {
+            if i != 0 { predicate.push_str(", "); }
+            write!(predicate, "{i}: block{}", i + 1).unwrap();
+        }
+        predicate.push_str("]\n");
+        for i in 0..cases {
+            writeln!(predicate, "block{}:\n  a{i} = load.i64 {volatile}key\n  b{i} = load.i64 key+8\n  k{i} = iconst.i64 {}\n  x{i} = bxor a{i}, k{i}\n  y{i} = iadd b{i}, index\n  e{i} = icmp eq x{i}, y{i}\n  return e{i}", i + 1, i + 1).unwrap();
+        }
+        predicate.push_str("block999:\n  no = iconst.i8 0\n  return no\n}\n");
+        let mut prefix = String::from("  mix0 = bxor env, index\n");
+        for i in 1..=extra { writeln!(prefix, "  mix{i} = imul mix{}, index", i - 1).unwrap(); }
+        if extra != 0 {
+            predicate = predicate.replace("  mask = iconst.i64 31", &(prefix + "  mask = iconst.i64 31"));
+            for i in 0..cases {
+                predicate = predicate.replace(&format!("  x{i} = bxor a{i}, k{i}"), &format!("  mixa{i} = bxor a{i}, mix{extra}\n  x{i} = bxor mixa{i}, k{i}"));
+            }
+        }
+        let src = late_call_with_eq_of(16);
+        let start = src.find("func @eq(").unwrap();
+        let end = src.find("func @inner(").unwrap();
+        let src = format!("{}{}{}", &src[..start], predicate, &src[end..]);
+        let runs = [("outer", vec![Val::u64(0)]), ("outer", vec![Val::u64(7)]), ("outer", vec![Val::u64(40)]), ("once", vec![Val::u64(5)])];
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let m = opt(&src, level, &runs);
+            if inlined { assert_not(&text(&m, "outer"), "call @eq"); }
+            else { assert_has(&text(&m, "outer"), "call @eq"); }
+            assert_has(&text(&m, "once"), "call @eq");
+        }
+    }
+}
+
+#[test]
+fn optimized_loop_budget_inlines_medium_nonallocating_helpers() {
+    use std::fmt::Write;
+    let mut src = String::from("func @mix(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  v0 = bxor x, y\n");
+    for k in 0..120 { writeln!(src, "  a{k} = imul v{k}, y\n  v{} = iadd a{k}, x", k + 1).unwrap(); }
+    src.push_str("  return v120\n}\nfunc @repeat(i64, i64) -> i64 export {\nblock0(x: i64, n: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero, x)\nblock1(i: i64, sum: i64):\n  more = icmp ult i, n\n  brif more, block2, block3\nblock2:\n  value = call @mix(sum, n)\n  next = iadd i, one\n  jump block1(next, value)\nblock3:\n  return sum\n}\n");
+    let runs = [("repeat", vec![Val::u64(7), Val::u64(0)]), ("repeat", vec![Val::u64(7), Val::u64(2)])];
+    let low = opt(&src, OptLevel::O2, &runs);
+    assert_has(&whole(&low, "repeat"), "call @mix");
+    let high = opt(&src, OptLevel::O3, &runs);
+    assert_not(&whole(&high, "repeat"), "call @mix");
+}
+
+#[test]
+fn niche_equality_tests_raw_tags_when_the_collapsed_arm_requires_it() {
+    let template = r#"
+func @same(i32, i32) -> i8 export {
+block0(a: i32, b: i32):
+  bias = iconst.i32 -9
+  limit = iconst.i32 5
+  one = iconst.i64 1
+  zero = iconst.i64 0
+  ra = iadd a, bias
+  rb = iadd b, bias
+  ga = icmp ule ra, limit
+  gb = icmp ule rb, limit
+  wa = uext.i64 ra
+  wb = uext.i64 rb
+  ta = iadd wa, one
+  tb = iadd wb, one
+  da = select ga, ta, zero
+  db = select gb, tb, zero
+  equal = icmp eq da, db
+  brif equal, block1, block5
+block1:
+  switch da, block4 [0: block2]
+block2:
+  brif gb, block4, block3
+block3:
+  aa = uext.i64 a
+  bb = uext.i64 b
+  raw_equal = icmp eq aa, bb
+  RAW_BRANCH
+block4:
+  yes = iconst.i8 1
+  return yes
+block5:
+  no = iconst.i8 0
+  return no
+}
+"#;
+    for (raw_test, reversed) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut src = template.replace("RAW_BRANCH", if raw_test { "brif raw_equal, block4, block5" } else { "jump block4" });
+        if reversed {
+            src = src.replace("rb = iadd b, bias", "rb = iadd bias, b")
+                .replace("gb = icmp ule rb, limit", "gb = icmp uge limit, rb")
+                .replace("tb = iadd wb, one", "tb = iadd one, wb");
+        }
+        let m = passes(&src, &["eqprop"]);
+        let f = m.body(m.decls.func_by_name("same").unwrap()).unwrap();
+        let entry = f.layout[0];
+        let forge_ir::InstData::Brif { cond, .. } = *f.inst(f.terminator(entry).unwrap()) else { panic!() };
+        let forge_ir::InstData::Icmp { args, .. } = *f.value_inst_data(cond).unwrap() else { panic!() };
+        assert_eq!(args.as_slice() == f.block_params(entry), raw_test, "{}", text(&m, "same"));
+        let values = [0,1,7,8,9,10,11,14,15,16,255,u32::MAX as u128];
+        let runs = values.iter().flat_map(|&a| values.iter().map(move |&b| ("same", vec![Val::new(forge_ir::Type::I32,a),Val::new(forge_ir::Type::I32,b)]))).collect::<Vec<_>>();
+        check_runs(&src, &m, &runs);
+    }
+}
+
+#[test]
+fn niche_dispatch_switches_on_the_raw_tag() {
+    let src = r#"
+func @dispatch(i32) -> i64 export {
+block0(raw: i32):
+  offset = iconst.i32 4294967287
+  relative = iadd raw, offset
+  limit = iconst.i32 5
+  inside = icmp ule relative, limit
+  wide = uext.i64 relative
+  one = iconst.i64 1
+  tagged = iadd wide, one
+  zero = iconst.i64 0
+  tag = select inside, tagged, zero
+  switch tag, block4 [0: block1, 1: block2, 3: block3]
+block1:
+  a = iconst.i64 17
+  return a
+block2:
+  b = iconst.i64 23
+  return b
+block3:
+  c = iconst.i64 41
+  return c
+block4:
+  d = iconst.i64 99
+  return d
+}
+"#;
+    for src in [src.to_owned(), src.replace("4294967287", "2"), src.replace("zero = iconst.i64 0", "zero = iconst.i64 1")] {
+        let m = passes(&src, &["eqprop", "dce"]);
+        let result = whole(&m, "dispatch");
+        assert_not(&result, "select");
+        assert_has(&result, "switch v0");
+        let runs: Vec<_> = (0..20).chain([u32::MAX - 8, u32::MAX]).map(|n| ("dispatch", vec![Val::new(forge_ir::Type::I32, n as u128)])).collect();
+        check_runs(&src, &m, &runs);
     }
 }

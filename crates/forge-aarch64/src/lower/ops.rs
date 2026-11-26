@@ -309,6 +309,20 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ helpers
 
+    /// A left shift can discard every bit introduced by an extension.
+    /// Read the original register when those high bits cannot survive.
+    fn left_shift_input(&mut self, value: Value, user: Inst, bits: u32, shift: u32) -> Reg {
+        if matches!(bits, 32 | 64)
+            && let Some(d) = self.fusable(value, user)
+            && let InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } = *self.f.inst(d)
+            && shift >= bits - self.ty(arg).bits()
+        {
+            self.fuse(d);
+            return self.reg(arg);
+        }
+        self.reg(value)
+    }
+
     /// A shift by a constant that can be folded into the second operand of
     /// an ALU instruction operating on `ty`.
     pub(super) fn shifted_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<(Reg, ShiftOp, u8)> {
@@ -327,7 +341,7 @@ impl<'a> Lower<'a> {
         }
         self.fuse(d);
         self.consume(args[1]);
-        let r = self.reg(args[0]);
+        let r = if sh == ShiftOp::Lsl { self.left_shift_input(args[0], d, bits, k as u32) } else { self.reg(args[0]) };
         Some((r, sh, k as u8))
     }
 
@@ -880,7 +894,7 @@ impl<'a> Lower<'a> {
                     BinaryOp::Umin => Cond::Lo,
                     _ => Cond::Hi,
                 };
-                self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd, rn, rm });
+                self.emit(MInst::CSel { op: CselOp::Csel, sz, cond, rd, rn, rm });
             }
             BinaryOp::Fadd
             | BinaryOp::Fsub
@@ -967,6 +981,17 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::AluRRImm12 { op, sz, rd, rn, imm, lsl12 });
                 return;
             }
+            // A single-use large addend takes two immediate operations,
+            // rather than two constant moves and a register operation.
+            if mag < (1 << 24) && const_cost(c, sz) > 1 && !self.is_hoisted(b) && self.fusable(b, inst).is_some() {
+                self.consume(b);
+                let rn = self.reg(a);
+                let tmp = self.new_int();
+                let op = if pos { AluOp::Add } else { AluOp::Sub };
+                self.emit(MInst::AluRRImm12 { op, sz, rd: tmp, rn, imm: (mag >> 12) as u16, lsl12: true });
+                self.emit(MInst::AluRRImm12 { op, sz, rd, rn: tmp, imm: (mag & 4095) as u16, lsl12: false });
+                return;
+            }
         }
         // Conditional increment: x + uext(cmp) is cinc.
         if is_add {
@@ -1035,6 +1060,26 @@ impl<'a> Lower<'a> {
         // Shifted second operand.
         let cands: &[(Value, Value)] = if is_add { &[(a, b), (b, a)] } else { &[(a, b)] };
         for &(x, y) in cands {
+            // Negation commutes with a left shift in modular arithmetic.
+            // A descending power-of-two index needs one shifted subtraction,
+            // without materializing the negative index first. Right shifts
+            // do not have this property.
+            if let Some(d) = self.fusable(y, inst)
+                && let InstData::Binary { op: BinaryOp::Ishl, args } = *self.f.inst(d)
+                && let Some(k) = self.iconst(args[1])
+                && let Some(n) = self.fusable(args[0], d)
+                && let InstData::Unary { op: UnaryOp::Ineg, arg, .. } = *self.f.inst(n)
+            {
+                self.fuse(d);
+                self.fuse(n);
+                self.consume(args[1]);
+                let rn = self.reg(x);
+                let rm = self.reg(arg);
+                let op = if is_add { AluOp::Sub } else { AluOp::Add };
+                let amt = (k & (bits as u64 - 1)) as u8;
+                self.emit(MInst::AluRRRShift { op, sz, rd, rn, rm, shift: ShiftOp::Lsl, amt });
+                return;
+            }
             if let Some((rm, shift, amt)) = self.shifted_operand(y, inst, ty) {
                 let rn = self.reg(x);
                 self.emit(MInst::AluRRRShift { op, sz, rd, rn, rm, shift, amt });
@@ -1121,6 +1166,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_logic(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
+        if let Some(c) = self.boolean_compare_flags(inst) {
+            self.cset(rd, c);
+            return;
+        }
         let sz = size_of(ty);
         if self.crc && op == BinaryOp::Bxor && ty == Type::I32 && self.lower_crc_byte(rd, a, b) {
             return;
@@ -1215,7 +1264,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            let rn = self.reg(a);
+            let rn = if op == BinaryOp::Ishl { self.left_shift_input(a, inst, bits, k) } else { self.reg(a) };
             if k == 0 {
                 self.emit(MInst::Mov { rd, rm: rn });
                 return;
@@ -1460,6 +1509,10 @@ impl<'a> Lower<'a> {
             return unsupported("select on v128");
         }
         let rd = self.vreg(f.first_result(inst));
+        if let Some(c) = self.boolean_compare_flags(inst) {
+            self.cset(rd, c);
+            return Ok(());
+        }
         if ty.is_float() {
             let rn = self.reg(a);
             let rm = self.reg(b);
@@ -1520,7 +1573,7 @@ impl<'a> Lower<'a> {
                     self.reg(b)
                 };
                 let c = self.cond_flags(cond, inst);
-                self.emit(MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: c, rd, rn, rm });
+                self.emit(MInst::CSel { op: CselOp::Csel, sz: size_of(ty), cond: c, rd, rn, rm });
             }
         }
         Ok(())
@@ -1803,10 +1856,9 @@ impl<'a> Lower<'a> {
         let [dst, src, len] = args;
         let limit = match kind {
             MemOpKind::Move => 16,
-            // Rust moves values of a few hundred bytes (syn's `Expr`, 176–352
-            // bytes) by memcpy; a call clobbers the caller-saved registers.
-            // Above 192 a call is as fast and shorter (synbench: 160 costs
-            // 1.6% of the instructions, 192 nothing measurable).
+            MemOpKind::Copy => 384,
+            // Copying a medium record inline avoids call clobbers and the
+            // resulting spills. Keep the smaller limit for other operations.
             _ => 192,
         };
         if let Some(n) = self.iconst(len)

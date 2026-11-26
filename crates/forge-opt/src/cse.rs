@@ -1211,6 +1211,10 @@ fn process_block(
                 } else if let Some(v) = forward_pieces(f, mem, &l, ty, out).or_else(|| forward_vector(f, mem, &l, ty, out)) {
                     let r = f.first_result(inst);
                     f.replace_uses(r, v);
+                    // The assembled value is a memory fact too. Later reads
+                    // reuse it instead of rebuilding the same shifts and ORs;
+                    // intervening writes invalidate it like an ordinary load.
+                    push_fact(mem, MemFact { loc: l, val: v, readonly: flags.contains(MemFlags::READONLY) });
                     changed = true;
                     replaced = true;
                     continue;
