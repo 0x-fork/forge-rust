@@ -18,6 +18,7 @@ use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let merged = merge_half_stores(f);
+    let merged = remove_store_backs(f, cx, !merged) | merged;
     let mut written_slots = BitSet::new(f.slots.len());
     if !f.layout.iter().any(|&b| may_need_full_dse(f, b, &mut written_slots)) {
         if written_slots.is_empty() {
@@ -34,6 +35,100 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     dse(f, cx, !merged) | merged
+}
+
+/// `x = load p+k; ...; store x, p+k`: the store writes what is already
+/// there when nothing in between may write `p+k`. A struct update
+/// (`*p = S { a, ..*p }`) loads every field it keeps and stores it back:
+/// for a struct of a few thousand function pointers that is as many loads
+/// and stores (and spills) around the two fields that change.
+///
+/// The load and the store are in one block; the value may pass through
+/// `nonnull`. Other threads cannot tell: a concurrent write of the place
+/// would race with the load.
+fn remove_store_backs(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
+    // The load in `b` that a store's value comes from, when it read the
+    // place the store writes.
+    let origin = |f: &Function, value: Value, addr: Value, offset: i32| -> Option<(Inst, Loc)> {
+        let mut v = f.resolve(value);
+        while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
+            v = f.resolve(arg);
+        }
+        let li = f.value_inst(v)?;
+        let InstData::Load { ty, flags, addr: la, offset: lo } = *f.inst(li) else { return None };
+        if flags.contains(MemFlags::VOLATILE) || ty != f.value_type(value) {
+            return None;
+        }
+        let l = loc(f, addr, i64::from(offset), ty.bytes() as u64);
+        (l.base != Base::Unknown && l == loc(f, la, i64::from(lo), ty.bytes() as u64)).then_some((li, l))
+    };
+    let candidate = |f: &Function, i: Inst| match *f.inst(i) {
+        InstData::Store { flags, value, addr, offset } if !flags.contains(MemFlags::VOLATILE) => origin(f, value, addr, offset),
+        _ => None,
+    };
+    if !f.layout_insts().any(|(_, i)| candidate(f, i).is_some()) {
+        return false;
+    }
+    let ana = crate::util::analyses_rpo(f);
+    let alias = AliasInfo::shared(f, ana.rpo(), cx, untouched);
+    drop(ana);
+    let mut changed = false;
+    // Loads whose place still holds what they read.
+    let mut intact: rustc_hash::FxHashMap<Inst, Loc> = Default::default();
+    let mut wanted: rustc_hash::FxHashSet<Inst> = Default::default();
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        wanted.clear();
+        wanted.extend(f.block_insts(b).iter().filter_map(|&i| candidate(f, i).map(|(load, _)| load)));
+        if wanted.is_empty() {
+            continue;
+        }
+        intact.clear();
+        let mut dead: rustc_hash::FxHashSet<Inst> = Default::default();
+        // What the alias checks of one block may cost (a block of many
+        // loads between unrelated stores).
+        let mut budget = 1usize << 20;
+        for &i in f.block_insts(b) {
+            let written = match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => {
+                    if wanted.contains(&i) {
+                        intact.insert(i, loc(f, addr, i64::from(offset), ty.bytes() as u64));
+                    }
+                    continue;
+                }
+                InstData::Store { value, addr, offset, .. } => {
+                    if candidate(f, i).is_some_and(|(load, _)| intact.contains_key(&load)) {
+                        dead.insert(i);
+                        continue;
+                    }
+                    Some(loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64))
+                }
+                InstData::MemOp { args: [dst, _, len], .. } => Some(loc(f, dst, 0, memop_size(f, len))),
+                InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                    if cx.attrs.is_some() {
+                        intact.retain(|_, l| !alias.call_may_write(f, cx, i, l));
+                    } else {
+                        intact.retain(|_, l| alias.is_local(l.base));
+                    }
+                    continue;
+                }
+                ref d if d.writes_memory() => None,
+                _ => continue,
+            };
+            match written {
+                Some(w) if budget >= intact.len() => {
+                    budget -= intact.len();
+                    intact.retain(|_, l| !alias.may_alias(l, &w));
+                }
+                _ => intact.clear(),
+            }
+        }
+        if !dead.is_empty() {
+            f.blocks[b.index()].insts.retain(|i| !dead.contains(i));
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn memop_size(f: &Function, len: Value) -> u64 {

@@ -11652,3 +11652,89 @@ block4:
         check_runs(&src, &m, &runs);
     }
 }
+
+#[test]
+fn dse_removes_stores_of_values_loaded_from_the_same_place() {
+    // `*p = S { b: x, ..*p }`: the fields that are kept are loaded and
+    // stored back. Only the store of `b` is left.
+    let src = r#"
+func @update(i64, i64) export {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 notrap v0
+  v3 = nonnull.i64 v2
+  v4 = load.i64 notrap v0+8
+  v5 = load.i64 notrap v0+16
+  v6 = nonnull.i64 v5
+  store notrap v3, v0
+  store notrap v1, v0+8
+  store notrap v6, v0+16
+  return
+}
+func @read(i64) -> i64 export {
+  ss0 = slot 24 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 5
+  v3 = iconst.i64 7
+  store v2, v1
+  store v2, v1+8
+  store v3, v1+16
+  call @update(v1, v0)
+  v4 = load.i64 v1
+  v5 = load.i64 v1+8
+  v6 = load.i64 v1+16
+  v7 = imul v4, v5
+  v8 = iadd v7, v6
+  return v8
+}
+"#;
+    let m = passes(src, &["dse", "dce"]);
+    let t = text(&m, "update");
+    assert_eq!(count(&t, "store"), 1, "{t}");
+    assert_has(&t, "store notrap v1, v0+8");
+    assert_not(&t, "load");
+    check_runs(src, &m, &[("read", vec![Val::i64(11)])]);
+}
+
+#[test]
+fn dse_keeps_a_store_back_after_a_possible_write() {
+    // The place may have changed between the load and the store: through
+    // another pointer, in a call, or by a store to the place itself.
+    let src = r#"
+decl @opaque(i64) import
+func @other(i64, i64, i64) export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = load.i64 notrap v0
+  store notrap v2, v1
+  store notrap v3, v0
+  return
+}
+func @called(i64) export {
+block0(v0: i64):
+  v1 = load.i64 notrap v0
+  call @opaque(v0)
+  store notrap v1, v0
+  return
+}
+func @restored(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = load.i64 notrap v0
+  store notrap v1, v0
+  v3 = load.i64 notrap v0+8
+  store notrap v2, v0
+  return v3
+}
+func @narrow(i64) export {
+block0(v0: i64):
+  v1 = load.i64 notrap v0
+  v2 = trunc.i32 v1
+  store notrap v2, v0+4
+  return
+}
+"#;
+    let m = passes(src, &["dse"]);
+    assert_has(&text(&m, "other"), "store notrap v3, v0");
+    assert_has(&text(&m, "called"), "store notrap v1, v0");
+    assert_has(&text(&m, "restored"), "store notrap v2, v0");
+    assert_has(&text(&m, "narrow"), "store notrap v2, v0+4");
+}
