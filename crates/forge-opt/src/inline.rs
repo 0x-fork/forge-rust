@@ -1501,9 +1501,10 @@ fn should_inline(
         OptLevel::O0 => return None,
         OptLevel::O1 => 6,
         OptLevel::O2 => O2_THRESHOLD,
-        // Runtime measurements favor a larger loop budget; cold and large
-        // callers still use the separate limits below.
-        OptLevel::O3 => 880,
+        // Cold and large callers still use the separate limits below.
+        OptLevel::O3 if info.call_sites[callee.index()] > O3_FEW_SITES => O3_THRESHOLD,
+        OptLevel::O3 if loop_depth == 0 => O3_FEW_THRESHOLD,
+        OptLevel::O3 => O3_FEW_LOOP_THRESHOLD,
     };
     let base = crate::options().inline_threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
     let mut threshold = base;
@@ -1590,6 +1591,41 @@ const MAX_CALLER_SIZE: usize = 60_000;
 /// optimizing compiler built this way is the same size (88.61 MB of code
 /// against 88.63 MB) and runs the same number of instructions.
 const MOVED_BODY_ROOM: usize = 1500;
+
+/// The O3 threshold for a callee with more than `O3_FEW_SITES` call sites.
+const O3_THRESHOLD: usize = 110;
+/// O3 takes a callee with at most `O3_FEW_SITES` call sites up to
+/// `O3_FEW_THRESHOLD` outside loops and `O3_FEW_LOOP_THRESHOLD` inside
+/// (the loop bonus comes on top): a mid-size helper that few callers
+/// share is copied a few times.
+///
+/// One threshold of 880 for every callee saved a compiler built at O3
+/// 1.3% of its instructions over 110 and grew its code by a third (the
+/// dynamic library of its 250 crates: 66.8 MB to 88.9 MB, 56.4 MB from
+/// LLVM); the cycles did not follow the instructions. Measured on that
+/// library type-checking four crates (instructions retired against the
+/// LLVM build, geometric mean; size of the code):
+///
+/// * 110 for every callee: 1.0118, 66.8 MB; 880: 0.9992, 88.9 MB;
+/// * 880 outside loops only: 0.9961, 83.3 MB. Loops gain nothing here
+///   from the larger bodies: with 400 outside them, 110 inside gives
+///   0.9987 and 76.6 MB, 250 inside 0.9997 and 78.8 MB;
+/// * outside loops, 300 instead of 400: 1.0033, 74.6 MB;
+/// * 400 only for a callee with at most 8 call sites: 0.9988, 73.5 MB
+///   (at most 16: 0.9990, 74.8 MB; 4: 1.0023, 71.7 MB; 2: 1.0059,
+///   69.4 MB);
+/// * as chosen (250 inside loops, for such a callee only): 0.9983,
+///   74.4 MB, and 1.023 of the LLVM build's cycles against 1.038.
+///
+/// The loop threshold is not 110: a JSON string scanner of 226 has to
+/// fit in the loop of its three callers. Parsing and printing a document
+/// runs 0.9% more instructions without it; with it, 0.15% fewer than
+/// with 880 everywhere in 10.6% less code (1 178 160 to 1 052 720
+/// bytes), the cycles within 0.4%. 300 outside loops costs that program
+/// 1% of both.
+const O3_FEW_THRESHOLD: usize = 400;
+const O3_FEW_LOOP_THRESHOLD: usize = 250;
+const O3_FEW_SITES: u32 = 8;
 
 /// A callee with at least `MANY_SITES` call sites is taken outside loops
 /// up to `MANY_SITES_THRESHOLD` only (and its fast side when that fits):

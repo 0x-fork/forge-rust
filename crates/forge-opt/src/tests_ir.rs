@@ -11545,16 +11545,38 @@ fn late_readonly_match_predicate_inlines_in_probe_loops() {
 }
 
 #[test]
-fn optimized_loop_budget_inlines_medium_nonallocating_helpers() {
+fn o3_takes_a_mid_size_callee_only_from_few_call_sites() {
+    // `mix` costs about 240. With at most eight call sites, O3 takes it
+    // outside loops and in a loop; with nine it stays a call at each of
+    // them, as it does at O2.
     use std::fmt::Write;
-    let mut src = String::from("func @mix(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  v0 = bxor x, y\n");
-    for k in 0..120 { writeln!(src, "  a{k} = imul v{k}, y\n  v{} = iadd a{k}, x", k + 1).unwrap(); }
-    src.push_str("  return v120\n}\nfunc @repeat(i64, i64) -> i64 export {\nblock0(x: i64, n: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero, x)\nblock1(i: i64, sum: i64):\n  more = icmp ult i, n\n  brif more, block2, block3\nblock2:\n  value = call @mix(sum, n)\n  next = iadd i, one\n  jump block1(next, value)\nblock3:\n  return sum\n}\n");
-    let runs = [("repeat", vec![Val::u64(7), Val::u64(0)]), ("repeat", vec![Val::u64(7), Val::u64(2)])];
-    let low = opt(&src, OptLevel::O2, &runs);
+    let module = |callers: usize| {
+        let mut src = String::from("func @mix(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  v0 = bxor x, y\n");
+        for k in 0..120 {
+            writeln!(src, "  a{k} = imul v{k}, y\n  v{} = iadd a{k}, x", k + 1).unwrap();
+        }
+        src.push_str("  return v120\n}\n");
+        for k in 0..callers {
+            writeln!(src, "func @c{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  k = iconst.i64 {k}\n  z = iadd y, k\n  r = call @mix(x, z)\n  return r\n}}").unwrap();
+        }
+        src.push_str("func @repeat(i64, i64) -> i64 export {\nblock0(x: i64, n: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero, x)\nblock1(i: i64, sum: i64):\n  more = icmp ult i, n\n  brif more, block2, block3\nblock2:\n  value = call @mix(sum, n)\n  next = iadd i, one\n  jump block1(next, value)\nblock3:\n  return sum\n}\n");
+        src
+    };
+    let runs = [("c0", vec![Val::u64(7), Val::u64(3)]), ("c1", vec![Val::u64(5), Val::u64(2)]), ("repeat", vec![Val::u64(7), Val::u64(0)]), ("repeat", vec![Val::u64(7), Val::u64(2)])];
+    let few = module(7);
+    let low = opt(&few, OptLevel::O2, &runs);
+    assert_has(&text(&low, "c0"), "call @mix");
     assert_has(&whole(&low, "repeat"), "call @mix");
-    let high = opt(&src, OptLevel::O3, &runs);
+    let high = opt(&few, OptLevel::O3, &runs);
+    for k in 0..7 {
+        assert_not(&text(&high, &format!("c{k}")), "call @mix");
+    }
     assert_not(&whole(&high, "repeat"), "call @mix");
+    let many = opt(&module(8), OptLevel::O3, &runs);
+    for k in 0..8 {
+        assert_has(&text(&many, &format!("c{k}")), "call @mix");
+    }
+    assert_has(&whole(&many, "repeat"), "call @mix");
 }
 
 #[test]
