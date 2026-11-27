@@ -991,6 +991,244 @@ block3:
     assert_has(&text(&m2, "dot4"), "brif");
 }
 
+/// Runs `unroll` (all its rounds, with the O3 limits) on every function.
+fn unroll_o3(src: &str) -> Module {
+    let mut m = parse(src);
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O3, attrs: None };
+    for b in m.bodies.iter_mut().flatten() {
+        run_pass("unroll", b, &cx);
+        forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("unroll: {e}\n{b}"));
+    }
+    m
+}
+
+/// One round of unrolling under `lim` on every function.
+fn unroll_once(src: &str, lim: &crate::unroll::Limits) -> Module {
+    let mut m = parse(src);
+    let decls = m.decls.clone();
+    for b in m.bodies.iter_mut().flatten() {
+        crate::unroll::unroll(b, &decls, lim);
+        forge_ir::verify::verify_function(b, Some(&decls)).unwrap_or_else(|e| panic!("unroll: {e}\n{b}"));
+    }
+    m
+}
+
+/// The O3 limits without the call, nesting and cold rules (what
+/// `FORGE_UNROLL=legacy` gives).
+const UNROLL_LEGACY: crate::unroll::Limits =
+    crate::unroll::Limits { max_trips: 16, budget: 400, call_budget: usize::MAX, nest: false, cold: false };
+
+/// Four trips over a body that calls `@use`: copies would repeat the call to
+/// save three loop tests. They are made when the whole unrolled loop is
+/// tiny (`tiny`), when the only call is on a cold path (`rare`), and for
+/// one trip (`once`); a cold loop is not copied (`coldloop`).
+const UNROLL_CALLS: &str = r#"
+decl @use(i64) import
+decl @slow(i64) import cold
+func @hot(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1)
+block1(v2: i64):
+  v3 = iconst.i64 4
+  v4 = icmp ult v2, v3
+  brif v4, block2, block3
+block2:
+  v5 = iconst.i64 3
+  v6 = ishl v2, v5
+  v7 = iadd v0, v6
+  v8 = load.i64 v7
+  v9 = imul v8, v8
+  v10 = iadd v9, v8
+  v11 = bxor v10, v2
+  v12 = imul v11, v9
+  v13 = iadd v12, v10
+  call @use(v13)
+  v14 = iconst.i64 1
+  v15 = iadd v2, v14
+  jump block1(v15)
+block3:
+  return
+}
+func @tiny(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1)
+block1(v2: i64):
+  v3 = iconst.i64 2
+  v4 = icmp ult v2, v3
+  brif v4, block2, block3
+block2:
+  v5 = iadd v0, v2
+  call @use(v5)
+  v6 = iconst.i64 1
+  v7 = iadd v2, v6
+  jump block1(v7)
+block3:
+  return
+}
+func @rare(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1)
+block1(v2: i64):
+  v3 = iconst.i64 4
+  v4 = icmp ult v2, v3
+  brif v4, block2, block5
+block2:
+  v5 = iconst.i64 3
+  v6 = ishl v2, v5
+  v7 = iadd v0, v6
+  v8 = load.i64 v7
+  v9 = imul v8, v8
+  v10 = iadd v9, v8
+  v11 = bxor v10, v2
+  v12 = imul v11, v9
+  v13 = iadd v12, v10
+  store v13, v7
+  brif v13, block4, block3
+block3: cold
+  call @slow(v13)
+  jump block4
+block4:
+  v14 = iconst.i64 1
+  v15 = iadd v2, v14
+  jump block1(v15)
+block5:
+  return
+}
+func @once(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1)
+block1(v2: i64):
+  v3 = iconst.i64 1
+  v4 = icmp ult v2, v3
+  brif v4, block2, block3
+block2:
+  call @use(v0)
+  v5 = iconst.i64 1
+  v6 = iadd v2, v5
+  jump block1(v6)
+block3:
+  return
+}
+func @coldloop(i64) export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1)
+block1(v2: i64): cold
+  v3 = iconst.i64 4
+  v4 = icmp ult v2, v3
+  brif v4, block2, block3
+block2: cold
+  v5 = iadd v0, v2
+  store v5, v0
+  v6 = iconst.i64 1
+  v7 = iadd v2, v6
+  jump block1(v7)
+block3:
+  return
+}
+"#;
+
+#[test]
+fn loops_with_hot_calls_or_cold_headers_keep_their_loop() {
+    let m = unroll_o3(UNROLL_CALLS);
+    let t = text(&m, "hot");
+    assert_has(&t, "brif");
+    assert_eq!(count(&t, "call @use"), 1, "{t}");
+    let t = text(&m, "tiny");
+    assert_not(&t, "brif");
+    assert_eq!(count(&t, "call @use"), 2, "{t}");
+    let t = text(&m, "rare");
+    assert_eq!(count(&t, "call @slow"), 4, "{t}");
+    assert_eq!(count(&t, "load"), 4, "{t}");
+    let t = text(&m, "once");
+    assert_not(&t, "brif");
+    assert_eq!(count(&t, "call @use"), 1, "{t}");
+    let t = text(&m, "coldloop");
+    assert_has(&t, "brif");
+    assert_eq!(count(&t, "store"), 1, "{t}");
+    // The old limits copied all of them.
+    let m = unroll_once(UNROLL_CALLS, &UNROLL_LEGACY);
+    assert_eq!(count(&text(&m, "hot"), "call @use"), 4);
+    assert_eq!(count(&text(&m, "coldloop"), "store"), 4);
+}
+
+/// `for i in 0..3 { for j in i..4 { acc = acc * j + j } }`: unrolling the
+/// outer loop gives every inner loop constant bounds, which the next round
+/// unrolls (`tri`). An inner loop that walks a list stays a loop, so the
+/// outer loop is not copied around it (`chase`).
+const UNROLL_NESTED: &str = r#"
+func @tri(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  jump block1(v1, v0)
+block1(v2: i64, v3: i64):
+  v4 = iconst.i64 3
+  v5 = icmp ult v2, v4
+  brif v5, block2, block6
+block2:
+  jump block3(v2, v3)
+block3(v6: i64, v7: i64):
+  v8 = iconst.i64 4
+  v9 = icmp ult v6, v8
+  brif v9, block4, block5
+block4:
+  v10 = imul v7, v6
+  v11 = iadd v10, v6
+  v12 = iconst.i64 1
+  v13 = iadd v6, v12
+  jump block3(v13, v11)
+block5:
+  v14 = iconst.i64 1
+  v15 = iadd v2, v14
+  jump block1(v15, v7)
+block6:
+  return v3
+}
+func @chase(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v1)
+block1(v3: i64, v4: i64):
+  v5 = iconst.i64 3
+  v6 = icmp ult v3, v5
+  brif v6, block2, block6
+block2:
+  jump block3(v0)
+block3(v7: i64):
+  brif v7, block4, block5
+block4:
+  v8 = load.i64 v7
+  jump block3(v8)
+block5:
+  v9 = iadd v4, v3
+  v10 = iconst.i64 1
+  v11 = iadd v3, v10
+  jump block1(v11, v9)
+block6:
+  return v4
+}
+"#;
+
+#[test]
+fn outer_loops_unroll_only_when_their_inner_loops_fold() {
+    use forge_interp::Val;
+    let m = unroll_o3(UNROLL_NESTED);
+    let t = text(&m, "tri");
+    assert_not(&t, "brif");
+    check_runs(UNROLL_NESTED, &m, &[("tri", vec![Val::i64(3)]), ("tri", vec![Val::i64(-7)])]);
+    let t = text(&m, "chase");
+    assert_eq!(count(&t, "brif"), 2, "{t}");
+    assert_eq!(count(&t, "load"), 1, "{t}");
+    // The old limits copied the list walk three times.
+    let m = unroll_once(UNROLL_NESTED, &UNROLL_LEGACY);
+    assert_eq!(count(&text(&m, "chase"), "load"), 3);
+}
+
 #[test]
 fn instcombine_identities_and_folding() {
     let src = r#"
@@ -2859,13 +3097,10 @@ fn memcmp_order_of_constant_length_is_expanded() {
     assert_has(&text(&m, "c16"), "bswap");
 }
 
-#[test]
-fn any_over_constant_str_table_is_unrolled() {
-    // `["ab", "xyz", "q"].iter().any(|p| s.starts_with(p))`: a pointer loop
-    // over a rodata table with an early exit. Unrolled, every entry's
-    // pointer and length are constants and the memcmps become loads.
-    use forge_interp::Val;
-    let src = r#"
+/// `["ab", "xyz", "q"].iter().any(|p| s.starts_with(p))`: a pointer loop
+/// over a rodata table with an early exit. Unrolled, every entry's pointer
+/// and length are constants and the memcmps become loads.
+const STR_TABLE_ANY: &str = r#"
 data @a local rodata align 1 = "ab"
 data @b local rodata align 1 = "xyz"
 data @c local rodata align 1 = "q"
@@ -2906,6 +3141,11 @@ block5:
   return v16
 }
 "#;
+
+#[test]
+fn any_over_constant_str_table_is_unrolled() {
+    use forge_interp::Val;
+    let src = STR_TABLE_ANY;
     let runs = [
         ("f", vec![Val::u64(0), Val::u64(4)]),
         ("f", vec![Val::u64(1), Val::u64(4)]),
@@ -2929,6 +3169,37 @@ block5:
     let t = text(&m, "f");
     assert_not(&t, "memcmp");
     assert_not(&t, "@tab");
+}
+
+/// The table loop of [`STR_TABLE_ANY`] with a body too large for the call
+/// budget: its `memcmp` takes a length read from the table, a constant in
+/// each copy, so it is not a call the copies repeat, and the loop unrolls.
+/// Any other callee keeps the loop.
+#[test]
+fn memcmp_of_a_table_entry_length_is_not_a_hot_call() {
+    use forge_interp::Val;
+    let padded = STR_TABLE_ANY
+        .replace(
+            "decl @memcmp(i64, i64, i64) -> i32 import\n",
+            "decl @memcmp(i64, i64, i64) -> i32 import\ndecl @othercmp(i64, i64, i64) -> i32 import\n",
+        )
+        .replace(
+            "  v13 = nonnull.i64 v11\n",
+            "  v13 = nonnull.i64 v11\n  v30 = imul v1, v12\n  v31 = iadd v30, v12\n  v32 = imul v31, v31\n  v33 = iadd v32, v1\n  v34 = imul v33, v33\n  v35 = iadd v34, v12\n  v36 = imul v35, v35\n",
+        );
+    let loops = |m: &Module| crate::util::may_have_loops(m.body(m.decls.func_by_name("f").unwrap()).unwrap());
+    let m = unroll_o3(&padded);
+    assert!(!loops(&m), "{}", text(&m, "f"));
+    let runs = [
+        ("f", vec![Val::u64(0), Val::u64(4)]),
+        ("f", vec![Val::u64(1), Val::u64(4)]),
+        ("f", vec![Val::u64(0), Val::u64(2)]),
+        ("f", vec![Val::u64(1), Val::u64(1)]),
+    ];
+    check_runs(&padded, &m, &runs);
+    let other = padded.replace("call @memcmp(", "call @othercmp(");
+    let m = unroll_o3(&other);
+    assert!(loops(&m), "{}", text(&m, "f"));
 }
 
 #[test]

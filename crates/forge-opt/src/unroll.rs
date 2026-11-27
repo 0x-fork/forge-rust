@@ -8,8 +8,27 @@
 //! iteration (back edges go to the next copy's header) followed by a final
 //! header copy that jumps to the exit; constant folding and CFG
 //! simplification then clean up the copies.
+//!
+//! A loop of two or more trips must also be worth its copies (see
+//! [`worth_copying`]); one trip never grows the code:
+//! * a loop that calls a function on its hot path gets the small
+//!   [`CALL_BUDGET`]: the call costs far more than the loop test the copies
+//!   save, and every copy repeats the argument setup;
+//! * an outer loop is unrolled only when that gives each inner loop a trip
+//!   count the next round can count (`for j in i + 1..5`); otherwise the
+//!   copies only repeat inner loops that stay loops;
+//! * a cold loop is not copied at all.
+//!
+//! `FORGE_UNROLL=k=v,...` changes the limits without a rebuild (A/B runs):
+//! `legacy` (none of the three rules above), `calls=N` (the call budget),
+//! `nest=0` (outer loops whatever their inner loops), `budget=N` (the O3
+//! budget), `log` (print the verdict on each loop of two or more trips to
+//! stderr: function, header, trips, size, `copied` or the rule that
+//! refused it).
 
-use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+use std::sync::OnceLock;
+
+use forge_ir::analysis::{Cfg, DomTree, Loop, LoopInfo};
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -17,16 +36,76 @@ use smallvec::SmallVec;
 use crate::util::*;
 use crate::{OptLevel, PassCtx, fold};
 
-pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    let (max_trips, budget) = match cx.level {
-        OptLevel::O3 => (16, 400),
+/// Instructions of the copies, `(trips + 1) * size`, allowed for a loop that
+/// calls a function outside its cold paths (see [`hot_call`]).
+const CALL_BUDGET: usize = 64;
+
+/// What a full unrolling may cost.
+#[derive(Copy, Clone, Debug)]
+pub struct Limits {
+    /// Trips at most.
+    pub max_trips: u32,
+    /// Instructions of the copies, `(trips + 1) * size`, at most.
+    pub budget: usize,
+    /// The same, for a loop with a call on its hot path.
+    pub call_budget: usize,
+    /// Outer loops only when unrolling them makes their inner loops
+    /// countable (see [`inner_loop_folds`]).
+    pub nest: bool,
+    /// Cold loops only when they run once at most.
+    pub cold: bool,
+}
+
+/// `FORGE_UNROLL` (see the module documentation).
+struct Knobs {
+    legacy: bool,
+    calls: Option<usize>,
+    nest: bool,
+    budget: Option<usize>,
+    log: bool,
+}
+
+fn knobs() -> &'static Knobs {
+    static K: OnceLock<Knobs> = OnceLock::new();
+    K.get_or_init(|| {
+        let mut k = Knobs { legacy: false, calls: None, nest: true, budget: None, log: false };
+        let s = std::env::var("FORGE_UNROLL").unwrap_or_default();
+        for kv in s.split(',') {
+            let (key, val) = kv.split_once('=').unwrap_or((kv, "1"));
+            let val = val.trim();
+            match key.trim() {
+                "legacy" => k.legacy = val != "0",
+                "calls" => k.calls = val.parse().ok(),
+                "nest" => k.nest = val != "0",
+                "budget" => k.budget = val.parse().ok(),
+                "log" => k.log = val != "0",
+                _ => {}
+            }
+        }
+        k
+    })
+}
+
+/// The limits at `level`.
+pub fn limits(level: OptLevel) -> Limits {
+    let k = knobs();
+    let (max_trips, budget) = match level {
+        OptLevel::O3 => (16, k.budget.unwrap_or(400)),
         _ => (8, 48),
     };
+    if k.legacy {
+        return Limits { max_trips, budget, call_budget: usize::MAX, nest: false, cold: false };
+    }
+    Limits { max_trips, budget, call_budget: k.calls.unwrap_or(CALL_BUDGET), nest: k.nest, cold: true }
+}
+
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let lim = limits(cx.level);
     // Unrolling an outer loop gives its inner loops constant bounds (e.g.
     // `for i in 0..5 { for j in i+1..5 {..} }`); fold constants and retry.
     let mut changed = false;
     for _ in 0..3 {
-        if !unroll(f, max_trips, budget) {
+        if !unroll(f, cx.decls, &lim) {
             break;
         }
         changed = true;
@@ -49,7 +128,8 @@ struct Plan {
     carried: Vec<(Block, Value)>,
 }
 
-fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::analysis::Loop, max_trips: u32, budget: usize) -> Option<Plan> {
+fn analyze(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &Loop, lim: &Limits) -> Option<Plan> {
+    let (max_trips, budget) = (lim.max_trips, lim.budget);
     let h = l.header;
     let mut in_loop = BitSet::new(f.blocks.len());
     for &b in &l.blocks {
@@ -57,7 +137,6 @@ fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::a
     }
     // Nested loops are cloned along with the outer body (their own trip
     // counts are handled by a later round); `size` counts all their blocks.
-    let _ = li;
     let size: usize = l.blocks.iter().map(|&b| f.block_insts(b).len()).sum();
     // The header's exit, plus possibly early exits from the body (e.g.
     // `iter().any(..)` over a constant array). With early exits, no value
@@ -216,6 +295,9 @@ fn analyze(f: &Function, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, l: &forge_ir::a
             x = x.wrapping_add(step);
         }
     }
+    if trips >= 2 && !worth_copying(f, decls, cfg, li, l, &in_loop, iv, trips, size, lim) {
+        return None;
+    }
     // Last: this walks the whole function, and most loops were turned
     // down above.
     let carried = if early_exit && loop_values_used_outside(f, &l.blocks, &in_loop) {
@@ -298,6 +380,239 @@ fn strip_nonnull(f: &Function, v: Value) -> Value {
         v = f.resolve(arg);
     }
     v
+}
+
+/// Whether `trips` (two or more) copies of loop `l` pay for the code they
+/// add (see the module documentation). `FORGE_UNROLL=log` prints each
+/// verdict.
+#[allow(clippy::too_many_arguments)]
+fn worth_copying(f: &Function, decls: &ModuleDecls, cfg: &Cfg, li: &LoopInfo, l: &Loop, in_loop: &BitSet, iv: Value, trips: u32, size: usize, lim: &Limits) -> bool {
+    let refused = refusal(f, decls, cfg, li, l, in_loop, iv, trips, size, lim);
+    if knobs().log {
+        eprintln!("unroll {}: {} x{} ({} insts): {}", f.name, l.header, trips, size, refused.unwrap_or("copied"));
+    }
+    refused.is_none()
+}
+
+/// Why [`worth_copying`] turns the loop down, if it does.
+#[allow(clippy::too_many_arguments)]
+fn refusal(f: &Function, decls: &ModuleDecls, cfg: &Cfg, li: &LoopInfo, l: &Loop, in_loop: &BitSet, iv: Value, trips: u32, size: usize, lim: &Limits) -> Option<&'static str> {
+    if lim.cold && f.blocks[l.header.index()].cold {
+        return Some("cold");
+    }
+    let inner = |o: &&Loop| o.header != l.header && in_loop.contains(o.header.index());
+    let calls = (trips as usize + 1) * size > lim.call_budget;
+    let nested = lim.nest && li.loops.iter().any(|o| inner(&o));
+    if !calls && !nested {
+        return None;
+    }
+    let fc = FoldCx::new(f, l, in_loop, iv);
+    if calls && hot_call(f, decls, &l.blocks, &fc) {
+        return Some("calls");
+    }
+    if nested && !li.loops.iter().filter(inner).all(|o| inner_loop_folds(f, cfg, o, &fc)) {
+        return Some("nest");
+    }
+    None
+}
+
+/// What a loop value is in each copy of the body.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Fold {
+    /// The same in every copy: a constant, or a value from outside the loop.
+    Fixed,
+    /// Arithmetic on the loop's induction values (and fixed values): a
+    /// constant, or a constant offset from a fixed base, in each copy.
+    Iv,
+    /// Anything else (loads, calls, values carried around the loop).
+    Varies,
+}
+
+/// A loop's instructions and induction values, for [`FoldCx::class`].
+struct FoldCx<'a> {
+    in_loop: &'a BitSet,
+    insts: BitSet,
+    /// Header params that the back edges advance by a constant.
+    ivs: SmallVec<[Value; 4]>,
+    /// Header params that the back edges pass on unchanged.
+    fixed: SmallVec<[Value; 4]>,
+}
+
+impl<'a> FoldCx<'a> {
+    fn new(f: &Function, l: &Loop, in_loop: &'a BitSet, iv: Value) -> Self {
+        let mut insts = BitSet::new(f.insts.len());
+        for &b in &l.blocks {
+            for &i in f.block_insts(b) {
+                insts.insert(i.index());
+            }
+        }
+        let mut ivs: SmallVec<[Value; 4]> = SmallVec::new();
+        let mut fixed: SmallVec<[Value; 4]> = SmallVec::new();
+        for (q, &p) in f.block_params(l.header).iter().enumerate() {
+            match param_step(f, l.header, &l.blocks, q) {
+                Some(true) => ivs.push(p),
+                Some(false) => fixed.push(p),
+                None => {}
+            }
+        }
+        if !ivs.contains(&iv) {
+            ivs.push(iv);
+        }
+        FoldCx { in_loop, insts, ivs, fixed }
+    }
+
+    /// The class of `v`. With `loads`, a load from an address of class
+    /// [`Fold::Iv`] is one too (an entry of a constant table, by copy).
+    fn class(&self, f: &Function, v: Value, loads: bool, depth: u32) -> Fold {
+        let v = strip_nonnull(f, v);
+        if self.ivs.contains(&v) {
+            return Fold::Iv;
+        }
+        if self.fixed.contains(&v) {
+            return Fold::Fixed;
+        }
+        let i = match f.value_def(v) {
+            ValueDef::Result(i, _) => i,
+            ValueDef::Param(b, _) => return if self.in_loop.contains(b.index()) { Fold::Varies } else { Fold::Fixed },
+            ValueDef::Alias(_) => return Fold::Varies,
+        };
+        if !self.insts.contains(i.index()) {
+            return Fold::Fixed;
+        }
+        if depth >= 8 {
+            return Fold::Varies;
+        }
+        let c = |a: Value| self.class(f, a, loads, depth + 1);
+        match *f.inst(i) {
+            InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::SymbolAddr { .. } => Fold::Fixed,
+            InstData::Unary { arg, .. } => c(arg),
+            InstData::Binary { args: [a, b], .. } | InstData::Icmp { args: [a, b], .. } => c(a).max(c(b)),
+            InstData::Select { cond, args: [a, b] } => c(cond).max(c(a)).max(c(b)),
+            InstData::Load { addr, .. } if loads && c(addr) == Fold::Iv => Fold::Iv,
+            _ => Fold::Varies,
+        }
+    }
+}
+
+/// How the back edges to `h` from `blocks` pass param `q` of `h`:
+/// `Some(true)` if each passes it plus a constant or unchanged and one adds
+/// a constant, `Some(false)` if each passes it unchanged, `None` otherwise.
+fn param_step(f: &Function, h: Block, blocks: &[Block], q: usize) -> Option<bool> {
+    let p = f.block_params(h)[q];
+    let mut stepped = false;
+    for &b in blocks {
+        let t = f.terminator(b)?;
+        for e in 0..num_edges(f, t) {
+            let bc = edge(f, t, e);
+            if bc.block != h {
+                continue;
+            }
+            let a = strip_nonnull(f, f.list(bc.args)[q]);
+            if a == p {
+                continue;
+            }
+            let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(a)? else { return None };
+            let k = if strip_nonnull(f, x) == p {
+                y
+            } else if strip_nonnull(f, y) == p {
+                x
+            } else {
+                return None;
+            };
+            if const_expr(f, k, 0).is_none() {
+                return None;
+            }
+            stepped = true;
+        }
+    }
+    Some(stepped)
+}
+
+/// Whether a loop block outside the cold paths calls a function, other than
+/// a `noreturn` or cold one (a panic) and a `memcmp`/`bcmp` of a length that
+/// is a constant in each copy (instcombine expands those into loads, as in
+/// `["ab", "xyz"].iter().any(|p| s.starts_with(p))`).
+fn hot_call(f: &Function, decls: &ModuleDecls, blocks: &[Block], fc: &FoldCx) -> bool {
+    for &b in blocks {
+        if f.blocks[b.index()].cold {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Call { callee, args } => {
+                    let d = decls.func(callee);
+                    if d.noreturn || d.cold {
+                        continue;
+                    }
+                    let cmp = d.linkage == Linkage::Import && matches!(d.name.as_str(), "memcmp" | "bcmp");
+                    let folds = |&n: &Value| const_expr(f, n, 0).is_some() || fc.class(f, n, true, 0) == Fold::Iv;
+                    if cmp && f.list(args).get(2).is_some_and(folds) {
+                        continue;
+                    }
+                    return true;
+                }
+                InstData::CallIndirect { .. } => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether unrolling the outer loop gives inner loop `o` a trip count that
+/// the next round can count: the exit test in `o`'s header compares values
+/// of class [`Fold::Iv`] or [`Fold::Fixed`] (an induction param of `o`, by
+/// its start value), and at least one of them goes through the outer
+/// loop's induction values (`for j in i + 1..5`, `for x in &a[i + 1..]`).
+fn inner_loop_folds(f: &Function, cfg: &Cfg, o: &Loop, fc: &FoldCx) -> bool {
+    let ih = o.header;
+    let Some(t) = f.terminator(ih) else { return false };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return false };
+    if o.blocks.contains(&then_dest.block) == o.blocks.contains(&else_dest.block) {
+        return false;
+    }
+    let params = f.block_params(ih);
+    let cond = f.resolve(cond);
+    let tested: SmallVec<[Value; 2]> = if params.contains(&cond) {
+        SmallVec::from_slice(&[cond])
+    } else if let Some(&InstData::Icmp { args: [a, b], .. }) = f.value_inst_data(cond) {
+        SmallVec::from_slice(&[strip_nonnull(f, a), strip_nonnull(f, b)])
+    } else {
+        return false;
+    };
+    let mut through_iv = false;
+    for v in tested {
+        let class = match params.iter().position(|&p| p == v) {
+            Some(q) => {
+                if param_step(f, ih, &o.blocks, q).is_none() {
+                    return false;
+                }
+                // Its start value, on the edges entering `o`.
+                let mut c: Option<Fold> = None;
+                for &p in cfg.preds(ih) {
+                    if o.blocks.contains(&p) {
+                        continue;
+                    }
+                    let Some(pt) = f.terminator(p) else { return false };
+                    for e in 0..num_edges(f, pt) {
+                        let bc = edge(f, pt, e);
+                        if bc.block == ih {
+                            let k = fc.class(f, f.list(bc.args)[q], false, 0);
+                            c = Some(c.map_or(k, |c| c.max(k)));
+                        }
+                    }
+                }
+                c.unwrap_or(Fold::Varies)
+            }
+            None => fc.class(f, v, false, 0),
+        };
+        match class {
+            Fold::Varies => return false,
+            Fold::Iv => through_iv = true,
+            Fold::Fixed => {}
+        }
+    }
+    through_iv
 }
 
 /// The loop values used outside the loop, each with the exit target (a
@@ -415,7 +730,7 @@ pub(crate) fn loop_values_used_outside(f: &Function, blocks: &[Block], in_loop: 
     used
 }
 
-pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
+pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
     if !may_have_loops(f) {
         return false;
     }
@@ -432,7 +747,7 @@ pub fn unroll(f: &mut Function, max_trips: u32, budget: usize) -> bool {
         if l.blocks.iter().any(|b| taken.contains(b.index())) {
             continue;
         }
-        if let Some(p) = analyze(f, cfg, dt, li, l, max_trips, budget) {
+        if let Some(p) = analyze(f, decls, cfg, dt, li, l, lim) {
             for &b in &p.blocks {
                 taken.insert(b.index());
             }
