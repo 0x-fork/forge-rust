@@ -1122,3 +1122,83 @@ fn flags_feed_selects_and_increments_without_a_cset() {
     let add = v.iter().position(|i| matches!(*i, MInst::AluRRR { op: AluOp::Add, .. })).expect("add");
     assert!(sub < add, "{v:?}");
 }
+
+/// Constants that need no register:
+/// - an overflow op of a constant whose negation is an immediate is the
+///   opposite operation of that immediate (`x + (-1)`: `subs x, #1`), which
+///   sets the same flags; the sign bit, whose negation is itself, stays a
+///   register;
+/// - adding or subtracting the sign bit flips it: `eor`;
+/// - min/max against 0, 1 or all ones: `cmp`/`cmn` with an immediate and
+///   `csel`/`csinc`/`csinv` of the zero register, the constant either side.
+#[test]
+fn small_negative_and_sign_bit_constants_need_no_register() {
+    use forge_aarch64::abi::Platform;
+    use forge_aarch64::lower::{Lower, LowerCtx};
+    use forge_aarch64::regs::zr;
+    use forge_ir::parse::parse_module;
+
+    let lower = |params: &str, ret: &str, body: &str| -> Vec<MInst> {
+        let types = params.split(", ").map(|p| p.split(": ").nth(1).unwrap()).collect::<Vec<_>>().join(", ");
+        let src = format!("func @f({types}) -> {ret} export {{\nblock0({params}):\n{body}}}\n");
+        let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let mut c = LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        std::mem::take(&mut c.insts)
+    };
+    let size = |ty: &str| if ty == "i64" { Size::X } else { Size::W };
+    let consts = |v: &[MInst]| v.iter().filter(|i| matches!(i, MInst::LoadConst { .. })).count();
+    let imm = |v: &[MInst], op: AluOp, sz: Size, n: u16, shifted: bool| {
+        v.iter()
+            .filter(|i| matches!(**i, MInst::AluRRImm12 { op: o, sz: s, imm, lsl12, .. } if o == op && s == sz && imm == n && lsl12 == shifted))
+            .count()
+    };
+
+    for (op, ty, k, want, n, shifted) in [
+        ("sadd_overflow", "i64", "-1", AluOp::Subs, 1, false),
+        ("uadd_overflow", "i32", "-1", AluOp::Subs, 1, false),
+        ("uadd_overflow", "i64", "-4095", AluOp::Subs, 4095, false),
+        ("usub_overflow", "i64", "-4096", AluOp::Adds, 1, true),
+        ("ssub_overflow", "i32", "-5", AluOp::Adds, 5, false),
+        ("ssub_overflow", "i64", "7", AluOp::Subs, 7, false),
+    ] {
+        let body = format!("  k = iconst.{ty} {k}\n  v, o = {op} a, k\n  e = uext.{ty} o\n  r = bxor v, e\n  return r\n");
+        let v = lower(&format!("a: {ty}"), ty, &body);
+        assert_eq!((consts(&v), imm(&v, want, size(ty), n, shifted)), (0, 1), "{op}.{ty} {k}: {v:?}");
+    }
+    for (ty, k) in [("i64", "0x8000000000000000"), ("i32", "0x80000000")] {
+        let body = format!("  k = iconst.{ty} {k}\n  v, o = sadd_overflow a, k\n  e = uext.{ty} o\n  r = bxor v, e\n  return r\n");
+        let v = lower(&format!("a: {ty}"), ty, &body);
+        assert_eq!(consts(&v), 1, "sadd_overflow.{ty} {k}: {v:?}");
+    }
+
+    for (op, ty, k) in [
+        ("iadd", "i64", "0x8000000000000000"),
+        ("isub", "i64", "-9223372036854775808"),
+        ("iadd", "i32", "0x80000000"),
+        ("isub", "i32", "-2147483648"),
+    ] {
+        let v = lower(&format!("a: {ty}"), ty, &format!("  k = iconst.{ty} {k}\n  r = {op} a, k\n  return r\n"));
+        let eor = v.iter().filter(|i| matches!(**i, MInst::AluRRImmLogic { op: AluOp::Eor, sz, .. } if sz == size(ty))).count();
+        assert_eq!((consts(&v), eor), (0, 1), "{op}.{ty} {k}: {v:?}");
+    }
+
+    let sel = |v: &[MInst], op: CselOp| v.iter().filter(|i| matches!(**i, MInst::CSel { op: o, rm, .. } if o == op && rm == zr())).count();
+    for (op, ty, k, cmp, n, csel) in [
+        ("smax", "i64", "0", AluOp::Subs, 0, CselOp::Csel),
+        ("umax", "i64", "1", AluOp::Subs, 1, CselOp::Csinc),
+        ("umin", "i32", "1", AluOp::Subs, 1, CselOp::Csinc),
+        ("smin", "i64", "-1", AluOp::Adds, 1, CselOp::Csinv),
+        ("smax", "i32", "-1", AluOp::Adds, 1, CselOp::Csinv),
+    ] {
+        for swap in [false, true] {
+            let expr = if swap { format!("{op} k, a") } else { format!("{op} a, k") };
+            let v = lower(&format!("a: {ty}"), ty, &format!("  k = iconst.{ty} {k}\n  r = {expr}\n  return r\n"));
+            assert_eq!((consts(&v), imm(&v, cmp, size(ty), n, false), sel(&v, csel)), (0, 1, 1), "{expr}.{ty} {k}: {v:?}");
+        }
+    }
+    // Any other constant is a register, as before.
+    let v = lower("a: i64", "i64", "  k = iconst.i64 2\n  r = umax a, k\n  return r\n");
+    assert_eq!(consts(&v), 1, "{v:?}");
+}

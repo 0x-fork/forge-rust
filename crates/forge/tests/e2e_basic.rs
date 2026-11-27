@@ -715,3 +715,125 @@ int main(void) {
         assert_eq!(dis.matches("adds\t").count(), 2, "satadd, carry:\n{dis}");
     }
 }
+
+/// A loop entered at its test copied ahead of it (see `rotate_loops`), with
+/// an index that starts at zero, compares with the zero just moved into the
+/// index: the copy is one `cbz` (`mov x9, #0; cbz x0, exit`), not `mov x9,
+/// #0; cmp x0, x9; b.ls exit`. And constants that need no register: an
+/// overflow add of -1 is `subs #1` (same flags), subtracting the sign bit
+/// (an enum's niche decode) is `eor`, `max(x, 1)` is `csinc` of the zero
+/// register.
+#[test]
+fn zero_index_loop_tests_and_small_constants_need_no_register() {
+    require_cc!();
+    let ir = r#"
+func @tri(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, s: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  t = iadd s, i
+  one = iconst.i64 1
+  j = iadd i, one
+  jump block1(j, t)
+block3:
+  return s
+}
+func @cnt(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(z, z)
+block1(i: i64, s: i64):
+  c = icmp eq n, i
+  brif c, block3, block2
+block2:
+  k = iconst.i64 3
+  m = imul i, k
+  t = bxor s, m
+  one = iconst.i64 1
+  j = iadd i, one
+  jump block1(j, t)
+block3:
+  return s
+}
+func @dec(i64) -> i64 export {
+block0(a: i64):
+  m = iconst.i64 -1
+  v, o = sadd_overflow a, m
+  e = uext.i64 o
+  r = bxor v, e
+  return r
+}
+func @niche(i64) -> i64 export {
+block0(a: i64):
+  k = iconst.i64 0x8000000000000000
+  r = isub a, k
+  return r
+}
+func @atleast1(i64) -> i64 export {
+block0(a: i64):
+  k = iconst.i64 1
+  r = umax a, k
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint64_t tri(uint64_t);
+uint64_t cnt(uint64_t);
+uint64_t dec(uint64_t);
+uint64_t niche(uint64_t);
+uint64_t atleast1(uint64_t);
+#define U(x) (unsigned long long)(x)
+int main(void) {
+  printf("tri %llu %llu %llu\n", U(tri(0)), U(tri(1)), U(tri(10)));
+  printf("cnt %llx %llx %llx\n", U(cnt(0)), U(cnt(4)), U(cnt(6)));
+  printf("dec %llx %llx %llx\n", U(dec(0)), U(dec(5)), U(dec(0x8000000000000000ull)));
+  printf("niche %llx %llx %llx\n", U(niche(0)), U(niche(0x8000000000000002ull)), U(niche(~0ull)));
+  printf("atleast1 %llx %llx %llx\n", U(atleast1(0)), U(atleast1(1)), U(atleast1(7)));
+  return 0;
+}
+"#;
+    let want = "tri 0 0 45\ncnt 0 c f\ndec ffffffffffffffff 4 7ffffffffffffffe\n\
+                niche 8000000000000000 2 7fffffffffffffff\natleast1 1 1 7\n";
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("zeroidx", ir, c, opt), want, "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() && common::aarch64() {
+        // The instructions of one function.
+        let func = |name: &str| -> String {
+            let (mach, elf) = (format!("<_{name}>:"), format!("<{name}>:"));
+            let mut on = false;
+            let mut out = String::new();
+            for l in dis.lines() {
+                if l.trim_end().ends_with(">:") {
+                    on = l.contains(&mach) || l.contains(&elf);
+                } else if on && l.contains('\t') {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+            out
+        };
+        for name in ["tri", "cnt"] {
+            let f = func(name);
+            // The test at the bottom of the loop compares; its copy at the
+            // entry, against the zero index, does not.
+            assert_eq!(f.matches("cmp\t").count(), 1, "{name}:\n{f}");
+            assert_eq!(f.matches("cbz\t").count() + f.matches("cbnz\t").count(), 1, "{name}:\n{f}");
+        }
+        let f = func("dec");
+        assert!(f.contains("subs\t") && !f.contains("adds\t") && !f.contains("#-0x1"), "dec:\n{f}");
+        let f = func("niche");
+        assert!(f.lines().any(|l| l.contains("eor\t") && l.contains("#0x8000000000000000")), "niche:\n{f}");
+        assert!(!f.contains("#-0x8000000000000000"), "niche:\n{f}");
+        let f = func("atleast1");
+        assert!(f.lines().any(|l| l.contains("csinc\t") && l.contains("xzr")), "atleast1:\n{f}");
+        assert!(!f.lines().any(|l| l.contains("mov\t") && l.contains("#0x1")), "atleast1:\n{f}");
+    }
+}

@@ -141,6 +141,13 @@ struct Emitter<'a> {
     /// Copy tracking inside a block: `copies[r]` is the register whose value
     /// `r` currently duplicates (NO_COPY if unknown).
     copies: [u8; 64],
+    /// Inside a block: bit `r` is set while x`r` is known to hold zero (a
+    /// zero the emitter materialized, or a copy of one), so a compare with
+    /// it and its branch can be one `cbz` (see [`Emitter::zero_test`]).
+    /// Every write of a register clears its bit with its copy relations
+    /// ([`Emitter::cp_def`]); x16 and x17, which the emitter also writes on
+    /// its own, are never tracked (see [`Emitter::zero_bit`]).
+    zeros: u32,
     pub removed_moves: u32,
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
@@ -344,6 +351,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             remat_def: &ec.remat_def,
             arg_only: &ec.arg_only,
             copies: [NO_COPY; 64],
+            zeros: 0,
             removed_moves: 0,
             code: &mut ec.code,
             fixups: &mut ec.fixups,
@@ -2215,6 +2223,7 @@ fn emit_body(
         }
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         em.copies = [NO_COPY; 64];
+        em.zeros = 0;
         if !(pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id)) {
             em.last_cmp = None;
         }
@@ -2339,6 +2348,19 @@ fn emit_body(
                 if em.last_cmp == Some(mi) {
                     continue;
                 }
+                // With a register that holds zero, the block's last compare
+                // and its branch (with no move between them) are one `cbz`.
+                if i + 2 == mb.end
+                    && skip_at == NONE
+                    && bumped.is_none()
+                    && edits.get(ek).is_none_or(|e| e.gap != i + 1)
+                    && let Some(br) = em.zero_test(&mi, &lc.insts[i as usize + 1])
+                {
+                    em.emit_inst(&br, next, forward, &lc.jt_targets)?;
+                    em.last_cmp = None;
+                    skip_at = i + 1;
+                    continue;
+                }
                 em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
                 em.cp_after(&mi);
                 em.last_cmp = Some(mi);
@@ -2367,8 +2389,17 @@ fn emit_body(
                         !(k < edits.len() && edits[k].gap < tb.end)
                     }
                 {
-                    for j in tb.start..tb.end {
-                        em.emit_inst(&lc.insts[j as usize], next, forward, &lc.jt_targets)?;
+                    // (A compare with the zero the moves above just set, as
+                    // the index of a loop that starts at zero: one `cbz`.)
+                    let (cmp, br) = (lc.insts[tb.start as usize], lc.insts[tb.end as usize - 1]);
+                    if n == 2
+                        && let Some(z) = em.zero_test(&cmp, &br)
+                    {
+                        em.emit_inst(&z, next, forward, &lc.jt_targets)?;
+                    } else {
+                        for j in tb.start..tb.end {
+                            em.emit_inst(&lc.insts[j as usize], next, forward, &lc.jt_targets)?;
+                        }
                     }
                     em.last_cmp = None;
                     continue;
@@ -2388,6 +2419,9 @@ fn emit_body(
                 _ => {
                     em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
                     em.cp_after(&mi);
+                    if let MInst::LoadConst { sz, rd, value } = mi {
+                        em.note_const(rd.to_preg(), value, sz);
+                    }
                 }
             }
         }
@@ -2725,6 +2759,7 @@ impl Emitter<'_> {
     /// move is redundant and must not be emitted).
     fn cp_mov(&mut self, d: PReg, s: PReg) -> bool {
         if d.0 >= 64 || s.0 >= 64 {
+            self.cp_def(d);
             return false;
         }
         let root = if self.copies[s.index()] != NO_COPY { self.copies[s.index()] } else { s.0 };
@@ -2732,13 +2767,82 @@ impl Emitter<'_> {
             self.removed_moves += 1;
             return true;
         }
+        let zero = self.is_zero(s);
         self.cp_def(d);
         self.copies[d.index()] = root;
+        if zero {
+            self.zeros |= Self::zero_bit(d);
+        }
         false
+    }
+
+    /// The bit of `r` in `zeros`: x0-x28 but x16 and x17 (the emitter's
+    /// temporaries, written behind the copy tracking's back); none for
+    /// the frame and link registers, the zero register and vectors.
+    #[inline]
+    fn zero_bit(r: PReg) -> u32 {
+        if r.0 < 29 && r != X16 && r != X17 { 1u32 << r.0 } else { 0 }
+    }
+
+    /// `r` holds zero at this point of the block.
+    #[inline]
+    fn is_zero(&self, r: PReg) -> bool {
+        r == XZR || self.zeros & Self::zero_bit(r) != 0
+    }
+
+    /// `r` was just set to the integer constant `bits` of size `sz` (a `w`
+    /// write clears the upper half).
+    fn note_const(&mut self, r: PReg, bits: u64, sz: Size) {
+        let bits = if sz == Size::W { bits & 0xffff_ffff } else { bits };
+        if bits == 0 {
+            self.zeros |= Self::zero_bit(r);
+        } else {
+            self.zeros &= !Self::zero_bit(r);
+        }
+    }
+
+    /// `cmp a, b` and the branch `b.cc` after it as one `cbz`/`cbnz` (or
+    /// `tbz`/`tbnz` of the sign bit) when `a` or `b` holds zero: the loop
+    /// test copied ahead of a loop whose index starts at zero, `mov x9, #0;
+    /// cmp x21, x9; b.ls` (leave when `len <= i`), is `mov x9, #0; cbz x21`.
+    /// The branch replaces both; the flags are then not set, so the caller
+    /// forgets its last compare.
+    fn zero_test(&self, cmp: &MInst, br: &MInst) -> Option<MInst> {
+        let MInst::AluRRR { op: AluOp::Subs, sz, rd, rn, rm } = *cmp else { return None };
+        let MInst::CondBr { kind: CondBrKind::Cond(c), taken, not_taken } = *br else { return None };
+        if rd != zr() {
+            return None;
+        }
+        let sign: u8 = if sz == Size::W { 31 } else { 63 };
+        let kind = if self.is_zero(rm.to_preg()) {
+            // `a cc 0`: unsigned `a <= 0` is `a == 0`; signed `a < 0` is
+            // its sign bit.
+            match c {
+                Cond::Eq | Cond::Ls => CondBrKind::Zero(rn, sz),
+                Cond::Ne | Cond::Hi => CondBrKind::NotZero(rn, sz),
+                Cond::Lt => CondBrKind::TestBit(rn, sign, true),
+                Cond::Ge => CondBrKind::TestBit(rn, sign, false),
+                _ => return None,
+            }
+        } else if self.is_zero(rn.to_preg()) {
+            // `0 cc b`: unsigned `0 >= b` is `b == 0`; signed `0 > b` is
+            // the sign bit of `b`.
+            match c {
+                Cond::Eq | Cond::Hs => CondBrKind::Zero(rm, sz),
+                Cond::Ne | Cond::Lo => CondBrKind::NotZero(rm, sz),
+                Cond::Gt => CondBrKind::TestBit(rm, sign, true),
+                Cond::Le => CondBrKind::TestBit(rm, sign, false),
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+        Some(MInst::CondBr { kind, taken, not_taken })
     }
 
     /// `r` was overwritten: forget every copy relation involving it.
     fn cp_def(&mut self, r: PReg) {
+        self.zeros &= !Self::zero_bit(r);
         if r.0 >= 64 {
             return;
         }
@@ -2754,6 +2858,7 @@ impl Emitter<'_> {
     fn cp_after(&mut self, mi: &MInst) {
         if mi.clobbers(self.infos).is_some() {
             self.copies = [NO_COPY; 64];
+            self.zeros = 0;
             return;
         }
         let mut m = *mi;
@@ -3180,7 +3285,10 @@ impl Emitter<'_> {
             MInst::StackAddr { slot, off, .. } => {
                 let o = self.slot_off[slot as usize] as i64 + off;
                 match to {
-                    Loc::Reg(p) if !is_fpr(p) => self.sp_addr(hw(p), o),
+                    Loc::Reg(p) if !is_fpr(p) => {
+                        self.sp_addr(hw(p), o);
+                        self.zeros &= !Self::zero_bit(p);
+                    }
                     Loc::Scratch => self.sp_addr(16, o),
                     Loc::Stack(s) => {
                         self.sp_addr(17, o);
@@ -3199,7 +3307,10 @@ impl Emitter<'_> {
         };
         match to {
             Loc::Reg(p) if is_fpr(p) => self.fp_const(hw(p), bits, if sz == Size::W { FSize::S } else { FSize::D }),
-            Loc::Reg(p) => self.int_const(hw(p), bits, sz),
+            Loc::Reg(p) => {
+                self.int_const(hw(p), bits, sz);
+                self.note_const(p, bits, sz);
+            }
             Loc::Scratch => self.int_const(16, bits, Size::X),
             Loc::Stack(s) => {
                 self.int_const(17, bits, Size::X);
