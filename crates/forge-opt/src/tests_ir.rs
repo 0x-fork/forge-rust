@@ -12061,3 +12061,182 @@ fn a_callee_with_one_call_site_gets_room_past_the_growth_limit() {
     let m = opt(&src, OptLevel::O3, &[("all", vec![Val::u64(7), Val::u64(3)])]);
     assert_eq!(count(&text(&m, "all"), "call @p"), 1, "{}", text(&m, "all").lines().filter(|l| l.contains("call")).collect::<Vec<_>>().join("\n"));
 }
+
+#[test]
+fn masks_of_bits_known_through_narrowing_extension_and_selects_go() {
+    let src = r#"
+func @field(i64) -> i32 export {
+block0(v0: i64):
+  v1 = iconst.i64 40
+  v2 = ushr v0, v1
+  v3 = trunc.i32 v2
+  v4 = iconst.i32 16777215
+  v5 = band v3, v4
+  return v5
+}
+func @wider(i64) -> i32 export {
+block0(v0: i64):
+  v1 = iconst.i64 39
+  v2 = ushr v0, v1
+  v3 = trunc.i32 v2
+  v4 = iconst.i32 16777215
+  v5 = band v3, v4
+  return v5
+}
+func @sx(i8) -> i64 export {
+block0(v0: i8):
+  v1 = iconst.i8 127
+  v2 = band v0, v1
+  v3 = sext.i64 v2
+  v4 = iconst.i64 255
+  v5 = band v3, v4
+  return v5
+}
+func @sxneg(i8) -> i64 export {
+block0(v0: i8):
+  v1 = iconst.i8 -127
+  v2 = band v0, v1
+  v3 = sext.i64 v2
+  v4 = iconst.i64 255
+  v5 = band v3, v4
+  return v5
+}
+func @sel(i8) -> i64 export {
+block0(v0: i8):
+  v1 = iconst.i64 16
+  v2 = iconst.i64 1
+  v3 = select v0, v1, v2
+  v4 = iconst.i64 17
+  v5 = band v3, v4
+  v6 = iconst.i64 2
+  v7 = icmp eq v3, v6
+  v8 = uext.i64 v7
+  v9 = iadd v5, v8
+  return v9
+}
+"#;
+    let mut runs: Vec<(&str, Vec<Val>)> = Vec::new();
+    for x in [0i64, -1, 1 << 40, (1 << 40) - 1, 0x1234_5678_9abc_def0, i64::MIN] {
+        runs.push(("field", vec![Val::i64(x)]));
+        runs.push(("wider", vec![Val::i64(x)]));
+    }
+    for x in [0i8, 1, 127, -1, -128, -127, 0x55] {
+        for name in ["sx", "sxneg", "sel"] {
+            runs.push((name, vec![Val::i8(x)]));
+        }
+    }
+    let m = passes(src, &["instcombine", "dce"]);
+    check_runs(src, &m, &runs);
+    assert_not(&text(&m, "field"), "band");
+    assert_has(&text(&m, "wider"), "band");
+    assert_eq!(count(&text(&m, "sx"), "band"), 1, "{}", text(&m, "sx"));
+    assert_eq!(count(&text(&m, "sxneg"), "band"), 2, "{}", text(&m, "sxneg"));
+    let t = text(&m, "sel");
+    assert_not(&t, "band");
+    assert_not(&t, "icmp");
+}
+
+/// A mask that keeps none of the bits an arithmetic shift fills with the
+/// sign reads what a logical shift gives: `(x >> 8) & 0xff` on an `i64` is
+/// one extract. Not when the mask reaches the filled bits.
+#[test]
+fn masked_arithmetic_shift_below_the_sign_bits_is_a_logical_shift() {
+    let src = r#"
+func @low(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = sshr v0, v1
+  v3 = iconst.i64 255
+  v4 = band v2, v3
+  return v4
+}
+func @filled(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = sshr v0, v1
+  v3 = iconst.i64 72057594037927936
+  v4 = band v2, v3
+  return v4
+}
+"#;
+    let mut runs: Vec<(&str, Vec<Val>)> = Vec::new();
+    for x in [0i64, -1, 0x7f00, 0x8000, i64::MIN, 0x1234_5678_9abc_def0, -0x1234_5678] {
+        runs.push(("low", vec![Val::i64(x)]));
+        runs.push(("filled", vec![Val::i64(x)]));
+    }
+    let m = passes(src, &["instcombine", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "low");
+    assert_not(&t, "sshr");
+    assert_has(&t, "ushr");
+    assert_has(&t, "band");
+    assert_has(&text(&m, "filled"), "sshr");
+}
+
+/// Only the bits a shift keeps are read: a mask that keeps them all, or an
+/// `or` operand without any of them, is left out (`(x & 0xff) << 56`,
+/// `(lo | hi << 32) >> 32`), and `(x << 32) >> 32` is one mask. Not when
+/// the mask clears bits the shift keeps.
+#[test]
+fn shifts_skip_operands_that_cannot_change_the_bits_they_keep() {
+    let src = r#"
+func @top(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 255
+  v2 = band v0, v1
+  v3 = iconst.i64 56
+  v4 = ishl v2, v3
+  return v4
+}
+func @hi(i64, i32) -> i64 export {
+block0(v0: i64, v1: i32):
+  v2 = uext.i64 v1
+  v3 = iconst.i64 32
+  v4 = ishl v0, v3
+  v5 = bor v2, v4
+  v6 = ushr v5, v3
+  return v6
+}
+func @lo(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 32
+  v2 = ishl v0, v1
+  v3 = ushr v2, v1
+  return v3
+}
+func @kept(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 255
+  v2 = band v0, v1
+  v3 = iconst.i64 48
+  v4 = ishl v2, v3
+  return v4
+}
+"#;
+    let mut runs: Vec<(&str, Vec<Val>)> = Vec::new();
+    for x in [0i64, -1, 0x1234_5678_9abc_def0, i64::MIN, 0xff, 0x1ff] {
+        for name in ["top", "lo", "kept"] {
+            runs.push((name, vec![Val::i64(x)]));
+        }
+        for y in [0i32, -1, 0x7654_3210] {
+            runs.push(("hi", vec![Val::i64(x), Val::i32(y)]));
+        }
+    }
+    let m = passes(src, &["instcombine", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "top");
+    assert_not(&t, "band");
+    assert_has(&t, "ishl v0");
+    let t = text(&m, "hi");
+    for op in ["bor", "ishl", "ushr"] {
+        assert_not(&t, op);
+    }
+    assert_has(&t, "iconst.i64 4294967295");
+    let t = text(&m, "lo");
+    assert_not(&t, "ishl");
+    assert_not(&t, "ushr");
+    assert_has(&t, "iconst.i64 4294967295");
+    let t = text(&m, "kept");
+    assert_has(&t, "band");
+    assert_has(&t, "ishl");
+}

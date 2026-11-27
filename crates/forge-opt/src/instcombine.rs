@@ -235,6 +235,17 @@ fn possible_bits(f: &Function, v: Value, depth: u32) -> u128 {
             },
             _ => from_umax(f),
         },
+        // Extensions and truncations keep the bits of their operand (a
+        // field masked when it was packed, read back through a narrower or
+        // wider type).
+        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Trunc, arg, .. } => possible_bits(f, arg, depth + 1) & full,
+        // The bits above the operand are copies of its sign bit.
+        InstData::Unary { op: UnaryOp::Sext, arg, .. } => {
+            let from = mask(f.value_type(arg), u128::MAX);
+            let p = possible_bits(f, arg, depth + 1) & from;
+            if p & (from ^ (from >> 1)) == 0 { p } else { p | (full & !from) }
+        }
+        InstData::Select { args: [a, b], .. } => (possible_bits(f, a, depth + 1) | possible_bits(f, b, depth + 1)) & full,
         _ => from_umax(f),
     }
 }
@@ -308,7 +319,14 @@ pub fn umax_upto(f: &Function, v: Value, depth: u32, limit: u32) -> u128 {
         InstData::Icmp { .. } | InstData::Fcmp { .. } => 1,
         InstData::VBitmask { shape, .. } => (1 << shape.lanes()) - 1,
         InstData::Load { flags, .. } if flags.contains(MemFlags::BOOL) => 1,
-        InstData::Unary { op: UnaryOp::Uext, arg, .. } => umax_of(f, arg, depth + 1),
+        // A narrowed value is at most what it was, and at most what the
+        // narrow type holds (the `min` below): `(w >> 40) as u32` fits 24 bits.
+        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Trunc, arg, .. } => umax_of(f, arg, depth + 1),
+        // Sign-extended from a value whose sign bit is clear: zero-extended.
+        InstData::Unary { op: UnaryOp::Sext, arg, .. } => {
+            let m = umax_of(f, arg, depth + 1);
+            if m <= fold::signed_max_bits(f.value_type(arg)) { m } else { full }
+        }
         InstData::Unary { op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt, ty, .. } => ty.bits() as u128,
         InstData::Binary { op, args: [a, b] } => match op {
             BinaryOp::Band => umax_of(f, a, depth + 1).min(umax_of(f, b, depth + 1)),
@@ -789,6 +807,12 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
         (Ineg, InstData::Unary { op: Ineg, arg: y, .. })
         | (Bnot, InstData::Unary { op: Bnot, arg: y, .. })
         | (Fneg, InstData::Unary { op: Fneg, arg: y, .. }) => Act::Replace(y),
+        // `-(x >>_u (w - 1))` broadcasts the sign bit (`x >>_s (w - 1)`).
+        (Ineg, InstData::Binary { op: BinaryOp::Ushr, args: [x, k] })
+            if ty.is_int() && c.ic(k) == Some((ty.bits() - 1) as u128) =>
+        {
+            Act::Rewrite(InstData::Binary { op: BinaryOp::Sshr, args: [x, k] })
+        }
         (Bitcast, InstData::Unary { op: Bitcast, arg: y, .. }) if c.ty(y) == ty => Act::Replace(y),
         (Uext, InstData::Unary { op: Uext, arg: y, .. }) | (Sext, InstData::Unary { op: Uext, arg: y, .. }) => {
             Act::Rewrite(InstData::Unary { op: Uext, ty, arg: y })
@@ -1235,18 +1259,34 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 return Act::Replace(a);
             }
             let um = umax_of(c.f, a, 0);
-            let mut possible_bits = if um == 0 { 0 } else { u128::MAX >> um.leading_zeros() };
+            let mut maybe = if um == 0 { 0 } else { u128::MAX >> um.leading_zeros() };
             // A left shift leaves zeros below (a payload packed above its
             // tag byte, masked again when the word is taken apart).
             if let Some(InstData::Binary { op: Ishl, args: [_, s] }) = da
                 && let Some(s) = c.ic(s)
                 && s < w as u128
             {
-                possible_bits &= all << s;
+                maybe &= all << s;
             }
-            if possible_bits & !k == 0 {
+            // The bits masks, shifts, extensions and selects leave (a field
+            // masked when it was packed and masked again when read back,
+            // through a narrower type: `(w >> 40) as u32 & 0xff_ffff`).
+            maybe &= possible_bits(c.f, a, 0);
+            if maybe & !k == 0 {
                 // `a` only has bits inside the mask.
                 return Act::Replace(a);
+            }
+            // The mask keeps none of the bits an arithmetic shift fills with
+            // the sign: a logical shift gives the same bits, and `(x >> s) &
+            // m` is then one bitfield extract (`ubfx`), not `asr` + `and`.
+            if let Some(InstData::Binary { op: Sshr, args: [x, s] }) = da
+                && let Some(n) = c.ic(s)
+                && n > 0
+                && n < w as u128
+                && k & !(all >> n) == 0
+            {
+                let u = c.bin(Ushr, x, s);
+                return Act::Rewrite(InstData::Binary { op: Band, args: [u, b] });
             }
             // Only the bits of the mask are read: what `a` ors in or masks
             // off elsewhere is skipped (a 32-bit field put into a word
@@ -1309,13 +1349,18 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
             if amt != k {
                 return c.konst(ty, amt).map_or(Act::Keep, |v| Act::Rewrite(InstData::Binary { op, args: [a, v] }));
             }
-            // `(x << k) >> k` is `x` when the shift pushes nothing out.
+            // `(x << k) >> k` is `x` when the shift pushes nothing out, and
+            // otherwise the low bits of `x`: one mask, not two shifts.
             if op == Ushr
                 && let Some(InstData::Binary { op: Ishl, args: [x, y] }) = da
                 && c.ic(y) == Some(amt)
-                && umax_of(c.f, x, 0) <= all >> amt
             {
-                return Act::Replace(x);
+                if umax_of(c.f, x, 0) <= all >> amt {
+                    return Act::Replace(x);
+                }
+                if let Some(m) = c.konst(ty, all >> amt) {
+                    return Act::Rewrite(InstData::Binary { op: Band, args: [x, m] });
+                }
             }
             if matches!(op, Ishl | Ushr) {
                 if let Some(InstData::Binary { op: op2, args: [x, y] }) = da
@@ -1342,6 +1387,25 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
                 let tot = ((k1 % w as u128) + amt).min(w as u128 - 1);
                 if let Some(v) = c.konst(ty, tot) {
                     return Act::Rewrite(InstData::Binary { op, args: [x, v] });
+                }
+            }
+            // Only the bits the shift keeps are read: an `or`/`xor` operand
+            // without such bits, or a mask that keeps them all, is left out
+            // (`(x & 0xff) << 56`, `(lo | hi << 32) >> 32`).
+            if matches!(op, Ishl | Ushr | Sshr) {
+                let want = if op == Ishl { all >> amt } else { all & (all << amt) };
+                match demanded(c.f, a, want, 0) {
+                    Demanded::Val(x) if c.ty(x) == ty && x != c.f.resolve(a) => {
+                        return Act::Rewrite(InstData::Binary { op, args: [x, b] });
+                    }
+                    Demanded::Const(v) => {
+                        if let Some(r) = fold::binary(op, ty, v, amt)
+                            && let Some(v) = c.konst(ty, r)
+                        {
+                            return Act::Replace(v);
+                        }
+                    }
+                    _ => {}
                 }
             }
             Act::Keep
@@ -1908,6 +1972,13 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
             }
         }
         _ => {}
+    }
+    if matches!(cc, IntCC::Eq | IntCC::Ne) && ty.is_int() {
+        let maybe = possible_bits(c.f, a, 0);
+        // A bit of `k` that `a` cannot have: never equal (`x & 0xf0 == 1`).
+        if k & !maybe != 0 {
+            return res(c, cc == IntCC::Ne);
+        }
     }
     if matches!(cc, IntCC::Eq | IntCC::Ne) {
         let da = c.def(a);
