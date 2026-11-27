@@ -28,6 +28,9 @@ impl<'a> Lower<'a> {
             InstData::Overflow { op, args } => self.lower_overflow(inst, op, args[0], args[1]),
             InstData::Icmp { cc, args } => {
                 let rd = self.vreg(f.first_result(inst));
+                if self.bit_value(cc, args, rd, inst) {
+                    return Ok(());
+                }
                 let c = self.emit_icmp(cc, args[0], args[1], Some(inst));
                 self.cset(rd, c);
             }

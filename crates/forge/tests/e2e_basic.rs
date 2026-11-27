@@ -837,3 +837,143 @@ int main(void) {
         assert!(!f.lines().any(|l| l.contains("mov\t") && l.contains("#0x1")), "atleast1:\n{f}");
     }
 }
+
+/// Bits read in place: through a right shift (`(a >> 62) & 1` is bit 62 of
+/// `a`, unless the shift brings the bit in from above the type), masks as
+/// `tst`, a shift shared by an addition and a subtraction, and bit tests
+/// out of reach of `tbz` next to one in reach.
+#[test]
+fn bit_tests_masks_and_shared_shifts_compute_the_same_values() {
+    require_cc!();
+    let ir = r#"
+func @bitv(i64) -> i64 export {
+block0(a: i64):
+  k = iconst.i64 62
+  s = ushr a, k
+  one = iconst.i64 1
+  t = band s, one
+  z = iconst.i64 0
+  c = icmp ne t, z
+  r = uext.i64 c
+  return r
+}
+func @sbit(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, d: i64):
+  k = iconst.i64 62
+  s = sshr a, k
+  four = iconst.i64 4
+  t = band s, four
+  z = iconst.i64 0
+  c = icmp ne t, z
+  brif c, block1, block2
+block1:
+  return b
+block2:
+  return d
+}
+func @sbit60(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, d: i64):
+  k = iconst.i64 60
+  s = sshr a, k
+  four = iconst.i64 4
+  t = band s, four
+  z = iconst.i64 0
+  c = icmp ne t, z
+  brif c, block1, block2
+block1:
+  return b
+block2:
+  return d
+}
+func @tst(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, d: i64):
+  m = iconst.i64 0xff0
+  t = band a, m
+  z = iconst.i64 0
+  c = icmp eq t, z
+  r = select c, b, d
+  return r
+}
+func @tsttop(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, d: i64):
+  m = iconst.i64 0x8000000000000000
+  t = band a, m
+  r = select t, b, d
+  return r
+}
+func @tst32(i32, i64, i64) -> i64 export {
+block0(a: i32, b: i64, d: i64):
+  m = iconst.i32 0x30
+  t = band a, m
+  z = iconst.i32 0
+  c = icmp ne t, z
+  r = select c, b, d
+  return r
+}
+func @shl3(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, d: i64):
+  k = iconst.i64 3
+  t = ishl a, k
+  x = iadd b, t
+  y = isub d, t
+  r = bxor x, y
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+typedef unsigned long long u64;
+u64 bitv(u64);
+u64 sbit(u64, u64, u64);
+u64 sbit60(u64, u64, u64);
+u64 tst(u64, u64, u64);
+u64 tsttop(u64, u64, u64);
+u64 tst32(uint32_t, u64, u64);
+u64 shl3(u64, u64, u64);
+int main(void) {
+  printf("bitv %llu %llu %llu\n", bitv(0x4000000000000000ull), bitv(0xbfffffffffffffffull), bitv(~0ull));
+  printf("sbit %llu %llu %llu\n", sbit(~0ull, 1, 2), sbit(0x4000000000000000ull, 1, 2), sbit(0x8000000000000000ull, 1, 2));
+  printf("sbit60 %llu %llu %llu\n", sbit60(0x4000000000000000ull, 1, 2), sbit60(0xbfffffffffffffffull, 1, 2), sbit60(0x7000000000000000ull, 1, 2));
+  printf("tst %llu %llu\n", tst(0x100f, 1, 2), tst(0x10, 1, 2));
+  printf("tsttop %llu %llu\n", tsttop(~0ull, 1, 2), tsttop(5, 1, 2));
+  printf("tst32 %llu %llu %llu\n", tst32(0x10, 1, 2), tst32(0x40, 1, 2), tst32(0xffffffcfu, 1, 2));
+  printf("shl3 %llx %llx\n", shl3(1, 10, 100), shl3(0x2000000000000001ull, 0, 0));
+  return 0;
+}
+"#;
+    // bitv: bit 62 of a. sbit: bit 2 of (a >> 62) arithmetic, the sign
+    // bit copied there (-1 -> 1; 1 -> 2; -2 -> 1). sbit60: bit 62 of a.
+    // shl3(1, 10, 100) = 18 ^ 92 = 0x4e; shl3(2^61 + 1, 0, 0): the shift
+    // drops bit 61, 8 ^ -8 = -16.
+    let want = "bitv 1 0 1\nsbit 1 2 1\nsbit60 1 2 1\ntst 1 2\ntsttop 1 2\ntst32 1 2 2\nshl3 4e fffffffffffffff0\n";
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("bittests", ir, c, opt), want, "{opt:?}");
+    }
+
+    // Bit 2 tested over ~48 KB (out of `tbz` reach), bit 3 next to its
+    // target, bit 24 out of reach to a trap: only the far ones go long.
+    let mut ir = String::from(
+        "func @farnear(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  m4 = iconst.i64 4\n  t4 = band a, m4\n  z4 = iconst.i64 0\n  c4 = icmp ne t4, z4\n  brif c4, block5, block1\n\
+         block1:\n  m8 = iconst.i64 8\n  t8 = band a, m8\n  z8 = iconst.i64 0\n  c8 = icmp ne t8, z8\n  brif c8, block2, block3\n\
+         block2:\n  r2 = isub a, b\n  return r2\n\
+         block3:\n  mt = iconst.i64 0x1000000\n  tt = band a, mt\n  zt = iconst.i64 0\n  ct = icmp ne tt, zt\n  brif ct, block6, block4\n\
+         block4:\n  x0 = iadd a, b\n",
+    );
+    for k in 1..12_000 {
+        ir += &format!("  x{k} = iadd x{}, a\n", k - 1);
+    }
+    ir += "  return x11999\nblock5:\n  r5 = iadd a, a\n  return r5\nblock6:\n  trap 1\n}\n";
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+int64_t farnear(int64_t, int64_t);
+int main(void) {
+  printf("%lld %lld %lld %lld\n", (long long)farnear(4, 1), (long long)farnear(8, 3), (long long)farnear(1, 2), (long long)farnear(3, 1));
+  return 0;
+}
+"#;
+    // 4: bit 2 -> 4 + 4. 8: bit 3 -> 8 - 3. 1, 2: 3 + 1 * 11999.
+    // 3, 1: 4 + 3 * 11999.
+    assert_eq!(common::run("farnear", &ir, c), "8 5 12002 36001\n");
+}

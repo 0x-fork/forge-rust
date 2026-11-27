@@ -1202,3 +1202,104 @@ fn small_negative_and_sign_bit_constants_need_no_register() {
     let v = lower("a: i64", "i64", "  k = iconst.i64 2\n  r = umax a, k\n  return r\n");
     assert_eq!(consts(&v), 1, "{v:?}");
 }
+
+/// `sbfm`, `bfm` or `ubfm` (`lsl`, `lsr`, `asr`, `ubfx`, ...).
+fn is_bitfield(w: u32) -> bool {
+    w & 0x1f80_0000 == 0x1300_0000
+}
+
+/// The bit a `tbz` or `tbnz` tests.
+fn tested_bit(w: u32) -> Option<u32> {
+    (w & 0x7e00_0000 == 0x3600_0000).then_some(((w >> 31) << 5) | ((w >> 19) & 31))
+}
+
+/// `tst rn, #imm` (`ands zr, rn, #imm`).
+fn is_tst_imm(w: u32) -> bool {
+    w & 0x7f80_001f == 0x7200_001f
+}
+
+/// `and rd, rn, #imm`.
+fn is_and_imm(w: u32) -> bool {
+    w & 0x7f80_0000 == 0x1200_0000
+}
+
+#[test]
+fn single_bits_are_read_in_place() {
+    let words = |src: &str| code_words(&compile_one("aarch64-apple-darwin", src, "f").code);
+    // Bit 62 through a right shift, as a value: `ubfx x0, x0, #62, #1`,
+    // no compare and `cset`.
+    for (shift, k, mask) in [("ushr", 62, 1), ("sshr", 60, 4), ("ushr", 59, 8)] {
+        let w = words(&format!(
+            "func @f(i64) -> i64 export {{\nblock0(a: i64):\n  k = iconst.i64 {k}\n  s = {shift} a, k\n  m = iconst.i64 {mask}\n  t = band s, m\n  z = iconst.i64 0\n  c = icmp ne t, z\n  r = uext.i64 c\n  return r\n}}\n"
+        ));
+        assert_eq!(w.len(), 2, "{shift} {k} {mask}: {w:08x?}");
+        assert_eq!(w[0] & !0x3ff, 0xd37e_f800, "{shift} {k} {mask}: {w:08x?}");
+        assert_eq!(w[1], RET_WORD);
+    }
+    // As a branch: `tbz`/`tbnz x0, #62`, no extraction.
+    for cc in ["eq", "ne"] {
+        let w = words(&format!(
+            "func @f(i64, i64, i64) -> i64 export {{\nblock0(a: i64, b: i64, d: i64):\n  k = iconst.i64 62\n  s = ushr a, k\n  m = iconst.i64 1\n  t = band s, m\n  z = iconst.i64 0\n  c = icmp {cc} t, z\n  brif c, block1, block2\nblock1:\n  return b\nblock2:\n  return d\n}}\n"
+        ));
+        assert_eq!(w.iter().filter_map(|&w| tested_bit(w)).collect::<Vec<_>>(), [62], "{cc}: {w:08x?}");
+        assert!(!w.iter().any(|&w| is_bitfield(w)), "{cc}: {w:08x?}");
+    }
+}
+
+#[test]
+fn masked_conditions_test_the_mask_without_making_it() {
+    let words = |src: &str| code_words(&compile_one("aarch64-apple-darwin", src, "f").code);
+    for (ty, mask) in [("i64", "0xff0"), ("i64", "0x8000000000000000"), ("i32", "0x30")] {
+        // `select (a & m) == 0, d, b`, and `select a & m, b, d`.
+        for pick in [format!("  z = iconst.{ty} 0\n  c = icmp eq t, z\n  r = select c, d, b\n"), "  r = select t, b, d\n".to_string()] {
+            let src = format!(
+                "func @f({ty}, i64, i64) -> i64 export {{\nblock0(a: {ty}, b: i64, d: i64):\n  m = iconst.{ty} {mask}\n  t = band a, m\n{pick}  return r\n}}\n"
+            );
+            let w = words(&src);
+            let tst = w.iter().filter(|&&w| is_tst_imm(w)).count();
+            assert_eq!((tst, w.iter().any(|&w| is_and_imm(w))), (1, false), "{src}{w:08x?}");
+        }
+    }
+}
+
+#[test]
+fn shared_left_shifts_fold_into_additions() {
+    for (k, folded) in [(3u32, true), (5, false)] {
+        let src = format!(
+            "func @f(i64, i64, i64) -> i64 export {{\nblock0(a: i64, b: i64, d: i64):\n  k = iconst.i64 {k}\n  t = ishl a, k\n  x = iadd b, t\n  y = isub d, t\n  r = bxor x, y\n  return r\n}}\n"
+        );
+        let w = code_words(&compile_one("aarch64-apple-darwin", &src, "f").code);
+        // `add`/`sub` (shifted register) with `lsl #k`.
+        let shifted = w.iter().filter(|&&w| w & 0x1f20_0000 == 0x0b00_0000 && (w >> 22) & 3 == 0 && (w >> 10) & 63 == k).count();
+        let lsl = w.iter().any(|&w| is_bitfield(w));
+        assert_eq!((shifted, lsl), if folded { (2, false) } else { (0, true) }, "{k}: {w:08x?}");
+    }
+}
+
+/// `a` with bits 2, 3 and 24 tested: bit 2 over ~48 KB of code, bit 24 to
+/// a trap after it, bit 3 to the next block. The 48 KB (`block4`) add `a`
+/// to `a + b` 11 999 times.
+fn far_and_near_bit_tests() -> String {
+    let mut src = String::from(
+        "func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  m4 = iconst.i64 4\n  t4 = band a, m4\n  z4 = iconst.i64 0\n  c4 = icmp ne t4, z4\n  brif c4, block5, block1\n\
+         block1:\n  m8 = iconst.i64 8\n  t8 = band a, m8\n  z8 = iconst.i64 0\n  c8 = icmp ne t8, z8\n  brif c8, block2, block3\n\
+         block2:\n  r2 = isub a, b\n  return r2\n\
+         block3:\n  mt = iconst.i64 0x1000000\n  tt = band a, mt\n  zt = iconst.i64 0\n  ct = icmp ne tt, zt\n  brif ct, block6, block4\n\
+         block4:\n  x0 = iadd a, b\n",
+    );
+    for k in 1..12_000 {
+        src += &format!("  x{k} = iadd x{}, a\n", k - 1);
+    }
+    src += "  return x11999\nblock5:\n  r5 = iadd a, a\n  return r5\nblock6:\n  trap 1\n}\n";
+    src
+}
+
+#[test]
+fn only_the_bit_tests_out_of_reach_hop_over_a_branch() {
+    let w = code_words(&compile_one("aarch64-apple-darwin", &far_and_near_bit_tests(), "f").code);
+    // `tbz`/`tbnz +8; b far` for the two out of reach (32 KB); the near
+    // one stays a single instruction.
+    let hop = |i: usize| (w[i] >> 5) & 0x3fff == 2 && w[i + 1] & 0xfc00_0000 == 0x1400_0000;
+    let tests: Vec<(u32, bool)> = (0..w.len()).filter_map(|i| tested_bit(w[i]).map(|bit| (bit, hop(i)))).collect();
+    assert_eq!(tests, [(2, true), (3, false), (24, true)]);
+}

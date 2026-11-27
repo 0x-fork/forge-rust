@@ -383,6 +383,9 @@ impl<'a> Lower<'a> {
         let c = &mut *self.c;
         reuse_consts(&mut c.insts, &mut c.mblocks, &mut c.args_pool, &c.call_infos, &c.fresh_const, &mut c.pair_gone);
         combine_extracts(c);
+        // (Before `sink_edge_increments`: an increment goes after the
+        // instructions that read the old value, including the folded ones.)
+        fold_into_users(c);
         pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class);
         sink_edge_increments(c);
         self.plan_emission(entry);
@@ -1592,8 +1595,8 @@ impl<'a> Lower<'a> {
                     {
                         self.fuse(d);
                         self.consume(m);
-                        let r = self.reg(x);
-                        return CondBrKind::TestBit(r, k.trailing_zeros() as u8, true);
+                        let (r, bit) = self.bit_source(x, k.trailing_zeros(), d);
+                        return CondBrKind::TestBit(r, bit, true);
                     }
                     if let Some(r) = self.var_bit(d, [x, m]) {
                         return CondBrKind::TestBit(r, 0, true);
@@ -1716,6 +1719,103 @@ impl<'a> Lower<'a> {
         None
     }
 
+    /// Bit `j` of `x` (read by the `and` `user`, already fused), as a
+    /// register and a bit to test: through a right shift by a constant that
+    /// only feeds the `and`, bit `j + k` of the value shifted (`(x >> 62) &
+    /// 1` is bit 62 of `x`: `tbnz x, #62` or `tst x, #(1 << 62)`, not `ubfx`
+    /// and a test). Only while `j + k` is inside the type: above it, a
+    /// logical shift brings in zeros and an arithmetic one the sign. (The
+    /// register's bits above a narrow type are undefined: those below are
+    /// not.)
+    fn bit_source(&mut self, x: Value, j: u32, user: Inst) -> (Reg, u8) {
+        let bits = self.ty(x).bits();
+        if let Some(s) = self.fusable(x, user)
+            && let InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [y, n] } = *self.f.inst(s)
+            && let Some(k) = self.iconst(n)
+            && let k = (k & (bits as u64 - 1)) as u32
+            && j + k < bits
+        {
+            self.fuse(s);
+            self.consume(n);
+            let r = self.reg(y);
+            return (r, (j + k) as u8);
+        }
+        (self.reg(x), j as u8)
+    }
+
+    /// `(x & m) == 0` or `!= 0` (`a cc b`), the `and` only feeding `user`:
+    /// `tst x, #m`, which sets Z as `cmp (x & m), #0` does, with no `and`
+    /// to make (a single bit through [`Self::bit_source`]: `ubfx x10, x12,
+    /// #62, #1; cmp x10, #0` is `tst x12, #(1 << 62)`). Returns the
+    /// condition, or None (nothing fused or emitted) when `m` is no
+    /// bitmask immediate. The flags differ from the compare's in C (and N):
+    /// only `eq` and `ne` read them.
+    fn tst_and(&mut self, cc: IntCC, a: Value, b: Value, user: Inst) -> Option<Cond> {
+        if !matches!(cc, IntCC::Eq | IntCC::Ne) || self.iconst(b) != Some(0) || !self.tst_of(a, user) {
+            return None;
+        }
+        self.consume(b);
+        Some(int_cond(cc))
+    }
+
+    /// `a` is `x & m`, read only by `user`, with `m` a bitmask immediate:
+    /// emits `tst x, #m` (Z set when `a` is zero) and returns true; else
+    /// false, with nothing fused or emitted.
+    fn tst_of(&mut self, a: Value, user: Inst) -> bool {
+        let bits = self.ty(a).bits();
+        if bits > 64 {
+            return false;
+        }
+        let Some(d) = self.fusable(a, user) else { return false };
+        let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d) else { return false };
+        let (x, m) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
+        let Some(mask) = self.iconst(m) else { return false };
+        let sz = if bits == 64 { Size::X } else { Size::W };
+        let (rn, imm) = if mask.is_power_of_two() {
+            self.fuse(d);
+            self.consume(m);
+            let (rn, bit) = self.bit_source(x, mask.trailing_zeros(), d);
+            // (A single bit below the width is always a bitmask immediate.)
+            (rn, logical_imm(1u64 << bit, sz.bits()).expect("single-bit mask"))
+        } else {
+            let Some(imm) = logical_imm(mask, sz.bits()) else { return false };
+            self.fuse(d);
+            self.consume(m);
+            (self.reg(x), imm)
+        };
+        self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd: zr(), rn, bits: imm });
+        true
+    }
+
+    /// `icmp ne (x & (1 << j)), 0` as a value, the `and` only feeding it:
+    /// the bit itself, one `ubfx` (through [`Self::bit_source`]), instead of
+    /// a test and `cset`. Returns false (nothing fused or emitted) when the
+    /// compare is not one.
+    pub(super) fn bit_value(&mut self, cc: IntCC, args: [Value; 2], rd: Reg, icmp: Inst) -> bool {
+        if cc != IntCC::Ne {
+            return false;
+        }
+        let (a, b) = if self.iconst(args[1]) == Some(0) { (args[0], args[1]) } else { (args[1], args[0]) };
+        if self.iconst(b) != Some(0) || self.ty(a).bits() > 64 {
+            return false;
+        }
+        let Some(d) = self.fusable(a, icmp) else { return false };
+        let InstData::Binary { op: BinaryOp::Band, args: band } = *self.f.inst(d) else { return false };
+        let (x, m) = if self.iconst(band[1]).is_some() { (band[0], band[1]) } else { (band[1], band[0]) };
+        let Some(mask) = self.iconst(m) else { return false };
+        if !mask.is_power_of_two() {
+            return false;
+        }
+        self.fuse(d);
+        self.consume(b);
+        self.consume(m);
+        let (rn, bit) = self.bit_source(x, mask.trailing_zeros(), d);
+        // 0 or 1 in the whole register, as a compare's `cset` leaves it.
+        let sz = if bit >= 32 { Size::X } else { Size::W };
+        self.emit(MInst::Bfm { signed: false, sz, rd, rn, immr: bit, imms: bit });
+        true
+    }
+
     fn test_nonzero(&mut self, v: Value) -> CondBrKind {
         let ty = self.ty(v);
         match ty.bits() {
@@ -1762,8 +1862,8 @@ impl<'a> Lower<'a> {
                                 self.fuse(d);
                                 self.consume(b);
                                 self.consume(m);
-                                let r = self.reg(x);
-                                return CondBrKind::TestBit(r, mask.trailing_zeros() as u8, cc == IntCC::Ne);
+                                let (r, bit) = self.bit_source(x, mask.trailing_zeros(), d);
+                                return CondBrKind::TestBit(r, bit, cc == IntCC::Ne);
                             }
                             if let Some(r) = self.var_bit(d, args) {
                                 self.consume(b);
@@ -1793,8 +1893,8 @@ impl<'a> Lower<'a> {
                         self.fuse(d);
                         self.consume(b);
                         self.consume(m);
-                        let r = self.reg(x);
-                        return CondBrKind::TestBit(r, mask.trailing_zeros() as u8, cc == IntCC::Ne);
+                        let (r, bit) = self.bit_source(x, mask.trailing_zeros(), d);
+                        return CondBrKind::TestBit(r, bit, cc == IntCC::Ne);
                     }
                 }
                 self.consume(b);
@@ -1821,6 +1921,8 @@ impl<'a> Lower<'a> {
             cc = cc.swap();
         }
         let signed = cc.is_signed();
+        // The instruction reading `a` (for what folds into it).
+        let mut a_user = user;
         // An unsigned compare of a zero-extended word with a constant that
         // fits the word compares the word: no extension to make
         // (`sid as usize > MAX`).
@@ -1835,6 +1937,13 @@ impl<'a> Lower<'a> {
             self.fuse(d);
             a = arg;
             ty = Type::I32;
+            a_user = Some(d);
+        }
+        // `(x & m) ==/!= 0`: `tst x, #m`.
+        if let Some(u) = a_user
+            && let Some(c) = self.tst_and(cc, a, b, u)
+        {
+            return c;
         }
         let bits = ty.bits();
         if bits >= 32 {
@@ -2042,6 +2151,10 @@ impl<'a> Lower<'a> {
                     return self.emit_fcmp(cc, args[0], args[1]);
                 }
                 _ => {}
+            }
+            // `x & m` as a condition: `tst x, #m`, no `and` to make.
+            if matches!(self.f.inst(d), InstData::Binary { op: BinaryOp::Band, .. }) && self.tst_of(cond, user) {
+                return Cond::Ne;
             }
         }
         // A compare in this block with other uses: compare again here rather
@@ -2402,6 +2515,233 @@ fn combine_extracts(c: &mut LowerCtx) {
                 break;
             }
         }
+    }
+}
+
+/// Folds of an instruction into the ones reading its result, on the
+/// machine instructions of each block (whatever made them: the IR-level
+/// folds miss those of values the lowering itself creates, and of
+/// extractions `combine_extracts` just formed):
+///
+/// - a left shift by a constant into the additions, subtractions and
+///   logical operations reading it: `lsl x8, x1, #3; add x0, x0, x8` is
+///   `add x0, x0, x1, lsl #3` ([`fold_shift`]);
+/// - one bit, masked or extracted, into the zero test reading it: `and w8,
+///   w0, #1; cbz w8` is `tbz w0, #0`, `ubfx x8, x0, #62, #1; cbnz x8` is
+///   `tbnz x0, #62` ([`fold_bit_test`]).
+///
+/// The instruction left without uses goes in `machine_dce`. Only virtual
+/// registers: the result defined once (block parameters count), all its
+/// uses in the block after it; its source not written again before the
+/// last of them, nor the old value of a loop-carried increment before it
+/// in the block ([`increments`]). (Before `pair_accesses` and
+/// `sink_edge_increments`, which see the folded readers.)
+fn fold_into_users(c: &mut LowerCtx) {
+    let n = c.vreg_class.len();
+    let mut uses = vec![0u32; n];
+    let mut defs = vec![0u32; n];
+    for i in 0..c.insts.len() {
+        let mut mi = c.insts[i];
+        mi.visit_operands(&c.call_infos, &mut |r, kind| {
+            if let Some(v) = r.as_vreg() {
+                let count = if kind == OperandKind::Use { &mut uses } else { &mut defs };
+                if let Some(k) = count.get_mut(v.index()) {
+                    *k += 1;
+                }
+            }
+        });
+    }
+    for v in &c.args_pool {
+        if let Some(k) = uses.get_mut(v.index()) {
+            *k += 1;
+        }
+    }
+    for v in &c.params_pool {
+        if let Some(k) = defs.get_mut(v.index()) {
+            *k += 1;
+        }
+    }
+    // Block arguments (the results of the increments `sink_edge_increments`
+    // moves).
+    let mut edge = vec![false; n];
+    for v in &c.args_pool {
+        if let Some(e) = edge.get_mut(v.index()) {
+            *e = true;
+        }
+    }
+    let mut users: SmallVec<[usize; 8]> = SmallVec::new();
+    for b in 0..c.mblocks.len() {
+        let (start, end) = (c.mblocks[b].start as usize, c.mblocks[b].end as usize);
+        for i in start..end {
+            let mi = c.insts[i];
+            match mi {
+                MInst::Bfm { signed: false, immr, imms, .. } if immr == imms + 1 => {
+                    fold_shift(c, &mut uses, &defs, &edge, start, i, end, &mut users);
+                }
+                MInst::CondBr { kind: CondBrKind::Zero(..) | CondBrKind::NotZero(..), .. } => {
+                    fold_bit_test(c, &mut uses, &defs, &edge, start, i);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Does `mi` write `r` (a definition of any kind)?
+fn writes(mi: MInst, r: Reg, infos: &[CallInfo]) -> bool {
+    let mut mi = mi;
+    let mut w = false;
+    mi.visit_operands(infos, &mut |o, kind| w |= *o == r && kind != OperandKind::Use);
+    w
+}
+
+/// Is there, in `insts`, a loop-carried increment of `x` (`add next, x,
+/// #k`, `next` a block argument: what `sink_edge_increments` moves after
+/// the instructions reading `x`)? A fold that has `x` read later than its
+/// result was keeps the old and the new value both live wherever the
+/// increment cannot follow (past a call, a branch): a copy on the back edge
+/// for an instruction saved. The folds leave such an `x` alone.
+fn increments(insts: &[MInst], edge: &[bool], x: Reg) -> bool {
+    insts.iter().any(|mi| {
+        matches!(*mi, MInst::AluRRImm12 { op: AluOp::Add | AluOp::Sub, rd, rn, .. }
+            if rn == x && rd.as_vreg().is_some_and(|v| edge.get(v.index()).copied().unwrap_or(false)))
+    })
+}
+
+/// `lsl t, x, #k` at `i` (its block ending at `end`) into every
+/// instruction reading `t`, each an addition, subtraction or logical
+/// operation of the same width reading it once: `t` as the second operand
+/// becomes `x, lsl #k` (as the first, of a commutative operation, the
+/// operands swap). The result of each is the same: the shifted operand is
+/// `t`'s value, the width the same, and the flags of `adds`, `subs` and
+/// `ands` are those of the same operation on the same values (`adds`
+/// and `ands` give the same flags either way round). `t` has one
+/// definition, so every use of it reads this one; `x` is not written
+/// between it and the last reader, so each reads the same `x`. Shared by
+/// several, only into additions and subtractions and only `lsl` by up to 4
+/// (free in the adder of Apple and recent Arm cores, LLVM's `lsl-fast`;
+/// otherwise the shift would be paid at each use). Returns whether it
+/// folded. (Each rewrite stands on its own: `uses` only decides whether
+/// the shift is worth folding, as it then has no reader left; it is kept
+/// up to date for the folds after.)
+#[allow(clippy::too_many_arguments)]
+fn fold_shift(
+    c: &mut LowerCtx,
+    uses: &mut [u32],
+    defs: &[u32],
+    edge: &[bool],
+    start: usize,
+    i: usize,
+    end: usize,
+    users: &mut SmallVec<[usize; 8]>,
+) -> bool {
+    const WINDOW: usize = 32;
+    let MInst::Bfm { signed: false, sz, rd: t, rn: x, immr, imms } = c.insts[i] else { return false };
+    let (Some(tv), Some(xv)) = (t.as_vreg(), x.as_vreg()) else { return false };
+    if immr != imms + 1 || t == x {
+        return false;
+    }
+    // `ubfm t, x, #(size - k), #(size - 1 - k)` is `lsl t, x, #k`.
+    let k = (sz.bits() - u32::from(immr)) as u8;
+    let n = uses[tv.index()] as usize;
+    if n == 0 || defs[tv.index()] != 1 || (n > 1 && k > 4) {
+        return false;
+    }
+    users.clear();
+    for j in i + 1..end.min(i + 1 + WINDOW) {
+        let mut mi = c.insts[j];
+        let (mut reads, mut writes_x) = (0u32, false);
+        mi.visit_operands(&c.call_infos, &mut |r, kind| {
+            reads += u32::from(*r == t && kind == OperandKind::Use);
+            writes_x |= *r == x && kind != OperandKind::Use;
+        });
+        if reads > 0 {
+            let MInst::AluRRR { op, sz: usz, rm, .. } = mi else { return false };
+            let commutes = matches!(op, AluOp::Add | AluOp::Adds | AluOp::And | AluOp::Orr | AluOp::Eor | AluOp::Ands);
+            let foldable = match op {
+                AluOp::Add | AluOp::Sub | AluOp::Adds | AluOp::Subs => true,
+                AluOp::And | AluOp::Orr | AluOp::Eor | AluOp::Ands | AluOp::Bic | AluOp::Orn | AluOp::Eon => n == 1,
+                _ => false,
+            };
+            if !foldable || usz != sz || reads != 1 || (rm != t && !commutes) {
+                return false;
+            }
+            users.push(j);
+        }
+        // `x` written before a reader still to come (the last reader may
+        // write it: it reads its operands first).
+        if writes_x && users.len() < n {
+            return false;
+        }
+        if users.len() == n {
+            break;
+        }
+    }
+    if users.len() != n || increments(&c.insts[start..users[n - 1]], edge, x) {
+        return false;
+    }
+    for &j in users.iter() {
+        let MInst::AluRRR { op, sz, rd, rn, rm } = c.insts[j] else { unreachable!("checked above") };
+        let rn = if rm == t { rn } else { rm };
+        c.insts[j] = MInst::AluRRRShift { op, sz, rd, rn, rm: x, shift: ShiftOp::Lsl, amt: k };
+    }
+    // The readers of `t` now read `x`; the shift goes.
+    uses[tv.index()] = 0;
+    uses[xv.index()] += n as u32 - 1;
+    true
+}
+
+/// `cbz t` or `cbnz t` at `i` (its block starting at `start`), `t` read
+/// by nothing else and defined once, a few instructions before, as one bit
+/// `j` of `x`: `and t, x, #(1 << j)` (with `j` below the width the branch
+/// tests: an `x` mask leaves the upper half of `t` to a `w` test, a `w`
+/// one zeros it) or `ubfx`/`sbfx t, x, #j, #1`. `t` is zero exactly when
+/// bit `j` of `x` is, so the branch is `tbz x, #j` or `tbnz x, #j`, with
+/// `x` not written in between. (A test bit reaches 32 KB, not a `cbz`'s
+/// 1 MB: one out of reach is emitted long, see `far_tests` in
+/// `emit::finish`.)
+fn fold_bit_test(c: &mut LowerCtx, uses: &mut [u32], defs: &[u32], edge: &[bool], start: usize, i: usize) {
+    const WINDOW: usize = 16;
+    let MInst::CondBr { kind, taken, not_taken } = c.insts[i] else { return };
+    let (t, csz, set) = match kind {
+        CondBrKind::Zero(t, csz) => (t, csz, false),
+        CondBrKind::NotZero(t, csz) => (t, csz, true),
+        _ => return,
+    };
+    let Some(tv) = t.as_vreg() else { return };
+    if uses[tv.index()] != 1 || defs[tv.index()] != 1 {
+        return;
+    }
+    for j in (start.max(i.saturating_sub(WINDOW))..i).rev() {
+        let mi = c.insts[j];
+        if !writes(mi, t, &c.call_infos) {
+            continue;
+        }
+        let (x, bit) = match mi {
+            MInst::Bfm { rd, rn, immr, imms, .. } if rd == t && immr == imms => (rn, immr),
+            MInst::AluRRImmLogic { op: AluOp::And, sz, rd, rn, bits } if rd == t => {
+                // A single bit `1 << j` is the element of the register's
+                // size rotated right by `size - j`.
+                let size = sz.bits();
+                let bit = (2 * size - u32::from((bits >> 6) & 63)) % size;
+                if bit >= csz.bits().min(size) || logical_imm(1u64 << bit, size) != Some(bits) {
+                    return;
+                }
+                (rn, bit as u8)
+            }
+            _ => return,
+        };
+        if !x.is_virtual()
+            || x == t
+            || (j + 1..i).any(|m| writes(c.insts[m], x, &c.call_infos))
+            || increments(&c.insts[start..i], edge, x)
+        {
+            return;
+        }
+        c.insts[i] = MInst::CondBr { kind: CondBrKind::TestBit(x, bit, set), taken, not_taken };
+        // The branch reads `x` in place of the dead mask or extraction.
+        uses[tv.index()] = 0;
+        return;
     }
 }
 
@@ -2792,5 +3132,148 @@ mod extract_tests {
             let expected = combined.map_or(last, |(sz, imms)| MInst::Bfm { signed: false, sz, rd: out, rn: src, immr: 40, imms });
             assert_eq!(c.insts[1], expected);
         }
+    }
+
+    /// One machine block per slice; `args` are read by block arguments.
+    fn ctx(blocks: &[&[MInst]], args: &[u32]) -> LowerCtx {
+        let mut c = LowerCtx::default();
+        for b in blocks {
+            let start = c.insts.len() as u32;
+            c.insts.extend_from_slice(b);
+            c.mblocks.push(MBlock { start, end: c.insts.len() as u32, ..Default::default() });
+        }
+        c.args_pool.extend(args.iter().map(|&n| VReg(n)));
+        c.vreg_class = vec![RegClass::Int; 8];
+        c
+    }
+
+    fn folded(blocks: &[&[MInst]], args: &[u32]) -> Vec<MInst> {
+        let mut c = ctx(blocks, args);
+        fold_into_users(&mut c);
+        c.insts
+    }
+
+    fn virt(n: u32) -> Reg {
+        Reg::vreg(VReg(n))
+    }
+
+    /// `lsl rd, rn, #k`.
+    fn lsl(sz: Size, rd: Reg, rn: Reg, k: u8) -> MInst {
+        MInst::Bfm { signed: false, sz, rd, rn, immr: sz.bits() as u8 - k, imms: sz.bits() as u8 - 1 - k }
+    }
+
+    fn alu(op: AluOp, sz: Size, rd: Reg, rn: Reg, rm: Reg) -> MInst {
+        MInst::AluRRR { op, sz, rd, rn, rm }
+    }
+
+    fn shifted(op: AluOp, sz: Size, rd: Reg, rn: Reg, rm: Reg, amt: u8) -> MInst {
+        MInst::AluRRRShift { op, sz, rd, rn, rm, shift: ShiftOp::Lsl, amt }
+    }
+
+    #[test]
+    fn left_shifts_fold_into_add_sub_and_logic_readers() {
+        let (x, y, t, d) = (virt(0), virt(1), virt(2), virt(3));
+        // One reader, any shift: as the second operand.
+        for (op, sz, k) in [(AluOp::Sub, Size::X, 7), (AluOp::Subs, Size::X, 63), (AluOp::Bic, Size::X, 12), (AluOp::Add, Size::W, 31)] {
+            let out = folded(&[&[lsl(sz, t, x, k), alu(op, sz, d, y, t)]], &[]);
+            assert_eq!(out[1], shifted(op, sz, d, y, x, k), "{op:?}");
+        }
+        // As the first operand of a commutative operation: swapped.
+        for op in [AluOp::Add, AluOp::Adds, AluOp::And, AluOp::Orr, AluOp::Eor, AluOp::Ands] {
+            let out = folded(&[&[lsl(Size::W, t, x, 9), alu(op, Size::W, d, t, y)]], &[]);
+            assert_eq!(out[1], shifted(op, Size::W, d, y, x, 9), "{op:?}");
+        }
+        // First of a subtraction or `orn`; another width; read twice;
+        // another kind of reader: kept.
+        for user in [
+            alu(AluOp::Sub, Size::X, d, t, y),
+            alu(AluOp::Orn, Size::X, d, t, y),
+            alu(AluOp::Add, Size::W, d, y, t),
+            alu(AluOp::Add, Size::X, d, t, t),
+            alu(AluOp::Udiv, Size::X, d, y, t),
+            MInst::CondBr { kind: CondBrKind::Zero(t, Size::X), taken: 1, not_taken: 2 },
+        ] {
+            let block = [lsl(Size::X, t, x, 3), user];
+            assert_eq!(folded(&[&block], &[]), block, "{user:?}");
+        }
+        // The last reader may write `x`: it reads it first.
+        let out = folded(&[&[lsl(Size::X, t, x, 2), alu(AluOp::Add, Size::X, x, y, t)]], &[]);
+        assert_eq!(out[1], shifted(AluOp::Add, Size::X, x, y, x, 2));
+    }
+
+    #[test]
+    fn shared_left_shifts_fold_only_into_cheap_additions() {
+        let (x, y, t, d, e, z) = (virt(0), virt(1), virt(2), virt(3), virt(4), virt(5));
+        // Into an addition and a subtraction, by up to 4: the shift goes.
+        let out = folded(&[&[lsl(Size::X, t, x, 3), alu(AluOp::Add, Size::X, d, y, t), alu(AluOp::Sub, Size::X, e, z, t)]], &[]);
+        assert_eq!(out[1..], [shifted(AluOp::Add, Size::X, d, y, x, 3), shifted(AluOp::Sub, Size::X, e, z, x, 3)]);
+        // By 5, or into a logical operation: kept.
+        for (k, op) in [(5, AluOp::Sub), (3, AluOp::Orr)] {
+            let block = [lsl(Size::X, t, x, k), alu(AluOp::Add, Size::X, d, y, t), alu(op, Size::X, e, z, t)];
+            assert_eq!(folded(&[&block], &[]), block, "{k} {op:?}");
+        }
+        // `x` written between the readers: kept.
+        let block = [lsl(Size::X, t, x, 3), alu(AluOp::Add, Size::X, d, y, t), alu(AluOp::Add, Size::X, x, y, y), alu(AluOp::Sub, Size::X, e, z, t)];
+        assert_eq!(folded(&[&block], &[]), block);
+        // `t` read in another block, or by a block argument: kept.
+        let block = [lsl(Size::X, t, x, 3), alu(AluOp::Add, Size::X, d, y, t)];
+        let other = [alu(AluOp::Sub, Size::X, e, z, t)];
+        assert_eq!(folded(&[&block, &other], &[]), [block[0], block[1], other[0]]);
+        assert_eq!(folded(&[&block], &[2]), block);
+    }
+
+    #[test]
+    fn folds_leave_the_old_value_of_a_loop_increment_alone() {
+        let (x, y, t, d, next) = (virt(0), virt(1), virt(2), virt(3), virt(4));
+        let inc = MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: next, rn: x, imm: 1, lsl12: false };
+        // `next` a block argument, its increment before the reader: kept.
+        let block = [lsl(Size::X, t, x, 3), inc, alu(AluOp::Add, Size::X, d, y, t)];
+        assert_eq!(folded(&[&block], &[4]), block);
+        // Not a block argument: folded.
+        assert_eq!(folded(&[&block], &[])[2], shifted(AluOp::Add, Size::X, d, y, x, 3));
+        // The increment after the reader: folded.
+        let out = folded(&[&[lsl(Size::X, t, x, 3), alu(AluOp::Add, Size::X, d, y, t), inc]], &[4]);
+        assert_eq!(out[1], shifted(AluOp::Add, Size::X, d, y, x, 3));
+        // A bit test after the increment: kept.
+        let and = MInst::AluRRImmLogic { op: AluOp::And, sz: Size::X, rd: t, rn: x, bits: logical_imm(1, 64).unwrap() };
+        let block = [and, inc, MInst::CondBr { kind: CondBrKind::Zero(t, Size::X), taken: 1, not_taken: 2 }];
+        assert_eq!(folded(&[&block], &[4]), block);
+        assert_eq!(folded(&[&block], &[])[2], MInst::CondBr { kind: CondBrKind::TestBit(x, 0, false), taken: 1, not_taken: 2 });
+    }
+
+    #[test]
+    fn single_bit_zero_tests_become_bit_tests() {
+        let (x, t, y) = (virt(0), virt(1), virt(2));
+        let br = |kind| MInst::CondBr { kind, taken: 1, not_taken: 2 };
+        let and = |sz: Size, bit: u32| MInst::AluRRImmLogic { op: AluOp::And, sz, rd: t, rn: x, bits: logical_imm(1u64 << bit, sz.bits()).unwrap() };
+        let field = |signed: bool, sz: Size, lo: u8, hi: u8| MInst::Bfm { signed, sz, rd: t, rn: x, immr: lo, imms: hi };
+        use CondBrKind::{NotZero, TestBit, Zero};
+        for (def, test, expected) in [
+            (and(Size::W, 0), Zero(t, Size::W), Some(TestBit(x, 0, false))),
+            (and(Size::W, 31), NotZero(t, Size::X), Some(TestBit(x, 31, true))),
+            (and(Size::X, 40), NotZero(t, Size::X), Some(TestBit(x, 40, true))),
+            // An `x` mask above the word a `w` test reads (never taken).
+            (and(Size::X, 40), NotZero(t, Size::W), None),
+            (field(false, Size::X, 62, 62), NotZero(t, Size::W), Some(TestBit(x, 62, true))),
+            (field(true, Size::W, 7, 7), Zero(t, Size::X), Some(TestBit(x, 7, false))),
+            // Two bits, masked or extracted.
+            (MInst::AluRRImmLogic { op: AluOp::And, sz: Size::X, rd: t, rn: x, bits: logical_imm(3, 64).unwrap() }, Zero(t, Size::X), None),
+            (field(false, Size::X, 4, 5), Zero(t, Size::X), None),
+        ] {
+            let out = folded(&[&[def, br(test)]], &[]);
+            assert_eq!(out[1], br(expected.unwrap_or(test)), "{def:?} {test:?}");
+        }
+        // `x` written in between, or `t` read again: kept.
+        let add = |rd: Reg, rn: Reg| alu(AluOp::Add, Size::X, rd, rn, rn);
+        for block in [[and(Size::X, 3), add(x, y), br(Zero(t, Size::X))], [and(Size::X, 3), add(y, t), br(Zero(t, Size::X))]] {
+            assert_eq!(folded(&[&block], &[]), block);
+        }
+        // `(x >> 62) & 1`, made one extraction by `combine_extracts`.
+        let lsr = MInst::Bfm { signed: false, sz: Size::X, rd: y, rn: x, immr: 62, imms: 63 };
+        let mask = MInst::AluRRImmLogic { op: AluOp::And, sz: Size::X, rd: t, rn: y, bits: logical_imm(1, 64).unwrap() };
+        let mut c = ctx(&[&[lsr, mask, br(NotZero(t, Size::X))]], &[]);
+        combine_extracts(&mut c);
+        fold_into_users(&mut c);
+        assert_eq!(c.insts[2], br(TestBit(x, 62, true)));
     }
 }

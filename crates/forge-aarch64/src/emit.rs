@@ -68,6 +68,10 @@ struct Fixup {
     at: u32,
     label: u32,
     kind: FixKind,
+    /// The machine instruction being emitted ([`Emitter::at`]) when the
+    /// branch was, or NONE: a bit test out of reach is emitted long on the
+    /// next try (see `far_tests` in [`finish`]).
+    src: u32,
 }
 
 /// Per-thread emission scratch.
@@ -156,8 +160,9 @@ struct Emitter<'a> {
     slot_off: &'a [u32],
     /// Every conditional branch hops over a `b` to its target.
     long_branches: bool,
-    /// Only the bit tests do (their reach is 32 KB, the others' 1 MB).
-    long_tests: bool,
+    /// The bit tests that do, by [`Emitter::at`] (sorted): those out of
+    /// reach on an earlier try (32 KB, where the others reach 1 MB).
+    far_tests: &'a [u32],
     /// Jump tables (by `start`) whose entries are wider than a byte: 1 =
     /// two bytes, 2 = four.
     jt_wide: &'a [(u32, u8)],
@@ -322,8 +327,12 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     }
     let frame = layout_frame(lc, ec, f);
     compute_forwarding(lc, ec);
-    // 0: short branches; 1: long bit tests; 2: every conditional branch long.
+    // 0: short branches; 2: every conditional branch long.
     let mut long = 0u8;
+    // A function of 32 KB to 1 MB: the bit tests (by `Emitter::at`) out
+    // of their reach on an earlier try. Only they hop over a `b`; the other
+    // bit tests and conditional branches keep one instruction.
+    let mut far_tests: Vec<u32> = Vec::new();
     let mut no_pool = false;
     // Jump tables that need entries wider than a byte: (start, width level).
     let mut jt_wide: Vec<(u32, u8)> = Vec::new();
@@ -359,7 +368,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             frame: &frame,
             slot_off: &slot_off,
             long_branches: long == 2,
-            long_tests: long >= 1,
+            far_tests: &far_tests,
             jt_wide: &jt_wide,
             num_insts: 0,
             pool: &mut ec.pool,
@@ -394,11 +403,16 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         let mut num_insts = em.num_insts;
         ec.slot_off = slot_off;
         r?;
-        num_insts -= merge_jump_tails(ec, long != 0);
+        // (A long bit test hops over its `b`: the passes that do not expect
+        // that stay off, as for long branches.)
+        num_insts -= merge_jump_tails(ec, long != 0 || !far_tests.is_empty());
         num_insts -= fold_uniform_jump_tables(ec);
         // Resolve fixups.
         let mut ok = true;
-        let mut short_test = false;
+        // A branch out of reach that is not a short bit test.
+        let mut all_long = false;
+        // The short bit tests out of reach (their `Fixup::src`).
+        let mut new_far: Vec<u32> = Vec::new();
         let mut widen: Vec<u32> = Vec::new();
         for fx in ec.fixups.iter() {
             let target = match fx.kind {
@@ -443,7 +457,12 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 Some(w) => ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes()),
                 None => {
                     ok = false;
-                    short_test = matches!(fx.kind, FixKind::B14 | FixKind::B14At);
+                    if long == 0 && matches!(fx.kind, FixKind::B14 | FixKind::B14At) && fx.src != NONE {
+                        // Look for the other bit tests out of reach.
+                        new_far.push(fx.src);
+                        continue;
+                    }
+                    all_long = true;
                     break;
                 }
             }
@@ -540,8 +559,19 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         if long == 2 {
             return err("branch out of range even with long branches");
         }
-        // A function of 32 KB to 1 MB: only its bit tests are out of reach.
-        long = if long == 0 && short_test { 1 } else { 2 };
+        // A function of 32 KB to 1 MB: only some bit tests are out of
+        // reach, and only those hop over a `b` next time. (The set only
+        // grows, so this ends; a test already in it cannot fail again as a
+        // short one, but if it did every branch would go long.)
+        let before = far_tests.len();
+        if !all_long {
+            far_tests.extend_from_slice(&new_far);
+            far_tests.sort_unstable();
+            far_tests.dedup();
+        }
+        if all_long || far_tests.len() == before {
+            long = 2;
+        }
     }
 }
 
@@ -590,15 +620,19 @@ fn starts_run(code: &[u8], at: u32) -> bool {
     if !(w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000) {
         return false;
     }
-    if at >= 8 && w & 0xfc00_0000 == 0x1400_0000 {
-        let c = word(at - 8);
-        let hop = ((c & 0xff00_0010 == 0x5400_0000 || c & 0x7e00_0000 == 0x3400_0000) && (c >> 5) & 0x7ffff == 2)
-            || (c & 0x7e00_0000 == 0x3600_0000 && (c >> 5) & 0x3fff == 2);
-        if hop {
-            return false;
-        }
+    if at >= 8 && w & 0xfc00_0000 == 0x1400_0000 && is_hop(word(at - 8)) {
+        return false;
     }
     true
+}
+
+/// `c` is the conditional branch of a long one, `b.cc +8; b far` (see
+/// `Emitter::cond_branch`): it hops over the `b` after it, to the next
+/// instruction. (Branches with a label have a zero offset until the fixups
+/// are resolved; no other conditional branch the emitter writes hops 8.)
+fn is_hop(c: u32) -> bool {
+    ((c & 0xff00_0010 == 0x5400_0000 || c & 0x7e00_0000 == 0x3400_0000) && (c >> 5) & 0x7ffff == 2)
+        || (c & 0x7e00_0000 == 0x3600_0000 && (c >> 5) & 0x3fff == 2)
 }
 
 /// `merge_jump_tails`: the words that are not comparable (state 3).
@@ -983,6 +1017,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
         ec.call_sites.retain(|c| c.0 == NONE || state[c.0 as usize / 4] != 1);
     }
     let mut removed = remove_code(ec, &merges, &state);
+    removed += thread_jumps(ec, &mut state, &mut merges);
     // A conditional branch over a `b`, to the instruction after it (the
     // block between them went away: a shared trap or epilogue, a tail
     // removed above): the opposite branch to where the `b` goes.
@@ -998,10 +1033,14 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             FixKind::B26At => j.label,
             _ => continue,
         };
+        // (A block that is only the `b` goes with it when nothing else
+        // leads there: its label then moves to the instruction after, which
+        // nothing reaches by it. Not a `b` to itself, an endless loop.)
         if word(&ec.code, j.at) & 0xfc00_0000 != 0x1400_0000
             || ec.label_off[ec.forward[c.label as usize] as usize] != j.at + 4
             || dest == NONE
-            || ec.label_off.contains(&j.at)
+            || dest == j.at
+            || (ec.label_off.contains(&j.at) && branched_to(ec, i, j.at))
         {
             continue;
         }
@@ -1038,6 +1077,110 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
     ec.word_state = state;
     ec.merges = merges;
     removed / 4
+}
+
+/// Branches to a `b` go where it goes, and a `b` nothing reaches any more
+/// goes:
+///
+/// ```text
+///         cbz x0, 1f                 cbz x0, 2f
+///         ...                        ...
+///         ret                        ret
+///     1:  b 2f
+/// ```
+///
+/// A block left with only its jump once emitted (its moves redundant by
+/// copy propagation, its constants forwarded or dead, its code merged
+/// into another tail) is one `compute_forwarding` could not skip. Going
+/// to a `b` and going where it goes do the same. The `b` is then removed
+/// when no branch, jump table or landing pad leads to it and nothing falls
+/// into it ([`starts_run`]: a `b`, `br`, `ret` or `brk` before it, and not
+/// the `b` of a long conditional branch). A conditional branch moves only
+/// within half its reach: after this the code only gets shorter, but for
+/// `chain_runs`, in a function shorter than any reach (and a bit test out
+/// of reach after all is emitted long on the next try). Returns the number
+/// of bytes removed.
+fn thread_jumps(ec: &mut EmitCtx, state: &mut Vec<u8>, merges: &mut Vec<(u32, u32, u32, u32)>) -> u32 {
+    let word = |code: &[u8], at: u32| u32::from_le_bytes(code[at as usize..at as usize + 4].try_into().unwrap());
+    let target = |ec: &EmitCtx, f: &Fixup| match f.kind {
+        FixKind::B26At | FixKind::B19At | FixKind::B14At => f.label,
+        _ => ec.label_off[ec.forward[f.label as usize] as usize],
+    };
+    let words = ec.code.len() / 4;
+    // The fixup of the `b` at each word (NONE: none).
+    let mut jump_at = vec![NONE; words];
+    let mut any = false;
+    for (k, f) in ec.fixups.iter().enumerate() {
+        if matches!(f.kind, FixKind::B26 | FixKind::B26At) && word(&ec.code, f.at) & 0xfc00_0000 == 0x1400_0000 {
+            jump_at[f.at as usize / 4] = k as u32;
+            any = true;
+        }
+    }
+    if !any {
+        return 0;
+    }
+    let mut threaded = false;
+    for i in 0..ec.fixups.len() {
+        let f = ec.fixups[i];
+        let reach: i64 = match f.kind {
+            FixKind::B26 | FixKind::B26At => 1 << 26,
+            FixKind::B19 | FixKind::B19At => 1 << 19,
+            FixKind::B14 | FixKind::B14At => 1 << 14,
+            _ => continue,
+        };
+        // Along a few `b`s in a row (a cycle of them never ends anyway).
+        let (mut t, mut via) = (target(&*ec, &f), NONE);
+        for _ in 0..8 {
+            if t == NONE || t as usize / 4 >= words {
+                break;
+            }
+            let g = jump_at[t as usize / 4];
+            if g == NONE || g as usize == i {
+                break;
+            }
+            let d = target(&*ec, &ec.fixups[g as usize]);
+            if d == NONE || d == t {
+                break;
+            }
+            (t, via) = (d, g);
+        }
+        if via == NONE || t == f.at || (t as i64 - f.at as i64).abs() >= reach {
+            continue;
+        }
+        // The branch takes the last `b`'s target, as a label or an offset.
+        let g = ec.fixups[via as usize];
+        let at = matches!(g.kind, FixKind::B26At);
+        ec.fixups[i].label = g.label;
+        ec.fixups[i].kind = match f.kind {
+            FixKind::B26 | FixKind::B26At => if at { FixKind::B26At } else { FixKind::B26 },
+            FixKind::B19 | FixKind::B19At => if at { FixKind::B19At } else { FixKind::B19 },
+            _ => if at { FixKind::B14At } else { FixKind::B14 },
+        };
+        threaded = true;
+    }
+    if !threaded {
+        return 0;
+    }
+    // (All decided on the code as it is: a `b` that only an unreachable
+    // `b` before it reached stays.)
+    merges.clear();
+    for (w, &g) in jump_at.iter().enumerate() {
+        let at = 4 * w as u32;
+        if g == NONE || !starts_run(&ec.code, at) || branched_to(&*ec, g as usize, at) {
+            continue;
+        }
+        ec.fixups[g as usize].kind = FixKind::Gone;
+        merges.push((at, at + 4, at, at));
+    }
+    if merges.is_empty() {
+        return 0;
+    }
+    state.clear();
+    state.resize(words, 0);
+    for m in merges.iter() {
+        state[m.0 as usize / 4] = 1;
+    }
+    remove_code(ec, merges.as_slice(), state.as_slice())
 }
 
 /// Does a branch other than fixup `skip`, a jump table or an unwind edge
@@ -1515,7 +1658,7 @@ fn fold_uniform_jump_tables(ec: &mut EmitCtx) -> u32 {
         if w != enc_adr(16, 16) { continue; }
         ec.code[adr as usize..adr as usize + 4].copy_from_slice(&enc_b(0).to_le_bytes());
         for fx in &mut ec.fixups[first..k] { fx.kind = FixKind::Gone; }
-        branches.push(Fixup { at: adr, label, kind: FixKind::B26 });
+        branches.push(Fixup { at: adr, label, kind: FixKind::B26, src: NONE });
         cuts.push((start, end, start, start));
     }
     if cuts.is_empty() { return 0; }
@@ -2185,7 +2328,7 @@ fn emit_body(
         {
             if em.trap_at == NONE {
                 em.trap_at = em.code.len() as u32;
-            } else if !em.long_tests && em.no_fallthrough() {
+            } else if !em.long_branches && em.no_fallthrough() {
                 label_off[mb.id as usize] = em.trap_at;
                 em.bound[mb.id as usize] = em.trap_at;
                 em.last_cmp = None;
@@ -2200,7 +2343,7 @@ fn emit_body(
             && matches!(lc.insts[mb.start as usize], MInst::Ret { .. })
             && !(ek < edits.len() && edits[ek].gap <= mb.start)
             && em.epilogue_at != NONE
-            && !em.long_tests
+            && !em.long_branches
             && em.no_fallthrough()
         {
             label_off[mb.id as usize] = em.epilogue_at;
@@ -2372,7 +2515,7 @@ fn emit_body(
             // two taken branches to get there.
             if let MInst::Jump { target } = mi
                 && i + 1 == mb.end
-                && !em.long_tests
+                && !em.long_branches
                 && let t = forward[target as usize]
                 && t != next
                 && let Some(&ti) = index_of.get(t as usize)
@@ -2670,14 +2813,24 @@ fn post_index(a: &MInst, b: &MInst) -> Option<u32> {
     Some(enc_ldst_simm9(base, h(rt), h(rn), k) | 0x400)
 }
 
-/// A subtraction and an adjacent comparison of the same original operands.
+/// A subtraction and an adjacent comparison of the same original operands
+/// (the second one shifted alike in both, as `fold_shift` leaves them).
 fn sub_with_compare(sub: MInst, cmp: MInst) -> Option<MInst> {
-    let MInst::AluRRR { op: AluOp::Sub, sz, rd, rn, rm } = sub else { return None };
+    let (fused, expected) = match sub {
+        MInst::AluRRR { op: AluOp::Sub, sz, rd, rn, rm } => {
+            (MInst::AluRRR { op: AluOp::Subs, sz, rd, rn, rm }, MInst::AluRRR { op: AluOp::Subs, sz, rd: zr(), rn, rm })
+        }
+        MInst::AluRRRShift { op: AluOp::Sub, sz, rd, rn, rm, shift, amt } => (
+            MInst::AluRRRShift { op: AluOp::Subs, sz, rd, rn, rm, shift, amt },
+            MInst::AluRRRShift { op: AluOp::Subs, sz, rd: zr(), rn, rm, shift, amt },
+        ),
+        _ => return None,
+    };
+    let (MInst::AluRRR { rd, rn, rm, .. } | MInst::AluRRRShift { rd, rn, rm, .. }) = sub else { return None };
     if rd == rn || rd == rm || rd == zr() {
         return None;
     }
-    let expected = MInst::AluRRR { op: AluOp::Subs, sz, rd: zr(), rn, rm };
-    (cmp == expected).then_some(MInst::AluRRR { op: AluOp::Subs, sz, rd, rn, rm })
+    (cmp == expected).then_some(fused)
 }
 
 /// A flag-setting compare with no other effect.
@@ -2901,7 +3054,9 @@ impl Emitter<'_> {
     }
 
     /// The instruction emitted last never continues to the next one: `b`,
-    /// `br`, `ret`, `brk`, or a call that does not return.
+    /// `br`, `ret`, `brk`, or a call that does not return. (Not the `b` of
+    /// a long conditional branch, `b.cc +8; b far`: the conditional one
+    /// continues after it.)
     fn no_fallthrough(&self) -> bool {
         let n = self.code.len();
         if n < 4 {
@@ -2910,12 +3065,16 @@ impl Emitter<'_> {
         if self.dead_end == n as u32 {
             return true;
         }
-        let w = u32::from_le_bytes([self.code[n - 4], self.code[n - 3], self.code[n - 2], self.code[n - 1]]);
-        w & 0xfc00_0000 == 0x1400_0000 || w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
+        let word = |p: usize| u32::from_le_bytes([self.code[p], self.code[p + 1], self.code[p + 2], self.code[p + 3]]);
+        let w = word(n - 4);
+        if w & 0xfc00_0000 == 0x1400_0000 {
+            return !(n >= 8 && is_hop(word(n - 8)));
+        }
+        w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
     }
 
     fn branch(&mut self, word: u32, label: u32, kind: FixKind) {
-        self.fixups.push(Fixup { at: self.pos(), label, kind });
+        self.fixups.push(Fixup { at: self.pos(), label, kind, src: self.at });
         self.put(word);
     }
 
@@ -4042,7 +4201,7 @@ impl Emitter<'_> {
                         1 => (FixKind::Jt16 { base, table: start }, 2),
                         _ => (FixKind::Jt32 { base }, 4),
                     };
-                    self.fixups.push(Fixup { at: self.pos(), label: t, kind });
+                    self.fixups.push(Fixup { at: self.pos(), label: t, kind, src: NONE });
                     self.code.extend_from_slice(&[0u8; 4][..size]);
                 }
                 while self.code.len() % 4 != 0 {
@@ -4067,7 +4226,8 @@ impl Emitter<'_> {
     }
 
     fn cond_branch(&mut self, kind: CondBrKind, target: u32) {
-        if self.long_branches || (self.long_tests && matches!(kind, CondBrKind::TestBit(..))) {
+        let far_test = matches!(kind, CondBrKind::TestBit(..)) && self.far_tests.binary_search(&self.at).is_ok();
+        if self.long_branches || far_test {
             // Inverted short branch over an unconditional one.
             let inv = kind.invert();
             let w = self.cond_word(inv, 8);
@@ -4308,5 +4468,109 @@ block0(p: ptr):
         assert_eq!(append_literals(&mut code, &mut entries, 0), 4);
         assert_eq!(code.len(), 16);
         assert_eq!(&code[12..], &[255; 4]);
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use crate::encode::*;
+    use crate::inst::*;
+    use crate::regs::{xr, zr};
+
+    const RET_WORD: u32 = 0xd65f_03c0;
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn hops_are_conditional_branches_over_the_next_instruction() {
+        let hops = [
+            enc_bcond(Cond::Ne, 8),
+            enc_cbz(false, Size::X, 3, 8),
+            enc_cbz(true, Size::W, 3, 8),
+            enc_tbz(false, 3, 2, 8),
+            enc_tbz(true, 3, 62, 8),
+        ];
+        for w in hops {
+            assert!(super::is_hop(w), "{w:08x}");
+        }
+        // Other offsets (a label not resolved yet is 0), other branches.
+        for w in [enc_bcond(Cond::Ne, 12), enc_bcond(Cond::Ne, 0), enc_cbz(false, Size::X, 3, 4), enc_tbz(true, 3, 62, 16), enc_b(8), RET_WORD] {
+            assert!(!super::is_hop(w), "{w:08x}");
+        }
+        // The `b` of a hop does not end what comes before it: the code
+        // after it is reached by falling through.
+        assert!(!super::starts_run(&bytes(&[enc_tbz(false, 3, 40, 8), enc_b(64), RET_WORD]), 8));
+        assert!(super::starts_run(&bytes(&[enc_tbz(false, 3, 40, 0), enc_b(64), RET_WORD]), 8));
+        assert!(super::starts_run(&bytes(&[RET_WORD, RET_WORD]), 4));
+    }
+
+    /// Emitted code with labels (offsets, by id) and fixups (at, label, kind).
+    fn ctx(words: &[u32], labels: &[u32], fixups: &[(u32, u32, super::FixKind)]) -> super::EmitCtx {
+        let mut ec = super::EmitCtx::default();
+        ec.code = bytes(words);
+        ec.label_off = labels.to_vec();
+        ec.forward = (0..labels.len() as u32).collect();
+        ec.fixups = fixups.iter().map(|&(at, label, kind)| super::Fixup { at, label, kind, src: super::NONE }).collect();
+        ec
+    }
+
+    #[test]
+    fn branches_to_a_jump_go_where_it_goes() {
+        use super::FixKind::*;
+        let brk = 0xd420_0020;
+        //  0: b.eq L1;  4: tbz w0, #3, L1;  8: ret
+        // 12: L1: b L3
+        // 16: tbz w1, #0, +8; 20: b L1 (a long conditional branch)
+        // 24: L2: b L4 (the long branch falls into it)
+        // 28: L3: brk #1; 32: L4: ret
+        let words = [enc_bcond(Cond::Eq, 0), enc_tbz(false, 0, 3, 0), RET_WORD, enc_b(0), enc_tbz(false, 1, 0, 8), enc_b(0), enc_b(0), brk, RET_WORD];
+        let mut ec = ctx(&words, &[0, 12, 24, 28, 32], &[(0, 1, B19), (4, 1, B14), (12, 3, B26), (20, 1, B26), (24, 4, B26)]);
+        let (mut state, mut merges) = (Vec::new(), Vec::new());
+        // The `b` at 12 goes; the one at 24 stays.
+        assert_eq!(super::thread_jumps(&mut ec, &mut state, &mut merges), 4);
+        assert_eq!(ec.code.len(), 32);
+        let f = |k: usize| (ec.fixups[k].at, ec.fixups[k].label, ec.fixups[k].kind);
+        assert!(matches!(f(0), (0, 3, B19)), "{:?}", f(0));
+        assert!(matches!(f(1), (4, 3, B14)), "{:?}", f(1));
+        assert!(matches!(f(2).2, Gone), "{:?}", f(2));
+        assert!(matches!(f(3), (16, 3, B26)), "{:?}", f(3));
+        assert!(matches!(f(4), (20, 4, B26)), "{:?}", f(4));
+        assert_eq!(ec.label_off, [0, 12, 20, 24, 28]);
+    }
+
+    #[test]
+    fn a_jump_a_landing_pad_or_branch_leads_to_stays() {
+        use super::FixKind::*;
+        //  0: cbz x0, L1;  4: cbz x1, @16;  8: ret
+        // 12: L1: b @20 (also a landing pad)
+        // 16: b @16 (to itself)
+        // 20: ret
+        let words = [enc_cbz(false, Size::X, 0, 0), enc_cbz(false, Size::X, 1, 0), RET_WORD, enc_b(0), enc_b(0), RET_WORD];
+        let mut ec = ctx(&words, &[0, 12], &[(0, 1, B19), (4, 16, B19At), (12, 20, B26At), (16, 16, B26At)]);
+        ec.call_sites.push((8, 1, false));
+        let (mut state, mut merges) = (Vec::new(), Vec::new());
+        assert_eq!(super::thread_jumps(&mut ec, &mut state, &mut merges), 0);
+        assert_eq!(ec.code.len(), 24);
+        let f = |k: usize| (ec.fixups[k].at, ec.fixups[k].label, ec.fixups[k].kind);
+        assert!(matches!(f(0), (0, 20, B19At)), "{:?}", f(0));
+        assert!(matches!(f(1), (4, 16, B19At)), "{:?}", f(1));
+        assert!(matches!(f(3), (16, 16, B26At)), "{:?}", f(3));
+    }
+
+    #[test]
+    fn shifted_subtraction_and_comparison_share_flags() {
+        let (d, a, b) = (xr(0), xr(1), xr(2));
+        let sub = |rd, amt| MInst::AluRRRShift { op: AluOp::Sub, sz: Size::X, rd, rn: a, rm: b, shift: ShiftOp::Lsl, amt };
+        let subs = |rd, amt| MInst::AluRRRShift { op: AluOp::Subs, sz: Size::X, rd, rn: a, rm: b, shift: ShiftOp::Lsl, amt };
+        assert_eq!(super::sub_with_compare(sub(d, 3), subs(zr(), 3)), Some(subs(d, 3)));
+        // Another shift; the subtraction writing an operand of the compare.
+        assert_eq!(super::sub_with_compare(sub(d, 3), subs(zr(), 2)), None);
+        assert_eq!(super::sub_with_compare(sub(b, 3), subs(zr(), 3)), None);
+        // Unshifted, as before.
+        let plain = |op, rd| MInst::AluRRR { op, sz: Size::W, rd, rn: a, rm: b };
+        assert_eq!(super::sub_with_compare(plain(AluOp::Sub, d), plain(AluOp::Subs, zr())), Some(plain(AluOp::Subs, d)));
+        assert_eq!(super::sub_with_compare(plain(AluOp::Sub, d), subs(zr(), 0)), None);
     }
 }
