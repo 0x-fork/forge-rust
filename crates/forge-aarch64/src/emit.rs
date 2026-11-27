@@ -172,6 +172,13 @@ struct Emitter<'a> {
     last_call: u32,
     /// Offset of the first epilogue emitted, or NONE.
     epilogue_at: u32,
+    /// Offset of the first epilogue emitted in a hot block, or NONE.
+    hot_epilogue_at: u32,
+    /// The block being emitted is cold.
+    cold: bool,
+    /// Returns in hot blocks that restore the frame themselves (see
+    /// [`Emitter::shared_epilogue`]).
+    hot_returns: u32,
     /// Offset of the first block that only traps, or NONE.
     trap_at: u32,
     /// Code offset that only a branch reaches (after a call that does not
@@ -236,9 +243,30 @@ fn keeps_address_regs(w: u32, scratch: u32, base: u32) -> bool {
     false
 }
 
-/// Ordinary returns restore their frame directly, avoiding a taken branch.
-/// Share only epilogues of at least this many instructions, including ret.
+/// Returns restore the frame where they stand: a branch to one shared copy
+/// of the epilogue is a taken branch on the return path. Every return after
+/// the first branches to the epilogue when it has at least this many
+/// instructions, `ret` included.
 const SHARED_EPILOGUE_MIN: u32 = 12;
+/// A return in a cold block branches to the epilogue emitted first when it
+/// has at least this many instructions (`ldp x29, x30` and `ret`: the `b`
+/// saves a word, and the path is not run).
+const COLD_SHARED_EPILOGUE_MIN: u32 = 2;
+/// A return in a hot block branches to the first hot epilogue when it has
+/// at least this many instructions (a callee-saved pair or `sub sp` too)
+/// and the function has `shared_epilogue_returns()` hot returns. The first
+/// hot return keeps its copy, so a function with fewer returns (a test and
+/// two exits) takes no extra branch.
+const HOT_SHARED_EPILOGUE_MIN: u32 = 3;
+
+/// Hot returns a function needs, at least, for those after the first to
+/// share its epilogue (`FORGE_SHARED_EPILOGUE_RETURNS=<n>`, tuning). 0
+/// turns off the cold and the hot rules: only epilogues of
+/// `SHARED_EPILOGUE_MIN` instructions are shared.
+fn shared_epilogue_returns() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_SHARED_EPILOGUE_RETURNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
+}
 
 type R<T> = Result<T, CodegenError>;
 
@@ -341,6 +369,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             last_cmp: None,
             last_call: NONE,
             epilogue_at: NONE,
+            hot_epilogue_at: NONE,
+            cold: false,
+            hot_returns: 0,
             trap_at: NONE,
             dead_end: NONE,
             call_sites: &mut ec.call_sites,
@@ -2098,6 +2129,23 @@ fn emit_body(
             npreds[t as usize] += 1;
         }
     }
+    // Returns in hot blocks that restore the frame themselves. (A block
+    // that only returns, with no move before it, usually becomes the
+    // epilogue emitted before it: see below.)
+    em.hot_returns = 0;
+    for &li in live.iter() {
+        let mb = &lc.mblocks[li];
+        if mb.end > mb.start
+            && matches!(lc.insts[mb.end as usize - 1], MInst::Ret { .. })
+            && !lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)
+        {
+            let k = edits.partition_point(|e| e.gap < mb.start);
+            let alone = mb.end - mb.start == 1 && !(k < edits.len() && edits[k].gap <= mb.start);
+            if !alone {
+                em.hot_returns += 1;
+            }
+        }
+    }
     // A landing pad can also have ordinary predecessors; an unwind edge
     // invalidates any register state inherited from the preceding block.
     let mut pads = vec![false; lc.num_mblock_ids as usize];
@@ -2154,7 +2202,8 @@ fn emit_body(
             continue;
         }
         label_off[mb.id as usize] = em.code.len() as u32;
-        em.block_cold.push((em.code.len() as u32, lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false)));
+        em.cold = lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false);
+        em.block_cold.push((em.code.len() as u32, em.cold));
         em.bound[mb.id as usize] = em.code.len() as u32;
         // A line-table row where the block starts (the entry block keeps
         // the function's line up to its first call: the prologue).
@@ -2837,6 +2886,30 @@ impl Emitter<'_> {
     fn epilogue(&mut self) {
         self.restore_frame();
         self.put(RET);
+    }
+
+    /// The epilogue a return here branches to instead of restoring the
+    /// frame itself, or NONE: one emitted before, when the copy saved is
+    /// long, or the return is cold, or the function has many hot returns
+    /// (a big `match` whose arms each return). A hot return only goes to a
+    /// hot copy. The branch is a body instruction, so the unwind
+    /// information (the Windows epilogue list) only knows the copies.
+    fn shared_epilogue(&self) -> u32 {
+        let fr = self.frame;
+        let len = if fr.needs_frame { 2 + fr.pairs.len() as u32 + (fr.locals > 0 || fr.realign > 0) as u32 } else { 1 };
+        if len >= SHARED_EPILOGUE_MIN {
+            return self.epilogue_at;
+        }
+        let returns = shared_epilogue_returns();
+        if returns == 0 {
+            NONE
+        } else if self.cold {
+            if len >= COLD_SHARED_EPILOGUE_MIN { self.epilogue_at } else { NONE }
+        } else if len >= HOT_SHARED_EPILOGUE_MIN && self.hot_returns >= returns {
+            self.hot_epilogue_at
+        } else {
+            NONE
+        }
     }
 
     /// Epilogue without the final `ret`: callee-saved registers, fp/lr and
@@ -3780,15 +3853,15 @@ impl Emitter<'_> {
                 }
             }
             MInst::Ret { .. } => {
-                // One copy of a long epilogue: the returns after the first
-                // branch to it.
-                let fr = self.frame;
-                let len = if fr.needs_frame { 2 + fr.pairs.len() as u32 + (fr.locals > 0 || fr.realign > 0) as u32 } else { 1 };
-                if self.epilogue_at != NONE && len >= SHARED_EPILOGUE_MIN {
-                    self.branch(enc_b(0), self.epilogue_at, FixKind::B26At);
+                let at = self.shared_epilogue();
+                if at != NONE {
+                    self.branch(enc_b(0), at, FixKind::B26At);
                 } else {
                     if self.epilogue_at == NONE {
                         self.epilogue_at = self.pos();
+                    }
+                    if self.hot_epilogue_at == NONE && !self.cold {
+                        self.hot_epilogue_at = self.pos();
                     }
                     self.epilogue();
                 }

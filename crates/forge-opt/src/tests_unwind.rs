@@ -1270,3 +1270,103 @@ block2: cold
     assert!(!f.block_insts(header).iter().any(|&i| matches!(f.inst(i), forge_ir::InstData::Store { .. })));
     forge_ir::verify::verify_module(&m).unwrap();
 }
+
+/// Two arms of `f` that end with the same invoking call to the same normal
+/// destination, one constant apart. The second arm unwinds to `second_pad`
+/// (`extra_pad` defines it when it is not `block4`).
+fn invoke_arms(second_pad: &str, extra_pad: &str) -> String {
+    format!(
+        r#"{PRELUDE}
+func @step(i64, i64) -> i64 local {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = band v0, v2
+  brif v3, block1, block2
+block1: cold
+  call @__forge_test_throw(v0)
+  trap 1
+block2:
+  v4 = iadd v0, v1
+  return v4
+}}
+
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 3
+  v3 = icmp ult v1, v2
+  brif v3, block1, block2
+block1:
+  v4 = iconst.i64 5
+  v5 = imul v0, v4
+  call @sink(v5)
+  v6 = call @step(v0, v5)
+  invoke block3(v6), unwind block4
+block2:
+  v7 = iconst.i64 9
+  v8 = imul v0, v7
+  call @sink(v8)
+  v9 = call @step(v0, v8)
+  invoke block3(v9), unwind {second_pad}
+block3(v10: i64):
+  v11 = iadd v10, v1
+  return v11
+block4: cold
+  v12 = landingpad
+  call @sink(v1)
+  call @_Unwind_Resume(v12)
+  trap 1
+{extra_pad}}}
+"#
+    )
+}
+
+fn invoke_arm_runs() -> Vec<(&'static str, Vec<Val>)> {
+    // Both arms, returning and unwinding (`step` throws on an odd `v0`).
+    [(0, 1), (2, 7), (1, 1), (3, 7), (4, 2), (5, 3)].iter().map(|&(a, b)| ("f", vals(&[a, b]))).collect()
+}
+
+#[test]
+fn arms_that_end_in_the_same_invoke_share_their_tail() {
+    let src = invoke_arms("block4", "");
+    let orig = parse(&src);
+    let mut m = orig.clone();
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    let id = m.decls.func_by_name("f").unwrap();
+    assert!(run_pass("merge_tails", m.bodies[id.index()].as_mut().unwrap(), &cx));
+    let runs = invoke_arm_runs();
+    check(&orig, &m, &runs);
+    let t = text(&m, "f");
+    // One copy of the call, its invoke and what leads to them; the
+    // constant that differs is passed to it.
+    assert_eq!(t.matches("call @step").count(), 1, "{t}");
+    assert_eq!(t.matches("invoke ").count(), 1, "{t}");
+    assert_eq!(t.matches("imul").count(), 1, "{t}");
+    assert!(t.contains("iconst.i64 5") && t.contains("iconst.i64 9"), "{t}");
+    // The invoking call is still right before its invoke.
+    let f = m.body(id).unwrap();
+    for &b in &f.layout {
+        if f.terminator(b).is_some_and(|i| matches!(f.inst(i), InstData::Invoke { .. })) {
+            let insts = f.block_insts(b);
+            assert!(f.inst(insts[insts.len() - 2]).is_call(), "{t}");
+        }
+    }
+    opt_all(&src, &runs);
+}
+
+#[test]
+fn arms_that_unwind_to_different_pads_keep_their_invokes() {
+    let pad = "block5: cold\n  v13 = landingpad\n  v14 = iconst.i64 77\n  call @sink(v14)\n  call @_Unwind_Resume(v13)\n  trap 1\n";
+    let src = invoke_arms("block5", pad);
+    let orig = parse(&src);
+    let mut m = orig.clone();
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    let id = m.decls.func_by_name("f").unwrap();
+    run_pass("merge_tails", m.bodies[id.index()].as_mut().unwrap(), &cx);
+    check(&orig, &m, &invoke_arm_runs());
+    let t = text(&m, "f");
+    assert_eq!(t.matches("call @step").count(), 2, "{t}");
+    assert_eq!(t.matches("invoke ").count(), 2, "{t}");
+    assert!(t.contains("unwind block4") && t.contains("unwind block5"), "{t}");
+}

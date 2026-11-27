@@ -1,6 +1,7 @@
 //! Tail merging: blocks that end with the same instructions and the same
-//! terminator (a jump or a branch to the same blocks, a return, a trap)
-//! share one copy of those instructions.
+//! terminator (a jump or a branch to the same blocks, a return, a trap, an
+//! `invoke` with the same normal and unwind destinations) share one copy
+//! of those instructions.
 //!
 //! ```text
 //! block3:  v9 = iconst.i32 2;  v10 = call @alloc(..); store v9, v10+56; ...; jump block7(v10)
@@ -18,6 +19,13 @@
 //! whose results are used outside their block never move, and the
 //! constants of the suffix stay where they are (the new block gets its
 //! own copies of the ones all agree on).
+//!
+//! Under `panic=unwind` the arms end with an `invoke` instead of a jump:
+//! its invoking call moves with it (the shared tail holds at least that
+//! call, right before the `invoke`, as the verifier wants), and the
+//! arguments of both edges are operands like the others. The unwind edge
+//! keeps its landing pad (the same block for all the arms), and what the
+//! tail passes it was computed before the call, as it was in each arm.
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -62,8 +70,12 @@ fn shape(f: &Function, i: Inst) -> Option<InstData> {
             then_dest.args = blank(then_dest.args);
             else_dest.args = blank(else_dest.args);
         }
+        InstData::Invoke { normal, unwind, .. } => {
+            normal.args = blank(normal.args);
+            unwind.args = blank(unwind.args);
+        }
         InstData::Trap { .. } => {}
-        InstData::LandingPad | InstData::Switch { .. } | InstData::Invoke { .. } | InstData::TlsAddr { .. } => {
+        InstData::LandingPad | InstData::Switch { .. } | InstData::TlsAddr { .. } => {
             return None;
         }
         _ => crate::inline::remap_fixed(&mut d, &|_| z),
@@ -187,6 +199,15 @@ fn param_tuples(f: &Function, tails: &[&[Inst]], len: usize, srcs: &[Src]) -> Ve
     tuples
 }
 
+/// `b` ends in an `invoke` whose invoking call is right before it: a tail
+/// of at least two instructions then moves the call with the `invoke`.
+/// (Not a block where something stands between them, which only a pass in
+/// progress leaves, nor one without a call, whose `invoke` is a jump.)
+fn call_before_invoke(f: &Function, b: Block) -> bool {
+    let insts = f.block_insts(b);
+    insts.len() >= 2 && f.inst(insts[insts.len() - 2]).is_call()
+}
+
 /// Merge rounds, at most: a block left with only a jump forwards its
 /// predecessors to the shared tail, and the blocks that branched to it the
 /// same way can share their own tails in the next round.
@@ -269,7 +290,8 @@ fn forward(f: &mut Function) -> bool {
 /// One round of merges.
 fn round(f: &mut Function) -> bool {
     // Candidates by terminator: a jump to a block, a return, a branch to
-    // two blocks, a trap (after a call that does not return).
+    // two blocks, a trap (after a call that does not return), an invoke
+    // with its normal and unwind destinations.
     let mut groups: FxHashMap<(u8, u32, u32), Vec<Block>> = FxHashMap::default();
     let mut keys: Vec<(u8, u32, u32)> = Vec::new();
     for &b in &f.layout {
@@ -279,6 +301,9 @@ fn round(f: &mut Function) -> bool {
             InstData::Return { .. } => (1, 0, 0),
             InstData::Trap { .. } => (3, 0, 0),
             InstData::Brif { then_dest, else_dest, .. } if then_dest.block != b && else_dest.block != b => (2, then_dest.block.0, else_dest.block.0),
+            InstData::Invoke { normal, unwind, catch } if normal.block != b && unwind.block != b && call_before_invoke(f, b) => {
+                (4 + catch as u8, normal.block.0, unwind.block.0)
+            }
             _ => continue,
         };
         // A tail needs an instruction before the terminator.
@@ -462,6 +487,12 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
                 *cond = ops[0];
                 then_dest.args = f.make_list(&ops[1..1 + nt]);
                 else_dest.args = f.make_list(&ops[1 + nt..]);
+            }
+            // (`inst_args` lists the normal edge's arguments first.)
+            InstData::Invoke { normal, unwind, .. } => {
+                let nn = normal.args.len as usize;
+                normal.args = f.make_list(&ops[..nn]);
+                unwind.args = f.make_list(&ops[nn..]);
             }
             _ => {
                 let n = std::cell::Cell::new(0usize);

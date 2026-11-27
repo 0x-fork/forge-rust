@@ -827,6 +827,116 @@ fn ordinary_returns_do_not_branch_to_a_shared_epilogue() {
     assert_eq!(returns, 2, "{code:02x?}");
 }
 
+/// Four returns, each after its own instruction, with three values kept
+/// in callee-saved registers across the calls (a four-instruction
+/// epilogue).
+const MANY_RETURNS: &str = "decl @observe(i64) -> i64 import
+func @pick(i64, i64, i64, i64) -> i64 export {
+block0(x: i64, y: i64, z: i64, w: i64):
+  f1 = call @observe(x)
+  brif f1, block1, block2
+block1:
+  r1 = iadd y, z
+  return r1
+block2:
+  f2 = call @observe(y)
+  brif f2, block3, block4
+block3:
+  r2 = isub z, w
+  return r2
+block4:
+  f3 = call @observe(z)
+  brif f3, block5, block6
+block5:
+  r3 = imul w, y
+  return r3
+block6:
+  r4 = bxor y, w
+  return r4
+}
+";
+
+fn compile_one(triple: &str, src: &str, name: &str) -> forge_codegen::CompiledFunction {
+    use forge_codegen::{CodegenContext, Triple};
+    let m = forge_ir::parse::parse_module(src).unwrap();
+    let isa = forge_aarch64::isa(Triple::parse(triple).unwrap());
+    let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+    isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap()
+}
+
+fn code_words(code: &[u8]) -> Vec<u32> {
+    code.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+}
+
+const RET_WORD: u32 = 0xd65f_03c0;
+
+/// `w` restores the frame: `ldp ..., [sp]` (any form) or `sub sp, x29, #cs`.
+fn restores(w: u32) -> bool {
+    w & 0x3840_03e0 == 0x2840_03e0 || w & 0xffc0_03ff == 0xd100_03bf
+}
+
+#[test]
+fn many_hot_returns_share_the_first_epilogue() {
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        let code = code_words(&compile_one(triple, MANY_RETURNS, "pick").code);
+        let returns = code.iter().filter(|&&w| w == RET_WORD).count();
+        assert_eq!(returns, 1, "{triple}: {code:08x?}");
+        // The other three returns are `b` to the copy (or to a short tail
+        // merged in front of it, such as a shared `mov x0, ..`): its
+        // `ldp x29, x30` is reached from four places but emitted once.
+        let ret = code.iter().position(|&w| w == RET_WORD).unwrap();
+        let mut start = ret;
+        while start > 0 && restores(code[start - 1]) {
+            start -= 1;
+        }
+        assert!(ret - start >= 2, "{triple}: a callee-saved pair and fp/lr: {code:08x?}");
+        let into_epilogue = code
+            .iter()
+            .enumerate()
+            .filter(|&(i, &w)| {
+                let target = i as i64 + ((w << 6) as i32 >> 6) as i64;
+                w & 0xfc00_0000 == 0x1400_0000 && (start as i64 - 4..=start as i64).contains(&target)
+            })
+            .count();
+        assert_eq!(into_epilogue, 3, "{triple}: {code:08x?}");
+    }
+}
+
+#[test]
+fn a_cold_return_branches_to_the_hot_epilogue() {
+    let src = "decl @observe(i64) -> i64 import\nfunc @choose(i64, i64, i64, i64) -> i64 export {\nblock0(x: i64, y: i64, z: i64, w: i64):\n  flag = call @observe(x)\n  brif flag, block1, block2\nblock1:\n  a = iadd y, z\n  return a\nblock2: cold\n  b = iadd z, w\n  return b\n}\n";
+    let code = code_words(&compile_one("aarch64-apple-darwin", src, "choose").code);
+    let returns = code.iter().filter(|&&w| w == RET_WORD).count();
+    assert_eq!(returns, 1, "{code:08x?}");
+    // The hot return keeps its copy: it falls through into it.
+    let ret = code.iter().position(|&w| w == RET_WORD).unwrap();
+    let last_b = code.iter().rposition(|&w| w & 0xfc00_0000 == 0x1400_0000).unwrap();
+    assert!(last_b > ret, "the cold block comes last and branches back: {code:08x?}");
+}
+
+#[test]
+fn shared_epilogues_keep_windows_unwind_epilogues_exact() {
+    use forge_codegen::UnwindInfo;
+    let cf = compile_one("aarch64-pc-windows-msvc", MANY_RETURNS, "pick");
+    let code = code_words(&cf.code);
+    let UnwindInfo::WindowsArm64 { epilogues, .. } = &cf.unwind else { panic!("{:?}", cf.unwind) };
+    // Each recorded epilogue is one contiguous restore sequence (an
+    // optional `sub sp, x29, #cs`, then `ldp ..., [sp]`) ending in `ret`;
+    // the returns that branch to it are body instructions, not epilogues.
+    let mut ends = Vec::new();
+    for &start in epilogues.iter() {
+        assert_eq!(start % 4, 0);
+        let s = start as usize / 4;
+        let r = s + code[s..].iter().position(|&w| w == RET_WORD).expect("epilogue without ret");
+        assert!(r > s && code[s..r].iter().all(|&w| restores(w)), "epilogue at {start}: {code:08x?}");
+        ends.push(r);
+    }
+    let rets: Vec<usize> = code.iter().enumerate().filter(|&(_, &w)| w == RET_WORD).map(|(i, _)| i).collect();
+    ends.sort_unstable();
+    assert_eq!(ends, rets, "{epilogues:?} {code:08x?}");
+    assert_eq!(rets.len(), 1, "{code:08x?}");
+}
+
 #[test]
 fn large_field_offsets_use_a_shifted_page_and_small_displacement() {
     use forge_codegen::{CodegenContext, Triple};
