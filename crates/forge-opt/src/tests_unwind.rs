@@ -1370,3 +1370,107 @@ fn arms_that_unwind_to_different_pads_keep_their_invokes() {
     assert_eq!(t.matches("invoke ").count(), 2, "{t}");
     assert!(t.contains("unwind block4") && t.contains("unwind block5"), "{t}");
 }
+
+/// Three arms of `f` that throw, in split form as `handle_alloc_error`
+/// calls are in serde's `deserialize`: each with a `trap` of its own on its
+/// normal edge and a landing pad of its own that only jumps to the one
+/// cleanup, with its exception, a value that differs between the arms and
+/// one that does not. `third_pad` is the third arm's pad (`block10`).
+fn trampoline_arms(third_pad: &str) -> String {
+    format!(
+        r#"{PRELUDE}
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 5
+  v3 = imul v0, v2
+  v4 = iconst.i64 7
+  v5 = iadd v0, v4
+  v6 = iconst.i64 11
+  v7 = isub v0, v6
+  switch v1, block1 [0: block2, 1: block3, 2: block4]
+block1:
+  return v3
+block2: cold
+  call @__forge_test_throw(v0)
+  invoke block5, unwind block6
+block3: cold
+  call @__forge_test_throw(v0)
+  invoke block7, unwind block8
+block4: cold
+  call @__forge_test_throw(v0)
+  invoke block9, unwind block10
+block5: cold
+  trap 1
+block6: cold
+  v8 = landingpad
+  jump block11(v8, v3, v4)
+block7: cold
+  trap 1
+block8: cold
+  v9 = landingpad
+  jump block11(v9, v5, v4)
+block9: cold
+  trap 1
+{third_pad}block11(v11: i64, v12: i64, v13: i64): cold
+  call @sink(v12)
+  call @sink(v13)
+  call @_Unwind_Resume(v11)
+  trap 1
+}}
+"#
+    )
+}
+
+fn trampoline_arm_runs() -> Vec<(&'static str, Vec<Val>)> {
+    // Every arm (they throw), and the return.
+    [(4, 0), (4, 1), (4, 2), (4, 3), (20, 0), (20, 1), (20, 2), (20, 9)].iter().map(|&(a, b)| ("f", vals(&[a, b]))).collect()
+}
+
+/// `merge_tails` on `f` alone: the module before and after.
+fn merge_tails_of_f(src: &str) -> (Module, Module) {
+    let orig = parse(src);
+    let mut m = orig.clone();
+    let decls = m.decls.clone();
+    let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+    let id = m.decls.func_by_name("f").unwrap();
+    assert!(run_pass("merge_tails", m.bodies[id.index()].as_mut().unwrap(), &cx));
+    (orig, m)
+}
+
+#[test]
+fn arms_whose_pads_only_jump_to_one_cleanup_share_their_invoke() {
+    let src = trampoline_arms("block10: cold\n  v10 = landingpad\n  jump block11(v10, v7, v4)\n");
+    let (orig, m) = merge_tails_of_f(&src);
+    let runs = trampoline_arm_runs();
+    check(&orig, &m, &runs);
+    let t = text(&m, "f");
+    // One call, its invoke and a landing pad of its own, which passes the
+    // value that differs from the tail's parameter.
+    assert_eq!(t.matches("call @__forge_test_throw").count(), 1, "{t}");
+    assert_eq!(t.matches("invoke ").count(), 1, "{t}");
+    assert_eq!(t.matches("landingpad").count(), 1, "{t}");
+    // The arms' traps went with their invokes (the cleanup keeps its own).
+    assert_eq!(t.matches("trap 1").count(), 2, "{t}");
+    // Still split: the pad has the invoke as its only predecessor, and
+    // takes no arguments.
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert!(!forge_ir::unwind::needs_unwind_split(f), "{t}");
+    opt_all(&src, &runs);
+}
+
+#[test]
+fn pads_that_pass_the_exception_elsewhere_keep_their_invokes() {
+    // The third pad passes its exception as the cleanup's second argument:
+    // the first two arms share their tail, the third keeps its own.
+    let src = trampoline_arms("block10: cold\n  v10 = landingpad\n  jump block11(v7, v10, v4)\n");
+    let (orig, m) = merge_tails_of_f(&src);
+    let runs = trampoline_arm_runs();
+    check(&orig, &m, &runs);
+    let t = text(&m, "f");
+    assert_eq!(t.matches("call @__forge_test_throw").count(), 2, "{t}");
+    assert_eq!(t.matches("invoke ").count(), 2, "{t}");
+    assert_eq!(t.matches("landingpad").count(), 2, "{t}");
+    let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+    assert!(!forge_ir::unwind::needs_unwind_split(f), "{t}");
+    opt_all(&src, &runs);
+}
