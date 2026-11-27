@@ -608,3 +608,110 @@ int main(void) {
         assert!(dis.contains("lsl #12"), "{dis}");
     }
 }
+
+/// Flags read where they are set, with no 0/1 value in between:
+/// - a compare shared by a select and `n += c as usize` (a stable sort's
+///   partition step) or by a select and a branch: `cmp; csel; cinc` and
+///   `cmp; csel; b.cc`, the repeated compare dropped, no `cset`;
+/// - a select on an overflow flag (`saturating_sub`, `saturating_add`):
+///   `subs; csel`, not `subs; cset; tst; csel`;
+/// - the carry into the high half of an `i128` sum: `adds; cinc`.
+#[test]
+fn flags_feed_selects_and_increments_without_a_cset() {
+    require_cc!();
+    let ir = r#"
+func @part(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, x: i64, n: i64):
+  c = icmp slt a, b
+  s = select c, x, b
+  e = uext.i64 c
+  m = iadd n, e
+  r = bxor s, m
+  return r
+}
+func @selbr(i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, x: i64):
+  c = icmp ult a, b
+  s = select c, x, b
+  brif c, block1, block2
+block1:
+  return s
+block2:
+  k = iconst.i64 7
+  t = iadd s, k
+  return t
+}
+func @satsub(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  v, f = usub_overflow a, b
+  z = iconst.i64 0
+  r = select f, z, v
+  return r
+}
+func @satadd(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  v, f = uadd_overflow a, b
+  m = iconst.i32 -1
+  r = select f, m, v
+  return r
+}
+func @satsub3(i64) -> i64 export {
+block0(a: i64):
+  k = iconst.i64 3
+  v, f = usub_overflow a, k
+  z = iconst.i64 0
+  r = select f, z, v
+  return r
+}
+func @carry(i64, i64, i64, i64) -> i64 export {
+block0(alo: i64, ahi: i64, blo: i64, bhi: i64):
+  lo, c = uadd_overflow alo, blo
+  cx = uext.i64 c
+  t = iadd ahi, bhi
+  hi = iadd t, cx
+  r = bxor hi, lo
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint64_t part(int64_t, int64_t, uint64_t, uint64_t);
+uint64_t selbr(uint64_t, uint64_t, uint64_t);
+uint64_t satsub(uint64_t, uint64_t);
+uint32_t satadd(uint32_t, uint32_t);
+uint64_t satsub3(uint64_t);
+uint64_t carry(uint64_t, uint64_t, uint64_t, uint64_t);
+int main(void) {
+  printf("part %llx %llx %llx\n", (unsigned long long)part(1, 2, 10, 5), (unsigned long long)part(3, 2, 10, 5),
+         (unsigned long long)part(-1, 0, 10, 5));
+  printf("selbr %llx %llx %llx\n", (unsigned long long)selbr(1, 2, 10), (unsigned long long)selbr(3, 2, 10),
+         (unsigned long long)selbr(~0ull, 2, 10));
+  printf("satsub %llx %llx %llx %llx\n", (unsigned long long)satsub(5, 3), (unsigned long long)satsub(3, 5),
+         (unsigned long long)satsub(0, 0), (unsigned long long)satsub(~0ull, 1));
+  printf("satadd %x %x %x %x\n", satadd(1, 2), satadd(0xffffffffu, 1), satadd(0x80000000u, 0x7fffffffu),
+         satadd(0x80000000u, 0x80000000u));
+  printf("satsub3 %llx %llx %llx %llx\n", (unsigned long long)satsub3(10), (unsigned long long)satsub3(3),
+         (unsigned long long)satsub3(2), (unsigned long long)satsub3(0));
+  printf("carry %llx %llx %llx\n", (unsigned long long)carry(1, 2, 3, 4), (unsigned long long)carry(~0ull, 2, 1, 4),
+         (unsigned long long)carry(~0ull, ~0ull, ~0ull, 0));
+  return 0;
+}
+"#;
+    let want = "part c 7 c\nselbr a 9 9\nsatsub 2 0 0 fffffffffffffffe\nsatadd 3 ffffffff ffffffff ffffffff\n\
+                satsub3 7 0 0 0\ncarry 2 7 fffffffffffffffe\n";
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("flagsel", ir, c, opt), want, "{opt:?}");
+    }
+    let dis = common::disasm_ir(ir);
+    if !dis.is_empty() && common::aarch64() {
+        assert!(!dis.contains("cset\t"), "no 0/1 value is made:\n{dis}");
+        assert!(!dis.contains("tst\t"), "no 0/1 value is tested:\n{dis}");
+        let n = |a: &str, b: &str| dis.matches(a).count() + dis.matches(b).count();
+        assert_eq!(n("cinc\t", "csinc\t"), 2, "part and carry:\n{dis}");
+        // One compare each in `part` and `selbr`: the repeated one is dropped.
+        assert_eq!(dis.matches("cmp\t").count(), 2, "{dis}");
+        assert_eq!(dis.matches("subs\t").count(), 2, "satsub, satsub3:\n{dis}");
+        assert_eq!(dis.matches("adds\t").count(), 2, "satadd, carry:\n{dis}");
+    }
+}

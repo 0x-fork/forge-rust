@@ -51,6 +51,10 @@ pub struct LowerCtx {
     /// Block params whose whole 64-bit register is zero-extended.
     zext64_param: Vec<bool>,
     zext_edges: Vec<(Value, Value)>,
+    /// Nonzero for a scalar compare all of whose uses are in its own block
+    /// and set the flags from the compare itself (see
+    /// `find_flag_only_compares`); zero for every other value.
+    flag_uses: Vec<u32>,
     // per inst
     fused: Vec<bool>,
     inst_block: Vec<u32>,
@@ -353,6 +357,7 @@ impl<'a> Lower<'a> {
         self.plan_constant_hoisting();
 
         self.find_zext_params();
+        self.find_flag_only_compares();
 
         // A zero-extension of a value whose register already holds it
         // zero-extended is that register (no copy for the allocator to
@@ -966,6 +971,93 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Finds the scalar compares whose every use is in their own block and
+    /// sets the flags from the compare: a `select` on it, the block's
+    /// `brif` on it, and `x + uext(c)` (a `cinc`, see `lower_addsub`). Each
+    /// such use then compares again (the emitter drops a repeated compare)
+    /// and the 0/1 value is never made: `n += c as usize` next to `if c {
+    /// a } else { b }` (a stable sort's partition step) is `cmp; csel;
+    /// cinc`, not `cmp; cset; csel; add`. Only a prediction, used to choose
+    /// between correct forms: a use counted here that is lowered some other
+    /// way (an add folded into an address) just leaves the `cset` in.
+    fn find_flag_only_compares(&mut self) {
+        let f = self.f;
+        let mut count = std::mem::take(&mut self.c.flag_uses);
+        count.clear();
+        count.resize(f.values.len(), 0);
+        let mut any = false;
+        for k in 0..self.c.order.len() {
+            let b = self.c.order[k];
+            // `v` if it is a compare in `b` that a use can make again
+            // (as `cond_flags` does).
+            let here = |v: Value| -> Option<Value> {
+                let v = f.resolve(v);
+                let d = f.value_inst(v)?;
+                if self.c.inst_block[d.index()] != b.0 {
+                    return None;
+                }
+                match *f.inst(d) {
+                    InstData::Icmp { args, .. } if f.value_type(args[0]).bits() <= 64 => Some(v),
+                    InstData::Fcmp { .. } => Some(v),
+                    _ => None,
+                }
+            };
+            for &i in f.block_insts(b) {
+                let v = match *f.inst(i) {
+                    InstData::Select { cond, .. } | InstData::Brif { cond, .. } => here(cond),
+                    // As `lower_addsub` tries them: no constant operand,
+                    // the second operand first.
+                    InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } if self.iconst(p).is_none() && self.iconst(q).is_none() => {
+                        [q, p].into_iter().find_map(|y| {
+                            let y = f.resolve(y);
+                            let d = f.value_inst(y)?;
+                            if self.c.uses[y.index()] != 1 || self.c.inst_block[d.index()] != b.0 {
+                                return None;
+                            }
+                            let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(d) else { return None };
+                            here(arg)
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(v) = v {
+                    count[v.index()] += 1;
+                    any = true;
+                }
+            }
+        }
+        if any {
+            for (n, &u) in count.iter_mut().zip(self.c.uses.iter()) {
+                if *n != u {
+                    *n = 0;
+                }
+            }
+        }
+        self.c.flag_uses = count;
+    }
+
+    /// `cond` is a compare that `find_flag_only_compares` found, in
+    /// `user`'s block and not folded into another use: `user` can set the
+    /// flags by comparing again (`cond_flags`).
+    fn recomparable(&self, cond: Value, user: Inst) -> bool {
+        let v = self.f.resolve(cond);
+        self.c.flag_uses.get(v.index()).is_some_and(|&n| n != 0)
+            && self.f.value_inst(v).is_some_and(|d| {
+                self.c.inst_block[d.index()] == self.c.inst_block[user.index()] && !self.c.fused[d.index()]
+            })
+    }
+
+    /// The compare `cond` (operands `args`) is made again at the current
+    /// use instead of being read as a 0/1 value: its operands gain a use,
+    /// the value loses one.
+    fn recompare(&mut self, cond: Value, args: [Value; 2]) {
+        for a in args {
+            let a = self.f.resolve(a);
+            self.c.uses[a.index()] += 1;
+        }
+        self.consume(cond);
+    }
+
     /// The low 32 bits of `v`'s register hold `v` zero-extended (the upper
     /// 32 may not): also a narrow value the calling convention extends, the
     /// single result of a call or a parameter marked `zext` (Rust's `bool`),
@@ -1510,35 +1602,84 @@ impl<'a> Lower<'a> {
                 _ => {}
             }
         }
+        // A compare whose other uses all compare again (selects on it): so
+        // does the branch, and the 0/1 value is never made.
+        let cv = self.f.resolve(cond);
+        if self.recomparable(cv, user)
+            && let Some(d) = self.f.value_inst(cv)
+        {
+            match *self.f.inst(d) {
+                InstData::Icmp { cc, args } => {
+                    self.recompare(cv, args);
+                    return self.lower_icmp_branch(cc, args[0], args[1], d);
+                }
+                InstData::Fcmp { cc, args } => {
+                    self.recompare(cv, args);
+                    return CondBrKind::Cond(self.emit_fcmp(cc, args[0], args[1]));
+                }
+                _ => {}
+            }
+        }
         self.test_nonzero(cond)
+    }
+
+    /// The overflow operation whose flag is `cond`, when it can be computed
+    /// right at `at` (which reads the flags): same block, the flag's only
+    /// use, and its value result unused before `at` (`at` itself may read
+    /// it). `at` must be lowered at its own place: not an instruction sunk
+    /// into a later one (`fused`, as a `jump` does with its arguments),
+    /// where the value would be defined after instructions that read it.
+    fn overflow_flag_at(&self, cond: Value, at: Inst) -> Option<Inst> {
+        let f = self.f;
+        let cond = f.resolve(cond);
+        let ValueDef::Result(d, 1) = f.value_def(cond) else { return None };
+        if !matches!(f.inst(d), InstData::Overflow { .. })
+            || self.c.inst_block[d.index()] != self.c.inst_block[at.index()]
+            || self.c.uses[cond.index()] != 1
+            || self.c.fused[d.index()]
+            || self.c.fused[at.index()]
+        {
+            return None;
+        }
+        let val = f.result(d, 0);
+        let insts = f.block_insts(Block(self.c.inst_block[d.index()]));
+        let pos = insts.iter().position(|&i| i == d)?;
+        for &i in &insts[pos + 1..] {
+            if i == at {
+                return Some(d);
+            }
+            let mut used = false;
+            f.for_each_arg(i, |v| used |= f.resolve(v) == val);
+            if used {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Takes the overflow operation `d` (from `overflow_flag_at`) out of
+    /// its place: it is lowered here, and its flag is not made.
+    fn take_overflow(&mut self, d: Inst) -> (OverflowOp, [Value; 2]) {
+        let InstData::Overflow { op, args } = *self.f.inst(d) else { unreachable!() };
+        self.c.fused[d.index()] = true;
+        let flag = self.f.result(d, 1);
+        self.c.uses[flag.index()] = 0;
+        (op, args)
+    }
+
+    /// Emits the overflow operation `d` (from `overflow_flag_at`) here;
+    /// returns the condition that is true on overflow.
+    fn overflow_flags(&mut self, d: Inst) -> Cond {
+        let (op, args) = self.take_overflow(d);
+        self.emit_overflow(d, op, args[0], args[1])
     }
 
     /// `brif (overflow flag)`: compute the overflow op at the branch and
     /// branch on the flags directly (b.vs / b.hs / ...), when the op's value
     /// result is not used between the op and the branch.
     fn fuse_overflow_flag(&mut self, cond: Value, user: Inst) -> Option<CondBrKind> {
-        let f = self.f;
-        let cond = f.resolve(cond);
-        let ValueDef::Result(d, 1) = f.value_def(cond) else { return None };
-        let InstData::Overflow { op, args } = *f.inst(d) else { return None };
-        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[cond.index()] != 1 || self.c.fused[d.index()] {
-            return None;
-        }
-        let val = f.result(d, 0);
-        let insts = f.block_insts(Block(self.c.inst_block[d.index()]));
-        let pos = insts.iter().position(|&i| i == d)?;
-        let mut used_between = false;
-        for &i in &insts[pos + 1..] {
-            if i == user {
-                break;
-            }
-            f.for_each_arg(i, |v| used_between |= f.resolve(v) == val);
-            if used_between {
-                return None;
-            }
-        }
-        self.c.fused[d.index()] = true;
-        self.c.uses[cond.index()] = 0;
+        let d = self.overflow_flag_at(cond, user)?;
+        let (op, args) = self.take_overflow(d);
         // A 64-bit unsigned product overflows when its high half is not
         // zero: `cbnz` on it, no compare.
         if op == OverflowOp::Umul && self.ty(args[0]).bits() == 64 {
@@ -1877,8 +2018,15 @@ impl<'a> Lower<'a> {
     }
 
     /// Sets flags for a select/branch condition value; returns the condition
-    /// that is true when `cond` is nonzero.
+    /// that is true when `cond` is nonzero. `user` is the instruction being
+    /// lowered, or one folded into it (only a compare is then moved).
     fn cond_flags(&mut self, cond: Value, user: Inst) -> Cond {
+        // An overflow flag: the operation itself moves here and sets the
+        // flags (`x.saturating_sub(k)` is `subs; csel`, not `subs; cset;
+        // tst; csel`).
+        if let Some(d) = self.overflow_flag_at(cond, user) {
+            return self.overflow_flags(d);
+        }
         if let Some(d) = self.fusable(cond, user) {
             if let Some(c) = self.boolean_compare_flags(d) {
                 self.fuse(d);
@@ -1906,19 +2054,11 @@ impl<'a> Lower<'a> {
         {
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } if self.ty(args[0]).bits() <= 64 => {
-                    for a in args {
-                        let a = self.f.resolve(a);
-                        self.c.uses[a.index()] += 1;
-                    }
-                    self.consume(cond);
+                    self.recompare(cv, args);
                     return self.emit_icmp(cc, args[0], args[1], None);
                 }
                 InstData::Fcmp { cc, args } => {
-                    for a in args {
-                        let a = self.f.resolve(a);
-                        self.c.uses[a.index()] += 1;
-                    }
-                    self.consume(cond);
+                    self.recompare(cv, args);
                     return self.emit_fcmp(cc, args[0], args[1]);
                 }
                 _ => {}

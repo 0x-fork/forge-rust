@@ -29,6 +29,19 @@ enum Case {
     Overflow(OverflowOp, Type, usize),
     /// overflow flag fused into a branch
     OverflowBr(OverflowOp, Type),
+    /// overflow flag selecting a constant (`saturating_sub`); `true`: the
+    /// constant is the second operand
+    OverflowSel(OverflowOp, Type, u64, bool),
+    /// the flag added to the value (a carry, `cinc`); `true`: added to `b`
+    OverflowInc(OverflowOp, Type, bool),
+    /// one compare for a select and an add of its zero-extension
+    IcmpSelInc(IntCC, Type),
+    /// one compare for a select and a branch
+    IcmpSelBr(IntCC, Type),
+    /// one float compare for an integer select and an add of its extension
+    FcmpSelInc(FloatCC, Type),
+    /// one float compare for a select and a branch
+    FcmpSelBr(FloatCC, Type),
 }
 
 struct Gen {
@@ -48,11 +61,16 @@ impl Gen {
         }
     }
     fn pack(&self, src: &str, ty: Type) -> String {
+        self.pack_as(src, ty, "r")
+    }
+    /// `pack` with its own value names (`{tag}z`, `{tag}b`), for a second
+    /// return in the same function.
+    fn pack_as(&self, src: &str, ty: Type, tag: &str) -> String {
         match ty {
             Type::I64 => format!("  return {src}\n"),
-            Type::I8 | Type::I16 | Type::I32 => format!("  rz = uext.i64 {src}\n  return rz\n"),
-            Type::F64 => format!("  rb = bitcast.i64 {src}\n  return rb\n"),
-            Type::F32 => format!("  rb = bitcast.i32 {src}\n  rz = uext.i64 rb\n  return rz\n"),
+            Type::I8 | Type::I16 | Type::I32 => format!("  {tag}z = uext.i64 {src}\n  return {tag}z\n"),
+            Type::F64 => format!("  {tag}b = bitcast.i64 {src}\n  return {tag}b\n"),
+            Type::F32 => format!("  {tag}b = bitcast.i32 {src}\n  {tag}z = uext.i64 {tag}b\n  return {tag}z\n"),
             _ => unreachable!(),
         }
     }
@@ -133,6 +151,63 @@ impl Gen {
                     op.name()
                 );
             }
+            Case::OverflowSel(op, ty, k, second) => {
+                b += &self.unpack("p0", "a", *ty);
+                b += &self.unpack("p1", "b", *ty);
+                b += &format!("  v, f = {} a, b\n", op.name());
+                b += &Self::konst(*ty, "k", *k);
+                b += if *second { "  r = select f, v, k\n" } else { "  r = select f, k, v\n" };
+                b += &self.pack("r", *ty);
+            }
+            Case::OverflowInc(op, ty, to_b) => {
+                b += &self.unpack("p0", "a", *ty);
+                b += &self.unpack("p1", "b", *ty);
+                b += &format!("  v, f = {} a, b\n", op.name());
+                // (An `i8` flag is added as it is: no extension to fold.)
+                let e = if *ty == Type::I8 {
+                    "f"
+                } else {
+                    b += &format!("  e = uext.{ty} f\n");
+                    "e"
+                };
+                b += &if *to_b { format!("  r = iadd {e}, b\n") } else { format!("  r = iadd v, {e}\n") };
+                b += &self.pack("r", *ty);
+            }
+            Case::IcmpSelInc(cc, ty) => {
+                b += &self.unpack("p0", "a", *ty);
+                b += &self.unpack("p1", "b", *ty);
+                b += &format!("  c = icmp {} a, b\n  s = select c, a, b\n", cc.name());
+                let e = if *ty == Type::I8 {
+                    "c"
+                } else {
+                    b += &format!("  e = uext.{ty} c\n");
+                    "e"
+                };
+                b += &format!("  r = iadd s, {e}\n");
+                b += &self.pack("r", *ty);
+            }
+            Case::IcmpSelBr(cc, ty) => {
+                b += &self.unpack("p0", "a", *ty);
+                b += &self.unpack("p1", "b", *ty);
+                b += &format!("  c = icmp {} a, b\n  s = select c, a, b\n  brif c, block1, block2\nblock1:\n", cc.name());
+                b += &self.pack_as("s", *ty, "t");
+                b += &format!("block2:\n  n = bnot.{ty} s\n");
+                b += &self.pack_as("n", *ty, "u");
+            }
+            Case::FcmpSelInc(cc, ty) => {
+                b += &self.unpack("p0", "a", *ty);
+                b += &self.unpack("p1", "b", *ty);
+                b += &format!("  c = fcmp {} a, b\n  s = select c, p0, p1\n  e = uext.i64 c\n  r = iadd s, e\n", cc.name());
+                b += &self.pack("r", Type::I64);
+            }
+            Case::FcmpSelBr(cc, ty) => {
+                b += &self.unpack("p0", "a", *ty);
+                b += &self.unpack("p1", "b", *ty);
+                b += &format!("  c = fcmp {} a, b\n  s = select c, a, b\n  brif c, block1, block2\nblock1:\n", cc.name());
+                b += &self.pack_as("s", *ty, "t");
+                b += &format!("block2:\n  n = fneg.{ty} s\n");
+                b += &self.pack_as("n", *ty, "u");
+            }
         }
         b += "}\n";
         self.ir += &b;
@@ -152,6 +227,33 @@ fn reference(case: &Case, a: u64, b: u64) -> Option<(Type, u64)> {
             if w == 0 { (ty, v) } else { (Type::I8, f) }
         }
         Case::OverflowBr(op, ty) => (Type::I8, rf::overflow(op, ty, a, b).1),
+        Case::OverflowSel(op, ty, k, second) => {
+            let (v, f) = rf::overflow(op, ty, a, b);
+            let k = rf::mask(ty, k);
+            (ty, if (f != 0) != second { k } else { v })
+        }
+        Case::OverflowInc(op, ty, to_b) => {
+            let (v, f) = rf::overflow(op, ty, a, b);
+            (ty, rf::binary(BinaryOp::Iadd, ty, if to_b { b } else { v }, f)?)
+        }
+        Case::IcmpSelInc(cc, ty) => {
+            let c = rf::icmp(cc, ty, a, b);
+            (ty, rf::binary(BinaryOp::Iadd, ty, if c != 0 { a } else { b }, c)?)
+        }
+        Case::IcmpSelBr(cc, ty) => {
+            let c = rf::icmp(cc, ty, a, b) != 0;
+            let s = rf::mask(ty, if c { a } else { b });
+            (ty, if c { s } else { rf::unary(UnaryOp::Bnot, ty, ty, s) })
+        }
+        Case::FcmpSelInc(cc, ty) => {
+            let c = rf::fcmp(cc, ty, a, b);
+            (Type::I64, (if c != 0 { a } else { b }).wrapping_add(c))
+        }
+        Case::FcmpSelBr(cc, ty) => {
+            let c = rf::fcmp(cc, ty, a, b) != 0;
+            let s = if c { a } else { b };
+            (ty, if c { s } else { rf::unary(UnaryOp::Fneg, ty, ty, s) })
+        }
     })
 }
 
@@ -195,8 +297,9 @@ fn inputs(case: &Case, rng: &mut Rng) -> Vec<(u64, u64)> {
     let (aty, bty) = match *case {
         Case::Unary(_, from, _) => (from, from),
         Case::Binary(_, t, _) | Case::Icmp(_, t, _) | Case::IcmpBr(_, t, _) | Case::IcmpSel(_, t) => (t, t),
-        Case::Fcmp(_, t) | Case::FcmpBr(_, t) => (t, t),
-        Case::Overflow(_, t, _) | Case::OverflowBr(_, t) => (t, t),
+        Case::Fcmp(_, t) | Case::FcmpBr(_, t) | Case::FcmpSelInc(_, t) | Case::FcmpSelBr(_, t) => (t, t),
+        Case::Overflow(_, t, _) | Case::OverflowBr(_, t) | Case::OverflowSel(_, t, _, _) | Case::OverflowInc(_, t, _) => (t, t),
+        Case::IcmpSelInc(_, t) | Case::IcmpSelBr(_, t) => (t, t),
     };
     let pool = |t: Type| if t.is_float() { float_values(t) } else { int_values() };
     let (pa, pb) = (pool(aty), pool(bty));
@@ -252,6 +355,8 @@ fn cases() -> Vec<Case> {
             v.push(Case::Icmp(cc, t, None));
             v.push(Case::IcmpBr(cc, t, None));
             v.push(Case::IcmpSel(cc, t));
+            v.push(Case::IcmpSelInc(cc, t));
+            v.push(Case::IcmpSelBr(cc, t));
             for c in [0u64, 1, 100, 4095, 4096, u64::MAX, 0x8000_0000, (-5i64) as u64] {
                 v.push(Case::Icmp(cc, t, Some(c)));
                 v.push(Case::IcmpBr(cc, t, Some(c)));
@@ -261,6 +366,12 @@ fn cases() -> Vec<Case> {
             v.push(Case::Overflow(op, t, 0));
             v.push(Case::Overflow(op, t, 1));
             v.push(Case::OverflowBr(op, t));
+            for k in [0, u64::MAX] {
+                v.push(Case::OverflowSel(op, t, k, false));
+                v.push(Case::OverflowSel(op, t, k, true));
+            }
+            v.push(Case::OverflowInc(op, t, false));
+            v.push(Case::OverflowInc(op, t, true));
         }
     }
     for &t in FLOATS {
@@ -273,6 +384,8 @@ fn cases() -> Vec<Case> {
         for &cc in FloatCC::ALL {
             v.push(Case::Fcmp(cc, t));
             v.push(Case::FcmpBr(cc, t));
+            v.push(Case::FcmpSelInc(cc, t));
+            v.push(Case::FcmpSelBr(cc, t));
         }
         v.push(Case::Unary(Bitcast, t, t.as_int()));
     }
@@ -342,5 +455,11 @@ fn describe(c: &Case) -> String {
         Case::FcmpBr(cc, t) => format!("fcmp-br {} {t}", cc.name()),
         Case::Overflow(op, t, w) => format!("{} {t} result {w}", op.name()),
         Case::OverflowBr(op, t) => format!("{} {t} br", op.name()),
+        Case::OverflowSel(op, t, k, second) => format!("{} {t} select k={k:#x} second={second}", op.name()),
+        Case::OverflowInc(op, t, to_b) => format!("{} {t} + flag to_b={to_b}", op.name()),
+        Case::IcmpSelInc(cc, t) => format!("icmp {} {t} select + inc", cc.name()),
+        Case::IcmpSelBr(cc, t) => format!("icmp {} {t} select + br", cc.name()),
+        Case::FcmpSelInc(cc, t) => format!("fcmp {} {t} select + inc", cc.name()),
+        Case::FcmpSelBr(cc, t) => format!("fcmp {} {t} select + br", cc.name()),
     }
 }

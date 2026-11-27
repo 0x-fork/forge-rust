@@ -1057,3 +1057,68 @@ fn boolean_comparisons_use_conditional_compare() {
         assert_eq!(ccmp, 1, "{op}: {code:02x?}");
     }
 }
+
+
+#[test]
+fn flags_feed_selects_and_increments_without_a_cset() {
+    use forge_aarch64::abi::Platform;
+    use forge_aarch64::lower::{Lower, LowerCtx};
+    use forge_aarch64::regs::zr;
+    use forge_ir::parse::parse_module;
+
+    let lower = |params: &str, body: &str| -> Vec<MInst> {
+        let types = params.split(", ").map(|p| p.split(": ").nth(1).unwrap()).collect::<Vec<_>>().join(", ");
+        let src = format!("func @f({types}) -> i64 export {{\nblock0({params}):\n{body}}}\n");
+        let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let mut c = LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        std::mem::take(&mut c.insts)
+    };
+    // `cset` is `csinc rd, zr, zr`; `cinc` is `csinc rd, rn, rn`; `tst` is `ands zr`.
+    let count = |v: &[MInst], p: &dyn Fn(&MInst) -> bool| v.iter().filter(|&i| p(i)).count();
+    let cset = |i: &MInst| matches!(*i, MInst::CSel { op: CselOp::Csinc, rn, rm, .. } if rn == zr() && rm == zr());
+    let cinc = |i: &MInst| matches!(*i, MInst::CSel { op: CselOp::Csinc, rn, rm, .. } if rn == rm && rn != zr());
+    let csel = |i: &MInst| matches!(*i, MInst::CSel { op: CselOp::Csel, .. });
+    let tst = |i: &MInst| matches!(*i, MInst::AluRRImmLogic { op: AluOp::Ands, rd, .. } if rd == zr());
+    let cmp = |i: &MInst| matches!(*i, MInst::AluRRR { op: AluOp::Subs, rd, .. } if rd == zr());
+    let arith = |op: AluOp| move |i: &MInst| matches!(*i, MInst::AluRRR { op: o, rd, .. } | MInst::AluRRImm12 { op: o, rd, .. } if o == op && rd != zr());
+
+    // A compare shared by a select and `n += c as usize` (a stable sort's
+    // partition step): compared at each (the emitter drops the repeat),
+    // `csel` and `cinc`, no 0/1 value.
+    let part = "  c = icmp slt a, b\n  s = select c, x, b\n  e = uext.i64 c\n  m = iadd n, e\n  r = bxor s, m\n  return r\n";
+    let v = lower("a: i64, b: i64, x: i64, n: i64", part);
+    assert_eq!((count(&v, &cset), count(&v, &cinc), count(&v, &csel), count(&v, &cmp)), (0, 1, 1, 2), "{v:?}");
+
+    // Shared by a select and the block's branch: the branch compares too.
+    let selbr = "  c = icmp ult a, b\n  s = select c, x, b\n  brif c, block1, block2\nblock1:\n  return s\nblock2:\n  k = iconst.i64 7\n  t = iadd s, k\n  return t\n";
+    let v = lower("a: i64, b: i64, x: i64", selbr);
+    assert_eq!((count(&v, &cset), count(&v, &cmp)), (0, 2), "{v:?}");
+    assert!(v.iter().any(|i| matches!(i, MInst::CondBr { kind: CondBrKind::Cond(_), .. })), "{v:?}");
+
+    // The compare also has a use that needs its value: the 0/1 value
+    // stays, and the increment adds it (no compare made again for it).
+    let kept = "  c = icmp slt a, b\n  s = select c, x, b\n  e = uext.i64 c\n  m = iadd n, e\n  r = bxor s, m\n  w = uext.i64 c\n  y = bxor r, w\n  return y\n";
+    let v = lower("a: i64, b: i64, x: i64, n: i64", kept);
+    assert_eq!((count(&v, &cset), count(&v, &cinc)), (1, 0), "{v:?}");
+
+    // `saturating_sub`: `subs; csel`.
+    let satsub = "  v, f = usub_overflow a, b\n  z = iconst.i64 0\n  r = select f, z, v\n  return r\n";
+    let v = lower("a: i64, b: i64", satsub);
+    assert_eq!((count(&v, &cset), count(&v, &tst), count(&v, &arith(AluOp::Subs)), count(&v, &csel)), (0, 0, 1, 1), "{v:?}");
+
+    // The carry into the high half of a 128-bit sum: `adds; cinc`.
+    let carry = "  lo, c = uadd_overflow alo, blo\n  cx = uext.i64 c\n  t = iadd ahi, bhi\n  hi = iadd t, cx\n  r = bxor hi, lo\n  return r\n";
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", carry);
+    assert_eq!((count(&v, &cset), count(&v, &cinc), count(&v, &arith(AluOp::Adds))), (0, 1, 1), "{v:?}");
+
+    // A select sunk into the jump that passes it on: the subtraction must
+    // stay before `w`, which reads its value, so its flag is made and tested.
+    let sunk = "  v, f = usub_overflow a, b\n  z = iconst.i64 0\n  s = select f, z, v\n  w = iadd v, v\n  y = imul w, w\n  jump block1(s, w, y)\nblock1(p: i64, q: i64, u: i64):\n  r1 = bxor p, q\n  r = bxor r1, u\n  return r\n";
+    let v = lower("a: i64, b: i64", sunk);
+    assert_eq!(count(&v, &cset), 1, "{v:?}");
+    let sub = v.iter().position(|i| arith(AluOp::Subs)(i)).expect("subs");
+    let add = v.iter().position(|i| matches!(*i, MInst::AluRRR { op: AluOp::Add, .. })).expect("add");
+    assert!(sub < add, "{v:?}");
+}
