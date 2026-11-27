@@ -1136,6 +1136,17 @@ block3:
 #[test]
 fn loops_with_hot_calls_or_cold_headers_keep_their_loop() {
     let m = unroll_o3(UNROLL_CALLS);
+    let t = text(&m, "coldloop");
+    assert_has(&t, "brif");
+    assert_eq!(count(&t, "store"), 1, "{t}");
+    let t = text(&m, "once");
+    assert_not(&t, "brif");
+    assert_eq!(count(&t, "call @use"), 1, "{t}");
+    // With an explicit call budget, large hot-call loops stay loops while
+    // tiny, cold-call and single-trip loops still unroll.
+    let mut lim = crate::unroll::limits(OptLevel::O3);
+    lim.call_budget = 64;
+    let m = unroll_once(UNROLL_CALLS, &lim);
     let t = text(&m, "hot");
     assert_has(&t, "brif");
     assert_eq!(count(&t, "call @use"), 1, "{t}");
@@ -1145,12 +1156,6 @@ fn loops_with_hot_calls_or_cold_headers_keep_their_loop() {
     let t = text(&m, "rare");
     assert_eq!(count(&t, "call @slow"), 4, "{t}");
     assert_eq!(count(&t, "load"), 4, "{t}");
-    let t = text(&m, "once");
-    assert_not(&t, "brif");
-    assert_eq!(count(&t, "call @use"), 1, "{t}");
-    let t = text(&m, "coldloop");
-    assert_has(&t, "brif");
-    assert_eq!(count(&t, "store"), 1, "{t}");
     // The old limits copied all of them.
     let m = unroll_once(UNROLL_CALLS, &UNROLL_LEGACY);
     assert_eq!(count(&text(&m, "hot"), "call @use"), 4);
@@ -3188,7 +3193,9 @@ fn memcmp_of_a_table_entry_length_is_not_a_hot_call() {
             "  v13 = nonnull.i64 v11\n  v30 = imul v1, v12\n  v31 = iadd v30, v12\n  v32 = imul v31, v31\n  v33 = iadd v32, v1\n  v34 = imul v33, v33\n  v35 = iadd v34, v12\n  v36 = imul v35, v35\n",
         );
     let loops = |m: &Module| crate::util::may_have_loops(m.body(m.decls.func_by_name("f").unwrap()).unwrap());
-    let m = unroll_o3(&padded);
+    let mut lim = crate::unroll::limits(OptLevel::O3);
+    lim.call_budget = 64;
+    let m = unroll_once(&padded, &lim);
     assert!(!loops(&m), "{}", text(&m, "f"));
     let runs = [
         ("f", vec![Val::u64(0), Val::u64(4)]),
@@ -3198,7 +3205,7 @@ fn memcmp_of_a_table_entry_length_is_not_a_hot_call() {
     ];
     check_runs(&padded, &m, &runs);
     let other = padded.replace("call @memcmp(", "call @othercmp(");
-    let m = unroll_o3(&other);
+    let m = unroll_once(&other, &lim);
     assert!(loops(&m), "{}", text(&m, "f"));
 }
 

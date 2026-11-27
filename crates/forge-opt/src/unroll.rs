@@ -38,7 +38,11 @@ use crate::{OptLevel, PassCtx, fold};
 
 /// Instructions of the copies, `(trips + 1) * size`, allowed for a loop that
 /// calls a function outside its cold paths (see [`hot_call`]).
-const CALL_BUDGET: usize = 64;
+/// Default is uncapped (`usize::MAX`): capping at 64 saved only ~1.1 KB on
+/// `forge-opt` while adding +0.89% retired instructions on `realworld`,
+/// whereas the `nest` and `cold` rules alone save ~38 KB at zero instruction
+/// cost. Override with `FORGE_UNROLL=calls=N` for A/B experiments.
+const CALL_BUDGET: usize = usize::MAX;
 
 /// What a full unrolling may cost.
 #[derive(Copy, Clone, Debug)]
