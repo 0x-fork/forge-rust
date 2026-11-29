@@ -1624,17 +1624,20 @@ block5:
 
 #[test]
 fn nonconstant_switch_case_keeps_its_input() {
-    for triple in AARCH64_TARGETS {
-        let cf = compile_one(triple, SIDE_EXIT_SWITCH, "mixed");
-        let words = code_words(&cf.code);
-        let adr = words.iter().position(|w| w & 0x9f00_001f == 0x1000_0010).unwrap();
-        let table = cf.code.windows(6).position(|v| v == [8, 16, 32, 64, 0, 32]).unwrap();
-        let side = words.iter().position(|w| *w == enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 100, false)).unwrap();
-        let data_delta = table as i64 - 4 * adr as i64;
-        let side_delta = 4 * (side as i64 - adr as i64 - 2);
-        let asm = format!("adr x16, .+{data_delta}\nldrb w17, [x16, x0]\ncbz x17, .{side_delta:+}\nmov x0, x17");
-        if let Some(expected) = assemble_for(triple, &asm) {
-            assert_eq!(&words[adr..adr + 4], expected, "{triple}");
+    for (first, marker, branch) in [(8, 0, "cbz x17"), (0, 1, "tbnz w17, #0")] {
+        let src = SIDE_EXIT_SWITCH.replace("iconst.i64 8", &format!("iconst.i64 {first}"));
+        for triple in AARCH64_TARGETS {
+            let cf = compile_one(triple, &src, "mixed");
+            let words = code_words(&cf.code);
+            let adr = words.iter().position(|w| w & 0x9f00_001f == 0x1000_0010).unwrap();
+            let table = cf.code.windows(6).position(|v| v == [first, 16, 32, 64, marker, 32]).unwrap();
+            let side = words.iter().position(|w| *w == enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 100, false)).unwrap();
+            let data_delta = table as i64 - 4 * adr as i64;
+            let side_delta = 4 * (side as i64 - adr as i64 - 2);
+            let asm = format!("adr x16, .+{data_delta}\nldrb w17, [x16, x0]\n{branch}, .{side_delta:+}\nmov x0, x17");
+            if let Some(expected) = assemble_for(triple, &asm) {
+                assert_eq!(&words[adr..adr + 4], expected, "{triple}");
+            }
         }
     }
 }
@@ -1943,6 +1946,7 @@ fn optimized_switches_execute_on_arm64() {
     }
     emit("member", MEMBERSHIP_SWITCH);
     emit("mixed", SIDE_EXIT_SWITCH);
+    emit("mixed_zero", &SIDE_EXIT_SWITCH.replace("@mixed(", "@mixed_zero(").replace("iconst.i64 8", "iconst.i64 0"));
     emit("range", RANGE_SWITCH);
     emit("two_targets", TWO_TARGET_SWITCH);
     emit("switch_args", SWITCH_ARGUMENTS);
@@ -1954,6 +1958,7 @@ fn optimized_switches_execute_on_arm64() {
 {decls}
 uint64_t member(uint64_t, uint64_t, uint64_t);
 uint64_t mixed(uint64_t);
+uint64_t mixed_zero(uint64_t);
 uint64_t range(uint64_t, uint64_t, uint64_t);
 uint64_t two_targets(uint64_t, uint64_t, uint64_t, uint64_t);
 uint64_t switch_args(uint8_t, uint64_t, uint64_t);
@@ -1963,8 +1968,11 @@ uint64_t holed(uint32_t);
 int main(void) {{
   {checks}
   const uint64_t mixed_values[] = {{8, 16, 32, 64, 104, 32, 106}};
-  for (unsigned i = 0; i < 7; ++i) assert(mixed(i) == mixed_values[i]);
-  assert(mixed(UINT64_MAX) == 99);
+  for (unsigned i = 0; i < 7; ++i) {{
+    assert(mixed(i) == mixed_values[i]);
+    assert(mixed_zero(i) == (i ? mixed_values[i] : 0));
+  }}
+  assert(mixed(UINT64_MAX) == 99 && mixed_zero(UINT64_MAX) == 99);
   for (uint64_t i = 998; i < 1135; ++i) {{
     uint64_t expected = (i == 1001 || i == 1005 || i == 1064) ? 8 : 19;
     assert(member(i, 8, 19) == expected);

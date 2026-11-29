@@ -93,13 +93,24 @@ enum Exit {
 }
 
 struct Arm {
-    at: u32,
     end: u32,
     value: u64,
     dest: u32,
     exit: Exit,
     branch: Option<usize>,
     literal: Option<usize>,
+}
+
+struct Case {
+    at: u32,
+    entries: usize,
+    arm: Option<Arm>,
+}
+
+impl Case {
+    fn result(&self) -> Option<(u32, Exit)> {
+        self.arm.as_ref().map(|a| (a.dest, a.exit))
+    }
 }
 
 /// A constant as materialized by the emitter: MOVZ/MOVN, ORR immediate,
@@ -159,7 +170,7 @@ fn read_arm(ec: &EmitCtx, sites: &Sites, at: u32, frameless: bool) -> Option<Arm
     } else {
         Exit::Join(end)
     };
-    Some(Arm { at, end, value, dest, exit, branch, literal })
+    Some(Arm { end, value, dest, exit, branch, literal })
 }
 
 struct Lookup {
@@ -169,8 +180,10 @@ struct Lookup {
     end: u32,
     exit: Exit,
     /// One distinct target may skip the value-producing arms entirely.
-    /// Its table entries are zero and its original register state is live.
-    side_exit: Option<u32>,
+    /// Its entries contain a marker distinguishable from every result.
+    side_exit: Option<(u32, u64)>,
+    /// Owned runs of cases outside the original dispatch and its suffix.
+    detached: SmallVec<[(u32, u32); 4]>,
     values: Vec<u64>,
     branches: SmallVec<[usize; 16]>,
     literals: SmallVec<[usize; 4]>,
@@ -187,31 +200,55 @@ fn lookup(ec: &EmitCtx, sites: &Sites, base: u32, width: u32, table: &[Fixup], f
     let targets: Vec<_> = table.iter().map(|&fx| fx.target(ec).unwrap()).collect();
     let mut sorted = targets.clone();
     sorted.sort_unstable();
-    let mut arms = Vec::new();
-    let mut end = first;
-    let mut branches = SmallVec::new();
-    let mut literals = SmallVec::new();
-    let mut side_exit = None;
+    let mut cases = Vec::new();
     let mut i = 0;
     while i < sorted.len() {
         let at = sorted[i];
         let n = sorted[i..].partition_point(|&p| p == at);
+        if at == NONE { return None; }
+        cases.push(Case { at, entries: n, arm: read_arm(ec, sites, at, frameless) });
         i += n;
-        let Some(arm) = read_arm(ec, sites, at, frameless) else {
-            if at == NONE || side_exit.replace(at).is_some() { return None; }
+    }
+    // Only one target may be exceptional. If the first two decoded
+    // cases disagree, a third must identify the common register and exit.
+    let mut keys = cases.iter().filter_map(Case::result);
+    let a = keys.next()?;
+    let common = match keys.next() {
+        Some(b) if b != a => keys.next().filter(|&c| c == a || c == b)?,
+        _ => a,
+    };
+    let (dest, exit) = common;
+    let mut end = first;
+    let mut detached: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+    let mut branches = SmallVec::new();
+    let mut literals = SmallVec::new();
+    let mut side = None;
+    for case in &cases {
+        let at = case.at;
+        let Some(arm) = case.arm.as_ref().filter(|a| (a.dest, a.exit) == common) else {
+            if side.replace(at).is_some() { return None; }
             continue;
         };
-        if arms.first().is_some_and(|a: &Arm| a.dest != arm.dest || a.exit != arm.exit) {
-            return None;
-        }
-        // A default or shared arm may live elsewhere. Read its value but
-        // leave its code for any other predecessor, including the guard.
-        if at == end && between(&sites.entries, at, at + 1).len() == n {
+        // Other predecessors still need the original case. A detached
+        // run can also have a fallthrough predecessor absent from fixups.
+        if between(&sites.entries, at, at + 1).len() != case.entries { continue; }
+        if at == end {
             end = arm.end;
-            branches.extend(arm.branch);
-            literals.extend(arm.literal);
+        } else {
+            let next = detached.last().is_some_and(|&(_, e)| e == at);
+            if !next && !starts_run(&ec.code, at) { continue; }
+            if at < first && arm.end > adr { return None; }
+            if !between(&sites.entries, at + 1, arm.end).is_empty() { continue; }
+            let metadata = between(&sites.metadata, at, arm.end);
+            if metadata != arm.literal.map(|_| at).as_slice() { continue; }
+            if next {
+                detached.last_mut().unwrap().1 = arm.end;
+            } else {
+                detached.push((at, arm.end));
+            }
         }
-        arms.push(arm);
+        branches.extend(arm.branch);
+        literals.extend(arm.literal);
     }
     let mut entries = between(&sorted, adr + 1, end).to_vec();
     entries.extend(branches.iter().filter_map(|&k: &usize| {
@@ -222,23 +259,30 @@ fn lookup(ec: &EmitCtx, sites: &Sites, base: u32, width: u32, table: &[Fixup], f
     if between(&sites.entries, adr + 1, end) != entries {
         return None;
     }
-    let mut owned_literals: SmallVec<[u32; 4]> = literals.iter().map(|&k: &usize| ec.pool_fix[k].0).collect();
+    let mut owned_literals: SmallVec<[u32; 4]> = literals.iter().map(|&k: &usize| ec.pool_fix[k].0)
+        .filter(|&at| (adr..end).contains(&at)).collect();
     owned_literals.sort_unstable();
     if between(&sites.metadata, adr, end) != owned_literals.as_slice() {
         return None;
     }
-    let &Arm { dest, exit, .. } = arms.first()?;
-    if matches!(exit, Exit::Join(t) if t == NONE || (adr..end).contains(&t)) { return None; }
-    if let Some(t) = side_exit
-        && ((adr..end).contains(&t) || arms.iter().any(|a| a.value == 0))
-    {
-        return None;
-    }
+    let removed = |t| (adr..end).contains(&t) || detached.iter().any(|&(a, b)| (a..b).contains(&t));
+    if matches!(exit, Exit::Join(t) if t == NONE || removed(t)) || side.is_some_and(removed) { return None; }
+    let side_exit = if let Some(t) = side {
+        let normal = cases.iter().filter(|c| c.at != t).filter_map(|c| c.arm.as_ref().map(|a| a.value));
+        // Prefer zero, otherwise test a bit clear in every normal result.
+        let marker = if normal.clone().any(|v| v == 0) {
+            let used = normal.fold(0, |mask, v| mask | v);
+            1u64.checked_shl(used.trailing_ones())?
+        } else { 0 };
+        Some((t, marker))
+    } else { None };
     let values = targets.iter().map(|&t| {
-        if Some(t) == side_exit { 0 } else { arms[arms.binary_search_by_key(&t, |a| a.at).unwrap()].value }
+        if let Some((at, marker)) = side_exit && t == at { return marker; }
+        cases[cases.binary_search_by_key(&t, |c| c.at).unwrap()].arm.as_ref().unwrap().value
     }).collect();
-    let instructions = ((end - adr) - (first - base)) as usize / 4;
-    Some(Lookup { dest, index, extend, end, exit, side_exit, values, branches, literals, instructions })
+    let detached_bytes: u32 = detached.iter().map(|&(s, e)| e - s).sum();
+    let instructions = ((end - adr) - (first - base) + detached_bytes) as usize / 4;
+    Some(Lookup { dest, index, extend, end, exit, side_exit, detached, values, branches, literals, instructions })
 }
 
 fn load_op(values: &[u64]) -> LoadOp {
@@ -328,24 +372,35 @@ pub(super) fn fold(ec: &mut EmitCtx, frameless: bool, use_pool: bool) -> u32 {
         let lookup_words = if plan.side_exit.is_some() { 4 } else { 2 };
         let lookup_bytes = (plan.values.len() * elem).next_multiple_of(4) + (elem.max(4) - 4) + 4 * (lookup_words + term_words);
         let inline = bitmap(&plan).filter(|w| {
-            w.len() + term_words <= plan.instructions && 4 * (w.len() + term_words) <= lookup_bytes
+            let n = w.len() + term_words;
+            n <= plan.instructions && 4 * n <= lookup_bytes.min((plan.end - adr) as usize)
+                // Every original path dispatched in four instructions
+                // and materialized at least one constant.
+                && (plan.detached.is_empty() || n <= 5)
         });
         let mut words = if let Some(w) = inline {
             w
-        } else if use_pool && lookup_bytes <= (plan.end - adr) as usize {
+        } else if use_pool && 4 * (lookup_words + term_words) <= (plan.end - adr) as usize
+            && lookup_words + term_words <= plan.instructions
+            && lookup_bytes <= 4 * plan.instructions + (ec.fixups[first..k].len() * width as usize).next_multiple_of(4)
+        {
             let rt = if plan.side_exit.is_some() { 17 } else { plan.dest };
             let mut words = smallvec::smallvec![
                 enc_adr(16, 0),
                 enc_ldst_reg(ldst_base_load(op), rt, 16, plan.index, plan.extend, elem > 1),
             ];
-            if let Some(label) = plan.side_exit {
+            if let Some((label, marker)) = plan.side_exit {
                 // The original dispatch clobbered x16/x17, but the side exit
                 // can still read the old destination (including the index).
                 let at = adr + 8;
-                let cbz = enc_cbz(false, Size::X, rt, 0);
-                if patch_branch(cbz, i64::from(label) - i64::from(at)).is_none() { continue; }
-                jumps.push(Fixup { at, label, kind: FixKind::B19At, src: NONE });
-                words.push(cbz);
+                let (branch, kind) = if marker == 0 {
+                    (enc_cbz(false, Size::X, rt, 0), FixKind::B19At)
+                } else {
+                    (enc_tbz(true, rt, marker.trailing_zeros() as u8, 0), FixKind::B14At)
+                };
+                if patch_branch(branch, i64::from(label) - i64::from(at)).is_none() { continue; }
+                jumps.push(Fixup { at, label, kind, src: NONE });
+                words.push(branch);
                 words.push(enc_alu_rrr(AluOp::Orr, Size::X, plan.dest, 31, rt));
             }
             ec.value_pool.push(adr, &plan.values, elem);
@@ -368,11 +423,13 @@ pub(super) fn fold(ec: &mut EmitCtx, frameless: bool, use_pool: bool) -> u32 {
         removed += (plan.instructions - words.len()) as u32;
         let start = adr + 4 * words.len() as u32;
         cuts.push((start, plan.end, start, start));
+        cuts.extend(plan.detached.iter().map(|&(s, e)| (s, e, s, s)));
     }
     if cuts.is_empty() { return 0; }
     ec.fixups.extend(jumps);
     if !dead_literals.is_empty() { remove_literals(ec, dead_literals); }
     cuts.sort_unstable();
+    debug_assert!(cuts.windows(2).all(|p| p[0].1 <= p[1].0));
     let mut state = vec![0; ec.code.len() / 4];
     for &(start, end, _, _) in &cuts { state[start as usize / 4..end as usize / 4].fill(1); }
     for p in &mut ec.label_off {
@@ -475,19 +532,41 @@ mod tests {
     fn sentinel_case_can_read_the_original_index_and_flags() {
         let mut ec = four_cases();
         // The third case consumes the old x0 and NZCV. All other cases
-        // write nonzero values into x0 before rejoining.
+        // write their result into x0 before rejoining.
         let side = enc_csel(CselOp::Csel, Size::X, Cond::Eq, 2, 0, 1);
         ec.code[36..40].copy_from_slice(&side.to_le_bytes());
-        assert_eq!(fold(&mut ec, false, true), 0); // zero already denotes a value
         ec.code[20..24].copy_from_slice(&enc_movwide(2, Size::W, 0, 7, 0).to_le_bytes());
         assert_eq!(fold(&mut ec, false, false), 0);
-        assert_eq!(fold(&mut ec, false, true), 3);
+        assert_eq!(fold(&mut ec, false, true), 4);
         assert_eq!(ec.value_pool.bytes, [0, 7, 128, 255]);
         assert_eq!(word_at(&ec.code, 4), Some(enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, 0, 3, false)));
         assert_eq!(word_at(&ec.code, 8), Some(enc_cbz(false, Size::X, 17, 0)));
         assert_eq!(word_at(&ec.code, 12), Some(enc_alu_rrr(AluOp::Orr, Size::X, 0, 31, 17)));
         let branch = ec.fixups.iter().find(|f| f.at == 8 && matches!(f.kind, FixKind::B19At)).unwrap();
         assert_eq!(word_at(&ec.code, branch.target(&ec).unwrap()), Some(side));
+    }
+
+    #[test]
+    fn side_marker_uses_a_free_bit_and_checks_branch_reach() {
+        let mut ec = four_cases();
+        let side = enc_bit(BitOp::Clz, Size::X, 0, 1);
+        ec.code[36..40].copy_from_slice(&side.to_le_bytes());
+        assert_eq!(fold(&mut ec, false, true), 4);
+        assert_eq!(ec.value_pool.bytes, [0, 1, 0, 0, 128, 0, 255, 0]);
+        assert_eq!(word_at(&ec.code, 8), Some(enc_tbz(true, 17, 8, 0)));
+        let fix = ec.fixups.iter().find(|f| matches!(f.kind, FixKind::B14At)).unwrap();
+        assert_eq!(word_at(&ec.code, fix.target(&ec).unwrap()), Some(side));
+
+        let mut ec = four_cases();
+        ec.code.resize(1 << 15, 0);
+        ec.label_off[2] = (1 << 15) + 8;
+        ec.code.extend([0, 0, side].into_iter().flat_map(u32::to_le_bytes));
+        assert_eq!(fold(&mut ec, false, true), 0);
+
+        let mut ec = four_cases();
+        ec.code[36..40].copy_from_slice(&side.to_le_bytes());
+        ec.code[28..32].copy_from_slice(&enc_movwide(0, Size::X, 0, 0, 0).to_le_bytes()); // -1
+        assert_eq!(fold(&mut ec, false, true), 0);
     }
 
     #[test]
@@ -524,8 +603,53 @@ mod tests {
     fn a_shared_arm_remains_available_to_its_landing_pad() {
         let mut ec = four_cases();
         ec.call_sites.push((NONE, 1, true));
-        assert_eq!(fold(&mut ec, false, true), 3);
+        assert_eq!(fold(&mut ec, false, true), 6);
         assert_eq!(word_at(&ec.code, ec.label_off[1]), Some(enc_movwide(2, Size::X, 0, 255, 0)));
+    }
+
+    #[test]
+    fn detached_cases_keep_fallthrough_long_hops_and_unwind_positions() {
+        let side = enc_bit(BitOp::Clz, Size::X, 0, 1);
+        let value = enc_movwide(2, Size::W, 0, 8, 0);
+        for path in 0..3 {
+            let mut ec = four_cases();
+            ec.code[28..32].copy_from_slice(&side.to_le_bytes());
+            match path {
+                0 => {
+                    ec.code[32..36].copy_from_slice(&0xd503201fu32.to_le_bytes()); // nop
+                    ec.fixups[5].kind = FixKind::Gone;
+                }
+                1 => ec.code[28..32].copy_from_slice(&enc_cbz(false, Size::X, 0, 8).to_le_bytes()),
+                _ => ec.win_epilogues.push(40),
+            }
+            assert!(fold(&mut ec, false, true) > 0);
+            assert_eq!(word_at(&ec.code, ec.label_off[2]), Some(value));
+            if path < 2 {
+                assert_eq!(ec.label_off[1] + 8, ec.label_off[2]);
+            } else {
+                assert_eq!(ec.win_epilogues, [ec.label_off[2] + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_case_before_its_dispatch_can_be_removed() {
+        let mut ec = four_cases();
+        let value = enc_movwide(2, Size::W, 0, 77, 0);
+        ec.code.splice(..0, [enc_b(0), value, enc_b(0)].into_iter().flat_map(u32::to_le_bytes));
+        for label in &mut ec.label_off { *label += 12; }
+        for fx in &mut ec.fixups {
+            fx.at += 12;
+            if let FixKind::Jt8 { base, .. } = &mut fx.kind { *base += 12; }
+        }
+        ec.label_off[2] = 4;
+        ec.fixups.push(Fixup { at: 0, label: 12, kind: FixKind::B26At, src: NONE });
+        ec.fixups.push(Fixup { at: 8, label: 4, kind: FixKind::B26, src: NONE });
+        assert!(fold(&mut ec, false, true) > 0);
+        assert_eq!(ec.value_pool.bytes, [77, 0, 128, 255]);
+        let entry = ec.fixups.iter().find(|f| f.at == 0).unwrap();
+        assert_eq!(entry.target(&ec), Some(4));
+        assert_eq!(word_at(&ec.code, 4), Some(enc_adr(16, 0)));
     }
 
     #[test]
@@ -544,14 +668,23 @@ mod tests {
     }
 
     #[test]
-    fn cases_must_materialize_constants_into_the_same_register_and_rejoin() {
+    fn one_case_can_write_a_different_result_or_take_a_different_exit() {
         for word in [enc_movwide(2, Size::X, 1, 256, 0), enc_movwide(3, Size::W, 0, 1, 1)] {
             let mut ec = four_cases();
             ec.code[28..32].copy_from_slice(&word.to_le_bytes());
+            assert!(fold(&mut ec, false, true) > 0);
+            assert_eq!(word_at(&ec.code, ec.label_off[1]), Some(word));
+            let two = enc_movwide(2, Size::X, 2, 99, 0);
+            let mut ec = four_cases();
+            ec.code[28..32].copy_from_slice(&word.to_le_bytes());
+            ec.code[36..40].copy_from_slice(&two.to_le_bytes());
             assert_eq!(fold(&mut ec, false, true), 0);
         }
         let mut ec = four_cases();
         ec.fixups[5].label = 0;
-        assert_eq!(fold(&mut ec, false, true), 0);
+        assert!(fold(&mut ec, false, true) > 0);
+        assert_eq!(ec.fixups[5].at, ec.label_off[1] + 4);
+        assert_eq!(ec.fixups[5].target(&ec), Some(ec.label_off[0]));
+        assert_eq!(word_at(&ec.code, ec.label_off[0]), Some(enc_movwide(2, Size::W, 0, 0, 0)));
     }
 }
