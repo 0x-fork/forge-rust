@@ -206,18 +206,29 @@ fn emission_order(
         };
         let total: f64 = succs.iter().map(|&s| probability(s)).sum();
         let incoming = freq[b.index()] * if headers.contains(b.index()) { 16.0 } else { 1.0 };
+        let (first, second) = match term {
+            Some(InstData::Jump { dest } | InstData::Invoke { normal: dest, .. }) => (dest.block, Block::INVALID),
+            Some(InstData::Brif { then_dest, else_dest, .. }) => (then_dest.block, else_dest.block),
+            // Short switches lower to compares in ascending label order. Either
+            // outcome of the last compare can fall through. Larger switches
+            // may dispatch through a jump table instead.
+            Some(InstData::Switch { table, .. }) if f.switches[table.index()].cases.len() <= 3 => {
+                let sw = &f.switches[table.index()];
+                let last = sw.cases.iter().max_by_key(|(key, _)| *key).map_or(sw.default, |(_, dest)| *dest);
+                (last.block, sw.default.block)
+            }
+            _ => (Block::INVALID, Block::INVALID),
+        };
         for (k, &s) in succs.iter().enumerate() {
             let weight = incoming * (probability(s) / total);
             if rank[s.index()] > rank[b.index()] {
                 freq[s.index()] += weight;
             }
 
-            // A switch may lower to an indirect branch, and unwind edges
-            // leave through the unwinder. Only count real fallthroughs.
-            if matches!(term, Some(InstData::Jump { .. } | InstData::Brif { .. }))
-                || matches!(term, Some(InstData::Invoke { normal, .. }) if normal.block == s)
-            {
-                fallthroughs[b.index()][k] = (s, weight);
+            if s == first {
+                fallthroughs[b.index()][0] = (s, weight);
+            } else if s == second {
+                fallthroughs[b.index()][1] = (s, weight);
             }
 
             let Some(l) = li.block_loop[s.index()] else {
@@ -532,6 +543,39 @@ block5:
         assert_eq!(f.layout, b[..5]);
         assert_eq!(next(&f, b[1]), Some(b[3]));
         assert_eq!(next(&f, b[2]), Some(b[4]));
+    }
+
+    #[test]
+    fn short_switch_falls_through_from_its_last_comparison() {
+        // The first branch and the switch would both like to fall through
+        // to block3. The switch can use block4 on either side of its final
+        // comparison, even when the labels are listed out of order.
+        for (default, cases) in [
+            ("block4", "1: block3"),
+            ("block4", "2: block3, 0: block5"),
+            ("block3", "2: block4, 0: block5"),
+        ] {
+            let (f, b) = lay_out(&format!(
+                r#"
+func @test(i32) export {{
+block0(v0: i32):
+  brif v0, block1, block2
+block1:
+  jump block3
+block2:
+  switch v0, {default} [{cases}]
+block3:
+  return
+block4:
+  return
+block5:
+  trap 1
+}}
+"#
+            ));
+            assert_eq!(next(&f, b[1]), Some(b[3]), "{cases}: {:?}", f.emit_order);
+            assert_eq!(next(&f, b[2]), Some(b[4]), "{cases}: {:?}", f.emit_order);
+        }
     }
 
     #[test]
