@@ -121,9 +121,10 @@ fn into_call_result(f: &Function, dst: Value) -> bool {
     false
 }
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut sites = 0;
     let mut k = 0;
+    let mut cold = None;
     // Copies already expanded (they now sit in their `call` block).
     let mut done: Vec<Inst> = Vec::new();
     // Blocks appended while expanding (the continuation holds the rest of
@@ -150,6 +151,27 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
             Some((pos, i, Some(array_shift(f, dst, src, len)?)))
         });
         let Some((pos, m, shift)) = found else { continue };
+        // Layout has not yet marked panic paths and their predecessors.
+        // Compute their set once, before the first split. Every new block
+        // comes from a site outside that set, including its continuation.
+        if cold.is_none() && cx.decls.func_by_name(&f.name).is_some_and(|id| cx.decls.func(id).cold) {
+            return false;
+        }
+        let cold = cold.get_or_insert_with(|| {
+            let post = analyses_rpo(f).rpo().iter().rev().copied().collect::<Vec<_>>();
+            let mut cold = crate::layout::compute_cold(f, Some(cx.decls), &post);
+            if cx.decls.unwind {
+                for (i, cleanup) in forge_ir::unwind::cleanup_blocks(f).into_iter().enumerate() {
+                    if cleanup {
+                        cold.insert(i);
+                    }
+                }
+            }
+            cold
+        });
+        if cold.contains(b.index()) {
+            continue;
+        }
         done.push(m);
         if let Some(shift) = shift {
             expand_shift(f, b, k, pos, shift);
@@ -297,4 +319,68 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64) {
     let de = add(f, b1, dst, n);
     store(f, b1, z, de, -1);
     jump(f, b1, cont);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OptLevel;
+
+    #[test]
+    fn only_the_copy_on_the_returning_path_expands() {
+        let mut m = forge_ir::parse::parse_module(r#"
+decl @fail() import noreturn
+func @copies(ptr, ptr, i64, i8) export {
+block0(v0: ptr, v1: ptr, v2: i64, v3: i8):
+  brif v3, block1, block2
+block1:
+  memcpy v0, v1, v2
+  return
+block2:
+  memmove v0, v1, v2
+  jump block3
+block3:
+  call @fail()
+  trap 1
+}
+"#).unwrap();
+        let id = m.decls.func_by_name("copies").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let before = f.blocks.len();
+        let panic_path = f.block_insts(Block::new(2)).to_vec();
+        assert!(run(f, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None }));
+        assert_eq!(f.block_insts(Block::new(2)), panic_path);
+        assert_eq!(f.blocks.len(), before + 8);
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn cold_functions_and_unwind_only_copies_keep_the_memop() {
+        let mut m = forge_ir::parse::parse_module(r#"
+unwind
+decl @may_throw() import
+func @cold_copy(ptr, ptr, i64) local cold {
+block0(v0: ptr, v1: ptr, v2: i64):
+  memcpy v0, v1, v2
+  return
+}
+func @catch_copy(ptr, ptr, i64) export {
+block0(v0: ptr, v1: ptr, v2: i64):
+  call @may_throw()
+  invoke block1, catch block2
+block1:
+  return
+block2:
+  v3 = landingpad
+  memmove v0, v1, v2
+  return
+}
+"#).unwrap();
+        for f in m.bodies.iter_mut().flatten() {
+            let size = f.num_live_insts();
+            assert!(!run(f, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None }));
+            assert_eq!(f.num_live_insts(), size);
+        }
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
 }

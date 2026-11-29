@@ -1,8 +1,8 @@
-//! Share repeated, non-returning cold blocks after all inlining decisions.
+//! Share repeated setup and a terminal cold call after all inlining decisions.
 //!
-//! Stack addresses stay in the caller; the helper receives their pointers.
-//! Only a final direct cold call may unwind, so an invoking caller keeps
-//! exactly the same cleanup edge around the new call.
+//! The helper receives caller-owned stack addresses and forwards the final
+//! call's results. The caller keeps the original call instruction and its
+//! terminator, including both edges when the call can unwind.
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 
 #[derive(PartialEq, Eq, Hash)]
 struct Key {
+    fp16: Option<bool>,
     insts: Vec<InstData>,
     values: Vec<ValueData>,
     pool: Vec<Value>,
@@ -18,36 +19,44 @@ struct Key {
 struct Site {
     func: FuncId,
     block: Block,
+    start: usize,
     args: SmallVec<[Value; 4]>,
+    location: Option<Inst>,
 }
 
 struct Group {
+    callee: FuncId,
     body: Function,
     cost: usize,
     sites: Vec<Site>,
 }
 
-fn candidate(f: &Function, b: Block, decls: &ModuleDecls, outside: &[bool]) -> Option<(Function, SmallVec<[Value; 4]>, usize)> {
+const MIN_INSTS: usize = 6;
+const MAX_INSTS: usize = 40;
+const MAX_ARGS: usize = 4;
+
+fn cold_callee(f: &Function, b: Block, decls: &ModuleDecls) -> Option<FuncId> {
     let insts = f.block_insts(b);
-    if Some(b) == f.entry_block() || !(10..=40).contains(&insts.len()) {
+    if !f.blocks[b.index()].cold || Some(b) == f.entry_block() || insts.len() < MIN_INSTS {
         return None;
     }
-    let (&term, body) = insts.split_last()?;
-    let trap = match *f.inst(term) {
-        InstData::Trap { code } => code,
-        InstData::Invoke { normal, unwind, .. } if normal.args.is_empty() && unwind.args.is_empty() => {
-            let &[t] = f.block_insts(normal.block) else { return None };
-            let InstData::Trap { code } = *f.inst(t) else { return None };
-            code
-        }
-        _ => return None,
-    };
+    let InstData::Call { callee, .. } = *f.inst(insts[insts.len() - 2]) else { return None };
+    let d = decls.func(callee);
+    ((d.cold || d.noreturn) && d.name != "_Unwind_Resume" && !d.name.starts_with("__forge_cold_") && !d.name.starts_with("forge.cold.return.")).then_some(callee)
+}
+
+fn candidate(fid: FuncId, f: &Function, b: Block, callee: FuncId, decls: &ModuleDecls, outside: &[bool]) -> Option<Group> {
+    let insts = f.block_insts(b);
+    let (_, body) = insts.split_last()?;
     let (&call, prefix) = body.split_last()?;
-    let InstData::Call { callee, .. } = *f.inst(call) else { return None };
-    if !decls.func(callee).cold || prefix.iter().any(|&i| f.inst(i).is_call() || matches!(f.inst(i), InstData::LandingPad | InstData::VariadicStart)) {
-        return None;
-    }
-    if body.iter().any(|&i| !matches!(f.inst(i), InstData::StackAddr { .. }) && f.inst_results(i).any(|v| outside[v.index()])) {
+    // Earlier calls keep their unwind behavior and landing pads stay in
+    // their original frame. Values needed by a cleanup also stay here.
+    let first = insts.len().saturating_sub(MAX_INSTS);
+    let start = prefix[first..].iter().rposition(|&i| {
+        f.inst(i).is_call() || matches!(f.inst(i), InstData::LandingPad | InstData::VariadicStart)
+            || (!matches!(f.inst(i), InstData::StackAddr { .. }) && f.inst_results(i).any(|v| outside[v.index()]))
+    }).map_or(first, |i| first + i + 1);
+    if insts.len() - start < MIN_INSTS {
         return None;
     }
     let mut helper = Function::new("", Signature::default());
@@ -57,14 +66,14 @@ fn candidate(f: &Function, b: Block, decls: &ModuleDecls, outside: &[bool]) -> O
     let mut map: FxHashMap<Value, Value> = FxHashMap::default();
     let mut args = SmallVec::<[Value; 4]>::new();
     let mut cost = 0;
-    for &i in body {
+    for &i in &body[start..] {
         if matches!(f.inst(i), InstData::StackAddr { .. }) {
             continue;
         }
         for a in f.inst_args(i) {
             let a = f.resolve(a);
             if let std::collections::hash_map::Entry::Vacant(e) = map.entry(a) {
-                if args.len() == 4 {
+                if args.len() == MAX_ARGS {
                     return None;
                 }
                 let p = helper.append_block_param(entry, f.value_type(a));
@@ -89,17 +98,75 @@ fn candidate(f: &Function, b: Block, decls: &ModuleDecls, outside: &[bool]) -> O
             map.insert(v, nv);
         }
     }
-    let ti = helper.make_inst(InstData::Trap { code: trap }, &[]);
-    helper.append_inst(entry, ti);
-    helper.sig = Signature::new(&args.iter().map(|&a| f.value_type(a)).collect::<Vec<_>>(), &[]);
-    Some((helper, args, cost))
+    helper.sig.params = args.iter().map(|&a| AbiParam::new(f.value_type(a))).collect();
+    let sig = &decls.func(callee).sig;
+    helper.sig.returns = sig.returns.clone();
+    helper.sig.call_conv = sig.call_conv;
+    let results: SmallVec<[_; 2]> = f.inst_results(call).map(|v| map[&v]).collect();
+    let returns = helper.make_list(&results);
+    let ret = helper.make_inst(InstData::Return { args: returns }, &[]);
+    helper.append_inst(entry, ret);
+    Some(Group { callee, body: helper, cost, sites: vec![Site { func: fid, block: b, start, args, location: None }] })
+}
+
+impl Group {
+    fn profitable(&self) -> bool {
+        let call_cost = 1 + self.body.sig.params.len() + self.body.sig.returns.len();
+        self.sites.len() >= 2 && self.cost > call_cost && (self.cost - call_cost) * self.sites.len() > self.cost + 8
+    }
+
+    // Panic calls commonly take a pointer to source-location data as their
+    // last argument. Keep that address in each caller when exact copies do
+    // not pay for a helper. The other arguments and the callee still match.
+    fn bind_location(&mut self, m: &Module) -> bool {
+        let f = &mut self.body;
+        let entry = f.entry_block().unwrap();
+        let location = |f: &Function, b| {
+            let [.., call, _] = f.block_insts(b) else { return None };
+            let InstData::Call { args, .. } = *f.inst(*call) else { return None };
+            let i = f.value_inst(*f.list(args).last()?)?;
+            matches!(f.inst(i), InstData::SymbolAddr { sym: Symbol::Data(_), .. }).then_some(i)
+        };
+        let Some(i) = location(f, entry) else { return false };
+        if f.sig.params.len() == MAX_ARGS {
+            return false;
+        }
+        for s in &mut self.sites {
+            let caller = m.bodies[s.func.index()].as_ref().unwrap();
+            let loc = location(caller, s.block).unwrap();
+            s.location = Some(loc);
+            s.args.push(caller.first_result(loc));
+        }
+        let v = f.first_result(i);
+        let ty = f.value_type(v);
+        f.sig.params.push(AbiParam::new(ty));
+        let arg = f.append_block_param(entry, ty);
+        f.replace_uses(v, arg);
+        f.blocks[entry.index()].insts.retain(|&j| j != i);
+        crate::compact::compact(f);
+        self.cost -= 2; // symbol_addr stays in the caller
+        true
+    }
+}
+
+fn group_by_body(groups: &mut Vec<Group>, seen: &mut FxHashMap<Key, usize>, group: Group) {
+    let f = &group.body;
+    let key = Key { fp16: f.aarch64_fp16, insts: f.insts.clone(), values: f.values.clone(), pool: f.pool.clone() };
+    match seen.entry(key) {
+        std::collections::hash_map::Entry::Occupied(e) => groups[*e.get()].sites.extend(group.sites),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(groups.len());
+            groups.push(group);
+        }
+    }
 }
 
 pub fn run(m: &mut Module) -> bool {
     let mut groups = Vec::<Group>::new();
     let mut seen = FxHashMap::<Key, usize>::default();
     for (fid, f) in m.defined_funcs() {
-        if !f.layout.iter().any(|&b| f.blocks[b.index()].cold && f.block_insts(b).len() >= 10) {
+        let blocks: SmallVec<[_; 4]> = f.layout.iter().filter_map(|&b| Some((b, cold_callee(f, b, &m.decls)?))).collect();
+        if blocks.is_empty() {
             continue;
         }
         let mut home = vec![Block::INVALID; f.values.len()];
@@ -113,60 +180,214 @@ pub fn run(m: &mut Module) -> bool {
         let mut outside = vec![false; f.values.len()];
         for &b in &f.layout {
             for &i in f.block_insts(b) {
+                let kept = f.inst(i).is_terminator();
                 f.for_each_arg(i, |v| {
                     let v = f.resolve(v);
-                    outside[v.index()] |= home[v.index()] != b;
+                    outside[v.index()] |= kept || home[v.index()] != b;
                 });
             }
         }
-        for &b in &f.layout {
-            if !f.blocks[b.index()].cold {
-                continue;
+        for (b, callee) in blocks {
+            if let Some(group) = candidate(fid, f, b, callee, &m.decls, &outside) {
+                group_by_body(&mut groups, &mut seen, group);
             }
-            let Some((body, args, cost)) = candidate(f, b, &m.decls, &outside) else { continue };
-            let key = Key { insts: body.insts.clone(), values: body.values.clone(), pool: body.pool.clone() };
-            let n = *seen.entry(key).or_insert_with(|| {
-                groups.push(Group { body, cost, sites: Vec::new() });
-                groups.len() - 1
-            });
-            groups[n].sites.push(Site { func: fid, block: b, args });
+        }
+    }
+    seen.clear();
+    let mut bound = Vec::new();
+    let mut exact = Vec::new();
+    for mut g in groups {
+        if g.profitable() {
+            exact.push(g);
+        } else if g.bind_location(m) {
+            group_by_body(&mut bound, &mut seen, g);
         }
     }
     let mut changed = false;
-    for mut g in groups {
-        let call_cost = 1 + g.body.sig.params.len();
-        if g.sites.len() < 2 || g.cost <= call_cost || (g.cost - call_cost) * g.sites.len() <= g.cost + 8 {
-            continue;
-        }
+    for mut g in exact.into_iter().chain(bound.into_iter().filter(Group::profitable)) {
+        // The AArch64 backend reserves __forge_ names for calls that it
+        // cannot tail-call. Keep ordinary call/return sites tail-callable.
+        let has_return = g.sites.iter().any(|s| {
+            let f = m.bodies[s.func.index()].as_ref().unwrap();
+            matches!(f.inst(f.terminator(s.block).unwrap()), InstData::Return { .. })
+        });
+        let prefix = if has_return { "forge.cold.return." } else { "__forge_cold_" };
         let mut n = m.decls.funcs.len();
         let name = loop {
-            let name = format!("__forge_cold_{n}");
-            if m.decls.func_by_name(&name).is_none() {
+            let name = format!("{prefix}{n}");
+            if m.decls.func_by_name(&name).is_none() && m.decls.data_by_name(&name).is_none() {
                 break name;
             }
             n += 1;
         };
+        let target = m.decls.func(g.callee);
+        let (nounwind, noreturn) = (target.nounwind, target.noreturn);
         let id = m.declare_func(&name, g.body.sig.clone(), Linkage::Local);
-        m.decls.funcs[id.index()].cold = true;
-        m.decls.funcs[id.index()].inline = InlineHint::Never;
+        let decl = &mut m.decls.funcs[id.index()];
+        decl.cold = true;
+        decl.inline = InlineHint::Never;
+        decl.nounwind = nounwind;
+        decl.noreturn = noreturn;
         g.body.name = name;
         m.define_func(id, g.body);
         for site in g.sites {
             let f = m.bodies[site.func.index()].as_mut().unwrap();
-            let term = f.terminator(site.block).unwrap();
-            let old_call = f.block_insts(site.block)[f.block_insts(site.block).len() - 2];
-            let loc = f.locs.get(old_call.index()).copied().unwrap_or(0);
+            let &[.., call, term] = f.block_insts(site.block) else { unreachable!() };
             let args = f.make_list(&site.args);
-            let call = f.make_inst(InstData::Call { callee: id, args }, &[]);
-            let mut kept: Vec<Inst> = f.block_insts(site.block).iter().copied().filter(|&i| matches!(f.inst(i), InstData::StackAddr { .. })).collect();
+            *f.inst_mut(call) = InstData::Call { callee: id, args };
+            let (prefix, suffix) = f.block_insts(site.block).split_at(site.start);
+            let mut kept = prefix.to_vec();
+            kept.extend(suffix.iter().copied().filter(|&i| Some(i) == site.location || matches!(f.inst(i), InstData::StackAddr { .. })));
             kept.extend([call, term]);
             f.blocks[site.block.index()].insts = kept;
-            if loc != 0 {
-                f.locs.resize(f.insts.len(), 0);
-                f.locs[call.index()] = loc;
-            }
         }
         changed = true;
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Interpreter, Trap, Val};
+
+    #[test]
+    fn different_panic_locations_share_a_suffix_and_keep_each_catch() {
+        let mut src = String::from(r#"
+unwind
+decl @panic_at(i64, ptr) import cold
+func @prepare(i64) -> i64 local nounwind {
+block0(v0: i64):
+  v1 = iadd v0, v0
+  return v1
+}
+"#);
+        for n in 0..4 {
+            src += &format!(r#"
+data @loc{n} local rodata align 1 = "{n}"
+func @site{n}(i64, i8) -> i64 export {{
+block0(v0: i64, v1: i8):
+  brif v1, block1, block2
+block1:
+  return v0
+block2: cold
+  v2 = call @prepare(v0)
+  v3 = iconst.i64 7
+  v4 = iadd v2, v3
+  v5 = imul v4, v3
+  v6 = bxor v5, v3
+  v7 = iadd v6, v3
+  v8 = symbol_addr @loc{n}
+  call @panic_at(v7, v8)
+  invoke block3, catch block4
+block3:
+  trap 1
+block4:
+  v9 = landingpad
+  return v9
+}}
+"#);
+        }
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let outcomes = |m: &Module| {
+            let mut interp = Interpreter::new(m);
+            interp.register_host("panic_at", |_, args| Err(Trap::Unwind(args[0].bits as u64 + args[1].bits as u64)));
+            (0..4).flat_map(|n| [0, 1].map(|path| {
+                interp.call(format!("site{n}").as_str(), &[Val::i64(11), Val::i8(path)]).unwrap()
+            })).collect::<Vec<_>>()
+        };
+        let size = |m: &Module| m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum::<usize>();
+        let before = outcomes(&m);
+        assert_ne!(before[0], before[2]);
+        let old_size = size(&m);
+        let old_funcs = m.defined_funcs().count();
+        assert!(run(&mut m));
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!(outcomes(&m), before);
+        assert_eq!(m.defined_funcs().count(), old_funcs + 1);
+        assert_eq!(size(&m), old_size - 13);
+        assert!(!run(&mut m));
+    }
+
+    #[test]
+    fn returning_cold_calls_keep_their_results_and_normal_edge_arguments() {
+        let invoke = "invoke block3(v3, v10), catch block4\nblock3(v11: i64, v12: i64):\n  v13 = iadd v11, v12\n  return v13\nblock4:\n  v14 = landingpad\n  return v14";
+        for end in [invoke, "return v10"] {
+            let mut src = String::from("unwind\ndecl @check(i64, i8) -> i64 import cold\n");
+            for n in 0..4 {
+                src += &format!(r#"
+func @test{n}(i64, i8, i8) -> i64 export {{
+block0(v0: i64, v1: i8, v2: i8):
+  brif v1, block1, block2
+block1:
+  return v0
+block2: cold
+  v3 = iadd v0, v0
+  v4 = iconst.i64 7
+  v5 = imul v3, v4
+  v6 = iadd v5, v4
+  v7 = bxor v6, v4
+  v8 = imul v7, v4
+  v9 = isub v8, v4
+  v10 = call @check(v9, v2)
+  {end}
+}}
+"#);
+            }
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let run_paths = |m: &Module| {
+                let mut interp = Interpreter::new(m);
+                interp.register_host("check", |_, args| {
+                    if args[1].bits == 0 { Ok(vec![args[0]]) } else { Err(Trap::Unwind(91)) }
+                });
+                [(0, 0), (0, 1), (1, 0)].map(|(fast, throw)| {
+                    interp.call("test0", &[Val::i64(5), Val::i8(fast), Val::i8(throw)])
+                })
+            };
+            let before = run_paths(&m);
+            assert!(before[0].is_ok());
+            assert_eq!(before[1], if end == invoke { Ok(vec![Val::i64(91)]) } else { Err(Trap::Unwind(91)) });
+            let old_size: usize = m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum();
+            assert!(run(&mut m));
+            forge_ir::verify::verify_module(&m).unwrap();
+            assert!(m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum::<usize>() < old_size);
+            assert_eq!(run_paths(&m), before);
+            assert!(!run(&mut m));
+        }
+    }
+
+    #[test]
+    fn short_noreturn_paths_must_pay_for_a_helper_with_matching_features() {
+        let mut src = String::from("decl @stop(i64) import noreturn\n");
+        for n in 0..4 {
+            src += &format!(r#"
+func @site{n}(i64, i8) -> i64 export {{
+block0(v0: i64, v1: i8):
+  brif v1, block1, block2
+block1:
+  return v0
+block2: cold
+  v2 = iconst.i64 3
+  v3 = iadd v0, v2
+  v4 = imul v3, v2
+  v5 = bxor v4, v2
+  call @stop(v5)
+  trap 1
+}}
+"#);
+        }
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        for (n, f) in m.bodies.iter_mut().flatten().enumerate() {
+            f.aarch64_fp16 = Some(n < 2);
+        }
+        assert!(!run(&mut m));
+        for f in m.bodies.iter_mut().flatten() {
+            f.aarch64_fp16 = Some(false);
+        }
+        assert!(run(&mut m));
+        let helper = m.defined_funcs().last().unwrap().1;
+        assert_eq!(helper.aarch64_fp16, Some(false));
+        assert_eq!(helper.num_live_insts(), 6);
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
 }

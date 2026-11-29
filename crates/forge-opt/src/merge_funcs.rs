@@ -31,6 +31,7 @@ fn fingerprint(f: &Function, decls: &ModuleDecls) -> u64 {
 // argument lists, physical signatures and unwind behaviour must all agree.
 fn binding(f: &Function, g: &Function, decls: &ModuleDecls) -> Option<(FuncId, FuncId)> {
     if f.sig != g.sig
+        || f.aarch64_fp16 != g.aarch64_fp16
         || f.insts.len() != g.insts.len()
         || f.values != g.values
         || f.results != g.results
@@ -156,10 +157,12 @@ pub fn run(m: &mut Module) {
             }
             let helper = m.declare_func(&body.name, body.sig.clone(), Linkage::Local);
             m.decls.funcs[helper.index()].cold = members.iter().all(|&(id, _)| m.decls.func(id).cold);
+            let fp16 = body.aarch64_fp16;
             m.define_func(helper, body);
             for (id, target) in members {
                 let d = m.decls.func(id);
-                let thunk = wrapper(d.name.clone(), d.sig.clone(), helper, target);
+                let mut thunk = wrapper(d.name.clone(), d.sig.clone(), helper, target);
+                thunk.aarch64_fp16 = fp16;
                 m.define_func(id, thunk);
             }
         }
@@ -171,8 +174,7 @@ mod tests {
     use super::*;
     use forge_interp::{Interpreter, Val};
 
-    #[test]
-    fn specialized_entry_points_bind_the_original_callee() {
+    fn specialized_module() -> Module {
         let mut src = String::new();
         for (name, constant) in [("one", 1), ("two", 2)] {
             src += &format!(
@@ -188,13 +190,43 @@ mod tests {
         }
         src += "func @caller(i64) -> i64 export {\n  sig0 = (i64) -> i64\nblock0(v0: i64):\n  v1 = call @a(v0)\n  v2 = symbol_addr @b\n  v3 = call_indirect sig0, v2(v1)\n  return v3\n}\n";
         let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        let call = |m: &Module| Interpreter::new(m).call("caller", &[Val::i64(3)]).unwrap();
-        let before = call(&m);
         m.decls.whole_program = true;
+        m
+    }
+
+    #[test]
+    fn specialized_entry_points_bind_the_original_callee() {
+        let mut m = specialized_module();
+        for name in ["a", "b"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            m.bodies[id.index()].as_mut().unwrap().aarch64_fp16 = Some(false);
+        }
+        let call = |m: &Module| Interpreter::new(m).call("caller", &[Val::i64(3)]).unwrap();
+        let size = |m: &Module| m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum::<usize>();
+        let before = call(&m);
+        let old_size = size(&m);
         let n = m.decls.funcs.len();
         run(&mut m);
         forge_ir::verify::verify_module(&m).unwrap();
         assert_eq!(m.decls.funcs.len(), n + 1);
+        for name in ["a", "b", &m.decls.funcs[n].name] {
+            let id = m.decls.func_by_name(name).unwrap();
+            assert_eq!(m.bodies[id.index()].as_ref().unwrap().aarch64_fp16, Some(false));
+        }
         assert_eq!(call(&m), before);
+        assert!(size(&m) < old_size);
+    }
+
+    #[test]
+    fn a_shared_body_requires_the_same_target_features() {
+        let mut m = specialized_module();
+        for (name, enabled) in [("a", true), ("b", false)] {
+            let id = m.decls.func_by_name(name).unwrap();
+            m.bodies[id.index()].as_mut().unwrap().aarch64_fp16 = Some(enabled);
+        }
+        let n = m.decls.funcs.len();
+        run(&mut m);
+        assert_eq!(m.decls.funcs.len(), n);
+        forge_ir::verify::verify_module(&m).unwrap();
     }
 }
