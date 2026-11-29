@@ -455,10 +455,11 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
 /// Replaces the terminator `t` of `b` by
 /// ```text
 /// b: d = x - base ; brif (d ule top), t, miss
-/// t: brif ((set >> d) & 1), hit, miss
+/// t: word = d < 64 ? low : high ; brif ((word >> (d % 64)) & 1), hit, miss
 /// ```
+/// A set fitting in one word needs no selection.
 #[allow(clippy::too_many_arguments)]
-fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, set: u64, hit: BlockCall, miss: BlockCall) {
+fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, set: u128, hit: BlockCall, miss: BlockCall) {
     let ty = f.value_type(x);
     let mut new: Vec<Inst> = Vec::new();
     let d = if base == 0 {
@@ -488,11 +489,25 @@ fn bit_test(f: &mut Function, b: Block, t: Inst, x: Value, base: u64, top: u64, 
         f.append_inst(tb, i);
         v
     };
-    let (si, sv) = make_const(f, Type::I64, set as u128).unwrap();
-    let (hi, hv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [sv, d64] }, Type::I64);
+    let (si, low) = make_const(f, Type::I64, set as u64 as u128).unwrap();
+    f.append_inst(tb, si);
+    let word = if top < 64 {
+        low
+    } else {
+        let (si, high) = make_const(f, Type::I64, set >> 64).unwrap();
+        let (ki, limit) = make_const(f, ty, 64).unwrap();
+        let (ci, first) = make1(f, InstData::Icmp { cc: IntCC::Ult, args: [d, limit] }, Type::I8);
+        let (wi, word) = make1(f, InstData::Select { cond: first, args: [low, high] }, Type::I64);
+        for i in [si, ki, ci, wi] {
+            f.append_inst(tb, i);
+        }
+        word
+    };
+    // Integer shifts in Forge reduce the count modulo the word width.
+    let (hi, hv) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [word, d64] }, Type::I64);
     let (oi, ov) = make_const(f, Type::I64, 1).unwrap();
     let (bi, bv) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [hv, ov] }, Type::I64);
-    for i in [si, hi, oi, bi] {
+    for i in [hi, oi, bi] {
         f.append_inst(tb, i);
     }
     let hc = f.block_call(hit.block, &hitv);
@@ -688,9 +703,13 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
             // 9, 10, 13, 32): a range check and a bit test. Values above
             // the largest member leave after one compare.
             let (min, max) = (cases[0].0, cases[cases.len() - 1].0);
-            let base = if max < 64 { 0 } else { min };
-            if max - base < 64 {
-                let set = cases.iter().fold(0u64, |s, c| s | 1 << (c.0 - base));
+            // Scattered ASCII punctuation (e.g. regex metacharacters) spans
+            // both halves of ASCII. A second word replaces a comparison tree
+            // when there are many distinct runs.
+            let two_words = max - min >= 64 && max - min < 128 && clusters.len() >= 6;
+            let base = if max < 64 || (two_words && max < 128) { 0 } else { min };
+            if max <= ty.mask() && (max - base < 64 || two_words) {
+                let set = cases.iter().fold(0u128, |s, c| s | 1 << (c.0 - base));
                 bit_test(f, b, t, arg, base, max - base, set, clusters[0].2, data.default);
                 changed = true;
                 continue;
@@ -767,4 +786,57 @@ pub fn switch_to_branches(f: &mut Function, cx: &PassCtx) -> bool {
         crate::util::remove_unreachable_blocks(f);
     }
     changed || dropped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Interpreter, Val};
+
+    fn classify(ty: Type, keys: &[u64], different_arg: bool) -> (Module, bool) {
+        let cases = keys.iter().enumerate().map(|(i, key)| {
+            let arg = if different_arg && i == 0 { "other" } else { "yes" };
+            format!("{key}: block1({arg})")
+        }).collect::<Vec<_>>().join(", ");
+        let src = format!("func @class({ty}) -> i8 export {{
+block0(x: {ty}):
+  no = iconst.i8 0
+  yes = iconst.i8 1
+  other = iconst.i8 2
+  switch x, block1(no) [{cases}]
+block1(result: i8):
+  return result
+}}");
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let changed = switch_to_branches(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+        forge_ir::verify::verify_module(&m).unwrap();
+        (m, changed)
+    }
+
+    #[test]
+    fn two_word_character_sets_select_the_right_bit_and_edge_arguments() {
+        // Include bits 63 and 127. Also check a nonzero base, including
+        // values below it that wrap when the base is subtracted.
+        for (ty, base) in [(Type::I8, 0), (Type::I8, 117), (Type::I64, u64::MAX - 127)] {
+            let keys = [0, 7, 17, 38, 63, 64, 82, 95, 122, 127].map(|k| base + k);
+            let (m, changed) = classify(ty, &keys, false);
+            assert!(changed);
+            let f = m.bodies[0].as_ref().unwrap();
+            assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Select { .. })));
+            let mut vm = Interpreter::new(&m);
+            for offset in 0..=255u64 {
+                let x = base.wrapping_add(offset) & ty.mask();
+                let got = vm.call("class", &[Val::new(ty, x.into())]).unwrap();
+                assert_eq!(got[0].as_u64(), u64::from(keys.contains(&x)), "selector {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn character_set_requires_identical_hit_arguments_and_a_bounded_span() {
+        let keys = [1, 7, 17, 38, 63, 64, 82, 128];
+        assert!(!classify(Type::I32, &keys, true).1);
+        assert!(!classify(Type::I32, &[0, 7, 17, 38, 63, 64, 82, 128], false).1);
+    }
 }
