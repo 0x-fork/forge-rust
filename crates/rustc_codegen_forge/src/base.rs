@@ -282,8 +282,15 @@ impl<'tcx> HasTargetSpec for FullyMonomorphizedLayoutCx<'tcx> {
 }
 
 pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
+    try_scalar_to_ir(tcx, s).unwrap_or_else(|| match s.primitive() {
+        Primitive::Float(rustc_abi::Float::F16) => tcx.dcx().fatal("Forge scalar f16 is currently supported only on AArch64; x86_64 f16 lowering is not implemented"),
+        other => tcx.dcx().fatal(format!("{other:?} is not supported by rustc_codegen_forge")),
+    })
+}
+
+pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
     use rustc_abi::{Float, Integer};
-    match s.primitive() {
+    Some(match s.primitive() {
         Primitive::Int(i, _) => match i {
             Integer::I8 => Type::I8,
             Integer::I16 => Type::I16,
@@ -293,14 +300,13 @@ pub(crate) fn scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Type {
         },
         Primitive::Float(f) => match f {
             Float::F16 if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => Type::F16,
-            Float::F16 => tcx.dcx().fatal("Forge scalar f16 is currently supported only on AArch64; x86_64 f16 lowering is not implemented"),
             Float::F32 => Type::F32,
             Float::F64 => Type::F64,
             Float::F128 if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" => Type::V128,
-            other => tcx.dcx().fatal(format!("{other:?} is not supported by rustc_codegen_forge")),
+            _ => return None,
         },
         Primitive::Pointer(_) => Type::PTR,
-    }
+    })
 }
 
 impl<'tcx> FunctionCx<'_, '_, 'tcx> {

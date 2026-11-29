@@ -261,7 +261,7 @@ fn cvalue_for_param<'tcx>(
         PassMode::Direct(_) => fx.mark_value(CValue::by_val(vals[0], arg_abi.layout)),
         PassMode::Pair(..) => fx.mark_value(CValue::by_val_pair(vals[0], vals[1], arg_abi.layout)),
         PassMode::Cast { ref cast, pad_i32_count } => {
-            from_casted_value(fx, &vals[pad_i32_count as usize..], arg_abi.layout, cast)
+            from_casted_value(fx, &vals[pad_i32_count as usize..], arg_abi.layout, &cast_target_to_params(cast))
         }
         PassMode::Indirect { .. } => CValue::by_ref(Pointer::new(vals[0]), arg_abi.layout),
         PassMode::IndirectUnsized { .. } => CValue::by_ref_unsized(Pointer::new(vals[0]), vals[1], arg_abi.layout),
@@ -342,44 +342,133 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
 
 // ----------------------------------------------------- casts across the ABI
 
+/// A register-to-register bitcast suffices when the ABI carriers cover
+/// exactly the same bytes as the scalar(s) in the Rust value.
+fn cast_scalar_types(tcx: TyCtxt<'_>, layout: TyAndLayout<'_>, parts: &[(Size, Type)]) -> Option<(Type, Option<Type>)> {
+    let component = |s, carrier: Type| crate::base::try_scalar_to_ir(tcx, s).filter(|ty| ty.bytes() == carrier.bytes());
+    match (layout.backend_repr, parts) {
+        (BackendRepr::Scalar(s), [(Size::ZERO, t)]) => Some((component(s, *t)?, None)),
+        (BackendRepr::ScalarPair { a, b, b_offset }, [(Size::ZERO, ta), (off, tb)]) if *off == b_offset => {
+            Some((component(a, *ta)?, Some(component(b, *tb)?)))
+        }
+        _ => None,
+    }
+}
+
+/// Disjoint accesses for the last, partially occupied ABI register. The
+/// supported ABIs put the first byte in the low bits of the register.
+fn partial_reg_chunks(bytes: u64) -> impl Iterator<Item = (i64, Type)> {
+    debug_assert!(bytes < 16);
+    let mut offset = 0;
+    [Type::I64, Type::I32, Type::I16, Type::I8].into_iter().filter_map(move |ty| {
+        (bytes & u64::from(ty.bytes()) != 0).then(|| {
+            let start = offset;
+            offset += i64::from(ty.bytes());
+            (start, ty)
+        })
+    })
+}
+
+#[test]
+fn partial_registers_cover_exactly_the_available_bytes() {
+    for n in 0..16u64 {
+        let mut end = 0;
+        let mut accesses = 0;
+        for (offset, ty) in partial_reg_chunks(n) {
+            assert_eq!(offset, end);
+            end += i64::from(ty.bytes());
+            accesses += 1;
+        }
+        assert_eq!(end, n as i64);
+        assert_eq!(accesses, n.count_ones());
+    }
+}
+
 fn to_casted_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, arg: CValue<'tcx>, cast: &CastTarget) -> SmallVec<[Value; 2]> {
+    let parts = cast_target_to_params(cast);
+    if let Some((a, b)) = arg.try_scalar_pair()
+        && let Some((_, Some(_))) = cast_scalar_types(fx.tcx, arg.layout(), &parts)
+    {
+        return smallvec![fx.bitcast_to(a, parts[0].1), fx.bitcast_to(b, parts[1].1)];
+    }
+    if let Some(v) = arg.try_scalar() && let [(Size::ZERO, ty)] = parts.as_slice()
+        && fx.bcx.ty(v).bytes() == ty.bytes() && arg.layout().size.bytes() == u64::from(ty.bytes())
+    {
+        return smallvec![fx.bitcast_to(v, *ty)];
+    }
     let (ptr, meta) = arg.force_stack(fx);
     assert!(meta.is_none());
     let size = arg.layout().size.bytes();
-    cast_target_to_params(cast)
-        .into_iter()
+    parts.into_iter()
         .map(|(offset, ty)| {
-            let off = offset.bytes();
-            if off + ty.bytes() as u64 <= size || ty.is_float() {
-                ptr.offset_i64(fx, off as i64).load(fx, ty, MemFlags::default())
-            } else {
-                // The register extends past the value (e.g. [u8; 3] in an i32):
-                // assemble the available bytes so we never read out of bounds.
-                let mut acc = fx.bcx.iconst(ty, 0);
-                for b in 0..size.saturating_sub(off) {
-                    let byte = ptr.offset_i64(fx, (off + b) as i64).load(fx, Type::I8, MemFlags::default());
-                    let wide = fx.bcx.int_cast(byte, ty, false);
-                    let sh = fx.bcx.iconst(ty, (b * 8) as i64);
-                    let wide = fx.bcx.ishl(wide, sh);
-                    acc = fx.bcx.bor(acc, wide);
-                }
-                acc
+            let addr = ptr.offset_i64(fx, offset.bytes() as i64);
+            let available = size.saturating_sub(offset.bytes());
+            if available >= u64::from(ty.bytes()) {
+                return addr.load(fx, ty, MemFlags::default());
             }
+            let int_ty = ty.as_int();
+            let mut acc = None;
+            for (off, chunk) in partial_reg_chunks(available) {
+                let v = addr.offset_i64(fx, off).load(fx, chunk, MemFlags::default());
+                let v = fx.bcx.int_cast(v, int_ty, false);
+                acc = Some(if let Some(lo) = acc {
+                    let sh = fx.bcx.iconst(int_ty, off * 8);
+                    let hi = fx.bcx.ishl(v, sh);
+                    fx.bcx.bor(lo, hi)
+                } else {
+                    v
+                });
+            }
+            let bits = acc.unwrap_or_else(|| fx.bcx.iconst(int_ty, 0));
+            fx.bitcast_to(bits, ty)
         })
         .collect()
+}
+
+fn store_casted_value(fx: &mut FunctionCx<'_, '_, '_>, ptr: Pointer, size: Size, parts: &[(Size, Type)], vals: &[Value]) {
+    for (&(offset, ty), &v) in parts.iter().zip(vals) {
+        let addr = ptr.offset_i64(fx, offset.bytes() as i64);
+        let available = size.bytes().saturating_sub(offset.bytes());
+        if available >= u64::from(ty.bytes()) {
+            addr.store(fx, v, MemFlags::default());
+        } else {
+            // The destination can be a packed field immediately followed
+            // by live data. Only store the bytes belonging to the field.
+            let bits = fx.bitcast_to(v, ty.as_int());
+            for (off, chunk) in partial_reg_chunks(available) {
+                let piece = if off == 0 {
+                    bits
+                } else {
+                    let sh = fx.bcx.iconst(ty.as_int(), off * 8);
+                    fx.bcx.ushr(bits, sh)
+                };
+                let piece = fx.bcx.int_cast(piece, chunk, false);
+                addr.offset_i64(fx, off).store(fx, piece, MemFlags::default());
+            }
+        }
+    }
 }
 
 fn from_casted_value<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     vals: &[Value],
     layout: TyAndLayout<'tcx>,
-    cast: &CastTarget,
+    parts: &[(Size, Type)],
 ) -> CValue<'tcx> {
-    let params = cast_target_to_params(cast);
-    let abi_size: u64 = params.iter().map(|(o, t)| o.bytes() + t.bytes() as u64).max().unwrap_or(0);
-    let size = abi_size.max(layout.size.bytes()).next_multiple_of(layout.align.bytes().max(1));
+    if let Some((ta, tb)) = cast_scalar_types(fx.tcx, layout, parts) {
+        let a = fx.bitcast_to(vals[0], ta);
+        let value = match tb {
+            Some(tb) => CValue::by_val_pair(a, fx.bitcast_to(vals[1], tb), layout),
+            None => CValue::by_val(a, layout),
+        };
+        return fx.mark_value(value);
+    }
+    // This private copy can be padded to fit the final register, e.g.
+    // store a single i64 when taking the address of a seven-byte argument.
+    let abi_size = parts.iter().map(|(o, ty)| o.bytes() + u64::from(ty.bytes())).max().unwrap_or(0);
+    let size = abi_size.max(layout.size.bytes());
     let ptr = fx.create_stack_slot(size as u32, layout.align.bytes().max(8) as u32);
-    for ((offset, _), &v) in params.iter().zip(vals) {
+    for (&(offset, _), &v) in parts.iter().zip(vals) {
         ptr.offset_i64(fx, offset.bytes() as i64).store(fx, v, MemFlags::default());
     }
     CValue::by_ref(ptr, layout)
@@ -495,8 +584,13 @@ fn with_call_return_arg<'tcx>(
             ret_place.write_cvalue(fx, v)
         }
         PassMode::Cast { ref cast, .. } => {
-            let v = from_casted_value(fx, &results, ret_place.layout(), cast);
-            ret_place.write_cvalue(fx, v);
+            let parts = cast_target_to_params(cast);
+            if let Some(dst) = ret_place.try_to_ptr() {
+                store_casted_value(fx, dst, ret_place.layout().size, &parts, &results);
+            } else {
+                let v = from_casted_value(fx, &results, ret_place.layout(), &parts);
+                ret_place.write_cvalue(fx, v);
+            }
         }
         PassMode::Indirect { .. } => {
             if let Some(tmp) = tmp_place {
