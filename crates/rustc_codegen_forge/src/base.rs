@@ -1665,18 +1665,27 @@ pub(crate) fn codegen_get_discriminant<'tcx>(
         TagEncoding::Niche { untagged_variant, ref niche_variants, niche_start } => {
             let relative_max = niche_variants.last.as_u32() - niche_variants.start.as_u32();
             let tag_ty = fx.bcx.ty(tag);
+            let ns = fx.iconst_bits(tag_ty, niche_start & mask128(tag_ty));
+            // For Option and other binary enums the predicate itself is
+            // the discriminant. Its polarity follows the layout.
+            let tagged = niche_variants.start.as_u32();
+            if relative_max == 0 && matches!((tagged, untagged_variant.as_u32()), (0, 1) | (1, 0)) {
+                let cc = if tagged == 1 { IntCC::Eq } else { IntCC::Ne };
+                let bit = fx.bcx.icmp(cc, tag, ns);
+                let discr = fx.bcx.int_cast(bit, cast_to, false);
+                dest.write_cvalue(fx, CValue::by_val(discr, dest_layout));
+                return;
+            }
             let (is_niche, tagged_discr, delta) = if relative_max == 0 {
-                let ns = fx.iconst_bits(tag_ty, niche_start & mask128(tag_ty));
                 let is_niche = fx.bcx.icmp(IntCC::Eq, tag, ns);
-                let tagged = fx.bcx.iconst(cast_to, niche_variants.start.as_u32() as i64);
+                let tagged = fx.bcx.iconst(cast_to, i64::from(tagged));
                 (is_niche, tagged, 0)
             } else {
-                let ns = fx.iconst_bits(tag_ty, niche_start & mask128(tag_ty));
                 let relative = fx.bcx.isub(tag, ns);
                 let cast_tag = fx.bcx.int_cast(relative, cast_to, false);
                 let rm = fx.iconst_bits(tag_ty, relative_max as u128);
                 let is_niche = fx.bcx.icmp(IntCC::Ule, relative, rm);
-                (is_niche, cast_tag, niche_variants.start.as_u32() as i64)
+                (is_niche, cast_tag, i64::from(tagged))
             };
             let tagged_discr = if delta == 0 { tagged_discr } else { fx.bcx.iadd_imm(tagged_discr, delta) };
             let untagged = fx.bcx.iconst(cast_to, untagged_variant.as_u32() as i64);
