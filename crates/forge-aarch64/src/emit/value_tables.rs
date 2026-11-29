@@ -168,6 +168,9 @@ struct Lookup {
     extend: u32,
     end: u32,
     exit: Exit,
+    /// One distinct target may skip the value-producing arms entirely.
+    /// Its table entries are zero and its original register state is live.
+    side_exit: Option<u32>,
     values: Vec<u64>,
     branches: SmallVec<[usize; 16]>,
     literals: SmallVec<[usize; 4]>,
@@ -188,12 +191,16 @@ fn lookup(ec: &EmitCtx, sites: &Sites, base: u32, width: u32, table: &[Fixup], f
     let mut end = first;
     let mut branches = SmallVec::new();
     let mut literals = SmallVec::new();
+    let mut side_exit = None;
     let mut i = 0;
     while i < sorted.len() {
         let at = sorted[i];
         let n = sorted[i..].partition_point(|&p| p == at);
         i += n;
-        let arm = read_arm(ec, sites, at, frameless)?;
+        let Some(arm) = read_arm(ec, sites, at, frameless) else {
+            if at == NONE || side_exit.replace(at).is_some() { return None; }
+            continue;
+        };
         if arms.first().is_some_and(|a: &Arm| a.dest != arm.dest || a.exit != arm.exit) {
             return None;
         }
@@ -220,11 +227,18 @@ fn lookup(ec: &EmitCtx, sites: &Sites, base: u32, width: u32, table: &[Fixup], f
     if between(&sites.metadata, adr, end) != owned_literals.as_slice() {
         return None;
     }
-    let Arm { dest, exit, .. } = arms[0];
+    let &Arm { dest, exit, .. } = arms.first()?;
     if matches!(exit, Exit::Join(t) if t == NONE || (adr..end).contains(&t)) { return None; }
-    let values = targets.iter().map(|&t| arms[arms.binary_search_by_key(&t, |a| a.at).unwrap()].value).collect();
+    if let Some(t) = side_exit
+        && ((adr..end).contains(&t) || arms.iter().any(|a| a.value == 0))
+    {
+        return None;
+    }
+    let values = targets.iter().map(|&t| {
+        if Some(t) == side_exit { 0 } else { arms[arms.binary_search_by_key(&t, |a| a.at).unwrap()].value }
+    }).collect();
     let instructions = ((end - adr) - (first - base)) as usize / 4;
-    Some(Lookup { dest, index, extend, end, exit, values, branches, literals, instructions })
+    Some(Lookup { dest, index, extend, end, exit, side_exit, values, branches, literals, instructions })
 }
 
 fn load_op(values: &[u64]) -> LoadOp {
@@ -246,7 +260,7 @@ fn load_op(values: &[u64]) -> LoadOp {
 /// changing NZCV. One extracted bit suffices for booleans and powers of
 /// two. Other pairs select between a value and its XOR with the delta.
 fn bitmap(plan: &Lookup) -> Option<SmallVec<[u32; 8]>> {
-    if plan.values.len() > 64 { return None; }
+    if plan.side_exit.is_some() || plan.values.len() > 64 { return None; }
     let first = plan.values[0];
     let Some(second) = plan.values.iter().copied().find(|&n| n != first) else {
         let mut words = SmallVec::new();
@@ -311,18 +325,31 @@ pub(super) fn fold(ec: &mut EmitCtx, frameless: bool, use_pool: bool) -> u32 {
         let term_words = usize::from(term.is_some());
         let op = load_op(&plan.values);
         let elem = 1 << op.log2();
-        let lookup_bytes = (plan.values.len() * elem).next_multiple_of(4) + (elem.max(4) - 4) + 4 * (2 + term_words);
+        let lookup_words = if plan.side_exit.is_some() { 4 } else { 2 };
+        let lookup_bytes = (plan.values.len() * elem).next_multiple_of(4) + (elem.max(4) - 4) + 4 * (lookup_words + term_words);
         let inline = bitmap(&plan).filter(|w| {
             w.len() + term_words <= plan.instructions && 4 * (w.len() + term_words) <= lookup_bytes
         });
         let mut words = if let Some(w) = inline {
             w
         } else if use_pool && lookup_bytes <= (plan.end - adr) as usize {
-            ec.value_pool.push(adr, &plan.values, elem);
-            smallvec::smallvec![
+            let rt = if plan.side_exit.is_some() { 17 } else { plan.dest };
+            let mut words = smallvec::smallvec![
                 enc_adr(16, 0),
-                enc_ldst_reg(ldst_base_load(op), plan.dest, 16, plan.index, plan.extend, elem > 1),
-            ]
+                enc_ldst_reg(ldst_base_load(op), rt, 16, plan.index, plan.extend, elem > 1),
+            ];
+            if let Some(label) = plan.side_exit {
+                // The original dispatch clobbered x16/x17, but the side exit
+                // can still read the old destination (including the index).
+                let at = adr + 8;
+                let cbz = enc_cbz(false, Size::X, rt, 0);
+                if patch_branch(cbz, i64::from(label) - i64::from(at)).is_none() { continue; }
+                jumps.push(Fixup { at, label, kind: FixKind::B19At, src: NONE });
+                words.push(cbz);
+                words.push(enc_alu_rrr(AluOp::Orr, Size::X, plan.dest, 31, rt));
+            }
+            ec.value_pool.push(adr, &plan.values, elem);
+            words
         } else {
             continue;
         };
@@ -442,6 +469,34 @@ mod tests {
         assert_eq!(fold(&mut ec, false, true), 9);
         ec.code.resize(1 << 20, 0);
         assert_eq!(ec.value_pool.append(&mut ec.code), None);
+    }
+
+    #[test]
+    fn sentinel_case_can_read_the_original_index_and_flags() {
+        let mut ec = four_cases();
+        // The third case consumes the old x0 and NZCV. All other cases
+        // write nonzero values into x0 before rejoining.
+        let side = enc_csel(CselOp::Csel, Size::X, Cond::Eq, 2, 0, 1);
+        ec.code[36..40].copy_from_slice(&side.to_le_bytes());
+        assert_eq!(fold(&mut ec, false, true), 0); // zero already denotes a value
+        ec.code[20..24].copy_from_slice(&enc_movwide(2, Size::W, 0, 7, 0).to_le_bytes());
+        assert_eq!(fold(&mut ec, false, false), 0);
+        assert_eq!(fold(&mut ec, false, true), 3);
+        assert_eq!(ec.value_pool.bytes, [0, 7, 128, 255]);
+        assert_eq!(word_at(&ec.code, 4), Some(enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, 0, 3, false)));
+        assert_eq!(word_at(&ec.code, 8), Some(enc_cbz(false, Size::X, 17, 0)));
+        assert_eq!(word_at(&ec.code, 12), Some(enc_alu_rrr(AluOp::Orr, Size::X, 0, 31, 17)));
+        let branch = ec.fixups.iter().find(|f| f.at == 8 && matches!(f.kind, FixKind::B19At)).unwrap();
+        assert_eq!(word_at(&ec.code, branch.target(&ec).unwrap()), Some(side));
+    }
+
+    #[test]
+    fn distinct_nonconstant_cases_keep_the_jump_table() {
+        let mut ec = four_cases();
+        for at in [20, 36] {
+            ec.code[at..at + 4].copy_from_slice(&enc_bit(BitOp::Clz, Size::X, 0, 1).to_le_bytes());
+        }
+        assert_eq!(fold(&mut ec, false, true), 0);
     }
 
     #[test]
