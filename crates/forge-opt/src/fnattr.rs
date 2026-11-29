@@ -115,8 +115,7 @@ pub fn body_nounwind(f: &Function, me: FuncId, decls: &ModuleDecls, known: &dyn 
         match *f.inst(t) {
             InstData::Invoke { normal, unwind, .. } => {
                 reach(normal.block);
-                let silent = invoking.is_some_and(|c| matches!(*f.inst(c), InstData::Call { callee, .. } if quiet(callee)));
-                if !silent {
+                if has_unwind_edge(f, invoking, &quiet) {
                     reach(unwind.block);
                 }
             }
@@ -126,8 +125,13 @@ pub fn body_nounwind(f: &Function, me: FuncId, decls: &ModuleDecls, known: &dyn 
     true
 }
 
+fn has_unwind_edge(f: &Function, invoking: Option<Inst>, quiet: &impl Fn(FuncId) -> bool) -> bool {
+    invoking.is_some_and(|c| !matches!(*f.inst(c), InstData::Call { callee, .. } if quiet(callee)))
+}
+
 /// [`body_nounwind`] for a whole module, cycles included (greatest fixpoint).
-fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only: bool) -> Vec<bool> {
+/// `proven` holds any already settled proofs for this set of bodies.
+fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only: bool, proven: &[bool]) -> Vec<bool> {
     let n = decls.funcs.len();
     let mut nu: Vec<bool> = (0..n).map(|i| bodies.get(i).is_some_and(|b| b.is_some())
         && (!locals_only || decls.funcs[i].linkage == Linkage::Local)).collect();
@@ -138,7 +142,9 @@ fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only:
         let mut changed = false;
         for (i, b) in bodies.iter().enumerate() {
             let Some(b) = b else { continue };
-            if nu[i] && !body_nounwind(b, FuncId::new(i), decls, &|g| nu[g.index()]) {
+            if nu[i] && !proven.get(i).copied().unwrap_or(false)
+                && !body_nounwind(b, FuncId::new(i), decls, &|g| nu[g.index()])
+            {
                 nu[i] = false;
                 changed = true;
             }
@@ -151,7 +157,7 @@ fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only:
 
 /// Publish final local proofs for the machine unwind-table writer.
 pub(crate) fn mark_local_nounwind(m: &mut Module) {
-    let proofs = solve_nounwind(&m.bodies, &m.decls, true);
+    let proofs = solve_nounwind(&m.bodies, &m.decls, true, &[]);
     for (d, proven) in m.decls.funcs.iter_mut().zip(proofs) {
         d.nounwind |= proven;
     }
@@ -317,9 +323,52 @@ pub fn block_clobbers(f: &Function, cx: &crate::PassCtx, b: Block) -> bool {
     f.block_insts(b).iter().any(|&i| inst_clobbers(cx, f.inst(i)))
 }
 
+/// The reachable CFG after ignoring unwind edges that cannot be taken.
+struct EffectPaths {
+    live: BitSet,
+    no_unwind: BitSet,
+}
+
+impl EffectPaths {
+    fn new(f: &Function, quiet: &impl Fn(FuncId) -> bool) -> Option<Self> {
+        if !f.has_invoke() {
+            return None;
+        }
+        let entry = f.entry_block()?;
+        let mut paths = Self { live: BitSet::new(f.blocks.len()), no_unwind: BitSet::new(f.blocks.len()) };
+        let mut stack = vec![entry];
+        let mut pruned = false;
+        while let Some(b) = stack.pop() {
+            if !paths.live.insert(b.index()) {
+                continue;
+            }
+            let Some(t) = f.terminator(b) else { continue };
+            match *f.inst(t) {
+                InstData::Invoke { normal, .. } if !has_unwind_edge(f, f.invoking_call(b), quiet) => {
+                    paths.no_unwind.insert(b.index());
+                    stack.push(normal.block);
+                    pruned = true;
+                }
+                _ => f.for_each_dest(t, |dest| stack.push(dest.block)),
+            }
+        }
+        pruned.then_some(paths)
+    }
+}
+
 /// Computes the summary of `f` (function `me`); `lookup` gives the
 /// summaries of its callees that are final.
 pub fn summarize(f: &Function, me: FuncId, decls: &ModuleDecls, lookup: &dyn Fn(FuncId) -> Option<Summary>) -> Option<Summary> {
+    summarize_on_paths(f, me, decls, lookup, None)
+}
+
+fn summarize_on_paths(
+    f: &Function,
+    me: FuncId,
+    decls: &ModuleDecls,
+    lookup: &dyn Fn(FuncId) -> Option<Summary>,
+    paths: Option<&EffectPaths>,
+) -> Option<Summary> {
     let entry = f.entry_block()?;
     let d = decls.func(me);
     let params = f.block_params(entry);
@@ -344,11 +393,15 @@ pub fn summarize(f: &Function, me: FuncId, decls: &ModuleDecls, lookup: &dyn Fn(
         loop {
             let mut changed = false;
             for &b in &f.layout {
+                if paths.is_some_and(|p| !p.live.contains(b.index())) {
+                    continue;
+                }
                 for &i in f.block_insts(b) {
                     let d = f.inst(i);
                     match d {
                         InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
-                            for e in 0..num_edges(f, i) {
+                            let count = if paths.is_some_and(|p| p.no_unwind.contains(b.index())) { 1 } else { num_edges(f, i) };
+                            for e in 0..count {
                                 let bc = edge(f, i, e);
                                 for (k, &a) in f.list(bc.args).iter().enumerate() {
                                     let t = taint[f.resolve(a).index()];
@@ -402,7 +455,7 @@ pub fn summarize(f: &Function, me: FuncId, decls: &ModuleDecls, lookup: &dyn Fn(
     let mut assume = Summary { no_write: true, ret_fresh: false, nocapture: ptrs, readonly: ptrs };
     let recursive = f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == me));
     for _ in 0..(2 * MAX_ARGS + 2) {
-        let s = effects(f, me, decls, lookup, &t, assume);
+        let s = effects(f, me, decls, lookup, &t, assume, paths);
         let s = Summary { no_write: s.no_write && assume.no_write, ret_fresh: false, nocapture: s.nocapture & assume.nocapture, readonly: s.readonly & assume.readonly };
         if !recursive || s == assume {
             return Some(s);
@@ -420,6 +473,7 @@ fn effects(
     lookup: &dyn Fn(FuncId) -> Option<Summary>,
     t: &dyn Fn(Value) -> u32,
     me_sum: Summary,
+    paths: Option<&EffectPaths>,
 ) -> Summary {
     let entry = f.entry_block().unwrap();
     let mut ptrs = 0u32;
@@ -432,7 +486,10 @@ fn effects(
     let mut written = 0u32;
     let mut writes = false;
     let own_slot = |addr: Value| matches!(decompose(f, addr, 0).0, Base::Slot(_));
-    for (_, i) in f.layout_insts() {
+    for (b, i) in f.layout_insts() {
+        if paths.is_some_and(|p| !p.live.contains(b.index())) {
+            continue;
+        }
         match *f.inst(i) {
             InstData::Load { .. } => {}
             InstData::Store { value, addr, .. } => {
@@ -535,6 +592,11 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
     let abi_only = |i: usize| (abi[i] != 0).then_some(Summary { no_write: false, ret_fresh: false, nocapture: abi[i], readonly: 0 });
     let mut cur: Vec<Option<Summary>> =
         (0..n).map(|i| if bodies.get(i).is_some_and(|b| b.is_some()) { Some(top) } else { well_known(&decls.funcs[i]).or(abi_only(i)) }).collect();
+    // Effects in a dead cleanup should not prevent proving readonly or
+    // nocapture. Infer nounwind from local bodies because a call to an
+    // interposable definition might behave differently at runtime.
+    let local_nounwind = if decls.unwind { solve_nounwind(bodies, decls, true, &[]) } else { Vec::new() };
+    let quiet = |g: FuncId| decls.func(g).nounwind || local_nounwind[g.index()];
     let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
     for (i, b) in bodies.iter().enumerate() {
@@ -588,7 +650,9 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
         budget -= 1;
         let body = bodies[fi].as_ref().unwrap();
         let old = cur[fi];
-        let new = match (summarize(body, FuncId::new(fi), decls, &|g| cur.get(g.index()).copied().flatten()), old) {
+        let paths = if decls.unwind { EffectPaths::new(body, &quiet) } else { None };
+        let s = summarize_on_paths(body, FuncId::new(fi), decls, &|g| cur.get(g.index()).copied().flatten(), paths.as_ref());
+        let new = match (s, old) {
             (Some(s), Some(o)) => Some(Summary {
                 no_write: s.no_write && o.no_write,
                 ret_fresh: false,
@@ -606,7 +670,7 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
             }
         }
     }
-    let nounwind = solve_nounwind(bodies, decls, false).into_iter().map(std::sync::atomic::AtomicBool::new).collect();
+    let nounwind = solve_nounwind(bodies, decls, false, &local_nounwind).into_iter().map(std::sync::atomic::AtomicBool::new).collect();
     let out = Summaries { v: (0..n).map(|_| AtomicU64::new(0)).collect(), abi, nounwind };
     for (i, s) in cur.iter().enumerate() {
         if let Some(s) = s {
@@ -614,4 +678,113 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Interpreter, Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    const RECURSION: &str = r#"
+unwind
+decl @opaque(i64) import
+data @word local rodata align 8 = "\2a\00\00\00\00\00\00\00"
+func @a(i64, i8) -> i64 local noinline {
+block0(v0: i64, v1: i8):
+  brif v1, block1, block4
+block1:
+  v2 = iconst.i8 0
+  v3 = call @relay(v0, v2)
+  invoke block2, catch block3
+block2:
+  return v3
+block3: cold
+  v4 = landingpad
+  call @opaque(v0)
+  return v4
+block4:
+  v5 = load.i64 v0
+  return v5
+}
+func @relay(i64, i8) -> i64 local noinline {
+block0(v0: i64, v1: i8):
+  v2 = call @b(v0, v1)
+  return v2
+}
+func @b(i64, i8) -> i64 local noinline {
+block0(v0: i64, v1: i8):
+  v2 = call @a(v0, v1)
+  return v2
+}
+func @f(i64, i8) -> i64 export {
+block0(v0: i64, v1: i8):
+  v2 = load.i64 v0
+  v3 = call @a(v0, v1)
+  v4 = load.i64 v0
+  v5 = iadd v2, v3
+  v6 = iadd v5, v4
+  return v6
+}
+"#;
+
+    #[test]
+    fn dead_catch_in_recursive_readers_does_not_clobber_memory() {
+        let orig = parse_module(RECURSION).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let table = solve_module(&m.bodies, &m.decls).unwrap();
+        for name in ["a", "relay", "b"] {
+            let func = m.decls.func_by_name(name).unwrap();
+            let s = table.get(func).unwrap();
+            assert!(table.nounwind(func) && s.no_write && s.arg_nocapture(0) && s.arg_readonly(0), "{name}: {s:?}");
+        }
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: Some(AttrView { table: &table, hidden: None }) };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(crate::run_pass("cse", f, &cx));
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
+        let word = orig.decls.data_by_name("word").unwrap();
+        let addr = Interpreter::new(&orig).symbol_addr(Symbol::Data(word));
+        for recurse in [0, 1] {
+            let args = [Val::u64(addr), Val::i8(recurse)];
+            let before = run_outcome(&orig, id, &args, 100);
+            assert_eq!(before.result, Ok(vec![Val::u64(126)]));
+            check_refines(&before, &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn unwind_effects_remain_if_a_local_wrapper_calls_an_interposable_function() {
+        let src = RECURSION.replace("func @b(i64, i8) -> i64 local", "func @b(i64, i8) -> i64 weak");
+        let m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        let table = solve_module(&m.bodies, &m.decls).unwrap();
+        let s = table.get(m.decls.func_by_name("a").unwrap()).unwrap();
+        assert!(!s.no_write && !s.arg_nocapture(0) && !s.arg_readonly(0), "{s:?}");
+    }
+
+    #[test]
+    fn invoke_without_a_call_cannot_reach_its_pad() {
+        let m = parse_module(r#"
+unwind
+decl @opaque(i64) import
+func @f(i64) -> i64 local {
+block0(v0: i64):
+  invoke block1, catch block2
+block1:
+  v1 = load.i64 v0
+  return v1
+block2: cold
+  v2 = landingpad
+  call @opaque(v0)
+  return v2
+}
+"#).unwrap();
+        verify_module(&m).unwrap();
+        let table = solve_module(&m.bodies, &m.decls).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let s = table.get(id).unwrap();
+        assert!(table.nounwind(id) && s.no_write && s.arg_readonly(0), "{s:?}");
+    }
 }
