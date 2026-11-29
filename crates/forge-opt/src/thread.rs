@@ -1372,6 +1372,31 @@ fn lift_constants(f: &mut Function, b: Block, entry: Block) -> bool {
 /// was (it only ruled a candidate out).
 type ThreadAnalyses = (std::rc::Rc<crate::util::Analyses>, IncomingEdges);
 
+/// The branch edge taken for these incoming parameters. A nonzero bit
+/// decides a brif even if the payload bits vary. A switch takes its
+/// default if every case conflicts with at least one known tag bit.
+fn thread_target(f: &Function, b: Block, term: Inst, body: &[Inst], cond: Value, args: &[Value]) -> Option<usize> {
+    let all = mask(f.value_type(cond), u128::MAX);
+    let (known, val) = match eval(f, b, body, cond, args, 0) {
+        Some((_, c)) => (all, c),
+        None => known_bits(f, cond, Some((b, body, args)), 0),
+    };
+    match *f.inst(term) {
+        InstData::Brif { .. } if val & known != 0 => Some(0),
+        InstData::Brif { .. } if known == all => Some(1),
+        InstData::Switch { table, .. } => {
+            let cases = &f.switches[table.index()].cases;
+            if known == all {
+                return Some(cases.iter().position(|&(k, _)| k as u128 == val).unwrap_or(cases.len()));
+            }
+            // Bound the extra work per incoming edge of large dispatches.
+            (known != 0 && cases.len() <= 8 && cases.iter().all(|&(k, _)| ((k as u128 ^ val) & known) != 0))
+                .then_some(cases.len())
+        }
+        _ => None,
+    }
+}
+
 fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadAnalyses>) -> Option<bool> {
     let entry = f.entry_block()?;
     let (ana, incoming) = analyses.take().unwrap_or_else(|| (crate::util::analyses_dom(f), incoming_edges(f)));
@@ -1404,32 +1429,11 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
         }
         let mut threads: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
         for &(pt, e) in &incoming[b.index()] {
+            if e == 1 && matches!(f.inst(pt), InstData::Invoke { .. }) {
+                continue;
+            }
             let args = f.list(edge(f, pt, e as usize).args);
-            let c = match eval(f, b, body, cond, args, 0) {
-                Some((_, c)) => c,
-                None => {
-                    let ty = f.value_type(cond);
-                    let (known, val) = known_bits(f, cond, Some((b, body, args)), 0);
-                    if !ty.is_int() || known != mask(ty, u128::MAX) {
-                        continue;
-                    }
-                    val
-                }
-            };
-            let target = match *f.inst(term) {
-                InstData::Brif { .. } => {
-                    if c != 0 {
-                        0
-                    } else {
-                        1
-                    }
-                }
-                InstData::Switch { table, .. } => {
-                    let t = &f.switches[table.index()];
-                    t.cases.iter().position(|(k, _)| *k as u128 == c).unwrap_or(t.cases.len())
-                }
-                _ => unreachable!(),
-            };
+            let Some(target) = thread_target(f, b, term, body, cond, args) else { continue };
             // Args of the target edge must be computable on the threaded edge.
             let tbc = edge(f, term, target);
             let ok = f.list(tbc.args).iter().all(|&a| {
@@ -1460,6 +1464,10 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     // For each successor edge index: the B-only successor block owning uses.
     let nsucc = num_edges(f, term);
     let succ_blocks: SmallVec<[Block; 4]> = (0..nsucc).map(|k| edge(f, term, k).block).collect();
+    let mut threaded_targets = BitSet::new(f.blocks.len());
+    for &(_, _, k) in &threads {
+        threaded_targets.insert(succ_blocks[k].index());
+    }
     let b_only = |s: Block| cfg.preds(s) == [b];
     // The child of b in the dominator tree that dominates `ub`, if it is a
     // successor of b that only b enters.
@@ -1495,8 +1503,10 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
                     bad = true;
                     break 'uses;
                 };
+                // A successor still entered only from b keeps b's original
+                // definitions. Cloning into its region would duplicate work.
                 owners[ub.index()] = Some(x);
-                if hit {
+                if hit && threaded_targets.contains(x.index()) {
                     if !can_clone {
                         bad = true;
                         break 'uses;
@@ -1542,6 +1552,9 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
     let mut needs: Vec<(Block, SmallVec<[usize; 4]>)> = Vec::new();
     for &ub in &f.layout {
         let Some(x) = owners[ub.index()] else { continue };
+        if !threaded_targets.contains(x.index()) {
+            continue;
+        }
         for &i in f.block_insts(ub) {
             f.for_each_arg(i, |v| {
                 match f.value_def(v) {
@@ -1650,10 +1663,9 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
         *edge_mut(f, pt, e as usize) = BlockCall { block: tbc.block, args: l };
         if !consts.is_empty() {
             let pb = f.layout.iter().copied().find(|&x| f.terminator(x) == Some(pt)).unwrap();
-            let pinsts = &mut f.blocks[pb.index()].insts;
-            let t = pinsts.pop().unwrap();
-            pinsts.extend(consts);
-            pinsts.push(t);
+            // Constants have no operands and can precede an invoking call.
+            let pos = f.end_insert_pos(pb);
+            f.blocks[pb.index()].insts.splice(pos..pos, consts);
         }
     }
     Some(true)
@@ -1720,6 +1732,101 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn known_tag_bits_bypass_only_decided_edges() {
+        for (op, mask, test, target) in [
+            ("bor", 1, "brif tag, block2(tag), block3", Some(2)),
+            ("band", 254, "brif tag, block2(tag), block3", None),
+            ("bor", 1, "switch tag, block2(tag) [0: block3, 2: block3]", Some(2)),
+            ("bor", 1, "switch tag, block2(tag) [0: block3, 3: block3]", None),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(path: i8, raw: i8):
+  mask = iconst.i8 {mask}
+  bits = {op} raw, mask
+  brif path, block1(bits), block1(raw)
+block1(tag: i8):
+  doubled = iadd tag, tag
+  {test}
+block2(result: i8):
+  return result
+block3: cold
+  return doubled
+}}
+"#);
+            let orig = parse_module(&src).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(jump_thread(f), target.is_some(), "{src}");
+            let head = f.terminator(f.layout[0]).unwrap();
+            assert_eq!(edge(f, head, 0).block, Block::new(target.unwrap_or(1)));
+            assert_eq!(edge(f, head, 1).block, Block::new(1));
+            // The cold successor still needs the original sum. It receives
+            // no new edge, so no copy or additional parameters are needed.
+            assert_eq!(f.block_insts(Block::new(3)).len(), 1);
+            assert!(f.block_params(Block::new(3)).is_empty());
+            verify_module(&m).unwrap();
+            for raw in 0..=255 {
+                for path in [0, 1] {
+                    let args = [Val::i8(path), Val::new(Type::I8, raw)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_constants_precede_an_invoke_and_the_pad_still_catches() {
+        let orig = parse_module(r#"
+unwind
+decl @__forge_test_throw(i64) import
+func @maybe(i64) local {
+block0(ex: i64):
+  brif ex, block1, block2
+block1:
+  call @__forge_test_throw(ex)
+  trap 1
+block2:
+  return
+}
+func @f(i64, i64) -> i64 export {
+block0(ex: i64, raw: i64):
+  one = iconst.i64 1
+  tagged = bor raw, one
+  call @maybe(ex)
+  invoke block1(tagged), unwind block4
+block1(tag: i64):
+  k = iconst.i64 93
+  brif tag, block2(k), block3
+block2(v: i64):
+  return v
+block3:
+  return raw
+block4: cold
+  exception = landingpad
+  return exception
+}
+"#).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let invoke = f.terminator(f.layout[0]).unwrap();
+        let pad = edge(f, invoke, 1);
+        let dispatch = edge(f, invoke, 0).block;
+        let taken = edge(f, f.terminator(dispatch).unwrap(), 0).block;
+        assert!(jump_thread(f));
+        assert_eq!(edge(f, invoke, 0).block, taken);
+        assert_eq!(edge(f, invoke, 1), pad);
+        assert!(!forge_ir::unwind::has_invoke_tail(f));
+        verify_module(&m).unwrap();
+        for ex in [0, 71] {
+            let args = [Val::i64(ex), Val::i64(2)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
 
     #[test]
     fn cloned_body_introduces_first_param_use_in_successor() {
