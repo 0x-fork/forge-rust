@@ -32,6 +32,7 @@ struct Cx<'a> {
     decls: &'a ModuleDecls,
     /// `memcmp` calls whose result is only compared with zero.
     memcmp_eq: &'a [Inst],
+    uses: &'a mut [u32],
 }
 
 impl Cx<'_> {
@@ -50,6 +51,7 @@ impl Cx<'_> {
     }
     fn ins(&mut self, d: InstData, ty: Type) -> Value {
         let (i, v) = make1(self.f, d, ty);
+        count_new_uses(self.f, self.uses, i);
         self.out.push(i);
         v
     }
@@ -71,6 +73,27 @@ impl Cx<'_> {
     fn def(&self, v: Value) -> Option<InstData> {
         self.f.value_inst_data(v).copied()
     }
+    fn single_use(&self, v: Value) -> bool {
+        self.uses.get(self.f.resolve(v).index()) == Some(&1)
+    }
+}
+
+// Track an upper bound on uses during the walk, which detaches the block
+// being rewritten. Removed uses may be counted until the next pass.
+fn count_new_uses(f: &Function, uses: &mut [u32], inst: Inst) {
+    f.for_each_arg(inst, |v| {
+        if let Some(n) = uses.get_mut(f.resolve(v).index()) {
+            *n = n.saturating_add(1);
+        }
+    });
+}
+
+fn replace_uses(f: &mut Function, uses: &mut [u32], from: Value, to: Value) {
+    let n = uses[from.index()];
+    if let Some(to_uses) = uses.get_mut(f.resolve(to).index()) {
+        *to_uses = to_uses.saturating_add(n);
+    }
+    f.replace_uses(from, to);
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -97,6 +120,7 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
     let mut replaced = false;
     let mut out: Vec<Inst> = Vec::new();
     let memcmp_eq = memcmp_eq_only(f, decls);
+    let mut uses = use_counts(f);
     for &b in order {
         let mut old = std::mem::take(&mut f.blocks[b.index()].insts);
         out.clear();
@@ -109,7 +133,7 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
             let mut iters = 0;
             loop {
                 let act = {
-                    let mut c = Cx { f, out: &mut out, decls, memcmp_eq: &memcmp_eq };
+                    let mut c = Cx { f, out: &mut out, decls, memcmp_eq: &memcmp_eq, uses: &mut uses };
                     simplify(&mut c, inst)
                 };
                 match act {
@@ -119,15 +143,15 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
                     }
                     Act::Replace(v) => {
                         let r = f.first_result(inst);
-                        f.replace_uses(r, v);
+                        replace_uses(f, &mut uses, r, v);
                         changed = true;
                         replaced = true;
                         break;
                     }
                     Act::Replace2(a, b2) => {
                         let (r0, r1) = (f.result(inst, 0), f.result(inst, 1));
-                        f.replace_uses(r0, a);
-                        f.replace_uses(r1, b2);
+                        replace_uses(f, &mut uses, r0, a);
+                        replace_uses(f, &mut uses, r1, b2);
                         changed = true;
                         replaced = true;
                         break;
@@ -138,6 +162,7 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
                     }
                     Act::Rewrite(d) => {
                         f.insts[inst.index()] = d;
+                        count_new_uses(f, &mut uses, inst);
                         changed = true;
                         iters += 1;
                         if iters >= 8 {
@@ -834,6 +859,13 @@ fn simplify_unary(c: &mut Cx, op: UnaryOp, ty: Type, arg: Value) -> Act {
             }
         }
         (Trunc, InstData::Unary { op: Trunc, arg: y, .. }) => Act::Rewrite(InstData::Unary { op: Trunc, ty, arg: y }),
+        (Trunc, InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor), args: [a, b] })
+            if let Some(InstData::Unary { op: Uext | Sext, arg: x, .. }) = c.def(a)
+                && let Some(InstData::Unary { op: Uext | Sext, arg: y, .. }) = c.def(b)
+                && c.ty(x) == ty && c.ty(y) == ty =>
+        {
+            Act::Rewrite(InstData::Binary { op, args: [x, y] })
+        }
         // The high part: trunc ((x | y << k) >> k) is trunc y when x fits
         // in k bits and the result in the bits left.
         (Trunc, InstData::Binary { op: BinaryOp::Ushr, args: [w, k] }) => {
@@ -1030,8 +1062,8 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         return Act::Rewrite(InstData::Binary { op, args: [b, a] });
     }
     let zero = |c: &mut Cx| c.konst(ty, 0).map_or(Act::Keep, Act::Replace);
-    if op == Band
-        && let Some(act) = band_of_compares(c, a, b)
+    if ty == Type::I8 && matches!(op, Band | Bor)
+        && let Some(act) = combine_compares(c, op, a, b)
     {
         return act;
     }
@@ -1686,6 +1718,11 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
     if commutative && ca.is_some() {
         return Act::Rewrite(InstData::Overflow { op, args: [b, a] });
     }
+    if matches!(op, Usub | Ssub) && a == b {
+        if let (Some(value), Some(flag)) = (c.konst(ty, 0), c.konst(Type::I8, 0)) {
+            return Act::Replace2(value, flag);
+        }
+    }
     if let Some(k) = cb {
         let keep = match op {
             Uadd | Sadd | Usub | Ssub => k == 0,
@@ -1715,7 +1752,56 @@ fn simplify_overflow(c: &mut Cx, op: OverflowOp, [a, b]: [Value; 2]) -> Act {
             }
         }
     }
+    let plain = match op {
+        Uadd if umax_of(c.f, a, 0) <= mask(ty, u128::MAX) - umax_of(c.f, b, 0) => Some(BinaryOp::Iadd),
+        Usub if unsigned_min(c, a, 0) >= umax_of(c.f, b, 0) => Some(BinaryOp::Isub),
+        Sadd | Ssub => {
+            let (alo, ahi) = signed_bounds(c, a);
+            let (blo, bhi) = signed_bounds(c, b);
+            let (plain, low_rhs, high_rhs) = if op == Sadd { (BinaryOp::Iadd, blo, bhi) } else { (BinaryOp::Isub, bhi, blo) };
+            // The extremal sums or differences bound all the mathematical
+            // results. `overflow` also checks the endpoints at width 128.
+            (!fold::overflow(op, ty, alo, low_rhs).1 && !fold::overflow(op, ty, ahi, high_rhs).1).then_some(plain)
+        }
+        _ => None,
+    };
+    if let Some(plain) = plain && let Some(z) = c.konst(Type::I8, 0) {
+        return Act::Replace2(c.bin(plain, a, b), z);
+    }
     Act::Keep
+}
+
+fn unsigned_min(c: &Cx, v: Value, depth: u32) -> u128 {
+    if depth > 4 {
+        return 0;
+    }
+    match c.def(v) {
+        Some(InstData::Iconst { .. }) => c.ic(v).unwrap(),
+        Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => unsigned_min(c, arg, depth + 1),
+        Some(InstData::Binary { op: BinaryOp::Bor | BinaryOp::Umax, args: [a, b] }) => {
+            unsigned_min(c, a, depth + 1).max(unsigned_min(c, b, depth + 1))
+        }
+        Some(InstData::Select { args: [a, b], .. }) => unsigned_min(c, a, depth + 1).min(unsigned_min(c, b, depth + 1)),
+        _ => 0,
+    }
+}
+
+/// Signed lower and upper bounds represented by their original type's bits.
+fn signed_bounds(c: &Cx, v: Value) -> (u128, u128) {
+    if let Some(k) = c.ic(v) {
+        return (k, k);
+    }
+    let ty = c.ty(v);
+    let hi = umax_of(c.f, v, 0);
+    if hi <= fold::signed_max_bits(ty) {
+        return (0, hi);
+    }
+    let from = match c.def(v) {
+        Some(InstData::Unary { op: UnaryOp::Sext, arg, .. }) => c.ty(arg),
+        _ => ty,
+    };
+    let lo = mask(ty, sext(from, fold::signed_min_bits(from)) as u128);
+    (lo, fold::signed_max_bits(from))
 }
 
 /// `v` is a three-way comparison `(x > y) - (x < y)` (an `Ordering`),
@@ -1781,12 +1867,6 @@ fn const128(f: &Function, v: Value, depth: u32) -> Option<u128> {
     let ty = f.value_type(v);
     let (x, y) = (const128(f, a, depth + 1)?, const128(f, b, depth + 1)?);
     fold::binary(op, ty, x, y)
-}
-
-/// `icmp cc t, k` for a three-way comparison `t` (see [`ord3`]): a
-/// constant, or the compare of its operands.
-fn ord_cmp(f: &Function, t: Value, cc: IntCC, k: u128, ty: Type) -> Option<Result<bool, InstData>> {
-    ord_test(f, t, |v| fold::icmp(cc, ty, v, k))
 }
 
 /// A test `p` of the value of a three-way comparison `t` (see [`ord3`]):
@@ -1862,21 +1942,48 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     // select between such values (or constants): compare each arm.
     for (t, k, cc2) in [(a, cb, cc), (b, ca, cc.swap())] {
         let Some(k) = k else { continue };
-        if let Some(r) = ord_cmp(c.f, t, cc2, k, ty) {
+        // An interval or two-key test can insert an offset or mask
+        // before control-flow simplification exposes the Ordering.
+        let (t, adjust) = match c.def(t) {
+            Some(InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Band), args: [x, y] })
+                if let Some(imm) = c.ic(y) =>
+            {
+                (x, Some((op, imm)))
+            }
+            _ => (t, None),
+        };
+        let test = |v| {
+            let v = adjust.map_or(v, |(op, imm)| fold::binary(op, ty, v, imm).unwrap());
+            fold::icmp(cc2, ty, v, k)
+        };
+        if let Some(r) = ord_test(c.f, t, test) {
             return match r {
                 Ok(x) => res(c, x),
                 Err(d) => Act::Rewrite(d),
             };
         }
         let Some(&InstData::Select { cond, args: [p, q] }) = c.f.value_inst_data(c.f.resolve(t)) else { continue };
-        let (rp, rq) = (ord_cmp(c.f, p, cc2, k, ty), ord_cmp(c.f, q, cc2, k, ty));
+        if let (Some(p), Some(q)) = (c.ic(p), c.ic(q)) {
+            let (p, q) = (test(p), test(q));
+            if p == q {
+                return res(c, p);
+            }
+            if p && is_bool(c.f, cond) {
+                return Act::Replace(cond);
+            }
+            // Select accepts any integer condition. Preserve its full
+            // zero/nonzero test when producing an i8 comparison result.
+            let Some(z) = c.konst(c.ty(cond), 0) else { return Act::Keep };
+            return Act::Rewrite(InstData::Icmp { cc: if p { IntCC::Ne } else { IntCC::Eq }, args: [cond, z] });
+        }
+        let (rp, rq) = (ord_test(c.f, p, test), ord_test(c.f, q, test));
         let arm = |c: &mut Cx, v: Value, r: Option<Result<bool, InstData>>| -> Option<Value> {
             match r {
                 Some(Ok(x)) => c.konst(Type::I8, x as u128),
                 Some(Err(d)) => Some(c.ins(d, Type::I8)),
                 None => {
                     let x = c.ic(v)?;
-                    c.konst(Type::I8, fold::icmp(cc2, ty, x, k) as u128)
+                    c.konst(Type::I8, test(x) as u128)
                 }
             }
         };
@@ -1891,6 +1998,25 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     }
     if a == b {
         return res(c, matches!(cc, IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge));
+    }
+    if let Some(InstData::Unary { op: ext @ (UnaryOp::Uext | UnaryOp::Sext), arg: x, .. }) = c.def(a)
+        && let Some(InstData::Unary { op, arg: y, .. }) = c.def(b)
+        && ext == op && c.ty(x) == c.ty(y)
+    {
+        // Zero extension puts the source's unsigned order in the wider
+        // type's nonnegative range. Sign extension preserves both orders.
+        let cc = if ext == UnaryOp::Uext {
+            match cc {
+                IntCC::Slt => IntCC::Ult,
+                IntCC::Sle => IntCC::Ule,
+                IntCC::Sgt => IntCC::Ugt,
+                IntCC::Sge => IntCC::Uge,
+                _ => cc,
+            }
+        } else {
+            cc
+        };
+        return Act::Rewrite(InstData::Icmp { cc, args: [x, y] });
     }
     // Two addresses into the same symbol (`symbol_addr @s+k`, through
     // constant adds): equality is decided by the offsets.
@@ -1958,6 +2084,12 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
         IntCC::Eq if um < k => return res(c, false),
         IntCC::Ne if um < k => return res(c, true),
         _ => {}
+    }
+    if cc.is_signed() && um <= smax {
+        let lo = fold::icmp(cc, ty, 0, k);
+        if lo == fold::icmp(cc, ty, um, k) {
+            return res(c, lo);
+        }
     }
     // Canonical forms.
     match (cc, k) {
@@ -2086,28 +2218,84 @@ fn compare_at(f: &Function, cmp: Value, v: Value, k: u128) -> Option<bool> {
     Some(fold::icmp(cc, ty, mask(ty, k.wrapping_sub(vo).wrapping_add(xo)), bound))
 }
 
-/// `x == k` and-ed with another compare of `x` (or of `x + k1`) against a
-/// constant: the other compare is decided by `x == k`.
-fn band_of_compares(c: &mut Cx, a: Value, b: Value) -> Option<Act> {
+fn combine_compares(c: &mut Cx, op: BinaryOp, a: Value, b: Value) -> Option<Act> {
+    use IntCC::*;
     let cmp = |c: &Cx, v: Value| match c.def(v) {
-        Some(InstData::Icmp { cc, args: [x, y] }) => c.ic(y).map(|k| (cc, x, k)),
+        Some(InstData::Icmp { cc, args: [x, y] }) => {
+            if let Some(k) = c.ic(y) { Some((cc, x, k)) } else { c.ic(x).map(|k| (cc.swap(), y, k)) }
+        }
         _ => None,
     };
-    let (ea, eb) = (cmp(c, a)?, cmp(c, b)?);
-    for ((cc1, x1, k1), keep) in [(ea, a), (eb, b)] {
-        if cc1 != IntCC::Eq {
-            continue;
-        }
-        let cmp = if keep == a { b } else { a };
-        if let Some(matches) = compare_at(c.f, cmp, x1, k1) {
-            return Some(if matches {
-                Act::Replace(keep)
-            } else {
-                c.konst(Type::I8, 0).map_or(Act::Keep, Act::Replace)
-            });
+    let (left, right) = (cmp(c, a)?, cmp(c, b)?);
+    let outside = op == BinaryOp::Bor;
+    if !outside {
+        // An equality decides a second comparison of the same value or
+        // of an offset from it.
+        for ((cc, x, k), keep, other) in [(left, a, b), (right, b, a)] {
+            if cc == Eq && let Some(matches) = compare_at(c.f, other, x, k) {
+                return Some(if matches { Act::Replace(keep) } else { Act::Replace(c.konst(Type::I8, 0)?) });
+            }
         }
     }
-    None
+
+    let ((cc1, x, k1), (cc2, y, k2)) = (left, right);
+    if x != y || !c.single_use(a) || !c.single_use(b) {
+        return None;
+    }
+    let ty = c.ty(x);
+    let (cc1, cc2) = if outside { (cc1.inverse(), cc2.inverse()) } else { (cc1, cc2) };
+    if cc1 == Ne && cc2 == Ne {
+        // Two keys differing in one bit share a masked key, for example
+        // ASCII upper- and lowercase letters. Adjacent keys share a range.
+        let diff = k1 ^ k2;
+        if diff == 1 && k1.min(k2) == 0 {
+            return range_check(c, x, 0, 1, !outside);
+        }
+        if diff.is_power_of_two() {
+            let k = c.konst(ty, k1 & k2)?;
+            let key = c.bin_imm(BinaryOp::Band, x, !diff)?;
+            return Some(Act::Rewrite(InstData::Icmp { cc: if outside { Eq } else { Ne }, args: [key, k] }));
+        }
+        for (lo, hi) in [(k1, k2), (k2, k1)] {
+            if mask(ty, lo.wrapping_add(1)) == hi {
+                return range_check(c, x, lo, hi, !outside);
+            }
+        }
+        return None;
+    }
+
+    let (lo, hi, signed) = fold::inclusive_bounds(ty, (cc1, k1), (cc2, k2))
+        .or_else(|| fold::inclusive_bounds(ty, (cc2, k2), (cc1, k1)))?;
+    if fold::icmp(if signed { Sgt } else { Ugt }, ty, lo, hi) {
+        return Some(Act::Replace(c.konst(Type::I8, outside as u128)?));
+    }
+    range_check(c, x, lo, hi, outside)
+}
+
+/// The modular distance from `lo` is at most the distance to `hi` for
+/// exactly the values in the interval. This also works across signed zero.
+fn range_check(c: &mut Cx, x: Value, lo: u128, hi: u128, outside: bool) -> Option<Act> {
+    use IntCC::*;
+    let ty = c.ty(x);
+    let span = mask(ty, hi.wrapping_sub(lo));
+    if span == mask(ty, u128::MAX) {
+        return Some(Act::Replace(c.konst(Type::I8, !outside as u128)?));
+    }
+    let (value, bound, cc) = if span == 0 {
+        (x, lo, if outside { Ne } else { Eq })
+    } else {
+        let value = if lo == 0 {
+            x
+        } else if ty == Type::I128 {
+            // Legalization expands a wide add and compare into several ops.
+            return None;
+        } else {
+            c.bin_imm(BinaryOp::Iadd, x, lo.wrapping_neg())?
+        };
+        (value, span, if outside { Ugt } else { Ule })
+    };
+    let bound = c.konst(ty, bound)?;
+    Some(Act::Rewrite(InstData::Icmp { cc, args: [value, bound] }))
 }
 
 /// `v` is nonzero exactly when bit `k` of `x` is set: `x & (1 << k)`,
@@ -2148,11 +2336,18 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     if a == b {
         return Act::Replace(a);
     }
+    let cmp = c.def(cond);
+    let same = |p, q| p == q || iconst_of(c.f, p).is_some_and(|k| iconst_of(c.f, q) == Some(k));
     // `x != y ? x < y : false` is `x < y`: the arm taken when the operands
     // are equal is what the other arm's compare of them gives then (the
     // last step of `a.cmp(b) == Less` on a key of several fields).
-    if let Some(InstData::Icmp { cc: ec @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) = c.def(cond) {
+    if let Some(InstData::Icmp { cc: ec @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) = cmp {
         let (on_eq, other) = if ec == IntCC::Eq { (a, b) } else { (b, a) };
+        // The equality arm gives the same value as the other arm when
+        // both compare operands are also the two selected values.
+        if (same(x, on_eq) && same(y, other)) || (same(y, on_eq) && same(x, other)) {
+            return Act::Replace(other);
+        }
         if let (Some(k), Some(InstData::Icmp { cc, args: [p, q] })) = (c.ic(on_eq), c.def(other)) {
             let (x, y, p, q) = (c.f.resolve(x), c.f.resolve(y), c.f.resolve(p), c.f.resolve(q));
             let when_equal = matches!(cc, IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge);
@@ -2161,7 +2356,31 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
             }
         }
     }
-    match c.def(cond) {
+    // Canonicalize clamps with a literal bound. Keep a shared comparison
+    // so the select can use the same flags as its peers.
+    if matches!(ty, Type::I32 | Type::I64)
+        && let Some(InstData::Icmp { mut cc, args: [x, y] }) = cmp
+        && c.ic(y).is_some()
+        && c.single_use(cond)
+    {
+        let swapped = same(x, b) && same(y, a);
+        if swapped || (same(x, a) && same(y, b)) {
+            if swapped {
+                cc = cc.swap();
+            }
+            let op = match cc {
+                IntCC::Ult | IntCC::Ule => Some(BinaryOp::Umin),
+                IntCC::Ugt | IntCC::Uge => Some(BinaryOp::Umax),
+                IntCC::Slt | IntCC::Sle => Some(BinaryOp::Smin),
+                IntCC::Sgt | IntCC::Sge => Some(BinaryOp::Smax),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return Act::Rewrite(InstData::Binary { op, args: [a, b] });
+            }
+        }
+    }
+    match cmp {
         Some(InstData::Icmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) if c.ic(y) == Some(0) => {
             let (p, q) = if cc == IntCC::Ne { (a, b) } else { (b, a) };
             return Act::Rewrite(InstData::Select { cond: x, args: [p, q] });
@@ -2200,6 +2419,34 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
                 return Act::Rewrite(InstData::Unary { op: UnaryOp::Uext, ty, arg: n });
             }
             _ => {}
+        }
+        // A materialized boolean condition already supplies the bit an
+        // AND/OR needs. Comparisons can feed a select directly as flags.
+        if ty == Type::I8 && !matches!(cmp, Some(InstData::Icmp { .. } | InstData::Fcmp { .. })) {
+            use BinaryOp::{Band, Bor, Bxor};
+            let rule = match (c.ic(a), c.ic(b)) {
+                (Some(1), _) => Some((Bor, b, false)),
+                (Some(0), _) => Some((Band, b, true)),
+                (_, Some(0)) => Some((Band, a, false)),
+                (_, Some(1)) => Some((Bor, a, true)),
+                _ => None,
+            };
+            if let Some((op, arm, invert)) = rule
+                && is_bool(c.f, arm)
+                // Testing a lone mask can feed the select without
+                // materializing a boolean to invert for the OR.
+                && !(invert && op == Bor && c.single_use(cond) && matches!(cmp, Some(InstData::Binary { op: Band, .. })))
+            {
+                let cond = if invert && op == Band {
+                    c.ins(InstData::Unary { op: UnaryOp::Bnot, ty, arg: cond }, ty)
+                } else if invert {
+                    let Some(v) = c.bin_imm(Bxor, cond, 1) else { return Act::Keep };
+                    v
+                } else {
+                    cond
+                };
+                return Act::Rewrite(InstData::Binary { op, args: [cond, arm] });
+            }
         }
         // Counting: `c ? x + 1 : x` is `x + c` (and `c ? x : x + 1` is
         // `x + !c`) for a 0/1 condition.
@@ -2511,5 +2758,223 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             Act::Keep
         }
         _ => Act::Keep,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Val, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    fn check<const N: usize>(src: &str, cases: impl IntoIterator<Item = [Val; N]>) -> String {
+        let before = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        verify_module(&before).unwrap();
+        let id = before.decls.func_by_name("f").unwrap();
+        let mut after = before.clone();
+        let f = after.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O2, attrs: None };
+        crate::run_pass("instcombine", f, &cx);
+        crate::run_pass("dce", f, &cx);
+        assert!(!crate::run_pass("instcombine", f, &cx), "{src}\n{f}");
+        let ir = f.to_string();
+        verify_module(&after).unwrap();
+        for args in cases {
+            let original = run_outcome(&before, id, &args, 100).result.unwrap();
+            let optimized = run_outcome(&after, id, &args, 100).result.unwrap();
+            assert_eq!(original, optimized, "{args:?}\n{src}\n{ir}");
+        }
+        ir
+    }
+
+    #[test]
+    fn merges_intervals_and_two_key_tests() {
+        for (lo, hi, a, b, op, expected) in [
+            (48, 57, "uge x, lo", "ule x, hi", "band", "icmp ule"),
+            (48, 57, "ult x, lo", "ult hi, x", "bor", "icmp ugt"),
+            (-5, 9, "sgt x, lo", "sge hi, x", "band", "icmp ule"),
+            (-128, -100, "sle x, lo", "sge x, hi", "bor", "icmp ugt"),
+            (127, -128, "sge x, lo", "sle x, hi", "band", "iconst.i8 0"),
+            (250, 250, "ule x, hi", "uge x, lo", "band", "icmp eq"),
+            (0, 250, "ugt x, lo", "ult x, hi", "band", "icmp ule"),
+            (0, 1, "eq x, lo", "eq x, hi", "bor", "icmp ule"),
+            (0, 255, "eq x, lo", "eq x, hi", "bor", "icmp ule"),
+            (97, 65, "eq x, lo", "eq x, hi", "bor", "icmp eq"),
+            (97, 65, "ne x, lo", "ne x, hi", "band", "icmp ne"),
+            (3, 4, "eq x, lo", "eq x, hi", "bor", "icmp ule"),
+            (4, 7, "eq x, lo", "eq x, hi", "bor", "bor"),
+            (1, 63, "sge x, lo", "ule x, hi", "band", "band"),
+        ] {
+            let src = format!(
+                "func @f(i8) -> i8 export {{\nblock0(x: i8):\n  lo = iconst.i8 {lo}\n  hi = iconst.i8 {hi}\n  \
+                 a = icmp {a}\n  b = icmp {b}\n  r = {op} b, a\n  return r\n}}"
+            );
+            let ir = check(&src, (0..=255).map(|x| [Val::new(Type::I8, x)]));
+            assert!(ir.contains(expected), "{src}\n{ir}");
+            let compares = match expected {
+                "band" | "bor" => 2,
+                "iconst.i8 0" => 0,
+                _ => 1,
+            };
+            assert_eq!(ir.matches("icmp").count(), compares, "{src}\n{ir}");
+        }
+    }
+
+    #[test]
+    fn range_merging_preserves_a_compare_shared_through_a_folded_select() {
+        let src = r#"
+func @f(i32) -> i8, i8 export {
+block0(x: i32):
+  lo = iconst.i32 48
+  hi = iconst.i32 57
+  t = iconst.i8 1
+  f = iconst.i8 0
+  lower = icmp uge x, lo
+  upper = icmp ule x, hi
+  shared = select t, lower, f
+  inside = band shared, upper
+  return shared, inside
+}
+"#;
+        let ir = check(src, [0, 47, 48, 57, 58, u32::MAX as u128].map(|x| [Val::new(Type::I32, x)]));
+        assert!(ir.contains("band"), "{ir}");
+        assert!(!ir.contains("select"), "{ir}");
+    }
+
+    #[test]
+    fn compares_constant_select_arms_using_full_condition_truth() {
+        for &cc in IntCC::ALL {
+            for (k, reverse) in [(-1, false), (0, true), (1, false)] {
+                let args = if reverse { "k, s" } else { "s, k" };
+                let src = format!(
+                    "func @f(i128) -> i8 export {{\nblock0(c: i128):\n  a = iconst.i128 -1\n  b = iconst.i128 0\n  \
+                     s = select c, a, b\n  k = iconst.i128 {k}\n  r = icmp {} {args}\n  return r\n}}",
+                    cc.name()
+                );
+                let conds = [0, 1, 2, 1 << 64, 1 << 127, u128::MAX];
+                let ir = check(&src, conds.map(|x| [Val::new(Type::I128, x)]));
+                assert!(!ir.contains("select"), "{src}\n{ir}");
+            }
+        }
+    }
+
+    #[test]
+    fn simplifies_selects_of_compared_values() {
+        for (cc, args, expected) in [
+            ("ule", "x, k2", "umin"),
+            ("ugt", "k2, x", "umin"),
+            ("ult", "k2, x", "umax"),
+            ("sle", "x, k2", "smin"),
+            ("sge", "x, k2", "smax"),
+            ("slt", "k2, x", "smax"),
+            ("eq", "k2, x", "return v0"),
+            ("ne", "x, k2", "return v0"),
+        ] {
+            let src = format!(
+                "func @f(i64) -> i64 export {{\nblock0(x: i64):\n  k = iconst.i64 47\n  k2 = iconst.i64 47\n  \
+                 c = icmp {cc} x, k\n  r = select c, {args}\n  return r\n}}"
+            );
+            let ir = check(
+                &src,
+                [0, 1, 46, 47, 48, i64::MAX as u64, 1 << 63, u64::MAX].map(|x| [Val::u64(x)]),
+            );
+            assert!(ir.contains(expected), "{src}\n{ir}");
+            assert!(!ir.contains("select"), "{src}\n{ir}");
+        }
+    }
+
+    #[test]
+    fn folds_the_sign_test_of_a_bounded_absolute_value() {
+        for (limit, folds) in [(127, true), (255, false)] {
+            let src = format!(
+                "func @f(i8) -> i8 export {{\nblock0(x: i8):\n  k = iconst.i8 {limit}\n  a = band x, k\n  \
+                 z = iconst.i8 0\n  c = icmp slt a, z\n  n = ineg.i8 a\n  r = select c, n, a\n  return r\n}}"
+            );
+            let ir = check(&src, (0..=255).map(|x| [Val::new(Type::I8, x)]));
+            assert_eq!(!ir.contains("select"), folds, "{src}\n{ir}");
+        }
+    }
+
+    #[test]
+    fn boolean_selects_require_boolean_operands() {
+        for (a, b, op) in [("one", "y", "bor"), ("zero", "y", "band"), ("y", "zero", "band"), ("y", "one", "bor")] {
+            for (cond, arm, folds) in [("c", "y", true), ("raw", "y", false), ("c", "other", false)] {
+                let src = format!(
+                    "func @f(i8, i8) -> i8 export {{\nblock0(raw: i8, other: i8):\n  one = iconst.i8 1\n  zero = iconst.i8 0\n  \
+                     shift = iconst.i8 7\n  c = ushr raw, shift\n  y = band other, one\n  r = select {cond}, {}, {}\n  return r\n}}",
+                    if a == "y" { arm } else { a }, if b == "y" { arm } else { b }
+                );
+                let cases = [0, 1, 2, 127, 128, 255];
+                let ir = check(&src, cases.into_iter().flat_map(|x| cases.map(move |y| [Val::new(Type::I8, x), Val::new(Type::I8, y)])));
+                assert_eq!(!ir.contains("select"), folds, "{src}\n{ir}");
+                if folds {
+                    assert!(ir.contains(op), "{src}\n{ir}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_flags_fold_only_for_proven_bounds() {
+        let cases = [
+            ("uadd", "band", 127, 128, true),
+            ("uadd", "band", 128, 128, false),
+            ("usub", "bor", 128, 127, true),
+            ("usub", "bor", 64, 127, false),
+            ("sadd", "band", 63, 64, true),
+            ("sadd", "band", 127, 64, false),
+            ("ssub", "band", 127, 127, true),
+            ("ssub", "band", 255, 127, false),
+        ];
+        for (op, lhs, a, b, folds) in cases {
+            let src = format!(
+                "func @f(i8, i8) -> i8, i8 export {{\nblock0(x: i8, y: i8):\n  l = iconst.i8 {a}\n  h = iconst.i8 {b}\n  \
+                 p = {lhs} x, l\n  q = band y, h\n  r, o = {op}_overflow p, q\n  return r, o\n}}"
+            );
+            let inputs = (0..=255).flat_map(|x| (0..=255).map(move |y| [Val::new(Type::I8, x), Val::new(Type::I8, y)]));
+            let ir = check(&src, inputs);
+            assert_eq!(!ir.contains("_overflow"), folds, "{src}\n{ir}");
+        }
+    }
+
+    #[test]
+    fn overflow_and_extension_folds_at_i128() {
+        let values = [0, 1, i64::MAX as u64, 1 << 63, u64::MAX];
+        for (ext, op) in [("sext", "sadd"), ("sext", "ssub"), ("uext", "uadd")] {
+            let src = format!(
+                "func @f(i64, i64) -> i128, i8 export {{\nblock0(x: i64, y: i64):\n  a = {ext}.i128 x\n  b = {ext}.i128 y\n  \
+                 r, o = {op}_overflow a, b\n  return r, o\n}}"
+            );
+            let ir = check(&src, values.into_iter().flat_map(|x| values.map(move |y| [Val::u64(x), Val::u64(y)])));
+            assert!(!ir.contains("_overflow"), "{src}\n{ir}");
+        }
+        for op in ["uadd", "sadd", "usub", "ssub"] {
+            let src = format!(
+                "func @f(i128) -> i128, i8 export {{\nblock0(x: i128):\n  one = iconst.i128 1\n  \
+                 r, o = {op}_overflow x, one\n  return r, o\n}}"
+            );
+            let wide = [0, 1, i128::MAX as u128, i128::MIN as u128, u128::MAX];
+            let ir = check(&src, wide.map(|x| [Val::new(Type::I128, x)]));
+            assert!(ir.contains("_overflow"), "{src}\n{ir}");
+        }
+        for &cc in IntCC::ALL {
+            for (a, b) in [("uext", "uext"), ("sext", "sext"), ("sext", "uext")] {
+                let src = format!(
+                    "func @f(i64, i64) -> i8 export {{\nblock0(x: i64, y: i64):\n  p = {a}.i128 x\n  q = {b}.i128 y\n  \
+                     r = icmp {} p, q\n  return r\n}}",
+                    cc.name()
+                );
+                let ir = check(&src, values.into_iter().flat_map(|x| values.map(move |y| [Val::u64(x), Val::u64(y)])));
+                assert_eq!(!ir.contains("ext.i128"), a == b, "{src}\n{ir}");
+            }
+        }
+        for op in ["band", "bor", "bxor"] {
+            let src = format!(
+                "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  a = sext.i128 x\n  b = uext.i128 y\n  \
+                 w = {op} a, b\n  r = trunc.i64 w\n  return r\n}}"
+            );
+            let ir = check(&src, values.into_iter().flat_map(|x| values.map(move |y| [Val::u64(x), Val::u64(y)])));
+            assert!(!ir.contains("i128") && !ir.contains("trunc"), "{src}\n{ir}");
+        }
     }
 }

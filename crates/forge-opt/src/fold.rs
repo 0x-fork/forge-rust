@@ -328,6 +328,39 @@ pub fn icmp(cc: IntCC, ty: Type, a: u128, b: u128) -> bool {
     }
 }
 
+/// Inclusive bounds for a lower and an upper integer comparison. The
+/// caller checks whether the bounds are ordered, using the returned signedness.
+pub(crate) fn inclusive_bounds(
+    ty: Type,
+    (lower, lo): (IntCC, u128),
+    (upper, hi): (IntCC, u128),
+) -> Option<(u128, u128, bool)> {
+    use IntCC::*;
+    if lower.is_signed() != upper.is_signed() && lower != Ne && upper != Ne {
+        return None;
+    }
+    let signed = lower.is_signed() || upper.is_signed();
+    let (min, max) = if signed {
+        (signed_min_bits(ty), signed_max_bits(ty))
+    } else {
+        (0, mask(ty, u128::MAX))
+    };
+    // A strict comparison at an extreme can already have become `ne`.
+    let lo = match lower {
+        Uge | Sge => lo,
+        Ugt | Sgt if lo != max => mask(ty, lo.wrapping_add(1)),
+        Ne if lo == min => mask(ty, lo.wrapping_add(1)),
+        _ => return None,
+    };
+    let hi = match upper {
+        Ule | Sle => hi,
+        Ult | Slt if hi != min => mask(ty, hi.wrapping_sub(1)),
+        Ne if hi == max => mask(ty, hi.wrapping_sub(1)),
+        _ => return None,
+    };
+    Some((lo, hi, signed))
+}
+
 pub fn fcmp(cc: FloatCC, ty: Type, a: u128, b: u128) -> bool {
     // Decode binary16 numerically; its raw bits are not a binary64 value.
     let half = |v: u128| {
@@ -469,8 +502,25 @@ pub fn splat_value(shape: VecShape, v: u128) -> Option<u128> {
 }
 
 #[cfg(test)]
-mod half_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn strict_bounds_stop_at_integer_extremes() {
+        use IntCC::*;
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128] {
+            let umax = mask(ty, u128::MAX);
+            let (smin, smax) = (signed_min_bits(ty), signed_max_bits(ty));
+            assert_eq!(inclusive_bounds(ty, (Ugt, umax), (Ule, umax)), None);
+            assert_eq!(inclusive_bounds(ty, (Uge, 0), (Ult, 0)), None);
+            assert_eq!(inclusive_bounds(ty, (Sgt, smax), (Sle, smax)), None);
+            assert_eq!(inclusive_bounds(ty, (Sge, smin), (Slt, smin)), None);
+            assert_eq!(inclusive_bounds(ty, (Sgt, umax), (Slt, 1)), Some((0, 0, true)));
+            assert_eq!(inclusive_bounds(ty, (Ne, 0), (Ult, umax)), Some((1, umax - 1, false)));
+            assert_eq!(inclusive_bounds(ty, (Sge, 0), (Ule, umax)), None);
+        }
+    }
+
     #[test]
     fn half_constants_are_not_double_bits() {
         assert_eq!(unary(UnaryOp::Fneg, Type::F16, Type::F16, 0x3c00), None);
