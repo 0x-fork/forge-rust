@@ -23,7 +23,7 @@ use forge_codegen::regalloc::{
     INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
 use forge_codegen::{
-    CodegenError, CompiledFunction, Loc, Operand, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
+    CodegenError, CompiledFunction, Edit, Loc, Operand, OperandKind, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
     RelocKind, RelocTarget, UnwindInfo,
 };
 use forge_ir::Function;
@@ -134,6 +134,41 @@ struct Frame {
     spill_base: u32,
 }
 
+/// Full X-register values. Scratch, frame, link and stack registers may
+/// change during instruction expansion and never enter this table.
+#[derive(Default)]
+struct IntConstants {
+    known: u32,
+    values: [u64; 29],
+}
+
+impl IntConstants {
+    fn get(&self, r: PReg) -> Option<u64> {
+        if r == XZR { return Some(0); }
+        (r.0 < 29 && self.known & (1 << r.0) != 0).then(|| self.values[r.index()])
+    }
+
+    fn set(&mut self, r: PReg, value: Option<u64>) {
+        if r.0 >= 29 || r == X16 || r == X17 { return; }
+        if let Some(value) = value {
+            self.values[r.index()] = value;
+            self.known |= 1 << r.0;
+        } else {
+            self.known &= !(1 << r.0);
+        }
+    }
+
+    fn register_holding(&self, value: u64) -> Option<PReg> {
+        let mut known = self.known;
+        while known != 0 {
+            let i = known.trailing_zeros() as usize;
+            if self.values[i] == value { return Some(PReg(i as u8)); }
+            known &= known - 1;
+        }
+        None
+    }
+}
+
 struct Emitter<'a> {
     insts: &'a [MInst],
     infos: &'a [CallInfo],
@@ -142,16 +177,10 @@ struct Emitter<'a> {
     win_epilogues: &'a mut Vec<u32>,
     remat_def: &'a [u32],
     arg_only: &'a [bool],
-    /// Copy tracking inside a block: `copies[r]` is the register whose value
+    /// Within a single-predecessor path, `copies[r]` is the register whose value
     /// `r` currently duplicates (NO_COPY if unknown).
     copies: [u8; 64],
-    /// Inside a block: bit `r` is set while x`r` is known to hold zero (a
-    /// zero the emitter materialized, or a copy of one), so a compare with
-    /// it and its branch can be one `cbz` (see [`Emitter::zero_test`]).
-    /// Every write of a register clears its bit with its copy relations
-    /// ([`Emitter::cp_def`]); x16 and x17, which the emitter also writes on
-    /// its own, are never tracked (see [`Emitter::zero_bit`]).
-    zeros: u32,
+    constants: IntConstants,
     pub removed_moves: u32,
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
@@ -325,6 +354,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         lc.call_infos = infos;
         debug_assert_eq!(k, allocs.len());
     }
+    fold_result_copies(lc, &mut ec.ra_out.edits);
     let frame = layout_frame(lc, ec, f);
     compute_forwarding(lc, ec);
     // 0: short branches; 2: every conditional branch long.
@@ -360,7 +390,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             remat_def: &ec.remat_def,
             arg_only: &ec.arg_only,
             copies: [NO_COPY; 64],
-            zeros: 0,
+            constants: IntConstants::default(),
             removed_moves: 0,
             code: &mut ec.code,
             fixups: &mut ec.fixups,
@@ -2365,15 +2395,15 @@ fn emit_body(
             em.lines.push((em.code.len() as u32, loc));
         }
         let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
-        em.copies = [NO_COPY; 64];
-        em.zeros = 0;
-        if !(pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id)) {
+        if !inherits {
+            em.copies = [NO_COPY; 64];
+            em.constants.known = 0;
             em.last_cmp = None;
         }
         targets_of(mb, &mut prev_targets);
         let mut skip_at = NONE;
         // An increment held back for the access that absorbs it (see
-        // `bumped_access_at`): its position, the access's, the word.
+        // `post_index_at`): its position, the access's, the word.
         let mut bumped: Option<(u32, u32, u32)> = None;
         // Constants materialized straight into the registers of the block
         // parameters they are passed to (see `const_arg_forward`): the
@@ -2394,9 +2424,6 @@ fn emit_body(
                     && let Loc::Reg(a) = e.from
                     && let Some(&(_, v)) = fwd.iter().find(|x| x.0 == a)
                 {
-                    if let Loc::Reg(b) = e.to {
-                        em.cp_def(b);
-                    }
                     em.remat(v, e.to)?;
                     ek += 1;
                     continue;
@@ -2412,10 +2439,9 @@ fn emit_body(
                 }
                 match (e.from, e.to) {
                     (Loc::Reg(a), Loc::Reg(b)) if is_fpr(a) == is_fpr(b) => {
-                        if !em.cp_mov(b, a) {
-                            em.emit_edit(e.from, e.to, vec)?;
-                        }
+                        em.copy(b, a);
                     }
+                    (Loc::Remat(v), to) => em.remat(v, to)?,
                     (_, Loc::Reg(b)) => {
                         em.cp_def(b);
                         em.emit_edit(e.from, e.to, vec)?;
@@ -2433,22 +2459,31 @@ fn emit_body(
                 if i == j {
                     bumped = None;
                     em.track_flags(&mi);
+                    em.track_flags(&lc.insts[at as usize]);
                     em.cp_after(&mi);
                     em.cp_after(&lc.insts[at as usize]);
                     em.put(word);
                     continue;
                 }
             } else if skip_at == NONE
-                && !em.no_bumped
-                && let Some((j, word)) = bumped_access_at(lc, edits, ek, i, mb.end, em.infos)
+                && let Some((j, word, bump_first)) = post_index_at(lc, edits, ek, i, mb.end, !em.no_bumped)
             {
-                bumped = Some((i, j, word));
+                if bump_first {
+                    bumped = Some((i, j, word));
+                } else {
+                    em.track_flags(&mi);
+                    em.track_flags(&lc.insts[j as usize]);
+                    em.cp_after(&mi);
+                    em.cp_after(&lc.insts[j as usize]);
+                    em.put(word);
+                    skip_at = j;
+                }
                 continue;
             }
             // A constant whose register is written again before any read
             // (a hoisted constant whose interval was split right away).
             if let MInst::LoadConst { rd, .. } = mi
-                && const_is_dead(lc, edits, i, mb.end, rd.to_preg(), em.infos)
+                && overwritten_before_read(lc, &edits[ek..], i + 1, mb.end, rd.to_preg())
             {
                 continue;
             }
@@ -2459,28 +2494,18 @@ fn emit_body(
                 fwd.push((rd.to_preg(), v));
                 continue;
             }
-            // `ldr/str rt, [rn]; ...; add rn, rn, #k`: post-index access,
-            // when the instructions in between leave `rn` alone.
-            if skip_at == NONE
-                && let Some((j, word)) = post_index_at(lc, edits, ek, i, mb.end, em.infos)
-            {
-                em.track_flags(&mi);
-                em.track_flags(&lc.insts[j as usize]);
-                em.cp_after(&mi);
-                em.cp_after(&lc.insts[j as usize]);
-                em.put(word);
-                skip_at = j;
-                continue;
-            }
-            // Slice ordering needs both the length difference and the shorter
-            // length. SUBS provides the difference and sets the flags for CSEL.
+            // Compute a value and its comparison in one flag-setting ALU
+            // instruction. A comparison of the result with zero can share N/Z
+            // only when the subsequent condition cannot observe carry/overflow.
             if skip_at == NONE && bumped.is_none() && i + 1 < mb.end
                 && edits.get(ek).is_none_or(|e| e.gap != i + 1)
-                && let Some(fused) = sub_with_compare(mi, lc.insts[i as usize + 1])
+                && let cmp = lc.insts[i as usize + 1]
+                && is_compare(&cmp)
+                && let Some((fused, exact)) = alu_with_compare(mi, cmp, &lc.insts[i as usize + 2..mb.end as usize])
             {
                 em.emit_inst(&fused, next, forward, &lc.jt_targets)?;
                 em.cp_after(&mi);
-                em.last_cmp = Some(lc.insts[i as usize + 1]);
+                em.last_cmp = exact.then_some(cmp);
                 skip_at = i + 1;
                 continue;
             }
@@ -2549,22 +2574,14 @@ fn emit_body(
                 }
             }
             em.track_flags(&mi);
-            // (A copy relation recorded by a 64-bit move never makes a later
-            // 128-bit move look redundant: a register holds one value, of
-            // one class, until it is redefined, which clears its relations.)
             match mi {
                 MInst::Mov { rd, rm: rn } | MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => {
-                    let (d, s) = (rd.to_preg(), rn.to_preg());
-                    if !em.cp_mov(d, s) {
-                        em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
-                    }
+                    em.copy(rd.to_preg(), rn.to_preg());
                 }
+                MInst::LoadConst { sz, rd, value } => em.int_const(hw(rd.to_preg()), value, sz),
                 _ => {
                     em.emit_inst(&mi, next, forward, &lc.jt_targets)?;
                     em.cp_after(&mi);
-                    if let MInst::LoadConst { sz, rd, value } = mi {
-                        em.note_const(rd.to_preg(), value, sz);
-                    }
                 }
             }
         }
@@ -2572,47 +2589,108 @@ fn emit_body(
     Ok(())
 }
 
-/// `r`, just defined by instruction `i`, is redefined before any read in
-/// the rest of the block (edits included); a branch, call or return counts
-/// as a read.
-fn const_is_dead(lc: &LowerCtx, edits: &[forge_codegen::Edit], i: u32, end: u32, r: PReg, infos: &[CallInfo]) -> bool {
-    let mut k = edits.partition_point(|e| e.gap <= i);
-    for j in i + 1..end {
-        while k < edits.len() && edits[k].gap < j {
-            k += 1;
+/// Integer results whose destination is independent of their inputs. Each of
+/// these instructions reads its inputs before writing the result, even when
+/// the new destination doubles as an input (e.g. the base of a load).
+fn copyable_result(mi: &mut MInst) -> Option<&mut Reg> {
+    match mi {
+        MInst::AluRRR { rd, .. } | MInst::AluRRRShift { rd, .. } | MInst::AluRRRExt { rd, .. }
+        | MInst::AluRRImm12 { rd, .. } | MInst::AluRRImmLogic { rd, .. } | MInst::AluRRRR { rd, .. }
+        | MInst::BitRR { rd, .. } | MInst::Bfm { rd, .. } | MInst::Extr { rd, .. }
+        | MInst::LoadConst { rd, .. } | MInst::Mov { rd, .. } | MInst::CSel { rd, .. }
+        | MInst::Load { rd, .. } | MInst::StackAddr { rd, .. } | MInst::SymbolAddr { rd, .. } => Some(rd),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AllocSite {
+    Inst(usize),
+    Edit(usize),
+}
+
+/// Coalesce adjacent physical definitions and copies, including allocator
+/// edits between machine instructions. Leave instruction indices intact for
+/// rematerialization and branch fixups. A self-copy emits no code.
+fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
+    let int = |r: PReg| is_ra_preg(r) && !is_fpr(r);
+    for mb in &lc.mblocks {
+        let mut previous = None;
+        let mut k = edits.partition_point(|e| e.gap < mb.start);
+        for i in mb.start..mb.end {
+            let first = k;
+            while k < edits.len() && edits[k].gap == i { k += 1; }
+            for site in (first..k).map(AllocSite::Edit).chain(std::iter::once(AllocSite::Inst(i as usize))) {
+                let (result, source) = match site {
+                    AllocSite::Inst(j) => {
+                        let source = match lc.insts[j] {
+                            MInst::Mov { rm, .. } => Some(rm.to_preg()),
+                            MInst::FMov { rd, rn } | MInst::VMov { rd, rn } if rd == rn => continue,
+                            _ => None,
+                        };
+                        (copyable_result(&mut lc.insts[j]).map(|r| r.to_preg()), source)
+                    }
+                    AllocSite::Edit(j) => match edits[j] {
+                        Edit { to: Loc::Reg(d), from, class: RegClass::Int, .. } => {
+                            (Some(d), if let Loc::Reg(s) = from { Some(s) } else { None })
+                        }
+                        _ => (None, None),
+                    },
+                };
+                if let (Some(d), Some(s)) = (result, source) {
+                    if d == s { continue; }
+                    if int(d) && int(s) && let Some((last, producer)) = previous && last == s {
+                        let (start, rest) = match site {
+                            AllocSite::Inst(_) => (i + 1, &edits[k..]),
+                            AllocSite::Edit(j) => (i, &edits[j + 1..]),
+                        };
+                        if overwritten_before_read(lc, rest, start, mb.end.min(start.saturating_add(32)), s) {
+                            match producer {
+                                AllocSite::Inst(j) => *copyable_result(&mut lc.insts[j]).unwrap() = Reg::preg(d),
+                                AllocSite::Edit(j) => edits[j].to = Loc::Reg(d),
+                            }
+                            match site {
+                                AllocSite::Inst(j) => lc.insts[j] = MInst::Mov { rd: Reg::preg(d), rm: Reg::preg(d) },
+                                AllocSite::Edit(j) => edits[j].from = Loc::Reg(d),
+                            }
+                            previous = Some((d, producer));
+                            continue;
+                        }
+                    }
+                }
+                previous = result.filter(|&r| int(r)).map(|r| (r, site));
+            }
         }
+    }
+    edits.retain(|e| e.from != e.to);
+}
+
+/// Look for a kill of `r` before its next use. `edits` starts immediately
+/// after the definition or copy being checked, possibly part-way through a
+/// gap. Successors may read any live-out. Calls and returns have ABI uses.
+fn overwritten_before_read(lc: &LowerCtx, edits: &[Edit], start: u32, end: u32, r: PReg) -> bool {
+    if !is_ra_preg(r) { return false; }
+    let mut k = 0;
+    for j in start..end {
         while k < edits.len() && edits[k].gap == j {
             let e = edits[k];
-            if e.from == Loc::Reg(r) {
-                return false;
-            }
-            if e.to == Loc::Reg(r) {
-                return true;
-            }
+            if e.from == Loc::Reg(r) { return false; }
+            if e.to == Loc::Reg(r) { return true; }
             k += 1;
         }
         let mut mi = lc.insts[j as usize];
-        if matches!(
-            mi,
-            MInst::Call { .. } | MInst::CallInd { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. }
-        ) {
-            return false;
-        }
+        if matches!(mi, MInst::Mov { rd, rm } if rd == rm) { continue; }
         let (mut used, mut def) = (false, false);
-        mi.visit_operands(infos, &mut |x, kind| {
+        mi.visit_operands(&lc.call_infos, &mut |x, kind| {
             if x.to_preg() == r {
-                if kind == forge_codegen::OperandKind::Use {
-                    used = true;
-                } else {
-                    def = true;
-                }
+                if kind == OperandKind::Use { used = true; } else { def = true; }
             }
         });
-        if used {
+        if used { return false; }
+        if def || matches!(mi, MInst::Ret { .. } | MInst::TailCall { .. }) { return true; }
+        if let Some(clobbers) = mi.clobbers(&lc.call_infos) { return clobbers.contains(r); }
+        if matches!(mi, MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::Raw { .. } | MInst::Trap { .. }) {
             return false;
-        }
-        if def {
-            return true;
         }
     }
     false
@@ -2686,151 +2764,104 @@ fn const_arg_forward(
 /// Window searched after a load/store for the increment of its base.
 const POST_INDEX_WINDOW: u32 = 4;
 
-/// The post-index form of the access at `i` and the position `j` of the
-/// increment of its base it absorbs: no edit at the gaps up to `j`, and
-/// the instructions between touch neither the base nor control flow.
-fn post_index_at(lc: &LowerCtx, edits: &[forge_codegen::Edit], ek: usize, i: u32, end: u32, infos: &[CallInfo]) -> Option<(u32, u32)> {
-    let a = &lc.insts[i as usize];
-    let rn = match *a {
-        MInst::Load { mem: AMode::RegOff { rn, off: 0 }, .. } | MInst::Store { mem: AMode::RegOff { rn, off: 0 }, .. } => rn.to_preg(),
+/// Fuse either access then increment, or increment then access at the old
+/// address. Only the increment moves. Intervening instructions must leave
+/// its register untouched, and each gap must be free of allocator edits.
+fn post_index_at(lc: &LowerCtx, edits: &[Edit], ek: usize, i: u32, end: u32, allow_bump_first: bool) -> Option<(u32, u32, bool)> {
+    let first = lc.insts[i as usize];
+    let (base, bump_first) = match first {
+        MInst::Load { mem, .. } | MInst::Store { mem, .. } | MInst::LoadPair { mem, .. } | MInst::StorePair { mem, .. } => {
+            let AMode::RegOff { rn, off: 0 } = mem else { return None };
+            (rn, false)
+        }
+        _ if allow_bump_first => (base_increment(first)?.0, true),
         _ => return None,
     };
-    let mut k = ek;
+    if !is_ra_preg(base.to_preg()) { return None; }
     for j in i + 1..end.min(i + 1 + POST_INDEX_WINDOW) {
-        while k < edits.len() && edits[k].gap < j {
-            k += 1;
-        }
-        if k < edits.len() && edits[k].gap == j {
-            return None;
-        }
-        let b = &lc.insts[j as usize];
-        if let Some(w) = post_index(a, b) {
-            return Some((j, w));
-        }
-        if matches!(
-            b,
-            MInst::Call { .. } | MInst::CallInd { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. }
-        ) {
-            return None;
-        }
-        let mut touches = false;
-        let mut m = *b;
-        m.visit_operands(infos, &mut |x, _| touches |= x.to_preg() == rn);
-        if touches {
-            return None;
-        }
-    }
-    None
-}
-
-/// The same access when the increment comes first: `add rn, rn, #k` at
-/// `i`, then a load/store at `[rn, #-k]` at the position returned (what
-/// `bump` makes of an iterator's `next`: the pointer is advanced, the
-/// element read through the new one). The access becomes the post-index
-/// one and the increment is not emitted: no edit at the gaps up to the
-/// access, and the instructions between touch neither the base nor
-/// control flow (they run before the increment now).
-fn bumped_access_at(lc: &LowerCtx, edits: &[forge_codegen::Edit], ek: usize, i: u32, end: u32, infos: &[CallInfo]) -> Option<(u32, u32)> {
-    let MInst::AluRRImm12 { op: op @ (AluOp::Add | AluOp::Sub), sz: Size::X, rd, rn: rs, imm, lsl12: false } = lc.insts[i as usize] else { return None };
-    if rd != rs || imm == 0 || imm >= 256 {
-        return None;
-    }
-    let k = if op == AluOp::Add { imm as i64 } else { -(imm as i64) };
-    let h = |r: Reg| hw(r.to_preg());
-    let rn = rd.to_preg();
-    if h(rd) == 31 {
-        return None;
-    }
-    let mut e = ek;
-    for j in i + 1..end.min(i + 1 + POST_INDEX_WINDOW) {
-        while e < edits.len() && edits[e].gap < j {
-            e += 1;
-        }
-        if e < edits.len() && edits[e].gap == j {
-            return None;
-        }
-        let b = &lc.insts[j as usize];
-        let access = match *b {
-            MInst::Load { op, rd: rt, mem: AMode::RegOff { rn: base, off } } if base.to_preg() == rn => Some((ldst_base_load(op), rt, off)),
-            MInst::Store { op, rt, mem: AMode::RegOff { rn: base, off } } if base.to_preg() == rn => Some((ldst_base_store(op), rt, off)),
-            _ => None,
-        };
-        if let Some((base, rt, off)) = access {
-            if off != -k || (!is_fpr(rt.to_preg()) && h(rt) == h(rd)) {
-                return None;
-            }
-            return Some((j, enc_ldst_simm9(base, h(rt), h(rd), k as i32) | 0x400));
-        }
-        // Two 64-bit fields at once.
-        let pair = match *b {
-            MInst::LoadPair { op: LoadOp::X64, rd1, rd2, mem: AMode::RegOff { rn: base, off } } if base.to_preg() == rn => Some((true, rd1, rd2, off)),
-            MInst::StorePair { op: StoreOp::X64, rt1, rt2, mem: AMode::RegOff { rn: base, off } } if base.to_preg() == rn => Some((false, rt1, rt2, off)),
-            _ => None,
-        };
-        if let Some((load, r1, r2, off)) = pair {
-            if off != -k || k % 8 != 0 || h(r1) == h(rd) || h(r2) == h(rd) {
-                return None;
-            }
-            return Some((j, enc_ldp_stp(load, false, 1, h(r1), h(r2), h(rd), k as i32)));
-        }
-        if b.clobbers(infos).is_some()
-            || matches!(
-                b,
-                MInst::Call { .. } | MInst::CallInd { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::Trap { .. }
-            )
+        if edits.get(ek).is_some_and(|e| e.gap <= j) { break; }
+        let mut other = lc.insts[j as usize];
+        let (access, bump) = if bump_first { (other, first) } else { (first, other) };
+        if let Some((rn, k)) = base_increment(bump)
+            && rn == base
+            && let Some(word) = post_index_word(access, base, if bump_first { -i64::from(k) } else { 0 }, k)
         {
-            return None;
+            return Some((j, word, bump_first));
+        }
+        if other.is_call() || matches!(other, MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. }
+            | MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::JumpTable { .. } | MInst::Trap { .. } | MInst::Raw { .. } | MInst::CompilerBarrier)
+        {
+            break;
         }
         let mut touches = false;
-        let mut m = *b;
-        m.visit_operands(infos, &mut |x, _| touches |= x.to_preg() == rn);
-        if touches {
-            return None;
-        }
+        other.visit_operands(&lc.call_infos, &mut |r, _| touches |= *r == base);
+        if touches { break; }
     }
     None
 }
 
-/// The post-index form of `a` (a load/store at `[rn]`) followed by `b`
-/// (`add/sub rn, rn, #k`, |k| < 256), if they fuse.
-fn post_index(a: &MInst, b: &MInst) -> Option<u32> {
-    let MInst::AluRRImm12 { op: op @ (AluOp::Add | AluOp::Sub), sz: Size::X, rd, rn: rs, imm, lsl12: false } = *b else { return None };
-    if rd != rs || imm >= 256 {
-        return None;
-    }
-    let k = if op == AluOp::Add { imm as i32 } else { -(imm as i32) };
-    let h = |r: Reg| hw(r.to_preg());
-    let (base, log2, rt, mem) = match *a {
-        MInst::Load { op, rd: rt, mem } => (ldst_base_load(op), op.log2(), rt, mem),
-        MInst::Store { op, rt, mem } => (ldst_base_store(op), op.log2(), rt, mem),
-        _ => return None,
-    };
-    let _ = log2;
-    let AMode::RegOff { rn, off: 0 } = mem else { return None };
-    if rn != rd || h(rn) == 31 || (!is_fpr(rt.to_preg()) && h(rt) == h(rn)) {
-        return None;
-    }
-    Some(enc_ldst_simm9(base, h(rt), h(rn), k) | 0x400)
+fn base_increment(mi: MInst) -> Option<(Reg, i32)> {
+    let MInst::AluRRImm12 { op: op @ (AluOp::Add | AluOp::Sub), sz: Size::X, rd, rn, imm, lsl12: false } = mi else { return None };
+    (rd == rn && imm != 0).then_some((rn, if op == AluOp::Add { i32::from(imm) } else { -i32::from(imm) }))
 }
 
-/// A subtraction and an adjacent comparison of the same original operands
-/// (the second one shifted alike in both, as `fold_shift` leaves them).
-fn sub_with_compare(sub: MInst, cmp: MInst) -> Option<MInst> {
-    let (fused, expected) = match sub {
-        MInst::AluRRR { op: AluOp::Sub, sz, rd, rn, rm } => {
-            (MInst::AluRRR { op: AluOp::Subs, sz, rd, rn, rm }, MInst::AluRRR { op: AluOp::Subs, sz, rd: zr(), rn, rm })
+fn post_index_word(access: MInst, base: Reg, off: i64, bump: i32) -> Option<u32> {
+    let h = |r: Reg| hw(r.to_preg());
+    let expected = AMode::RegOff { rn: base, off };
+    match access {
+        MInst::Load { op, rd, mem } if mem == expected && rd != base && (-256..256).contains(&bump) =>
+            Some(enc_ldst_simm9(ldst_base_load(op), h(rd), h(base), bump) | 0x400),
+        MInst::Store { op, rt, mem } if mem == expected && rt != base && (-256..256).contains(&bump) =>
+            Some(enc_ldst_simm9(ldst_base_store(op), h(rt), h(base), bump) | 0x400),
+        MInst::LoadPair { op, rd1, rd2, mem } if mem == expected && rd1 != rd2 && rd1 != base && rd2 != base && pair_fits(i64::from(bump), 1 << op.log2()) =>
+            Some(enc_pair(true, is_fpr(rd1.to_preg()), op.log2(), 1, h(rd1), h(rd2), h(base), bump)),
+        MInst::StorePair { op, rt1, rt2, mem } if mem == expected && rt1 != base && rt2 != base && pair_fits(i64::from(bump), 1 << op.log2()) =>
+            Some(enc_pair(false, is_fpr(rt1.to_preg()), op.log2(), 1, h(rt1), h(rt2), h(base), bump)),
+        _ => None,
+    }
+}
+
+/// Returns the fused instruction and whether all four flags match `cmp`.
+fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MInst, bool)> {
+    fn fields(mi: &mut MInst) -> Option<(&mut AluOp, &mut Reg, Size)> {
+        match mi {
+            MInst::AluRRR { op, rd, sz, .. } | MInst::AluRRRShift { op, rd, sz, .. } | MInst::AluRRRExt { op, rd, sz, .. }
+            | MInst::AluRRImm12 { op, rd, sz, .. } | MInst::AluRRImmLogic { op, rd, sz, .. } => Some((op, rd, *sz)),
+            _ => None,
         }
-        MInst::AluRRRShift { op: AluOp::Sub, sz, rd, rn, rm, shift, amt } => (
-            MInst::AluRRRShift { op: AluOp::Subs, sz, rd, rn, rm, shift, amt },
-            MInst::AluRRRShift { op: AluOp::Subs, sz, rd: zr(), rn, rm, shift, amt },
-        ),
+    }
+    let mut expected = alu;
+    let (op, dst, sz) = fields(&mut alu)?;
+    let dst = *dst;
+    if !is_ra_preg(dst.to_preg()) { return None; }
+    *op = match *op {
+        AluOp::Add | AluOp::Adds => AluOp::Adds,
+        AluOp::Sub | AluOp::Subs => AluOp::Subs,
+        AluOp::And | AluOp::Ands => AluOp::Ands,
         _ => return None,
     };
-    let (MInst::AluRRR { rd, rn, rm, .. } | MInst::AluRRRShift { rd, rn, rm, .. }) = sub else { return None };
-    if rd == rn || rd == rm || rd == zr() {
+    let (cmp_op, cmp_dst, _) = fields(&mut expected)?;
+    *cmp_op = *op;
+    *cmp_dst = zr();
+    if cmp == expected {
+        let mut overwritten = false;
+        expected.visit_operands(&[], &mut |r, kind| overwritten |= kind == OperandKind::Use && *r == dst);
+        return (!overwritten).then_some((alu, true));
+    }
+    if !matches!(cmp, MInst::AluRRImm12 { op: AluOp::Subs, sz: cmp_sz, rd, rn, imm: 0, .. } if cmp_sz == sz && rd == zr() && rn == dst) {
         return None;
     }
-    (cmp == expected).then_some(fused)
+    // A terminal branch, or a selection returned directly (coalesced ABI
+    // moves may precede RET). Allocator edits preserve flags. A later block
+    // establishes its own flags, provided the emitter forgets this compare.
+    let nz = |c| matches!(c, Cond::Eq | Cond::Ne | Cond::Mi | Cond::Pl);
+    let only_nz = match after {
+        [MInst::CondBr { kind: CondBrKind::Cond(c), .. }] => nz(*c),
+        [MInst::CSel { cond, .. } | MInst::FpuCsel { cond, .. }, moves @ .., MInst::Ret { .. }] =>
+            nz(*cond) && moves.iter().all(|mi| matches!(mi, MInst::Mov { .. } | MInst::FMov { .. } | MInst::VMov { .. })),
+        _ => false,
+    };
+    only_nz.then_some((alu, false))
 }
 
 /// A flag-setting compare with no other effect.
@@ -2908,50 +2939,33 @@ impl Emitter<'_> {
 
     // ------------------------------------------------- copy propagation
 
-    /// Records `d = s`; returns true if `d` already holds `s`'s value (the
-    /// move is redundant and must not be emitted).
-    fn cp_mov(&mut self, d: PReg, s: PReg) -> bool {
-        if d.0 >= 64 || s.0 >= 64 {
-            self.cp_def(d);
-            return false;
-        }
-        let root = if self.copies[s.index()] != NO_COPY { self.copies[s.index()] } else { s.0 };
-        if d.0 == root || self.copies[d.index()] == root {
+    /// Emit a full register copy from its original source. For example, two
+    /// live copies of x0 can both read x0 without depending on one another.
+    fn copy(&mut self, d: PReg, s: PReg) {
+        if d == s {
             self.removed_moves += 1;
-            return true;
+            return;
         }
-        let zero = self.is_zero(s);
+        // Emitter scratch registers have implicit writes. Cross-bank moves
+        // transfer only 64 bits and do not establish full-register equality.
+        if !is_ra_preg(d) || !(is_ra_preg(s) || s == XZR) || is_fpr(d) != is_fpr(s) {
+            self.cp_def(d);
+            self.mov_preg(d, s);
+            return;
+        }
+        let root = match self.copies[s.index()] {
+            NO_COPY => s,
+            index => PReg(index),
+        };
+        if d == root || self.copies[d.index()] == root.0 {
+            self.removed_moves += 1;
+            return;
+        }
+        let value = self.constants.get(s);
         self.cp_def(d);
-        self.copies[d.index()] = root;
-        if zero {
-            self.zeros |= Self::zero_bit(d);
-        }
-        false
-    }
-
-    /// The bit of `r` in `zeros`: x0-x28 but x16 and x17 (the emitter's
-    /// temporaries, written behind the copy tracking's back); none for
-    /// the frame and link registers, the zero register and vectors.
-    #[inline]
-    fn zero_bit(r: PReg) -> u32 {
-        if r.0 < 29 && r != X16 && r != X17 { 1u32 << r.0 } else { 0 }
-    }
-
-    /// `r` holds zero at this point of the block.
-    #[inline]
-    fn is_zero(&self, r: PReg) -> bool {
-        r == XZR || self.zeros & Self::zero_bit(r) != 0
-    }
-
-    /// `r` was just set to the integer constant `bits` of size `sz` (a `w`
-    /// write clears the upper half).
-    fn note_const(&mut self, r: PReg, bits: u64, sz: Size) {
-        let bits = if sz == Size::W { bits & 0xffff_ffff } else { bits };
-        if bits == 0 {
-            self.zeros |= Self::zero_bit(r);
-        } else {
-            self.zeros &= !Self::zero_bit(r);
-        }
+        self.copies[d.index()] = root.0;
+        self.constants.set(d, value);
+        self.mov_preg(d, root);
     }
 
     /// `cmp a, b` and the branch `b.cc` after it as one `cbz`/`cbnz` (or
@@ -2967,7 +2981,7 @@ impl Emitter<'_> {
             return None;
         }
         let sign: u8 = if sz == Size::W { 31 } else { 63 };
-        let kind = if self.is_zero(rm.to_preg()) {
+        let kind = if self.constants.get(rm.to_preg()) == Some(0) {
             // `a cc 0`: unsigned `a <= 0` is `a == 0`; signed `a < 0` is
             // its sign bit.
             match c {
@@ -2977,7 +2991,7 @@ impl Emitter<'_> {
                 Cond::Ge => CondBrKind::TestBit(rn, sign, false),
                 _ => return None,
             }
-        } else if self.is_zero(rn.to_preg()) {
+        } else if self.constants.get(rn.to_preg()) == Some(0) {
             // `0 cc b`: unsigned `0 >= b` is `b == 0`; signed `0 > b` is
             // the sign bit of `b`.
             match c {
@@ -2995,10 +3009,10 @@ impl Emitter<'_> {
 
     /// `r` was overwritten: forget every copy relation involving it.
     fn cp_def(&mut self, r: PReg) {
-        self.zeros &= !Self::zero_bit(r);
-        if r.0 >= 64 {
+        if !is_ra_preg(r) {
             return;
         }
+        self.constants.set(r, None);
         self.copies[r.index()] = NO_COPY;
         for c in self.copies.iter_mut() {
             if *c == r.0 {
@@ -3011,7 +3025,7 @@ impl Emitter<'_> {
     fn cp_after(&mut self, mi: &MInst) {
         if mi.clobbers(self.infos).is_some() {
             self.copies = [NO_COPY; 64];
-            self.zeros = 0;
+            self.constants.known = 0;
             return;
         }
         let mut m = *mi;
@@ -3425,7 +3439,12 @@ impl Emitter<'_> {
         if di == NONE {
             return err("internal: rematerialization of a non-constant");
         }
-        let (bits, is_float, sz) = match self.insts[di as usize] {
+        let definition = self.insts[di as usize];
+        // int_const checks the old destination before recording the new value.
+        if let Loc::Reg(p) = to && (is_fpr(p) || !matches!(definition, MInst::LoadConst { .. } | MInst::FpuLoadConst { .. })) {
+            self.cp_def(p);
+        }
+        let (bits, is_float, sz) = match definition {
             MInst::VecLoadConst { bits, .. } => {
                 let b = bits[0] as u128 | (bits[1] as u128) << 64;
                 match to {
@@ -3446,7 +3465,6 @@ impl Emitter<'_> {
                 match to {
                     Loc::Reg(p) if !is_fpr(p) => {
                         self.sp_addr(hw(p), o);
-                        self.zeros &= !Self::zero_bit(p);
                     }
                     Loc::Scratch => self.sp_addr(16, o),
                     Loc::Stack(s) => {
@@ -3466,10 +3484,7 @@ impl Emitter<'_> {
         };
         match to {
             Loc::Reg(p) if is_fpr(p) => self.fp_const(hw(p), bits, if sz == Size::W { FSize::S } else { FSize::D }),
-            Loc::Reg(p) => {
-                self.int_const(hw(p), bits, sz);
-                self.note_const(p, bits, sz);
-            }
+            Loc::Reg(p) => self.int_const(hw(p), bits, sz),
             Loc::Scratch => self.int_const(16, bits, Size::X),
             Loc::Stack(s) => {
                 self.int_const(17, bits, Size::X);
@@ -3486,8 +3501,17 @@ impl Emitter<'_> {
     /// Keep cheap constants in instructions and retain the existing fallback
     /// for functions whose literal pool is out of range.
     fn int_const(&mut self, rd: u32, bits: u64, sz: Size) {
-        if !self.no_pool && const_cost(bits, sz) >= 3 {
-            let bits = if sz == Size::W { bits & 0xffff_ffff } else { bits };
+        let dest = PReg(rd as u8);
+        let bits = if sz == Size::W { bits & 0xffff_ffff } else { bits };
+        if self.constants.get(dest) == Some(bits) { return; }
+        let cost = const_cost(bits, sz);
+        if cost > 1 && let Some(src) = self.constants.register_holding(bits) {
+            self.copy(dest, src);
+            return;
+        }
+        self.cp_def(dest);
+        self.constants.set(dest, Some(bits));
+        if !self.no_pool && cost >= 3 {
             let idx = intern_literal(self.pool, bits as u128, if sz == Size::W { 4 } else { 8 });
             self.pool_fix.push((self.pos(), idx));
             self.put(enc_ldr_int_literal(sz, rd, 0));
@@ -3694,11 +3718,7 @@ impl Emitter<'_> {
             _ => return err("internal: register-offset load/store pair"),
         };
         let size = 1i64 << log2;
-        let pair = |rn, disp| match log2 {
-            2 => enc_ldp_stp_32(load, fp, r1, r2, rn, disp),
-            4 => enc_ldp_stp_q(load, r1, r2, rn, disp),
-            _ => enc_ldp_stp(load, fp, 2, r1, r2, rn, disp),
-        };
+        let pair = |rn, disp| enc_pair(load, fp, log2, 2, r1, r2, rn, disp);
         if off % size == 0 && (-64 * size..64 * size).contains(&off) {
             self.put(pair(base, off as i32));
             return Ok(());
@@ -4341,6 +4361,76 @@ impl Emitter<'_> {
 }
 
 #[cfg(test)]
+mod post_alloc_tests {
+    use super::*;
+    use crate::lower::MBlock;
+    use forge_codegen::PRegSet;
+
+    fn block(insts: &[MInst]) -> LowerCtx {
+        let mut lc = LowerCtx::default();
+        lc.insts.extend_from_slice(insts);
+        lc.mblocks.push(MBlock { end: insts.len() as u32, ..Default::default() });
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY.with(x(0)), clobbers: caller_saved(false), ..Default::default() });
+        lc
+    }
+
+    fn edit(gap: u32, from: Loc, to: Loc) -> Edit {
+        Edit { gap, from, to, class: RegClass::Int }
+    }
+
+    #[test]
+    fn coalesces_copies_across_machine_instructions_and_ordered_edits() {
+        let reg = |n| Loc::Reg(x(n));
+        let mov = |d, s| MInst::Mov { rd: xr(d), rm: xr(s) };
+        let ret = MInst::Ret { info: 0 };
+        let mut lc = block(&[mov(9, 3), mov(0, 10), ret]);
+        let mut edits = vec![edit(1, reg(9), reg(10))];
+        fold_result_copies(&mut lc, &mut edits);
+        assert!(edits.is_empty());
+        assert_eq!(lc.insts, [mov(0, 3), mov(0, 0), ret]);
+
+        let mut lc = block(&[ret]);
+        let mut edits = vec![edit(0, Loc::Stack(0), reg(9)), edit(0, reg(9), reg(10)), edit(0, reg(10), reg(0))];
+        fold_result_copies(&mut lc, &mut edits);
+        assert_eq!(edits, [edit(0, Loc::Stack(0), reg(0))]);
+
+        // A later edit in the very same gap still reads the intermediate.
+        let mut lc = block(&[ret]);
+        let mut edits = vec![edit(0, Loc::Stack(0), reg(9)), edit(0, reg(9), reg(0)), edit(0, reg(9), Loc::Stack(1))];
+        let original = edits.clone();
+        fold_result_copies(&mut lc, &mut edits);
+        assert_eq!(edits, original);
+    }
+
+    #[test]
+    fn copy_liveness_respects_call_arguments_clobbers_and_live_outs() {
+        let call = MInst::CallInd { rn: xr(8), info: 0 };
+        let lc = block(&[call, MInst::Jump { target: 1 }]);
+        for (r, dead) in [(0, false), (8, false), (9, true), (19, false), (16, false)] {
+            assert_eq!(overwritten_before_read(&lc, &[], 0, 2, x(r)), dead);
+        }
+        assert!(!overwritten_before_read(&lc, &[], 1, 2, x(9)));
+    }
+
+    #[test]
+    fn writeback_obeys_pair_ranges_and_intervening_edits() {
+        let mem = AMode::RegOff { rn: xr(0), off: 0 };
+        let pair = MInst::LoadPair { op: LoadOp::X64, rd1: xr(1), rd2: xr(2), mem };
+        for k in [-520, -511, 1, 512] {
+            assert!(post_index_word(pair, xr(0), 0, k).is_none());
+        }
+        let bump = MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(0), rn: xr(0), imm: 16, lsl12: false };
+        let lc = block(&[pair, bump]);
+        assert!(post_index_at(&lc, &[], 0, 0, 2, true).is_some());
+        assert!(post_index_at(&lc, &[edit(1, Loc::Reg(x(0)), Loc::Reg(x(3)))], 0, 0, 2, true).is_none());
+        for middle in [MInst::CompilerBarrier, MInst::Mov { rd: xr(3), rm: xr(0) }, MInst::CallInd { rn: xr(8), info: 0 }] {
+            let lc = block(&[pair, middle, bump]);
+            assert!(post_index_at(&lc, &[], 0, 0, 3, true).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
 mod lsda_tests {
     fn coalesce_call_sites(sites: &mut Vec<CallSite>, code: &[u8]) {
         forge_codegen::coalesce_call_sites(sites, code.len() as u32, |start, end| {
@@ -4564,13 +4654,14 @@ mod branch_tests {
         let (d, a, b) = (xr(0), xr(1), xr(2));
         let sub = |rd, amt| MInst::AluRRRShift { op: AluOp::Sub, sz: Size::X, rd, rn: a, rm: b, shift: ShiftOp::Lsl, amt };
         let subs = |rd, amt| MInst::AluRRRShift { op: AluOp::Subs, sz: Size::X, rd, rn: a, rm: b, shift: ShiftOp::Lsl, amt };
-        assert_eq!(super::sub_with_compare(sub(d, 3), subs(zr(), 3)), Some(subs(d, 3)));
+        let fuse = |a, b| super::alu_with_compare(a, b, &[]).map(|(mi, _)| mi);
+        assert_eq!(fuse(sub(d, 3), subs(zr(), 3)), Some(subs(d, 3)));
         // Another shift; the subtraction writing an operand of the compare.
-        assert_eq!(super::sub_with_compare(sub(d, 3), subs(zr(), 2)), None);
-        assert_eq!(super::sub_with_compare(sub(b, 3), subs(zr(), 3)), None);
+        assert_eq!(fuse(sub(d, 3), subs(zr(), 2)), None);
+        assert_eq!(fuse(sub(b, 3), subs(zr(), 3)), None);
         // Unshifted, as before.
         let plain = |op, rd| MInst::AluRRR { op, sz: Size::W, rd, rn: a, rm: b };
-        assert_eq!(super::sub_with_compare(plain(AluOp::Sub, d), plain(AluOp::Subs, zr())), Some(plain(AluOp::Subs, d)));
-        assert_eq!(super::sub_with_compare(plain(AluOp::Sub, d), subs(zr(), 0)), None);
+        assert_eq!(fuse(plain(AluOp::Sub, d), plain(AluOp::Subs, zr())), Some(plain(AluOp::Subs, d)));
+        assert_eq!(fuse(plain(AluOp::Sub, d), subs(zr(), 0)), None);
     }
 }

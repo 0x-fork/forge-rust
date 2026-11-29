@@ -326,6 +326,24 @@ impl<'a> Lower<'a> {
         self.reg(value)
     }
 
+    /// A single-use extension that still needs an instruction if it is not
+    /// folded into its consumer. An aliased zero-extension already costs zero.
+    fn extended_operand(&self, value: Value, user: Inst) -> Option<(Inst, Value, ExtOp)> {
+        let d = self.fusable(value, user)?;
+        let InstData::Unary { op: op @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } = *self.f.inst(d) else { return None };
+        if self.c.alias[self.f.resolve(value).index()] != NONE { return None; }
+        let ext = match (op, self.ty(arg).bits()) {
+            (UnaryOp::Uext, 8) => ExtOp::Uxtb,
+            (UnaryOp::Uext, 16) => ExtOp::Uxth,
+            (UnaryOp::Uext, 32) => ExtOp::Uxtw,
+            (UnaryOp::Sext, 8) => ExtOp::Sxtb,
+            (UnaryOp::Sext, 16) => ExtOp::Sxth,
+            (UnaryOp::Sext, 32) => ExtOp::Sxtw,
+            _ => return None,
+        };
+        Some((d, arg, ext))
+    }
+
     /// A shift by a constant that can be folded into the second operand of
     /// an ALU instruction operating on `ty`.
     pub(super) fn shifted_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<(Reg, ShiftOp, u8)> {
@@ -495,6 +513,11 @@ impl<'a> Lower<'a> {
                                         self.fuse(di);
                                         self.consume(sa[1]);
                                         let rn = self.reg(base);
+                                        if let Some((ext, arg, op @ (ExtOp::Uxtw | ExtOp::Sxtw))) = self.extended_operand(sa[0], di) {
+                                            self.fuse(ext);
+                                            let rm = self.reg(arg);
+                                            return AMode::RegExt { rn, rm, signed: op == ExtOp::Sxtw, scaled: true };
+                                        }
                                         let rm = self.reg(sa[0]);
                                         return AMode::RegReg { rn, rm, scaled: true };
                                     }
@@ -1111,25 +1134,33 @@ impl<'a> Lower<'a> {
         // Shifted second operand.
         let cands: &[(Value, Value)] = if is_add { &[(a, b), (b, a)] } else { &[(a, b)] };
         for &(x, y) in cands {
-            // Negation commutes with a left shift in modular arithmetic.
-            // A descending power-of-two index needs one shifted subtraction,
-            // without materializing the negative index first. Right shifts
-            // do not have this property.
-            if let Some(d) = self.fusable(y, inst)
-                && let InstData::Binary { op: BinaryOp::Ishl, args } = *self.f.inst(d)
-                && let Some(k) = self.iconst(args[1])
-                && let Some(n) = self.fusable(args[0], d)
-                && let InstData::Unary { op: UnaryOp::Ineg, arg, .. } = *self.f.inst(n)
+            if let Some(shift) = self.fusable(y, inst)
+                && let InstData::Binary { op: BinaryOp::Ishl, args: [index, amount] } = *self.f.inst(shift)
+                && let Some(k) = self.iconst(amount)
             {
-                self.fuse(d);
-                self.fuse(n);
-                self.consume(args[1]);
-                let rn = self.reg(x);
-                let rm = self.reg(arg);
-                let op = if is_add { AluOp::Sub } else { AluOp::Add };
-                let amt = (k & (bits as u64 - 1)) as u8;
-                self.emit(MInst::AluRRRShift { op, sz, rd, rn, rm, shift: ShiftOp::Lsl, amt });
-                return;
+                let amt = (k & u64::from(bits - 1)) as u8;
+                // Negation commutes with a left shift in modular arithmetic.
+                if let Some(neg) = self.fusable(index, shift)
+                    && let InstData::Unary { op: UnaryOp::Ineg, arg, .. } = *self.f.inst(neg)
+                {
+                    self.fuse(shift);
+                    self.fuse(neg);
+                    self.consume(amount);
+                    let rn = self.reg(x);
+                    let rm = self.reg(arg);
+                    let op = if is_add { AluOp::Sub } else { AluOp::Add };
+                    self.emit(MInst::AluRRRShift { op, sz, rd, rn, rm, shift: ShiftOp::Lsl, amt });
+                    return;
+                }
+                if bits >= 32 && amt <= 4 && let Some((extension, arg, ext)) = self.extended_operand(index, shift) {
+                    self.fuse(shift);
+                    self.fuse(extension);
+                    self.consume(amount);
+                    let rn = self.reg(x);
+                    let rm = self.reg(arg);
+                    self.emit(MInst::AluRRRExt { op, sz, rd, rn, rm, ext, amt });
+                    return;
+                }
             }
             if let Some((rm, shift, amt)) = self.shifted_operand(y, inst, ty) {
                 let rn = self.reg(x);
@@ -1140,25 +1171,7 @@ impl<'a> Lower<'a> {
         // Extended second operand.
         if bits >= 32 {
             for &(x, y) in cands {
-                if let Some(d) = self.fusable(y, inst)
-                    && let InstData::Unary { op: eop @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. } = *self.f.inst(d)
-                {
-                    // A zero-extension that is its operand's register
-                    // (see `alias`) costs nothing: the plain `add` is one
-                    // cycle shorter than the extending one.
-                    if self.c.alias[self.f.resolve(y).index()] != NONE {
-                        continue;
-                    }
-                    let fb = self.ty(arg).bits();
-                    let ext = match (eop, fb) {
-                        (UnaryOp::Uext, 8) => ExtOp::Uxtb,
-                        (UnaryOp::Uext, 16) => ExtOp::Uxth,
-                        (UnaryOp::Uext, 32) => ExtOp::Uxtw,
-                        (UnaryOp::Sext, 8) => ExtOp::Sxtb,
-                        (UnaryOp::Sext, 16) => ExtOp::Sxth,
-                        (UnaryOp::Sext, 32) => ExtOp::Sxtw,
-                        _ => continue,
-                    };
+                if let Some((d, arg, ext)) = self.extended_operand(y, inst) {
                     self.fuse(d);
                     let rn = self.reg(x);
                     let rm = self.reg(arg);

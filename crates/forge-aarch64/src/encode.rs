@@ -378,10 +378,20 @@ pub fn enc_ldst_reg(base: u32, rt: u32, rn: u32, rm: u32, option: u32, s: bool) 
 
 /// ldp/stp, 64-bit GPR or D registers. `mode`: 1 = post-index, 2 = signed offset, 3 = pre-index.
 pub fn enc_ldp_stp(load: bool, fp: bool, mode: u32, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
-    let opc = if fp { 0b01 } else { 0b10 };
-    let v = fp as u32;
-    let imm7 = ((off / 8) as u32) & 0x7f;
-    (opc << 30) | (0b101 << 27) | (v << 26) | (mode << 23) | ((load as u32) << 22) | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt
+    enc_pair(load, fp, 3, mode, rt, rt2, rn, off)
+}
+
+/// Pair transfer of W/S, X/D or Q registers with a signed scaled offset.
+#[allow(clippy::too_many_arguments)]
+pub fn enc_pair(load: bool, fp: bool, log2: u32, mode: u32, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+    let opc = match (log2, fp) {
+        (2, _) => 0,
+        (3, true) => 1,
+        (3, false) | (4, true) => 2,
+        _ => unreachable!("invalid pair width"),
+    };
+    let imm7 = (off >> log2) as u32 & 0x7f;
+    (opc << 30) | (0b101 << 27) | ((fp as u32) << 26) | (mode << 23) | ((load as u32) << 22) | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt
 }
 
 /// ldp/stp of w registers (signed offset; a load zero-extends both).
@@ -391,14 +401,12 @@ pub fn enc_ldp_stp_w(load: bool, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
 
 /// ldp/stp of two 32-bit integer (w) or floating-point (s) registers.
 pub fn enc_ldp_stp_32(load: bool, fp: bool, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
-    let imm7 = ((off / 4) as u32) & 0x7f;
-    (0b101 << 27) | ((fp as u32) << 26) | (2 << 23) | ((load as u32) << 22) | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt
+    enc_pair(load, fp, 2, 2, rt, rt2, rn, off)
 }
 
 /// ldp/stp of q registers (signed offset), used by inline memcpy.
 pub fn enc_ldp_stp_q(load: bool, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
-    let imm7 = ((off / 16) as u32) & 0x7f;
-    (0b10 << 30) | (0b101 << 27) | (1 << 26) | (2 << 23) | ((load as u32) << 22) | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt
+    enc_pair(load, true, 4, 2, rt, rt2, rn, off)
 }
 
 pub fn enc_fpu_rr(op: FpuOp1, sz: FSize, rd: u32, rn: u32) -> u32 {

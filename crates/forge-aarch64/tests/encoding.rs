@@ -1303,3 +1303,150 @@ fn only_the_bit_tests_out_of_reach_hop_over_a_branch() {
     let tests: Vec<(u32, bool)> = (0..w.len()).filter_map(|i| tested_bit(w[i]).map(|bit| (bit, hop(i)))).collect();
     assert_eq!(tests, [(2, true), (3, false), (24, true)]);
 }
+
+/// Fix the physical registers so these emission tests exercise the requested
+/// overlap or copy chain independently of allocator preferences.
+fn check_emission(blocks: &[&[MInst]], asm: &str) {
+    use forge_aarch64::emit::{EmitCtx, finish};
+    use forge_aarch64::lower::{LowerCtx, MBlock};
+    use forge_aarch64::regs::{reg_env, x};
+
+    let module = forge_ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(a: i64):\n  return a\n}\n").unwrap();
+    let (_, f) = module.defined_funcs().next().unwrap();
+    let mut lc = LowerCtx::default();
+    lc.call_infos.push(CallInfo { uses: forge_codegen::PRegSet::EMPTY.with(x(0)), ..Default::default() });
+    for (id, block) in blocks.iter().enumerate() {
+        let start = lc.insts.len() as u32;
+        lc.insts.extend_from_slice(block);
+        lc.mblocks.push(MBlock { id: id as u32, start, end: lc.insts.len() as u32, ..Default::default() });
+        lc.emit_seq.push(id as u32);
+    }
+    lc.num_mblock_ids = blocks.len() as u32;
+    let cf = finish(&mut lc, &mut EmitCtx::default(), &reg_env(false), f, &module.decls).unwrap();
+    let words = code_words(&cf.code);
+    check_assembly(&words, asm);
+}
+
+fn check_assembly(words: &[u32], asm: &str) {
+    assert_eq!(words.len(), asm.lines().count(), "{asm}\n{words:08x?}");
+    if let Some(expected) = assemble(asm) {
+        assert_eq!(words, expected, "{asm}\n{words:08x?}");
+    }
+}
+
+#[test]
+fn copies_use_the_final_destination_or_the_original_live_source() {
+    use forge_aarch64::regs::xr;
+    let mov = |d, s| MInst::Mov { rd: xr(d), rm: xr(s) };
+    let store = |t, n| MInst::Store { op: StoreOp::X64, rt: xr(t), mem: AMode::RegOff { rn: xr(n), off: 0 } };
+    let add = |d, n| MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(d), rn: xr(n), imm: 7, lsl12: false };
+    let ret = MInst::Ret { info: 0 };
+    check_emission(&[&[add(9, 1), mov(10, 9), mov(0, 10), ret]], "add x0, x1, #7\nret");
+    check_emission(&[&[mov(9, 2), mov(10, 9), store(9, 1), store(10, 0), ret]],
+        "mov x9, x2\nmov x10, x2\nstr x9, [x1]\nstr x10, [x0]\nret");
+    // A write to the root leaves the surviving copy as the only old value.
+    check_emission(&[&[mov(9, 2), add(2, 1), mov(0, 9), ret]], "mov x9, x2\nadd x2, x1, #7\nmov x0, x9\nret");
+    // The branch successor still reads the intermediate.
+    check_emission(&[&[mov(9, 2), mov(0, 9), MInst::Jump { target: 1 }], &[store(9, 1), ret]],
+        "mov x9, x2\nmov x0, x2\nstr x9, [x1]\nret");
+}
+
+#[test]
+fn constants_reuse_full_register_values() {
+    use forge_aarch64::regs::xr;
+    let load = |d, sz, value| MInst::LoadConst { sz, rd: xr(d), value };
+    let store = |t, off| MInst::Store { op: StoreOp::X64, rt: xr(t), mem: AMode::RegOff { rn: xr(1), off } };
+    let ret = MInst::Ret { info: 0 };
+    check_emission(&[&[
+        load(9, Size::X, 0x12345678), store(9, 0), load(9, Size::W, 0xffff_ffff_1234_5678), store(9, 8),
+        load(0, Size::X, 0x12345678), ret,
+    ]], "mov x9, #0x5678\nmovk x9, #0x1234, lsl #16\nstr x9, [x1]\nstr x9, [x1, #8]\nmov x0, x9\nret");
+    check_emission(&[&[load(0, Size::X, u64::MAX), store(0, 0), load(0, Size::W, u64::MAX), ret]],
+        "mov x0, #-1\nstr x0, [x1]\nmov w0, #-1\nret");
+}
+
+#[test]
+fn result_compares_share_only_the_flags_the_condition_reads() {
+    use forge_aarch64::regs::{xr, zr};
+    let sub = |op, d, n, k| MInst::AluRRImm12 { op, sz: Size::X, rd: d, rn: xr(n), imm: k, lsl12: false };
+    let select = |cond| MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd: xr(0), rn: xr(9), rm: xr(2) };
+    let ret = MInst::Ret { info: 0 };
+    for (cond, asm) in [(Cond::Eq, "subs x9, x1, #7\ncsel x0, x9, x2, eq\nret"),
+        (Cond::Hs, "sub x9, x1, #7\ncmp x9, #0\ncsel x0, x9, x2, hs\nret")] {
+        check_emission(&[&[sub(AluOp::Sub, xr(9), 1, 7), sub(AluOp::Subs, zr(), 9, 0), select(cond), ret]], asm);
+    }
+    check_emission(&[&[sub(AluOp::Sub, xr(9), 1, 7), sub(AluOp::Subs, zr(), 1, 7), select(Cond::Hs), ret]],
+        "subs x9, x1, #7\ncsel x0, x9, x2, hs\nret");
+    for (op, mnemonic) in [(AluOp::Add, "adds"), (AluOp::Ands, "ands")] {
+        let alu = MInst::AluRRR { op, sz: Size::X, rd: xr(9), rn: xr(1), rm: xr(2) };
+        check_emission(&[&[alu, sub(AluOp::Subs, zr(), 9, 0), select(Cond::Ne), ret]],
+            &format!("{mnemonic} x9, x1, x2\ncsel x0, x9, x2, ne\nret"));
+    }
+
+}
+
+#[test]
+fn paired_accesses_write_back_scaled_positive_and_negative_offsets() {
+    use forge_aarch64::regs::{vr, xr};
+    let ret = MInst::Ret { info: 0 };
+    for (op, fp, spelling, k) in [
+        (LoadOp::U32, false, "w", 252), (LoadOp::X64, false, "x", -512), (LoadOp::F32, true, "s", -256),
+        (LoadOp::F64, true, "d", 504), (LoadOp::Q128, true, "q", 1008),
+    ] {
+        let reg = if fp { vr } else { xr };
+        let bump = MInst::AluRRImm12 { op: if k > 0 { AluOp::Add } else { AluOp::Sub }, sz: Size::X,
+            rd: xr(0), rn: xr(0), imm: i32::unsigned_abs(k) as u16, lsl12: false };
+        let load = |off| MInst::LoadPair { op, rd1: reg(2), rd2: reg(3), mem: AMode::RegOff { rn: xr(0), off } };
+        let asm = format!("ldp {spelling}2, {spelling}3, [x0], #{k}\nret");
+        check_emission(&[&[load(0), bump, ret]], &asm);
+        check_emission(&[&[bump, load(-i64::from(k)), ret]], &asm);
+    }
+    let post = MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(0), rn: xr(0), imm: 32, lsl12: false };
+    let store = |a, b| MInst::StorePair { op: StoreOp::Q128, rt1: vr(a), rt2: vr(b), mem: AMode::RegOff { rn: xr(0), off: 0 } };
+    check_emission(&[&[store(0, 1), post, ret]], "stp q0, q1, [x0], #32\nret");
+    let overlap = MInst::StorePair { op: StoreOp::X64, rt1: xr(1), rt2: xr(0), mem: AMode::RegOff { rn: xr(0), off: 0 } };
+    check_emission(&[&[overlap, post, ret]], "stp x1, x0, [x0]\nadd x0, x0, #32\nret");
+}
+
+#[test]
+fn unsigned_loads_discard_only_masks_covering_every_result_bit() {
+    for (ty, mask, asm) in [
+        ("i8", 255, "ldrb w0, [x0]\nret"),
+        ("i16", 65535, "ldrh w0, [x0]\nret"),
+        ("i16", 255, "ldrh w9, [x0]\nand x0, x9, #0xff\nret"),
+    ] {
+        let src = format!("func @f(i64) -> i64 export {{\nblock0(p: i64):\n  v = load.{ty} p\n  x = uext.i64 v\n  k = iconst.i64 {mask}\n  r = band x, k\n  return r\n}}");
+        let words = code_words(&compile_one("aarch64-apple-darwin", &src, "f").code);
+        check_assembly(&words, asm);
+    }
+    let src = "func @f(i32, i32) -> i64 export {\nblock0(a: i32, b: i32):\n  w = band a, b\n  x = uext.i64 w\n  return x\n}";
+    check_assembly(&code_words(&compile_one("aarch64-apple-darwin", src, "f").code), "and w0, w0, w1\nret");
+}
+
+#[test]
+fn scaled_word_extensions_fold_into_arithmetic_and_memory_operands() {
+    for (extend, ext) in [("sext", "sxtw"), ("uext", "uxtw")] {
+        for (last, asm) in [
+            ("r = iadd base, scaled", format!("add x0, x0, w1, {ext} #3\nret")),
+            ("r = isub base, scaled", format!("sub x0, x0, w1, {ext} #3\nret")),
+            ("p = iadd scaled, base\n  r = load.i64 p", format!("ldr x0, [x0, w1, {ext} #3]\nret")),
+        ] {
+            let src = format!("func @f(i64, i32) -> i64 export {{\nblock0(base: i64, idx: i32):\n  x = {extend}.i64 idx\n  k = iconst.i64 3\n  scaled = ishl x, k\n  {last}\n  return r\n}}");
+            let words = code_words(&compile_one("aarch64-apple-darwin", &src, "f").code);
+            check_assembly(&words, &asm);
+        }
+    }
+}
+
+#[test]
+fn a_join_forgets_constants_known_on_only_one_incoming_edge() {
+    use forge_aarch64::regs::xr;
+    let load = |value| MInst::LoadConst { sz: Size::X, rd: xr(9), value };
+    let store = |n| MInst::Store { op: StoreOp::X64, rt: xr(9), mem: AMode::RegOff { rn: xr(n), off: 0 } };
+    check_emission(&[
+        &[MInst::CondBr { kind: CondBrKind::NotZero(xr(0), Size::X), taken: 2, not_taken: 1 }],
+        &[load(11), store(1), MInst::Jump { target: 3 }],
+        &[load(19), store(2), MInst::Jump { target: 3 }],
+        &[load(19), store(3), MInst::Ret { info: 0 }],
+    ], "cbnz x0, 1f\nmov x9, #11\nstr x9, [x1]\nb 2f\n1: mov x9, #19\nstr x9, [x2]\n2: mov x9, #19\nstr x9, [x3]\nret");
+}

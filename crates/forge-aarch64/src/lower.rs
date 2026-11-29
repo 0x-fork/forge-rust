@@ -2480,6 +2480,24 @@ fn extract(mi: MInst) -> Option<(Reg, Reg, Size, bool, u8, u8)> {
     }
 }
 
+/// Number of low bits a zero-extending machine definition may set.
+fn unsigned_result(mi: MInst) -> Option<(Reg, u8)> {
+    match mi {
+        MInst::Load { rd, op: LoadOp::U8, .. } => Some((rd, 8)),
+        MInst::Load { rd, op: LoadOp::U16, .. } => Some((rd, 16)),
+        MInst::Load { rd, op: LoadOp::U32 | LoadOp::S8W | LoadOp::S16W, .. } => Some((rd, 32)),
+        MInst::LoadAcquire { rt, size, .. } => Some((rt, 8 << size)),
+        MInst::CSel { op: CselOp::Csinc, rd, rn, rm, .. } if rn == zr() && rm == zr() => Some((rd, 1)),
+        MInst::AluRRR { op: AluOp::Smulh | AluOp::Umulh, .. } => None,
+        MInst::AluRRR { sz: Size::W, rd, .. } | MInst::AluRRRShift { sz: Size::W, rd, .. }
+        | MInst::AluRRRExt { sz: Size::W, rd, .. } | MInst::AluRRImm12 { sz: Size::W, rd, .. }
+        | MInst::AluRRImmLogic { sz: Size::W, rd, .. } | MInst::BitRR { sz: Size::W, rd, .. }
+        | MInst::CSel { sz: Size::W, rd, .. } | MInst::Extr { sz: Size::W, rd, .. }
+        | MInst::AluRRRR { op: Alu3Op::Madd | Alu3Op::Msub, sz: Size::W, rd, .. } => Some((rd, 32)),
+        _ => None,
+    }
+}
+
 /// A shift followed by truncation/extension often lowers to two extracts.
 /// Select the final bits directly. Work on virtual registers, before DCE
 /// discards the former intermediate and before allocation assigns registers.
@@ -2488,12 +2506,20 @@ fn combine_extracts(c: &mut LowerCtx) {
         for i in b.start as usize..b.end as usize {
             let (rd, rn, sz, signed, lo, hi) = match c.insts[i] {
                 MInst::Bfm { rd, rn, sz, signed: false, immr, imms } if immr > imms => (rd, rn, sz, false, immr, imms),
+                MInst::AluRRR { op: AluOp::Orr, sz: Size::W, rd, rn, rm } if rn == zr() => (rd, rm, Size::W, false, 0, 31),
                 other => match extract(other) { Some(field) => field, None => continue },
             };
             if !rn.is_virtual() { continue; }
             for j in ((b.start as usize).max(i.saturating_sub(8))..i).rev() {
-                let Some((mid, src, _, inner_signed, a, z)) = extract(c.insts[j]) else { continue };
-                if mid != rn || !src.is_virtual() { continue; }
+                let producer = c.insts[j];
+                if !writes(producer, rn, &c.call_infos) { continue; }
+                if lo == 0 && unsigned_result(producer).is_some_and(|(r, width)| r == rn && width <= hi + u8::from(!signed)) {
+                    // A signed extraction is also an identity when its sign bit is clear.
+                    c.insts[i] = MInst::Mov { rd, rm: rn };
+                    break;
+                }
+                let Some((mid, src, _, inner_signed, a, z)) = extract(producer) else { break };
+                if mid != rn || !src.is_virtual() || c.insts[j + 1..i].iter().any(|&mi| writes(mi, src, &c.call_infos)) { break; }
                 if lo > hi {
                     // UBFIZ inserts the low (hi + 1) source bits. A
                     // preceding low mask or zero extension can be read
