@@ -335,8 +335,11 @@ fn partial_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Partia
     best
 }
 
-/// Largest body [`cold_tail_plan`] looks at.
+/// Largest body considered for cross-crate cold-tail inlining.
 const COLD_TAIL_MAX: usize = 40;
+/// Larger local bodies can share cold tails when several copies would
+/// otherwise be made.
+const SHARED_COLD_TAIL_COST: std::ops::RangeInclusive<usize> = 16..=160;
 
 /// A partial plan for a small `f` whose entry block (no side effects)
 /// branches either to its one live successor or to cold code that only it
@@ -349,9 +352,6 @@ const COLD_TAIL_MAX: usize = 40;
 /// `fast_cost` is what the caller grows by: the call it had moves to the
 /// cold side.
 fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Partial> {
-    if cost > COLD_TAIL_MAX {
-        return None;
-    }
     let entry = f.entry_block()?;
     let insts = f.block_insts(entry);
     let (&term, body) = insts.split_last()?;
@@ -402,6 +402,25 @@ fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Part
         Some(slow) if live == 1 && rcost > call => Some(Partial { slow, region, fast_cost: cost.saturating_sub(rcost), diverges }),
         _ => None,
     }
+}
+
+/// Use the original function as a slow path when the fast path is already
+/// worth inlining and there is enough cold work to pay for keeping a body.
+/// The guard must replay without reading memory or observing a new frame.
+fn shared_cold_tail_cost(callee: &Done, sites: u32) -> Option<usize> {
+    let plan = callee.cold_tail.as_ref().filter(|p| p.diverges)?;
+    let f = &callee.body;
+    let insts = f.block_insts(f.entry_block()?);
+    if f.sig.params.iter().any(|p| p.purpose != ArgPurpose::Normal)
+        || !insts[..insts.len() - 1].iter().all(|&i| {
+            f.inst(i).is_pure() && !matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart)
+        })
+    {
+        return None;
+    }
+    let copied = plan.fast_cost + 4 + f.sig.params.len();
+    (callee.cost >= 2 * copied
+        && (callee.cost - copied) * sites as usize > callee.cost + 8).then_some(copied)
 }
 
 fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
@@ -758,7 +777,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let partial = if level >= OptLevel::O2 { partial_plan(&body, cost, decls) } else { None };
         let allocs = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_alloc")));
         let frees = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc")));
-        let cold_tail = if level >= OptLevel::O2 && partial.is_none() && decls.whole_program { cold_tail_plan(&body, cost, decls) } else { None };
+        let shared_cold = info.call_sites[fid.index()] >= 3
+            && SHARED_COLD_TAIL_COST.contains(&cost)
+            && !matches!(decls.func(fid).inline, InlineHint::Always | InlineHint::Never);
+        let xcrate_cold = decls.whole_program && partial.is_none() && cost <= COLD_TAIL_MAX;
+        let cold_tail = if level >= OptLevel::O2 && (shared_cold || xcrate_cold) { cold_tail_plan(&body, cost, decls) } else { None };
         let predicate_path = predicate_path_cost(&body);
         let costly_to_duplicate = refine_large_inlining
             && decls.func(fid).inline == InlineHint::None
@@ -2041,7 +2064,8 @@ fn inline_into(
                             Some((cost, false)) if cost > xlimit => {
                                 let plan = dn.partial.as_ref().filter(|p| p.fast_cost <= xlimit);
                                 cold_tail = plan.is_none();
-                                plan.or(dn.cold_tail.as_ref().filter(|p| p.fast_cost <= xlimit)).map(|p| (p.fast_cost, true))
+                                plan.or(dn.cold_tail.as_ref().filter(|p| dn.partial.is_none() && dn.cost <= COLD_TAIL_MAX && p.fast_cost <= xlimit))
+                                    .map(|p| (p.fast_cost, true))
                             }
                             c => c.filter(|&(cost, _)| cost <= xlimit),
                         };
@@ -2051,6 +2075,20 @@ fn inline_into(
                 if lvl_depth == 0 && info.call_sites[callee.index()] >= MANY_SITES && decls.func(callee).inline != InlineHint::Always {
                     let limit = MANY_SITES_THRESHOLD + 4 * nconst;
                     choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))));
+                }
+                // Keep the accepted fast path at a normal call. The whole
+                // original body is only needed on its diverging cold side.
+                // Leave loops, known arguments and stack scalarization to
+                // full inlining.
+                if level >= OptLevel::O2 && lvl_depth == 0 && !cold && !pad && !xcrate(callee) && nconst == 0 && f.slots.is_empty()
+                    && info.call_sites[callee.index()] >= 3
+                    && decls.func(callee).inline != InlineHint::Always
+                    && choice.is_some_and(|(_, partial)| !partial)
+                    && !f.list(args).iter().any(|&a| matches!(f.value_inst_data(a), Some(InstData::Vconst { .. } | InstData::TlsAddr { .. })))
+                    && let Some(cost) = shared_cold_tail_cost(done[callee.index()].get().unwrap(), info.call_sites[callee.index()])
+                {
+                    choice = Some((cost, true));
+                    cold_tail = true;
                 }
                 let mut dropped = false;
                 let inner = nested.contains(&b);
@@ -2702,6 +2740,89 @@ block2:
                     assert!(!calls(&opt, name, "work"), "{name}\n{opt}");
                 }
                 check_run(&orig, &opt, name, &[11, 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_inlines_share_diverging_cold_tails_at_o2_and_o3() {
+        let cold = work("v", "x", "y").lines().take(25).collect::<Vec<_>>().join("\n");
+        let guard = |hint| format!(r#"
+unwind
+decl @__forge_test_throw(i64) import noreturn
+func @guard(i64, i64, i64) -> i64 local {hint} {{
+block0(tag: i64, x: i64, y: i64):
+  brif tag, block1, block2
+block1:
+  a = iadd x, y
+  return a
+block2: cold
+{cold}
+  call @__forge_test_throw(v12)
+  trap 1
+}}
+"#);
+        let wrapper = |n| format!(r#"
+func @site{n}(i64, i64, i64) -> i64 export {{
+block0(tag: i64, x: i64, y: i64):
+  r = call @guard(tag, x, y)
+  invoke block1(r), catch block2
+block1(res: i64):
+  return res
+block2:
+  exc = landingpad
+  return exc
+}}
+"#);
+        for level in [OptLevel::O2, OptLevel::O3] {
+            for (hint, sites, shares) in [("", 1, false), ("alwaysinline", 4, false), ("", 4, true)] {
+                let mut src = guard(hint);
+                for n in 0..sites {
+                    src += &wrapper(n);
+                }
+                if shares {
+                    src += r#"
+func @constant(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  one = iconst.i64 1
+  r = call @guard(one, x, y)
+  return r
+}
+func @looped(i64, i64, i64) -> i64 export {
+block0(tag: i64, x: i64, y: i64):
+  one = iconst.i64 1
+  jump block1(x, y)
+block1(acc: i64, n: i64):
+  r = call @guard(tag, acc, y)
+  n1 = isub n, one
+  brif n1, block1(r, n1), block2
+block2:
+  return r
+}
+"#;
+                }
+                let orig = parse_module(&src).unwrap();
+                let mut opt = orig.clone();
+                optimize_module_staged(&mut opt, level, Some(&mut |_: &Module| {}), true);
+                verify_module(&opt).unwrap();
+                let guard = opt.decls.func_by_name("guard").unwrap();
+                let site = opt.decls.func_by_name("site0").unwrap();
+                let f = opt.body(site).unwrap();
+                assert_eq!(calls(&opt, "site0", "guard"), shares, "{level:?}\n{opt}");
+                for (b, i) in f.layout_insts() {
+                    if matches!(*f.inst(i), InstData::Call { callee, .. } if callee == guard) {
+                        assert!(f.blocks[b.index()].cold, "{opt}");
+                    }
+                }
+                check_run(&orig, &opt, "site0", &[1, 11, 3]);
+                check_run(&orig, &opt, "site0", &[0, 11, 3]);
+                if shares {
+                    for name in ["constant", "looped"] {
+                        assert!(!calls(&opt, name, "guard"), "{name}\n{opt}");
+                    }
+                    check_run(&orig, &opt, "constant", &[11, 3]);
+                    check_run(&orig, &opt, "looped", &[1, 11, 3]);
+                }
             }
         }
     }
