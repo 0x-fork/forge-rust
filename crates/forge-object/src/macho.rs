@@ -65,7 +65,6 @@ pub(crate) fn write(
     obj.set_macho_build_version(bv);
 
     let text = obj.section_id(StandardSection::Text);
-    let mut names: FxHashMap<&str, SymbolId> = FxHashMap::with_capacity_and_hasher(decls.funcs.len() + decls.datas.len(), Default::default());
 
     // Function symbols.
     let mut defined = vec![false; decls.funcs.len()];
@@ -78,10 +77,10 @@ pub(crate) fn write(
     let (fcanon, dcanon) = fold_identical(decls, funcs, opts.fold_identical);
     // A folded local function has no symbol of its own: references go to
     // its representative. Other folded functions are aliases of it.
-    let mut folded_local: Vec<Option<FuncId>> = vec![None; decls.funcs.len()];
+    let mut folded_local = vec![FuncId::INVALID; decls.funcs.len()];
     for (k, (id, _)) in funcs.iter().enumerate() {
         if fcanon[k] != k as u32 && decls.func(*id).linkage == Linkage::Local {
-            folded_local[id.index()] = Some(funcs[fcanon[k] as usize].0);
+            folded_local[id.index()] = funcs[fcanon[k] as usize].0;
         }
     }
     // What a relocation of this object names. A declaration nothing here
@@ -91,6 +90,9 @@ pub(crate) fn write(
     // 9 500 functions).
     let mut used_f = vec![false; decls.funcs.len()];
     let mut used_d = vec![false; decls.datas.len()];
+    // Only implicit runtime references look up their symbol by name.
+    let mut runtime_names = FxHashMap::default();
+    runtime_names.insert("rust_eh_personality", None);
     for (k, (_, cf)) in funcs.iter().enumerate() {
         if fcanon[k] != k as u32 {
             continue;
@@ -99,7 +101,9 @@ pub(crate) fn write(
             match r.target {
                 RelocTarget::Func(f) => used_f[f.index()] = true,
                 RelocTarget::Data(d) => used_d[d.index()] = true,
-                RelocTarget::LibCall(_) => {}
+                RelocTarget::LibCall(call) => {
+                    runtime_names.insert(call.symbol_name(), None);
+                }
             }
         }
     }
@@ -114,10 +118,16 @@ pub(crate) fn write(
     if let Some(p) = decls.personality {
         used_f[p.index()] = true;
     }
-    let mut own_sym: Vec<Option<SymbolId>> = Vec::with_capacity(decls.funcs.len());
+    let max_name_len = runtime_names.keys().map(|name| name.len()).max().unwrap();
+    let mut record_name = |name: &str, sym: SymbolId| {
+        if name.len() <= max_name_len && let Some(entry) = runtime_names.get_mut(name) {
+            *entry = Some(sym);
+        }
+    };
+    let mut func_syms = Vec::with_capacity(decls.funcs.len());
     for (i, d) in decls.funcs.iter().enumerate() {
-        if folded_local[i].is_some() || !(defined[i] || used_f[i]) {
-            own_sym.push(None);
+        if folded_local[i].is_valid() || !(defined[i] || used_f[i]) {
+            func_syms.push(None);
             continue;
         }
         let (scope, weak) = if defined[i] { scope_of(d.linkage) } else { (SymbolScope::Dynamic, false) };
@@ -151,18 +161,18 @@ pub(crate) fn write(
         {
             obj.symbol_mut(sym).name.insert(0, b'l');
         }
-        names.insert(&d.name, sym);
-        own_sym.push(Some(sym));
+        record_name(&d.name, sym);
+        func_syms.push(Some(sym));
     }
-    let mut func_sym: Vec<Option<SymbolId>> = Vec::with_capacity(decls.funcs.len());
     for (i, d) in decls.funcs.iter().enumerate() {
-        let sym = own_sym[folded_local[i].map_or(i, |rep| rep.index())];
-        if folded_local[i].is_some() {
-            names.insert(&d.name, sym.expect("representative has a symbol"));
+        let rep = folded_local[i];
+        if rep.is_valid() {
+            let sym = func_syms[rep.index()].expect("representative has a symbol");
+            func_syms[i] = Some(sym);
+            record_name(&d.name, sym);
         }
-        func_sym.push(sym);
     }
-    let func_sym = |f: FuncId| func_sym[f.index()].expect("a function that is defined or referenced has a symbol");
+    let func_sym = |f: FuncId| func_syms[f.index()].expect("a function that is defined or referenced has a symbol");
     // Data symbols. An anonymous constant with a content key is a weak
     // private-extern definition named after the key: the linker keeps one
     // copy of those of all the objects it links, and the `l` prefix
@@ -187,7 +197,7 @@ pub(crate) fn write(
             same_key[i] = !folded;
             let sym = data_sym[first];
             if let Some(sym) = sym {
-                names.insert(&d.name, sym);
+                record_name(&d.name, sym);
             }
             data_sym.push(sym);
             continue;
@@ -235,7 +245,7 @@ pub(crate) fn write(
         } else if d.linkage == Linkage::Local && d.name.starts_with(ANON_DATA_PREFIX) {
             obj.symbol_mut(sym).name.insert(0, b'l');
         }
-        names.insert(&d.name, sym);
+        record_name(&d.name, sym);
         data_sym.push(Some(sym));
     }
     let data_sym = |d: usize| data_sym[d].expect("a data object that is defined or referenced has a symbol");
@@ -245,7 +255,7 @@ pub(crate) fn write(
     for (k, (id, cf)) in funcs.iter().enumerate() {
         if fcanon[k] != k as u32 {
             let (off, len) = func_off[fcanon[k] as usize];
-            if folded_local[id.index()].is_none() {
+            if !folded_local[id.index()].is_valid() {
                 obj.set_symbol_data(func_sym(*id), text, off, len);
             }
             func_off.push((off, len));
@@ -326,17 +336,13 @@ pub(crate) fn write(
 
     // Library-call symbols (memcpy, __udivti3, ...), shared with
     // same-named declarations.
-    let mut extra: FxHashMap<&'static str, SymbolId> = FxHashMap::default();
     let mut sym_for = |obj: &mut Object<'_>, t: RelocTarget| -> SymbolId {
         match t {
             RelocTarget::Func(f) => func_sym(f),
             RelocTarget::Data(d) => data_sym(d.index()),
             RelocTarget::LibCall(lc) => {
                 let n = lc.symbol_name();
-                if let Some(&s) = names.get(n) {
-                    return s;
-                }
-                *extra.entry(n).or_insert_with(|| {
+                *runtime_names.get_mut(n).unwrap().get_or_insert_with(|| {
                     obj.add_symbol(Symbol {
                         name: n.as_bytes().to_vec(),
                         value: 0,
@@ -465,8 +471,8 @@ pub(crate) fn write(
             let et = obj.add_section(b"__TEXT".to_vec(), b"__gcc_except_tab".to_vec(), SectionKind::ReadOnlyData);
             let personality = match decls.personality {
                 Some(p) => func_sym(p),
-                None => match names.get("rust_eh_personality") {
-                    Some(&s) => s,
+                None => match runtime_names["rust_eh_personality"] {
+                    Some(s) => s,
                     None => obj.add_symbol(Symbol {
                         name: b"rust_eh_personality".to_vec(),
                         value: 0,
@@ -687,6 +693,34 @@ block0(v0: i64):
         // Without folding both allocations retain distinct local symbols.
         let addr = |n: &str| plain.symbols().find(|s| s.name() == Ok(n)).map(|s| s.address());
         assert!(addr("lA.0").is_some() && addr("lA.1").is_some());
+    }
+
+    #[test]
+    fn libcalls_use_folded_symbols_and_share_undefined_imports() {
+        use forge_codegen::LibCall;
+        let mut m = forge_ir::Module::new();
+        // The representative comes later in declaration order.
+        let copy = m.declare_func("memcpy", Default::default(), Linkage::Local);
+        let rep = m.declare_func("copy", Default::default(), Linkage::Export);
+        let caller = m.declare_func("caller", Default::default(), Linkage::Export);
+        let leaf = CompiledFunction { code: 0xd65f03c0u32.to_le_bytes().to_vec(), ..Default::default() };
+        let calls = CompiledFunction {
+            code: [0x94000000u32; 3].into_iter().flat_map(u32::to_le_bytes).collect(),
+            relocs: [LibCall::Memcpy, LibCall::Memset, LibCall::Memset].into_iter().enumerate().map(|(i, call)| {
+                Reloc { offset: 4 * i as u32, kind: K::Arm64Call26, target: RelocTarget::LibCall(call), addend: 0 }
+            }).collect(),
+            ..Default::default()
+        };
+        let funcs = [(rep, leaf.clone()), (copy, leaf), (caller, calls)];
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!(obj.symbols().filter(|s| s.name() == Ok("_memset") && s.is_undefined()).count(), 1);
+        assert!(!obj.symbols().any(|s| s.name() == Ok("_memcpy")));
+        for (off, reloc) in obj.section_by_name("__text").unwrap().relocations() {
+            let object::RelocationTarget::Symbol(sym) = reloc.target() else { panic!("expected symbol relocation") };
+            assert_eq!(obj.symbol_by_index(sym).unwrap().name().unwrap(), if off == 4 { "_copy" } else { "_memset" });
+        }
     }
 
     #[test]

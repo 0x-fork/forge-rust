@@ -513,7 +513,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
     }
 
     /// Calls a libc/compiler-builtins function by name.
-    pub fn lib_call(&mut self, name: &str, params: &[Type], returns: &[Type], args: &[Value]) -> Vec<Value> {
+    pub fn lib_call(&mut self, name: &str, params: &[Type], returns: &[Type], args: &[Value]) -> smallvec::SmallVec<[Value; 2]> {
         let id = self.mcx.lib_func(name, params, returns);
         let inst = self.bcx.call(id, args, returns);
         self.bcx.func.inst_results(inst).collect()
@@ -545,7 +545,7 @@ impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
             }
             _ => {}
         }
-        if self.not_ssa[local] || place.projection.is_empty() {
+        if self.not_ssa[local] || place.projection.is_empty() || matches!(place.projection.first(), Some(PlaceElem::Deref)) {
             return;
         }
         // Projections must stay within the SSA components of the local.
@@ -627,13 +627,15 @@ fn record_debug_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>, fun
 
 pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) {
     let tcx = mcx.tcx;
-    let symbol_name = tcx.symbol_name(instance).name.to_string();
     let func_id = mcx.get_func(instance);
     let mir = tcx.instance_mir(instance.def);
     let fn_abi = mcx.fn_abi(instance);
-    let sig = mcx.module.decls.func(func_id).sig.clone();
+    let decl = mcx.module.decls.func(func_id);
 
-    let mut func = forge_ir::Function::new(symbol_name.clone(), sig);
+    let mut func = forge_ir::Function::new(decl.name.clone(), decl.sig.clone());
+    let blocks = mir.basic_blocks.len() + 1;
+    func.blocks.reserve(blocks);
+    func.layout.reserve(blocks);
     if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
         let baseline = tcx.asm_target_features(instance.def_id()).iter().any(|f| f.as_str() == "fp16");
         let explicit = tcx.sess.opts.cg.target_feature.split(',').rev().find_map(|f| match f {
@@ -644,7 +646,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         func.aarch64_fp16 = Some(explicit.unwrap_or(baseline));
     }
     if mcx.module.decls.debug.is_some() {
-        record_debug_fn(mcx, instance, func_id, &symbol_name, mir.span);
+        record_debug_fn(mcx, instance, func_id, &func.name, mir.span);
     }
     let mut ssa = std::mem::take(&mut mcx.ssa);
     {
@@ -679,11 +681,11 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     }
     mcx.ssa = ssa;
     if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
-        mark_readonly_arg_loads(tcx, &mut func, fn_abi);
+        mark_readonly_arg_loads(&mut func, fn_abi);
     }
 
     if let Some(filter) = &mcx.dump_ir
-        && symbol_name.contains(filter.as_str())
+        && func.name.contains(filter.as_str())
     {
         eprintln!("{}", forge_ir::print::function_to_string(&func, Some(&mcx.module.decls)));
     }
@@ -704,7 +706,6 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
 /// `ro_args` pass flags such loads `readonly notrap scoped` (also after
 /// inlining), so LICM can hoist them, e.g. a sort pivot.
 fn mark_readonly_arg_loads<'tcx>(
-    tcx: TyCtxt<'tcx>,
     func: &mut forge_ir::Function,
     fn_abi: &rustc_target::callconv::FnAbi<'tcx, rustc_middle::ty::Ty<'tcx>>,
 ) {
@@ -713,38 +714,33 @@ fn mark_readonly_arg_loads<'tcx>(
         return;
     }
     let Some(entry) = func.entry_block() else { return };
-    let params = func.block_params(entry).to_vec();
+    let num_params = func.block_params(entry).len();
     let mut idx = usize::from(matches!(fn_abi.ret.mode, PassMode::Indirect { .. }));
-    let mut ro: smallvec::SmallVec<[(Value, i64); 4]> = smallvec::SmallVec::new();
-    let mut noalias: Vec<u32> = Vec::new();
-    let mut deref: Vec<(u32, u32)> = Vec::new();
     let mut add_deref = |idx: usize, size: u64| {
-        if size > 0 && idx < params.len() {
-            deref.push((idx as u32, size.min(u32::MAX as u64) as u32));
+        if size > 0 && idx < num_params {
+            func.deref_args.push((idx as u32, size.min(u32::MAX as u64) as u32));
         }
     };
     if idx == 1 {
         // The return slot: the caller hands out memory nothing else names.
-        noalias.push(0);
+        if num_params != 0 {
+            func.noalias_args.push(0);
+        }
         add_deref(0, fn_abi.ret.layout.size.bytes());
     }
     for arg in fn_abi.args.iter() {
-        let n = crate::abi::arg_abi_params(tcx, arg).len();
-        match arg.mode {
-            PassMode::Direct(attrs) if attrs.regular.contains(ArgAttribute::NoAlias) && n == 1 => noalias.push(idx as u32),
-            PassMode::Pair(a, _) if a.regular.contains(ArgAttribute::NoAlias) && n == 2 => noalias.push(idx as u32),
-            // A value passed by reference: the callee's own copy.
-            PassMode::Indirect { attrs, .. } if attrs.regular.contains(ArgAttribute::NoAlias) && n == 1 => noalias.push(idx as u32),
-            _ => {}
+        let attrs = match arg.mode {
+            PassMode::Direct(attrs) | PassMode::Pair(attrs, _) | PassMode::Indirect { attrs, .. } => Some(attrs),
+            _ => None,
+        };
+        if idx < num_params && attrs.is_some_and(|a| a.regular.contains(ArgAttribute::NoAlias)) {
+            func.noalias_args.push(idx as u32);
         }
         // rustc sets a pointee size only where the memory stays valid for
         // the whole call (`&T` of a `Freeze` type, `&mut T` of an `Unpin`
         // one: not `Box`); `Option<&T>` has it too but may be null.
-        match arg.mode {
-            PassMode::Direct(attrs) if attrs.regular.contains(ArgAttribute::NonNull) && n == 1 => add_deref(idx, attrs.pointee_size.bytes()),
-            PassMode::Pair(a, _) if a.regular.contains(ArgAttribute::NonNull) && n == 2 => add_deref(idx, a.pointee_size.bytes()),
-            PassMode::Indirect { attrs, .. } if attrs.regular.contains(ArgAttribute::NonNull) && n == 1 => add_deref(idx, attrs.pointee_size.bytes()),
-            _ => {}
+        if let Some(attrs) = attrs && attrs.regular.contains(ArgAttribute::NonNull) {
+            add_deref(idx, attrs.pointee_size.bytes());
         }
         if let PassMode::Direct(attrs) = arg.mode {
             let size = attrs.pointee_size.bytes() as i64;
@@ -754,17 +750,13 @@ fn mark_readonly_arg_loads<'tcx>(
             let ro_attrs = ArgAttribute::NoAlias | ArgAttribute::ReadOnly | ArgAttribute::NonNull;
             if attrs.regular.contains(ro_attrs)
                 && size > 0
-                && n == 1
-                && let Some(&p) = params.get(idx)
+                && idx < num_params
             {
-                ro.push((p, size));
+                func.ro_args.push((idx as u32, size as u32));
             }
         }
-        idx += n;
+        idx += crate::abi::arg_param_count(&arg.mode);
     }
-    func.ro_args = ro.iter().map(|&(p, n)| (params.iter().position(|&q| q == p).unwrap() as u32, n as u32)).collect();
-    func.noalias_args = noalias.into_iter().filter(|&i| (i as usize) < params.len()).collect();
-    func.deref_args = deref;
 }
 
 /// Leaf functions of std's runtime that never unwind. They are not
@@ -785,6 +777,10 @@ fn std_leaf_never_unwinds<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> 
     if did.is_local() || !matches!(instance.def, ty::InstanceKind::Item(_)) || tcx.crate_name(did.krate) != rustc_span::sym::std {
         return false;
     }
+    let Some(name) = tcx.opt_item_name(did) else { return false };
+    if !matches!(name.as_str(), "is_zero_slow_path" | "unlock" | "drop") {
+        return false;
+    }
     // Only the libstd that ships with the toolchain (debug assertions off,
     // checked above): a std built from source (`-Zbuild-std`,
     // `FORGE_BUILD_STD`) may have its `debug_assert!`s on, and those panic.
@@ -792,7 +788,6 @@ fn std_leaf_never_unwinds<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> 
     if !src.rlib.as_ref().is_some_and(|p| p.to_string_lossy().contains("/lib/rustlib/")) {
         return false;
     }
-    let Some(name) = tcx.opt_item_name(did) else { return false };
     let parent = tcx.parent(did);
     let owner = if matches!(tcx.def_kind(parent), rustc_hir::def::DefKind::Impl { .. }) {
         match tcx.type_of(parent).skip_binder().kind() {
@@ -826,8 +821,8 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     let arg_uninhabited =
         fx.mir.args_iter().any(|arg| fx.layout_of(fx.monomorphize(fx.mir.local_decls[arg].ty)).is_uninhabited());
     // Entry block params = function params.
-    let params: Vec<Type> = fx.bcx.func.sig.params.iter().map(|p| p.ty).collect();
-    for ty in params {
+    for i in 0..fx.bcx.func.sig.params.len() {
+        let ty = fx.bcx.func.sig.params[i].ty;
         fx.bcx.append_block_param(start_block, ty);
     }
     fx.bcx.switch_to_block(start_block);

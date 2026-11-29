@@ -93,6 +93,69 @@ fn ssa_builder_loop() {
 }
 
 #[test]
+fn repeated_switch_edges_keep_their_own_ssa_arguments() {
+    let mut f = Function::new("switch_args", Signature::new(&[Type::I64], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let [entry, switch, other, join, single] = std::array::from_fn(|_| b.create_block());
+    let input = b.append_block_param(entry, Type::I64);
+    let common = b.declare_var(Type::I64);
+    let varying = b.declare_var(Type::I64);
+    b.switch_to_block(entry);
+    b.def_var(common, input);
+    b.brif(input, switch, &[], other, &[]);
+    b.switch_to_block(switch);
+    b.seal_block(switch);
+    let first = b.iconst(Type::I64, 7);
+    b.def_var(varying, first);
+    let cases: Vec<_> = (0..128).map(|i| (i, if i % 2 == 0 { join } else { single })).collect();
+    b.switch(input, &cases, join);
+    b.switch_to_block(other);
+    b.seal_block(other);
+    let second = b.iconst(Type::I64, 11);
+    b.def_var(varying, second);
+    b.jump(join, &[]);
+    b.switch_to_block(single);
+    b.seal_block(single);
+    assert_eq!(b.use_var(varying), first);
+    b.ret(&[first]);
+    b.switch_to_block(join);
+    let x = b.use_var(common);
+    let y = b.use_var(varying);
+    let sum = b.iadd(x, y);
+    b.ret(&[sum]);
+    b.finalize();
+
+    assert_eq!(f.block_params(join), &[y]);
+    f.for_each_dest(f.terminator(switch).unwrap(), |edge| {
+        assert_eq!(f.list(edge.args), if edge.block == join { std::slice::from_ref(&first) } else { &[] });
+    });
+    f.for_each_dest(f.terminator(other).unwrap(), |edge| assert_eq!(f.list(edge.args), &[second]));
+    crate::verify::verify_function(&f, None).unwrap();
+}
+
+#[test]
+fn alias_chains_rewrite_fixed_and_pooled_operands_without_changing_definitions() {
+    let mut f = Function::default();
+    let chain: Vec<_> = (0..4096).map(|i| {
+        let inst = f.make_inst(InstData::Iconst { ty: Type::I64, imm: i }, &[Type::I64]);
+        f.first_result(inst)
+    }).collect();
+    for pair in chain.windows(2) {
+        f.replace_uses(pair[0], pair[1]);
+    }
+    let args = f.make_list(&[chain[1], chain[0]]);
+    let call = f.make_inst(InstData::CallIndirect { sig: SigRef(0), callee: chain[0], args }, &[]);
+    let dest = BlockCall { block: Block(0), args };
+    let branch = f.make_inst(InstData::Brif { cond: chain[2], then_dest: dest, else_dest: dest }, &[]);
+    f.resolve_all_aliases();
+    let root = *chain.last().unwrap();
+    assert_eq!(f.inst_args(call).as_slice(), &[root; 3]);
+    assert_eq!(f.inst_args(branch).as_slice(), &[root; 5]);
+    assert_eq!(f.values[chain[0].index()].def, ValueDef::Alias(chain[1]));
+}
+
+#[test]
 fn dominators_and_loops() {
     let m = parse_module(SAMPLE).unwrap();
     let f = m.defined_funcs().next().unwrap().1;

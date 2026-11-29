@@ -4,8 +4,36 @@ use forge_codegen::{CompiledFunction, RelocTarget, UnwindInfo};
 use forge_ir::{DataId, DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
+use std::hash::{Hash, Hasher};
 
 type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32);
+
+/// A hash-map key over a borrowed relocation list. Normalizing its targets
+/// on traversal avoids allocating and retaining a copy of every list.
+struct RelocList<I>(I);
+
+impl<I: ExactSizeIterator + Clone> Hash for RelocList<I>
+where
+    I::Item: Hash,
+{
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for reloc in self.0.clone() {
+            reloc.hash(state);
+        }
+    }
+}
+
+impl<I: ExactSizeIterator + Clone> PartialEq for RelocList<I>
+where
+    I::Item: Eq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.clone().eq(other.0.clone())
+    }
+}
+
+impl<I: ExactSizeIterator + Clone> Eq for RelocList<I> where I::Item: Eq {}
 
 /// Name prefix of the anonymous constant allocations made by the rustc
 /// frontend (string literals, vtables, promoted constants). Their address
@@ -29,10 +57,8 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// type, a recursive visitor, instantiated by several crates), each of
 /// which names another target.
 pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], enabled: bool) -> (Vec<u32>, Vec<u32>) {
-    let fcanon: Vec<u32> = (0..funcs.len() as u32).collect();
-    let dcanon: Vec<u32> = (0..decls.datas.len() as u32).collect();
     if !enabled || std::env::var_os("FORGE_NO_ICF").is_some() {
-        return (fcanon, dcanon);
+        return ((0..funcs.len() as u32).collect(), (0..decls.datas.len() as u32).collect());
     }
     let mut slot = vec![u32::MAX; decls.funcs.len()];
     for (k, (id, _)) in funcs.iter().enumerate() {
@@ -60,65 +86,58 @@ fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32
     // The relocations with the targets that may fold left out (they are
     // compared by class below).
     {
-        let blank_f = RelocTarget::Func(FuncId::new(0));
-        let blank_d = RelocTarget::Data(DataId::new(0));
-        let mut seen: FxHashMap<FunctionKey<'_>, u32> = FxHashMap::with_capacity_and_hasher(nf, Default::default());
+        let mut seen = FxHashMap::with_capacity_and_hasher(nf, Default::default());
         for (k, (_, cf)) in funcs.iter().enumerate() {
             if !f_ok[k] {
                 continue;
             }
-            let relocs = cf
-                .relocs
-                .iter()
-                .map(|r| {
-                    let mut r = *r;
-                    r.target = match r.target {
-                        RelocTarget::Func(f) if slot[f.index()] != u32::MAX => blank_f,
-                        RelocTarget::Data(_) => blank_d,
-                        t => t,
-                    };
-                    r
-                })
-                .collect();
+            let relocs = RelocList(cf.relocs.iter().copied().map(|mut r| {
+                r.target = match r.target {
+                    RelocTarget::Func(f) if slot[f.index()] != u32::MAX => RelocTarget::Func(FuncId(0)),
+                    RelocTarget::Data(_) => RelocTarget::Data(DataId(0)),
+                    t => t,
+                };
+                r
+            }));
             class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align)).or_insert(k as u32);
         }
-        let blank_f = IrSymbol::Func(FuncId::new(0));
-        let blank_d = IrSymbol::Data(DataId::new(0));
-        let mut seen: FxHashMap<(&[u8], Vec<forge_ir::DataReloc>, u32), u32> = FxHashMap::default();
+    }
+    {
+        let mut seen = FxHashMap::default();
         for (i, d) in decls.datas.iter().enumerate() {
             if !d_ok[i] {
                 continue;
             }
-            let relocs = d
-                .relocs
-                .iter()
-                .map(|r| {
-                    let mut r = *r;
-                    r.target = match r.target {
-                        IrSymbol::Func(f) if slot[f.index()] != u32::MAX => blank_f,
-                        IrSymbol::Data(_) => blank_d,
-                        t => t,
-                    };
-                    r
-                })
-                .collect();
+            let relocs = RelocList(d.relocs.iter().copied().map(|mut r| {
+                r.target = match r.target {
+                    IrSymbol::Func(f) if slot[f.index()] != u32::MAX => IrSymbol::Func(FuncId(0)),
+                    IrSymbol::Data(_) => IrSymbol::Data(DataId(0)),
+                    t => t,
+                };
+                r
+            }));
             class[nf + i] = *seen.entry((&d.bytes[..], relocs, d.align)).or_insert((nf + i) as u32);
         }
     }
-    let count = |class: &[u32]| class.iter().enumerate().filter(|&(n, &c)| c == n as u32).count();
-    let mut classes = count(&class);
-    if classes == nf + nd {
-        return Some(((0..nf as u32).collect(), (0..nd as u32).collect()));
-    }
-    let mut next = class.clone();
+    // Only a class with multiple members and relocations can split. Include
+    // its representative so that numbering stays in first-member order.
+    let candidates: Vec<_> = {
+        let mut can_split = vec![false; class.len()];
+        for (n, &c) in class.iter().enumerate() {
+            if n != c as usize {
+                let has_relocs = if n < nf { !funcs[n].1.relocs.is_empty() } else { !decls.datas[n - nf].relocs.is_empty() };
+                can_split[c as usize] = has_relocs;
+            }
+        }
+        (0..class.len()).filter(|&n| can_split[class[n] as usize]).collect()
+    };
+    let mut next = Vec::with_capacity(candidates.len());
     let mut sig: Vec<u32> = Vec::new();
     for _ in 0..MAX_ROUNDS {
         let mut seen: FxHashMap<Vec<u32>, u32> = FxHashMap::default();
-        for n in 0..nf + nd {
-            // Alone in its class from the start: nothing to split.
-            if class[n] == n as u32 && (if n < nf { !f_ok[n] } else { !d_ok[n - nf] }) {
-                continue;
-            }
+        let mut changed = false;
+        next.clear();
+        for &n in &candidates {
             sig.clear();
             sig.push(class[n]);
             if n < nf {
@@ -138,22 +157,24 @@ fn refine(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], slot: &[u32
                     }
                 }
             }
-            next[n] = match seen.get(&sig) {
+            let c = match seen.get(&sig) {
                 Some(&c) => c,
                 None => {
                     seen.insert(sig.clone(), n as u32);
                     n as u32
                 }
             };
+            next.push(c);
+            changed |= c != class[n];
         }
-        let now = count(&next);
-        class.copy_from_slice(&next);
-        if now == classes {
+        if !changed {
             let dcanon = class[nf..].iter().map(|&c| c - nf as u32).collect();
             class.truncate(nf);
             return Some((class, dcanon));
         }
-        classes = now;
+        for (&n, &c) in candidates.iter().zip(&next) {
+            class[n] = c;
+        }
     }
     None
 }

@@ -497,10 +497,21 @@ impl Function {
         if !self.values.iter().any(|v| matches!(v.def, ValueDef::Alias(_))) {
             return;
         }
-        // Resolve the alias table itself once (path compression).
-        let mut resolved: Vec<Value> = (0..self.values.len()).map(Value::new).collect();
-        for (i, value) in resolved.iter_mut().enumerate() {
-            *value = self.resolve(Value::new(i));
+        // Compress paths in the operand map. Keep the definitions intact
+        // so a later replacement of an intermediate alias still propagates.
+        let mut resolved: Vec<Value> = self.values.iter().enumerate().map(|(i, v)| match v.def {
+            ValueDef::Alias(next) => next,
+            _ => Value::new(i),
+        }).collect();
+        for i in 0..resolved.len() {
+            let mut v = resolved[i];
+            if v.index() == i { continue; }
+            while resolved[v.index()] != v {
+                let grandparent = resolved[resolved[v.index()].index()];
+                resolved[v.index()] = grandparent;
+                v = grandparent;
+            }
+            resolved[i] = v;
         }
         // Pool entries cover all list operands; fixed operands are rewritten per inst.
         for v in self.pool.iter_mut() {
@@ -508,15 +519,14 @@ impl Function {
         }
         for i in 0..self.insts.len() {
             let inst = Inst::new(i);
-            match self.insts[i] {
+            match &mut self.insts[i] {
                 InstData::Call { .. }
                 | InstData::Jump { .. }
                 | InstData::Invoke { .. }
                 | InstData::Return { .. } => {}
-                InstData::Switch { arg, .. } => {
-                    if let InstData::Switch { arg: a, .. } = &mut self.insts[i] {
-                        *a = resolved[arg.index()];
-                    }
+                InstData::Switch { arg, .. } | InstData::Brif { cond: arg, .. }
+                | InstData::CallIndirect { callee: arg, .. } => {
+                    *arg = resolved[arg.index()];
                 }
                 _ => self.map_args(inst, |v| resolved[v.index()]),
             }

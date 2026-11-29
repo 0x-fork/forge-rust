@@ -192,7 +192,7 @@ pub fn reverse_postorder_in(f: &Function, cfg: &Cfg, mut post: Vec<Block>) -> Ve
     let mut visited = BitSet::new(f.blocks.len());
     post.reserve(f.layout.len());
     // Iterative DFS: (block, next successor index)
-    let mut stack: Vec<(Block, usize)> = Vec::with_capacity(f.layout.len().min(32));
+    let mut stack: SmallVec<[(Block, usize); 16]> = SmallVec::new();
     stack.push((entry, 0));
     visited.insert(entry.index());
     while let Some(&mut (b, ref mut i)) = stack.last_mut() {
@@ -245,11 +245,11 @@ impl DomTree {
         }
         idom.clear();
         idom.resize(n, Block::INVALID);
-        pre.clear();
-        pre.resize(n, 0u32);
         post.clear();
         post.resize(n, 0u32);
         if rpo.is_empty() {
+            pre.clear();
+            pre.resize(n, 0);
             start.clear();
             start.resize(n + 1, 0u32);
             data.clear();
@@ -260,7 +260,10 @@ impl DomTree {
         // the immediate dominator of `rpo[i]`): the walks up the tree then
         // compare the numbers they follow, without a table lookup per step.
         const UNDEF: u32 = u32::MAX;
-        let mut doms = vec![UNDEF; rpo.len()];
+        // Reuse the DFS-number buffer until the immediate dominators are known.
+        pre.clear();
+        pre.resize(n, UNDEF);
+        let doms = &mut pre[..rpo.len()];
         doms[0] = 0;
         let intersect = |doms: &[u32], mut a: u32, mut b: u32| {
             while a != b {
@@ -290,7 +293,7 @@ impl DomTree {
                     if doms[pn as usize] == UNDEF {
                         continue;
                     }
-                    new_idom = if new_idom != UNDEF { intersect(&doms, pn, new_idom) } else { pn };
+                    new_idom = if new_idom != UNDEF { intersect(doms, pn, new_idom) } else { pn };
                 }
                 if new_idom != doms[i] {
                     doms[i] = new_idom;
@@ -311,6 +314,7 @@ impl DomTree {
             start[parent.index() + 2] += 1;
             post[parent.index()] += post[b.index()] + 2;
         }
+        pre.fill(0);
         for i in 1..n + 2 {
             start[i] += start[i - 1];
         }
@@ -382,20 +386,16 @@ impl LoopInfo {
     pub fn compute(f: &Function, cfg: &Cfg, dt: &DomTree) -> LoopInfo {
         let n = f.blocks.len();
         let mut loops: Vec<Loop> = Vec::new();
-        // The blocks of each loop, as a set.
-        let mut sets: Vec<BitSet> = Vec::new();
+        let mut visited = None;
         let mut work: Vec<Block> = Vec::new();
         // Headers in RPO order -> outer loops discovered before inner ones.
         for &h in &dt.rpo {
-            let latches: SmallVec<[Block; 2]> =
-                cfg.preds(h).iter().copied().filter(|&p| dt.is_reachable(p) && dt.dominates(h, p)).collect();
-            if latches.is_empty() {
+            work.extend(cfg.preds(h).iter().copied().filter(|&p| dt.is_reachable(p) && dt.dominates(h, p)));
+            if work.is_empty() {
                 continue;
             }
-            let mut in_loop = BitSet::new(n);
+            let in_loop = visited.get_or_insert_with(|| BitSet::new(n));
             in_loop.insert(h.index());
-            work.clear();
-            work.extend_from_slice(&latches);
             let mut blocks = Vec::with_capacity(8);
             blocks.push(h);
             while let Some(b) = work.pop() {
@@ -408,41 +408,23 @@ impl LoopInfo {
                     }
                 }
             }
+            for &b in &blocks {
+                in_loop.remove(b.index());
+            }
             loops.push(Loop { header: h, blocks, parent: None, depth: 1 });
-            sets.push(in_loop);
         }
-        // Parent = smallest other loop containing the header.
-        for li in 0..loops.len() {
-            let h = loops[li].header;
-            let mut parent: Option<u32> = None;
-            for pj in 0..loops.len() {
-                if pj != li && sets[pj].contains(h.index()) {
-                    let better = match parent {
-                        None => true,
-                        Some(cur) => loops[cur as usize].blocks.len() > loops[pj].blocks.len(),
-                    };
-                    if better {
-                        parent = Some(pj as u32);
-                    }
-                }
-            }
-            loops[li].parent = parent;
-        }
-        for li in 0..loops.len() {
-            let mut d = 1;
-            let mut p = loops[li].parent;
-            while let Some(pi) = p {
-                d += 1;
-                p = loops[pi as usize].parent;
-            }
-            loops[li].depth = d;
-        }
-        // Innermost (deepest) loop per block.
+        // A containing loop dominates the inner header, so it precedes it
+        // in RPO. At each header, the smallest enclosing loop is known.
         let mut block_loop: Vec<Option<u32>> = vec![None; n];
-        for (li, l) in loops.iter().enumerate() {
-            for &b in &l.blocks {
+        for li in 0..loops.len() {
+            let parent = block_loop[loops[li].header.index()];
+            loops[li].parent = parent;
+            if let Some(p) = parent {
+                loops[li].depth = loops[p as usize].depth + 1;
+            }
+            for &b in &loops[li].blocks {
                 let cur = block_loop[b.index()];
-                if cur.is_none_or(|c| loops[c as usize].depth < l.depth) {
+                if cur.is_none_or(|c| loops[c as usize].blocks.len() > loops[li].blocks.len()) {
                     block_loop[b.index()] = Some(li as u32);
                 }
             }
@@ -492,6 +474,42 @@ mod tests {
                 assert_eq!(cfg.is_current(&f), cfg.succs(entry) == expected, "{old:?} -> {new:?}");
             }
         }
+    }
+
+    #[test]
+    fn loop_nesting_matches_membership() {
+        // Include cycles with several entries/latches and unreachable blocks.
+        let mut seed = 12345u32;
+        let mut nested = false;
+        for _ in 0..256 {
+            let mut f = Function::default();
+            let blocks: [Block; 12] = std::array::from_fn(|_| f.append_block());
+            let cond = f.append_block_param(blocks[0], crate::Type::I32);
+            for (i, &b) in blocks.iter().enumerate() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let dest = |k| BlockCall { block: blocks[k], args: ValueList::EMPTY };
+                let then_dest = dest(1 + (i.min(10) + (seed as usize >> 30)) % 11);
+                let else_dest = dest(1 + (seed as usize >> 16) % 11);
+                let term = f.make_inst(InstData::Brif { cond, then_dest, else_dest }, &[]);
+                f.append_inst(b, term);
+            }
+            let cfg = Cfg::compute(&f);
+            let info = LoopInfo::compute(&f, &cfg, &DomTree::compute(&f, &cfg));
+            for (i, l) in info.loops.iter().enumerate() {
+                let parent = info.loops.iter().enumerate()
+                    .filter(|(j, outer)| *j != i && outer.blocks.contains(&l.header))
+                    .min_by_key(|(_, outer)| outer.blocks.len()).map(|(j, _)| j as u32);
+                assert_eq!(l.parent, parent);
+                assert_eq!(l.depth, parent.map_or(1, |p| info.loops[p as usize].depth + 1));
+                nested |= parent.is_some();
+            }
+            for &b in &blocks {
+                let deepest = info.loops.iter().enumerate().filter(|(_, l)| l.blocks.contains(&b))
+                    .min_by_key(|(_, l)| std::cmp::Reverse(l.depth)).map(|(i, _)| i as u32);
+                assert_eq!(info.block_loop[b.index()], deepest);
+            }
+        }
+        assert!(nested);
     }
 
     #[test]

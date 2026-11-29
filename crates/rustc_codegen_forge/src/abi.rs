@@ -16,19 +16,19 @@ use smallvec::{SmallVec, smallvec};
 use crate::base::{FunctionCx, codegen_operand, codegen_place, scalar_to_ir};
 use crate::place::{CPlace, CValue, Pointer, bug};
 
-fn reg_to_types(reg: Reg) -> SmallVec<[Type; 2]> {
+fn reg_type(reg: Reg) -> Type {
     match (reg.kind, reg.size.bytes()) {
-        (RegKind::Integer, 1) => smallvec![Type::I8],
-        (RegKind::Integer, 2) => smallvec![Type::I16],
-        (RegKind::Integer, 3..=4) => smallvec![Type::I32],
-        (RegKind::Integer, 5..=8) => smallvec![Type::I64],
-        (RegKind::Integer, 9..=16) => smallvec![Type::I128],
-        (RegKind::Float, 2) => smallvec![Type::F16],
-        (RegKind::Float, 4) => smallvec![Type::F32],
+        (RegKind::Integer, 1) => Type::I8,
+        (RegKind::Integer, 2) => Type::I16,
+        (RegKind::Integer, 3..=4) => Type::I32,
+        (RegKind::Integer, 5..=8) => Type::I64,
+        (RegKind::Integer, 9..=16) => Type::I128,
+        (RegKind::Float, 2) => Type::F16,
+        (RegKind::Float, 4) => Type::F32,
         // Short vector members use the same FP-register carriers as a
         // standalone SIMD argument. No floating-point conversion takes place.
-        (RegKind::Float, 8) | (RegKind::Vector { .. }, 8) => smallvec![Type::F64],
-        (RegKind::Vector { .. }, 16) => smallvec![Type::V128],
+        (RegKind::Float, 8) | (RegKind::Vector { .. }, 8) => Type::F64,
+        (RegKind::Vector { .. }, 16) => Type::V128,
         _ => panic!("rustc_codegen_forge: unsupported ABI register {reg:?}"),
     }
 }
@@ -45,8 +45,8 @@ fn ext_of(attrs: ArgAttributes) -> ArgExt {
 fn cast_target_to_params(cast: &CastTarget) -> SmallVec<[(Size, Type); 4]> {
     if let Some(offset_from_start) = cast.rest_offset {
         assert_eq!(cast.prefix.len(), 1);
-        let first = reg_to_types(cast.prefix[0])[0];
-        let second = reg_to_types(cast.rest.unit)[0];
+        let first = reg_type(cast.prefix[0]);
+        let second = reg_type(cast.rest.unit);
         return smallvec![(Size::ZERO, first), (offset_from_start, second)];
     }
     let (rest_count, rem_bytes) = if cast.rest.unit.size.bytes() == 0 {
@@ -58,21 +58,43 @@ fn cast_target_to_params(cast: &CastTarget) -> SmallVec<[(Size, Type); 4]> {
     let mut offset = Size::ZERO;
     let units = cast.prefix.iter().copied().chain((0..rest_count).map(|_| cast.rest.unit));
     for reg in units {
-        for ty in reg_to_types(reg) {
-            res.push((offset, ty));
-            offset += Size::from_bytes(ty.bytes());
-        }
+        let ty = reg_type(reg);
+        res.push((offset, ty));
+        offset += Size::from_bytes(ty.bytes());
     }
     if rem_bytes != 0 {
         assert_eq!(cast.rest.unit.kind, RegKind::Integer);
-        for ty in reg_to_types(Reg { kind: RegKind::Integer, size: Size::from_bytes(rem_bytes) }) {
-            res.push((offset, ty));
-        }
+        res.push((offset, reg_type(Reg { kind: RegKind::Integer, size: Size::from_bytes(rem_bytes) })));
     }
     res
 }
 
-pub(crate) fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> SmallVec<[AbiParam; 2]> {
+pub(crate) fn arg_param_count(mode: &PassMode) -> usize {
+    match mode {
+        PassMode::Ignore => 0,
+        PassMode::Direct(_) | PassMode::Indirect { .. } => 1,
+        PassMode::Pair(..) | PassMode::IndirectUnsized { .. } => 2,
+        PassMode::Cast { cast, pad_i32_count } => *pad_i32_count as usize + cast_target_to_params(cast).len(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cast_arguments_keep_padding_and_register_offsets() {
+    use rustc_target::callconv::Uniform;
+    let cases = [
+        (CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(19))), vec![(0, Type::I64), (8, Type::I64), (16, Type::I32)]),
+        (CastTarget::offset_pair(Reg::i32(), Size::from_bytes(16), Reg::f64()), vec![(0, Type::I32), (16, Type::F64)]),
+    ];
+    for (cast, expected) in cases {
+        let parts: Vec<_> = cast_target_to_params(&cast).iter().map(|(offset, ty)| (offset.bytes(), *ty)).collect();
+        assert_eq!(parts, expected);
+        let mode = PassMode::Cast { cast: Box::new(cast), pad_i32_count: 2 };
+        assert_eq!(arg_param_count(&mode), 2 + expected.len());
+    }
+}
+
+fn arg_abi_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> SmallVec<[AbiParam; 2]> {
     match arg.mode {
         PassMode::Ignore => smallvec![],
         PassMode::Direct(attrs) => match arg.layout.backend_repr {
@@ -229,10 +251,10 @@ fn make_local_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, local: Local, layou
 fn cvalue_for_param<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     arg_abi: &ArgAbi<'tcx, Ty<'tcx>>,
-    params: &mut impl Iterator<Item = Value>,
+    params: &mut &[Value],
 ) -> Option<CValue<'tcx>> {
-    let n = arg_abi_params(fx.tcx, arg_abi).len();
-    let vals: SmallVec<[Value; 4]> = (0..n).map(|_| params.next().unwrap()).collect();
+    let (vals, rest) = params.split_at(arg_param_count(&arg_abi.mode));
+    *params = rest;
     Some(match arg_abi.mode {
         PassMode::Ignore => return None,
         PassMode::Direct(_) => fx.mark_value(CValue::by_val(vals[0], arg_abi.layout)),
@@ -251,12 +273,12 @@ pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
 }
 
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, not_ssa: &IndexVec<Local, bool>) {
-    let block_params: Vec<Value> = fx.bcx.func.block_params(start_block).to_vec();
-    let mut params = block_params.into_iter();
+    let block_params: SmallVec<[Value; 8]> = SmallVec::from_slice(fx.bcx.func.block_params(start_block));
+    let mut params = block_params.as_slice();
 
     let ret_layout = fx.fn_abi.ret.layout;
     let ret_place = match fx.fn_abi.ret.mode {
-        PassMode::Indirect { .. } => CPlace::for_ptr(Pointer::new(params.next().unwrap()), ret_layout),
+        PassMode::Indirect { .. } => CPlace::for_ptr(Pointer::new(*params.split_off_first().unwrap()), ret_layout),
         _ => make_local_place(fx, RETURN_PLACE, ret_layout, not_ssa[RETURN_PLACE]),
     };
     assert_eq!(fx.local_map.push(ret_place), RETURN_PLACE);
@@ -272,7 +294,7 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
 
     let fn_abi = fx.fn_abi;
     let mut arg_abis = fn_abi.args.iter();
-    let mut func_params = Vec::new();
+    let mut func_params = Vec::with_capacity(fx.mir.arg_count);
     for local in fx.mir.args_iter() {
         let arg_ty = fx.monomorphize(fx.mir.local_decls[local].ty);
         if fn_abi.c_variadic && local.index() == fn_abi.args.len() + 1 {
@@ -301,7 +323,7 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
         fx.caller_location = cvalue_for_param(fx, arg_abi, &mut params);
     }
     assert!(arg_abis.next().is_none(), "ArgAbi left behind");
-    assert!(params.next().is_none(), "param left behind");
+    assert!(params.is_empty(), "param left behind");
 
     for (local, kind, ty) in func_params {
         // Arguments passed by reference: use the caller's storage directly.
@@ -593,13 +615,13 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
         value: CValue<'tcx>,
         is_owned: bool,
     }
-    let mut call_args: Vec<CallArg<'tcx>> = if fn_sig.abi() == ExternAbi::RustCall {
+    let mut call_args: SmallVec<[CallArg<'tcx>; 4]> = if fn_sig.abi() == ExternAbi::RustCall {
         let (self_arg, pack) = match args {
             [pack] => (None, pack),
             [self_arg, pack] => (Some(self_arg), pack),
             _ => bug(format_args!("rust-call abi requires one or two arguments")),
         };
-        let mut v = Vec::new();
+        let mut v = SmallVec::new();
         if let Some(s) = self_arg {
             v.push(CallArg { value: codegen_operand(fx, &s.node), is_owned: matches!(s.node, Operand::Move(_)) });
         }
@@ -634,7 +656,7 @@ pub(crate) fn codegen_terminator_call_to_block<'tcx>(
     };
 
     with_call_return_arg(fx, &fn_abi.ret, ret_place, |fx, ret_ptr| {
-        let mut vals: Vec<Value> = ret_ptr.into_iter().collect();
+        let mut vals: SmallVec<[Value; 8]> = ret_ptr.into_iter().collect();
         vals.extend(first_arg_override);
         let skip = usize::from(first_arg_override.is_some());
         for (i, a) in call_args.into_iter().enumerate().skip(skip) {
@@ -704,7 +726,7 @@ pub(crate) fn codegen_drop<'tcx>(
         _ => {
             let fn_abi = fx.fn_abi_of_instance(drop_instance, ty::List::empty());
             let arg_value = drop_place.place_ref(fx, fx.layout_of(Ty::new_mut_ref(fx.tcx, fx.tcx.lifetimes.re_erased, ty)));
-            let mut args: Vec<Value> = adjust_arg_for_abi(fx, arg_value, &fn_abi.args[0], true).into_vec();
+            let mut args = adjust_arg_for_abi(fx, arg_value, &fn_abi.args[0], true);
             if drop_instance.def.requires_caller_location(fx.tcx) {
                 let loc = fx.get_caller_location(source_info);
                 args.extend(adjust_arg_for_abi(fx, loc, &fn_abi.args[1], false));

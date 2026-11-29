@@ -16,13 +16,45 @@ use crate::types::*;
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Variable(pub u32);
 
+/// An edge's position in the terminator, including repeated switch targets.
+#[derive(Copy, Clone)]
+struct Edge {
+    branch: Inst,
+    index: u32,
+}
+
+impl Edge {
+    fn args_mut(self, func: &mut Function) -> &mut ValueList {
+        let dest = match &mut func.insts[self.branch.index()] {
+            InstData::Jump { dest } => dest,
+            InstData::Brif { then_dest, else_dest, .. }
+            | InstData::Invoke { normal: then_dest, unwind: else_dest, .. } => {
+                if self.index == 0 { then_dest } else { else_dest }
+            }
+            InstData::Switch { table, .. } => {
+                let t = &mut func.switches[table.index()];
+                if self.index as usize == t.cases.len() { &mut t.default } else { &mut t.cases[self.index as usize].1 }
+            }
+            _ => unreachable!("edge on a non-branch"),
+        };
+        &mut dest.args
+    }
+}
+
+fn for_each_edge(func: &Function, branch: Inst, mut visit: impl FnMut(Block, Edge)) {
+    let mut index = 0;
+    func.for_each_dest(branch, |dest| {
+        visit(dest.block, Edge { branch, index });
+        index += 1;
+    });
+}
+
 #[derive(Default)]
 struct BlockSsa {
     sealed: bool,
-    filled: bool,
-    preds: SmallVec<[(Block, Inst); 2]>,
-    /// Params added while the block was unsealed: (variable, param).
-    incomplete: Vec<(Variable, Value)>,
+    preds: SmallVec<[(Block, Edge); 2]>,
+    /// Variables for which a parameter was added before the block was sealed.
+    incomplete: Vec<Variable>,
 }
 
 /// Reusable SSA-construction state (keep it around between functions to
@@ -40,6 +72,13 @@ impl SsaState {
         self.defs.clear();
         self.blocks.clear();
     }
+
+    fn block(&mut self, b: Block) -> &mut BlockSsa {
+        if self.blocks.len() <= b.index() {
+            self.blocks.resize_with(b.index() + 1, BlockSsa::default);
+        }
+        &mut self.blocks[b.index()]
+    }
 }
 
 pub struct FunctionBuilder<'a> {
@@ -54,19 +93,12 @@ impl<'a> FunctionBuilder<'a> {
         FunctionBuilder { func, ssa, cur: None }
     }
 
-    fn ssa_block(&mut self, b: Block) -> &mut BlockSsa {
-        if self.ssa.blocks.len() <= b.index() {
-            self.ssa.blocks.resize_with(b.index() + 1, BlockSsa::default);
-        }
-        &mut self.ssa.blocks[b.index()]
-    }
-
     // -------------------------------------------------------------- blocks
 
     /// Creates a new block appended to the layout.
     pub fn create_block(&mut self) -> Block {
         let b = self.func.append_block();
-        self.ssa_block(b);
+        self.ssa.block(b);
         b
     }
 
@@ -93,19 +125,19 @@ impl<'a> FunctionBuilder<'a> {
 
     /// Declares that all predecessors of `b` are now known.
     pub fn seal_block(&mut self, b: Block) {
-        if self.ssa_block(b).sealed {
+        if self.ssa.block(b).sealed {
             return;
         }
-        let incomplete = std::mem::take(&mut self.ssa_block(b).incomplete);
-        for (var, param) in incomplete {
-            self.add_param_operands(var, b, param);
+        let incomplete = std::mem::take(&mut self.ssa.block(b).incomplete);
+        for var in incomplete {
+            self.add_param_operands(var, b);
         }
-        self.ssa_block(b).sealed = true;
+        self.ssa.block(b).sealed = true;
     }
 
     pub fn seal_all_blocks(&mut self) {
-        for b in self.func.layout.clone() {
-            self.seal_block(b);
+        for i in 0..self.func.layout.len() {
+            self.seal_block(self.func.layout[i]);
         }
     }
 
@@ -137,13 +169,15 @@ impl<'a> FunctionBuilder<'a> {
             return v;
         }
         let ty = self.var_type(var);
-        let sb = self.ssa_block(b);
+        let sb = self.ssa.block(b);
         let val = if !sb.sealed {
             let p = self.func.append_block_param(b, ty);
-            self.ssa_block(b).incomplete.push((var, p));
+            sb.incomplete.push(var);
             p
-        } else if sb.preds.len() == 1 {
-            let pred = sb.preds[0].0;
+        } else if let Some(&(pred, edge)) = sb.preds.first()
+            && edge.branch == sb.preds.last().unwrap().1.branch
+        {
+            // All incoming edges belong to one terminator.
             self.read_var(var, pred)
         } else if sb.preds.is_empty() {
             // Undefined (or entry block): materialize a zero.
@@ -155,8 +189,8 @@ impl<'a> FunctionBuilder<'a> {
         } else {
             let p = self.func.append_block_param(b, ty);
             self.ssa.defs.insert((var, b), p);
-            self.add_param_operands(var, b, p);
-            p
+            self.add_param_operands(var, b);
+            return p;
         };
         self.ssa.defs.insert((var, b), val);
         val
@@ -172,42 +206,13 @@ impl<'a> FunctionBuilder<'a> {
         }
     }
 
-    fn add_param_operands(&mut self, var: Variable, b: Block, _param: Value) {
-        let preds = self.ssa_block(b).preds.clone();
-        for (pred, br) in preds {
+    fn add_param_operands(&mut self, var: Variable, b: Block) {
+        for i in 0..self.ssa.blocks[b.index()].preds.len() {
+            let (pred, edge) = self.ssa.blocks[b.index()].preds[i];
             let v = self.read_var(var, pred);
-            self.append_branch_arg(br, b, v);
-        }
-    }
-
-    /// Appends `v` to every edge of `br` that targets `dest`.
-    fn append_branch_arg(&mut self, br: Inst, dest: Block, v: Value) {
-        let mut edits: SmallVec<[usize; 2]> = SmallVec::new();
-        let mut idx = 0;
-        self.func.for_each_dest(br, |bc| {
-            if bc.block == dest {
-                edits.push(idx);
-            }
-            idx += 1;
-        });
-        for e in edits {
-            let mut list = None;
-            let mut i = 0;
-            self.func.for_each_dest(br, |bc| {
-                if i == e {
-                    list = Some(bc.args);
-                }
-                i += 1;
-            });
-            let mut l = list.unwrap();
-            self.func.list_push(&mut l, v);
-            let mut i = 0;
-            self.func.for_each_dest_mut(br, |bc| {
-                if i == e {
-                    bc.args = l;
-                }
-                i += 1;
-            });
+            let mut args = *edge.args_mut(self.func);
+            self.func.list_push(&mut args, v);
+            *edge.args_mut(self.func) = args;
         }
     }
 
@@ -220,18 +225,11 @@ impl<'a> FunctionBuilder<'a> {
         let inst = self.func.make_inst(data, result_tys);
         self.func.append_inst(b, inst);
         if data.is_terminator() {
-            let mut succs: SmallVec<[Block; 4]> = SmallVec::new();
-            self.func.for_each_dest(inst, |bc| {
-                if !succs.contains(&bc.block) {
-                    succs.push(bc.block)
-                }
-            });
-            for s in succs {
-                let sb = self.ssa_block(s);
+            for_each_edge(self.func, inst, |s, edge| {
+                let sb = self.ssa.block(s);
                 debug_assert!(!sb.sealed, "adding predecessor to sealed block {s}");
-                sb.preds.push((b, inst));
-            }
-            self.ssa_block(b).filled = true;
+                sb.preds.push((b, edge));
+            });
         }
         inst
     }
@@ -474,7 +472,8 @@ impl<'a> FunctionBuilder<'a> {
     pub fn finalize(mut self) {
         self.seal_all_blocks();
         // Unreachable blocks with no terminator get a trap so the function is well-formed.
-        for b in self.func.layout.clone() {
+        for i in 0..self.func.layout.len() {
+            let b = self.func.layout[i];
             if self.func.terminator(b).is_none() {
                 self.cur = Some(b);
                 self.trap(0);
@@ -493,39 +492,38 @@ pub fn remove_trivial_params(func: &mut Function) {
         Some(e) => e,
         None => return,
     };
-    // incoming[block] = list of (branch inst, dest index)
-    loop {
-        let mut incoming: Vec<SmallVec<[(Inst, u32); 2]>> = vec![SmallVec::new(); func.blocks.len()];
-        for &b in &func.layout {
-            if let Some(t) = func.terminator(b) {
-                let mut idx = 0u32;
-                func.for_each_dest(t, |bc| {
-                    incoming[bc.block.index()].push((t, idx));
-                    idx += 1;
-                });
-            }
+    if !func.layout.iter().skip(1).any(|b| !func.block_params(*b).is_empty()) {
+        return;
+    }
+    // Only the argument lists change during the fixpoint. Each edge keeps
+    // its position in the terminator, even when it shares its destination.
+    let mut incoming: Vec<SmallVec<[Edge; 2]>> = vec![SmallVec::new(); func.blocks.len()];
+    for &b in &func.layout {
+        if let Some(t) = func.terminator(b) {
+            for_each_edge(func, t, |dest, edge| {
+                if dest != entry && !func.block_params(dest).is_empty() {
+                    incoming[dest.index()].push(edge);
+                }
+            });
         }
+    }
+    let mut keep: SmallVec<[bool; 8]> = SmallVec::new();
+    loop {
         let mut changed = false;
         for bi in 0..func.layout.len() {
             let b = func.layout[bi];
             if b == entry || func.blocks[b.index()].params.is_empty() {
                 continue;
             }
-            let params = func.blocks[b.index()].params.clone();
-            let mut keep = vec![true; params.len()];
-            for (pi, &p) in params.iter().enumerate() {
+            keep.clear();
+            keep.resize(func.block_params(b).len(), true);
+            for (pi, retain) in keep.iter_mut().enumerate() {
+                let p = func.block_params(b)[pi];
                 let mut same: Option<Value> = None;
                 let mut trivial = true;
-                for &(br, di) in &incoming[b.index()] {
-                    let mut arg = None;
-                    let mut i = 0;
-                    func.for_each_dest(br, |bc| {
-                        if i == di {
-                            arg = Some(func.list(bc.args)[pi]);
-                        }
-                        i += 1;
-                    });
-                    let a = func.resolve(arg.unwrap());
+                for &edge in &incoming[b.index()] {
+                    let args = *edge.args_mut(func);
+                    let a = func.resolve(func.list(args)[pi]);
                     if a == p || Some(a) == same {
                         continue;
                     }
@@ -537,7 +535,7 @@ pub fn remove_trivial_params(func: &mut Function) {
                 }
                 if trivial && let Some(s) = same {
                     func.replace_uses(p, s);
-                    keep[pi] = false;
+                    *retain = false;
                 }
             }
             if keep.iter().all(|&k| k) {
@@ -545,16 +543,8 @@ pub fn remove_trivial_params(func: &mut Function) {
             }
             changed = true;
             func.retain_block_params(b, &keep);
-            for &(br, di) in &incoming[b.index()] {
-                let mut i = 0;
-                let mut old = None;
-                func.for_each_dest(br, |bc| {
-                    if i == di {
-                        old = Some(bc.args);
-                    }
-                    i += 1;
-                });
-                let old = old.unwrap();
+            for &edge in &incoming[b.index()] {
+                let old = *edge.args_mut(func);
                 let vals: SmallVec<[Value; 8]> = func
                     .list(old)
                     .iter()
@@ -562,14 +552,7 @@ pub fn remove_trivial_params(func: &mut Function) {
                     .filter(|&(_, &k)| k)
                     .map(|(&v, _)| v)
                     .collect();
-                let new = func.make_list(&vals);
-                let mut i = 0;
-                func.for_each_dest_mut(br, |bc| {
-                    if i == di {
-                        bc.args = new;
-                    }
-                    i += 1;
-                });
+                *edge.args_mut(func) = func.make_list(&vals);
             }
         }
         if !changed {

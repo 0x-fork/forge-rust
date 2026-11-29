@@ -26,6 +26,7 @@ use rustc_codegen_ssa::traits::{ExtraBackendMethods, WriteBackendMethods};
 use rustc_codegen_ssa::{CompiledModule, ModuleCodegen, ModuleKind};
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxt;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_middle::dep_graph::WorkProduct;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{MonoItem, Visibility};
@@ -70,7 +71,7 @@ pub(crate) struct ForgeModule {
     /// Symbols the assembly names (`ModuleCx::asm_syms`).
     asm_syms: Vec<String>,
     /// The whole-program mode's role (see `crate::lto`).
-    lto: crate::lto::Role,
+    lto: &'static crate::lto::Role,
     /// Functions defined here that only Rust code can reference (a
     /// superset of `crate_private`): local once every crate is linked.
     lto_private: Vec<String>,
@@ -89,7 +90,7 @@ impl ForgeModule {
             asm: Vec::new(),
             asm_syms: Vec::new(),
             assembly_linker: None,
-            lto: crate::lto::Role::None,
+            lto: &crate::lto::Role::None,
             lto_private: Vec::new(),
             whole_crate: false,
         }
@@ -97,7 +98,7 @@ impl ForgeModule {
 }
 
 /// The CGUs lowered by [`lower_ahead`], until rustc asks for them.
-static LOWERED: std::sync::Mutex<Option<std::collections::HashMap<Symbol, ForgeModule>>> = std::sync::Mutex::new(None);
+static LOWERED: std::sync::Mutex<Option<FxHashMap<Symbol, ForgeModule>>> = std::sync::Mutex::new(None);
 
 /// Lowers every CGU of an optimized crate on rustc's thread pool, before
 /// rustc's own scheduler starts.
@@ -146,9 +147,9 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
 }
 
 /// The crate's whole-program role, computed once.
-pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> crate::lto::Role {
+pub(crate) fn lto_role(tcx: TyCtxt<'_>) -> &'static crate::lto::Role {
     static ROLE: std::sync::OnceLock<crate::lto::Role> = std::sync::OnceLock::new();
-    ROLE.get_or_init(|| crate::lto::role(tcx)).clone()
+    ROLE.get_or_init(|| crate::lto::role(tcx))
 }
 
 /// Whether an item rustc gave `Hidden` visibility can only be referenced
@@ -320,14 +321,17 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
                 continue;
             }
             let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
-            mcx.declare_instance(instance, linkage);
-            if data.linkage == RLinkage::External && !is_compiler_builtins && crate_private(tcx, instance) {
-                let name = tcx.symbol_name(instance).name.to_string();
+            let id = mcx.declare_instance(instance, linkage);
+            if data.linkage == RLinkage::External && !is_compiler_builtins
+                && (data.visibility == Visibility::Hidden || !matches!(lto, crate::lto::Role::None))
+                && crate_private(tcx, instance)
+            {
+                let name = &mcx.module.decls.func(id).name;
                 if data.visibility == Visibility::Hidden {
                     private.push(name.clone());
                 }
                 if !matches!(lto, crate::lto::Role::None) {
-                    lto_private.push(name);
+                    lto_private.push(name.clone());
                 }
             }
         }
@@ -367,17 +371,14 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     crate::shims::maybe_create_entry_wrapper(&mut mcx, cgu.is_primary());
     mcx.finalize_constants();
     // What the assembly names is referenced from another object.
-    if !mcx.asm_syms.is_empty() {
+    for name in &mcx.asm_syms {
         use crate::backend::ir::Linkage;
-        for d in mcx.module.decls.funcs.iter_mut() {
-            if d.linkage == Linkage::Local && mcx.asm_syms.contains(&d.name) {
-                d.linkage = Linkage::Hidden;
-            }
+        let decls = &mut mcx.module.decls;
+        if let Some(f) = decls.func_by_name(name) && decls.func(f).linkage == Linkage::Local {
+            decls.funcs[f.index()].linkage = Linkage::Hidden;
         }
-        for d in mcx.module.decls.datas.iter_mut() {
-            if d.linkage == Linkage::Local && mcx.asm_syms.contains(&d.name) {
-                d.linkage = Linkage::Hidden;
-            }
+        if let Some(d) = decls.data_by_name(name) && decls.data(d).linkage == Linkage::Local {
+            decls.datas[d.index()].linkage = Linkage::Hidden;
         }
     }
 
@@ -430,7 +431,7 @@ fn lto_raw(module: &ForgeModule) -> bool {
 /// local or keeps, the assembly, the options, and the identity of rustc
 /// and of the plugin (`__FORGE_LTO_CACHE_ID`).
 fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, PathBuf)> {
-    let crate::lto::Role::Link { paths, localize_statics } = &module.lto else { return None };
+    let crate::lto::Role::Link { paths, localize_statics } = module.lto else { return None };
     if !module.whole_crate || module.dump_ir {
         return None;
     }
@@ -572,7 +573,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
         return Ok(());
     }
     let t0 = Instant::now();
-    match &module.lto {
+    match module.lto {
         crate::lto::Role::None => {}
         // Written by `emit_module`, once the module went through inlining
         // and the early pipeline; as it is here when the optimizer will not
@@ -619,8 +620,8 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                 *cache = None;
             }
             let t1 = t0.elapsed();
-            let mut private: std::collections::HashSet<String> = module.lto_private.drain(..).collect();
-            let mut asm_syms: std::collections::HashSet<String> = module.asm_syms.iter().cloned().collect();
+            let mut private: FxHashSet<String> = module.lto_private.drain(..).collect();
+            let mut asm_syms: FxHashSet<String> = module.asm_syms.iter().cloned().collect();
             let own = std::mem::take(&mut module.module);
             let mut parts = vec![own];
             let level = level_number(module.opts.opt_level);
@@ -728,7 +729,7 @@ fn assemble_text(
         return Ok(None);
     }
     let mut text = String::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::default();
     for (sym, t) in asm {
         if sym.is_empty() || seen.insert(sym) {
             text.push_str(t);
@@ -810,7 +811,7 @@ fn emit_module(
             // Its age is what `forge store gc` goes by.
             let _ = std::fs::File::options().write(true).open(object).and_then(|f| f.set_modified(std::time::SystemTime::now()));
             crate::lto::cache_note(object, hint);
-            if let crate::lto::Role::Link { paths, .. } = &module.lto {
+            if let crate::lto::Role::Link { paths, .. } = module.lto {
                 MERGED.lock().unwrap().extend(paths.iter().cloned());
             }
             let asm_object = assemble_text(output_filenames, &name, &module.asm, &module.opts.triple)?;
@@ -844,7 +845,7 @@ fn emit_module(
     // made of it before the late pipeline.
     let stub = crate::lto::stub().filter(|_| module.whole_crate && !module.dump_ir && module.assembly_linker.is_none());
     let write_lto = |m: &crate::backend::ir::Module| {
-        let crate::lto::Role::Write(path) = &module.lto else { return Err("missing library module path".into()) };
+        let crate::lto::Role::Write(path) = module.lto else { return Err("missing library module path".into()) };
         let t = Instant::now();
         let target = stub.as_ref().map(|_| module.opts.triple.as_str());
         let id = crate::lto::write_as(path, m, &module.lto_private, &module.asm_syms, level_number(module.opts.opt_level), target)?;
@@ -854,7 +855,7 @@ fn emit_module(
         Ok::<_, String>(id)
     };
     let hooked = module.whole_crate && matches!(module.lto, crate::lto::Role::Write(_)) && !lto_raw(&module);
-    let mut library = match &module.lto {
+    let mut library = match module.lto {
         crate::lto::Role::Write(path) if hooked && !module.dump_ir => {
             crate::lto::library::Entry::for_module(
                 &module.module, &module.opts, &name, stub.as_deref(), &module.lto_private, &module.asm_syms,
@@ -990,9 +991,9 @@ impl WriteBackendMethods for ForgeDriver {
         let mut parts = Vec::new();
         let mut opts = None;
         let mut dump_ir = false;
-        let mut private: std::collections::HashSet<String> = Default::default();
+        let mut private = FxHashSet::default();
         let mut asm_syms: Vec<String> = Vec::new();
-        let mut lto = crate::lto::Role::None;
+        let mut lto = &crate::lto::Role::None;
         let mut lto_private: Vec<String> = Vec::new();
         let mut assembly_linker = None;
         for input in modules {
@@ -1034,7 +1035,7 @@ impl WriteBackendMethods for ForgeDriver {
                 if d.linkage == crate::backend::ir::Linkage::Hidden
                     && module.bodies.get(i).is_some_and(|b| b.is_some())
                     && private.contains(&d.name)
-                    && !asm_syms.contains(&d.name)
+                    && asm_syms.binary_search(&d.name).is_err()
                 {
                     d.linkage = crate::backend::ir::Linkage::Local;
                 }

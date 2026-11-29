@@ -87,7 +87,8 @@ pub(crate) fn write(
             continue;
         }
         let sec = obj.add_subsection(StandardSection::Text, d.name.as_bytes());
-        obj.add_symbol_data(sym, sec, &cf.code, cf.align.max(4) as u64);
+        obj.set_section_data(sec, cf.code.as_slice(), cf.align.max(4) as u64);
+        obj.set_symbol_data(sym, sec, 0, cf.code.len() as u64);
         func_sec.push(sec);
     }
 
@@ -117,7 +118,7 @@ pub(crate) fn write(
                 _ => StandardSection::Data,
             };
             let sec = obj.add_subsection(std, d.name.as_bytes());
-            obj.set_section_data(sec, d.bytes.clone(), align);
+            obj.set_section_data(sec, d.bytes.as_slice(), align);
             syms.datas[i] = Some(obj.section_symbol(sec));
             data_sec[i] = Some(sec);
             continue;
@@ -148,7 +149,8 @@ pub(crate) fn write(
         if matches!(std, StandardSection::UninitializedData | StandardSection::UninitializedTls) {
             obj.add_symbol_bss(sym, sec, d.bytes.len() as u64, align);
         } else {
-            obj.add_symbol_data(sym, sec, &d.bytes, align);
+            obj.set_section_data(sec, d.bytes.as_slice(), align);
+            obj.set_symbol_data(sym, sec, 0, d.bytes.len() as u64);
         }
         data_sec[i] = Some(sec);
     }
@@ -518,11 +520,11 @@ fn cie(data: &mut Vec<u8>, personality: bool, x86: bool) -> Option<u64> {
 /// GCC and LLVM emit, so the read-only `.eh_frame` needs no dynamic
 /// relocation), and each FDE points to the function's LSDA, which lives in
 /// a garbage-collectable section shared by functions with identical tables.
-fn eh_frame(
-    obj: &mut Object<'_>,
+fn eh_frame<'a>(
+    obj: &mut Object<'a>,
     decls: &ModuleDecls,
     syms: &mut Symbols<'_>,
-    funcs: &[(FuncId, CompiledFunction)],
+    funcs: &'a [(FuncId, CompiledFunction)],
     func_sec: &[SectionId],
     fcanon: &[u32],
     x86: bool,
@@ -560,7 +562,7 @@ fn eh_frame(
                 let mut name = b".gcc_except_table.".to_vec();
                 name.extend_from_slice(decls.func(*id).name.as_bytes());
                 let et = obj.add_section(Vec::new(), name, SectionKind::ReadOnlyData);
-                obj.set_section_data(et, cf.lsda.clone(), crate::lsda_align(&cf.lsda));
+                obj.set_section_data(et, cf.lsda.as_slice(), crate::lsda_align(&cf.lsda));
                 et
             });
             data.push(4); // augmentation data length

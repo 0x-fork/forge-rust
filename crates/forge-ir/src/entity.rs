@@ -83,12 +83,12 @@ pub enum Symbol {
 /// A growable, fixed-capacity bit set used by analyses.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct BitSet {
-    words: Vec<u64>,
+    words: smallvec::SmallVec<[u64; 2]>,
 }
 
 impl BitSet {
     pub fn new(n: usize) -> Self {
-        BitSet { words: vec![0; n.div_ceil(64)] }
+        BitSet { words: smallvec::smallvec![0; n.div_ceil(64)] }
     }
     #[inline]
     pub fn insert(&mut self, i: usize) -> bool {
