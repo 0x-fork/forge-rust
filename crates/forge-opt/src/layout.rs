@@ -3,7 +3,7 @@
 //! Keep a loop-aware reverse post-order for lowering and register allocation.
 //! The separate emission order chains clearly hotter edges inside each loop,
 //! rotates small loop tests behind their latches, and groups loop bodies.
-//! Then repair missed fallthroughs by rotating small ranges. A repair must
+//! Then repair missed fallthroughs by rotating nearby ranges. A repair must
 //! reduce the static branch count without increasing estimated taken branches
 //! or disturbing the hot/cold split and loop structure.
 
@@ -403,76 +403,81 @@ fn repair_fallthroughs(
     edges: &[Fallthroughs],
 ) {
     // Bound both the work per candidate and the disruption to code locality.
-    const WINDOW: usize = 16;
+    const WINDOW: usize = 128;
     let mut pos = vec![0; edges.len()];
     for (k, &b) in order.iter().enumerate() {
         pos[b.index()] = k;
     }
     let weight = |a: Block, b: Block| edges[a.index()].iter().find_map(|&(s, w)| (s == b).then_some(w));
     let boundary = |order: &[Block], a: usize, b: usize| order.get(b).and_then(|&b| weight(order[a], b));
+    let region = |b: Block| (li.block_loop[b.index()], cold.contains(b.index()));
     for &a in base {
-        if rotated.contains(a.index()) {
-            continue;
-        }
         let i = pos[a.index()];
         let targets = edges[a.index()];
         if !targets[0].0.is_valid() || boundary(order, i, i + 1).is_some() {
             continue;
         }
-        let same_region = |b: Block| {
-            li.block_loop[a.index()] == li.block_loop[b.index()] && cold.contains(a.index()) == cold.contains(b.index())
-        };
         let mut best = None;
         let mut best_score = (0.0, 0, 0.0);
         for (b, w) in targets {
-            if !b.is_valid() || b == a {
+            if !b.is_valid() || b == a || cold.contains(a.index()) != cold.contains(b.index()) {
                 continue;
             }
             let j = pos[b.index()];
             if j == 0 || i.abs_diff(j) >= WINDOW {
                 continue;
             }
-            let (first, mid, end) = if i < j {
-                // Pull the target and its fallthrough chain up to the source.
-                let mut end = j + 1;
-                while end - i < WINDOW
-                    && order.get(end).is_some_and(|&b| same_region(b))
-                    && boundary(order, end - 1, end).is_some()
+            // Either put the target's fallthrough chain after the source, or
+            // put the source and its fallthrough predecessors before the target.
+            // Try pulling the later chain forward first to preserve RPO on ties.
+            for moved in if i < j { [b, a] } else { [a, b] } {
+                let (pivot, gap) = if moved == b { (j, i + 1) } else { (i, j) };
+                let group = region(moved);
+                if pivot == 0 || (rotated.contains(a.index()) && (moved == a || group == region(a))) {
+                    continue;
+                }
+                // Insert next to a block in the same loop and hot/cold region.
+                // Any nested loops between the two positions stay contiguous.
+                if region(order[gap - 1]) != group && order.get(gap).is_none_or(|&x| region(x) != group) {
+                    continue;
+                }
+                let (mut start, mut end) = (pivot, pivot + 1);
+                if moved == b {
+                    let limit = if j < i { i } else { order.len().min(i + WINDOW) };
+                    while end < limit && region(order[end]) == group && boundary(order, end - 1, end).is_some() {
+                        end += 1;
+                    }
+                } else {
+                    let limit = if i > j { j + 1 } else { j.saturating_sub(WINDOW).max(1) };
+                    while start > limit
+                        && region(order[start - 1]) == group
+                        && boundary(order, start - 1, start).is_some()
+                    {
+                        start -= 1;
+                    }
+                }
+                let (first, mid, end) = if gap < start { (gap, start, end) } else { (start, end, gap) };
+                // Keep the latch and rotated test together, and keep the
+                // moved blocks on their original side of their loop's test.
+                if rotated.contains(order[first].index())
+                    || rotated.contains(order[mid].index())
+                    || order.get(end).is_some_and(|&x| rotated.contains(x.index()))
+                    || (group.0.is_some()
+                        && order[first..end].iter().any(|&x| rotated.contains(x.index()) && region(x) == group))
                 {
-                    end += 1;
+                    continue;
                 }
-                (i + 1, j, end)
-            } else {
-                // Move the source and its fallthrough predecessors before
-                // the target, which may have been visited earlier in RPO.
-                let mut mid = i;
-                while mid > j + 1 && same_region(order[mid - 1]) && boundary(order, mid - 1, mid).is_some() {
-                    mid -= 1;
+                let before =
+                    [boundary(order, first - 1, first), boundary(order, mid - 1, mid), boundary(order, end - 1, end)];
+                let after =
+                    [boundary(order, first - 1, mid), boundary(order, end - 1, first), boundary(order, mid - 1, end)];
+                let saved = after.iter().flatten().count() as i32 - before.iter().flatten().count() as i32;
+                let gain = after.iter().flatten().sum::<f64>() - before.iter().flatten().sum::<f64>();
+                let score = (gain, saved, w);
+                if saved > 0 && gain >= 0.0 && score > best_score {
+                    best = Some((first, mid, end));
+                    best_score = score;
                 }
-                (j, mid, i + 1)
-            };
-            if !order[first..end].iter().copied().all(same_region) {
-                continue;
-            }
-            // Keep rotated loop headers attached to their latches.
-            if rotated.contains(order[first].index())
-                || rotated.contains(order[mid].index())
-                || order.get(end).is_some_and(|&b| rotated.contains(b.index()))
-            {
-                continue;
-            }
-            let before =
-                [boundary(order, first - 1, first), boundary(order, mid - 1, mid), boundary(order, end - 1, end)];
-            let after =
-                [boundary(order, first - 1, mid), boundary(order, end - 1, first), boundary(order, mid - 1, end)];
-            let saved = after.iter().flatten().count() as i32 - before.iter().flatten().count() as i32;
-            let gain = after.iter().flatten().sum::<f64>() - before.iter().flatten().sum::<f64>();
-            // Require a smaller static branch count and no increase in
-            // estimated taken branches. On ties favor the hotter target.
-            let score = (gain, saved, w);
-            if saved > 0 && gain >= 0.0 && score > best_score {
-                best = Some((first, mid, end));
-                best_score = score;
             }
         }
         if let Some((first, mid, end)) = best {
@@ -656,6 +661,116 @@ block3:
         );
         assert_eq!(f.layout, b);
         assert_eq!(f.emit_order, [b[0], b[3], b[1], b[2]]);
+    }
+
+    // Start from a specified emission order and isolate the repair at one
+    // source. Equal edge weights make the change in static branches explicit.
+    fn repair_one(f: &Function, order: &mut [Block], source: Block, rotated_header: Option<Block>) {
+        let cfg = Cfg::compute(f);
+        let li = LoopInfo::compute(f, &cfg, &DomTree::compute(f, &cfg));
+        let mut edges = vec![[(Block::INVALID, 0.0); 2]; f.blocks.len()];
+        for &b in &f.layout {
+            if matches!(f.inst(f.terminator(b).unwrap()), InstData::Jump { .. } | InstData::Brif { .. }) {
+                for (out, &s) in edges[b.index()].iter_mut().zip(cfg.succs(b)) {
+                    *out = (s, 1.0);
+                }
+            }
+        }
+        let mut rotated = BitSet::new(f.blocks.len());
+        if let Some(h) = rotated_header {
+            rotated.insert(h.index());
+        }
+        repair_fallthroughs(&[source], order, &li, &BitSet::new(f.blocks.len()), &rotated, &edges);
+    }
+
+    #[test]
+    fn move_the_source_later_to_repair_three_boundaries() {
+        let (f, b) = lay_out(
+            r#"
+func @test(i32) export {
+block0(x: i32):
+  brif x, block2, block3
+block1:
+  jump block4
+block2:
+  jump block3
+block3:
+  brif x, block4, block1
+block4:
+  return
+}
+"#,
+        );
+        // Pulling block4 up loses block3's fallthrough to it. Moving
+        // block1 down also lets block0 and block3 fall through instead.
+        let mut order = b.clone();
+        repair_one(&f, &mut order, b[1], None);
+        assert_eq!(order, [b[0], b[2], b[3], b[1], b[4]]);
+    }
+
+    #[test]
+    fn move_an_earlier_target_after_its_source() {
+        let (f, b) = lay_out(
+            r#"
+func @test(i32) export {
+block0(x: i32):
+  brif x, block1, block2
+block1:
+  jump block6
+block2:
+  switch x, block3 [0: block6, 1: block3, 2: block6, 3: block3]
+block3:
+  jump block4
+block4:
+  jump block5
+block5:
+  jump block1
+block6:
+  return
+}
+"#,
+        );
+        let mut order = b.clone();
+        repair_one(&f, &mut order, b[5], None);
+        assert_eq!(order, [b[0], b[2], b[3], b[4], b[5], b[1], b[6]]);
+    }
+
+    #[test]
+    fn repair_across_a_whole_rotated_loop_and_after_its_test() {
+        let mut src = String::from(
+            "func @test(i32) export {\nblock0(x: i32):\n  brif x, block1, block2\n\
+             block1:\n  jump block6\nblock2:\n  jump block3\n\
+             block3:\n  brif x, block4, block5\nblock4:\n  jump block3\n\
+             block5:\n  switch x, block6 [",
+        );
+        for k in 7..32 {
+            if k > 7 {
+                src.push_str(", ");
+            }
+            src.push_str(&format!("{k}: block{k}"));
+        }
+        src.push_str("]\n");
+        for k in 6..32 {
+            src.push_str(&format!("block{k}:\n  return\n"));
+        }
+        src.push_str("}\n");
+        let (f, b) = lay_out(&src);
+
+        // The outer jump can fall through over a whole nested loop and
+        // more than sixteen intervening blocks.
+        let mut order = [b[0], b[1], b[2], b[4], b[3], b[5]].to_vec();
+        order.extend_from_slice(&b[7..]);
+        order.push(b[6]);
+        repair_one(&f, &mut order, b[1], Some(b[3]));
+        assert_eq!(&order[..7], &[b[0], b[1], b[6], b[2], b[4], b[3], b[5]]);
+
+        // Pull the exit up after the test while keeping the latch just
+        // before it. No part of the body moves to the far side of the test.
+        let mut order = [b[0], b[1], b[6], b[2], b[4], b[3]].to_vec();
+        order.extend_from_slice(&b[7..]);
+        order.push(b[5]);
+        repair_one(&f, &mut order, b[3], Some(b[3]));
+        assert_eq!(&order[4..7], &[b[4], b[3], b[5]]);
     }
 
     #[test]
