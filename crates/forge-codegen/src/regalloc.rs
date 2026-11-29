@@ -977,13 +977,17 @@ impl CopyScore {
 type CopyScores = SmallVec<[(u8, CopyScore); 8]>;
 type RawEdit = (u32, u8, Loc, Loc, RegClass);
 
+fn range_holders(occ: &[(Range, u32)], range: Range) -> impl Iterator<Item = u32> + '_ {
+    let start = occ.partition_point(|(r, _)| r.to <= range.from);
+    occ[start..].iter().take_while(move |(r, _)| r.from < range.to).map(|&(_, id)| id)
+}
+
 /// The only other piece that holds this register across any of `ranges`,
 /// an empty register, or `Err` for multiple holders.
 fn copy_holder(occ: &[(Range, u32)], ranges: &[Range], skip: u32) -> Result<Option<u32>, ()> {
     let mut holder = None;
-    for rg in ranges {
-        let k = occ.partition_point(|x| x.0.to <= rg.from);
-        for &(_, id) in occ[k..].iter().take_while(|x| x.0.from < rg.to) {
+    for &range in ranges {
+        for id in range_holders(occ, range) {
             if id == skip {
                 continue;
             }
@@ -2503,11 +2507,89 @@ impl RegAllocator {
             .map(|r| r.0)
     }
 
+    /// Exchange the colors of a coalesced group and at most two blocking
+    /// pieces. Neither side may interfere with a piece left in place.
+    fn swap_copy_group(&mut self, occ: &mut [Vec<(Range, u32)>], members: &[u32], cur: u8, to: u8) -> bool {
+        const MAX_BLOCKERS: usize = 2;
+        let mut blockers = SmallVec::<[u32; MAX_BLOCKERS]>::new();
+        let occupied = &occ[to as usize];
+        for &id in members {
+            let it = &self.intervals[id as usize];
+            if self.conflicts_with_fixed(PReg(to), it) {
+                return false;
+            }
+            for &range in &it.ranges {
+                for holder in range_holders(occupied, range) {
+                    if !blockers.contains(&holder) {
+                        if blockers.len() == MAX_BLOCKERS {
+                            return false;
+                        }
+                        blockers.push(holder);
+                    }
+                }
+            }
+        }
+        if blockers.is_empty() || blockers.len() == 1 && members.len() == 1 {
+            // The single-piece pass already tries to displace one blocker.
+            return false;
+        }
+        let occupied = &occ[cur as usize];
+        for &id in &blockers {
+            let it = &self.intervals[id as usize];
+            if self.conflicts_with_fixed(PReg(cur), it) {
+                return false;
+            }
+            for &range in &it.ranges {
+                if range_holders(occupied, range).any(|holder| !members.contains(&holder)) {
+                    return false;
+                }
+            }
+        }
+        let mut before = CopyScore::default();
+        let mut after = CopyScore::default();
+        for (group, from, to) in [(members, cur, to), (&blockers, to, cur)] {
+            for &id in group {
+                for &(other, weight) in self.copy_neighbors(id) {
+                    // Copies within or between the two groups have the
+                    // same cost before and after exchanging their colors.
+                    if other >= PREG_LIMIT && (members.contains(&(other - PREG_LIMIT)) || blockers.contains(&(other - PREG_LIMIT))) {
+                        continue;
+                    }
+                    let color = self.endpoint_reg(other);
+                    if color == from {
+                        before.add(weight);
+                    } else if color == to {
+                        after.add(weight);
+                    }
+                }
+            }
+        }
+        if !after.difference(before).improves() {
+            return false;
+        }
+        for (group, color) in [(members, cur), (&blockers, to)] {
+            for &id in group {
+                take(&mut occ[color as usize], &self.intervals[id as usize].ranges, id);
+            }
+        }
+        for (group, color) in [(members, to), (&blockers, cur)] {
+            for &id in group {
+                let it = &mut self.intervals[id as usize];
+                put(&mut occ[color as usize], &it.ranges, id);
+                it.reg = color;
+            }
+        }
+        true
+    }
+
     /// Already-coalesced pieces can be stuck in one register because moving
     /// any one piece would split their copies. Try moving a small connected
     /// group together, preserving its internal copies.
     fn recolor_groups(&mut self, occ: &mut Vec<Vec<(Range, u32)>>, scores: &mut CopyScores, mut built: bool) {
         const MAX_PIECES: usize = 6;
+        // Occupancy-list updates shift ranges. Keep the extra search
+        // bounded and leave large functions on the existing path.
+        let mut swaps_left = if self.inst_block.len() <= 4096 { 96 } else { 0 };
         let mut members: SmallVec<[u32; MAX_PIECES]> = SmallVec::new();
         self.use_fill.clear();
         self.use_fill.resize(self.intervals.len(), 0);
@@ -2525,7 +2607,7 @@ impl RegAllocator {
                     continue;
                 }
                 let cur = self.intervals[id as usize].reg;
-                if !self.copy_neighbors(id).iter().any(|&(other, _)| other >= PREG_LIMIT && self.endpoint_reg(other) == cur) {
+                if swaps_left == 0 && !self.copy_neighbors(id).iter().any(|&(other, _)| other >= PREG_LIMIT && self.endpoint_reg(other) == cur) {
                     continue;
                 }
                 members.clear();
@@ -2566,11 +2648,22 @@ impl RegAllocator {
                     built = true;
                 }
                 scores.sort_unstable_by_key(|&(_, score)| Reverse(score));
-                for &(to, _) in &*scores {
-                    if members.iter().all(|&id| self.copy_blocker(occ, id, to, NONE) == Ok(None)) {
-                        for &id in &members {
-                            self.recolor_piece(occ, id, to);
+                if members.len() > 1 {
+                    for &(to, _) in &*scores {
+                        if members.iter().all(|&id| self.copy_blocker(occ, id, to, NONE) == Ok(None)) {
+                            for &id in &members {
+                                self.recolor_piece(occ, id, to);
+                            }
+                            continue 'candidate;
                         }
+                    }
+                }
+                for &(to, _) in &*scores {
+                    if swaps_left == 0 {
+                        break;
+                    }
+                    swaps_left -= 1;
+                    if self.swap_copy_group(occ, &members, cur, to) {
                         break;
                     }
                 }
@@ -3568,6 +3661,60 @@ mod copy_optimization_tests {
             assert_eq!(out.allocs[0], PReg(1));
             assert_eq!(out.allocs.last(), Some(&PReg(1)));
             assert!(out.edits.is_empty());
+        }
+    }
+
+    fn copy_group() -> RegAllocator {
+        let mut allocator = RegAllocator::new();
+        allocator.fixed.resize_with(PREG_LIMIT as usize, Vec::new);
+        allocator.fixed_copy.resize(4, None);
+        for (id, (reg, from, to)) in [(0, 0, 4), (0, 8, 12), (1, 2, 6), (1, 10, 14)].into_iter().enumerate() {
+            allocator.intervals.push(Interval {
+                vreg: id as u32,
+                class: RegClass::Int,
+                ranges: smallvec::smallvec![Range { from, to }],
+                use_range: 0..0,
+                reg,
+                spilled: false,
+                lazy_until: 0,
+            });
+        }
+        allocator.copy_links = vec![
+            CopyLink { from: PREG_LIMIT, to: PREG_LIMIT + 1, weight: 1 },
+            CopyLink { from: PREG_LIMIT, to: 1, weight: 1 },
+            CopyLink { from: PREG_LIMIT + 1, to: 1, weight: 1 },
+        ];
+        allocator.affinity_start = vec![0, 2, 4, 4, 4];
+        allocator.affinities = vec![(PREG_LIMIT + 1, 1), (1, 1), (PREG_LIMIT, 1), (1, 1)];
+        allocator
+    }
+
+    #[test]
+    fn coalesced_group_swaps_with_two_blockers() {
+        let mut allocator = copy_group();
+        let mut occ = Vec::new();
+        allocator.recolor_groups(&mut occ, &mut CopyScores::new(), false);
+        assert_eq!(allocator.intervals.iter().map(|it| it.reg).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!(occ[0].iter().map(|&(_, id)| id).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(occ[1].iter().map(|&(_, id)| id).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
+    fn copy_group_swap_respects_fixed_registers_and_hot_copies() {
+        for fixed in [false, true] {
+            let mut allocator = copy_group();
+            if fixed {
+                allocator.fixed[0].push(Range { from: 4, to: 5 });
+            } else {
+                // Saving two cold copies is insufficient if the swap
+                // gives up a copy already coalesced on a loop backedge.
+                allocator.affinities.push((1, 4));
+                allocator.affinity_start[3..].fill(5);
+            }
+            let mut occ = Vec::new();
+            allocator.build_occ(&mut occ);
+            assert!(!allocator.swap_copy_group(&mut occ, &[0, 1], 0, 1));
+            assert_eq!(allocator.intervals.iter().map(|it| it.reg).collect::<Vec<_>>(), [0, 0, 1, 1]);
         }
     }
 }
