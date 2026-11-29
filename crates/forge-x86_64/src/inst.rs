@@ -121,7 +121,7 @@ impl Cc {
 pub enum AluOp {
     Add = 0,
     Or = 1,
-    /// `adc` / `sbb` (immediate forms only): read the carry flag.
+    /// `adc` / `sbb` also read the carry flag.
     Adc = 2,
     Sbb = 3,
     And = 4,
@@ -455,10 +455,14 @@ pub enum MInst {
     Test { sz: Sz, rn: Reg, rm: Reg },
     TestImm { sz: Sz, rn: Reg, imm: i32 },
     TestMemImm { sz: Sz, mem: AMode, imm: i32 },
+    /// CF = bit `bit` of rn. Only a carry condition may consume this test.
+    BtImm { rn: Reg, bit: u8 },
     Un { op: UnOp, sz: Sz, rd: Reg, rn: Reg },
     /// rd = rn shifted by `cl` (rcx is an implicit use).
     Shift { op: ShOp, sz: Sz, rd: Reg, rn: Reg },
     ShiftImm { op: ShOp, sz: Sz, rd: Reg, rn: Reg, amt: u8 },
+    /// SHLD/SHRD: shift rn, taking new bits from rm. None uses CL.
+    DoubleShift { left: bool, sz: Sz, rd: Reg, rn: Reg, rm: Reg, amt: Option<u8> },
     /// rd = address of `mem` (`sz` L or Q).
     Lea { sz: Sz, rd: Reg, mem: AMode },
     /// Zero/sign extension of the low `from` bits into a `to`-sized register
@@ -654,7 +658,7 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
-            MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } => v(rn, Use),
+            MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
             MInst::LockAluImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::CmpMem { rn, mem, .. } => {
                 v(rn, Use);
@@ -664,6 +668,12 @@ impl MInst {
                 v(rd, Def);
                 v(rn, Use);
                 v(&mut rr(RCX), Use)
+            }
+            MInst::DoubleShift { rd, rn, rm, amt, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use);
+                if amt.is_none() { v(&mut rr(RCX), Use); }
             }
             MInst::Lea { rd, mem, .. } | MInst::Load { rd, mem, .. } => {
                 v(rd, Def);
@@ -760,7 +770,15 @@ impl MInst {
     }
 
     pub fn is_move(&self) -> bool {
-        matches!(self, MInst::Mov { .. } | MInst::FMov { .. } | MInst::VMov { .. })
+        self.copy_regs().is_some()
+    }
+
+    pub(crate) fn copy_regs(&self) -> Option<(Reg, Reg)> {
+        match *self {
+            MInst::Mov { rd, rm } => Some((rd, rm)),
+            MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => Some((rd, rn)),
+            _ => None,
+        }
     }
 
     /// Two-address instruction: the def (first operand) should share the
@@ -774,6 +792,7 @@ impl MInst {
                 | MInst::Un { .. }
                 | MInst::Shift { .. }
                 | MInst::ShiftImm { .. }
+                | MInst::DoubleShift { .. }
                 | MInst::Cmov { .. }
                 | MInst::FCmov { .. }
                 | MInst::VAlu { .. }
@@ -802,6 +821,7 @@ impl MInst {
                 | MInst::Cmov { .. }
                 | MInst::FCmov { .. }
                 | MInst::CondBr { .. }
+                | MInst::Alu { op: AluOp::Adc | AluOp::Sbb, .. }
                 | MInst::AluImm { op: AluOp::Adc | AluOp::Sbb, .. }
         )
     }
@@ -809,6 +829,10 @@ impl MInst {
     /// Leaves the condition flags untouched (so a flag-setting instruction
     /// before it still reaches a reader after it).
     pub fn keeps_flags(&self) -> bool {
+        // The compound float predicate combines two SETcc bytes with AND/OR.
+        if matches!(self, MInst::Setcc { cc: Cc::FEq | Cc::FNe, .. }) {
+            return false;
+        }
         matches!(
             self,
             MInst::Mov { .. }
@@ -822,6 +846,7 @@ impl MInst {
                 | MInst::Prefetch { .. }
                 | MInst::Setcc { .. }
                 | MInst::Cmov { .. }
+                | MInst::FCmov { .. }
                 | MInst::FMov { .. }
                 | MInst::VMov { .. }
                 | MInst::FConst { .. }

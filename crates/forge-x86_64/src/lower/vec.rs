@@ -57,6 +57,12 @@ impl<'a> Lower<'a> {
                     && let Some(k) = self.splat_const(args[1], shape)
                 {
                     let k = (k % shape.lane_bits() as u64) as u8;
+                    if k == 0 {
+                        self.consume(args[1]);
+                        let rn = self.reg(args[0]);
+                        self.emit(MInst::VMov { rd, rn });
+                        return Ok(());
+                    }
                     let grp = match shape {
                         VecShape::I16x8 => Some(sse::PSHIFTW),
                         VecShape::I32x4 => Some(sse::PSHIFTD),
@@ -129,20 +135,26 @@ impl<'a> Lower<'a> {
             }
             InstData::Shuffle { args, idx } => {
                 let same = f.resolve(args[0]) == f.resolve(args[1]);
+                // PSHUFD selects any four intact dwords from a single input.
+                let source = usize::from(idx[0] >= 16);
+                if (same || idx.iter().all(|&i| usize::from(i >= 16) == source))
+                    && (0..16).all(|i| idx[i & !3] % 4 == 0 && idx[i] == idx[i & !3] + (i & 3) as u8)
+                {
+                    self.consume(args[1 - source]);
+                    let rn = self.reg(args[source]);
+                    let imm = (0..4).fold(0, |k, i| k | ((idx[i * 4] / 4) & 3) << (2 * i));
+                    if imm == 0xe4 {
+                        self.emit(MInst::VMov { rd, rn });
+                    } else {
+                        self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm });
+                    }
+                    return Ok(());
+                }
                 let a = self.reg(args[0]);
                 let b = self.reg(args[1]);
-                // Whole 64-bit lanes: unpack (one lane of each source, low
-                // or high of both) or a dword shuffle of one source.
+                // The low (or high) 64-bit lane of each input.
                 if (0..16).all(|i| idx[i] == idx[i & 8] + (i as u8 & 7)) && idx[0] % 8 == 0 && idx[8] % 8 == 0 {
-                    let l = |i: usize| if same { (idx[i] / 8) & 1 } else { idx[i] / 8 };
-                    let (l0, l1) = (l(0), l(8));
-                    if l0 / 2 == l1 / 2 {
-                        let rn = if l0 / 2 == 0 { a } else { b };
-                        let (h0, h1) = (l0 & 1, l1 & 1);
-                        let imm = (2 * h0) | ((2 * h0 + 1) << 2) | ((2 * h1) << 4) | ((2 * h1 + 1) << 6);
-                        self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm });
-                        return Ok(());
-                    }
+                    let (l0, l1) = (idx[0] / 8, idx[8] / 8);
                     if l0 & 1 == l1 & 1 {
                         let op = if l0 & 1 == 0 { sse::PUNPCKLQDQ } else { sse::PUNPCKHQDQ };
                         let (rn, rm) = if l0 < 2 { (a, b) } else { (b, a) };

@@ -34,6 +34,7 @@ mod vec;
 pub struct MBlock {
     /// Label id (branch targets refer to ids, not positions).
     pub id: u32,
+    pub cold: bool,
     pub start: u32,
     pub end: u32,
     pub params: (u32, u32),
@@ -849,7 +850,8 @@ impl<'a> Lower<'a> {
         }
         let p1 = self.c.params_pool.len() as u32;
         let id = self.mblock(b);
-        self.c.mblocks.push(MBlock { id, start, end, params: (p0, p1), args: block_args });
+        let cold = f.blocks[b.index()].cold;
+        self.c.mblocks.push(MBlock { id, start, end, cold, params: (p0, p1), args: block_args });
         for k in 0..self.c.aux.len() {
             let a = &self.c.aux[k];
             let (id, s, e, args) = (a.id, a.start, a.end, a.args);
@@ -860,7 +862,7 @@ impl<'a> Lower<'a> {
             }
             let end = self.c.insts.len() as u32;
             let np = self.c.params_pool.len() as u32;
-            self.c.mblocks.push(MBlock { id, start, end, params: (np, np), args });
+            self.c.mblocks.push(MBlock { id, start, end, cold, params: (np, np), args });
         }
         Ok(())
     }
@@ -1200,19 +1202,49 @@ impl<'a> Lower<'a> {
         Some(self.emit_overflow(d, op, args[0], args[1]))
     }
 
-    /// A masked value is tested for zero. Only its selected bits matter,
-    /// so a byte mask fits the shorter byte form even for a wide integer.
-    fn test_mask(&mut self, value: Value, imm: i32, mask: Inst, at: Inst) {
-        let ty = self.ty(value);
-        let sz = if (0..=255).contains(&imm) { Sz::B } else { nat_sz(ty) };
-        if self.c.inst_color[mask.index()] == self.c.inst_color[at.index()]
-            && let Some(mem) = self.mem_operand(value, mask, ty)
-        {
-            self.emit(MInst::TestMemImm { sz, mem, imm });
-        } else {
-            let rn = self.reg(value);
-            self.emit(MInst::TestImm { sz, rn, imm });
+    /// Set flags for a nonzero bitwise AND. A wide single-bit mask fits in
+    /// BT's imm8 even when the mask itself would need a MOVABS.
+    fn masked_nonzero(&mut self, args: [Value; 2], mask: Inst, at: Inst) -> Cc {
+        let (x, m) = if self.iconst(args[0]).is_some() { (args[1], args[0]) } else { (args[0], args[1]) };
+        let ty = self.ty(x);
+        if let Some(bits) = self.iconst(m) {
+            let test = if bits <= 255 {
+                Some((Sz::B, bits as i32))
+            } else if bits <= u64::from(u32::MAX) && ty.bits() >= 32 {
+                Some((Sz::L, bits as i32))
+            } else {
+                self.imm(m).map(|imm| (nat_sz(ty), imm))
+            };
+            if let Some((sz, imm)) = test
+                && self.c.inst_color[mask.index()] == self.c.inst_color[at.index()]
+                && let Some(mem) = self.mem_operand(x, mask, ty)
+            {
+                self.consume(m);
+                self.emit(MInst::TestMemImm { sz, mem, imm });
+                return Cc::Ne;
+            }
+            if bits.is_power_of_two() && bits > 255 {
+                self.consume(m);
+                let rn = self.reg(x);
+                let bit = bits.trailing_zeros() as u8;
+                if matches!(bit, 15 | 31 | 63) {
+                    self.emit(MInst::Test { sz: Sz::from_bits(u32::from(bit) + 1), rn, rm: rn });
+                    return Cc::S;
+                }
+                self.emit(MInst::BtImm { rn, bit });
+                return Cc::B;
+            }
+            if let Some((sz, imm)) = test {
+                self.consume(m);
+                let rn = self.reg(x);
+                self.emit(MInst::TestImm { sz, rn, imm });
+                return Cc::Ne;
+            }
         }
+        let rn = self.reg(x);
+        let rm = self.reg(m);
+        self.emit(MInst::Test { sz: nat_sz(ty), rn, rm });
+        Cc::Ne
     }
 
     /// Test the flags of a locked update when the old value is consumed
@@ -1275,18 +1307,10 @@ impl<'a> Lower<'a> {
             && let Some(d) = self.fusable(a, u)
             && let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d)
         {
-            let (x, m) = if self.iconst(args[0]).is_some() { (args[1], args[0]) } else { (args[0], args[1]) };
             self.fuse(d);
             self.consume(b);
-            if let Some(imm) = self.imm(m) {
-                self.consume(m);
-                self.test_mask(x, imm, d, at);
-            } else {
-                let rn = self.reg(x);
-                let rm = self.reg(m);
-                self.emit(MInst::Test { sz, rn, rm });
-            }
-            return int_cc(cc);
+            let set = self.masked_nonzero(args, d, at);
+            return if cc == IntCC::Eq { set.invert() } else { set };
         }
         if let Some(imm) = self.imm(b) {
             self.consume(b);
@@ -1303,6 +1327,14 @@ impl<'a> Lower<'a> {
                 return int_cc(cc);
             }
             let rn = self.reg(a);
+            if imm == 0 {
+                self.emit(MInst::Test { sz, rn, rm: rn });
+                return match cc {
+                    IntCC::Slt => Cc::S,
+                    IntCC::Sge => Cc::Ns,
+                    _ => int_cc(cc),
+                };
+            }
             self.emit(MInst::CmpImm { sz, rn, imm });
             return int_cc(cc);
         }
@@ -1362,18 +1394,8 @@ impl<'a> Lower<'a> {
                     return self.emit_fcmp(cc, args[0], args[1]);
                 }
                 InstData::Binary { op: BinaryOp::Band, args } => {
-                    let sz = nat_sz(self.ty(cond));
-                    let (x, m) = if self.iconst(args[0]).is_some() { (args[1], args[0]) } else { (args[0], args[1]) };
                     self.fuse(d);
-                    if let Some(imm) = self.imm(m) {
-                        self.consume(m);
-                        self.test_mask(x, imm, d, user);
-                    } else {
-                        let rn = self.reg(x);
-                        let rm = self.reg(m);
-                        self.emit(MInst::Test { sz, rn, rm });
-                    }
-                    return Cc::Ne;
+                    return self.masked_nonzero(args, d, user);
                 }
                 _ => {}
             }

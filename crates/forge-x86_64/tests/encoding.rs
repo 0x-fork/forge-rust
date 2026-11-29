@@ -1,5 +1,5 @@
 //! Compares the x86-64 emitter against the system assembler
-//! (`clang -arch x86_64 -c -x assembler`, i.e. LLVM's integrated assembler).
+//! (`clang --target=x86_64-apple-darwin -c -x assembler`, i.e. LLVM's integrated assembler).
 //!
 //! Every case is one `MInst` with physical-register operands, encoded with
 //! `emit::encode_inst`, and the Intel-syntax text of the instruction
@@ -9,7 +9,7 @@
 //! symbol, and the bytes between two symbols must equal the emitter's.
 //!
 //! Where LLVM picks another, equivalent encoding of the same instruction
-//! (accumulator short forms, `D1 /n` for shifts by one, ...), the case is
+//! (direction of register copies, order of legacy prefixes, ...), the case is
 //! declared with [`Table::alt`]: the text documents the instruction, and
 //! the expected bytes are spelled out. Each of these was checked by
 //! disassembling the bytes with `llvm-objdump`.
@@ -141,7 +141,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn clang(src: &Path, obj: &Path) -> Option<std::process::Output> {
-    Command::new("clang").args(["-arch", "x86_64", "-c", "-x", "assembler"]).arg(src).arg("-o").arg(obj).output().ok()
+    Command::new("clang").args(["--target=x86_64-apple-darwin", "-c", "-x", "assembler"]).arg(src).arg("-o").arg(obj).output().ok()
 }
 
 /// Assembles every case in one clang run; `None` when clang cannot
@@ -605,11 +605,11 @@ fn cases() -> Vec<Case> {
     t.c(shi(ShOp::Sar, W, r12, r12, 15), "sar r12w, 15");
     t.c(shi(ShOp::Shl, B, rcx, rdx, 2), "mov ecx, edx; shl cl, 2");
     // Left shifts by 1..=3 into another register are an index-only `lea`.
-    t.c(shi(ShOp::Shl, Q, rax, rcx, 1), "lea rax, [rcx*2]");
+    t.c(shi(ShOp::Shl, Q, rax, rcx, 1), "lea rax, [rcx+rcx]");
     t.c(shi(ShOp::Shl, L, rdx, r8, 2), "lea edx, [r8*4]");
     t.c(shi(ShOp::Shl, Q, r9, rdi, 3), "lea r9, [rdi*8]");
     t.c(shi(ShOp::Shl, Q, rsi, r13, 3), "lea rsi, [r13*8]");
-    t.c(shi(ShOp::Shl, L, rax, r12, 1), "lea eax, [r12*2]");
+    t.c(shi(ShOp::Shl, L, rax, r12, 1), "lea eax, [r12+r12]");
     t.c(shi(ShOp::Shl, L, r15, rbx, 2), "lea r15d, [rbx*4]");
 
     // ---------------------------------------------------------------- Lea
@@ -1278,7 +1278,7 @@ fn cases() -> Vec<Case> {
             MInst::U64ToF { fsz, rd, rn: rnr },
             format!(
                 "xorps {dn}, {dn}; test {n}, {n}; js L@big; {cvt} {dn}, {n}; jmp L@done; L@big:; mov r11, {n}; \
-                 .byte 0x49, 0xc1, 0xeb, 0x01; jae L@even; or r11, 1; L@even:; {cvt} {dn}, r11; {add} {dn}, {dn}; \
+                 shr r11, 1; jae L@even; or r11, 1; L@even:; {cvt} {dn}, r11; {add} {dn}, {dn}; \
                  L@done:"
             ),
         );
@@ -1417,6 +1417,49 @@ fn cases() -> Vec<Case> {
     t.c(alui(Add, L, false, rsi, rsi, 0), "add esi, 0");
     t.c(cmov(Q, Cc::FNe, rsi, rsi, rsi), "");
 
+    // Compact accumulator opcodes with no ModRM byte.
+    t.c(alui(Add, Q, false, rax, rax, 1000), "add rax, 1000");
+    t.c(alui(Sub, L, false, rax, rax, 0x12345), "sub eax, 0x12345");
+    t.c(alui(And, L, false, rax, rax, 0xffff), "and eax, 0xffff");
+    t.c(alui(Or, Q, false, rax, rax, 0x10000), "or rax, 0x10000");
+    t.c(alui(Xor, L, false, rax, rax, i32::MIN), "xor eax, 0x80000000");
+    t.c(alui(Add, W, true, rax, rax, 1000), "add ax, 1000");
+    t.c(alui(Add, B, true, rax, rax, 5), "add al, 5");
+    t.c(alui(Sub, B, true, rax, rax, -1), "sub al, -1");
+    t.c(alui(Sub, Q, true, rax, rcx, 0x1000), "mov rax, rcx; sub rax, 0x1000");
+    t.c(MInst::CmpImm { sz: Q, rn: rax, imm: 1000 }, "cmp rax, 1000");
+    t.c(MInst::CmpImm { sz: L, rn: rax, imm: 0x12345 }, "cmp eax, 0x12345");
+    t.c(MInst::CmpImm { sz: W, rn: rax, imm: 1000 }, "cmp ax, 1000");
+    t.c(MInst::CmpImm { sz: B, rn: rax, imm: 5 }, "cmp al, 5");
+    t.c(MInst::TestImm { sz: Q, rn: rax, imm: 0x100 }, "test rax, 0x100");
+    t.c(MInst::TestImm { sz: L, rn: rax, imm: 0xff }, "test eax, 0xff");
+    t.c(MInst::TestImm { sz: W, rn: rax, imm: 0x8000 }, "test ax, 0x8000");
+    t.c(MInst::TestImm { sz: B, rn: rax, imm: 1 }, "test al, 1");
+
+    // Implicit count of one (D0/D1).
+    t.c(shi(ShOp::Shl, Q, rax, rax, 1), "shl rax, 1");
+    t.c(shi(ShOp::Shl, L, r9, r9, 1), "shl r9d, 1");
+    t.c(shi(ShOp::Shr, L, rcx, rcx, 1), "shr ecx, 1");
+    t.c(shi(ShOp::Shr, L, rdx, rsi, 1), "mov edx, esi; shr edx, 1");
+    t.c(shi(ShOp::Sar, Q, r8, r8, 1), "sar r8, 1");
+    t.c(shi(ShOp::Rol, B, rsi, rsi, 1), "rol sil, 1");
+    t.c(shi(ShOp::Ror, W, rdx, rdx, 1), "ror dx, 1");
+    t.c(shi(ShOp::Rol, L, rdi, rdi, 1), "rol edi, 1");
+
+    t.c(MInst::BtImm { rn: rcx, bit: 12 }, "bt ecx, 12");
+    t.c(MInst::BtImm { rn: r12, bit: 30 }, "bt r12d, 30");
+    t.c(MInst::BtImm { rn: r9, bit: 44 }, "bt r9, 44");
+    t.live(alu(Add, Q, false, rax, rcx, rdx), "mov rax, rcx; add rax, rdx");
+    t.live(alui(Add, L, false, rax, rcx, 1), "mov eax, ecx; inc eax");
+    t.c(alu(Adc, Q, false, rdx, rcx, rdx), "adc rdx, rcx");
+    t.c(alu(Sbb, Q, false, rdx, rcx, rdx), "mov r11, rcx; sbb r11, rdx; mov rdx, r11");
+    let double = |left, sz, rd, rn, rm, amt| MInst::DoubleShift { left, sz, rd, rn, rm, amt };
+    t.c(double(true, Q, rax, rax, r10, Some(1)), "shld rax, r10, 1");
+    t.c(double(false, L, r8, rdx, r9, Some(31)), "mov r8d, edx; shrd r8d, r9d, 31");
+    t.c(double(true, Q, r9, r9, rdi, None), "shld r9, rdi, cl");
+    t.c(double(false, Q, rcx, rax, rdi, None), "mov r11, rax; shrd r11, rdi, cl; mov rcx, r11");
+    t.c(double(true, Q, rsi, rdx, rsi, None), "mov r11, rdx; shld r11, rsi, cl; mov rsi, r11");
+
     alt_cases(&mut t);
     t.0
 }
@@ -1426,53 +1469,10 @@ fn cases() -> Vec<Case> {
 /// The bytes of every case below were disassembled with `llvm-objdump -d
 /// --x86-asm-syntax=intel` and decode to exactly the text next to them.
 fn alt_cases(t: &mut Table) {
-    use AluOp::*;
     use Sz::*;
     let [rax, rcx, rdx, rsi, rdi, r8, r9, r12] = [0, 1, 2, 6, 7, 8, 9, 12].map(g);
 
-    // (1) Immediates on the accumulator: the emitter always uses the
-    // generic `80/81 /n` (`F6/F7 /0` for test) forms, the assembler the
-    // one-byte-shorter `op al/ax/eax/rax, imm` opcodes (04, 05, 2C, 3D, A8,
-    // A9, ...) when the immediate does not fit in a sign-extended byte.
-    let alui = |op, sz, flags, rd, rn, imm| MInst::AluImm { op, sz, flags, rd, rn, imm };
-    t.alt(alui(Add, Q, false, rax, rax, 1000), "add rax, 1000", &[0x48, 0x81, 0xc0, 0xe8, 0x03, 0x00, 0x00]);
-    t.alt(alui(Sub, L, false, rax, rax, 0x12345), "sub eax, 0x12345", &[0x81, 0xe8, 0x45, 0x23, 0x01, 0x00]);
-    t.alt(alui(And, L, false, rax, rax, 0xffff), "and eax, 0xffff", &[0x81, 0xe0, 0xff, 0xff, 0x00, 0x00]);
-    t.alt(alui(Or, Q, false, rax, rax, 0x10000), "or rax, 0x10000", &[0x48, 0x81, 0xc8, 0x00, 0x00, 0x01, 0x00]);
-    t.alt(alui(Xor, L, false, rax, rax, i32::MIN), "xor eax, 0x80000000", &[0x81, 0xf0, 0x00, 0x00, 0x00, 0x80]);
-    t.alt(alui(Add, W, true, rax, rax, 1000), "add ax, 1000", &[0x66, 0x81, 0xc0, 0xe8, 0x03]);
-    t.alt(alui(Add, B, true, rax, rax, 5), "add al, 5", &[0x80, 0xc0, 0x05]);
-    t.alt(alui(Sub, B, true, rax, rax, -1), "sub al, -1", &[0x80, 0xe8, 0xff]);
-    // `sub rax, 0x1000` as 48 81 /5 id.
-    t.c(alui(Sub, Q, true, rax, rcx, 0x1000), "mov rax, rcx; .byte 0x48, 0x81, 0xe8, 0x00, 0x10, 0x00, 0x00");
-    t.alt(MInst::CmpImm { sz: Q, rn: rax, imm: 1000 }, "cmp rax, 1000", &[0x48, 0x81, 0xf8, 0xe8, 0x03, 0x00, 0x00]);
-    t.alt(MInst::CmpImm { sz: L, rn: rax, imm: 0x12345 }, "cmp eax, 0x12345", &[0x81, 0xf8, 0x45, 0x23, 0x01, 0x00]);
-    t.alt(MInst::CmpImm { sz: W, rn: rax, imm: 1000 }, "cmp ax, 1000", &[0x66, 0x81, 0xf8, 0xe8, 0x03]);
-    t.alt(MInst::CmpImm { sz: B, rn: rax, imm: 5 }, "cmp al, 5", &[0x80, 0xf8, 0x05]);
-    t.alt(
-        MInst::TestImm { sz: Q, rn: rax, imm: 0x100 },
-        "test rax, 0x100",
-        &[0x48, 0xf7, 0xc0, 0x00, 0x01, 0x00, 0x00],
-    );
-    t.alt(MInst::TestImm { sz: L, rn: rax, imm: 0xff }, "test eax, 0xff", &[0xf7, 0xc0, 0xff, 0x00, 0x00, 0x00]);
-    t.alt(MInst::TestImm { sz: W, rn: rax, imm: 0x8000 }, "test ax, 0x8000", &[0x66, 0xf7, 0xc0, 0x00, 0x80]);
-    t.alt(MInst::TestImm { sz: B, rn: rax, imm: 1 }, "test al, 1", &[0xf6, 0xc0, 0x01]);
-
-    // (2) Shifts and rotates by one: `C0/C1 /n 01` here, the implicit-one
-    // `D0/D1 /n` form from the assembler. (`U64ToF` above has the same
-    // `shr r11, 1`.)
-    let shi = |op, sz, rd, rn, amt| MInst::ShiftImm { op, sz, rd, rn, amt };
-    t.alt(shi(ShOp::Shl, Q, rax, rax, 1), "shl rax, 1", &[0x48, 0xc1, 0xe0, 0x01]);
-    t.alt(shi(ShOp::Shl, L, r9, r9, 1), "shl r9d, 1", &[0x41, 0xc1, 0xe1, 0x01]);
-    t.alt(shi(ShOp::Shr, L, rcx, rcx, 1), "shr ecx, 1", &[0xc1, 0xe9, 0x01]);
-    // `shr edx, 1` as C1 /5 01.
-    t.c(shi(ShOp::Shr, L, rdx, rsi, 1), "mov edx, esi; .byte 0xc1, 0xea, 0x01");
-    t.alt(shi(ShOp::Sar, Q, r8, r8, 1), "sar r8, 1", &[0x49, 0xc1, 0xf8, 0x01]);
-    t.alt(shi(ShOp::Rol, B, rsi, rsi, 1), "rol sil, 1", &[0x40, 0xc0, 0xc6, 0x01]);
-    t.alt(shi(ShOp::Ror, W, rdx, rdx, 1), "ror dx, 1", &[0x66, 0xc1, 0xca, 0x01]);
-    t.alt(shi(ShOp::Rol, L, rdi, rdi, 1), "rol edi, 1", &[0xc1, 0xc7, 0x01]);
-
-    // (3) Zero extension from 32 bits is `mov r32, r/m32` (8B /r, the
+    // Zero extension from 32 bits is `mov r32, r/m32` (8B /r, the
     // load direction); the assembler encodes a register-register `mov` in
     // the store direction (89 /r).
     let zext = |rd, rn| MInst::Ext { signed: false, from: L, to: Q, rd, rn };
@@ -1481,7 +1481,7 @@ fn alt_cases(t: &mut Table) {
     t.alt(zext(rsi, r12), "mov esi, r12d", &[0x41, 0x8b, 0xf4]);
     t.alt(zext(rdi, rdi), "mov edi, edi", &[0x8b, 0xff]);
 
-    // (4) Word extraction uses the SSE4.1 `pextrw r/m16, xmm, imm8`
+    // Word extraction uses the SSE4.1 `pextrw r/m16, xmm, imm8`
     // (66 0F 3A 15 /r ib, xmm in ModRM.reg); the assembler picks the SSE2
     // `pextrw r32, xmm, imm8` (66 0F C5 /r ib) for a register destination.
     let extw = |rd, rn, lane| MInst::VExtr { size: 1, rd, rn, lane };
@@ -1489,7 +1489,7 @@ fn alt_cases(t: &mut Table) {
     t.alt(extw(r9, x(10), 7), "pextrw r9d, xmm10, 7", &[0x66, 0x45, 0x0f, 0x3a, 0x15, 0xd1, 0x07]);
     t.alt(extw(rsi, x(3), 3), "pextrw esi, xmm3, 3", &[0x66, 0x0f, 0x3a, 0x15, 0xde, 0x03]);
 
-    // (5) 16-bit locked instructions: the prefixes are emitted as
+    // 16-bit locked instructions: the prefixes are emitted as
     // `F0 66` (lock, operand size), the assembler writes `66 F0`. Legacy
     // prefixes may come in any order.
     let cas = |mem, rnew| MInst::LockCmpxchg { sz: W, mem, rnew };
@@ -1565,4 +1565,134 @@ block0:
         .map(|r| code.code[r.offset as usize + 4])
         .collect();
     assert_eq!(return_pcs, [0xe8, 0x90]);
+}
+
+fn compile(ir: &str, triple: &str) -> forge_codegen::CompiledFunction {
+    let module = forge_ir::parse::parse_module(ir).unwrap();
+    forge_ir::verify::verify_module(&module).unwrap();
+    let (_, body) = module.defined_funcs().next().unwrap();
+    let isa = forge_x86_64::isa(forge_codegen::Triple::parse(triple).unwrap());
+    isa.compile_function(&module.decls, body, &mut Default::default()).unwrap()
+}
+
+const SYSV: &str = "x86_64-unknown-linux-gnu";
+const WIN64: &str = "x86_64-pc-windows-gnu";
+
+#[test]
+fn shifts_drop_only_masks_preserving_all_count_bits() {
+    for bits in [8, 16, 32, 64] {
+        let ty = format!("i{bits}");
+        for op in ["ishl", "ushr", "sshr", "rotl", "rotr"] {
+            let generate = |mask| {
+                let (setup, count) = match mask {
+                    None => (String::new(), "n"),
+                    Some(mask) => (format!(" k = iconst.{ty} {mask}\n c = band k, n\n"), "c"),
+                };
+                compile(&format!("func @f({ty}, {ty}) -> {ty} export {{\nblock0(x: {ty}, n: {ty}):\n{setup} r = {op} x, {count}\n return r\n}}"), SYSV).code
+            };
+            let direct = generate(None);
+            for k in [bits - 1, bits * 2 - 1] {
+                assert_eq!(generate(Some(k)), direct, "{ty} {op} mask {k}");
+            }
+            assert_ne!(generate(Some(bits / 2 - 1)), direct, "{ty} {op} restricted count");
+        }
+    }
+}
+
+#[test]
+fn scaled_products_and_bit_tests_reach_compact_encodings() {
+    let scaled = |body: &str| compile(&format!("func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{body}\n r = iadd y, t\n return r\n}}"), SYSV).code;
+    for body in [" k = iconst.i64 4\n t = imul k, x", " k = iconst.i64 2\n t = ishl x, k"] {
+        assert_eq!(scaled(body), [0x48, 0x8d, 0x04, 0xbe, 0xc3]); // lea rax,[rsi+rdi*4]; ret
+    }
+    for (cc, setcc) in [("eq", 0x93), ("ne", 0x92)] {
+        let ir = format!("func @f(i64) -> i8 export {{\nblock0(x: i64):\n k = iconst.i64 {}\n             m = band x, k\n z = iconst.i64 0\n r = icmp {cc} m, z\n return r\n}}", 1i64 << 53);
+        assert_eq!(compile(&ir, SYSV).code, [0x48, 0x0f, 0xba, 0xe7, 53, 0x0f, setcc, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]);
+    }
+}
+
+#[test]
+fn whole_dword_shuffles_need_no_mask_literal() {
+    let shuffle = |indices| compile(&format!("func @f(v128, v128) -> v128 export {{\nblock0(a: v128, b: v128):\n r = shuffle a, b, [{indices}]\n return r\n}}"), SYSV).code;
+    assert_eq!(shuffle("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"), [0xc3]);
+    assert_eq!(shuffle("28,29,30,31,24,25,26,27,20,21,22,23,16,17,18,19"),
+        [0x66, 0x0f, 0x70, 0xc1, 0x1b, 0xc3]); // pshufd xmm0,xmm1,0x1b
+}
+
+#[test]
+fn conditional_branch_falls_through_after_threading() {
+    let mut ir = String::from("func @f(i64) -> i64 export {\nblock0(x: i64):\n brif x, block1, block92\n");
+    for i in 1..91 {
+        writeln!(ir, "block{i}:\n jump block{}", i + 1).unwrap();
+    }
+    ir.push_str("block91:\n one = iconst.i64 1\n return one\nblock92:\n two = iconst.i64 2\n return two\n}");
+    assert_eq!(compile(&ir, SYSV).code, [
+        0x48, 0x85, 0xff, 0x74, 6, // test rdi,rdi; je block92
+        0xb8, 1, 0, 0, 0, 0xc3, 0xb8, 2, 0, 0, 0, 0xc3,
+    ]);
+}
+
+#[test]
+fn wide_words_use_carry_and_double_shift_instructions() {
+    let word = |op| compile(&format!("func @f(i128, i128) -> i128 export {{\nblock0(a: i128, b: i128):\n r = {op} a, b\n return r\n}}"), SYSV).code;
+    for (op, low, high) in [("iadd", 0x01, 0x11), ("isub", 0x29, 0x19)] {
+        assert_eq!(word(op), [0x48, 0x89, 0xf8, 0x48, low, 0xd0, 0x48, 0x89, 0xf2, 0x48, high, 0xca, 0xc3]);
+    }
+    for (op, opcode, count) in [("ushr", 0xad, 1), ("sshr", 0xad, 1), ("ishl", 0xa5, 1), ("rotl", 0xa5, 2), ("rotr", 0xad, 2)] {
+        let code = word(op);
+        assert_eq!(code.windows(2).filter(|w| *w == [0x0f, opcode]).count(), count, "{op}: {code:02x?}");
+        assert_eq!(code.windows(3).filter(|w| *w == [0x48, 0x89, 0xd1]).count(), 1, "{op}: reload of RCX");
+    }
+    // With two independent words, a count divisible by 64 gives x | y.
+    // SHLD would leave only x in the destination at that count.
+    let ir = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(x: i64, y: i64, n: i64):
+  m = ineg.i64 n
+  l = ishl x, n
+  r = ushr y, m
+  answer = bor l, r
+  return answer
+}
+"#;
+    let code = compile(ir, SYSV).code;
+    assert!(!code.windows(2).any(|w| w == [0x0f, 0xa5] || w == [0x0f, 0xad]), "{code:02x?}");
+}
+
+#[test]
+fn cold_win64_return_jumps_to_the_start_of_the_complete_epilogue() {
+    let ir = r#"
+decl @use(ptr) import
+func @f(i64) -> i32 export {
+  ss0 = slot 8 align 8
+block0(n: i64):
+  p = stack_addr ss0
+  brif n, block1, block2
+block1:
+  call @use(p)
+  x = iconst.i32 1
+  return x
+block2: cold
+  call @use(p)
+  y = iconst.i32 2
+  return y
+}
+"#;
+    let f = compile(ir, WIN64);
+    let forge_codegen::UnwindInfo::WindowsX64 { record, code_len } = f.unwind else { panic!("missing SEH") };
+    assert_eq!(code_len as usize, f.code.len());
+    assert_eq!(record[0], 1);
+    let prologue_end = usize::from(record[1]);
+    assert_eq!(&f.code[prologue_end - 4..prologue_end - 1], [0x48, 0x83, 0xec]); // sub rsp,imm8
+    let locals = f.code[prologue_end - 1];
+    assert_eq!(&record[4..8], [record[1], ((locals / 8 - 1) << 4) | 2, 1, 0x50]);
+    let pcs: Vec<_> = f.relocs.iter().filter(|r| r.kind == forge_codegen::RelocKind::X86CallPc32)
+        .map(|r| f.code[r.offset as usize + 4]).collect();
+    assert_eq!(pcs, [0x90, 0x90]);
+    let restore = [0x48, 0x83, 0xc4, locals, 0x5d, 0xc3];
+    let exits: Vec<_> = f.code.windows(restore.len()).enumerate().filter(|(_, w)| *w == restore).map(|(i, _)| i).collect();
+    assert_eq!(exits.len(), 1, "{:02x?}", f.code);
+    assert_eq!(f.code[f.code.len() - 2], 0xeb);
+    let target = f.code.len() as isize + isize::from(*f.code.last().unwrap() as i8);
+    assert_eq!(target, exits[0] as isize);
 }

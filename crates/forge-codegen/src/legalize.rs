@@ -22,8 +22,8 @@
 //!
 //! Supported: constants, add/sub/mul, bitwise ops, shifts and rotates by any
 //! amount, compares, select, load/store, sext/uext/trunc, clz/ctz/popcnt/
-//! bswap/bitrev, neg/not, div/rem (libcalls), int<->float conversions
-//! (libcalls), add/sub overflow ops, mulhi (signed/unsigned), branches/
+//! bswap/bitrev, neg/not, div/rem (libcalls), int<->float conversions,
+//! add/sub overflow ops, mulhi (signed/unsigned), branches/
 //! switches on i128, block params, calls and returns, multiply with
 //! overflow, bitcasts to/from v128. Unsupported (clear error): atomics,
 //! variadic i128 arguments.
@@ -217,7 +217,22 @@ impl Legalizer<'_> {
     fn bin(&mut self, b: Block, op: BinaryOp, x: Value, y: Value) -> Value {
         use BinaryOp::*;
         let ty = self.new.value_type(x);
+        if ty == Type::I8 && matches!(op, Bor | Band) {
+            // Overflow flags are i8. A word known not to carry contributes
+            // a constant zero to the combined overflow predicate.
+            let (p, q) = (self.new.iconst_value(x), self.new.iconst_value(y));
+            if x == y { return x; }
+            if p == Some(0) { return if op == Bor { y } else { x }; }
+            if q == Some(0) { return if op == Bor { x } else { y }; }
+        }
         if ty == Type::I64 {
+            if x == y {
+                match op {
+                    Band | Bor => return x,
+                    Isub | Bxor => return self.iconst(b, ty, 0),
+                    _ => {}
+                }
+            }
             let (cx, cy) = (self.k(x), self.k(y));
             if let (Some(p), Some(q)) = (cx, cy) {
                 let (pu, qu) = (p as u64, q as u64);
@@ -245,6 +260,9 @@ impl Legalizer<'_> {
                 (Imul | Umulhi | Band, _, Some(0)) => return y,
                 (Band, Some(-1), _) | (Imul, Some(1), _) => return y,
                 (Band, _, Some(-1)) | (Imul, _, Some(1)) => return x,
+                (Bor, Some(-1), _) => return x,
+                (Bor, _, Some(-1)) => return y,
+                (Umulhi, Some(1), _) | (Umulhi, _, Some(1)) => return self.iconst(b, ty, 0),
                 _ => {}
             }
             // (v << c1) << c2 and (v >> c1) >> c2 (logical).
@@ -265,17 +283,37 @@ impl Legalizer<'_> {
         self.add1(b, InstData::Binary { op, args: [x, y] }, ty)
     }
     fn un(&mut self, b: Block, op: UnaryOp, ty: Type, x: Value) -> Value {
-        if op == UnaryOp::Uext
-            && ty == Type::I64
-            && self.new.value_type(x) == Type::I8
-            && let Some(c) = self.new.iconst_value(x)
+        use UnaryOp::*;
+        let from = self.new.value_type(x);
+        if ty == Type::I64 && let Some(c) = self.new.iconst_value(x) {
+            let k = match op {
+                Uext => (c as u64 & from.mask()) as i64,
+                Sext => (c << (64 - from.bits())) >> (64 - from.bits()),
+                Bnot => !c,
+                Clz => c.leading_zeros() as i64,
+                Ctz => c.trailing_zeros() as i64,
+                Popcnt => c.count_ones() as i64,
+                Bswap => c.swap_bytes(),
+                Bitrev => c.reverse_bits(),
+                _ => return self.add1(b, InstData::Unary { op, ty, arg: x }, ty),
+            };
+            return self.iconst(b, ty, k);
+        }
+        if op == Trunc
+            && let Some(&InstData::Unary { op: Sext | Uext, arg, .. }) = self.new.value_inst_data(x)
+            && self.new.value_type(arg) == ty
         {
-            return self.iconst(b, Type::I64, c as u8 as i64);
+            return arg;
         }
         self.add1(b, InstData::Unary { op, ty, arg: x }, ty)
     }
     fn icmp(&mut self, b: Block, cc: IntCC, x: Value, y: Value) -> Value {
-        if let (Some(p), Some(q)) = (self.k(x), self.k(y)) {
+        if x == y {
+            let equal = matches!(cc, IntCC::Eq | IntCC::Sge | IntCC::Sle | IntCC::Uge | IntCC::Ule);
+            return self.iconst(b, Type::I8, equal as i64);
+        }
+        let (cx, cy) = (self.k(x), self.k(y));
+        if let (Some(p), Some(q)) = (cx, cy) {
             let (pu, qu) = (p as u64, q as u64);
             let r = match cc {
                 IntCC::Eq => p == q,
@@ -291,10 +329,21 @@ impl Legalizer<'_> {
             };
             return self.iconst(b, Type::I8, r as i64);
         }
+        // Unsigned word endpoints decide some comparisons even when the
+        // other word is unknown.
+        let never_greater = cx == Some(0) || cy == Some(-1);
+        let never_less = cx == Some(-1) || cy == Some(0);
+        match cc {
+            IntCC::Ult if never_less => return self.iconst(b, Type::I8, 0),
+            IntCC::Uge if never_less => return self.iconst(b, Type::I8, 1),
+            IntCC::Ugt if never_greater => return self.iconst(b, Type::I8, 0),
+            IntCC::Ule if never_greater => return self.iconst(b, Type::I8, 1),
+            _ => {}
+        }
         self.add1(b, InstData::Icmp { cc, args: [x, y] }, Type::I8)
     }
     fn select(&mut self, b: Block, c: Value, x: Value, y: Value) -> Value {
-        if x == y {
+        if x == y || self.k(x).is_some_and(|k| Some(k) == self.k(y)) {
             return x;
         }
         if self.new.value_type(c) == Type::I8
@@ -359,45 +408,71 @@ impl Legalizer<'_> {
 
     // ---------------------------------------------------- shifts (pairs)
 
-    /// (lo, hi) << n, with `n` an i64 already masked to 0..128.
-    fn shl(&mut self, b: Block, lo: Value, hi: Value, n: Value) -> (Value, Value) {
-        let c63 = self.iconst(b, Type::I64, 63);
-        let c64 = self.iconst(b, Type::I64, 64);
-        let m = self.bin(b, BinaryOp::Band, n, c63);
-        let t_lo = self.bin(b, BinaryOp::Ishl, lo, m);
-        let one = self.iconst(b, Type::I64, 1);
-        let lo1 = self.bin(b, BinaryOp::Ushr, lo, one);
-        let inv = self.bin(b, BinaryOp::Isub, c63, m);
-        let carry = self.bin(b, BinaryOp::Ushr, lo1, inv);
-        let h = self.bin(b, BinaryOp::Ishl, hi, m);
-        let t_hi = self.bin(b, BinaryOp::Bor, h, carry);
-        let bigm = self.bin(b, BinaryOp::Band, n, c64);
-        let zero = self.iconst(b, Type::I64, 0);
-        let big = self.icmp(b, IntCC::Ne, bigm, zero);
-        let r_hi = self.select(b, big, t_lo, t_hi);
-        let r_lo = self.select(b, big, zero, t_lo);
-        (r_lo, r_hi)
-    }
+    /// Shift or rotate two words. `out` supplies the carry bits to `into`.
+    /// Each word shift already takes its count modulo 64. Bit 6 decides
+    /// whether the result crosses the word boundary.
+    fn shift128(&mut self, b: Block, op: BinaryOp, lo: Value, hi: Value, n: Value) -> (Value, Value) {
+        use BinaryOp::*;
+        let left = matches!(op, Ishl | Rotl);
+        let rotate = matches!(op, Rotl | Rotr);
+        let (shift, cross) = if left { (Ishl, Ushr) } else { (Ushr, Ishl) };
+        let outer_shift = if op == Sshr { Sshr } else { shift };
+        let (mut out, mut into) = if left { (lo, hi) } else { (hi, lo) };
+        let pair = |out, into| if left { (out, into) } else { (into, out) };
+        let fill = |me: &mut Self| {
+            if op == Sshr {
+                let c = me.iconst(b, Type::I64, 63);
+                me.bin(b, Sshr, hi, c)
+            } else {
+                me.iconst(b, Type::I64, 0)
+            }
+        };
 
-    /// (lo, hi) >> n (logical or arithmetic).
-    fn shr(&mut self, b: Block, lo: Value, hi: Value, n: Value, arith: bool) -> (Value, Value) {
-        let c63 = self.iconst(b, Type::I64, 63);
-        let c64 = self.iconst(b, Type::I64, 64);
-        let m = self.bin(b, BinaryOp::Band, n, c63);
-        let l = self.bin(b, BinaryOp::Ushr, lo, m);
-        let one = self.iconst(b, Type::I64, 1);
-        let hi1 = self.bin(b, BinaryOp::Ishl, hi, one);
-        let inv = self.bin(b, BinaryOp::Isub, c63, m);
-        let carry = self.bin(b, BinaryOp::Ishl, hi1, inv);
-        let t_lo = self.bin(b, BinaryOp::Bor, l, carry);
-        let t_hi = self.bin(b, if arith { BinaryOp::Sshr } else { BinaryOp::Ushr }, hi, m);
-        let bigm = self.bin(b, BinaryOp::Band, n, c64);
+        let k = self.k(n).map(|k| k & 127);
+        let (amount, complement) = if let Some(k) = k {
+            if k >= 64 {
+                if !rotate {
+                    let count = self.iconst(b, Type::I64, k - 64);
+                    let word = self.bin(b, outer_shift, out, count);
+                    return pair(fill(self), word);
+                }
+                std::mem::swap(&mut out, &mut into);
+            }
+            let m = k & 63;
+            if m == 0 {
+                return pair(out, into);
+            }
+            (self.iconst(b, Type::I64, m), self.iconst(b, Type::I64, 64 - m))
+        } else {
+            (n, self.un(b, UnaryOp::Bnot, Type::I64, n))
+        };
+        let carry = |me: &mut Self, mut word| {
+            if k.is_none() {
+                // Split 64 - m into 1 + (63 - m) so m == 0 contributes zero.
+                let one = me.iconst(b, Type::I64, 1);
+                word = me.bin(b, cross, word, one);
+            }
+            me.bin(b, cross, word, complement)
+        };
+        let shifted_out = self.bin(b, outer_shift, out, amount);
+        let carry_into = carry(self, out);
+        let shifted_into = self.bin(b, shift, into, amount);
+        let small_into = self.bin(b, Bor, shifted_into, carry_into);
+        let small_out = if rotate {
+            let carry_out = carry(self, into);
+            self.bin(b, Bor, shifted_out, carry_out)
+        } else {
+            shifted_out
+        };
+        if k.is_some() {
+            return pair(small_out, small_into);
+        }
+        let bit = self.iconst(b, Type::I64, 64);
+        let mask = self.bin(b, Band, n, bit);
         let zero = self.iconst(b, Type::I64, 0);
-        let big = self.icmp(b, IntCC::Ne, bigm, zero);
-        let fill = if arith { self.bin(b, BinaryOp::Sshr, hi, c63) } else { zero };
-        let r_lo = self.select(b, big, t_hi, t_lo);
-        let r_hi = self.select(b, big, fill, t_hi);
-        (r_lo, r_hi)
+        let big = self.icmp(b, IntCC::Ne, mask, zero);
+        let big_out = if rotate { small_into } else { fill(self) };
+        pair(self.select(b, big, big_out, small_out), self.select(b, big, small_out, small_into))
     }
 
     fn sub128(&mut self, b: Block, alo: Value, ahi: Value, blo: Value, bhi: Value) -> (Value, Value) {
@@ -408,8 +483,9 @@ impl Legalizer<'_> {
         (lo, hi)
     }
 
-    /// High 128 bits of the unsigned 256-bit product of two i128 values.
-    fn umulhi128(&mut self, b: Block, a0: Value, a1: Value, b0: Value, b1: Value) -> (Value, Value) {
+    /// Words 1, 2 and 3 of the 256-bit product, least significant first.
+    /// Checked multiplication also needs word 1 of the very same carry chain.
+    fn wide_product(&mut self, b: Block, (a0, a1): (Value, Value), (b0, b1): (Value, Value), signed: bool) -> (Value, Value, Value) {
         use BinaryOp::*;
         let hi00 = self.bin(b, Umulhi, a0, b0);
         let lo01 = self.bin(b, Imul, a0, b1);
@@ -420,7 +496,7 @@ impl Legalizer<'_> {
         let hi11 = self.bin(b, Umulhi, a1, b1);
         // carry out of the middle column: hi00 + lo01 + lo10
         let (t, ca) = self.ovf(b, OverflowOp::Uadd, hi00, lo01);
-        let (_u, cb) = self.ovf(b, OverflowOp::Uadd, t, lo10);
+        let (middle, cb) = self.ovf(b, OverflowOp::Uadd, t, lo10);
         let cax = self.un(b, UnaryOp::Uext, Type::I64, ca);
         let cbx = self.un(b, UnaryOp::Uext, Type::I64, cb);
         let cmid = self.bin(b, Iadd, cax, cbx);
@@ -434,11 +510,36 @@ impl Legalizer<'_> {
         let h = self.bin(b, Iadd, hi11, ccx);
         let h = self.bin(b, Iadd, h, cdx);
         let h = self.bin(b, Iadd, h, cex);
-        (r2, h)
+        if !signed {
+            return (middle, r2, h);
+        }
+        // mulhs(a,b) = mulhu(a,b) - (a < 0 ? b : 0) - (b < 0 ? a : 0).
+        let c63 = self.iconst(b, Type::I64, 63);
+        let sa = self.bin(b, Sshr, a1, c63);
+        let sb = self.bin(b, Sshr, b1, c63);
+        let (xlo, xhi) = (self.bin(b, Band, sa, b0), self.bin(b, Band, sa, b1));
+        let (ylo, yhi) = (self.bin(b, Band, sb, a0), self.bin(b, Band, sb, a1));
+        let (l, h) = self.sub128(b, r2, h, xlo, xhi);
+        let (l, h) = self.sub128(b, l, h, ylo, yhi);
+        (middle, l, h)
     }
 
     /// i128 comparison `a cc b`, returns i8.
     fn cmp128(&mut self, b: Block, cc: IntCC, (alo, ahi): (Value, Value), (blo, bhi): (Value, Value)) -> Value {
+        let lcc = match cc {
+            IntCC::Slt => IntCC::Ult,
+            IntCC::Sle => IntCC::Ule,
+            IntCC::Sgt => IntCC::Ugt,
+            IntCC::Sge => IntCC::Uge,
+            cc => cc,
+        };
+        let same = |x, y| x == y || self.k(x).is_some_and(|k| self.k(y) == Some(k));
+        if same(ahi, bhi) {
+            return self.icmp(b, lcc, alo, blo);
+        }
+        if same(alo, blo) || (self.k(ahi).is_some() && self.k(bhi).is_some()) {
+            return self.icmp(b, cc, ahi, bhi);
+        }
         match cc {
             IntCC::Eq | IntCC::Ne => {
                 let x = self.bin(b, BinaryOp::Bxor, alo, blo);
@@ -448,14 +549,43 @@ impl Legalizer<'_> {
                 self.icmp(b, cc, o, z)
             }
             _ => {
-                let (hcc, lcc) = match cc {
-                    IntCC::Slt | IntCC::Sle => (IntCC::Slt, if cc == IntCC::Slt { IntCC::Ult } else { IntCC::Ule }),
-                    IntCC::Sgt | IntCC::Sge => (IntCC::Sgt, if cc == IntCC::Sgt { IntCC::Ugt } else { IntCC::Uge }),
-                    IntCC::Ult | IntCC::Ule => (IntCC::Ult, cc),
-                    _ => (IntCC::Ugt, cc),
+                if !cc.is_signed() {
+                    for (lo, hi, kl, kh, pred) in [(alo, ahi, blo, bhi, cc), (blo, bhi, alo, ahi, cc.swap())] {
+                        if self.k(kh) != Some(0) { continue; }
+                        let Some(k) = self.k(kl) else { continue };
+                        let limit = match pred {
+                            IntCC::Ult | IntCC::Uge => Some(k as u64),
+                            _ => (k as u64).checked_add(1),
+                        };
+                        if let Some(limit) = limit && limit.is_power_of_two() {
+                            // x < 2^k iff (hi | (lo >> k)) == 0; x <= 0
+                            // and x > 0 are the k == 0 case.
+                            let n = self.iconst(b, Type::I64, i64::from(limit.trailing_zeros()));
+                            let bits = self.bin(b, BinaryOp::Ushr, lo, n);
+                            let bits = self.bin(b, BinaryOp::Bor, hi, bits);
+                            let z = self.iconst(b, Type::I64, 0);
+                            let test = if matches!(pred, IntCC::Ult | IntCC::Ule) { IntCC::Eq } else { IntCC::Ne };
+                            return self.icmp(b, test, bits, z);
+                        }
+                    }
+                }
+                let hcc = match cc {
+                    IntCC::Slt | IntCC::Sle => IntCC::Slt,
+                    IntCC::Sgt | IntCC::Sge => IntCC::Sgt,
+                    IntCC::Ult | IntCC::Ule => IntCC::Ult,
+                    _ => IntCC::Ugt,
                 };
-                let heq = self.icmp(b, IntCC::Eq, ahi, bhi);
                 let lc = self.icmp(b, lcc, alo, blo);
+                if let Some(k) = self.new.iconst_value(lc) {
+                    let cc = if k == 0 { hcc } else { hcc.swap().inverse() };
+                    return self.icmp(b, cc, ahi, bhi);
+                }
+                if !cc.is_signed() && (self.k(ahi) == Some(0) || self.k(bhi) == Some(0)) {
+                    let high_wins = (hcc == IntCC::Ult) == (self.k(ahi) == Some(0));
+                    let hc = self.icmp(b, if high_wins { IntCC::Ne } else { IntCC::Eq }, ahi, bhi);
+                    return self.bin(b, if high_wins { BinaryOp::Bor } else { BinaryOp::Band }, hc, lc);
+                }
+                let heq = self.icmp(b, IntCC::Eq, ahi, bhi);
                 let hc = self.icmp(b, hcc, ahi, bhi);
                 self.select(b, heq, lc, hc)
             }
@@ -533,23 +663,7 @@ impl Legalizer<'_> {
                     OverflowOp::Umul | OverflowOp::Smul => {
                         // low 128 bits of the product
                         let lo = self.bin(b, BinaryOp::Imul, alo, blo);
-                        let h0 = self.bin(b, BinaryOp::Umulhi, alo, blo);
-                        let h1 = self.bin(b, BinaryOp::Imul, alo, bhi);
-                        let h2 = self.bin(b, BinaryOp::Imul, ahi, blo);
-                        let t = self.bin(b, BinaryOp::Iadd, h0, h1);
-                        let hi = self.bin(b, BinaryOp::Iadd, t, h2);
-                        let (plo, phi) = if op == OverflowOp::Umul {
-                            self.umulhi128(b, alo, ahi, blo, bhi)
-                        } else {
-                            let (ulo, uhi) = self.umulhi128(b, alo, ahi, blo, bhi);
-                            let c63 = self.iconst(b, Type::I64, 63);
-                            let sa = self.bin(b, BinaryOp::Sshr, ahi, c63);
-                            let sb = self.bin(b, BinaryOp::Sshr, bhi, c63);
-                            let (xlo, xhi) = (self.bin(b, BinaryOp::Band, sa, blo), self.bin(b, BinaryOp::Band, sa, bhi));
-                            let (ylo, yhi) = (self.bin(b, BinaryOp::Band, sb, alo), self.bin(b, BinaryOp::Band, sb, ahi));
-                            let (l1, h1) = self.sub128(b, ulo, uhi, xlo, xhi);
-                            self.sub128(b, l1, h1, ylo, yhi)
-                        };
+                        let (hi, plo, phi) = self.wide_product(b, (alo, ahi), (blo, bhi), op == OverflowOp::Smul);
                         // overflow iff the high half is not the extension of the low half
                         let ext = if op == OverflowOp::Umul {
                             self.iconst(b, Type::I64, 0)
@@ -655,6 +769,15 @@ impl Legalizer<'_> {
                 if self.is128(arg) {
                     // hi != 0 -> default; else switch on lo.
                     let (lo, hi) = self.pair(arg);
+                    if let Some(k) = self.k(hi) {
+                        if k == 0 {
+                            let table = self.new.create_switch(SwitchData { cases, default });
+                            self.add(b, InstData::Switch { arg: lo, table }, &[]);
+                        } else {
+                            self.add(b, InstData::Jump { dest: default }, &[]);
+                        }
+                        return Ok(());
+                    }
                     let sw = self.new.create_block();
                     self.new.layout.push(sw);
                     let def2 = default;
@@ -797,6 +920,31 @@ impl Legalizer<'_> {
                     };
                     self.set2(res, lo, hi);
                 }
+                FToSSat | FToUSat if aty == Type::F16 => {
+                    // Every finite half fits in i64. Only the infinities
+                    // need different saturation endpoints at 128 bits.
+                    let a = self.v(arg);
+                    let word = self.un(b, op, Type::I64, a);
+                    let bits = self.un(b, Bitcast, Type::I16, a);
+                    let inf = self.iconst(b, Type::I16, 0x7c00);
+                    let pos_inf = self.icmp(b, IntCC::Eq, bits, inf);
+                    let z = self.iconst(b, Type::I64, 0);
+                    let ones = self.iconst(b, Type::I64, -1);
+                    let (lo, hi) = if op == FToUSat {
+                        (word, self.select(b, pos_inf, ones, z))
+                    } else {
+                        let ninf = self.iconst(b, Type::I16, 0xfc00);
+                        let neg_inf = self.icmp(b, IntCC::Eq, bits, ninf);
+                        let c63 = self.iconst(b, Type::I64, 63);
+                        let sign = self.bin(b, BinaryOp::Sshr, word, c63);
+                        let hi_max = self.iconst(b, Type::I64, i64::MAX);
+                        let hi_min = self.iconst(b, Type::I64, i64::MIN);
+                        let lo = self.select(b, pos_inf, ones, word);
+                        let hi = self.select(b, pos_inf, hi_max, sign);
+                        (self.select(b, neg_inf, z, lo), self.select(b, neg_inf, hi_min, hi))
+                    };
+                    self.set2(res, lo, hi);
+                }
                 FToSSat | FToUSat => {
                     let a = self.v(arg);
                     let lc = match (op, aty) {
@@ -843,6 +991,18 @@ impl Legalizer<'_> {
                 }
                 Bitcast if aty == Type::V128 => {
                     let a = self.v(arg);
+                    if let Some(&InstData::Vconst { bits: [lo, hi] }) = self.new.value_inst_data(a) {
+                        let lo = self.iconst(b, Type::I64, lo as i64);
+                        let hi = self.iconst(b, Type::I64, hi as i64);
+                        self.set2(res, lo, hi);
+                        return Ok(());
+                    }
+                    if let Some(i) = self.new.value_inst(a) && is_v128_concat(&self.new, i)
+                        && let InstData::Binary { args: [lo, hi], .. } = *self.new.inst(i)
+                    {
+                        self.set2(res, lo, hi);
+                        return Ok(());
+                    }
                     let i = self.add(b, InstData::Unary { op: Bitcast, ty: Type::I64, arg: a }, &[Type::I64, Type::I64]);
                     let (lo, hi) = (self.new.result(i, 0), self.new.result(i, 1));
                     self.set2(res, lo, hi);
@@ -854,7 +1014,17 @@ impl Legalizer<'_> {
         let (lo, hi) = self.pair(arg);
         match op {
             Bitcast if ty == Type::V128 => {
-                let v = self.add1(b, InstData::Binary { op: BinaryOp::Bor, args: [lo, hi] }, Type::V128);
+                let v = if let (Some(l), Some(h)) = (self.k(lo), self.k(hi)) {
+                    self.add1(b, InstData::Vconst { bits: [l as u64, h as u64] }, ty)
+                } else if let ValueDef::Result(i, 0) = self.new.value_def(lo)
+                    && self.new.value_def(hi) == ValueDef::Result(i, 1)
+                    && is_v128_split(&self.new, i)
+                    && let InstData::Unary { arg, .. } = *self.new.inst(i)
+                {
+                    arg
+                } else {
+                    self.add1(b, InstData::Binary { op: BinaryOp::Bor, args: [lo, hi] }, ty)
+                };
                 self.set(res, v);
             }
             Trunc => {
@@ -868,10 +1038,7 @@ impl Legalizer<'_> {
             }
             Ineg => {
                 let z = self.iconst(b, Type::I64, 0);
-                let (l, br) = self.ovf(b, OverflowOp::Usub, z, lo);
-                let brx = self.un(b, Uext, Type::I64, br);
-                let t = self.bin(b, BinaryOp::Isub, z, hi);
-                let h = self.bin(b, BinaryOp::Isub, t, brx);
+                let (l, h) = self.sub128(b, z, z, lo, hi);
                 self.set2(res, l, h);
             }
             Clz | Ctz => {
@@ -905,7 +1072,9 @@ impl Legalizer<'_> {
                     _ => LibCall::FloatUnTiSf,
                 };
                 let r = self.libcall(b, lc, &[lo, hi]);
-                self.set(res, r[0]);
+                // All integers in the finite binary16 range are exact in f32.
+                let v = if ty == Type::F16 { self.un(b, FDemote, ty, r[0]) } else { r[0] };
+                self.set(res, v);
             }
             _ => return Err(format!("{} on i128", op.name())),
         }
@@ -923,14 +1092,19 @@ impl Legalizer<'_> {
                 let hi = self.bin(b, Iadd, t, cx);
                 (lo, hi)
             }
-            Isub => {
-                let (lo, c) = self.ovf(b, OverflowOp::Usub, alo, blo);
-                let cx = self.un(b, UnaryOp::Uext, Type::I64, c);
-                let t = self.bin(b, Isub, ahi, bhi);
-                let hi = self.bin(b, Isub, t, cx);
-                (lo, hi)
-            }
+            Isub => self.sub128(b, alo, ahi, blo, bhi),
             Imul => {
+                for (x, y, low, high) in [(alo, ahi, blo, bhi), (blo, bhi, alo, ahi)] {
+                    if let (Some(l), Some(h)) = (self.k(low), self.k(high)) {
+                        let factor = (u128::from(h as u64) << 64) | u128::from(l as u64);
+                        if factor.is_power_of_two() {
+                            let n = self.iconst(b, Type::I64, i64::from(factor.trailing_zeros()));
+                            let (lo, hi) = self.shift128(b, Ishl, x, y, n);
+                            self.set2(res, lo, hi);
+                            return Ok(());
+                        }
+                    }
+                }
                 let lo = self.bin(b, Imul, alo, blo);
                 let h0 = self.bin(b, Umulhi, alo, blo);
                 let h1 = self.bin(b, Imul, alo, bhi);
@@ -940,26 +1114,7 @@ impl Legalizer<'_> {
                 (lo, hi)
             }
             Band | Bor | Bxor => (self.bin(b, op, alo, blo), self.bin(b, op, ahi, bhi)),
-            Ishl | Ushr | Sshr => {
-                let c127 = self.iconst(b, Type::I64, 127);
-                let n = self.bin(b, Band, blo, c127);
-                match op {
-                    Ishl => self.shl(b, alo, ahi, n),
-                    Ushr => self.shr(b, alo, ahi, n, false),
-                    _ => self.shr(b, alo, ahi, n, true),
-                }
-            }
-            Rotl | Rotr => {
-                let c127 = self.iconst(b, Type::I64, 127);
-                let n = self.bin(b, Band, blo, c127);
-                let z = self.iconst(b, Type::I64, 0);
-                let neg = self.bin(b, Isub, z, n);
-                let m = self.bin(b, Band, neg, c127);
-                let (left, right) = if op == Rotl { (n, m) } else { (m, n) };
-                let (l1, h1) = self.shl(b, alo, ahi, left);
-                let (l2, h2) = self.shr(b, alo, ahi, right, false);
-                (self.bin(b, Bor, l1, l2), self.bin(b, Bor, h1, h2))
-            }
+            Ishl | Ushr | Sshr | Rotl | Rotr => self.shift128(b, op, alo, ahi, blo),
             Smin | Smax | Umin | Umax => {
                 let cc = match op {
                     Smin => IntCC::Slt,
@@ -970,17 +1125,9 @@ impl Legalizer<'_> {
                 let c = self.cmp128(b, cc, (alo, ahi), (blo, bhi));
                 (self.select(b, c, alo, blo), self.select(b, c, ahi, bhi))
             }
-            Umulhi => self.umulhi128(b, alo, ahi, blo, bhi),
-            Smulhi => {
-                // mulhs(a, b) = mulhu(a, b) - (a < 0 ? b : 0) - (b < 0 ? a : 0)
-                let (ulo, uhi) = self.umulhi128(b, alo, ahi, blo, bhi);
-                let c63 = self.iconst(b, Type::I64, 63);
-                let sa = self.bin(b, Sshr, ahi, c63);
-                let sb = self.bin(b, Sshr, bhi, c63);
-                let (xlo, xhi) = (self.bin(b, Band, sa, blo), self.bin(b, Band, sa, bhi));
-                let (ylo, yhi) = (self.bin(b, Band, sb, alo), self.bin(b, Band, sb, ahi));
-                let (l1, h1) = self.sub128(b, ulo, uhi, xlo, xhi);
-                self.sub128(b, l1, h1, ylo, yhi)
+            Umulhi | Smulhi => {
+                let (_, l, h) = self.wide_product(b, (alo, ahi), (blo, bhi), op == Smulhi);
+                (l, h)
             }
             Udiv | Sdiv | Urem | Srem => {
                 let lc = match op {
@@ -1002,6 +1149,183 @@ impl Legalizer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legalized(ir: &str) -> Function {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        legalize_i128(f, &m.decls, &mut LegalizeScratch::default()).unwrap().unwrap()
+    }
+
+    fn returned(f: &Function) -> &[Value] {
+        let i = f.terminator(f.layout[0]).unwrap();
+        let InstData::Return { args } = *f.inst(i) else { panic!("expected return") };
+        f.list(args)
+    }
+
+    #[test]
+    fn shift_and_rotate_constants_match_wrapping_i128() {
+        let old = Function::default();
+        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
+        let b = l.new.append_block();
+        for x in [0, 1, u128::MAX, 0xdeadbeef_01234567_fedcba98_76543210, 1 << 127] {
+            let lo = l.iconst(b, Type::I64, x as i64);
+            let hi = l.iconst(b, Type::I64, (x >> 64) as i64);
+            for n in (-1..=128).chain([255, 256, i64::MIN]) {
+                let count = l.iconst(b, Type::I64, n);
+                for (op, want) in [
+                    (BinaryOp::Ishl, x.wrapping_shl(n as u32)),
+                    (BinaryOp::Ushr, x.wrapping_shr(n as u32)),
+                    (BinaryOp::Sshr, (x as i128).wrapping_shr(n as u32) as u128),
+                    (BinaryOp::Rotl, x.rotate_left(n as u32)),
+                    (BinaryOp::Rotr, x.rotate_right(n as u32)),
+                ] {
+                    let (a, c) = l.shift128(b, op, lo, hi, count);
+                    let got = u128::from(l.k(a).unwrap() as u64) | (u128::from(l.k(c).unwrap() as u64) << 64);
+                    assert_eq!(got, want, "{op:?}({x:x}, {n})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shift_by_a_word_reuses_halves_and_variable_rotate_swaps_once() {
+        let body = |count: &str| legalized(&format!("func @f(i128, i128) -> i128 export {{\nblock0(a: i128, b: i128):\n k = iconst.i128 64\n r = rotl a, {count}\n return r\n}}"));
+        let f = body("k");
+        let p = f.block_params(f.layout[0]);
+        assert_eq!(returned(&f), [p[1], p[0]]);
+        assert!(!f.insts.iter().any(|i| matches!(i, InstData::Binary { .. } | InstData::Select { .. } | InstData::Icmp { .. })));
+        let g = body("b");
+        assert_eq!(g.insts.iter().filter(|i| matches!(i, InstData::Select { .. })).count(), 2);
+        assert_eq!(g.insts.iter().filter(|i| matches!(i, InstData::Binary { op: BinaryOp::Band, .. })).count(), 1);
+    }
+
+    #[test]
+    fn compares_at_word_boundaries_use_only_the_high_word() {
+        for (c, cc, high_cc) in [(0, IntCC::Slt, IntCC::Slt), (0, IntCC::Sge, IntCC::Sge),
+            (-1, IntCC::Sgt, IntCC::Sgt), (-1, IntCC::Sle, IntCC::Sle)] {
+            for swap in [false, true] {
+                let args = if swap { "k, a" } else { "a, k" };
+                let pred = if swap { cc.swap() } else { cc };
+                let f = legalized(&format!("func @f(i128) -> i8 export {{\nblock0(a: i128):\n k = iconst.i128 {c}\n r = icmp {} {args}\n return r\n}}", pred.name()));
+                let p = f.block_params(f.layout[0]);
+                let Some(&InstData::Icmp { cc, args }) = f.value_inst_data(returned(&f)[0]) else { panic!() };
+                assert_eq!(args[usize::from(swap)], p[1]);
+                assert_eq!(cc, if swap { high_cc.swap() } else { high_cc });
+                assert_eq!(f.insts.iter().filter(|i| matches!(i, InstData::Icmp { .. })).count(), 1);
+            }
+        }
+        let f = legalized("func @f(i128) -> i8 export {\nblock0(a: i128):\n z = iconst.i128 0\n r = icmp ult a, z\n return r\n}");
+        assert_eq!(f.iconst_value(returned(&f)[0]), Some(0));
+    }
+
+    #[test]
+    fn checked_multiplication_reuses_the_middle_column() {
+        for op in ["umul_overflow", "smul_overflow"] {
+            let f = legalized(&format!("func @f(i128, i128) -> i128, i8 export {{\nblock0(a: i128, b: i128):\n p, o = {op} a, b\n return p, o\n}}"));
+            let multiplies = f.insts.iter().filter(|i| matches!(i, InstData::Binary { op: BinaryOp::Imul | BinaryOp::Umulhi, .. }));
+            assert_eq!(multiplies.count(), 8);
+        }
+        let old = Function::default();
+        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
+        let b = l.new.append_block();
+        let values = [0, 1, 3, u64::MAX.into(), 1 << 64, (1 << 127) - 1, 1 << 127, u128::MAX - 2, u128::MAX];
+        let pair = |l: &mut Legalizer, x: u128| (l.iconst(b, Type::I64, x as i64), l.iconst(b, Type::I64, (x >> 64) as i64));
+        for x in values {
+            for y in values {
+                let (a, c) = (pair(&mut l, x), pair(&mut l, y));
+                for signed in [false, true] {
+                    let (middle, hi0, hi1) = l.wide_product(b, a, c, signed);
+                    let product = x.wrapping_mul(y);
+                    assert_eq!(l.k(middle), Some((product >> 64) as i64));
+                    let ext = if signed && (product as i128) < 0 { -1 } else { 0 };
+                    let overflow = l.k(hi0).unwrap() != ext || l.k(hi1).unwrap() != ext;
+                    let want = if signed { (x as i128).overflowing_mul(y as i128).1 } else { x.overflowing_mul(y).1 };
+                    assert_eq!(overflow, want, "{x:x} * {y:x} signed={signed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiplication_by_a_power_of_two_reuses_the_shift_expansion() {
+        for n in [0, 1, 31, 63, 64, 65, 127] {
+            for operands in ["a, factor", "factor, a"] {
+                let f = legalized(&format!(
+                    "func @f(i128) -> i128 export {{\nblock0(a: i128):\n one = iconst.i128 1\n n = iconst.i128 {n}\n \
+                     factor = ishl one, n\n r = imul {operands}\n return r\n}}"
+                ));
+                assert!(!f.insts.iter().any(|i| matches!(i, InstData::Binary { op: BinaryOp::Imul | BinaryOp::Umulhi, .. })));
+                let p = f.block_params(f.layout[0]);
+                if n == 0 {
+                    assert_eq!(returned(&f), p);
+                } else if n >= 64 {
+                    assert_eq!(f.iconst_value(returned(&f)[0]), Some(0));
+                    if n == 64 {
+                        assert_eq!(returned(&f)[1], p[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsigned_power_of_two_bounds_test_the_discarded_bits() {
+        for (pred, limit, expected) in [(IntCC::Ult, 256, IntCC::Eq), (IntCC::Uge, 256, IntCC::Ne),
+            (IntCC::Ule, 255, IntCC::Eq), (IntCC::Ugt, 255, IntCC::Ne), (IntCC::Ugt, 0, IntCC::Ne)] {
+            for swap in [false, true] {
+                let args = if swap { "k, a" } else { "a, k" };
+                let pred = if swap { pred.swap() } else { pred };
+                let f = legalized(&format!("func @f(i128) -> i8 export {{\nblock0(a: i128):\n k = iconst.i128 {limit}\n r = icmp {} {args}\n return r\n}}", pred.name()));
+                let Some(&InstData::Icmp { cc, args: [bits, z] }) = f.value_inst_data(returned(&f)[0]) else { panic!() };
+                assert_eq!(cc, expected);
+                assert_eq!(f.iconst_value(z), Some(0));
+                let Some(&InstData::Binary { op: BinaryOp::Bor, args: [hi, low_bits] }) = f.value_inst_data(bits) else { panic!() };
+                let p = f.block_params(f.layout[0]);
+                assert_eq!(hi, p[1]);
+                if limit == 0 {
+                    assert_eq!(low_bits, p[0]);
+                } else {
+                    assert!(matches!(f.value_inst_data(low_bits), Some(&InstData::Binary { op: BinaryOp::Ushr, args: [lo, n] }) if lo == p[0] && f.iconst_value(n) == Some(8)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switch_on_a_known_high_half_needs_no_dispatch_block() {
+        for (wide, switch) in [("k = uext.i128 n", true), ("k = iconst.i128 -1", false)] {
+            let f = legalized(&format!("func @f(i64) -> i64 export {{\nblock0(n: i64):\n {wide}\n switch k, block1 [3: block2]\n\
+                block1:\n return n\nblock2:\n three = iconst.i64 3\n return three\n}}"));
+            assert_eq!(f.layout.len(), 3);
+            let term = *f.inst(f.terminator(f.layout[0]).unwrap());
+            if switch {
+                assert!(matches!(term, InstData::Switch { arg, .. } if arg == f.block_params(f.layout[0])[0]));
+            } else {
+                assert!(matches!(term, InstData::Jump { dest } if dest.block == f.layout[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn vector_and_narrow_integer_round_trips_keep_the_input() {
+        for (ty, widen, narrow) in [("v128", "bitcast", "bitcast"), ("i16", "sext", "trunc"), ("i8", "uext", "trunc")] {
+            let f = legalized(&format!("func @f({ty}) -> {ty} export {{\nblock0(a: {ty}):\n w = {widen}.i128 a\n r = {narrow}.{ty} w\n return r\n}}"));
+            assert_eq!(returned(&f), f.block_params(f.layout[0]));
+        }
+    }
+
+    #[test]
+    fn half_conversions_use_the_declared_result_type() {
+        for op in ["ftos_sat", "ftou_sat"] {
+            let f = legalized(&format!("func @f(f16) -> i128 export {{\nblock0(a: f16):\n r = {op}.i128 a\n return r\n}}"));
+            assert!(f.insts.iter().all(|i| !matches!(i, InstData::Call { .. })));
+            assert!(returned(&f).iter().all(|&v| f.value_type(v) == Type::I64));
+        }
+        for op in ["stof", "utof"] {
+            let f = legalized(&format!("func @f(i128) -> f16 export {{\nblock0(a: i128):\n r = {op}.f16 a\n return r\n}}"));
+            assert!(matches!(f.value_inst_data(returned(&f)[0]), Some(&InstData::Unary { op: UnaryOp::FDemote, arg, .. }) if f.value_type(arg) == Type::F32));
+        }
+    }
 
     /// The rebuilt function keeps the block layout's emission order: without
     /// it the backend emits every edge block inline and no chain.

@@ -493,22 +493,13 @@ impl<'a> Lower<'a> {
             self.consume(a);
             let (x, y) = (self.f.resolve(args[0]), self.f.resolve(args[1]));
             for (b, i) in [(x, y), (y, x)] {
-                if b != i
-                    && self.c.uses[i.index()] == 1
-                    && let Some(di) = self.f.value_inst(i)
-                    && self.c.inst_block[di.index()] == self.c.inst_block[d.index()]
-                    && !self.c.fused[di.index()]
-                    && self.c.hoist_to[di.index()] == NONE
-                    && let InstData::Binary { op: BinaryOp::Ishl, args: sa } = *self.f.inst(di)
-                    && let Some(k) = self.iconst(sa[1])
-                    && (1..=3).contains(&(k & 63))
-                {
-                    let s = self.f.resolve(sa[0]);
+                if b != i && let Some((_, src, _, shift)) = self.scaled_index(i, d) {
+                    let s = self.f.resolve(src);
                     self.c.uses[b.index()] += 1;
                     self.c.uses[s.index()] += 1;
                     let base = self.reg(b);
                     let index = self.reg(s);
-                    return AMode::Index { base, index, shift: (k & 63) as u8, disp };
+                    return AMode::Index { base, index, shift, disp };
                 }
             }
             self.c.uses[x.index()] += 1;
@@ -521,22 +512,37 @@ impl<'a> Lower<'a> {
         AMode::Base { base, disp }
     }
 
-    /// `x + y + disp` as an address mode (`d` is the add, already fused):
-    /// a shift by 1-3 of either operand becomes the scaled index.
-    fn add_amode(&mut self, d: Inst, x: Value, y: Value, disp: i32) -> AMode {
-        for (b, i) in [(x, y), (y, x)] {
-            if let Some(di) = self.fusable(i, d)
-                && let InstData::Binary { op: BinaryOp::Ishl, args: sa } = *self.f.inst(di)
-                && let Some(k) = self.iconst(sa[1])
-                && (1..=3).contains(&(k & 63))
-                && self.f.resolve(b) != self.f.resolve(i)
-            {
-                self.fuse(di);
-                self.consume(sa[1]);
-                let base = self.reg(b);
-                let index = self.reg(sa[0]);
-                return AMode::Index { base, index, shift: (k & 63) as u8, disp };
+    /// A single-use value computed as a SIB scale times an index.
+    fn scaled_index(&self, v: Value, user: Inst) -> Option<(Inst, Value, Value, u8)> {
+        let d = self.fusable(v, user)?;
+        let InstData::Binary { op, args: [a, b] } = *self.f.inst(d) else { return None };
+        let (index, scale, shift) = match op {
+            BinaryOp::Ishl => (a, b, self.iconst(b)? % u64::from(self.ty(v).bits())),
+            BinaryOp::Imul => {
+                let (index, scale) = if self.iconst(a).is_some() { (b, a) } else { (a, b) };
+                let k = self.iconst(scale)?;
+                if !k.is_power_of_two() { return None; }
+                (index, scale, u64::from(k.trailing_zeros()))
             }
+            _ => return None,
+        };
+        (1..=3).contains(&shift).then_some((d, index, scale, shift as u8))
+    }
+
+    fn scaled_add(&mut self, d: Inst, x: Value, y: Value, disp: i32) -> Option<AMode> {
+        for (base, scaled) in [(x, y), (y, x)] {
+            if let Some((di, index, scale, shift)) = self.scaled_index(scaled, d) {
+                self.fuse(di);
+                self.consume(scale);
+                return Some(AMode::Index { base: self.reg(base), index: self.reg(index), shift, disp });
+            }
+        }
+        None
+    }
+
+    fn add_amode(&mut self, d: Inst, x: Value, y: Value, disp: i32) -> AMode {
+        if let Some(mem) = self.scaled_add(d, x, y, disp) {
+            return mem;
         }
         let base = self.reg(x);
         let index = self.reg(y);
@@ -871,6 +877,11 @@ impl<'a> Lower<'a> {
         if forge_codegen::legalize::is_v128_concat(f, inst) {
             // (lo, hi) i64 halves -> v128 (legalized `bitcast.v128`).
             let lo = self.reg(a);
+            if self.iconst(b) == Some(0) {
+                self.consume(b);
+                self.emit(MInst::GprToXmm { sz: Sz::Q, rd, rn: lo });
+                return Ok(());
+            }
             let hi = self.reg(b);
             let t = self.new_vec();
             self.emit(MInst::GprToXmm { sz: Sz::Q, rd: t, rn: lo });
@@ -884,6 +895,9 @@ impl<'a> Lower<'a> {
         let sz = op_sz(ty);
         match op {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
+                if bits == 64 && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && self.add_with_carry(inst, op, a, b, rd) {
+                    return Ok(());
+                }
                 let aop = match op {
                     BinaryOp::Iadd => AluOp::Add,
                     BinaryOp::Isub => AluOp::Sub,
@@ -896,6 +910,9 @@ impl<'a> Lower<'a> {
                     && let Some(mem) = self.halves_word(inst, a, b)
                 {
                     self.emit(MInst::Load { op: load_op(ty), rd, mem });
+                    return Ok(());
+                }
+                if op == BinaryOp::Bor && bits >= 32 && self.double_shift(inst, rd, a, b) {
                     return Ok(());
                 }
                 let (mut a, mut b) = (a, b);
@@ -968,23 +985,9 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                // x + (y << k): lea
-                if op == BinaryOp::Iadd && bits >= 32 {
-                    for (x, y) in [(a, b), (b, a)] {
-                        if let Some(di) = self.fusable(y, inst)
-                            && let InstData::Binary { op: BinaryOp::Ishl, args: sa } = *f.inst(di)
-                            && let Some(k) = self.iconst(sa[1])
-                            && (1..=3).contains(&(k & 63))
-                            && f.resolve(x) != f.resolve(y)
-                        {
-                            self.fuse(di);
-                            self.consume(sa[1]);
-                            let base = self.reg(x);
-                            let index = self.reg(sa[0]);
-                            self.emit(MInst::Lea { sz, rd, mem: AMode::Index { base, index, shift: (k & 63) as u8, disp: 0 } });
-                            return Ok(());
-                        }
-                    }
+                if op == BinaryOp::Iadd && bits >= 32 && let Some(mem) = self.scaled_add(inst, a, b, 0) {
+                    self.emit(MInst::Lea { sz, rd, mem });
+                    return Ok(());
                 }
                 // Memory operand (the register operand is evaluated first).
                 if bits >= 32 {
@@ -1032,11 +1035,16 @@ impl<'a> Lower<'a> {
                 let rm = self.reg(b);
                 self.emit(MInst::Alu { op: AluOp::Imul, sz, flags: false, rd, rn, rm });
             }
-            BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr if self.iconst(b).is_some() => {
-                let k = (self.iconst(b).unwrap() % bits as u64) as u8;
-                self.consume(b);
+            BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr => {
+                let count = self.shift_count(b, inst, bits);
                 let rn = self.reg(a);
-                self.shift_imm(op, ty, rd, rn, k);
+                if let Some(k) = self.iconst(count) {
+                    self.consume(count);
+                    self.shift_imm(op, ty, rd, rn, (k % u64::from(bits)) as u8);
+                } else {
+                    let rm = self.reg(count);
+                    self.binary_rrr(op, ty, rd, rn, rm)?;
+                }
             }
             _ => {
                 let rn = self.reg(a);
@@ -1045,6 +1053,125 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Combine complementary constant shifts, or the zero-count-safe
+    /// variable carry from i128 legalization, into one SHLD/SHRD.
+    fn double_shift(&mut self, user: Inst, rd: Reg, a: Value, b: Value) -> bool {
+        let f = self.f;
+        let bits = u64::from(self.ty(a).bits());
+        for (word, carry) in [(a, b), (b, a)] {
+            let (Some(w), Some(c)) = (self.fusable(word, user), self.fusable(carry, user)) else { continue };
+            let InstData::Binary { op, args: [x, n] } = *f.inst(w) else { continue };
+            let InstData::Binary { op: cross, args: [mut y, m] } = *f.inst(c) else { continue };
+            if !matches!((op, cross), (BinaryOp::Ishl, BinaryOp::Ushr) | (BinaryOp::Ushr, BinaryOp::Ishl)) { continue; }
+            let amt = if let (Some(k), Some(j)) = (self.iconst(n), self.iconst(m)) {
+                if k % bits + j % bits != bits { continue; }
+                self.consume(n);
+                Some((k % bits) as u8)
+            } else {
+                // (x << n) | ((y >> 1) >> !n), and its right-shift mirror.
+                // At n % bits == 0 the carry is zero, as required by x86.
+                let Some(&InstData::Unary { op: UnaryOp::Bnot, arg, .. }) = f.value_inst_data(f.resolve(m)) else { continue };
+                if f.resolve(arg) != f.resolve(n) { continue; }
+                let Some(first) = self.fusable(y, c) else { continue };
+                let InstData::Binary { op: first_op, args: [src, one] } = *f.inst(first) else { continue };
+                if first_op != cross || self.iconst(one) != Some(1) { continue; }
+                self.fuse(first);
+                self.consume(one);
+                y = src;
+                None
+            };
+            self.fuse(w);
+            self.fuse(c);
+            self.consume(m);
+            let rn = self.reg(x);
+            let rm = self.reg(y);
+            if amt.is_none() {
+                let count = self.reg(n);
+                self.emit(MInst::Mov { rd: rr(RCX), rm: count });
+            }
+            self.emit(MInst::DoubleShift { left: op == BinaryOp::Ishl, sz: op_sz(self.ty(a)), rd, rn, rm, amt });
+            return true;
+        }
+        false
+    }
+
+    /// x86 and the narrow-shift expansion below only observe the low
+    /// log2(width) bits. Strip single-use masks and extensions preserving them.
+    fn shift_count(&mut self, mut count: Value, mut user: Inst, bits: u32) -> Value {
+        let needed = u64::from(bits - 1);
+        while let Some(d) = self.fusable(count, user) {
+            count = match *self.f.inst(d) {
+                InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc, arg, .. } => arg,
+                InstData::Binary { op: BinaryOp::Band, args: [a, b] } => {
+                    let (src, mask) = if self.iconst(a).is_some() { (b, a) } else { (a, b) };
+                    if !self.iconst(mask).is_some_and(|k| k & needed == needed) { break; }
+                    self.consume(mask);
+                    src
+                }
+                _ => break,
+            };
+            self.fuse(d);
+            user = d;
+        }
+        count
+    }
+
+    /// The legalized high word is (a +/- b) +/- uext(carry), with the
+    /// unsigned low-word overflow operation in the same block. Keep CF in
+    /// flags from ADD/SUB to ADC/SBB. The low result may still be live.
+    fn add_with_carry(&mut self, inst: Inst, op: BinaryOp, a: Value, b: Value, rd: Reg) -> bool {
+        let f = self.f;
+        let add = op == BinaryOp::Iadd;
+        for (base, carry) in [(a, b), (b, a)] {
+            if !add && carry != b { break; }
+            let Some(ext) = self.fusable(carry, inst) else { continue };
+            let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(ext) else { continue };
+            let flag = f.resolve(arg);
+            let ValueDef::Result(low, 1) = f.value_def(flag) else { continue };
+            let InstData::Overflow { op: low_op @ (OverflowOp::Uadd | OverflowOp::Usub), args } = *f.inst(low) else { continue };
+            if self.c.uses[flag.index()] != 1 || self.c.fused[low.index()] { continue; }
+            let high = self.fusable(base, inst).and_then(|i| match *f.inst(i) {
+                InstData::Binary { op: high_op, args } if high_op == op => Some((i, args)),
+                _ => None,
+            });
+            // Sinking the low operation past a use of its value would break
+            // SSA. Only the instructions replaced here and constants may lie
+            // between it and the new carry reader.
+            let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
+            let previous = preceding.iter().rev().find(|&&i| {
+                i != ext && high.is_none_or(|(h, _)| h != i) && !matches!(f.inst(i), InstData::Iconst { .. })
+            });
+            if previous != Some(&low) { continue; }
+
+            self.fuse(ext);
+            self.c.fused[low.index()] = true;
+            self.c.uses[flag.index()] = 0;
+            let (rn, rhs) = if let Some((i, [mut x, mut y])) = high {
+                self.fuse(i);
+                if add && self.imm(x).is_some() { std::mem::swap(&mut x, &mut y); }
+                (self.reg(x), Some(y))
+            } else {
+                (self.reg(base), None)
+            };
+            let op = if add { AluOp::Adc } else { AluOp::Sbb };
+            let high_imm = |imm| MInst::AluImm { op, sz: Sz::Q, flags: false, rd, rn, imm };
+            let reader = if let Some(y) = rhs {
+                if let Some(imm) = self.imm(y) {
+                    self.consume(y);
+                    high_imm(imm)
+                } else {
+                    MInst::Alu { op, sz: Sz::Q, flags: false, rd, rn, rm: self.reg(y) }
+                }
+            } else {
+                high_imm(0)
+            };
+            self.emit_overflow(low, low_op, args[0], args[1]);
+            self.emit(reader);
+            return true;
+        }
+        false
     }
 
     /// `rd = rn op k` for a shift/rotate by the constant `k < bits`.

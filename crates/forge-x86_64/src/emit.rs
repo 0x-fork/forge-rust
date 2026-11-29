@@ -26,7 +26,7 @@ use forge_codegen::regalloc::{
     INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
 use forge_codegen::{
-    CodegenError, CompiledFunction, Loc, Operand, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
+    CodegenError, CompiledFunction, Loc, Operand, OperandKind, PReg, RaFunc, RaOutput, Reg, RegAllocator, RegClass, RegEnv, Reloc,
     RelocKind, RelocTarget, UnwindInfo,
 };
 use forge_ir::Function;
@@ -171,6 +171,7 @@ struct Emitter<'a> {
     /// or NONE.
     epilogue_at: u32,
     epilogue_len: u32,
+    cold: bool,
     /// Code offset that nothing falls through to: the end of a `jmp`,
     /// `ret`, `ud2`, jump table or call that does not return.
     dead_end: u32,
@@ -207,29 +208,26 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
         }
     }
-    machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool);
+    machine_dce(lc, &mut ec.dce_uses, &mut ec.scratch_bool, &mut ec.scratch_u32);
     build_ra_func(lc, ec)?;
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
-    {
-        let allocs = &ec.ra_out.allocs;
-        let mut k = 0usize;
-        let infos = std::mem::take(&mut lc.call_infos);
-        for i in 0..lc.insts.len() {
-            lc.insts[i].visit_operands(&infos, &mut |r, _| {
-                if r.is_virtual() {
-                    *r = Reg::preg(allocs[k]);
-                }
-                k += 1;
-            });
-        }
-        lc.call_infos = infos;
-        debug_assert_eq!(k, allocs.len());
-    }
+    apply_allocations(lc, &ec.ra_out);
     let frame = layout_frame(lc, ec, f)?;
     if lc.win64 && frame.realign > 0 {
         return Err(CodegenError::Unsupported("over-aligned Win64 frame".into()));
     }
     compute_forwarding(lc, ec);
+    // One reverse walk per block, including through long runs of loads and
+    // copies. The same liveness controls zero rematerialization at RA gaps.
+    ec.scratch_bool.resize(lc.insts.len(), false);
+    for mb in &lc.mblocks {
+        let mut live = false;
+        for i in (mb.start as usize..mb.end as usize).rev() {
+            let mi = lc.insts[i];
+            ec.scratch_bool[i] = live;
+            live = mi.reads_flags() || (live && mi.keeps_flags());
+        }
+    }
     let slot_off = std::mem::take(&mut ec.slot_off);
     let mut short_br = std::mem::take(&mut ec.short_br);
     short_br.clear();
@@ -288,6 +286,43 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
 }
 
 type EmittedCallSites = Vec<(u32, u32, u32, bool)>;
+
+/// Substitute physical registers and discard copies between GPRs known to
+/// contain the same bits (notably two shifts loading the same count into CL).
+fn apply_allocations(lc: &mut LowerCtx, ra: &RaOutput) {
+    let distinct: [usize; 16] = std::array::from_fn(|i| i);
+    let mut operand = 0;
+    let mut edit = 0;
+    for mb in &lc.mblocks {
+        let mut contents = distinct;
+        for i in mb.start..mb.end {
+            let mi = &mut lc.insts[i as usize];
+            if ra.edits.get(edit).is_some_and(|e| e.gap == i) {
+                contents = distinct;
+                while ra.edits.get(edit).is_some_and(|e| e.gap == i) { edit += 1; }
+            }
+            if mi.clobbers(&lc.call_infos).is_some() { contents = distinct; }
+            let copy = matches!(mi, MInst::Mov { .. });
+            mi.visit_operands(&lc.call_infos, &mut |r, kind| {
+                if r.is_virtual() { *r = Reg::preg(ra.allocs[operand]); }
+                if !copy && kind != OperandKind::Use && !is_xmm(r.to_preg()) {
+                    contents[r.to_preg().index()] = distinct.len() + operand;
+                }
+                operand += 1;
+            });
+            if let MInst::Mov { rd, rm } = mi {
+                let (d, s) = (rd.to_preg(), rm.to_preg());
+                if !is_xmm(d) && !is_xmm(s) && is_ra_preg(d) && is_ra_preg(s) {
+                    if contents[d.index()] == contents[s.index()] { *rm = *rd; }
+                    contents[d.index()] = contents[s.index()];
+                } else if !is_xmm(d) && is_ra_preg(d) {
+                    contents[d.index()] = distinct.len() + operand - 1;
+                }
+            }
+        }
+    }
+    debug_assert_eq!(operand, ra.allocs.len());
+}
 
 /// Emits the function, relaxes its branches and resolves them.
 fn emit_relaxed(
@@ -387,9 +422,10 @@ fn emit_once(
         trap_at: NONE,
         epilogue_at: NONE,
         epilogue_len: 0,
+        cold: false,
         dead_end: NONE,
     };
-    emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks)?;
+    emit_body(&mut em, lc, &ec.ra_out, &ec.forward, &mut ec.label_off, &mut ec.live_blocks, &ec.scratch_bool)?;
     Ok((em.num_insts, std::mem::take(&mut em.call_sites), em.br_ord))
 }
 
@@ -544,6 +580,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::MovImm { .. }
         | MInst::Un { .. }
         | MInst::ShiftImm { .. }
+        | MInst::DoubleShift { .. }
         | MInst::Lea { .. }
         | MInst::Ext { .. }
         | MInst::FMov { .. }
@@ -565,16 +602,68 @@ fn is_pure_def(mi: &MInst) -> bool {
     }
 }
 
+/// Upper bound on the number of significant bits, for instructions that
+/// actually define the whole GPR. A narrow SSA type alone proves nothing.
+fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
+    let result = match mi {
+        MInst::Mov { rd, rm } => (rd, widths[rm.as_vreg()?.index()]),
+        MInst::MovImm { sz, rd, value } => (rd, sz.bits().min(64 - value.leading_zeros())),
+        MInst::Ext { signed: false, from, rd, .. } => (rd, from.bits()),
+        MInst::Setcc { rd, .. } => (rd, 1),
+        MInst::Bit { rd, .. } => (rd, 7),
+        MInst::VExtr { rd, size, .. } => (rd, 8 << size),
+        MInst::Load { op, rd, .. } | MInst::LoadSymbol { op, rd, .. } => (rd, match op {
+            LoadOp::U8 => 8,
+            LoadOp::U16 => 16,
+            LoadOp::U32 | LoadOp::S8L | LoadOp::S16L => 32,
+            _ => return None,
+        }),
+        MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
+        MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
+        | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
+        | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
+        MInst::ShiftImm { sz: Sz::L, rd, amt, .. } if amt & 31 != 0 => (rd, 32),
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn reads_only_result_flags(insts: &[MInst], dead: &[bool], start: usize, end: usize) -> bool {
+    for i in start..end {
+        if dead[i] { continue; }
+        let mi = insts[i];
+        if mi.reads_flags() {
+            match mi {
+                MInst::Setcc { cc, .. } | MInst::Cmov { cc, .. } | MInst::FCmov { cc, .. } | MInst::CondBr { cc, .. }
+                    if matches!(cc, Cc::E | Cc::Ne | Cc::S | Cc::Ns | Cc::P | Cc::Np) => {}
+                _ => return false,
+            }
+        }
+        if !mi.keeps_flags() { break; }
+    }
+    true
+}
+
 /// Removes pure instructions whose virtual-register result is never used
 /// (e.g. a constant materialized at its definition whose uses in later
 /// blocks were all folded into immediates).
-fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
-    use forge_codegen::OperandKind;
+fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, widths: &mut Vec<u32>) {
     let nv = lc.vreg_class.len();
     uses.clear();
     uses.resize(nv, 0);
+    widths.clear();
+    widths.resize(nv, 64);
     let infos = std::mem::take(&mut lc.call_infos);
     for mi in lc.insts.iter_mut() {
+        if let MInst::Ext { signed, from, rd, rn, .. } = *mi
+            && let Some(v) = rn.as_vreg()
+            && widths[v.index()] + u32::from(signed) <= from.bits()
+        {
+            *mi = MInst::Mov { rd, rm: rn };
+        }
+        if let Some((rd, bits)) = unsigned_result(*mi, widths) && let Some(v) = rd.as_vreg() {
+            widths[v.index()] = bits;
+        }
         mi.visit_operands(&infos, &mut |r, k| {
             if k == OperandKind::Use
                 && let Some(v) = r.as_vreg()
@@ -614,30 +703,74 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
             }
         });
     }
+    // Write a single-use result directly to its copy destination. Work on
+    // SSA values so edge arguments and uses in other blocks also count.
+    for mb in &lc.mblocks {
+        for i in mb.start as usize..mb.end as usize {
+            if dead[i] { continue; }
+            let Some((dst, src)) = lc.insts[i].copy_regs() else { continue };
+            let Some(v) = src.as_vreg() else { continue };
+            if uses[v.index()] != 1 || dst.as_vreg().is_some_and(|d| lc.vreg_class[v.index()] != lc.vreg_class[d.index()]) {
+                continue;
+            }
+            for j in (i.saturating_sub(4).max(mb.start as usize)..i).rev() {
+                if dead[j] { continue; }
+                let mut producer = lc.insts[j];
+                if producer.clobbers(&infos).is_some() { break; }
+                if producer.copy_regs() == Some((src, dst)) {
+                    dead[j] = true;
+                    dead[i] = true;
+                    any = true;
+                    break;
+                }
+                let mut found = false;
+                let mut conflict = false;
+                producer.visit_operands(&infos, &mut |r, kind| {
+                    conflict |= *r == dst;
+                    if *r == src && kind == OperandKind::Def {
+                        *r = dst;
+                        found = true;
+                    }
+                });
+                if conflict { break; }
+                if found {
+                    lc.insts[j] = producer;
+                    dead[i] = true;
+                    any = true;
+                    break;
+                }
+            }
+        }
+    }
     // A comparison equal to the previous one of its block, with only
     // flag-preserving instructions between that leave its operands alone
     // (two selects on one condition: `cmp; cmov; cmp; cmov`).
     for mb in lc.mblocks.iter() {
         let mut cur: Option<MInst> = None;
+        let mut result_flags_only = false;
         for i in mb.start as usize..mb.end as usize {
             if dead[i] {
                 continue;
             }
             let mut mi = lc.insts[i];
             match mi {
-                MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::Test { .. } | MInst::TestImm { .. } => {
-                    if cur == Some(mi) {
+                MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::Test { .. } | MInst::TestImm { .. } | MInst::BtImm { .. } => {
+                    if let MInst::CmpImm { sz, rn, imm: 0 } = mi {
+                        mi = MInst::Test { sz, rn, rm: rn };
+                    }
+                    if cur == Some(mi) && (!result_flags_only || reads_only_result_flags(&lc.insts, dead, i + 1, mb.end as usize)) {
                         dead[i] = true;
                         any = true;
                     } else {
                         cur = Some(mi);
+                        result_flags_only = false;
                     }
                 }
-                // AND, OR and XOR set exactly the flags of testing the
-                // result against itself. All of these forms emit the ALU op.
-                MInst::Alu { op: AluOp::And | AluOp::Or | AluOp::Xor, sz, rd, .. }
-                | MInst::AluImm { op: AluOp::And | AluOp::Or | AluOp::Xor, sz, rd, .. }
-                | MInst::AluMem { op: AluOp::And | AluOp::Or | AluOp::Xor, sz, rd, .. } => {
+                MInst::Alu { op, sz, rd, .. } | MInst::AluImm { op, sz, rd, .. } | MInst::AluMem { op, sz, rd, .. }
+                    if matches!(op, AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Add | AluOp::Sub) => {
+                    // Arithmetic agrees with TEST on ZF, SF and PF only.
+                    // Keep the ALU form when those flags are live at emission.
+                    result_flags_only = matches!(op, AluOp::Add | AluOp::Sub);
                     cur = Some(MInst::Test { sz, rn: rd, rm: rd });
                 }
                 _ if !mi.keeps_flags() => cur = None,
@@ -645,7 +778,7 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>) {
                     if let Some(c) = cur {
                         let (a, b) = match c {
                             MInst::Cmp { rn, rm, .. } | MInst::Test { rn, rm, .. } => (rn, rm),
-                            MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } => (rn, rn),
+                            MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => (rn, rn),
                             _ => unreachable!(),
                         };
                         let mut hit = false;
@@ -969,67 +1102,64 @@ fn compact_unwind(fr: &Frame) -> UnwindInfo {
     UnwindInfo::CompactUnwind(enc)
 }
 
+/// Resolve jump chains in linear time. For a cycle, keep one block whose
+/// unconditional jump will target itself. The entry is always an anchor.
+fn resolve_jump_chains(direct: &[u32], forward: &mut [u32]) {
+    const VISITING: u32 = NONE - 1;
+    forward.fill(NONE);
+    for id in 0..direct.len() {
+        if forward[id] != NONE { continue; }
+        let mut t = id;
+        while forward[t] == NONE && direct[t] != NONE {
+            forward[t] = VISITING;
+            t = direct[t] as usize;
+        }
+        let target = match forward[t] {
+            NONE => { forward[t] = t as u32; t as u32 }
+            VISITING => t as u32,
+            known => known,
+        };
+        let mut t = id;
+        while forward[t] == VISITING {
+            forward[t] = target;
+            t = direct[t] as usize;
+        }
+    }
+}
+
+/// These instructions emit zero bytes after allocation.
+fn elided_copy(mi: &MInst) -> bool {
+    mi.copy_regs().is_some_and(|(d, s)| d == s)
+        || matches!(mi, MInst::Cmov { rd, rn, rm, .. } if rd == rn && rd == rm)
+}
+
 /// Blocks consisting of a lone jump with no allocator moves are skipped;
 /// branches to them go straight to their final target.
 fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
     let n = lc.num_mblock_ids as usize;
-    ec.forward.clear();
-    ec.forward.extend(0..n as u32);
+    ec.forward.resize(n, NONE);
     let edits = &ec.ra_out.edits;
     let direct = &mut ec.scratch_u32;
     direct.clear();
     direct.resize(n, NONE);
-    for (li, mb) in lc.mblocks.iter().enumerate() {
-        if li == 0 || mb.end == mb.start {
-            continue;
-        }
-        let self_moves = lc.insts[mb.start as usize..mb.end as usize - 1].iter().all(|mi| match *mi {
-            MInst::Mov { rd, rm } => rd == rm,
-            MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => rd == rn,
-            _ => false,
-        });
-        if !self_moves {
-            continue;
-        }
-        if let MInst::Jump { target } = lc.insts[mb.end as usize - 1] {
-            let k = edits.partition_point(|e| e.gap < mb.start);
-            if k < edits.len() && edits[k].gap < mb.end {
-                continue;
-            }
-            direct[mb.id as usize] = target;
-        }
-    }
-    for (id, forward) in ec.forward[..n].iter_mut().enumerate() {
-        let mut t = id as u32;
-        let mut steps = 0;
-        while direct[t as usize] != NONE && steps < 64 {
-            t = direct[t as usize];
-            steps += 1;
-        }
-        if steps < 64 {
-            *forward = t;
-        }
-    }
-    // Blocks that only move (the allocator's edge moves on a split
-    // critical edge) and jump: those with the same moves to the same
-    // target are one block. `(target, first edit, number of edits, id)`.
+    // Blocks with edge moves are candidates for merging after jump threading.
+    // (target, first edit, number of edits, id).
     let mut cands: smallvec::SmallVec<[(u32, u32, u32, u32); 16]> = smallvec::SmallVec::new();
-    for (li, mb) in lc.mblocks.iter().enumerate() {
-        if li == 0 || mb.end == mb.start || direct[mb.id as usize] != NONE {
-            continue;
-        }
-        let MInst::Jump { target } = lc.insts[mb.end as usize - 1] else { continue };
-        let self_moves = lc.insts[mb.start as usize..mb.end as usize - 1].iter().all(|mi| match *mi {
-            MInst::Mov { rd, rm } => rd == rm,
-            MInst::FMov { rd, rn } | MInst::VMov { rd, rn } => rd == rn,
-            _ => false,
-        });
-        if !self_moves {
-            continue;
-        }
+    for mb in lc.mblocks.iter().skip(1) {
+        let Some((last, body)) = lc.insts[mb.start as usize..mb.end as usize].split_last() else { continue };
+        let MInst::Jump { target } = *last else { continue };
+        if !body.iter().all(elided_copy) { continue; }
         let k = edits.partition_point(|e| e.gap < mb.start);
-        let n = edits[k..].partition_point(|e| e.gap < mb.end);
-        cands.push((ec.forward[target as usize], k as u32, n as u32, mb.id));
+        let count = edits[k..].partition_point(|e| e.gap < mb.end);
+        if count == 0 {
+            direct[mb.id as usize] = target;
+        } else {
+            cands.push((target, k as u32, count as u32, mb.id));
+        }
+    }
+    resolve_jump_chains(direct, &mut ec.forward);
+    for cand in &mut cands {
+        cand.0 = ec.forward[cand.0 as usize];
     }
     if cands.len() < 2 {
         return;
@@ -1076,6 +1206,7 @@ fn emit_body(
     forward: &[u32],
     label_off: &mut [u32],
     live: &mut Vec<usize>,
+    flags_after: &[bool],
 ) -> R<()> {
     em.prologue();
     let edits = &ra.edits;
@@ -1084,11 +1215,13 @@ fn emit_body(
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let mut ek = edits.partition_point(|e| e.gap < mb.start);
+        em.cold = mb.cold;
+        let (last, body) = lc.insts[mb.start as usize..mb.end as usize].split_last().unwrap();
+        let bare_exit = matches!(last, MInst::Trap { .. } | MInst::Ret { .. })
+            && edits.get(ek).is_none_or(|e| e.gap >= mb.end) && body.iter().all(elided_copy);
         // A block that only traps: one per function. Later ones are the
         // first one, when nothing falls through to them.
-        if mb.end - mb.start == 1
-            && matches!(lc.insts[mb.start as usize], MInst::Trap { code, .. } if code < forge_ir::TRAP_BRK_IMM)
-            && !(ek < edits.len() && edits[ek].gap <= mb.start)
+        if bare_exit && matches!(last, MInst::Trap { code, .. } if *code < forge_ir::TRAP_BRK_IMM)
         {
             if em.trap_at == NONE {
                 em.trap_at = em.code.len() as u32;
@@ -1101,9 +1234,7 @@ fn emit_body(
         // A block that only returns, when nothing falls through to it, is
         // the epilogue emitted before: branches to it go there, instead
         // of to a jump to it (or to another copy of a short epilogue).
-        if mb.end - mb.start == 1
-            && matches!(lc.insts[mb.start as usize], MInst::Ret { .. })
-            && !(ek < edits.len() && edits[ek].gap <= mb.start)
+        if bare_exit && matches!(last, MInst::Ret { .. })
             && em.epilogue_at != NONE
             && em.no_fallthrough()
         {
@@ -1121,27 +1252,15 @@ fn emit_body(
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
             }
-            if ek < edits.len() && edits[ek].gap == i {
-                // Whether instruction `i` or a later one reads the flags
-                // before any changes them (a zero may then not be an `xor`).
-                em.gap_flags_live = lc.insts[i as usize..mb.end as usize]
-                    .iter()
-                    .find(|m| m.reads_flags() || !m.keeps_flags())
-                    .is_some_and(|m| m.reads_flags());
-            }
+            let mi = lc.insts[i as usize];
+            let flags_live = flags_after[i as usize];
+            em.gap_flags_live = mi.reads_flags() || (flags_live && mi.keeps_flags());
             while ek < edits.len() && edits[ek].gap == i {
                 let e = edits[ek];
                 em.emit_edit(e.from, e.to, e.class)?;
                 ek += 1;
             }
             em.gap_flags_live = true;
-            let mi = lc.insts[i as usize];
-            // Flags are live after `i` if a later instruction of the block
-            // reads them before any other one changes them.
-            let flags_live = lc.insts[i as usize + 1..mb.end as usize]
-                .iter()
-                .find(|m| m.reads_flags() || !m.keeps_flags())
-                .is_some_and(|m| m.reads_flags());
             if matches!(mi, MInst::Avx2Binary { .. } | MInst::Avx2Mem { .. } | MInst::Avx2Mask { .. }) {
                 // An edit can spill or move either half. At a block boundary
                 // another predecessor can also supply different upper bits.
@@ -1242,21 +1361,29 @@ impl Emitter<'_> {
         enc::rr(self.code, pfx, sz == Sz::Q, opc as u32, reg, rm, byte);
     }
     fn grp1_ri(&mut self, n: u8, sz: Sz, rm: u8, imm: i32) {
+        let short = sz != Sz::B && (-128..=127).contains(&imm);
+        if rm == hw(RAX) && !short {
+            self.accumulator_opcode(sz, n << 3 | 4);
+        } else {
+            let opcode = if short { 0x83 } else if sz == Sz::B { 0x80 } else { 0x81 };
+            enc::rr(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opcode, n, rm, if sz == Sz::B { 2 } else { 0 });
+        }
+        self.sized_imm(if short { Sz::B } else { sz }, imm);
+    }
+    /// AL/AX/EAX/RAX immediate forms omit the ModRM byte.
+    fn accumulator_opcode(&mut self, sz: Sz, byte_opcode: u8) {
         match sz {
-            Sz::B => {
-                enc::rr(self.code, 0, false, 0x80, n, rm, 2);
-                enc::imm8(self.code, imm);
-            }
-            _ => {
-                let pfx = if sz == Sz::W { 0x66 } else { 0 };
-                if (-128..=127).contains(&imm) {
-                    enc::rr(self.code, pfx, sz == Sz::Q, 0x83, n, rm, 0);
-                    enc::imm8(self.code, imm);
-                } else {
-                    enc::rr(self.code, pfx, sz == Sz::Q, 0x81, n, rm, 0);
-                    if sz == Sz::W { enc::imm16(self.code, imm) } else { enc::imm32(self.code, imm) }
-                }
-            }
+            Sz::W => self.b(0x66),
+            Sz::Q => self.b(0x48),
+            _ => {}
+        }
+        self.b(byte_opcode + u8::from(sz != Sz::B));
+    }
+    fn sized_imm(&mut self, sz: Sz, imm: i32) {
+        match sz {
+            Sz::B => enc::imm8(self.code, imm),
+            Sz::W => enc::imm16(self.code, imm),
+            Sz::L | Sz::Q => enc::imm32(self.code, imm),
         }
     }
     /// `op r, [m]` of the classic ALU group.
@@ -1943,7 +2070,7 @@ impl Emitter<'_> {
                 } else if d == m {
                     if op.commutes() {
                         self.alu_rr(op, sz, d, n);
-                    } else if !flags {
+                    } else if op == AluOp::Sub && !flags {
                         // rd = rn - rd
                         enc::rr(self.code, 0, sz == Sz::Q, 0xF7, 3, d, 0);
                         self.alu_rr(AluOp::Add, sz, d, n);
@@ -1952,7 +2079,7 @@ impl Emitter<'_> {
                         self.alu_rr(op, sz, R11H, m);
                         self.mov_rr(Sz::Q, d, R11H);
                     }
-                } else if op == AluOp::Add && !flags {
+                } else if op == AluOp::Add && !flags && !flags_live {
                     self.lea(sz, d, Mem { base: n, index: m, shift: 0, disp: 0 });
                 } else {
                     self.mov_rr(sz, d, n);
@@ -1963,7 +2090,7 @@ impl Emitter<'_> {
                 let (d, n) = (h(rd), h(rn));
                 if op == AluOp::Imul {
                     self.imul_rri(sz, d, n, imm);
-                } else if d != n && op == AluOp::Add && !flags {
+                } else if d != n && op == AluOp::Add && !flags && !flags_live {
                     self.lea(sz, d, Mem::base(n, imm));
                 } else {
                     if d != n {
@@ -2022,22 +2149,21 @@ impl Emitter<'_> {
                 }
             }
             MInst::Test { sz, rn, rm } => self.test_rr(sz, h(rn), h(rm)),
+            MInst::BtImm { rn, bit } => {
+                debug_assert!(bit < 64);
+                enc::rr(self.code, 0, bit >= 32, 0x0fba, 4, h(rn), 0);
+                self.b(bit);
+            }
             MInst::TestImm { sz, rn, imm } => {
                 let r = h(rn);
-                match sz {
-                    Sz::B => {
-                        enc::rr(self.code, 0, false, 0xF6, 0, r, 2);
-                        enc::imm8(self.code, imm);
-                    }
-                    Sz::W => {
-                        enc::rr(self.code, 0x66, false, 0xF7, 0, r, 0);
-                        enc::imm16(self.code, imm);
-                    }
-                    _ => {
-                        enc::rr(self.code, 0, sz == Sz::Q, 0xF7, 0, r, 0);
-                        enc::imm32(self.code, imm);
-                    }
+                if r == hw(RAX) {
+                    self.accumulator_opcode(sz, 0xa8);
+                } else {
+                    let byte = sz == Sz::B;
+                    enc::rr(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q,
+                        if byte { 0xf6 } else { 0xf7 }, 0, r, if byte { 2 } else { 0 });
                 }
+                self.sized_imm(sz, imm);
             }
             MInst::Un { op, sz, rd, rn } => {
                 self.two_addr(sz, h(rd), h(rn), false, |me, d| match op {
@@ -2051,10 +2177,23 @@ impl Emitter<'_> {
                 // (`two_addr` goes through r11 when rd is rcx.)
                 self.two_addr(sz, d, h(rn), d == 1, |me, d| me.shift_cl(op, sz, d));
             }
+            MInst::DoubleShift { left, sz, rd, rn, rm, amt } => {
+                let d = h(rd);
+                let opcode = if left { 0x0fa4 } else { 0x0fac } + u32::from(amt.is_none());
+                let conflict = d == h(rm) || (amt.is_none() && d == hw(RCX));
+                self.two_addr(sz, d, h(rn), conflict, |me, dest| {
+                    enc::rr(me.code, 0, sz == Sz::Q, opcode, h(rm), dest, 0);
+                    if let Some(count) = amt { me.b(count); }
+                });
+            }
             MInst::ShiftImm { op, sz, rd, rn, amt } => {
                 let (d, n) = (h(rd), h(rn));
                 if op == ShOp::Shl && d != n && (1..=3).contains(&amt) && matches!(sz, Sz::L | Sz::Q) {
-                    enc::rm_index_only(self.code, sz == Sz::Q, 0x8D, d, n, amt, 0);
+                    if amt == 1 {
+                        self.lea(sz, d, Mem { base: n, index: n, shift: 0, disp: 0 });
+                    } else {
+                        enc::rm_index_only(self.code, sz == Sz::Q, 0x8D, d, n, amt, 0);
+                    }
                 } else {
                     self.two_addr(sz, d, n, false, |me, d| me.shift_imm(op, sz, d, amt));
                 }
@@ -2533,7 +2672,10 @@ impl Emitter<'_> {
             MInst::Ret { .. } => {
                 // One copy of a long epilogue: the returns after the first
                 // jump to it.
-                if self.epilogue_at != NONE && self.epilogue_len >= SHARED_EPILOGUE_MIN {
+                // A cold return can pay a taken branch as soon as even a
+                // rel32 jump is no longer than the complete restore and RET.
+                let min = if self.cold { 5 } else { SHARED_EPILOGUE_MIN };
+                if self.epilogue_at != NONE && self.epilogue_len >= min {
                     self.jmp_to(NONE, self.epilogue_at, self.epilogue_at, NONE, false);
                 } else {
                     let start = self.pos();
@@ -2697,12 +2839,11 @@ impl Emitter<'_> {
         }
     }
     fn shift_imm(&mut self, op: ShOp, sz: Sz, d: u8, amt: u8) {
-        match sz {
-            Sz::B => enc::rr(self.code, 0, false, 0xC0, op as u8, d, 2),
-            Sz::W => enc::rr(self.code, 0x66, false, 0xC1, op as u8, d, 0),
-            _ => enc::rr(self.code, 0, sz == Sz::Q, 0xC1, op as u8, d, 0),
+        let opcode = if amt == 1 { 0xd0 } else { 0xc0 } + u32::from(sz != Sz::B);
+        enc::rr(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, opcode, op as u8, d, if sz == Sz::B { 2 } else { 0 });
+        if amt != 1 {
+            self.b(amt);
         }
-        self.b(amt);
     }
     fn cvtsi2f(&mut self, isz: Sz, fsz: FSz, d: u8, n: u8) {
         enc::rr(self.code, if fsz == FSz::S { 0xF3 } else { 0xF2 }, isz == Sz::Q, 0x0F2A, d, n, 0);
@@ -2922,8 +3063,124 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         trap_at: NONE,
         epilogue_at: NONE,
         epilogue_len: 0,
+        cold: false,
         dead_end: NONE,
     };
     em.emit_inst(mi, 0, &[0, 1, 2, 3], &[], flags_live)?;
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::MBlock;
+    use forge_codegen::VReg;
+
+    fn optimize(insts: &[MInst], edge_uses: &[VReg]) -> Vec<MInst> {
+        let mut lc = LowerCtx::default();
+        lc.insts.extend_from_slice(insts);
+        lc.vreg_class.resize(4, RegClass::Int);
+        lc.args_pool.extend_from_slice(edge_uses);
+        lc.call_infos.push(CallInfo::default());
+        lc.mblocks.push(MBlock { end: insts.len() as u32, ..MBlock::default() });
+        machine_dce(&mut lc, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
+        lc.insts
+    }
+
+    #[test]
+    fn redirect_across_independent_instructions_but_preserve_live_registers() {
+        let tmp = Reg::vreg(VReg(0));
+        let load = |rd| MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Base { base: rr(RDI), disp: 0 } };
+        let store = |rs| MInst::Store { op: StoreOp::Q64, rs, mem: AMode::Base { base: rr(RSI), disp: 8 } };
+        let copy = MInst::Mov { rd: rr(RAX), rm: tmp };
+        let gap = store(rr(RDX));
+        for n in 0..=3 {
+            let mut code = vec![load(tmp)];
+            code.extend(std::iter::repeat_n(gap, n));
+            code.push(copy);
+            let mut want = code[..code.len() - 1].to_vec();
+            want[0] = load(rr(RAX));
+            assert_eq!(optimize(&code, &[]), want);
+            assert_eq!(optimize(&code, &[VReg(0)]), code);
+        }
+        for barrier in [store(rr(RAX)), store(tmp), MInst::MovImm { rd: rr(RAX), sz: Sz::Q, value: 4 },
+            MInst::CallInd { rn: rr(RCX), info: 0 }] {
+            let code = [load(tmp), barrier, copy];
+            assert_eq!(optimize(&code, &[]), code);
+        }
+    }
+
+    #[test]
+    fn extensions_require_a_full_register_proof() {
+        let tmp = Reg::vreg(VReg(0));
+        let ext = |signed, from, rn| MInst::Ext { signed, from, to: Sz::Q, rd: rr(RAX), rn };
+        let mul = |rd, sz| MInst::Alu { op: AluOp::Imul, sz, flags: false, rd, rn: rr(RDI), rm: rr(RSI) };
+        assert_eq!(optimize(&[mul(tmp, Sz::L), ext(false, Sz::L, tmp)], &[]), [mul(rr(RAX), Sz::L)]);
+        for (sz, signed, from) in [(Sz::Q, false, Sz::L), (Sz::L, true, Sz::L), (Sz::L, false, Sz::W)] {
+            let code = [mul(tmp, sz), ext(signed, from, tmp)];
+            assert_eq!(optimize(&code, &[]), code);
+        }
+        let abi_input = ext(false, Sz::L, rr(RDI));
+        assert_eq!(optimize(&[abi_input], &[]), [abi_input]);
+    }
+
+    #[test]
+    fn allocated_copies_observe_register_writes_calls_and_gap_edits() {
+        let copy = MInst::Mov { rd: rr(RCX), rm: rr(RDX) };
+        let shift = MInst::Shift { op: ShOp::Shr, sz: Sz::Q, rd: rr(RAX), rn: rr(RAX) };
+        for (middle, gap, elided) in [
+            (shift, false, true), (shift, true, false),
+            (MInst::MovImm { rd: rr(RDX), sz: Sz::Q, value: 0 }, false, false),
+            (MInst::CallInd { rn: rr(RDI), info: 0 }, false, false),
+        ] {
+            let mut lc = LowerCtx::default();
+            lc.insts = vec![copy, middle, copy];
+            lc.mblocks.push(MBlock { end: 3, ..MBlock::default() });
+            lc.call_infos.push(CallInfo::default());
+            let mut ra = RaOutput::default();
+            for mi in &mut lc.insts {
+                mi.visit_operands(&lc.call_infos, &mut |r, _| ra.allocs.push(r.to_preg()));
+            }
+            if gap {
+                ra.edits.push(forge_codegen::regalloc::Edit { gap: 2, from: Loc::Stack(0), to: Loc::Reg(RCX), class: RegClass::Int });
+            }
+            apply_allocations(&mut lc, &ra);
+            assert_eq!(elided_copy(&lc.insts[2]), elided);
+        }
+    }
+
+    #[test]
+    fn result_flag_reuse_respects_width_carry_and_every_reader() {
+        let tmp = Reg::vreg(VReg(0));
+        let test = MInst::Test { sz: Sz::Q, rn: tmp, rm: tmp };
+        let set = |cc| MInst::Setcc { cc, rd: rr(RAX) };
+        for op in [AluOp::Add, AluOp::Sub, AluOp::And, AluOp::Or, AluOp::Xor] {
+            let alu = MInst::Alu { op, sz: Sz::Q, flags: false, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
+            let cmp = MInst::CmpImm { sz: Sz::Q, rn: tmp, imm: 0 };
+            assert_eq!(optimize(&[alu, cmp, set(Cc::Ns)], &[]), [alu, set(Cc::Ns)]);
+            let narrow = MInst::Test { sz: Sz::L, rn: tmp, rm: tmp };
+            assert_eq!(optimize(&[alu, narrow, set(Cc::Ne)], &[]), [alu, narrow, set(Cc::Ne)]);
+            let both = [alu, test, set(Cc::E), set(Cc::B)];
+            if matches!(op, AluOp::Add | AluOp::Sub) {
+                assert_eq!(optimize(&both, &[]), both);
+            } else {
+                assert_eq!(optimize(&both, &[]), [alu, set(Cc::E), set(Cc::B)]);
+            }
+            let clobbered = [alu, set(Cc::FEq), test, set(Cc::E)];
+            assert_eq!(optimize(&clobbered, &[]), clobbered);
+        }
+    }
+
+    #[test]
+    fn threading_resolves_long_chains_and_keeps_a_loop_target() {
+        let mut jumps: Vec<_> = (1..=200).collect();
+        jumps[199] = NONE;
+        let mut targets = vec![NONE; jumps.len()];
+        resolve_jump_chains(&jumps, &mut targets);
+        assert!(targets.iter().all(|&t| t == 199));
+        jumps[199] = 175;
+        resolve_jump_chains(&jumps, &mut targets);
+        let loop_head = targets[0];
+        assert!(loop_head >= 175 && targets.iter().all(|&t| t == loop_head));
+    }
 }
