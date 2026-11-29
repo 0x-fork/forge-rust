@@ -104,7 +104,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
     let ana = crate::util::analyses_rpo(f);
     let order = ana.rpo();
-    let mut changed = remainder_zero_tests(f);
+    let mut changed = simplify_remainder_tests(f);
     if order.len() != f.layout.len() {
         // Unreachable blocks are dropped so every remaining use is visited
         // after its definition (RPO) and gets resolved below.
@@ -179,27 +179,45 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
     changed
 }
 
-/// Recognize divisibility before the forward walk expands signed remainder
-/// into division and subtraction. A power-of-two divisor divides both signs
-/// exactly when the low bits are zero. Other uses keep the original remainder.
+/// Fold tests that depend on the remainder before strength reduction
+/// expands it into a quotient, multiply and subtract.
 /// Leave direct truth tests alone: folding them before if-conversion changed
 /// loop schedules and regressed cycles despite reducing instruction counts.
-fn remainder_zero_tests(f: &mut Function) -> bool {
+fn simplify_remainder_tests(f: &mut Function) -> bool {
     let mut changed = false;
     for b in f.layout.clone() {
         let old = std::mem::take(&mut f.blocks[b.index()].insts);
         let mut out = Vec::with_capacity(old.len());
         for i in old {
-            let tested = match *f.inst(i) {
-                InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [a, z] } => {
-                    if iconst_of(f, z).is_some_and(|(_, k)| k == 0) { Some(a) }
-                    else if iconst_of(f, a).is_some_and(|(_, k)| k == 0) { Some(z) }
-                    else { None }
-                }
-                _ => None,
+            let InstData::Icmp { cc, args: [a, b] } = *f.inst(i) else {
+                out.push(i);
+                continue;
             };
-            if let Some(a) = tested
-                && let Some(&InstData::Binary { op: op @ (BinaryOp::Srem | BinaryOp::Urem), args: [x, d] }) = f.value_inst_data(f.resolve(a))
+            if cc.is_signed() {
+                out.push(i);
+                continue;
+            }
+            let (cc, tested, bound) = if let Some((_, k)) = iconst_of(f, b) {
+                (cc, a, k)
+            } else if let Some((_, k)) = iconst_of(f, a) {
+                (cc.swap(), b, k)
+            } else {
+                out.push(i);
+                continue;
+            };
+            if bound != 0
+                && let Some(t) = remainder_bound_test(f, cc, tested, bound)
+            {
+                f.insts[i.index()] = InstData::Iconst { ty: Type::I8, imm: i64::from(t) };
+                out.push(i);
+                changed = true;
+                continue;
+            }
+            // Signed and unsigned power-of-two divisors divide the input
+            // exactly when its low bits are zero.
+            if bound == 0
+                && matches!(cc, IntCC::Eq | IntCC::Ne)
+                && let Some(&InstData::Binary { op: op @ (BinaryOp::Srem | BinaryOp::Urem), args: [x, d] }) = f.value_inst_data(tested)
                 && let Some((ty, k)) = iconst_of(f, d)
                 && ty.bits() <= 64
             {
@@ -211,7 +229,7 @@ fn remainder_zero_tests(f: &mut Function) -> bool {
                     out.extend([ki, mi]);
                     match &mut f.insts[i.index()] {
                         InstData::Icmp { args, .. } => {
-                            for v in args { if *v == a { *v = mv; } }
+                            for v in args { if *v == tested { *v = mv; } }
                         }
                         _ => unreachable!(),
                     }
@@ -223,6 +241,28 @@ fn remainder_zero_tests(f: &mut Function) -> bool {
         f.blocks[b.index()].insts = out;
     }
     changed
+}
+
+/// An unsigned remainder by a nonzero constant is below the divisor.
+/// This range survives zero extension (common for narrow Rust indices).
+fn remainder_bound_test(f: &Function, cc: IntCC, mut rem: Value, k: u128) -> Option<bool> {
+    for _ in 0..4 {
+        let Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) = f.value_inst_data(rem) else { break };
+        rem = arg;
+    }
+    let &InstData::Binary { op: BinaryOp::Urem, args: [_, d] } = f.value_inst_data(rem)? else { return None };
+    let max = iconst_of(f, d)?.1.checked_sub(1)?;
+    icmp_unsigned_limit(cc, max, k)
+}
+
+fn icmp_unsigned_limit(cc: IntCC, max: u128, k: u128) -> Option<bool> {
+    match cc {
+        IntCC::Ult | IntCC::Ne if max < k => Some(true),
+        IntCC::Uge | IntCC::Eq if max < k => Some(false),
+        IntCC::Ule if max <= k => Some(true),
+        IntCC::Ugt if max <= k => Some(false),
+        _ => None,
+    }
 }
 
 fn is_bool(f: &Function, v: Value) -> bool {
@@ -2076,14 +2116,8 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     }
     // Range facts.
     let um = umax_of(c.f, a, 0);
-    match cc {
-        IntCC::Ult if um < k => return res(c, true),
-        IntCC::Ule if um <= k => return res(c, true),
-        IntCC::Uge if um < k => return res(c, false),
-        IntCC::Ugt if um <= k => return res(c, false),
-        IntCC::Eq if um < k => return res(c, false),
-        IntCC::Ne if um < k => return res(c, true),
-        _ => {}
+    if let Some(t) = icmp_unsigned_limit(cc, um, k) {
+        return res(c, t);
     }
     if cc.is_signed() && um <= smax {
         let lo = fold::icmp(cc, ty, 0, k);
@@ -2785,6 +2819,52 @@ mod tests {
             assert_eq!(original, optimized, "{args:?}\n{src}\n{ir}");
         }
         ir
+    }
+
+    #[test]
+    fn unsigned_remainder_bound_survives_strength_reduction() {
+        for (op, divisor, predicate, expected) in [
+            ("urem", 123, "ult wide, k", Some(1)),
+            ("urem", 123, "ule k, wide", Some(0)),
+            ("urem", 251, "ult wide, k", None),
+            ("srem", 123, "ult wide, k", None),
+        ] {
+            let src = format!(r#"
+func @f(i8) -> i8 export {{
+block0(x: i8):
+  d = iconst.i8 {divisor}
+  r = {op} x, d
+  wide = uext.i16 r
+  k = iconst.i16 123
+  in_range = icmp {predicate}
+  return in_range
+}}
+"#);
+            let ir = check(&src, (0..=255).map(|x| [Val::new(Type::I8, x)]));
+            if let Some(truth) = expected {
+                assert!(!ir.contains("icmp"), "{ir}");
+                assert!(ir.contains(&format!("iconst.i8 {truth}")), "{ir}");
+            } else {
+                assert!(ir.contains("icmp"), "{ir}");
+            }
+        }
+    }
+
+    #[test]
+    fn remainder_bound_requires_a_nonzero_divisor() {
+        let mut m = parse_module(r#"
+func @f(i8) -> i8 export {
+block0(x: i8):
+  d = iconst.i8 0
+  r = urem x, d
+  k = iconst.i8 123
+  in_range = icmp ult r, k
+  return in_range
+}
+"#).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert!(!simplify_remainder_tests(f));
+        assert!(f.to_string().contains("icmp ult"));
     }
 
     #[test]
