@@ -37,6 +37,26 @@ pub fn sequentialize<T: Copy + std::fmt::Debug>(
     work: &mut Vec<(Loc, Loc, T)>,
     out: &mut Vec<(Loc, Loc, T)>,
 ) {
+    sequence(moves, work, out, |_, _| false);
+}
+
+/// As in [`sequentialize`], with permission to reuse a completed register
+/// copy when its tag describes the same value width as the pending read.
+pub(crate) fn sequentialize_with_fanout<T: Copy + std::fmt::Debug + Eq>(
+    moves: &[(Loc, Loc, T)],
+    work: &mut Vec<(Loc, Loc, T)>,
+    out: &mut Vec<(Loc, Loc, T)>,
+) {
+    sequence(moves, work, out, |a, b| a == b);
+}
+
+fn sequence<T: Copy + std::fmt::Debug>(
+    moves: &[(Loc, Loc, T)],
+    work: &mut Vec<(Loc, Loc, T)>,
+    out: &mut Vec<(Loc, Loc, T)>,
+    can_reuse: impl Fn(T, T) -> bool,
+) {
+    let start = out.len();
     work.clear();
     work.extend(moves.iter().copied().filter(|(s, d, _)| s != d));
     debug_assert!(
@@ -65,6 +85,22 @@ pub fn sequentialize<T: Copy + std::fmt::Debug>(
         if progressed {
             continue;
         }
+        // The remaining moves are cycles with one reader of each
+        // destination. A completed fanout still holds the initial value
+        // of that source, and its destination will not be written again.
+        // Only search small bundles to bound the extra work.
+        if moves.len() <= 32
+            && let Some((reader, backup)) = out[start..].iter().find_map(|&(src, dst, tag)| {
+                if !matches!(dst, Loc::Reg(_)) {
+                    return None;
+                }
+                let reader = work.iter().position(|m| m.0 == src && can_reuse(tag, m.2))?;
+                Some((reader, dst))
+            })
+        {
+            work[reader].0 = backup;
+            continue;
+        }
         // Only cycles remain: save one destination in the scratch location
         // (with the tag of the value it holds, i.e. of a move reading it)
         // and redirect its readers.
@@ -83,11 +119,11 @@ pub fn sequentialize<T: Copy + std::fmt::Debug>(
 mod tests {
     use super::*;
 
-    fn run(moves: &[(Loc, Loc)]) {
+    fn run(moves: &[(Loc, Loc)]) -> Vec<(Loc, Loc, ())> {
         let mut out = Vec::new();
         let mut work = Vec::new();
         let tagged: Vec<(Loc, Loc, ())> = moves.iter().map(|&(s, d)| (s, d, ())).collect();
-        sequentialize(&tagged, &mut work, &mut out);
+        sequentialize_with_fanout(&tagged, &mut work, &mut out);
         // Simulate.
         let key = |l: Loc| match l {
             Loc::Reg(p) => p.0 as usize,
@@ -103,6 +139,7 @@ mod tests {
         for (s, d) in moves {
             assert_eq!(st[key(*d)], init[key(*s)], "{moves:?} -> {out:?}");
         }
+        out
     }
 
     #[test]
@@ -131,5 +168,30 @@ mod tests {
                 assert_eq!(t, moves.iter().find(|m| m.1 == d).unwrap().2, "{out:?}");
             }
         }
+    }
+
+    #[test]
+    fn cycle_reuses_fanout_destination() {
+        let r = |n| Loc::Reg(PReg(n));
+        assert_eq!(
+            run(&[(r(0), r(1)), (r(1), r(0)), (r(0), r(2))]),
+            [(r(0), r(2), ()), (r(1), r(0), ()), (r(2), r(1), ())]
+        );
+        let moves = [(r(0), r(1)), (r(1), r(2)), (r(2), r(0)), (r(1), r(3))];
+        assert_eq!(run(&moves).len(), moves.len());
+    }
+
+    #[test]
+    fn cycle_does_not_reuse_narrower_fanout_or_previous_bundle() {
+        let r = |n| Loc::Reg(PReg(n));
+        let cycle = [(r(0), r(1), true), (r(1), r(0), true)];
+        let mut work = Vec::new();
+        let prior = (r(0), r(3), true);
+        let mut out = vec![prior];
+        sequentialize_with_fanout(&[cycle[0], cycle[1], (r(0), r(2), false)], &mut work, &mut out);
+        assert_eq!(out[0], prior);
+        assert_eq!(out[1], (r(0), r(2), false));
+        assert_eq!(out.len(), 5);
+        assert!(out[2..].iter().any(|&(_, d, tag)| d == Loc::Scratch && tag));
     }
 }

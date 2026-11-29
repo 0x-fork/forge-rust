@@ -63,7 +63,7 @@ use std::collections::BinaryHeap;
 use smallvec::SmallVec;
 
 pub use crate::moves::Loc;
-use crate::moves::sequentialize;
+use crate::moves::sequentialize_with_fanout;
 use crate::reg::*;
 
 /// The register file description the allocator works with.
@@ -3579,7 +3579,7 @@ impl RegAllocator {
                 e += 1;
             }
             self.pm_out.clear();
-            sequentialize(&self.pm_in, &mut self.pm_work, &mut self.pm_out);
+            sequentialize_with_fanout(&self.pm_in, &mut self.pm_work, &mut self.pm_out);
             order_spill_moves(&mut self.pm_out);
             for &(from, to, class) in &self.pm_out {
                 wide_scratch += (class == RegClass::Vector && (from == Loc::Scratch || to == Loc::Scratch)) as usize;
