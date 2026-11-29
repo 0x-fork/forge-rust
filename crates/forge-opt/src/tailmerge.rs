@@ -356,13 +356,13 @@ fn call_before_invoke(f: &Function, b: Block) -> bool {
 /// same way can share their own tails in the next round.
 const ROUNDS: usize = 3;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.layout.len() < 3 {
         return false;
     }
     let mut changed = false;
     for _ in 0..ROUNDS {
-        if !round(f) {
+        if !round(f, cx.decls) {
             break;
         }
         changed = true;
@@ -373,21 +373,38 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     changed
 }
 
-/// Branches to a block that has no parameters and holds only a jump go to
-/// that jump's target directly. (A value the block passes on comes from a
-/// block that dominates it, so it dominates each predecessor too.)
+/// Bypass blocks left with a single jump. A parameterless block's
+/// operands dominate its predecessors. A block that just passes through
+/// its own parameters reuses each predecessor's argument list unchanged.
 fn forward(f: &mut Function) -> bool {
     let Some(entry) = f.entry_block() else { return false };
-    let mut fwd: FxHashMap<Block, BlockCall> = FxHashMap::default();
+    let mut fwd: FxHashMap<Block, (BlockCall, bool)> = FxHashMap::default();
+    let mut has_params = false;
     for &b in &f.layout {
-        if b == entry || !f.block_params(b).is_empty() || f.block_insts(b).len() != 1 {
+        if b == entry || f.block_insts(b).len() != 1 {
             continue;
         }
         let t = f.block_insts(b)[0];
         if let InstData::Jump { dest } = *f.inst(t)
             && dest.block != b
         {
-            fwd.insert(b, dest);
+            let params = f.block_params(b);
+            let pass_through = !params.is_empty() && f.list(dest.args).iter().map(|&v| f.resolve(v)).eq(params.iter().copied());
+            if params.is_empty() || pass_through {
+                fwd.insert(b, (dest, pass_through));
+                has_params |= pass_through;
+            }
+        }
+    }
+    if has_params {
+        for (b, i) in f.layout_insts() {
+            f.for_each_arg(i, |v| {
+                if let ValueDef::Param(p, _) = f.value_def(f.resolve(v))
+                    && p != b && fwd.get(&p).is_some_and(|&(_, pass)| pass)
+                {
+                    fwd.remove(&p);
+                }
+            });
         }
     }
     if fwd.is_empty() {
@@ -399,13 +416,20 @@ fn forward(f: &mut Function) -> bool {
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let Some(t) = f.terminator(b) else { continue };
-        let simple = matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. }) && !fwd.contains_key(&b);
+        let switch = matches!(f.inst(t), InstData::Switch { .. });
+        let simple = (switch || matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. })) && !fwd.contains_key(&b);
         let mut dests: SmallVec<[BlockCall; 2]> = SmallVec::new();
         f.for_each_dest(t, |bc| dests.push(*bc));
         let mut new: SmallVec<[BlockCall; 2]> = SmallVec::new();
         for bc in &dests {
             match fwd.get(&bc.block) {
-                Some(&to) if simple && bc.args.is_empty() => {
+                Some(&(to, true)) if simple => {
+                    new.push(BlockCall { block: to.block, args: bc.args });
+                    any = true;
+                }
+                // A switch can have many edges to the same forwarding
+                // block. Keep any shared edge copies in that block.
+                Some(&(to, false)) if simple && bc.args.is_empty() && (!switch || to.args.is_empty()) => {
                     let args: SmallVec<[Value; 8]> = f.list(to.args).iter().copied().collect();
                     new.push(f.block_call(to.block, &args));
                     any = true;
@@ -431,7 +455,7 @@ fn forward(f: &mut Function) -> bool {
 }
 
 /// One round of merges.
-fn round(f: &mut Function) -> bool {
+fn round(f: &mut Function, decls: &ModuleDecls) -> bool {
     // A tail includes at least one non-constant instruction before its
     // terminator. Use both shapes to keep unrelated arms from filling the
     // comparison window in large groups with the same exit.
@@ -479,13 +503,38 @@ fn round(f: &mut Function) -> bool {
             inst_block[i.index()] = b.0;
         }
     }
+    // Treat the arguments passed by an invoke's private landing pad like
+    // the invoke's own arguments. apply() remaps the pad's jump as part of
+    // the tail, so it can use results computed before the moved call.
+    let mut pad_sources = FxHashMap::default();
+    if keys.iter().any(|key| matches!(key.0, End::Invoke(e) if matches!(e.unwind, Dest::Pad { .. }))) {
+        let ana = crate::util::analyses(f);
+        for &b in &f.layout {
+            let Some(t) = f.terminator(b) else { continue };
+            let cold = f.blocks[b.index()].cold || f.invoking_call(b).is_some_and(|i| {
+                matches!(*f.inst(i), InstData::Call { callee, .. } if {
+                    let d = decls.func(callee);
+                    d.cold || d.noreturn
+                })
+            });
+            if let InstData::Invoke { normal, unwind, .. } = *f.inst(t)
+                && cold && normal.block != unwind.block
+                && unwind.args.is_empty()
+                && ana.cfg.preds(unwind.block) == [b]
+                && pad_jump(f, unwind.block).is_some()
+            {
+                pad_sources.insert(unwind.block, b.0);
+            }
+        }
+    }
     let mut ext = vec![false; f.values.len()];
     for &b in &f.layout {
+        let pad_source = pad_sources.get(&b).copied();
         for &i in f.block_insts(b) {
             f.for_each_arg(i, |v| {
                 let v = f.resolve(v);
                 if let ValueDef::Result(d, _) = f.value_def(v)
-                    && inst_block[d.index()] != b.0
+                    && inst_block[d.index()] != b.0 && Some(inst_block[d.index()]) != pad_source
                 {
                     ext[v.index()] = true;
                 }
@@ -844,6 +893,111 @@ block5(a5: i64, z5: i64):
             assert!(!changed, "{opt}");
             for mode in [0, 5, 6] {
                 check_run(&orig, &opt, id, &[0, mode, 11]);
+            }
+        }
+    }
+
+    #[test]
+    fn switch_arms_forward_their_parameters_directly_to_the_shared_tail() {
+        let src = r#"
+decl @sink(i64) import nounwind
+func @f(i64, i64, i64) -> i64 export {
+block0(tag: i64, x: i64, y: i64):
+  switch tag, block1(x) [0: block2(y), 5: block2(x)]
+block1(a: i64):
+  p = imul a, a
+  q = isub p, a
+  call @sink(q)
+  return q
+block2(b: i64):
+  r = imul b, b
+  s = isub r, b
+  call @sink(s)
+  return s
+}
+"#;
+        let (orig, opt, id, changed) = merge(src);
+        let f = opt.body(id).unwrap();
+        assert!(changed);
+        assert_eq!(f.layout.len(), 2, "{opt}");
+        assert_eq!(f.block_params(f.layout[1]).len(), 1);
+        for (tag, value) in [(0, 7), (5, 3), (8, 3)] {
+            check_run(&orig, &opt, id, &[tag, 3, 7]);
+            assert_eq!(run_outcome(&opt, id, &[Val::u64(tag), Val::u64(3), Val::u64(7)], 10_000).result,
+                Ok(vec![Val::u64(value * value - value)]));
+        }
+    }
+
+    #[test]
+    fn a_forwarding_parameter_used_in_a_successor_keeps_its_block() {
+        let mut m = parse_module(r#"
+func @f(i64) -> i64 export {
+block0(x: i64):
+  jump block1(x)
+block1(a: i64):
+  jump block2(a)
+block2(b: i64):
+  q = imul a, b
+  return q
+}
+"#).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(!forward(m.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn values_forwarded_by_private_cold_pads_can_move_with_the_invoking_call() {
+        let src = r#"
+unwind
+decl @__forge_test_throw(i64) import
+func @step(i64) local cold {
+block0(x: i64):
+  brif x, block1, block2
+block1:
+  call @__forge_test_throw(x)
+  trap 1
+block2:
+  return
+}
+func @f(i64, i64, i64) -> i64 export {
+block0(tag: i64, x: i64, y: i64):
+  brif tag, block1, block2
+block1: cold
+  k1 = iconst.i64 17
+  a = imul y, k1
+  b = isub a, y
+  call @step(x)
+  invoke block3, catch block4
+block2: cold
+  k2 = iconst.i64 19
+  c = imul y, k2
+  d = isub c, y
+  call @step(x)
+  invoke block3, catch block5
+block3:
+  return y
+block4:
+  e4 = landingpad
+  jump block6(e4, b)
+block5:
+  e5 = landingpad
+  jump block6(e5, d)
+block6(e: i64, n: i64):
+  r = iadd e, n
+  return r
+}
+"#;
+        let (orig, opt, id, changed) = merge(src);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        assert!(!forge_ir::unwind::needs_unwind_split(f), "{opt}");
+        for op in [BinaryOp::Imul, BinaryOp::Isub] {
+            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: d, .. } if *d == op)).count(), 1, "{opt}");
+        }
+        for tag in [0, 1] {
+            for x in [0, 3] {
+                check_run(&orig, &opt, id, &[tag, x, 11]);
             }
         }
     }
