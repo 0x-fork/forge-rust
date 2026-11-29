@@ -550,6 +550,194 @@ fn spilled_param_and_argument_share_a_slot() {
     assert_eq!(slot_to_slot, 0, "{:?}\n{}", o.edits, ra.dump());
 }
 
+fn copy_test_inst(f: &mut RaFunc, ops: &[(Reg, OperandKind)], flags: u8, clobber: u16) {
+    let start = f.operands.len() as u32;
+    f.operands.extend(ops.iter().map(|&(reg, kind)| Operand::new(reg, kind)));
+    f.add_inst(start, flags, clobber);
+}
+
+#[test]
+fn split_value_matches_most_switch_edges() {
+    use OperandKind::{Def, Use};
+    let mut f = RaFunc::default();
+    let value = f.new_vreg(RegClass::Int);
+    let p1 = f.add_clobber_set(PRegSet::EMPTY.with(PReg(1)));
+    let p02 = f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)).with(PReg(2)));
+    let p01 = f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)).with(PReg(1)));
+    let env = RegEnv {
+        allocatable: [vec![PReg(0), PReg(1), PReg(2)], vec![]],
+        callee_saved: PRegSet::EMPTY,
+        partially_saved: PRegSet::EMPTY,
+    };
+
+    // All three arms read the same value after calls. Layout puts the
+    // arm that needs p1 immediately after the switch, but the other two
+    // arms need p2. The first piece can use p2 across the switch.
+    f.begin_block();
+    copy_test_inst(&mut f, &[(value.into(), Def)], 0, NO_CLOBBER);
+    copy_test_inst(&mut f, &[], 0, p1);
+    copy_test_inst(&mut f, &[], 0, NO_CLOBBER);
+    for block in 1..=3 {
+        f.add_succ(block);
+    }
+    for clobber in [p02, p01, p01] {
+        f.begin_block();
+        copy_test_inst(&mut f, &[], 0, clobber);
+        copy_test_inst(&mut f, &[(value.into(), Use)], 0, NO_CLOBBER);
+        copy_test_inst(&mut f, &[], 0, NO_CLOBBER);
+    }
+
+    let mut out = RaOutput::default();
+    RegAllocator::new().run(&f, &env, &mut out).unwrap();
+    assert_eq!(out.allocs, [PReg(2), PReg(1), PReg(2), PReg(2)]);
+    assert_eq!(
+        out.edits,
+        [Edit { gap: f.blocks[1].inst_start, from: Loc::Reg(PReg(2)), to: Loc::Reg(PReg(1)), class: RegClass::Int }],
+    );
+    assert_eq!(out.num_spill_slots, 0);
+}
+
+#[test]
+fn merge_coalesces_three_of_four_predecessors() {
+    use OperandKind::{Def, Use};
+    let mut f = RaFunc::default();
+    let param = f.new_vreg(RegClass::Int);
+    let p0 = f.add_clobber_set(PRegSet::EMPTY.with(PReg(1)));
+    let p1 = f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)));
+    let env = RegEnv {
+        allocatable: [vec![PReg(0), PReg(1)], vec![]],
+        callee_saved: PRegSet::EMPTY,
+        partially_saved: PRegSet::EMPTY,
+    };
+
+    f.begin_block();
+    copy_test_inst(&mut f, &[], 0, NO_CLOBBER);
+    for block in 1..=4 {
+        f.add_succ(block);
+    }
+    // Each argument must survive a call in the only register it preserves.
+    for clobber in [p0, p1, p1, p1] {
+        f.begin_block();
+        let arg = f.new_vreg(RegClass::Int);
+        copy_test_inst(&mut f, &[(arg.into(), Def)], 0, NO_CLOBBER);
+        copy_test_inst(&mut f, &[], 0, clobber);
+        copy_test_inst(&mut f, &[], 0, NO_CLOBBER);
+        f.add_succ(5);
+        f.add_arg(arg);
+    }
+    f.begin_block();
+    f.add_param(param);
+    copy_test_inst(&mut f, &[(param.into(), Use)], 0, NO_CLOBBER);
+
+    let mut out = RaOutput::default();
+    RegAllocator::new().run(&f, &env, &mut out).unwrap();
+    assert_eq!(out.allocs, [PReg(0), PReg(1), PReg(1), PReg(1), PReg(1)]);
+    assert_eq!(
+        out.edits,
+        [Edit { gap: f.blocks[1].inst_end - 1, from: Loc::Reg(PReg(0)), to: Loc::Reg(PReg(1)), class: RegClass::Int }],
+    );
+    assert_eq!(out.num_spill_slots, 0);
+}
+
+#[test]
+fn reuse_hint_cannot_introduce_a_callee_saved_register() {
+    use OperandKind::{Def, Use};
+    let mut f = RaFunc::default();
+    let value = f.new_vreg(RegClass::Int);
+    let env = env(4);
+
+    f.begin_block();
+    copy_test_inst(&mut f, &[(value.into(), Def), (PReg(3).into(), Use)], INST_REUSE_HINT, NO_CLOBBER);
+    copy_test_inst(&mut f, &[(value.into(), Use)], 0, NO_CLOBBER);
+
+    let mut out = RaOutput::default();
+    RegAllocator::new().run(&f, &env, &mut out).unwrap();
+    assert!(out.used.intersect(env.callee_saved).is_empty());
+    assert_eq!(out.allocs, [PReg(0), PReg(3), PReg(0)]);
+}
+
+#[test]
+fn vector_recolor_respects_partial_call_clobbers() {
+    use OperandKind::{Def, Use};
+    let mut f = RaFunc::default();
+    let scalar = f.new_vreg(RegClass::Float);
+    let vector = f.new_vreg(RegClass::Vector);
+    let (caller, partial, full) = (PReg(64), PReg(65), PReg(66));
+    let env = RegEnv {
+        allocatable: [vec![], vec![caller, partial, full]],
+        callee_saved: PRegSet::EMPTY.with(partial).with(full),
+        partially_saved: PRegSet::EMPTY.with(partial),
+    };
+    let call = f.add_clobber_set(PRegSet::EMPTY.with(caller));
+
+    f.begin_block();
+    // Make the partially preserved register available to recoloring
+    // by using it for a scalar.
+    copy_test_inst(&mut f, &[(scalar.into(), Def), (partial.into(), Use)], INST_IS_MOVE, NO_CLOBBER);
+    copy_test_inst(&mut f, &[(scalar.into(), Use)], 0, NO_CLOBBER);
+    copy_test_inst(&mut f, &[], 0, NO_CLOBBER);
+    f.add_succ(1);
+    f.begin_block();
+    copy_test_inst(&mut f, &[(partial.into(), Def)], 0, NO_CLOBBER);
+    copy_test_inst(&mut f, &[(vector.into(), Def), (partial.into(), Use)], INST_REUSE_HINT, NO_CLOBBER);
+    copy_test_inst(&mut f, &[], 0, call);
+    copy_test_inst(&mut f, &[(vector.into(), Use)], 0, NO_CLOBBER);
+
+    let mut out = RaOutput::default();
+    RegAllocator::new().run(&f, &env, &mut out).unwrap();
+    assert_eq!(out.allocs, [partial, partial, partial, partial, full, partial, full]);
+    assert_eq!(out.num_spill_slots, 0);
+}
+
+#[test]
+fn recoloring_does_not_add_vector_cycle_spills() {
+    use OperandKind::{Def, Use};
+    let mut f = RaFunc::default();
+    let [a, b, x, y] = std::array::from_fn(|_| f.new_vreg(RegClass::Vector));
+    let (r0, r1, r2) = (PReg(64), PReg(65), PReg(66));
+    let env = RegEnv {
+        allocatable: [vec![], vec![r0, r1, r2]],
+        callee_saved: PRegSet::EMPTY,
+        partially_saved: PRegSet::EMPTY,
+    };
+    f.begin_block();
+    copy_test_inst(&mut f, &[(a.into(), Def)], 0, NO_CLOBBER);
+    copy_test_inst(&mut f, &[(b.into(), Def)], 0, NO_CLOBBER);
+    copy_test_inst(&mut f, &[], 0, NO_CLOBBER);
+    f.add_succ(1);
+    f.add_arg(a);
+    f.add_arg(b);
+    let jump = f.blocks[0].inst_end - 1;
+    f.begin_block();
+    f.add_param(x);
+    f.add_param(y);
+    copy_test_inst(&mut f, &[(x.into(), Use), (y.into(), Use)], 0, NO_CLOBBER);
+
+    let mut ra = RegAllocator::new();
+    ra.prepare(&f, &env).unwrap();
+    ra.find_loops(&f);
+    ra.build_intervals(&f, &env).unwrap();
+    ra.group_pieces(f.vreg_class.len());
+    // With b in r2 the edge is r0 -> r1, r2 -> r0. A tentative
+    // recolor of b to r1 would turn it into a 128-bit swap.
+    for (it, reg) in ra.intervals.iter_mut().zip([r0, r1, r1, r0]) {
+        it.reg = reg.0;
+    }
+    ra.before_float_recolor.push((b.0, r2.0));
+    ra.collect_transfers(&f);
+    let mut edits = Vec::new();
+    ra.resolve_edits(&f, &mut edits).unwrap();
+    assert_eq!(ra.intervals[b.index()].reg, r2.0);
+    assert_eq!(ra.num_slots, 0);
+    assert_eq!(
+        edits,
+        [
+            Edit { gap: jump, from: Loc::Reg(r0), to: Loc::Reg(r1), class: RegClass::Vector },
+            Edit { gap: jump, from: Loc::Reg(r2), to: Loc::Reg(r0), class: RegClass::Vector },
+        ],
+    );
+}
+
 #[test]
 fn value_that_changes_register_at_a_call_is_put_in_one() {
     // y and z take the two callee-saved registers across the first call.
