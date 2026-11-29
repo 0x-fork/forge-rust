@@ -15,7 +15,9 @@
 //!   with the scratch buffer it writes being a different `noalias` slice),
 //!   or they read an argument's dereferenceable bytes
 //!   ([`Function::deref_args`]: `self.table`'s pointer in a loop over
-//!   `&mut self` that only writes the table's elements).
+//!   `&mut self` that only writes the table's elements);
+//! * one in-bounds scalar load from a private stack slot in the header of
+//!   a call-free loop, when the loop cannot write its bytes.
 
 use forge_ir::analysis::{Cfg, LoopInfo};
 use forge_ir::*;
@@ -148,6 +150,7 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // Memory the loop may write (for hoisting plain loads).
         let mut writes: SmallVec<[crate::alias::Loc; 8]> = SmallVec::new();
         let mut opaque = false;
+        let mut has_call = false;
         // Calls that may write memory: each load is asked about them (a
         // callee cannot reach what only a `noalias` argument it was not
         // handed points to: the `&mut W` behind a `&mut &mut W`).
@@ -160,28 +163,40 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                         let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
                         writes.push(crate::alias::loc(f, d, 0, len));
                     }
-                    ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) if crate::fnattr::inst_clobbers(cx, d) => calls.push(i),
-                    ref d if (d.is_call() && crate::fnattr::inst_clobbers(cx, d)) || (!d.is_call() && d.writes_memory() && !matches!(d, InstData::Store { .. } | InstData::MemOp { .. })) => opaque = true,
+                    ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) => {
+                        has_call = true;
+                        if crate::fnattr::inst_clobbers(cx, d) {
+                            calls.push(i);
+                        }
+                    }
+                    ref d if d.writes_memory() => opaque = true,
                     _ => {}
                 }
             }
         }
         let alias = &alias;
-        let plain_load_ok = |f: &Function, i: Inst| -> bool {
-            let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
+        // `Some(true)` uses the stack proof, subject to the hoisting limit.
+        let plain_load_ok = |f: &Function, i: Inst, allow_slot: bool| -> Option<bool> {
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return None };
             if flags.contains(MemFlags::VOLATILE) || opaque || writes.len() > 64 || calls.len() > 16 {
-                return false;
+                return None;
             }
             let l = crate::alias::loc(f, addr, offset as i64, ty.bytes() as u64);
             if writes.iter().any(|w| alias.may_alias(w, &l)) || calls.iter().any(|&c| alias.call_may_write(f, cx, c, &l)) {
-                return false;
+                return None;
             }
-            let in_arg = || {
-                let (base, off) = crate::alias::decompose(f, addr, offset as i64);
-                let crate::alias::Base::Val(v) = base else { return false };
-                !ty.is_vector() && deref.iter().any(|&(p, n)| p == v && off >= 0 && off + ty.bytes() as i64 <= n)
-            };
-            in_arg() || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph)
+            let in_arg = matches!(l.base, crate::alias::Base::Val(v) if !ty.is_vector()
+                && deref.iter().any(|&(p, n)| p == v && l.off >= 0 && l.off <= n - ty.bytes() as i64));
+            if in_arg || crate::ifconv::loaded_before_in(f, cfg, dt, i, ph) {
+                return Some(false);
+            }
+            let crate::alias::Base::Slot(s) = l.base else { return None };
+            let slot = &f.slots[s.index()];
+            let size = i64::from(ty.bytes());
+            let aligned = !flags.contains(MemFlags::ALIGNED)
+                || (slot.align >= ty.bytes() && l.off % size == 0);
+            (allow_slot && size <= 8 && alias.is_private(l.base) && aligned
+                && l.off >= 0 && l.off <= i64::from(slot.size) - size).then_some(true)
         };
         // Blocks with an edge out of the loop: a block dominating all of
         // them runs whenever the loop is entered.
@@ -219,6 +234,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         let mut hoisted: Vec<Inst> = Vec::new();
         let mut const_copies: FxHashMap<Value, Value> = FxHashMap::default();
         let mut hoisted_set = BitSet::new(f.insts.len());
+        // Keep at most one additional stack value live around a loop and
+        // avoid adding liveness across a call.
+        let mut stack_hoisted = false;
         let blocks: Vec<Block> = dt.rpo.iter().copied().filter(|b| in_loop.contains(b.index())).collect();
         for &b in &blocks {
             let n = f.blocks[b.index()].insts.len();
@@ -230,9 +248,13 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     && !exiting.iter().all(|&e| dt.dominates(b, e)) {
                     continue;
                 }
-                if !(hoistable(f, &d) && anywhere(f, i, b)) && !(is_load && plain_load_ok(f, i)) {
+                let stack_proof = if hoistable(f, &d) && anywhere(f, i, b) {
+                    false
+                } else if is_load && let Some(uses_stack_proof) = plain_load_ok(f, i, b == h && !has_call && !stack_hoisted) {
+                    uses_stack_proof
+                } else {
                     continue;
-                }
+                };
                 let mut ok = true;
                 let mut consts: SmallVec<[Value; 2]> = SmallVec::new();
                 f.for_each_arg(i, |v| {
@@ -266,13 +288,15 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 if !const_copies.is_empty() {
                     f.map_args(i, |v| const_copies.get(&v).copied().unwrap_or(v));
                 }
-                // Not run on every trip that enters the loop: no `bool` promise.
-                if is_load && !exiting.iter().all(|&e| dt.dominates(b, e)) {
+                // A load moved ahead of a loop's exits or traps loses any
+                // promise about the validity of a Rust bool at that point.
+                if is_load && (stack_proof || !exiting.iter().all(|&e| dt.dominates(b, e))) {
                     crate::util::drop_speculation_unsafe_flags(f, &[i]);
                 }
                 iblock[i.index()] = ph;
                 hoisted_set.insert(i.index());
                 hoisted.push(i);
+                stack_hoisted |= stack_proof;
             }
         }
         if hoisted.is_empty() {
@@ -293,6 +317,57 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_stack_load_hoisting_checks_clobbers_bounds_and_pressure() {
+        for (offset, store_offset, flags, escape, in_loop_call, expected) in [
+            (8, 12, "", "", "", vec![8]),
+            (8, 10, "", "", "", vec![16]),
+            (8, 12, "volatile", "", "", vec![16]),
+            (9, 4, "aligned", "", "", vec![16]),
+            (22, 12, "", "", "", vec![16]),
+            (8, 12, "", "call @escape(v2)", "", vec![]),
+            (8, 12, "", "", "call @work()", vec![]),
+        ] {
+            let src = format!(r#"
+decl @escape(i64) import
+decl @work() import
+func @f(i64, i32) -> i32, i32 export {{
+  ss0 = slot 24 align 8
+block0(v0: i64, v1: i32):
+  v2 = stack_addr ss0
+  store v1, v2+8
+  store v1, v2+16
+  v3 = iconst.i64 0
+  jump block1(v3)
+block1(v4: i64):
+  v5 = load.i32 {flags} v2+{offset}
+  v6 = load.i32 v2+16
+  v7 = icmp eq v4, v0
+  brif v7, block3, block2
+block2:
+  {in_loop_call}
+  store v5, v2+{store_offset}
+  v8 = iconst.i64 1
+  v9 = iadd v4, v8
+  jump block1(v9)
+block3:
+  {escape}
+  return v5, v6
+}}
+"#);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let hoisted: Vec<_> = f.block_insts(f.entry_block().unwrap()).iter().filter_map(|&i| match f.inst(i) {
+                InstData::Load { offset, .. } => Some(*offset),
+                _ => None,
+            }).collect();
+            assert_eq!(hoisted, expected, "{src}");
+        }
+    }
 
     /// A `bool` load that only runs when the tag says the byte is a `bool`
     /// loses that promise when it is hoisted to the preheader: there the

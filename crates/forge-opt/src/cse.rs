@@ -46,6 +46,31 @@ fn implies(known: IntCC, q: IntCC) -> bool {
 
 type RelationFacts = SmallVec<[(IntCC, Block); 2]>;
 type UpperBounds = SmallVec<[(IntCC, Value, Block); 2]>;
+type ConstantFacts = SmallVec<[(IntCC, u128, Block); 2]>;
+
+/// The bit patterns satisfying `x cc k` form one inclusive, possibly
+/// wrapping range. Signed order starts at the sign bit, and `ne` starts
+/// immediately after the excluded value and ends immediately before it.
+fn comparison_range(cc: IntCC, k: u128, max: u128) -> Option<(u128, u128)> {
+    use IntCC::*;
+    let sign = if cc.is_signed() { (max >> 1) + 1 } else { 0 };
+    let k = k ^ sign;
+    let (lo, hi) = match cc {
+        Eq => (k, k),
+        Ne => (k.wrapping_add(1) & max, k.wrapping_sub(1) & max),
+        Slt | Ult => (0, k.checked_sub(1)?),
+        Sle | Ule => (0, k),
+        Sgt | Ugt => (k.checked_add(1).filter(|&n| n <= max)?, max),
+        Sge | Uge => (k, max),
+    };
+    Some((lo ^ sign, hi ^ sign))
+}
+
+fn ranges_overlap((a, b): (u128, u128), (c, d): (u128, u128), max: u128) -> bool {
+    // Two circular ranges overlap if either contains the other's start.
+    (c.wrapping_sub(a) & max) <= (b.wrapping_sub(a) & max)
+        || (a.wrapping_sub(c) & max) <= (d.wrapping_sub(c) & max)
+}
 
 /// Scoped tables without undo logs: every entry remembers the block that
 /// established it and is only valid where that block dominates (O(1) check).
@@ -63,6 +88,8 @@ struct State<'a> {
     facts: FxHashMap<Value, (bool, Block)>,
     /// Known relations `a cc b`.
     rel: FxHashMap<(Value, Value), RelationFacts>,
+    /// Comparisons against constants, indexed by the non-constant operand.
+    const_rel: FxHashMap<Value, ConstantFacts>,
     /// Upper bounds by value: `x cc y` with cc in {ult, ule, slt, sle}.
     upper: FxHashMap<Value, UpperBounds>,
 }
@@ -100,6 +127,39 @@ impl State<'_> {
             }
             IntCC::Ne => {}
         }
+    }
+    fn add_const_rel(&mut self, cc: IntCC, v: Value, k: u128, at: Block) {
+        let facts = self.const_rel.entry(v).or_default();
+        facts.retain(|(_, _, blk)| self.dt.dominates(*blk, at));
+        if facts.len() < 4 {
+            facts.push((cc, k, at));
+        }
+    }
+    fn query_const(&self, f: &Function, cc: IntCC, x: Value, y: Value, cur: Block) -> Option<bool> {
+        let (cc, ty, k, facts) = if let Some(facts) = self.const_rel.get(&x) {
+            let (ty, k) = iconst_of(f, y)?;
+            (cc, ty, k, facts)
+        } else {
+            let facts = self.const_rel.get(&y)?;
+            let (ty, k) = iconst_of(f, x)?;
+            (cc.swap(), ty, k, facts)
+        };
+        let max = mask(ty, u128::MAX);
+        let yes = comparison_range(cc, k, max);
+        let no = comparison_range(cc.inverse(), k, max);
+        for &(known, bound, blk) in facts {
+            if !self.dt.dominates(blk, cur) {
+                continue;
+            }
+            let Some(range) = comparison_range(known, bound, max) else { continue };
+            if !yes.is_some_and(|yes| ranges_overlap(range, yes, max)) {
+                return Some(false);
+            }
+            if !no.is_some_and(|no| ranges_overlap(range, no, max)) {
+                return Some(true);
+            }
+        }
+        None
     }
     /// True if `x + k` (k > 0) provably does not overflow, in the unsigned
     /// range (`signed == false`) or the signed range.
@@ -296,6 +356,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
         fact_conditions: 0,
         facts: FxHashMap::default(),
         rel: FxHashMap::default(),
+        const_rel: FxHashMap::default(),
         upper: FxHashMap::default(),
     };
     let mut changed = removed;
@@ -336,6 +397,11 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                         // An unsigned lower bound above zero makes the value
                         // itself a true condition (`len >= 2`, then `len != 0`).
                         let (kx, ky) = (iconst_of(f, x).map(|c| c.1), iconst_of(f, y).map(|c| c.1));
+                        match (kx, ky) {
+                            (None, Some(k)) => st.add_const_rel(cc, x, k, b),
+                            (Some(k), None) => st.add_const_rel(cc.swap(), y, k, b),
+                            _ => {}
+                        }
                         match (cc, kx, ky) {
                             (IntCC::Ugt, None, Some(_)) => st.set_fact(x, true, b),
                             (IntCC::Uge, None, Some(k)) if k >= 1 => st.set_fact(x, true, b),
@@ -1040,7 +1106,7 @@ fn process_block(
             }
             // Conditions implied by dominating branches.
             let known = match d {
-                InstData::Icmp { cc, args: [x, y] } => st.query(cc, x, y, b).or_else(|| plus_one_bound(f, st, cc, x, y, b)).or_else(|| {
+                InstData::Icmp { cc, args: [x, y] } => st.query(cc, x, y, b).or_else(|| st.query_const(f, cc, x, y, b)).or_else(|| plus_one_bound(f, st, cc, x, y, b)).or_else(|| {
                     // icmp ne/eq x, 0 with a known truth of x.
                     if matches!(cc, IntCC::Ne | IntCC::Eq) && iconst_of(f, y).is_some_and(|(_, k)| k == 0) {
                         st.fact(x, b).map(|t| t == (cc == IntCC::Ne))
@@ -1400,5 +1466,68 @@ block2:
     for (&b, &expected) in f.layout[1..].iter().zip(f.block_params(f.layout[0])) {
         let InstData::Return { args } = *f.inst(f.terminator(b).unwrap()) else { panic!("expected return") };
         assert_eq!(f.list(args), &[expected]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_comparisons_fold_only_on_the_proving_path() {
+        let mut m = forge_ir::parse::parse_module(r#"
+func @f(i8) -> i8, i8, i8 export {
+block0(v0: i8):
+  v1 = iconst.i8 4
+  v2 = iconst.i8 8
+  v3 = iconst.i8 2
+  v4 = icmp ugt v1, v0
+  brif v4, block1, block2
+block1:
+  v5 = icmp ult v0, v2
+  v6 = icmp eq v0, v1
+  jump block3(v5, v6)
+block2:
+  v7 = icmp ult v0, v2
+  v8 = icmp uge v0, v3
+  jump block3(v7, v8)
+block3(v9: i8, v10: i8):
+  v11 = icmp ult v0, v2
+  return v9, v10, v11
+}
+"#).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(cse(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+        let jump_constants = |b: Block| {
+            let InstData::Jump { dest } = *f.inst(f.terminator(b).unwrap()) else { panic!("expected jump") };
+            f.list(dest.args).iter().map(|&v| iconst_of(f, v).map(|(_, k)| k)).collect::<Vec<_>>()
+        };
+        assert_eq!(jump_constants(f.layout[1]), [Some(1), Some(0)]);
+        assert_eq!(jump_constants(f.layout[2]), [None, Some(1)]);
+        assert!(matches!(f.inst(f.block_insts(f.layout[3])[0]), InstData::Icmp { .. }));
+    }
+
+    #[test]
+    fn comparison_ranges_agree_with_signed_and_unsigned_i8_predicates() {
+        let bounds = [0, 1, 63, 127, 128, 129, 254, 255];
+        for &known in IntCC::ALL {
+            for a in bounds {
+                for &query in IntCC::ALL {
+                    for b in bounds {
+                        let overlap = comparison_range(known, a, 255).zip(comparison_range(query, b, 255))
+                            .is_some_and(|(a, b)| ranges_overlap(a, b, 255));
+                        let actual = (0..=255).any(|x| crate::fold::icmp(known, Type::I8, x, a)
+                            && crate::fold::icmp(query, Type::I8, x, b));
+                        assert_eq!(overlap, actual, "{known:?} {a}, {query:?} {b}");
+                    }
+                }
+            }
+        }
+        for k in [0, 1 << 127, u128::MAX] {
+            assert!(!ranges_overlap(comparison_range(IntCC::Eq, k, u128::MAX).unwrap(),
+                comparison_range(IntCC::Ne, k, u128::MAX).unwrap(), u128::MAX));
+        }
     }
 }

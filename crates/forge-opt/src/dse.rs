@@ -6,6 +6,9 @@
 //!   block fully overwrites its location with no possible read in between
 //!   (calls/atomics read all escaped memory and may not return, so they
 //!   block elimination of non-local stores).
+//! * Several later stores can together overwrite a non-escaping slot's
+//!   scalar or vector store, such as a whole-record store followed by two
+//!   field stores.
 //! * Stores into non-escaping slots that are not read before the block
 //!   returns or traps are removed.
 
@@ -135,6 +138,34 @@ fn memop_size(f: &Function, len: Value) -> u64 {
     iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64)
 }
 
+fn fully_overwritten(l: &Loc, later: &[Loc], allow_partial: bool) -> bool {
+    if later.iter().any(|k| k.covers(l)) {
+        return true;
+    }
+    if !allow_partial || !(2..=16).contains(&l.size) || later.len() < 2 {
+        return false;
+    }
+    // Track coverage for this store alone. Keeping the recorded writes
+    // separate lets a read invalidate one without invalidating the others.
+    let mut overwritten = 0u32;
+    let full = (1 << l.size) - 1;
+    for k in later {
+        if k.base != l.base || k.size == u64::MAX {
+            continue;
+        }
+        let start = i128::from(k.off) - i128::from(l.off);
+        let end = (start + i128::from(k.size)).min(i128::from(l.size));
+        let start = start.max(0);
+        if start < end {
+            overwritten |= ((1 << (end - start)) - 1) << start;
+            if overwritten == full {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A possible overwrite or a slot write at an exit needs the full scan.
 /// Otherwise record the slots whose writes still need a global read check.
 fn may_need_full_dse(f: &Function, block: Block, written_slots: &mut BitSet) -> bool {
@@ -158,7 +189,7 @@ fn may_need_full_dse(f: &Function, block: Block, written_slots: &mut BitSet) -> 
             }
             written_slots.insert(slot.index());
         }
-        if later.iter().any(|k| k.covers(&l)) {
+        if fully_overwritten(&l, &later, matches!(l.base, Base::Slot(_))) {
             return true;
         }
         if l.size != u64::MAX && l.base != Base::Unknown {
@@ -270,7 +301,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     }
                     let never_read = local_slot(&l).is_some_and(|s| !read.contains(s.index()));
                     let dead_at_exit = exit_dead && private_slot(&l).is_some_and(|s| !read_after.contains(s.index()));
-                    if never_read || dead_at_exit || killed.iter().any(|k| k.covers(&l)) {
+                    if never_read || dead_at_exit || fully_overwritten(&l, &killed, local_slot(&l).is_some()) {
                         dead.push(i);
                     } else if l.base != Base::Unknown && killed.len() < 16 {
                         killed.push(l);
@@ -287,7 +318,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     let ld = loc(f, dst, 0, size);
                     let never_read = local_slot(&ld).is_some_and(|s| !read.contains(s.index()));
                     let dead_at_exit = exit_dead && private_slot(&ld).is_some_and(|s| !read_after.contains(s.index()));
-                    if never_read || dead_at_exit || (size != u64::MAX && killed.iter().any(|k| k.covers(&ld))) {
+                    if never_read || dead_at_exit || fully_overwritten(&ld, &killed, local_slot(&ld).is_some()) {
                         dead.push(i);
                     } else if size != u64::MAX && ld.base != Base::Unknown && killed.len() < 16 {
                         killed.push(ld);
@@ -377,5 +408,48 @@ fn mark_read(l: &Loc, read_after: &mut BitSet, nslots: usize) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_store_is_dead_only_if_later_writes_cover_all_unread_bytes() {
+        for (high_offset, intervening, wide_flags, escape, expected) in [
+            (4, "", "", "", 2),
+            (5, "", "", "", 3),
+            (4, "v5 = load.i32 volatile v2+4", "", "", 3),
+            (4, "", "volatile", "", 3),
+            (4, "", "", "call @escape(v2)", 3),
+        ] {
+            let src = format!(r#"
+decl @escape(i64) import
+func @f(i32, i32) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(v0: i32, v1: i32):
+  v2 = stack_addr ss0
+  {escape}
+  v3 = iconst.i64 0x123456789abcdef
+  store {wide_flags} v3, v2
+  store v0, v2
+  {intervening}
+  store v1, v2+{high_offset}
+  jump block1
+block1:
+  v4 = load.i64 v2
+  return v4
+}}
+"#);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let changed = run(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
+            assert_eq!(stores, expected, "{src}");
+            assert_eq!(changed, expected == 2, "{src}");
+        }
     }
 }
