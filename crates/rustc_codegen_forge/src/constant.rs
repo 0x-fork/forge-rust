@@ -7,7 +7,7 @@ use rustc_const_eval::interpret::CTFE_ALLOC_SALT;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, InitChunk, Scalar, alloc_range, read_target_uint};
-use rustc_middle::mir::{ConstOperand, ConstValue, Operand};
+use rustc_middle::mir::{ConstOperand, ConstValue};
 use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, LayoutOf};
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty};
 use rustc_hir::Mutability;
@@ -15,10 +15,23 @@ use rustc_hir::Mutability;
 use crate::base::{FullyMonomorphizedLayoutCx, FunctionCx, ModuleCx, TodoItem};
 use crate::place::{CPlace, CValue, Pointer};
 
-pub(crate) fn codegen_constant_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, constant: &ConstOperand<'tcx>) -> CValue<'tcx> {
+pub(crate) fn eval_constant<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, constant: &ConstOperand<'tcx>) -> (ConstValue, Ty<'tcx>) {
     let cv = fx.monomorphize(constant.const_);
     let val = cv.eval(fx.tcx, fx.typing_env(), constant.span).expect("erroneous constant missed by mono item collection");
-    codegen_const_value(fx, val, cv.ty())
+    (val, cv.ty())
+}
+
+pub(crate) fn codegen_constant_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, constant: &ConstOperand<'tcx>) -> CValue<'tcx> {
+    let (val, ty) = eval_constant(fx, constant);
+    codegen_const_value(fx, val, ty)
+}
+
+pub(crate) fn write_constant_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, constant: &ConstOperand<'tcx>) {
+    let (val, ty) = eval_constant(fx, constant);
+    if !write_const_without_uninit(fx, lval, val) {
+        let value = codegen_const_value(fx, val, ty);
+        lval.write_cvalue(fx, value);
+    }
 }
 
 /// Uninitialized bytes a constant kept in memory must hold before its copy
@@ -26,7 +39,7 @@ pub(crate) fn codegen_constant_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, 
 const UNINIT_SPLIT_MIN: u64 = 32;
 const UNINIT_SPLIT_PARTS: usize = 4;
 
-/// Writes the constant `operand` to the memory place `lval` without its
+/// Writes the constant to the memory place `lval` without its
 /// uninitialized bytes, when that saves a copy; `false` when the caller has
 /// to write it as any other value.
 ///
@@ -40,16 +53,14 @@ const UNINIT_SPLIT_PARTS: usize = 4;
 /// only its initialized bytes, it sees a few stores it can send straight to
 /// the final destination. Nothing is written for a constant that has no
 /// initialized byte.
-pub(crate) fn write_const_without_uninit<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, operand: &Operand<'tcx>) -> bool {
-    let Operand::Constant(constant) = operand else { return false };
+fn write_const_without_uninit<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, val: ConstValue) -> bool {
+    let ConstValue::Indirect { alloc_id, offset } = val else { return false };
     let Some(dst) = lval.try_to_ptr() else { return false };
     let layout = lval.layout();
     let size = layout.size;
     if size == Size::ZERO {
         return false;
     }
-    let cv = fx.monomorphize(constant.const_);
-    let Ok(ConstValue::Indirect { alloc_id, offset }) = cv.eval(fx.tcx, fx.typing_env(), constant.span) else { return false };
     let GlobalAlloc::Memory(alloc) = fx.tcx.global_alloc(alloc_id) else { return false };
     let alloc = alloc.inner();
     if offset + size > alloc.size() {

@@ -1208,10 +1208,8 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>)
 fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, rvalue: &Rvalue<'tcx>) {
     let dest_layout = lval.layout();
     match *rvalue {
+        Rvalue::Use(Operand::Constant(ref c), _) => crate::constant::write_constant_operand(fx, lval, c),
         Rvalue::Use(ref operand, _) => {
-            if crate::constant::write_const_without_uninit(fx, lval, operand) {
-                return;
-            }
             let val = codegen_operand(fx, operand);
             lval.write_cvalue(fx, val);
         }
@@ -1363,18 +1361,33 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             codegen_get_discriminant(fx, lval, value, dest_layout);
         }
         Rvalue::Repeat(ref operand, times) => {
-            // An array of uninitialized elements (`[MaybeUninit::uninit(); N]`:
-            // the 4 KB of stack scratch of every stable sort): nothing is
-            // written.
-            if let Operand::Constant(c) = operand {
-                let cv = fx.monomorphize(c.const_);
-                if cv.eval(fx.tcx, fx.typing_env(), c.span).is_ok_and(|v| v.all_bytes_uninit(fx.tcx)) {
+            let times = fx.monomorphize(times).try_to_target_usize(fx.tcx).expect("monomorphic const");
+            let operand = if let Operand::Constant(c) = operand {
+                let (val, ty) = crate::constant::eval_constant(fx, c);
+                if dest_layout.is_zst() || val.all_bytes_uninit(fx.tcx) {
                     return;
                 }
-            }
-            let operand = codegen_operand(fx, operand);
-            let times = fx.monomorphize(times).try_to_target_usize(fx.tcx).expect("monomorphic const");
-            if operand.layout().size.bytes() == 0 || times == 0 {
+                // An integer bit pattern (including the bits of a float)
+                // covers the whole element. Never splat pointer provenance
+                // or the arbitrary bytes of padding and uninitialized data.
+                if let Some(int) = val.try_to_scalar_int()
+                    && int.size().bytes().checked_mul(times) == Some(dest_layout.size.bytes())
+                {
+                    let bits = int.to_bits(int.size());
+                    let byte = bits as u8;
+                    if bits == int.size().truncate(u128::from_le_bytes([byte; 16])) {
+                        let dst = lval.to_ptr().get_addr(fx);
+                        let v = fx.bcx.iconst(Type::I8, i64::from(byte));
+                        let len = fx.bcx.iconst(Type::PTR, dest_layout.size.bytes() as i64);
+                        fx.bcx.memop(MemOpKind::Set, dst, v, len);
+                        return;
+                    }
+                }
+                crate::constant::codegen_const_value(fx, val, ty)
+            } else {
+                codegen_operand(fx, operand)
+            };
+            if dest_layout.is_zst() {
                 return;
             }
             let elem_size = operand.layout().size.bytes();
@@ -1393,8 +1406,7 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                 fx.bcx.memop(MemOpKind::Set, addr, val, len);
             } else if times <= 8 {
                 for i in 0..times {
-                    let idx = fx.bcx.iconst(Type::PTR, i as i64);
-                    let to = lval.place_index(fx, idx);
+                    let to = lval.place_constant_index(fx, i);
                     to.write_cvalue(fx, operand);
                 }
             } else {
@@ -1443,19 +1455,14 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
                 let field_index = active_field_index.unwrap_or(i);
                 let field = |fx: &mut FunctionCx<'_, '_, 'tcx>| {
                     if let mir::AggregateKind::Array(_) = **kind {
-                        let index = fx.bcx.iconst(Type::PTR, field_index.as_u32() as i64);
-                        variant_dest.place_index(fx, index)
+                        variant_dest.place_constant_index(fx, u64::from(field_index.as_u32()))
                     } else {
                         variant_dest.place_field(fx, field_index)
                     }
                 };
-                if matches!(operand, Operand::Constant(_)) {
+                if let Operand::Constant(c) = operand {
                     let to = field(fx);
-                    if crate::constant::write_const_without_uninit(fx, to, operand) {
-                        continue;
-                    }
-                    let operand = codegen_operand(fx, operand);
-                    to.write_cvalue(fx, operand);
+                    crate::constant::write_constant_operand(fx, to, c);
                     continue;
                 }
                 let operand = codegen_operand(fx, operand);
@@ -1503,13 +1510,10 @@ pub(crate) fn codegen_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, place: Plac
                 let index = fx.get_local_place(local).to_cvalue(fx).load_scalar(fx);
                 cplace = cplace.place_index(fx, index);
             }
-            PlaceElem::ConstantIndex { offset, min_length: _, from_end } => {
-                let index = if !from_end {
-                    fx.bcx.iconst(Type::PTR, offset as i64)
-                } else {
-                    let len = codegen_array_len(fx, cplace);
-                    fx.bcx.iadd_imm(len, -(offset as i64))
-                };
+            PlaceElem::ConstantIndex { offset, from_end: false, .. } => cplace = cplace.place_constant_index(fx, offset),
+            PlaceElem::ConstantIndex { offset, from_end: true, .. } => {
+                let len = codegen_array_len(fx, cplace);
+                let index = fx.bcx.iadd_imm(len, -(offset as i64));
                 cplace = cplace.place_index(fx, index);
             }
             PlaceElem::Subslice { from, to, from_end } => match cplace.layout().ty.kind() {

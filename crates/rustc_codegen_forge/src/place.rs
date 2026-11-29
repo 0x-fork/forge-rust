@@ -497,16 +497,30 @@ impl<'tcx> CPlace<'tcx> {
         }
     }
 
-    pub fn place_index(self, fx: &mut FunctionCx<'_, '_, 'tcx>, index: Value) -> CPlace<'tcx> {
-        let (elem_layout, ptr) = match self.layout.ty.kind() {
+    fn indexed_base(self, fx: &FunctionCx<'_, '_, 'tcx>) -> (TyAndLayout<'tcx>, Pointer) {
+        match self.layout.ty.kind() {
             ty::Array(elem_ty, _) => (fx.layout_of(*elem_ty), self.to_ptr()),
             ty::Slice(elem_ty) => (fx.layout_of(*elem_ty), self.to_ptr_unsized().0),
             ty::Str => (fx.layout_of(fx.tcx.types.u8), self.to_ptr_unsized().0),
             _ => bug(format_args!("place_index on {:?}", self.layout.ty)),
-        };
-        let size = elem_layout.size.bytes() as i64;
+        }
+    }
+
+    pub fn place_constant_index(self, fx: &mut FunctionCx<'_, '_, 'tcx>, index: u64) -> CPlace<'tcx> {
+        let (elem_layout, ptr) = self.indexed_base(fx);
+        let offset = index.wrapping_mul(elem_layout.size.bytes());
+        CPlace::for_ptr(ptr.offset_i64(fx, offset as i64), elem_layout)
+    }
+
+    pub fn place_index(self, fx: &mut FunctionCx<'_, '_, 'tcx>, index: Value) -> CPlace<'tcx> {
         if let Some(c) = fx.bcx.func.iconst_value(index) {
-            return CPlace::for_ptr(ptr.offset_i64(fx, c.wrapping_mul(size)), elem_layout);
+            return self.place_constant_index(fx, c as u64);
+        }
+        let (elem_layout, ptr) = self.indexed_base(fx);
+        let size = elem_layout.size.bytes() as i64;
+        if size == 0 {
+            // A reference to a ZST element still observes the base address.
+            return CPlace::for_ptr(ptr, elem_layout);
         }
         let off = fx.bcx.imul_imm(index, size);
         CPlace::for_ptr(ptr.offset_value(fx, off), elem_layout)
