@@ -35,18 +35,76 @@ struct MemFact {
 
 const MAX_MEM_FACTS: usize = 48;
 
-fn implies(known: IntCC, q: IntCC) -> bool {
+fn order_mask(cc: IntCC) -> u8 {
     use IntCC::*;
-    known == q
-        || matches!(
-            (known, q),
-            (Eq, Ule | Uge | Sle | Sge) | (Ult, Ule | Ne) | (Ugt, Uge | Ne) | (Slt, Sle | Ne) | (Sgt, Sge | Ne)
-        )
+    // Bits for less, equal and greater, in the comparison's order.
+    match cc {
+        Ult | Slt => 0b001,
+        Eq => 0b010,
+        Ugt | Sgt => 0b100,
+        Ne => 0b101,
+        Ule | Sle => 0b011,
+        Uge | Sge => 0b110,
+    }
+}
+
+fn strict_order(cc: IntCC) -> bool {
+    matches!(cc, IntCC::Ult | IntCC::Ugt | IntCC::Slt | IntCC::Sgt)
+}
+
+fn orders_in_domain(cc: IntCC, signed: bool) -> u8 {
+    if cc.is_signed() == signed || matches!(cc, IntCC::Eq | IntCC::Ne) {
+        order_mask(cc)
+    } else if strict_order(cc) {
+        // Both orders agree on equality.
+        order_mask(IntCC::Ne)
+    } else {
+        0b111
+    }
+}
+
+fn decide_order(possible: u8, query: IntCC) -> Option<bool> {
+    let want = order_mask(query);
+    if possible & want == 0 {
+        Some(false)
+    } else if possible & !want == 0 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn compare_under_relation(known: IntCC, query: IntCC) -> Option<bool> {
+    decide_order(orders_in_domain(known, query.is_signed()), query)
+}
+
+fn less_cc(signed: bool, strict: bool) -> IntCC {
+    match (signed, strict) {
+        (false, false) => IntCC::Ule,
+        (false, true) => IntCC::Ult,
+        (true, false) => IntCC::Sle,
+        (true, true) => IntCC::Slt,
+    }
+}
+
+fn unsigned_source(f: &Function, mut v: Value) -> Value {
+    for _ in 0..4 {
+        let Some(&InstData::Unary { op: UnaryOp::Uext, arg, .. }) = f.value_inst_data(v) else { break };
+        v = f.resolve(arg);
+    }
+    v
+}
+
+fn comparison_sources(f: &Function, cc: IntCC, a: Value, b: Value) -> (Value, Value) {
+    // In unsigned order, widening does not change either operand's
+    // magnitude. The two sources can have different widths.
+    if cc.is_signed() { (a, b) } else { (unsigned_source(f, a), unsigned_source(f, b)) }
 }
 
 type RelationFacts = SmallVec<[(IntCC, Block); 2]>;
 type UpperBounds = SmallVec<[(IntCC, Value, Block); 2]>;
 type ConstantFacts = SmallVec<[(IntCC, u128, Block); 2]>;
+const MAX_UPPER_BOUNDS: usize = 6;
 
 /// The bit patterns satisfying `x cc k` form one inclusive, possibly
 /// wrapping range. Signed order starts at the sign bit, and `ne` starts
@@ -72,6 +130,21 @@ fn ranges_overlap((a, b): (u128, u128), (c, d): (u128, u128), max: u128) -> bool
         || (a.wrapping_sub(c) & max) <= (d.wrapping_sub(c) & max)
 }
 
+pub(crate) fn compare_under_constant(
+    ty: Type,
+    known: (IntCC, u128),
+    query: (IntCC, u128),
+) -> Option<bool> {
+    let max = mask(ty, u128::MAX);
+    let range = comparison_range(known.0, known.1, max)?;
+    for (cc, result) in [(query.0, false), (query.0.inverse(), true)] {
+        if !comparison_range(cc, query.1, max).is_some_and(|r| ranges_overlap(range, r, max)) {
+            return Some(result);
+        }
+    }
+    None
+}
+
 /// Scoped tables without undo logs: every entry remembers the block that
 /// established it and is only valid where that block dominates (O(1) check).
 /// Visiting blocks in dominator-tree pre-order and overwriting only invalid
@@ -90,7 +163,7 @@ struct State<'a> {
     rel: FxHashMap<(Value, Value), RelationFacts>,
     /// Comparisons against constants, indexed by the non-constant operand.
     const_rel: FxHashMap<Value, ConstantFacts>,
-    /// Upper bounds by value: `x cc y` with cc in {ult, ule, slt, sle}.
+    /// Upper bounds by value: `x cc y` with cc in {eq, ult, ule, slt, sle}.
     upper: FxHashMap<Value, UpperBounds>,
 }
 
@@ -109,21 +182,30 @@ impl State<'_> {
         }
     }
     fn add_rel(&mut self, cc: IntCC, a: Value, b: Value, at: Block) {
+        if a == b {
+            return;
+        }
         let dt = self.dt;
-        let e = self.rel.entry((a, b)).or_default();
+        let (key, cc_for_key) = if a < b { ((a, b), cc) } else { ((b, a), cc.swap()) };
+        let e = self.rel.entry(key).or_default();
         e.retain(|(_, blk)| dt.dominates(*blk, at));
-        e.push((cc, at));
+        if e.iter().any(|&(known, _)| known == cc_for_key) {
+            return;
+        }
+        e.push((cc_for_key, at));
         let mut ub = |x: Value, cc: IntCC, y: Value| {
             let e = self.upper.entry(x).or_default();
             e.retain(|(_, _, blk)| dt.dominates(*blk, at));
-            e.push((cc, y, at));
+            if e.len() < MAX_UPPER_BOUNDS {
+                e.push((cc, y, at));
+            }
         };
         match cc {
             IntCC::Ult | IntCC::Ule | IntCC::Slt | IntCC::Sle => ub(a, cc, b),
             IntCC::Ugt | IntCC::Uge | IntCC::Sgt | IntCC::Sge => ub(b, cc.swap(), a),
             IntCC::Eq => {
-                ub(a, IntCC::Ule, b);
-                ub(b, IntCC::Ule, a);
+                ub(a, IntCC::Eq, b);
+                ub(b, IntCC::Eq, a);
             }
             IntCC::Ne => {}
         }
@@ -131,32 +213,44 @@ impl State<'_> {
     fn add_const_rel(&mut self, cc: IntCC, v: Value, k: u128, at: Block) {
         let facts = self.const_rel.entry(v).or_default();
         facts.retain(|(_, _, blk)| self.dt.dominates(*blk, at));
-        if facts.len() < 4 {
+        if facts.len() < 4 && !facts.iter().any(|&(old_cc, old_k, _)| (old_cc, old_k) == (cc, k)) {
             facts.push((cc, k, at));
         }
     }
-    fn query_const(&self, f: &Function, cc: IntCC, x: Value, y: Value, cur: Block) -> Option<bool> {
-        let (cc, ty, k, facts) = if let Some(facts) = self.const_rel.get(&x) {
-            let (ty, k) = iconst_of(f, y)?;
-            (cc, ty, k, facts)
-        } else {
-            let facts = self.const_rel.get(&y)?;
-            let (ty, k) = iconst_of(f, x)?;
-            (cc.swap(), ty, k, facts)
-        };
-        let max = mask(ty, u128::MAX);
+    fn query_constant(&self, f: &Function, cc: IntCC, x: Value, k: u128, cur: Block) -> Option<bool> {
+        let max = mask(f.value_type(x), u128::MAX);
+        // An unsigned query can use a zero extension's narrower source.
+        if k > max {
+            debug_assert!(!cc.is_signed());
+            return Some(matches!(cc, IntCC::Ult | IntCC::Ule | IntCC::Ne));
+        }
+        let facts = self.const_rel.get(&x);
+        let truth = if self.fact_conditions & condition_bit(x) != 0 { self.fact(x, cur) } else { None };
+        if facts.is_none() && truth.is_none() {
+            return None;
+        }
         let yes = comparison_range(cc, k, max);
         let no = comparison_range(cc.inverse(), k, max);
-        for &(known, bound, blk) in facts {
-            if !self.dt.dominates(blk, cur) {
-                continue;
-            }
-            let Some(range) = comparison_range(known, bound, max) else { continue };
+        let decide = |range| {
             if !yes.is_some_and(|yes| ranges_overlap(range, yes, max)) {
-                return Some(false);
+                Some(false)
+            } else if !no.is_some_and(|no| ranges_overlap(range, no, max)) {
+                Some(true)
+            } else {
+                None
             }
-            if !no.is_some_and(|no| ranges_overlap(range, no, max)) {
-                return Some(true);
+        };
+        if let Some(truth) = truth
+            && let Some(result) = decide(if truth { (1, max) } else { (0, 0) })
+        {
+            return Some(result);
+        }
+        for &(known, bound, blk) in facts? {
+            if self.dt.dominates(blk, cur)
+                && let Some(range) = comparison_range(known, bound, max)
+                && let Some(result) = decide(range)
+            {
+                return Some(result);
             }
         }
         None
@@ -168,7 +262,8 @@ impl State<'_> {
         let umax = mask(ty, u128::MAX);
         let smax = crate::fold::signed_max_bits(ty);
         let max = if signed { smax } else { umax };
-        let Some(bounds) = self.upper.get(&x) else { return false };
+        let source = if signed { x } else { unsigned_source(f, x) };
+        let Some(bounds) = self.upper.get(&source) else { return false };
         for &(cc, y, blk) in bounds {
             if !self.dt.dominates(blk, cur) {
                 continue;
@@ -178,6 +273,7 @@ impl State<'_> {
             // Upper bound of x valid in the queried range, if any.
             let bound: Option<u128> = match (iconst_of(f, y), fact_signed, signed) {
                 // x <=u c (unsigned fact, constant).
+                (Some((_, c)), _, true) if cc == IntCC::Eq => Some(sext(ty, c).max(0) as u128),
                 (Some((_, c)), false, _) => {
                     let b = if strict { c.checked_sub(1) } else { Some(c) };
                     // For a signed query x is in [0, b] only if b <= smax.
@@ -186,7 +282,7 @@ impl State<'_> {
                 // x <=s c (signed fact, constant): no unsigned bound (x may be negative).
                 (Some((_, c)), true, true) => {
                     let cs = sext(ty, c);
-                    let b = if strict { cs - 1 } else { cs };
+                    let b = if strict { cs.saturating_sub(1) } else { cs };
                     Some(if b < 0 { 0 } else { b as u128 })
                 }
                 (Some(_), true, false) => None,
@@ -200,65 +296,234 @@ impl State<'_> {
         }
         false
     }
-    fn query(&self, cc: IntCC, a: Value, b: Value, cur: Block) -> Option<bool> {
-        for (key, swapped) in [((a, b), false), ((b, a), true)] {
-            if let Some(ks) = self.rel.get(&key) {
-                for &(k, blk) in ks {
-                    if !self.dt.dominates(blk, cur) {
-                        continue;
-                    }
-                    let k = if swapped { k.swap() } else { k };
-                    if implies(k, cc) {
-                        return Some(true);
-                    }
-                    if implies(k, cc.inverse()) {
-                        return Some(false);
+    fn query_relation(&self, cc: IntCC, a: Value, b: Value, cur: Block) -> Option<bool> {
+        if a == b {
+            return Some(order_mask(cc) & 0b010 != 0);
+        }
+        let (key, cc) = if a < b { ((a, b), cc) } else { ((b, a), cc.swap()) };
+        let mut possible = 0b111;
+        for &(known, blk) in self.rel.get(&key)? {
+            if !self.dt.dominates(blk, cur) {
+                continue;
+            }
+            possible &= orders_in_domain(known, cc.is_signed());
+        }
+        decide_order(possible, cc)
+    }
+
+    fn query_base(&self, f: &Function, cc: IntCC, x: Value, y: Value, cur: Block) -> Option<bool> {
+        if let Some(t) = self.query_relation(cc, x, y, cur) {
+            return Some(t);
+        }
+        match (iconst_of(f, x), iconst_of(f, y)) {
+            (None, Some((_, k))) => self.query_constant(f, cc, x, k, cur),
+            (Some((_, k)), None) => self.query_constant(f, cc.swap(), y, k, cur),
+            (Some((ty, a)), Some((_, b))) => {
+                Some(crate::fold::icmp(cc, if cc.is_signed() { ty } else { Type::I128 }, a, b))
+            }
+            _ => None,
+        }
+    }
+
+    fn record_cmp(&mut self, f: &Function, cc: IntCC, x: Value, y: Value, at: Block) {
+        let (a, b) = comparison_sources(f, cc, x, y);
+        self.add_rel(cc, a, b, at);
+        if matches!(cc, IntCC::Eq | IntCC::Ne) && (a, b) != (x, y) {
+            // Equality facts also apply to signed tests on the wide values.
+            self.add_rel(cc, x, y, at);
+        }
+        let (ka, kb) = (iconst_of(f, a), iconst_of(f, b));
+        let mut record_constant = |cc, original, source, k| {
+            self.add_const_rel(cc, original, k, at);
+            if source != original && k <= mask(f.value_type(source), u128::MAX) {
+                self.add_const_rel(cc, source, k, at);
+            }
+        };
+        match (ka, kb) {
+            (None, Some((_, k))) => record_constant(cc, x, a, k),
+            (Some((_, k)), None) => record_constant(cc.swap(), y, b, k),
+            _ => {}
+        }
+        // The upper endpoint of a strict unsigned comparison is nonzero.
+        let positive = match cc {
+            IntCC::Ult => Some((y, b)),
+            IntCC::Ugt => Some((x, a)),
+            IntCC::Ule if ka.is_some_and(|(_, k)| k != 0) => Some((y, b)),
+            IntCC::Uge if kb.is_some_and(|(_, k)| k != 0) => Some((x, a)),
+            _ => None,
+        };
+        if let Some((v, source)) = positive {
+            self.set_fact(v, true, at);
+            if v != source {
+                self.set_fact(source, true, at);
+            }
+        }
+    }
+
+    fn record_condition(&mut self, f: &Function, v: Value, truth: bool, at: Block, depth: u8) {
+        let v = f.resolve(v);
+        self.set_fact(v, truth, at);
+        match f.value_inst_data(v).copied() {
+            Some(InstData::Icmp { cc, args: [x, y] }) => {
+                let cc = if truth { cc } else { cc.inverse() };
+                let (x, y) = (f.resolve(x), f.resolve(y));
+                self.record_cmp(f, cc, x, y, at);
+                if !cc.is_signed() && !matches!(cc, IntCC::Eq | IntCC::Ne) {
+                    for v in [x, y] {
+                        self.record_offset_order(f, v, at);
                     }
                 }
+            }
+            // A true AND has two nonzero operands, a false OR two zero operands.
+            Some(InstData::Binary { op, args })
+                if depth > 0 && op == if truth { BinaryOp::Band } else { BinaryOp::Bor } =>
+            {
+                for arg in args {
+                    self.record_condition(f, arg, truth, at, depth - 1);
+                }
+            }
+            Some(InstData::Overflow { op: op @ (OverflowOp::Uadd | OverflowOp::Usub), args })
+                if !truth && let ValueDef::Result(inst, 1) = f.value_def(v) =>
+            {
+                let result = f.resolve(f.first_result(inst));
+                let a = f.resolve(args[0]);
+                if op == OverflowOp::Uadd {
+                    self.record_cmp(f, IntCC::Ule, a, result, at);
+                    self.record_cmp(f, IntCC::Ule, f.resolve(args[1]), result, at);
+                } else {
+                    self.record_cmp(f, IntCC::Ule, result, a, at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_offset_order(&mut self, f: &Function, v: Value, at: Block) {
+        let Some((base, k)) = unsigned_offset(f, v) else { return };
+        let limit = mask(f.value_type(v), u128::MAX) - k;
+        let source = unsigned_source(f, base);
+        match self.query_constant(f, IntCC::Ule, base, limit, at) {
+            Some(false) => self.add_rel(IntCC::Ult, v, source, at),
+            Some(true) => self.add_rel(IntCC::Ult, source, v, at),
+            None if self.add_no_overflow(f, base, k, false, at)
+                || crate::instcombine::umax_upto(f, base, 0, 2) <= limit =>
+            {
+                self.add_rel(IntCC::Ult, source, v, at);
+            }
+            None => {}
+        }
+    }
+
+    fn proves_order(&self, f: &Function, signed: bool, strict: bool, x: Value, y: Value, cur: Block) -> bool {
+        let cc = less_cc(signed, strict);
+        let (x, y) = comparison_sources(f, cc, x, y);
+        self.query_base(f, cc, x, y, cur)
+            .unwrap_or_else(|| self.proves_transitive_order(f, signed, strict, x, y, cur))
+    }
+
+    /// A two-edge chain is enough for a loop index or subslice with
+    /// `i < mid <= len`. Equality can bridge either order.
+    fn proves_transitive_order(&self, f: &Function, signed: bool, strict: bool, x: Value, y: Value, cur: Block) -> bool {
+        self.upper.get(&x).is_some_and(|bounds| bounds.iter().any(|&(known, mid, at)| {
+            if !self.dt.dominates(at, cur)
+                || (known != IntCC::Eq && known.is_signed() != signed)
+                || (signed && f.value_type(x) != f.value_type(mid))
+            {
+                return false;
+            }
+            let strict = strict && !strict_order(known);
+            self.query_base(f, less_cc(signed, strict), mid, y, cur) == Some(true)
+        }))
+    }
+
+    fn query_cmp(&self, f: &Function, cc: IntCC, x: Value, y: Value, cur: Block) -> Option<bool> {
+        if self.fact_conditions == 0 {
+            return None;
+        }
+        let (a, b) = comparison_sources(f, cc, x, y);
+        if let Some(t) = self.query_base(f, cc, a, b, cur).or_else(|| {
+            if (a, b) != (x, y) { self.query_base(f, cc, x, y, cur) } else { None }
+        }) {
+            return Some(t);
+        }
+        for (want, result) in [(cc, true), (cc.inverse(), false)] {
+            let signed = want.is_signed();
+            let strict = strict_order(want);
+            let (lhs, rhs) = match want {
+                IntCC::Ult | IntCC::Ule | IntCC::Slt | IntCC::Sle => (a, b),
+                IntCC::Ugt | IntCC::Uge | IntCC::Sgt | IntCC::Sge => (b, a),
+                _ => continue,
+            };
+            if self.proves_transitive_order(f, signed, strict, lhs, rhs, cur)
+                || (!signed && self.proves_unsigned_order(f, strict, lhs, rhs, cur))
+            {
+                return Some(result);
             }
         }
         None
     }
+
+    fn proves_unsigned_order(&self, f: &Function, strict: bool, x: Value, y: Value, cur: Block) -> bool {
+        // A narrow or masked index fits when a lower bound on the length
+        // covers the entire range of the index.
+        if self.const_rel.contains_key(&y) {
+            let max = crate::instcombine::umax_upto(f, x, 0, 2);
+            if self.query_constant(f, less_cc(false, strict).swap(), y, max, cur) == Some(true) {
+                return true;
+            }
+        }
+        if let Some(&InstData::Binary { op: BinaryOp::Urem, args: [_, divisor] }) = f.value_inst_data(x)
+            && unsigned_source(f, f.resolve(divisor)) == y
+            && self.query_constant(f, IntCC::Ne, y, 0, cur) == Some(true)
+        {
+            return true;
+        }
+        if let Some(&InstData::Binary { op: BinaryOp::Isub, args: [base, delta] }) = f.value_inst_data(x)
+            && self.proves_order(f, false, false, f.resolve(delta), f.resolve(base), cur)
+            && self.proves_order(f, false, strict, f.resolve(base), y, cur)
+        {
+            // A guarded subtraction is no greater than its left operand.
+            return true;
+        }
+        if let Some((base, k)) = unsigned_offset(f, x) {
+            // base < y implies base + 1 <= y, without overflow.
+            if k == 1 && !strict && self.proves_order(f, false, true, base, y, cur) {
+                return true;
+            }
+            // Adding k lowers the value exactly when it wraps. For
+            // base - C this is the case base >= C.
+            let limit = mask(f.value_type(x), u128::MAX) - k;
+            if self.query_constant(f, IntCC::Ugt, base, limit, cur) == Some(true)
+                && self.proves_order(f, false, false, base, y, cur)
+            {
+                return true;
+            }
+        }
+        if let Some((base, k)) = unsigned_offset(f, y)
+            && self.query_base(f, IntCC::Ule, x, unsigned_source(f, base), cur) == Some(true)
+        {
+            // If base + k does not wrap, base < base + k.
+            let limit = mask(f.value_type(y), u128::MAX) - k;
+            return self.query_constant(f, IntCC::Ule, base, limit, cur) == Some(true)
+                || self.add_no_overflow(f, base, k, false, cur)
+                || crate::instcombine::umax_upto(f, base, 0, 2) <= limit;
+        }
+        false
+    }
 }
 
-/// `z <u n` (a dominating fact) implies `z + 1 <=u n`. Folds the comparisons
-/// that this decides, e.g. the `n < i + 1` slice-start check inside
-/// `for i in 0..n` (`&b[i + 1..]`).
-fn plus_one_bound(f: &Function, st: &State, cc: IntCC, x: Value, y: Value, b: Block) -> Option<bool> {
-    let plus_one = |v: Value| -> Option<Value> {
-        match f.value_inst_data(f.resolve(v)) {
-            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) => {
-                if iconst_of(f, q).is_some_and(|(_, k)| k == 1) {
-                    Some(f.resolve(p))
-                } else if iconst_of(f, p).is_some_and(|(_, k)| k == 1) {
-                    Some(f.resolve(q))
-                } else {
-                    None
-                }
-            }
-            _ => None,
+/// A nonzero constant offset, represented modulo the result's width.
+fn unsigned_offset(f: &Function, v: Value) -> Option<(Value, u128)> {
+    let InstData::Binary { op, args: [a, b] } = *f.value_inst_data(v)? else { return None };
+    let (base, k) = match op {
+        BinaryOp::Iadd => iconst_of(f, b).map(|(_, k)| (a, k)).or_else(|| iconst_of(f, a).map(|(_, k)| (b, k)))?,
+        BinaryOp::Isub => {
+            let (ty, k) = iconst_of(f, b)?;
+            (a, mask(ty, k.wrapping_neg()))
         }
+        _ => return None,
     };
-    let (x, y) = (f.resolve(x), f.resolve(y));
-    // y = z + 1 with z <u x  =>  y <=u x.
-    if let Some(z) = plus_one(y)
-        && st.query(IntCC::Ult, z, x, b) == Some(true) {
-            match cc {
-                IntCC::Ult => return Some(false), // x < y
-                IntCC::Uge => return Some(true),  // x >= y
-                _ => {}
-            }
-        }
-    // x = z + 1 with z <u y  =>  x <=u y.
-    if let Some(z) = plus_one(x)
-        && st.query(IntCC::Ult, z, y, b) == Some(true) {
-            match cc {
-                IntCC::Ugt => return Some(false),
-                IntCC::Ule => return Some(true),
-                _ => {}
-            }
-        }
-    None
+    (k != 0).then(|| (f.resolve(base), k))
 }
 
 /// Normalizes a pure instruction for hashing (in place).
@@ -387,29 +652,7 @@ pub fn cse(f: &mut Function, cx: &PassCtx) -> bool {
                     && let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t)
                     && then_dest.block != else_dest.block
                 {
-                    let cond = f.resolve(cond);
-                    let truth = then_dest.block == b;
-                    st.set_fact(cond, truth, b);
-                    if let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) {
-                        let (x, y) = (f.resolve(x), f.resolve(y));
-                        let cc = if truth { cc } else { cc.inverse() };
-                        st.add_rel(cc, x, y, b);
-                        // An unsigned lower bound above zero makes the value
-                        // itself a true condition (`len >= 2`, then `len != 0`).
-                        let (kx, ky) = (iconst_of(f, x).map(|c| c.1), iconst_of(f, y).map(|c| c.1));
-                        match (kx, ky) {
-                            (None, Some(k)) => st.add_const_rel(cc, x, k, b),
-                            (Some(k), None) => st.add_const_rel(cc.swap(), y, k, b),
-                            _ => {}
-                        }
-                        match (cc, kx, ky) {
-                            (IntCC::Ugt, None, Some(_)) => st.set_fact(x, true, b),
-                            (IntCC::Uge, None, Some(k)) if k >= 1 => st.set_fact(x, true, b),
-                            (IntCC::Ult, Some(_), None) => st.set_fact(y, true, b),
-                            (IntCC::Ule, Some(k), None) if k >= 1 => st.set_fact(y, true, b),
-                            _ => {}
-                        }
-                    }
+                    st.record_condition(f, cond, then_dest.block == b, b, 3);
                 }
                 if has_loads {
                     let pmem = &stack[pi].mem_out;
@@ -1106,14 +1349,7 @@ fn process_block(
             }
             // Conditions implied by dominating branches.
             let known = match d {
-                InstData::Icmp { cc, args: [x, y] } => st.query(cc, x, y, b).or_else(|| st.query_const(f, cc, x, y, b)).or_else(|| plus_one_bound(f, st, cc, x, y, b)).or_else(|| {
-                    // icmp ne/eq x, 0 with a known truth of x.
-                    if matches!(cc, IntCC::Ne | IntCC::Eq) && iconst_of(f, y).is_some_and(|(_, k)| k == 0) {
-                        st.fact(x, b).map(|t| t == (cc == IntCC::Ne))
-                    } else {
-                        None
-                    }
-                }),
+                InstData::Icmp { cc, args: [x, y] } => st.query_cmp(f, cc, x, y, b),
                 InstData::Select { cond, args } => {
                     if let Some(t) = st.fact(cond, b) {
                         let r = f.first_result(inst);
@@ -1178,7 +1414,7 @@ fn process_block(
             // `b - a` is not zero where `a != b` is known (`rest.len()` after
             // `i < len`): a branch on it folds.
             if let InstData::Binary { op: BinaryOp::Isub | BinaryOp::Bxor, args: [x, y] } = d
-                && st.query(IntCC::Ne, x, y, b) == Some(true)
+                && st.query_cmp(f, IntCC::Ne, x, y, b) == Some(true)
             {
                 st.set_fact(f.first_result(inst), true, b);
             }
@@ -1472,6 +1708,308 @@ block2:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_interp::{Val, run_outcome};
+
+    fn check<const N: usize>(
+        src: &str,
+        block: usize,
+        expected: &[Option<u128>],
+        cases: impl IntoIterator<Item = [Val; N]>,
+    ) {
+        let original = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = original.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        let term = f.terminator(f.layout[block]).unwrap();
+        let InstData::Return { args } = *f.inst(term) else { panic!("{f}") };
+        let actual: Vec<_> = f.list(args).iter().map(|&v| iconst_of(f, v).map(|(_, k)| k)).collect();
+        assert_eq!(actual, expected, "{f}");
+        forge_ir::verify::verify_module(&m).unwrap();
+        for args in cases {
+            let before = run_outcome(&original, id, &args, 200).result.unwrap();
+            let after = run_outcome(&m, id, &args, 200).result.unwrap();
+            assert_eq!(before, after, "{args:?}\n{src}");
+        }
+    }
+
+    fn pairs() -> impl Iterator<Item = [Val; 2]> {
+        const VALUES: [i8; 10] = [0, 1, 2, 3, 4, 8, 127, -128, -2, -1];
+        VALUES.into_iter().flat_map(|a| VALUES.into_iter().map(move |b| [Val::i8(a), Val::i8(b)]))
+    }
+
+    #[test]
+    fn composes_order_and_equality_in_the_correct_domain() {
+        for (first, second, query, expected) in [
+            ("ult a, b", "ule b, c", "ult a, c", Some(1)),
+            ("ule a, b", "ult b, c", "uge a, c", Some(0)),
+            ("ule a, b", "ule b, c", "ult a, c", None),
+            ("sle a, b", "slt b, c", "sgt c, a", Some(1)),
+            ("slt a, b", "ule b, c", "ult a, c", None),
+            ("ult a, b", "ule b, c", "slt a, c", None),
+            ("eq a, b", "slt b, c", "slt a, c", Some(1)),
+            ("ule a, b", "ne b, a", "ult a, b", Some(1)),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8 export {{
+block0(a: i8, b: i8, c: i8):
+  zero = iconst.i8 0
+  p = icmp {first}
+  brif p, block1, block3
+block1:
+  q = icmp {second}
+  brif q, block2, block3
+block2:
+  r = icmp {query}
+  return r
+block3:
+  return zero
+}}
+"#);
+            let cases = pairs().flat_map(|[a, b]| [0, 1, 2, 127, -128, -1].map(move |c| [a, b, Val::i8(c)]));
+            check(&src, 2, &[expected], cases);
+        }
+    }
+
+    #[test]
+    fn makes_length_nonzero_only_for_an_unsigned_strict_upper_bound() {
+        for (guard, expected) in [("ult", Some(1)), ("ule", None), ("slt", None)] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(i: i8, len: i8):
+  zero = iconst.i8 0
+  p = icmp {guard} i, len
+  brif p, block1, block2
+block1:
+  r = icmp ult zero, len
+  return r
+block2:
+  return zero
+}}
+"#);
+            check(&src, 1, &[expected], pairs());
+        }
+    }
+
+    #[test]
+    fn order_facts_survive_zero_extension_in_both_directions() {
+        for (narrow_cc, expected) in [("ult", Some(1)), ("slt", None)] {
+            let src = format!(r#"
+func @f(i8, i8, i16) -> i8, i8 export {{
+block0(i: i8, limit: i8, len: i16):
+  zero = iconst.i8 0
+  five = iconst.i16 5
+  p = icmp {narrow_cc} i, limit
+  brif p, block1, block4
+block1:
+  wide_limit = uext.i16 limit
+  q = icmp ule wide_limit, len
+  brif q, block2, block4
+block2:
+  wide_i = uext.i16 i
+  r = icmp ult wide_i, len
+  small = icmp ult wide_i, five
+  brif small, block3, block4
+block3:
+  four = iconst.i8 4
+  s = icmp ugt i, four
+  return r, s
+block4:
+  return zero, zero
+}}
+"#);
+            let cases = pairs().flat_map(|[a, b]| [0, 5, 128, 255, 256, 65535].map(move |c| [a, b, Val::new(Type::I16, c)]));
+            check(&src, 3, &[expected, Some(0)], cases);
+        }
+    }
+
+    #[test]
+    fn path_bounds_cover_the_full_range_of_a_narrow_or_masked_index() {
+        let src = r#"
+func @f(i8, i16, i16) -> i8, i8 export {
+block0(i: i8, j: i16, len: i16):
+  threshold = iconst.i16 256
+  p = icmp uge len, threshold
+  zero = iconst.i8 0
+  brif p, block1, block2
+block1:
+  ix = uext.i16 i
+  mask = iconst.i16 253
+  jx = band j, mask
+  r = icmp ult ix, len
+  s = icmp uge jx, len
+  return r, s
+block2:
+  return zero, zero
+}
+"#;
+        let cases = pairs().flat_map(|[a, b]| [0, 253, 255, 256, 257, 65535].map(move |n| {
+            [a, Val::new(Type::I16, b.bits * 257), Val::new(Type::I16, n)]
+        }));
+        check(src, 1, &[Some(1), Some(0)], cases);
+    }
+
+    #[test]
+    fn modular_offset_comparisons_require_the_wrap_boundary() {
+        for (guard, q1, q2, expected) in [
+            ("uge i, two", "ult i, len", "ult prev, len", Some(1)),
+            ("uge i, one", "ult i, len", "ult prev, len", None),
+            ("uge i, zero", "ult next, len", "ult i, len", None),
+            ("ult i, max", "ult next, len", "ult i, len", Some(1)),
+            ("uge len, two", "ult i, shorter", "ult i, len", Some(1)),
+            ("uge len, one", "ult i, shorter", "ult i, len", None),
+            ("uge i, zero", "ult i, len", "ule next, len", Some(1)),
+            ("uge i, zero", "ule i, len", "ule next, len", None),
+            ("uge i, zero", "ult i, len", "ugt next, i", Some(1)),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(i: i8, len: i8):
+  zero = iconst.i8 0
+  one = iconst.i8 1
+  two = iconst.i8 2
+  max = iconst.i8 255
+  prev = isub i, two
+  next = iadd i, one
+  shorter = isub len, two
+  a = icmp {guard}
+  brif a, block1, block3
+block1:
+  b = icmp {q1}
+  brif b, block2, block3
+block2:
+  r = icmp {q2}
+  return r
+block3:
+  return zero
+}}
+"#);
+            check(&src, 2, &[expected], pairs());
+        }
+    }
+
+    #[test]
+    fn uses_only_the_decisive_outcome_of_a_compound_guard() {
+        for (op, cmp, branch, expected) in [
+            ("bor", "uge", "block2, block1", Some(1)),
+            ("bor", "uge", "block1, block2", None),
+            ("band", "ult", "block1, block2", Some(1)),
+            ("band", "ult", "block2, block1", None),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8 export {{
+block0(i: i8, len: i8, other: i8):
+  p = icmp {cmp} i, len
+  guard = {op} p, other
+  brif guard, {branch}
+block1:
+  r = icmp ugt len, i
+  return r
+block2:
+  zero = iconst.i8 0
+  return zero
+}}
+"#);
+            let cases = pairs().flat_map(|[a, b]| [0, 1, 2, -1].map(move |c| [a, b, Val::i8(c)]));
+            check(&src, 1, &[expected], cases);
+        }
+    }
+
+    #[test]
+    fn checked_arithmetic_uses_the_unsigned_overflow_flag() {
+        for (op, guard, first, query, expected) in [
+            ("uadd", "bor overflow, outside", "uge sum, len", "ult i, len", Some(1)),
+            ("sadd", "bor overflow, outside", "uge sum, len", "ult i, len", None),
+            ("uadd", "bor sum, outside", "uge sum, len", "ult i, len", None),
+            ("usub", "bor overflow, outside", "uge i, len", "ult sum, len", Some(1)),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(i: i8, len: i8):
+  k = iconst.i8 3
+  sum, overflow = {op}_overflow i, k
+  outside = icmp {first}
+  guard = {guard}
+  brif guard, block2, block1
+block1:
+  r = icmp {query}
+  return r
+block2:
+  zero = iconst.i8 0
+  return zero
+}}
+"#);
+            check(&src, 1, &[expected], pairs());
+        }
+    }
+
+    #[test]
+    fn dynamic_remainder_needs_a_nonzero_divisor() {
+        for (guard, expected) in [("brif d, block1, block2", Some(1)), ("jump block1", None)] {
+            let src = format!(r#"
+func @f(i8, i8) -> i8 export {{
+block0(x: i8, d: i8):
+  {guard}
+block1:
+  rem = urem x, d
+  r = icmp ult rem, d
+  return r
+block2:
+  zero = iconst.i8 0
+  return zero
+}}
+"#);
+            check(&src, 1, &[expected], pairs().filter(|args| args[1] != Val::i8(0)));
+        }
+    }
+
+    #[test]
+    fn dynamic_subtraction_requires_an_ordered_delta() {
+        for (guard, expected) in [("ule", Some(1)), ("sle", None)] {
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8 export {{
+block0(i: i8, delta: i8, len: i8):
+  p = icmp {guard} delta, i
+  brif p, block1, block3
+block1:
+  q = icmp ult i, len
+  brif q, block2, block3
+block2:
+  index = isub i, delta
+  r = icmp ult index, len
+  return r
+block3:
+  zero = iconst.i8 0
+  return zero
+}}
+"#);
+            let cases = pairs().flat_map(|[a, b]| [0, 1, 2, 127, -128, -1].map(move |c| [a, b, Val::i8(c)]));
+            check(&src, 2, &[expected], cases);
+        }
+    }
+
+    #[test]
+    fn transitive_facts_do_not_cross_a_join_that_bypasses_a_guard() {
+        let src = r#"
+func @f(i8, i8, i8) -> i8 export {
+block0(i: i8, mid: i8, len: i8):
+  p = icmp ult i, mid
+  brif p, block1, block2
+block1:
+  q = icmp ule mid, len
+  brif q, block2, block3
+block2:
+  r = icmp ult i, len
+  return r
+block3:
+  zero = iconst.i8 0
+  return zero
+}
+"#;
+        let cases = pairs().flat_map(|[a, b]| [0, 1, 2, 127, -128, -1].map(move |c| [a, b, Val::i8(c)]));
+        check(src, 2, &[None], cases);
+    }
 
     #[test]
     fn constant_comparisons_fold_only_on_the_proving_path() {

@@ -10,8 +10,8 @@
 //! that the caller immediately matches on.
 //!
 //! A block `b` qualifies when its non-terminator instructions are pure and
-//! used only inside `b`, its branch condition folds to a constant once the
-//! params are replaced by an incoming edge's (constant) arguments, it is not
+//! used only inside `b`, its branch condition is known on an incoming
+//! edge after substituting that edge's arguments, it is not
 //! a loop header, and every use of its params outside `b` lies in the
 //! dominator subtree of a successor whose only predecessor is `b`. Such a
 //! successor receives new params carrying `b`'s params, so dominance is
@@ -1372,6 +1372,124 @@ fn lift_constants(f: &mut Function, b: Block, entry: Block) -> bool {
 /// was (it only ruled a candidate out).
 type ThreadAnalyses = (std::rc::Rc<crate::util::Analyses>, IncomingEdges);
 
+#[derive(Clone, Copy)]
+enum EdgeTest {
+    Pair(IntCC, Value, Value),
+    Constant(IntCC, Value, u128),
+}
+
+impl EdgeTest {
+    fn compare(f: &Function, cc: IntCC, a: Value, b: Value) -> Self {
+        if let Some((_, k)) = iconst_of(f, b) {
+            Self::Constant(cc, a, k)
+        } else if let Some((_, k)) = iconst_of(f, a) {
+            Self::Constant(cc.swap(), b, k)
+        } else {
+            Self::Pair(cc, a, b)
+        }
+    }
+
+    fn under(self, f: &Function, guard: Value, truth: bool) -> Option<bool> {
+        use EdgeTest::{Constant, Pair};
+        use crate::cse::{compare_under_constant, compare_under_relation};
+        let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(guard) else {
+            if let Constant(q, v, bound) = self
+                && v == guard
+            {
+                let cc = if truth { IntCC::Ne } else { IntCC::Eq };
+                return compare_under_constant(f.value_type(v), (cc, 0), (q, bound));
+            }
+            return None;
+        };
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        let cc = if truth { cc } else { cc.inverse() };
+        match self {
+            Pair(q, a, b) if (a, b) == (x, y) => compare_under_relation(cc, q),
+            Pair(q, a, b) if (a, b) == (y, x) => compare_under_relation(cc.swap(), q),
+            Constant(q, v, bound) if v == x || v == y => {
+                let (op, other) = if v == x { (cc, y) } else { (cc.swap(), x) };
+                let known = if let Some((_, k)) = iconst_of(f, other) {
+                    (op, k)
+                } else if op == IntCC::Ugt {
+                    // The strict upper endpoint is nonzero in unsigned order.
+                    (IntCC::Ne, 0)
+                } else {
+                    return None;
+                };
+                compare_under_constant(f.value_type(v), known, (q, bound))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Substitute block parameters just once. A comparison passed in as an
+/// argument was already evaluated before entry, so its operands stay as is.
+fn incoming_test(f: &Function, b: Block, body: &[Inst], cond: Value, args: &[Value]) -> Option<(Value, EdgeTest)> {
+    let subst = |v| match f.value_def(v) {
+        ValueDef::Param(pb, i) if pb == b => f.resolve(args[i as usize]),
+        _ => f.resolve(v),
+    };
+    let arg = subst(cond);
+    let test = if let Some(i) = f.value_inst(arg)
+        && let InstData::Icmp { cc, args: [a, c] } = *f.inst(i)
+    {
+        let (a, c) = (f.resolve(a), f.resolve(c));
+        let (a, c) = if body.contains(&i) {
+            let (x, y) = (subst(a), subst(c));
+            // This path is for checks that depend on incoming arguments.
+            if (x, y) == (a, c) {
+                return None;
+            }
+            (x, y)
+        } else if arg != cond {
+            (a, c)
+        } else {
+            return None;
+        };
+        EdgeTest::compare(f, cc, a, c)
+    } else if arg != cond {
+        EdgeTest::Constant(IntCC::Ne, arg, 0)
+    } else {
+        return None;
+    };
+    Some((arg, test))
+}
+
+/// Try the actual incoming edge first, then nearby dominating edges.
+/// The latter need a unique incoming edge to establish the branch outcome.
+fn thread_from_guard(
+    f: &Function,
+    incoming: &IncomingEdges,
+    dt: &forge_ir::analysis::DomTree,
+    mut from: Block,
+    (pt, e): (Inst, u32),
+    (cond, query): (Value, EdgeTest),
+) -> Option<usize> {
+    let on_edge = |term, e| {
+        let InstData::Brif { cond: guard, .. } = *f.inst(term) else { return None };
+        let truth = e == 0;
+        let guard = f.resolve(guard);
+        if guard == cond {
+            return Some(usize::from(!truth));
+        }
+        query.under(f, guard, truth).map(|t| usize::from(!t))
+    };
+    if let Some(t) = on_edge(pt, e) {
+        return Some(t);
+    }
+    for _ in 0..4 {
+        let parent = dt.idom(from)?;
+        if let &[(t, e)] = &incoming[from.index()]
+            && let Some(t) = on_edge(t, e)
+        {
+            return Some(t);
+        }
+        from = parent;
+    }
+    None
+}
+
 /// The branch edge taken for these incoming parameters. A nonzero bit
 /// decides a brif even if the payload bits vary. A switch takes its
 /// default if every case conflicts with at least one known tag bit.
@@ -1428,12 +1546,26 @@ fn thread_one(f: &mut Function, skip: &mut BitSet, analyses: &mut Option<ThreadA
             continue;
         }
         let mut threads: SmallVec<[(Inst, u32, usize); 4]> = SmallVec::new();
+        // Both lists are in source layout order. IncomingEdges also keeps
+        // duplicates when two arms from one predecessor enter this block.
+        let mut preds = cfg.preds(b).iter().copied();
+        let mut from = preds.next();
         for &(pt, e) in &incoming[b.index()] {
+            if from.and_then(|source| f.terminator(source)) != Some(pt) {
+                from = preds.by_ref().find(|&source| f.terminator(source) == Some(pt));
+            }
             if e == 1 && matches!(f.inst(pt), InstData::Invoke { .. }) {
                 continue;
             }
             let args = f.list(edge(f, pt, e as usize).args);
-            let Some(target) = thread_target(f, b, term, body, cond, args) else { continue };
+            let target = thread_target(f, b, term, body, cond, args).or_else(|| {
+                if !matches!(f.inst(term), InstData::Brif { .. }) {
+                    return None;
+                }
+                let query = incoming_test(f, b, body, cond, args)?;
+                thread_from_guard(f, &incoming, dt, from?, (pt, e), query)
+            });
+            let Some(target) = target else { continue };
             // Args of the target edge must be computable on the threaded edge.
             let tbc = edge(f, term, target);
             let ok = f.list(tbc.args).iter().all(|&a| {
@@ -1732,6 +1864,123 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn threads_only_the_edge_whose_comparison_proves_the_parameter_guard() {
+        for (guard, target) in [("ugt len, i", Some(0)), ("ule len, i", Some(1)), ("sgt len, i", None)] {
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8 export {{
+block0(i: i8, len: i8, other: i8):
+  guard = icmp {guard}
+  brif guard, block1(i, len), block1(other, len)
+block1(index: i8, length: i8):
+  in_bounds = icmp ult index, length
+  brif in_bounds, block2(index), block3
+block2(value: i8):
+  return value
+block3:
+  result = iconst.i8 42
+  return result
+}}
+"#);
+            let before = parse_module(&src).unwrap();
+            let mut m = before.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let &[entry, merge, ok, fail] = f.layout.as_slice() else { panic!("{f}") };
+            assert_eq!(jump_thread(f), target.is_some(), "{f}");
+            let term = f.terminator(entry).unwrap();
+            assert_eq!(edge(f, term, 0).block, target.map_or(merge, |t| [ok, fail][t]));
+            assert_eq!(edge(f, term, 1).block, merge);
+            verify_guards(&before, &m, id);
+        }
+    }
+
+    #[test]
+    fn threads_parameter_bounds_with_a_dominating_length_guard() {
+        for (guard, index, thread) in [
+            ("brif len, block1, block2", 0, true),
+            ("brif len, block1, block2", 1, false),
+            ("brif sufficient, block1, block2", 3, true),
+            ("brif sufficient, block1, block2", 4, false),
+        ] {
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8 export {{
+block0(i: i8, len: i8, other: i8):
+  fixed = iconst.i8 {index}
+  four = iconst.i8 4
+  sufficient = icmp uge len, four
+  {guard}
+block1:
+  jump block3(fixed, len)
+block2:
+  jump block3(i, other)
+block3(index: i8, length: i8):
+  in_bounds = icmp ult index, length
+  brif in_bounds, block4(index), block5
+block4(value: i8):
+  return value
+block5:
+  result = iconst.i8 42
+  return result
+}}
+"#);
+            let before = parse_module(&src).unwrap();
+            let mut m = before.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let (nonempty, merge, ok) = (f.layout[1], f.layout[3], f.layout[4]);
+            assert_eq!(jump_thread(f), thread, "{f}");
+            let term = f.terminator(nonempty).unwrap();
+            assert_eq!(edge(f, term, 0).block, if thread { ok } else { merge });
+            verify_guards(&before, &m, id);
+        }
+    }
+
+    #[test]
+    fn guard_from_one_side_of_a_join_cannot_thread_the_join() {
+        let before = parse_module(r#"
+func @f(i8, i8, i8) -> i8 export {
+block0(i: i8, len: i8, other: i8):
+  brif other, block1, block2
+block1:
+  guard = icmp ult i, len
+  brif guard, block3, block4
+block2:
+  jump block3
+block3:
+  jump block5(i, len)
+block4:
+  jump block5(other, len)
+block5(index: i8, length: i8):
+  in_bounds = icmp ult index, length
+  brif in_bounds, block6(index), block7
+block6(value: i8):
+  return value
+block7:
+  result = iconst.i8 42
+  return result
+}
+"#).unwrap();
+        let mut m = before.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(!jump_thread(m.bodies[id.index()].as_mut().unwrap()));
+        verify_guards(&before, &m, id);
+    }
+
+    fn verify_guards(before: &Module, after: &Module, id: FuncId) {
+        verify_module(after).unwrap();
+        for i in [0, 1, 3, 4, 127, -128, -1] {
+            for len in [0, 1, 3, 4, 127, -128, -1] {
+                for other in [0, 1, -1] {
+                    let args = [Val::i8(i), Val::i8(len), Val::i8(other)];
+                    let org = run_outcome(before, id, &args, 100);
+                    let opt = run_outcome(after, id, &args, 100);
+                    check_refines(&org, &opt).unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn known_tag_bits_bypass_only_decided_edges() {
