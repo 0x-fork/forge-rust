@@ -34,13 +34,13 @@ const FACTOR: usize = 4;
 const MAX_BODY: usize = 24;
 
 /// Direction and guard distance of a step: (counts down, `FACTOR * |step|`),
-/// or `None` if that distance does not fit `ty`.
+/// or `None` if that distance does not fit `ty` or its IR immediate.
 fn guard_distance(ty: Type, step: u128) -> Option<(bool, u128)> {
     let step = mask(ty, step);
     let down = sext(ty, step) < 0;
     let mag = if down { mask(ty, step.wrapping_neg()) } else { step };
     let dist = mag.checked_mul(FACTOR as u128)?;
-    (mag != 0 && mask(ty, dist) == dist).then_some((down, dist))
+    (mag != 0 && mask(ty, dist) == dist && const_data(ty, dist).is_some()).then_some((down, dist))
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -270,7 +270,9 @@ fn reductions(f: &Function, p: &Plan, body: &[Inst], back: &[Value], exit_args: 
         if uses.get(&pr).copied().unwrap_or(0) != 1 || uses.get(&nv).copied().unwrap_or(0) != 0 {
             continue;
         }
-        if back.iter().enumerate().any(|(k, &v)| k != r && f.resolve(v) == nv) {
+        // Another IV carrying either value needs the full sum for that
+        // iteration. A single lane's partial would be observable there.
+        if back.iter().enumerate().any(|(k, &v)| k != r && [pr, nv].contains(&f.resolve(v))) {
             continue;
         }
         if exit_args.iter().any(|&v| f.resolve(v) == pr) {
@@ -281,9 +283,37 @@ fn reductions(f: &Function, p: &Plan, body: &[Inst], back: &[Value], exit_args: 
     out
 }
 
+/// At each group test an aligned ascending IV is still a multiple of
+/// `span`. Thus `(end - iv) mod 2^w < span` exactly when end and iv
+/// have the same bits above the group boundary. Compute those bits of
+/// end once on entry, including when the counter will wrap.
+fn aligned_limit(f: &mut Function, p: &Plan, ty: Type, span: u128) -> Option<Value> {
+    if !span.is_power_of_two() || ty.bits() > 64 {
+        return None;
+    }
+    let ana = analyses(f);
+    let mut entries = ana.cfg.preds(p.h).iter().copied().filter(|&pred| pred != p.b);
+    let pre = entries.next()?;
+    if entries.next().is_some() {
+        return None;
+    }
+    let InstData::Jump { dest } = *f.inst(f.terminator(pre)?) else { return None };
+    let (_, start) = iconst_of(f, f.list(dest.args)[p.iv])?;
+    if start & (span - 1) != 0 {
+        return None;
+    }
+    let (ki, kv) = make_const(f, ty, mask(ty, !(span - 1)))?;
+    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [p.end, kv] }, ty);
+    let at = f.end_insert_pos(pre);
+    f.blocks[pre.index()].insts.splice(at..at, [ki, ai]);
+    Some(av)
+}
+
 fn apply(f: &mut Function, p: &Plan) {
     let (h, b) = (p.h, p.b);
     let ty = f.value_type(f.block_params(h)[p.iv]);
+    let (down, dist) = guard_distance(ty, p.step).expect("checked by find");
+    let limit = if down { None } else { aligned_limit(f, p, ty, dist) };
     let hparams: SmallVec<[Value; 8]> = SmallVec::from_slice(f.block_params(h));
     let single = h == b;
     let body: Vec<Inst> = if single {
@@ -313,13 +343,17 @@ fn apply(f: &mut Function, p: &Plan) {
     let u = f.create_block();
     let div = dparams[p.iv];
     // Distance left to `end`, in the direction the induction value moves.
-    let (down, dist) = guard_distance(ty, p.step).expect("checked by find");
-    let left = if down { [div, p.end] } else { [p.end, div] };
-    let (ri, rv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: left }, ty);
-    let (ki, kv) = make_const(f, ty, dist).unwrap();
-    let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Uge, args: [rv, kv] }, Type::I8);
-    f.append_inst(d, ri);
-    f.append_inst(d, ki);
+    let cmp = if let Some(end) = limit {
+        InstData::Icmp { cc: IntCC::Ne, args: [div, end] }
+    } else {
+        let left = if down { [div, p.end] } else { [p.end, div] };
+        let (ri, rv) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: left }, ty);
+        let (ki, kv) = make_const(f, ty, dist).unwrap();
+        f.append_inst(d, ri);
+        f.append_inst(d, ki);
+        InstData::Icmp { cc: IntCC::Uge, args: [rv, kv] }
+    };
+    let (ci, cv) = make1(f, cmp, Type::I8);
     f.append_inst(d, ci);
     // Combines partial sums `parts[k]` of reduction k into one value each,
     // appended to block `blk`.
@@ -473,4 +507,91 @@ fn apply(f: &mut Function, p: &Plan) {
     let pos = f.layout.iter().position(|&x| x == h).unwrap();
     f.layout.insert(pos, u);
     f.layout.insert(pos, d);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Interpreter, Val};
+
+    fn unroll(original: &Module) -> (Module, bool) {
+        forge_ir::verify::verify_module(original).unwrap();
+        let mut m = original.clone();
+        let id = m.decls.func_by_name("sum").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let changed = crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        (m, changed)
+    }
+
+    #[test]
+    fn aligned_ascending_loops_test_a_limit_computed_on_entry() {
+        let prefix = r#"
+func @sum(i8) -> i64 export {
+block0(end: i8):
+  start = iconst.i8 248
+  step = iconst.i8 2
+  zero = iconst.i64 0
+  jump block1(start, zero)
+block1(i: i8, acc: i64):
+"#;
+        let body = "  word = uext.i64 i\n  sum = iadd acc, word\n  next = iadd i, step\n";
+        let exit = "block3(out: i64):\n  return out\n}";
+        let top = format!("{prefix}  more = icmp ne i, end\n  brif more, block2, block3(acc)\nblock2:\n{body}  jump block1(next, sum)\n{exit}");
+        let bottom = format!("{prefix}{body}  more = icmp ne next, end\n  brif more, block1(next, sum), block3(sum)\n{exit}");
+        for src in [top, bottom] {
+            for (start, step, align) in [(248, 2, true), (250, 2, false), (240, 3, false)] {
+                let src = src.replace("iconst.i8 248", &format!("iconst.i8 {start}"))
+                    .replace("step = iconst.i8 2", &format!("step = iconst.i8 {step}"));
+                let orig = forge_ir::parse::parse_module(&src).unwrap();
+                let (m, changed) = unroll(&orig);
+                assert!(changed);
+                let f = m.body(m.decls.func_by_name("sum").unwrap()).unwrap();
+                let entry = f.entry_block().unwrap();
+                assert_eq!(f.block_insts(entry).iter().any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Band, .. })), align);
+                assert_eq!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Uge, .. })), !align);
+                for trips in 0..=32 {
+                    let end = Val::i8((start + trips * step) as i8);
+                    let eval = |m: &Module| Interpreter::new(m).call("sum", &[end]).unwrap();
+                    assert_eq!(eval(&orig), eval(&m), "start={start} step={step} trips={trips}");
+                }
+            }
+            let cold = src.replace("block1(i: i8, acc: i64):", "block1(i: i8, acc: i64): cold");
+            assert!(!unroll(&forge_ir::parse::parse_module(&cold).unwrap()).1);
+        }
+    }
+
+    #[test]
+    fn a_lagging_sum_needs_the_full_previous_iteration() {
+        let orig = forge_ir::parse::parse_module(r#"
+func @sum(i64) -> i64 export {
+block0(end: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, zero, zero)
+block1(i: i64, sum: i64, previous: i64):
+  more = icmp ne i, end
+  brif more, block2, block3
+block2:
+  next = iadd i, one
+  total = iadd sum, i
+  jump block1(next, total, sum)
+block3:
+  return previous
+}"#).unwrap();
+        let (m, changed) = unroll(&orig);
+        assert!(changed);
+        for n in 0..20 {
+            let eval = |m: &Module| Interpreter::new(m).call("sum", &[Val::i64(n)]).unwrap();
+            assert_eq!(eval(&orig), eval(&m), "n={n}");
+        }
+    }
+
+    #[test]
+    fn a_guard_must_fit_the_counter_and_the_constant_encoding() {
+        assert_eq!(guard_distance(Type::I64, i64::MIN as u128), None);
+        assert_eq!(guard_distance(Type::I128, 1 << 61), None);
+        assert_eq!(guard_distance(Type::I128, (-(1i128 << 61)) as u128), None);
+        assert_eq!(guard_distance(Type::I128, 1 << 60), Some((false, 1 << 62)));
+    }
 }
