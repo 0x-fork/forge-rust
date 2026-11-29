@@ -1,4 +1,4 @@
-//! Vector loads of 16 bytes that were copied as two words.
+//! Vector loads of 16 bytes assembled from adjacent scalar loads.
 //!
 //! ```text
 //! a = load.i64 p               v = load.v128 p
@@ -13,13 +13,12 @@
 //! costs two stores and a 16-byte reload the store buffer cannot forward
 //! (memchr's memmem prefilter does two per step).
 //!
-//! The pattern is matched inside one block: the two stores come right
-//! before the vector load, and nothing writes memory between the word loads
-//! and the stores, so the 16 bytes at `p` are still the ones the words held.
-//! Both targets are little-endian: the word at the lower address is the low
-//! half.
+//! Two 64-bit or four 32-bit loads may pass through a temporary or through
+//! lane inserts. Both targets are little-endian: the lowest address supplies
+//! lane zero.
 
 use forge_ir::*;
+use smallvec::SmallVec;
 
 use crate::util::*;
 
@@ -55,17 +54,23 @@ pub fn run(f: &mut Function) -> bool {
 }
 
 /// Combine words assembled into a vector even when the loads are in a
-/// dominating block. Put the wide load at the first word: only events
-/// *between* the two reads can make their contents disagree.
+/// dominating block. Put the wide load at the first word and check for
+/// interfering instructions between the scalar reads.
 fn join_loaded_lanes(f: &mut Function) -> bool {
     let mut matches = Vec::new();
+    let mut uses = None;
     for (_, i) in f.layout_insts() {
-        let InstData::InsertLane { shape: VecShape::I64x2, lane: 1, args: [base, high] } = *f.inst(i) else { continue };
-        let Some(&InstData::Splat { shape: VecShape::I64x2, arg: low }) = f.value_inst_data(f.resolve(base)) else { continue };
-        if let (Some((a, fa, pa, off)), Some((b, fb, pb, high_off))) = (word_load(f, low), word_load(f, high))
-            && pa == pb && off.checked_add(8) == Some(high_off)
+        let InstData::InsertLane { shape, .. } = *f.inst(i) else { continue };
+        let count = match shape {
+            VecShape::I32x4 => 4,
+            VecShape::I64x2 => 2,
+            _ => continue,
+        };
+        if let Some((lanes, bases)) = inserted_lanes(f, i, shape, count)
+            && let Some((loads, addr, offset, flags)) = wide_load(f, &lanes[..count], shape.lane_ty())
+            && (count == 2 || bases.iter().all(|v| uses.get_or_insert_with(|| use_counts(f))[v.index()] == 1))
         {
-            matches.push((i, a, b, pa, off, fa.common(fb).widened()));
+            matches.push((i, loads, addr, offset, flags));
         }
     }
     if matches.is_empty() { return false }
@@ -77,17 +82,22 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
     }
     let mut loads = Vec::new();
     let mut removed = BitSet::new(f.insts.len());
-    for (assemble, a, b, addr, offset, flags) in matches {
-        let (block, left) = positions[a.index()];
-        let (other, right) = positions[b.index()];
-        if block != other || left.abs_diff(right) > WINDOW {
+    for (assemble, parts, addr, offset, flags) in matches {
+        let (block, index) = positions[parts[0].index()];
+        if !block.is_valid() || parts[1..].iter().any(|i| positions[i.index()].0 != block) {
             continue;
         }
-        let first = left.min(right);
-        let between = &f.block_insts(block)[first + 1..left.max(right)];
+        let (first, last) = parts[1..].iter().fold((index, index), |(lo, hi), i| {
+            let pos = positions[i.index()].1;
+            (lo.min(pos), hi.max(pos))
+        });
+        if last - first > WINDOW {
+            continue;
+        }
+        let between = &f.block_insts(block)[first + 1..last];
         if !between.iter().all(|&i| {
             let d = f.inst(i);
-            d.is_pure() || matches!(d, InstData::Load { flags, .. }
+            parts.contains(&i) || d.is_pure() || matches!(d, InstData::Load { flags, .. }
                 if flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE))
         }) {
             continue;
@@ -110,17 +120,57 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
     true
 }
 
-fn word_load(f: &Function, v: Value) -> Option<(Inst, MemFlags, Value, i32)> {
+/// A splat supplies the one lane the inserts leave alone. Collect the
+/// intermediate vectors so the caller can check that their construction dies.
+fn inserted_lanes(f: &Function, mut i: Inst, shape: VecShape, count: usize) -> Option<([Value; 4], SmallVec<[Value; 3]>)> {
+    let mut lanes = [Value::INVALID; 4];
+    let mut bases = SmallVec::new();
+    for _ in 1..count {
+        let InstData::InsertLane { shape: sh, lane, args: [base, value] } = *f.inst(i) else { return None };
+        let k = lane as usize;
+        if sh != shape || k >= count || lanes[k].is_valid() {
+            return None;
+        }
+        lanes[k] = value;
+        let base = f.resolve(base);
+        i = f.value_inst(base)?;
+        bases.push(base);
+    }
+    let InstData::Splat { shape: sh, arg } = *f.inst(i) else { return None };
+    if sh != shape {
+        return None;
+    }
+    *lanes[..count].iter_mut().find(|v| !v.is_valid())? = arg;
+    Some((lanes, bases))
+}
+
+fn lane_load(f: &Function, v: Value, ty: Type) -> Option<(Inst, MemFlags, Value, i32)> {
     let i = f.value_inst(f.resolve(v))?;
     match *f.inst(i) {
-        InstData::Load { ty: Type::I64, flags, addr, offset } if !flags.contains(MemFlags::VOLATILE) => {
+        InstData::Load { ty: t, flags, addr, offset } if t == ty && !flags.contains(MemFlags::VOLATILE) => {
             Some((i, flags, f.resolve(addr), offset))
         }
         _ => None,
     }
 }
 
-/// The vector load at position `k` of `b` reads two words just stored:
+/// Find one contiguous 16-byte read supplying the lanes in address order.
+fn wide_load(f: &Function, lanes: &[Value], ty: Type) -> Option<(SmallVec<[Inst; 4]>, Value, i32, MemFlags)> {
+    let (first, mut flags, addr, offset) = lane_load(f, lanes[0], ty)?;
+    let mut loads = SmallVec::new();
+    loads.push(first);
+    for (k, &v) in lanes.iter().enumerate().skip(1) {
+        let (i, fl, a, off) = lane_load(f, v, ty)?;
+        if a != addr || i64::from(off) != i64::from(offset) + k as i64 * i64::from(ty.bytes()) {
+            return None;
+        }
+        loads.push(i);
+        flags = flags.common(fl);
+    }
+    Some((loads, addr, offset, flags.widened()))
+}
+
+/// The vector load at position `k` of `b` reads lanes just stored:
 /// returns the address they were loaded from (base, offset), the flags of
 /// the vector load to make and the position to put it at.
 fn find(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags, usize)> {
@@ -129,40 +179,46 @@ fn find(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags, usize
     if flags.contains(MemFlags::VOLATILE) {
         return None;
     }
+    let InstData::Store { value, .. } = *f.inst(insts[k - 1]) else { return None };
+    let ty = f.value_type(value);
+    let count = match ty {
+        Type::I32 => 4,
+        Type::I64 => 2,
+        _ => return None,
+    };
+    let at = k.checked_sub(count)?;
     let addr = f.resolve(addr);
-    let mut halves = [None; 2];
-    for &s in &insts[k - 2..k] {
+    let bytes = i64::from(ty.bytes());
+    let mut lanes = [Value::INVALID; 4];
+    for &s in &insts[at..k] {
         let InstData::Store { flags: sf, value, addr: sa, offset: so } = *f.inst(s) else { return None };
-        if sf.contains(MemFlags::VOLATILE) || f.resolve(sa) != addr {
+        let rel = i64::from(so) - i64::from(offset);
+        if sf.contains(MemFlags::VOLATILE) || f.resolve(sa) != addr || !(0..16).contains(&rel) || rel % bytes != 0 {
             return None;
         }
-        let v = f.resolve(value);
-        if f.value_type(v) != Type::I64 {
+        let lane = &mut lanes[(rel / bytes) as usize];
+        if lane.is_valid() {
             return None;
         }
-        match so as i64 - offset as i64 {
-            0 => halves[0] = Some(v),
-            8 => halves[1] = Some(v),
-            _ => return None,
+        *lane = value;
+    }
+    let (parts, source, source_off, flags) = wide_load(f, &lanes[..count], ty)?;
+    // The lanes were loaded in this block. Delay the wide load only as far
+    // as the first store, with no intervening write or observable access.
+    let start = at.saturating_sub(WINDOW);
+    let mut seen = 0;
+    for &i in insts[start..at].iter().rev() {
+        let d = f.inst(i);
+        if parts.contains(&i) {
+            seen += 1;
+            if seen == count {
+                return Some((source, source_off, flags, at));
+            }
+        } else if !(d.is_pure() || matches!(d, InstData::Load { flags, .. } if !flags.contains(MemFlags::VOLATILE))) {
+            break;
         }
     }
-    let (Some(lo), Some(hi)) = (halves[0], halves[1]) else { return None };
-    let (il, fl, pl, ol) = word_load(f, lo)?;
-    let (ih, fh, ph, oh) = word_load(f, hi)?;
-    if pl != ph || oh as i64 != ol as i64 + 8 {
-        return None;
-    }
-    // Both words are loaded in this block, and nothing is written between
-    // the first of them and the stores.
-    let start = (k - 2).saturating_sub(WINDOW);
-    let at = k - 2;
-    let pos_l = insts[start..at].iter().position(|&x| x == il)?;
-    let pos_h = insts[start..at].iter().position(|&x| x == ih)?;
-    let first = start + pos_l.min(pos_h);
-    if insts[first..at].iter().any(|&x| f.inst(x).writes_memory()) {
-        return None;
-    }
-    Some((pl, ol, fl.common(fh).widened(), at))
+    None
 }
 
 /// Two adjacent 4-byte loads put together as `lo | hi << 32` are one
@@ -240,4 +296,104 @@ fn find_halves(f: &Function, b: Block, k: usize) -> Option<(Value, i32, MemFlags
         return Some((pl, ol, fl.common(fh).widened()));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    const READ: &str = r#"
+func @read(i64) -> v128 local {
+  ss0 = slot 16 align 16
+block0(p: i64):
+  a = load.i32 notrap aligned p+4
+  d = load.i32 notrap aligned p+16
+  b = load.i32 aligned p+8
+  c = load.i32 notrap aligned p+12
+  ASSEMBLE
+  return result
+}
+func @drive() -> v128 export {
+  ss0 = slot 32 align 16
+block0:
+  p = stack_addr ss0
+  a = iconst.i32 16909060
+  b = iconst.i32 84281096
+  c = iconst.i32 151653132
+  d = iconst.i32 219025168
+  store a, p
+  store a, p+4
+  store b, p+8
+  store c, p+12
+  store d, p+16
+  store a, p+20
+  result = call @read(p)
+  return result
+}
+"#;
+
+    const THROUGH_SLOT: &str = "
+  tmp = stack_addr ss0
+  store c, tmp+8
+  store b, tmp+4
+  store a, tmp
+  store d, tmp+12
+  result = load.v128 notrap aligned tmp";
+
+    const THROUGH_LANES: &str = "
+  splat = splat.i32x4 b
+  first = insertlane.i32x4 splat, d, 3
+  second = insertlane.i32x4 first, a, 0
+  result = insertlane.i32x4 second, c, 2";
+
+    fn check(source: &str, should_widen: bool) {
+        let original = parse_module(source).unwrap();
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let id = optimized.decls.func_by_name("read").unwrap();
+        let f = optimized.bodies[id.index()].as_mut().unwrap();
+        assert_eq!(run(f), should_widen, "{source}");
+        if should_widen {
+            let p = f.block_params(f.entry_block().unwrap())[0];
+            assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i),
+                InstData::Load { ty: Type::V128, addr, offset: 4, flags }
+                if addr == p && flags == MemFlags::default()
+            )));
+            let cx = crate::PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::run_passes(&["dse", "dce"], f, &cx);
+            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
+            assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::InsertLane { .. } | InstData::Store { .. })));
+        }
+        verify_module(&optimized).unwrap();
+        let driver = original.decls.func_by_name("drive").unwrap();
+        let before = run_outcome(&original, driver, &[], 1000);
+        assert!(before.result.is_ok(), "{:?}", before.result);
+        check_refines(&before, &run_outcome(&optimized, driver, &[], 1000)).unwrap();
+    }
+
+    #[test]
+    fn four_words_through_a_slot_or_lane_inserts_become_one_load() {
+        for assembly in [THROUGH_SLOT, THROUGH_LANES] {
+            check(&READ.replace("ASSEMBLE", assembly), true);
+        }
+    }
+
+    #[test]
+    fn four_word_load_preserves_aliasing_and_ordered_accesses() {
+        for assembly in [THROUGH_SLOT, THROUGH_LANES] {
+            let source = READ.replace("ASSEMBLE", assembly);
+            for blocked in [
+                source.replace("  b = load", "  store a, p+8\n  b = load"),
+                source.replace("  b = load", "  ignored = atomic_load.i32 acquire p\n  b = load"),
+                source.replace("load.i32 aligned p+8", "load.i32 volatile aligned p+8"),
+                source.replace("d = load.i32 notrap aligned p+16", "d = load.i32 notrap aligned p+20"),
+            ] {
+                check(&blocked, false);
+            }
+        }
+        check(&READ.replace("ASSEMBLE", &THROUGH_LANES.replace("c, 2", "c, 3")), false);
+        check(&READ.replace("ASSEMBLE", &THROUGH_LANES.replace("  result =", "  store first, p\n  result =")), false);
+    }
 }

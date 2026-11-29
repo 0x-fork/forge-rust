@@ -12,15 +12,13 @@
 //!   is built directly in `D`: the stores sink to the copy, write `D`, and
 //!   the copy disappears (e.g. `Box::new` builds the value before
 //!   `__rust_alloc` returns its destination, `Vec::push` before the vector
-//!   has grown). Bytes of `S` that no
-//!   store writes are uninitialized, so leaving `D`'s old bytes there is a
-//!   refinement. With no store at all, the copy just goes. One of the
-//!   writes may be a copy into the slot (`Entry { generation, value }`
+//!   has grown). Uninitialized bytes in `S` can leave the old bytes in
+//!   `D` intact. With no writes at all, the copy just goes. One of the
+//!   writes may be a fill or a copy into the slot (`Entry { generation, value }`
 //!   around a large `value`, `Some(x)`, `Ok(x)`: the value is copied into
 //!   the temporary, a header is stored next to it, and the whole is copied
-//!   out): it moves to the final copy like the stores and reads its source
-//!   there, when nothing on the way from the one to the other can write
-//!   that source.
+//!   out). It moves to the final copy like the stores. A copy reads its
+//!   source there when nothing on the way can write that source.
 //! * **Slot merging.** A temporary slot `S` that is written, then copied
 //!   whole into a range of another slot `D` (`memcpy D+k, S, n`), and not
 //!   used again, is that range of `D` from the start when nothing reads or
@@ -266,8 +264,8 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
     let dt = ana.dt();
     let ns = f.slots.len();
     // Per slot: the single copy out of it, and whether it is otherwise read;
-    // the single copy into it.
-    let mut copy_in: Vec<Option<(Block, Inst)>> = vec![None; ns];
+    // the single bulk write into it.
+    let mut bulk_in: Vec<Option<(Block, Inst)>> = vec![None; ns];
     let mut copy_out: Vec<Option<(Block, Inst)>> = vec![None; ns];
     let mut bad = BitSet::new(ns);
     let slot_of = |f: &Function, v: Value| {
@@ -291,15 +289,18 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                 }
                 InstData::MemOp { kind, args: [d, s, n] } => {
                     if let Some(sd) = slot_of(f, d) {
-                        // One copy from elsewhere may fill the slot; any
-                        // other memory operation: not "stores only".
-                        if kind != MemOpKind::Copy || const_len(f, n).is_none() || copy_in[sd.index()].is_some() || slot_of(f, s) == Some(sd) {
+                        // One fill or copy from elsewhere may write the slot.
+                        if !matches!(kind, MemOpKind::Copy | MemOpKind::Set)
+                            || const_len(f, n).is_none()
+                            || bulk_in[sd.index()].is_some()
+                            || (kind == MemOpKind::Copy && slot_of(f, s) == Some(sd))
+                        {
                             bad.insert(sd.index());
                         } else {
-                            copy_in[sd.index()] = Some((b, i));
+                            bulk_in[sd.index()] = Some((b, i));
                         }
                     }
-                    if let Some(ss) = slot_of(f, s) {
+                    if kind != MemOpKind::Set && let Some(ss) = slot_of(f, s) {
                         if kind != MemOpKind::Copy || const_len(f, n).is_none() || copy_out[ss.index()].is_some() {
                             bad.insert(ss.index());
                         } else {
@@ -362,31 +363,32 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         if !ok {
             continue;
         }
-        // The copy into the slot, with the offset it lands at in the copy
-        // out.
-        let mut copied_in: Option<(Inst, i64)> = None;
-        if let Some((ob, mi)) = copy_in[s] {
+        // The bulk write and its offset in the destination.
+        let mut bulk_write: Option<(Inst, i64)> = None;
+        if let Some((ob, mi)) = bulk_in[s] {
             let Some(k) = f.block_insts(ob).iter().position(|&x| x == mi) else { continue };
-            let InstData::MemOp { kind: MemOpKind::Copy, args: [md, ms, mn] } = *f.inst(mi) else { continue };
+            let InstData::MemOp { kind, args: [md, ms, mn] } = *f.inst(mi) else { continue };
             let Some(mlen) = const_len(f, mn) else { continue };
             let ml = loc(f, md, 0, mlen);
             let before = if ob == b { k < mpos } else { dt.is_reachable(ob) && dt.dominates(ob, b) };
             if !before || !sl.covers(&ml) {
                 continue;
             }
-            let rel = ml.off - sl.off;
-            let src_loc = loc(f, ms, 0, mlen);
-            // The source is read where the copy out is, among the stores
-            // that now write the destination: no byte of the destination
-            // may be one of its bytes. (Computed for the function as it is
-            // now: the rewrites below add values.)
-            let fresh = changed.then(|| AliasInfo::compute_cx(f, cx));
-            let alias = fresh.as_ref().unwrap_or(alias);
-            if alias.may_alias(&dl, &src_loc) || !source_kept(f, cx, alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos)) {
-                continue;
+            if kind == MemOpKind::Copy {
+                // None of the writes moved to the destination may clobber
+                // the copy's source. Recompute alias facts after rewrites
+                // that may have introduced addresses.
+                let src_loc = loc(f, ms, 0, mlen);
+                let fresh = changed.then(|| AliasInfo::compute_cx(f, cx));
+                let alias = fresh.as_ref().unwrap_or(alias);
+                if alias.may_alias(&dl, &src_loc)
+                    || !source_kept(f, cx, alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos))
+                {
+                    continue;
+                }
             }
             stores.push((dt.rpo_index[ob.index()], k, mi, ob));
-            copied_in = Some((mi, rel));
+            bulk_write = Some((mi, ml.off - sl.off));
         }
         if stores.is_empty() {
             // Nothing writes the slot: the copy moves uninitialized bytes
@@ -400,7 +402,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         let mut new: Vec<(Inst, InstData)> = Vec::new();
         for &(_, _, i, _) in &stores {
             let InstData::Store { flags, value, addr, offset } = *f.inst(i) else {
-                // The copy into the slot: placed below.
+                // The bulk write into the slot: placed below.
                 new.push((i, *f.inst(i)));
                 continue;
             };
@@ -417,7 +419,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         }
         let mut order: Vec<Inst> = Vec::with_capacity(new.len() + 2);
         for (i, data) in new {
-            match (data, copied_in) {
+            match (data, bulk_write) {
                 (InstData::MemOp { kind, args: [_, ms, mn] }, Some((mi, rel))) if mi == i => {
                     let to = if rel == 0 {
                         d
@@ -944,4 +946,96 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         f.blocks[b.index()].insts = new;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    const FILL: &str = r#"
+data @out local data align 8 zero 80
+func @fill(i64, i8, i64) -> i64 local {
+  ss0 = slot 80 align 8
+block0(out: i64, byte: i8, path: i64):
+  tmp = stack_addr ss0
+  middle = stack_addr ss0+8
+  len = iconst.i64 64
+  marker = iconst.i64 42
+  store marker, tmp
+  memset middle, byte, len
+  brif path, block1, block2
+block1:
+  store marker, out+8
+  jump block2
+block2:
+  old = load.i64 out+8
+  store marker, tmp+8
+  store marker, tmp+72
+  size = iconst.i64 80
+  memcpy out, tmp, size
+  new = load.i64 out+8
+  r = bxor old, new
+  return r
+}
+func @drive(i8, i64) -> i64 export {
+block0(byte: i8, path: i64):
+  out = symbol_addr @out
+  result = call @fill(out, byte, path)
+  return result
+}
+"#;
+
+    fn optimize(source: &str) -> (Module, Module, bool) {
+        let original = parse_module(source).unwrap();
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
+        let id = optimized.decls.func_by_name("fill").unwrap();
+        let changed = crate::run_pass("memcpyopt", optimized.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&optimized).unwrap();
+        (original, optimized, changed)
+    }
+
+    #[test]
+    fn fill_moves_to_copy_after_destination_accesses() {
+        let (original, optimized, changed) = optimize(FILL);
+        assert!(changed);
+        let id = optimized.decls.func_by_name("fill").unwrap();
+        let f = optimized.body(id).unwrap();
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })));
+        let (block, _) = f.layout_insts().find(|&(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Set, .. })).unwrap();
+        assert_eq!(block, Block::new(2));
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for path in [0, 1] {
+            for byte in [0, 0x6b, 0xff] {
+                let args = [Val::new(Type::I8, byte), Val::i64(path)];
+                let before = run_outcome(&original, driver, &args, 1000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn fill_keeps_copy_with_extra_reads_partial_ranges_or_ordered_accesses() {
+        for (index, source) in [
+            FILL.replace("old = load.i64 out+8", "old = load.i64 tmp+8"),
+            FILL.replace("size = iconst.i64 80", "size = iconst.i64 60"),
+            FILL.replace("  memset middle, byte, len\n", "").replace("block1:\n", "block1:\n  memset middle, byte, len\n"),
+            FILL.replace("store marker, tmp+72", "store volatile marker, tmp+72"),
+            FILL.replace("memcpy out, tmp, size", "memmove middle, tmp, len"),
+        ].into_iter().enumerate() {
+            let (original, optimized, _) = optimize(&source);
+            let f = optimized.body(optimized.decls.func_by_name("fill").unwrap()).unwrap();
+            let kind = if index == 4 { MemOpKind::Move } else { MemOpKind::Copy };
+            assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { kind: k, .. } if *k == kind)), "{f}");
+            let driver = original.decls.func_by_name("drive").unwrap();
+            let args = [Val::new(Type::I8, 0x6b), Val::i64(1)];
+            let before = run_outcome(&original, driver, &args, 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+        }
+    }
 }

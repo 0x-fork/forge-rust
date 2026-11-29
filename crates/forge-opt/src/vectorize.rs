@@ -24,10 +24,9 @@
 //!
 //! The loop itself becomes the scalar epilogue. Every entry edge goes to a
 //! new guard block that computes the trip count `T` and `K = T & -(VF*UF)`,
-//! and checks at run time that each stored range `[start, start + K*W/8)`
-//! is disjoint from every other accessed range (an access with the same
-//! address as the store is fine: it touches the same lane in the same
-//! iteration). If `K == 0` or a check fails the original loop runs alone;
+//! and checks overlap for ranges whose disjointness is unknown. Accesses
+//! with the same address touch the same lane in the same iteration.
+//! If `K == 0` or a check fails the original loop runs alone;
 //! otherwise the vector loop runs `K` iterations, then a middle block
 //! reduces the accumulators and enters the scalar loop with the advanced
 //! inductions, which runs the remaining `T - K` iterations (and the exit
@@ -39,7 +38,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
-use crate::alias::{Base, decompose};
+use crate::alias::{AliasInfo, Base, loc};
 use crate::util::*;
 
 /// Largest loop body (header + body instructions) considered.
@@ -545,7 +544,12 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
                 accesses.push((i, true));
                 nstores += 1;
             }
-            InstData::Load { .. } => accesses.push((i, false)),
+            InstData::Load { flags, .. } => {
+                if flags.contains(MemFlags::VOLATILE) {
+                    return None;
+                }
+                accesses.push((i, false));
+            }
             ref d if d.reads_memory() || d.writes_memory() => return None,
             _ => {}
         }
@@ -575,39 +579,41 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
     accesses.retain(|&(i, st)| st || kinds.contains_key(&f.first_result(i)));
     // Runtime checks: each store against every other access.
     let mut checks: Vec<(Inst, Inst)> = Vec::new();
-    let addr_of = |i: Inst| match *f.inst(i) {
-        InstData::Load { addr, offset, .. } | InstData::Store { addr, offset, .. } => (f.resolve(addr), offset),
-        _ => unreachable!(),
-    };
-    for (si, &(s, st)) in accesses.iter().enumerate() {
+    let accesses: SmallVec<[_; 8]> = accesses.into_iter().map(|(i, store)| {
+        let (addr, offset) = match *f.inst(i) {
+            InstData::Load { addr, offset, .. } | InstData::Store { addr, offset, .. } => (f.resolve(addr), offset),
+            _ => unreachable!(),
+        };
+        (i, store, (addr, offset), loc(f, addr, offset as i64, u64::MAX))
+    }).collect();
+    let mut alias = None;
+    for (si, &(s, st, sa, sl)) in accesses.iter().enumerate() {
         if !st {
             continue;
         }
-        for (ai, &(a, ast)) in accesses.iter().enumerate() {
-            if ai == si || (ast && ai < si) {
+        for (ai, &(a, ast, aa, al)) in accesses.iter().enumerate() {
+            if ai == si || (ast && ai < si) || sa == aa {
                 continue;
             }
-            let (sa, so) = addr_of(s);
-            let (aa, ao) = addr_of(a);
-            if sa == aa && so == ao {
-                continue;
-            }
-            // Distinct objects never overlap.
-            let (bs, _) = decompose(f, sa, 0);
-            let (ba, _) = decompose(f, aa, 0);
-            let distinct = match (bs, ba) {
+            let distinct = match (sl.base, al.base) {
                 (Base::Slot(x), Base::Slot(y)) => x != y,
                 (Base::Sym(x), Base::Sym(y)) => x != y,
                 (Base::Slot(_), Base::Sym(_)) | (Base::Sym(_), Base::Slot(_)) => true,
                 _ => false,
             };
-            if !distinct {
-                checks.push((s, a));
+            if distinct
+                || (!f.noalias_args.is_empty()
+                    // These ranges cover all iterations. Only object-level
+                    // disjointness suffices, even if single lanes are apart.
+                    && !alias.get_or_insert_with(|| AliasInfo::compute(f)).may_alias(&sl, &al))
+            {
+                continue;
+            }
+            checks.push((s, a));
+            if checks.len() > MAX_CHECKS {
+                return None;
             }
         }
-    }
-    if checks.len() > MAX_CHECKS {
-        return None;
     }
     let uf = if an.nvec <= MAX_VEC_FOR_UF2 { 2 } else { 1 };
     Some(Plan { h, entries, params, iv, bound, cc, kinds, body, in_loop, checks, w, uf, rev })
@@ -778,7 +784,7 @@ impl Emitter<'_> {
             let nv = match d {
                 InstData::Load { ty: lt, flags, addr, offset } => {
                     let a = self.uni(f, addr, Ctx::Body);
-                    let flags = MemFlags(flags.0 & !MemFlags::ALIGNED.0);
+                    let flags = flags.widened();
                     if self.plan.rev.contains(&i) {
                         // Lanes u*VF .. u*VF+VF-1 sit below lane 0, highest first.
                         let wb = lt.bytes() as i32;
@@ -997,7 +1003,7 @@ fn transform(f: &mut Function, plan: &Plan) {
         match *f.inst(i) {
             InstData::Store { flags, value, addr, offset } => {
                 let a = em.uni(f, addr, Ctx::Body);
-                let flags = MemFlags(flags.0 & !MemFlags::ALIGNED.0);
+                let flags = flags.widened();
                 for u in 0..uf {
                     let v = em.vec(f, value, u);
                     let si = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: offset + 16 * u as i32 }, &[]);
@@ -1117,4 +1123,97 @@ fn transform(f: &mut Function, plan: &Plan) {
     let pos = f.layout.iter().position(|&x| x == h).unwrap();
     f.layout.splice(pos..pos, [g, vph, vb, mid]);
     let _ = vf;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    const LOOP: &str = r#"
+data @bytes local data align 16 zero 192
+func @kernel(i64, i64, i64) local {
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  shift = iconst.i64 2
+  offset = ishl i, shift
+  from = iadd src, offset
+  to = iadd dst, offset
+  x = load.i32 aligned from
+  seven = iconst.i32 7
+  y = iadd x, seven
+  store aligned y, to
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64, i64) export {
+block0(displacement: i64, n: i64):
+  src = symbol_addr @bytes
+  dst = iadd src, displacement
+  call @kernel(dst, src, n)
+  return
+}
+"#;
+
+    fn optimize(source: &str) -> (Module, Module, bool) {
+        let original = parse_module(source).unwrap();
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
+        let kernel = optimized.decls.func_by_name("kernel").unwrap();
+        let changed = crate::run_pass("loop_vectorize", optimized.bodies[kernel.index()].as_mut().unwrap(), &cx);
+        verify_module(&optimized).unwrap();
+        (original, optimized, changed)
+    }
+
+    fn check(source: &str, overlap_checks: usize, displacements: &[i64]) {
+        let (original, optimized, changed) = optimize(source);
+        assert!(changed);
+        let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+        let checks = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Ule, .. }));
+        assert_eq!(checks.count(), overlap_checks, "{f}");
+        assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::V128, flags, .. }
+            if !flags.contains(MemFlags::ALIGNED) && !flags.contains(MemFlags::BOOL))));
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for &displacement in displacements {
+            for n in [0, 1, 7, 8, 9, 16] {
+                let args = [Val::i64(displacement), Val::i64(n)];
+                let before = run_outcome(&original, driver, &args, 1000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_noalias_arguments_need_no_range_checks() {
+        let restricted = LOOP.replace("block0(dst:", "  noalias_args 0 1\nblock0(dst:");
+        check(&restricted, 0, &[64]);
+        let boolean_load = restricted.replace("load.i32 aligned", "load.i32 bool aligned");
+        check(&boolean_load, 0, &[64]);
+    }
+
+    #[test]
+    fn overlapping_loop_ranges_still_need_a_guard() {
+        check(LOOP, 2, &[0, 4, 64]);
+        let same_root = LOOP.replace("block0(dst:", "  noalias_args 0\nblock0(dst:")
+            .replace("from = iadd src, offset", "from = iadd dst, offset")
+            .replace("store aligned y, to", "store aligned y, to+4");
+        check(&same_root, 2, &[0, 64]);
+    }
+
+    #[test]
+    fn volatile_reads_block_vectorization_even_when_unused() {
+        let source = LOOP.replace("  x = load", "  observed = load.i32 volatile from\n  x = load");
+        assert!(!optimize(&source).2);
+    }
 }
