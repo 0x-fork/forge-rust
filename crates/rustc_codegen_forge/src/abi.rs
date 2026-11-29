@@ -13,7 +13,7 @@ use rustc_span::Spanned;
 use rustc_target::callconv::{ArgAbi, ArgAttributes, ArgExtension, CastTarget, FnAbi, IndirectMode, PassMode};
 use smallvec::{SmallVec, smallvec};
 
-use crate::base::{FunctionCx, codegen_operand, codegen_place, scalar_to_ir};
+use crate::base::{FunctionCx, LocalInfo, codegen_operand, codegen_place, scalar_to_ir};
 use crate::place::{CPlace, CValue, Pointer, bug};
 
 fn reg_type(reg: Reg) -> Type {
@@ -234,11 +234,12 @@ pub(crate) fn sig_from_fn_abi<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'
 
 // --------------------------------------------------------------- prelude
 
-fn make_local_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, local: Local, layout: TyAndLayout<'tcx>, not_ssa: bool) -> CPlace<'tcx> {
+fn make_local_place<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, local: Local, info: LocalInfo<'tcx>) -> CPlace<'tcx> {
+    let layout = info.layout;
     if layout.is_unsized() {
         fx.tcx.dcx().span_fatal(fx.mir.local_decls[local].source_info.span, "unsized locals are not supported");
     }
-    if !not_ssa {
+    if !info.needs_address {
         match layout.backend_repr {
             BackendRepr::Scalar(_) => return CPlace::new_var(fx, layout),
             BackendRepr::ScalarPair { .. } => return CPlace::new_var_pair(fx, layout),
@@ -272,14 +273,14 @@ pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
         || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
 }
 
-pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, not_ssa: &IndexVec<Local, bool>) {
+pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, locals: IndexVec<Local, LocalInfo<'tcx>>) {
     let block_params: SmallVec<[Value; 8]> = SmallVec::from_slice(fx.bcx.func.block_params(start_block));
     let mut params = block_params.as_slice();
 
     let ret_layout = fx.fn_abi.ret.layout;
     let ret_place = match fx.fn_abi.ret.mode {
         PassMode::Indirect { .. } => CPlace::for_ptr(Pointer::new(*params.split_off_first().unwrap()), ret_layout),
-        _ => make_local_place(fx, RETURN_PLACE, ret_layout, not_ssa[RETURN_PLACE]),
+        _ => make_local_place(fx, RETURN_PLACE, locals[RETURN_PLACE]),
     };
     assert_eq!(fx.local_map.push(ret_place), RETURN_PLACE);
 
@@ -287,36 +288,44 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
         fx.tcx.dcx().span_fatal(fx.mir.span, "defining C-variadic functions is not supported by rustc_codegen_forge");
     }
 
-    enum ArgKind<'tcx> {
-        Normal(Option<CValue<'tcx>>),
-        Spread(Vec<Option<CValue<'tcx>>>),
-    }
-
     let fn_abi = fx.fn_abi;
     let mut arg_abis = fn_abi.args.iter();
-    let mut func_params = Vec::with_capacity(fx.mir.arg_count);
     for local in fx.mir.args_iter() {
-        let arg_ty = fx.monomorphize(fx.mir.local_decls[local].ty);
-        if fn_abi.c_variadic && local.index() == fn_abi.args.len() + 1 {
-            let layout = fx.layout_of(arg_ty);
+        let info = locals[local];
+        let place = if fn_abi.c_variadic && local.index() == fn_abi.args.len() + 1 {
+            let layout = info.layout;
             let slot = fx.create_stack_slot(layout.size.bytes() as u32, layout.align.bytes() as u32);
             let first = fx.bcx.variadic_start();
             slot.store(fx, first, MemFlags::default());
-            func_params.push((local, ArgKind::Normal(Some(CValue::by_ref(slot, layout))), arg_ty));
+            CPlace::for_ptr(slot, layout)
         } else if Some(local) == fx.mir.spread_arg {
-            let ty::Tuple(tys) = arg_ty.kind() else { bug(format_args!("spread arg isn't a tuple")) };
-            let mut vals = Vec::new();
-            for _ in tys.iter() {
-                let arg_abi = arg_abis.next().unwrap();
-                vals.push(cvalue_for_param(fx, arg_abi, &mut params));
+            let ty::Tuple(tys) = info.layout.ty.kind() else { bug(format_args!("spread arg isn't a tuple")) };
+            let place = make_local_place(fx, local, info);
+            for i in 0..tys.len() {
+                if let Some(v) = cvalue_for_param(fx, arg_abis.next().unwrap(), &mut params) {
+                    let field = place.place_field(fx, FieldIdx::new(i));
+                    field.write_cvalue(fx, v);
+                }
             }
-            func_params.push((local, ArgKind::Spread(vals), arg_ty));
+            place
         } else {
-            let arg_abi = arg_abis.next().unwrap();
-            let arg_abi = call_arg_abi(fx.tcx, fn_abi.c_variadic, arg_abi);
-            let v = cvalue_for_param(fx, &arg_abi, &mut params);
-            func_params.push((local, ArgKind::Normal(v), arg_ty));
-        }
+            let arg_abi = call_arg_abi(fx.tcx, fn_abi.c_variadic, arg_abis.next().unwrap());
+            let value = cvalue_for_param(fx, &arg_abi, &mut params);
+            // An indirect argument already lives in the caller's storage.
+            if let Some(v) = value && let Some((addr, meta)) = v.try_to_ptr() {
+                match meta {
+                    Some(meta) => CPlace::for_ptr_with_extra(addr, meta, v.layout()),
+                    None => CPlace::for_ptr(addr, v.layout()),
+                }
+            } else {
+                let place = make_local_place(fx, local, info);
+                if let Some(v) = value {
+                    place.write_cvalue(fx, v);
+                }
+                place
+            }
+        };
+        assert_eq!(fx.local_map.push(place), local);
     }
     if fx.instance.def.requires_caller_location(fx.tcx) {
         let arg_abi = arg_abis.next().unwrap();
@@ -325,44 +334,10 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     assert!(arg_abis.next().is_none(), "ArgAbi left behind");
     assert!(params.is_empty(), "param left behind");
 
-    for (local, kind, ty) in func_params {
-        // Arguments passed by reference: use the caller's storage directly.
-        if let ArgKind::Normal(Some(val)) = &kind
-            && let Some((addr, meta)) = val.try_to_ptr()
-        {
-            let place = match meta {
-                Some(meta) => CPlace::for_ptr_with_extra(addr, meta, val.layout()),
-                None => CPlace::for_ptr(addr, val.layout()),
-            };
-            assert_eq!(fx.local_map.push(place), local);
-            continue;
-        }
-        let layout = fx.layout_of(ty);
-        let place = make_local_place(fx, local, layout, not_ssa[local]);
-        assert_eq!(fx.local_map.push(place), local);
-        match kind {
-            ArgKind::Normal(Some(v)) => place.write_cvalue(fx, v),
-            ArgKind::Normal(None) => {}
-            ArgKind::Spread(vals) => {
-                for (i, v) in vals.into_iter().enumerate() {
-                    if let Some(v) = v {
-                        let fp = place.place_field(fx, FieldIdx::new(i));
-                        fp.write_cvalue(fx, v);
-                    }
-                }
-            }
-        }
-    }
-
     for local in fx.mir.vars_and_temps_iter() {
-        let ty = fx.monomorphize(fx.mir.local_decls[local].ty);
-        let layout = fx.layout_of(ty);
-        let place = make_local_place(fx, local, layout, not_ssa[local]);
+        let place = make_local_place(fx, local, locals[local]);
         assert_eq!(fx.local_map.push(place), local);
     }
-
-    let first = fx.get_block(mir::START_BLOCK);
-    fx.bcx.jump(first, &[]);
 }
 
 // ----------------------------------------------------- casts across the ABI

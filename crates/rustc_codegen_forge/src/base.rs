@@ -524,12 +524,28 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
 
 struct SsaAnalysis<'a, 'm, 'f, 'tcx> {
     fx: &'a FunctionCx<'m, 'f, 'tcx>,
-    not_ssa: IndexVec<Local, bool>,
+    locals: IndexVec<Local, LocalInfo<'tcx>>,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct LocalInfo<'tcx> {
+    pub layout: TyAndLayout<'tcx>,
+    pub needs_address: bool,
+}
+
+impl<'tcx> LocalInfo<'tcx> {
+    fn new(layout: TyAndLayout<'tcx>) -> Self {
+        let needs_address = !matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. });
+        Self { layout, needs_address }
+    }
 }
 
 impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
     fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _location: Location) {
-        let local = place.local;
+        let local = &mut self.locals[place.local];
+        if local.needs_address {
+            return;
+        }
         match context {
             PlaceContext::NonMutatingUse(
                 NonMutatingUseContext::SharedBorrow | NonMutatingUseContext::FakeBorrow | NonMutatingUseContext::RawBorrow,
@@ -540,17 +556,17 @@ impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
                 | MutatingUseContext::Drop
                 | MutatingUseContext::AsmOutput,
             ) => {
-                self.not_ssa[local] = true;
+                local.needs_address = true;
                 return;
             }
             _ => {}
         }
-        if self.not_ssa[local] || place.projection.is_empty() || matches!(place.projection.first(), Some(PlaceElem::Deref)) {
+        if place.projection.is_empty() || matches!(place.projection.first(), Some(PlaceElem::Deref)) {
             return;
         }
         // Projections must stay within the SSA components of the local.
         let fx = self.fx;
-        let mut layout = fx.layout_of(fx.monomorphize(fx.mir.local_decls[local].ty));
+        let mut layout = local.layout;
         for elem in place.projection {
             match elem {
                 PlaceElem::Deref => return, // the rest is memory
@@ -560,18 +576,18 @@ impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
                         return;
                     }
                     if fx.scalar_projection(layout, fl, layout.fields.offset(f.index())).is_none() {
-                        self.not_ssa[local] = true;
+                        local.needs_address = true;
                         return;
                     }
                     layout = fl;
                 }
                 PlaceElem::Downcast(_, v) => layout = layout.for_variant(fx, v),
                 PlaceElem::OpaqueCast(_) | PlaceElem::UnwrapUnsafeBinder(_) => {
-                    self.not_ssa[local] = true;
+                    local.needs_address = true;
                     return;
                 }
                 _ => {
-                    self.not_ssa[local] = true;
+                    local.needs_address = true;
                     return;
                 }
             }
@@ -633,7 +649,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     let decl = mcx.module.decls.func(func_id);
 
     let mut func = forge_ir::Function::new(decl.name.clone(), decl.sig.clone());
-    let blocks = mir.basic_blocks.len() + 1;
+    let blocks = mir.basic_blocks.len();
     func.blocks.reserve(blocks);
     func.layout.reserve(blocks);
     if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
@@ -651,8 +667,10 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     let mut ssa = std::mem::take(&mut mcx.ssa);
     {
         let mut bcx = FunctionBuilder::new(&mut func, &mut ssa);
-        let start_block = bcx.create_block();
         let block_map: IndexVec<BasicBlock, Block> = mir.basic_blocks.indices().map(|_| bcx.create_block()).collect();
+        // MIR's start block has no predecessors. Define the ABI parameters
+        // there so even a leaf function needs just one Forge block.
+        let start_block = block_map[START_BLOCK];
         let mut fx = FunctionCx {
             mcx: &mut *mcx,
             tcx,
@@ -818,8 +836,6 @@ fn assumes_false<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>) ->
 }
 
 fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) {
-    let arg_uninhabited =
-        fx.mir.args_iter().any(|arg| fx.layout_of(fx.monomorphize(fx.mir.local_decls[arg].ty)).is_uninhabited());
     // Entry block params = function params.
     for i in 0..fx.bcx.func.sig.params.len() {
         let ty = fx.bcx.func.sig.params[i].ty;
@@ -827,26 +843,38 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     }
     fx.bcx.switch_to_block(start_block);
     fx.bcx.seal_block(start_block);
-    if arg_uninhabited {
-        fx.bcx.trap(1);
-        return;
+    // Compute each local's layout once for both SSA analysis and the
+    // prelude. Stop before querying any temporary of an uncallable body.
+    let mut locals = IndexVec::with_capacity(fx.mir.local_decls.len());
+    locals.push(LocalInfo::new(fx.fn_abi.ret.layout));
+    for (local, decl) in fx.mir.local_decls.iter_enumerated().skip(1) {
+        let layout = fx.layout_of(fx.monomorphize(decl.ty));
+        if local.index() <= fx.mir.arg_count && layout.is_uninhabited() {
+            fx.bcx.trap(1);
+            return;
+        }
+        locals.push(LocalInfo::new(layout));
     }
-
-    // SSA analysis.
-    let mut analysis = SsaAnalysis { fx, not_ssa: IndexVec::from_elem(false, &fx.mir.local_decls) };
+    let mut analysis = SsaAnalysis { fx, locals };
     analysis.visit_body(fx.mir);
-    let not_ssa = analysis.not_ssa;
-
-    crate::abi::codegen_fn_prelude(fx, start_block, &not_ssa);
+    let locals = analysis.locals;
+    crate::abi::codegen_fn_prelude(fx, start_block, locals);
 
     let reachable = traversal::mono_reachable_as_bitset(fx.mir, fx.tcx, fx.instance);
-    // Seal blocks once all their predecessors have terminators: we emit in
-    // MIR order, so simply seal everything at the end (cheap with SSA builder).
+    let predecessors = fx.mir.basic_blocks.predecessors();
     for (bb, bb_data) in fx.mir.basic_blocks.iter_enumerated() {
         let block = fx.get_block(bb);
         fx.bcx.switch_to_block(block);
+        // Lowering an incoming MIR edge can introduce intermediate Forge
+        // blocks (e.g. landing pads), but emits the whole edge before it
+        // moves to the next MIR block. Read directly through completed
+        // predecessors instead of building and then removing trivial phis.
+        if bb != START_BLOCK && predecessors[bb].iter().all(|&pred| pred < bb) {
+            fx.bcx.seal_block(block);
+        }
         if !reachable.contains(bb) || (bb_data.is_cleanup && !fx.mcx.unwind) {
             // panic=abort: cleanup blocks are dead.
+            fx.bcx.set_cold(block);
             fx.bcx.trap(1);
             continue;
         }
@@ -857,6 +885,7 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
             // `assume(false)`: reaching the block is UB. This is how MIR
             // spells a disabled `if ub_checks() { precondition_check() }`
             // whose else branch was unreachable.
+            fx.bcx.set_cold(block);
             fx.bcx.trap(1);
             continue;
         }
