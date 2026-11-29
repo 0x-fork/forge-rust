@@ -121,10 +121,30 @@ fn into_call_result(f: &Function, dst: Value) -> bool {
     false
 }
 
+/// Record the original memops reached only by taking a branch on their length.
+/// An instruction keeps that proof if an earlier expansion splits its block.
+fn nonempty_copies(f: &Function, cfg: &forge_ir::analysis::Cfg) -> BitSet {
+    let mut sites = BitSet::new(f.insts.len());
+    for &b in &f.layout {
+        let Some(&InstData::Brif { cond, then_dest, else_dest }) = f.terminator(b).map(|t| f.inst(t)) else { continue };
+        let body = then_dest.block;
+        if body == else_dest.block || Some(body) == f.entry_block() || cfg.preds(body) != [b] {
+            continue;
+        }
+        let cond = f.resolve(cond);
+        for &i in f.block_insts(body) {
+            if matches!(*f.inst(i), InstData::MemOp { args: [_, _, n], .. } if f.resolve(n) == cond) {
+                sites.insert(i.index());
+            }
+        }
+    }
+    sites
+}
+
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut sites = 0;
     let mut k = 0;
-    let mut cold = None;
+    let mut analysis = None;
     // Copies already expanded (they now sit in their `call` block).
     let mut done: Vec<Inst> = Vec::new();
     // Blocks appended while expanding (the continuation holds the rest of
@@ -154,11 +174,12 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         // Layout has not yet marked panic paths and their predecessors.
         // Compute their set once, before the first split. Every new block
         // comes from a site outside that set, including its continuation.
-        if cold.is_none() && cx.decls.func_by_name(&f.name).is_some_and(|id| cx.decls.func(id).cold) {
+        if analysis.is_none() && cx.decls.func_by_name(&f.name).is_some_and(|id| cx.decls.func(id).cold) {
             return false;
         }
-        let cold = cold.get_or_insert_with(|| {
-            let post = analyses_rpo(f).rpo().iter().rev().copied().collect::<Vec<_>>();
+        let (cold, nonempty) = analysis.get_or_insert_with(|| {
+            let ana = analyses_rpo(f);
+            let post = ana.rpo().iter().rev().copied().collect::<Vec<_>>();
             let mut cold = crate::layout::compute_cold(f, Some(cx.decls), &post);
             if cx.decls.unwind {
                 for (i, cleanup) in forge_ir::unwind::cleanup_blocks(f).into_iter().enumerate() {
@@ -167,7 +188,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                 }
             }
-            cold
+            (cold, nonempty_copies(f, &ana.cfg))
         });
         if cold.contains(b.index()) {
             continue;
@@ -178,7 +199,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         } else {
             let InstData::MemOp { args: [dst, ..], .. } = *f.inst(m) else { unreachable!() };
             let max = if into_call_result(f, dst) { 8 } else { INLINE_MAX as i64 };
-            expand(f, b, k, pos, max);
+            expand(f, b, k, pos, max, nonempty.contains(m.index()));
         }
         sites += 1;
     }
@@ -247,16 +268,17 @@ fn expand_shift(f: &mut Function, b: Block, at: usize, pos: usize, shift: ArrayS
 
 /// Expands the copy at `pos` of `b`; the new blocks go to `layout[at..]`.
 /// New allocations inline up to eight bytes, other destinations up to sixteen.
-fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64) {
+fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64, nonempty: bool) {
     let m = f.block_insts(b)[pos];
     let InstData::MemOp { args: [dst, src, n], .. } = *f.inst(m) else { unreachable!() };
     let (dst, src, n) = (f.resolve(dst), f.resolve(src), f.resolve(n));
     let tail = f.blocks[b.index()].insts.split_off(pos + 1);
     f.blocks[b.index()].insts.pop();
-    let [call, lt8, b4, lt4, b1, cont] = [(); 6].map(|_| f.create_block());
+    let [call, lt8, b4, lt4, cont] = [(); 5].map(|_| f.create_block());
+    let byte_copy = (!nonempty).then(|| f.create_block());
     let wide = (max > 8).then(|| (f.create_block(), f.create_block()));
     f.blocks[cont.index()].insts = tail;
-    f.layout.splice(at..at, wide.into_iter().flat_map(|(test, copy)| [test, copy]).chain([lt8, b4, lt4, b1, call, cont]));
+    f.layout.splice(at..at, wide.into_iter().flat_map(|(test, copy)| [test, copy]).chain([lt8, b4, lt4]).chain(byte_copy).chain([call, cont]));
     f.emit_order.clear();
 
     let ins = |f: &mut Function, blk: Block, d: InstData, ty: Type| -> Value {
@@ -286,9 +308,12 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64) {
     // b: long copies call.
     let limit = konst(f, b, max);
     let c = ins(f, b, InstData::Icmp { cc: IntCC::Ugt, args: [n, limit] }, Type::I8);
-    brif(f, b, c, call, wide.map_or(lt8, |(test, _)| test));
+    let short = wide.map_or(lt8, |(test, _)| test);
+    brif(f, b, c, call, short);
     f.append_inst(call, m);
     jump(f, call, cont);
+    let src_end = add(f, short, src, n);
+    let dst_end = add(f, short, dst, n);
     // 8..=16 and 4..=7: the first and the last word.
     let sizes = wide.into_iter().map(|(test, copy)| (test, copy, lt8, Type::I64, 8i64))
         .chain([(lt8, b4, lt4, Type::I32, 4)]);
@@ -297,27 +322,26 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64) {
         let c = ins(f, blk, InstData::Icmp { cc: IntCC::Uge, args: [n, kw] }, Type::I8);
         brif(f, blk, c, body, next);
         let x = load(f, body, ty, src, 0);
-        let se = add(f, body, src, n);
-        let y = load(f, body, ty, se, -(w as i32));
+        let y = load(f, body, ty, src_end, -(w as i32));
         store(f, body, x, dst, 0);
-        let de = add(f, body, dst, n);
-        store(f, body, y, de, -(w as i32));
+        store(f, body, y, dst_end, -(w as i32));
         jump(f, body, cont);
     }
     // 1..=3: the first, the middle and the last byte.
-    brif(f, lt4, n, b1, cont);
+    if let Some(b1) = byte_copy {
+        brif(f, lt4, n, b1, cont);
+    }
+    let b1 = byte_copy.unwrap_or(lt4);
     let k1 = konst(f, b1, 1);
     let h = ins(f, b1, InstData::Binary { op: BinaryOp::Ushr, args: [n, k1] }, Type::I64);
     let x = load(f, b1, Type::I8, src, 0);
     let sh = add(f, b1, src, h);
     let y = load(f, b1, Type::I8, sh, 0);
-    let se = add(f, b1, src, n);
-    let z = load(f, b1, Type::I8, se, -1);
+    let z = load(f, b1, Type::I8, src_end, -1);
     store(f, b1, x, dst, 0);
     let dh = add(f, b1, dst, h);
     store(f, b1, y, dh, 0);
-    let de = add(f, b1, dst, n);
-    store(f, b1, z, de, -1);
+    store(f, b1, z, dst_end, -1);
     jump(f, b1, cont);
 }
 
@@ -325,6 +349,72 @@ fn expand(f: &mut Function, b: Block, at: usize, pos: usize, max: i64) {
 mod tests {
     use super::*;
     use crate::OptLevel;
+    use forge_interp::{Interpreter, Val};
+
+    #[test]
+    fn zero_tests_follow_the_original_copy_sites_across_block_splits() {
+        for (other, next, tests) in [("block2", "return", 1), ("block1", "return", 3), ("block2", "jump block1", 3)] {
+            let src = format!("func @copy(ptr, ptr, i64) export {{
+block0(dst: ptr, src: ptr, n: i64):
+  brif n, block1, {other}
+block1:
+  memcpy dst, src, n
+  memmove src, dst, n
+  return
+block2:
+  {next}
+}}");
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            let n = f.block_params(f.entry_block().unwrap())[2];
+            assert!(run(f, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None }));
+            let zero_tests = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Brif { cond, .. } if cond == n));
+            assert_eq!(zero_tests.count(), tests, "{src}");
+            forge_ir::verify::verify_module(&m).unwrap();
+            Interpreter::new(&m).call("copy", &[Val::ptr(0), Val::ptr(0), Val::u64(0)]).unwrap();
+        }
+    }
+
+    #[test]
+    fn tiny_transfers_stay_in_bounds_and_preserve_overlapping_sources() {
+        for op in ["memmove", "memcpy"] {
+            let src = format!("func @copy(ptr, ptr, i64) export {{
+block0(dst: ptr, src: ptr, n: i64):
+  {op} dst, src, n
+  return
+}}");
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            assert!(run(f, &PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None }));
+            let n = f.block_params(f.entry_block().unwrap())[2];
+            let end_adds = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i),
+                InstData::Binary { op: BinaryOp::Iadd, args: [_, v] } if v == n));
+            assert_eq!(end_adds.count(), 2);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let mut vm = Interpreter::new(&m);
+            // The zero-length path must not dereference either pointer.
+            vm.call("copy", &[Val::ptr(0), Val::ptr(0), Val::u64(0)]).unwrap();
+
+            let original: Vec<u8> = (0..35).collect();
+            let base = vm.mem.malloc(original.len() as u64).unwrap();
+            for n in 1..=17 {
+                // Put either end of the transfer against the heap boundary.
+                // Include unaligned ranges, coincident pointers, and both
+                // directions of overlap at displacements of one and two.
+                let end = original.len() - n;
+                for (s, d) in [(end, 0), (0, end), (end, end), (end, end - 1), (end - 1, end), (end, end - 2), (end - 2, end)] {
+                    if op == "memcpy" && s.abs_diff(d) < n {
+                        continue;
+                    }
+                    let mut expected = original.clone();
+                    expected.copy_within(s..s + n, d);
+                    vm.mem.slice_mut(base, original.len() as u64).unwrap().copy_from_slice(&original);
+                    vm.call("copy", &[Val::ptr(base + d as u64), Val::ptr(base + s as u64), Val::u64(n as u64)]).unwrap();
+                    assert_eq!(vm.mem.slice(base, original.len() as u64).unwrap(), expected, "{op} {s} -> {d}, {n} bytes");
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_the_copy_on_the_returning_path_expands() {
