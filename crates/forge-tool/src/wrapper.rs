@@ -69,7 +69,8 @@
 //! A panic or an error of the proc-macro is its own behavior, and what
 //! rustc says of it goes to the user as it is.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -140,31 +141,31 @@ impl Ctx {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Extern {
+pub struct Extern<'a> {
     /// `name` or `opts:name`.
-    pub spec: String,
-    pub path: Option<String>,
+    pub spec: &'a str,
+    pub path: Option<&'a str>,
 }
 
 /// One rustc compilation, as cargo asked for it.
 #[derive(Debug, Clone)]
-pub struct Invocation {
-    pub crate_name: String,
-    pub crate_types: Vec<String>,
-    pub emit: Vec<String>,
-    pub out_dir: PathBuf,
-    pub extra_filename: String,
-    pub externs: Vec<Extern>,
+pub struct Invocation<'a> {
+    pub crate_name: &'a str,
+    pub crate_types: Vec<&'a str>,
+    pub emit: Vec<&'a str>,
+    pub out_dir: &'a Path,
+    pub extra_filename: &'a str,
+    pub externs: Vec<Extern<'a>>,
     /// `-L` directories other than `dependency=` ones: (kind, path).
-    pub search_dirs: Vec<(String, String)>,
+    pub search_dirs: Vec<(&'a str, &'a str)>,
     /// The `-L dependency=` directories: where rustc finds the crates no
     /// `--extern` names (a proc-macro another crate re-exports).
-    pub dep_dirs: Vec<String>,
-    pub target: Option<String>,
+    pub dep_dirs: Vec<&'a str>,
+    pub target: Option<&'a str>,
     pub panic_abort: bool,
     pub is_test: bool,
     /// Every argument that goes into the key verbatim, as (flag, value).
-    pub hashed: Vec<(String, String)>,
+    pub hashed: Vec<(&'a str, &'a str)>,
     /// Why this unit must not be stored, if so.
     pub uncacheable: Option<&'static str>,
 }
@@ -175,30 +176,28 @@ const LONG_WITH_VALUE: &[&str] = &[
     "--out-dir", "--explain", "--target", "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--env-set",
 ];
 
-impl Invocation {
+impl<'a> Invocation<'a> {
     /// `None` when `args` is not a compilation the wrapper understands
     /// (`rustc -vV`, `--print`, stdin input, ...): those run untouched.
-    pub fn parse(args: &[String]) -> Option<Invocation> {
+    pub fn parse(args: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut args = args.into_iter();
         let mut inv = Invocation {
-            crate_name: String::new(),
+            crate_name: "",
             crate_types: Vec::new(),
             emit: Vec::new(),
-            out_dir: PathBuf::new(),
-            extra_filename: String::new(),
+            out_dir: Path::new(""),
+            extra_filename: "",
             externs: Vec::new(),
             search_dirs: Vec::new(),
             dep_dirs: Vec::new(),
             target: None,
             panic_abort: false,
             is_test: false,
-            hashed: Vec::new(),
+            hashed: Vec::with_capacity(args.size_hint().0),
             uncacheable: None,
         };
         let mut input = None;
-        let mut i = 0;
-        while i < args.len() {
-            let a = args[i].as_str();
-            i += 1;
+        while let Some(a) = args.next() {
             if a.starts_with('@') || a == "-" {
                 return None;
             }
@@ -206,50 +205,45 @@ impl Invocation {
                 if input.replace(a).is_some() {
                     return None;
                 }
-                inv.hashed.push(("input".into(), a.into()));
+                inv.hashed.push(("input", a));
                 continue;
             }
-            let take = |i: &mut usize| -> Option<String> {
-                let v = args.get(*i)?.clone();
-                *i += 1;
-                Some(v)
-            };
-            let (flag, value): (String, String) = if a.starts_with("--") {
+            let (flag, value) = if a.starts_with("--") {
                 match a.split_once('=') {
-                    Some((f, v)) => (f.into(), v.into()),
-                    None if LONG_WITH_VALUE.contains(&a) => (a.into(), take(&mut i)?),
-                    None => (a.into(), String::new()),
+                    Some(pair) => pair,
+                    None if LONG_WITH_VALUE.contains(&a) => (a, args.next()?),
+                    None => (a, ""),
                 }
             } else {
-                let (f, rest) = a.split_at(2);
+                let (f, rest) = a.split_at_checked(2)?;
                 if !rest.is_empty() {
-                    (f.into(), rest.into())
+                    (f, rest)
                 } else if matches!(f, "-C" | "-Z" | "-L" | "-l" | "-A" | "-W" | "-D" | "-F" | "-o") {
-                    (f.into(), take(&mut i)?)
+                    (f, args.next()?)
                 } else {
-                    (f.into(), String::new())
+                    (f, "")
                 }
             };
-            match flag.as_str() {
+            match flag {
                 "--print" | "--explain" | "--version" | "-V" | "-h" | "--help" | "-o" => return None,
-                "--crate-name" => inv.crate_name = value.clone(),
-                "--crate-type" => inv.crate_types.extend(value.split(',').map(str::to_string)),
+                "--crate-name" => inv.crate_name = value,
+                "--crate-type" => inv.crate_types.extend(value.split(',')),
                 "--emit" => {
                     if value.contains('=') {
                         return None;
                     }
-                    inv.emit.extend(value.split(',').map(str::to_string));
+                    inv.emit.extend(value.split(','));
                 }
-                "--target" => inv.target = Some(value.clone()),
+                "--target" => inv.target = Some(value),
                 "--test" => inv.is_test = true,
                 "--out-dir" => {
-                    inv.out_dir = PathBuf::from(&value);
+                    inv.out_dir = Path::new(value);
                     continue;
                 }
                 "--extern" => {
                     let (spec, path) = match value.split_once('=') {
-                        Some((s, p)) => (s.to_string(), Some(p.to_string())),
-                        None => (value.clone(), None),
+                        Some((s, p)) => (s, Some(p)),
+                        None => (value, None),
                     };
                     inv.externs.push(Extern { spec, path });
                     continue;
@@ -257,23 +251,23 @@ impl Invocation {
                 "-L" => {
                     let (kind, path) = match value.split_once('=') {
                         Some((k, p)) => (k, p),
-                        None => ("all", value.as_str()),
+                        None => ("all", value),
                     };
                     // The crates found through `dependency=` directories are
                     // covered by the ids of the `--extern`s (see module doc).
                     if kind != "dependency" {
-                        inv.search_dirs.push((kind.to_string(), path.to_string()));
+                        inv.search_dirs.push((kind, path));
                     } else {
-                        inv.dep_dirs.push(path.to_string());
+                        inv.dep_dirs.push(path);
                     }
                     continue;
                 }
                 // Rendering only.
                 "--diagnostic-width" | "--color" => continue,
                 "-C" | "--codegen" => {
-                    let (k, v) = value.split_once('=').unwrap_or((value.as_str(), ""));
+                    let (k, v) = value.split_once('=').unwrap_or((value, ""));
                     match k {
-                        "extra-filename" => inv.extra_filename = v.to_string(),
+                        "extra-filename" => inv.extra_filename = v,
                         "panic" => inv.panic_abort = v == "abort",
                         "incremental" => {
                             // The incremental directory is per project and its
@@ -292,7 +286,7 @@ impl Invocation {
         if inv.crate_name.is_empty() || inv.out_dir.as_os_str().is_empty() || !inv.out_dir.is_absolute() {
             return None;
         }
-        if !inv.emit.iter().any(|e| e == "dep-info") {
+        if !inv.emit.contains(&"dep-info") {
             inv.uncacheable = Some("no dep-info");
         }
         Some(inv)
@@ -301,8 +295,8 @@ impl Invocation {
     /// Does this unit run the linker (so its output depends on the object
     /// code of every crate below it, not just their metadata)?
     pub fn is_link(&self) -> bool {
-        let links = self.is_test || self.crate_types.is_empty() || self.crate_types.iter().any(|t| !matches!(t.as_str(), "lib" | "rlib"));
-        links && self.emit.iter().any(|e| e == "link")
+        let links = self.is_test || self.crate_types.is_empty() || self.crate_types.iter().any(|t| !matches!(*t, "lib" | "rlib"));
+        links && self.emit.contains(&"link")
     }
 
     /// Can a library of this unit's side of the build be without native
@@ -344,12 +338,12 @@ impl Invocation {
     /// itself so a missing sidecar also leads to a native rebuild. Used with
     /// [`Invocation::per_unit_dirs`].
     pub fn links_deferred(&self) -> bool {
-        let dirs = self.dep_dirs.iter().map(PathBuf::from).chain(self.externs.iter().filter_map(|e| Some(Path::new(e.path.as_deref()?).parent()?.to_path_buf())));
-        let mut seen = std::collections::HashSet::new();
-        for dir in dirs.filter(|d| seen.insert(d.clone())) {
-            let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let dirs = self.dep_dirs.iter().map(Path::new).chain(self.externs.iter().filter_map(|e| Path::new(e.path?).parent()));
+        let mut seen = HashSet::new();
+        for dir in dirs.filter(|d| seen.insert(*d)) {
+            let Ok(rd) = fs::read_dir(dir) else { continue };
             for e in rd.flatten() {
-                if e.path().extension().is_some_and(|x| x == "rlib") && forge::deferred_symbol(&e.path(), None).is_some() {
+                if Path::new(&e.file_name()).extension().is_some_and(|x| x == "rlib") && forge::deferred_symbol(&e.path(), None).is_some() {
                     return true;
                 }
             }
@@ -377,7 +371,7 @@ impl Invocation {
         uses_forge
             && !self.is_test
             && !self.crate_types.is_empty()
-            && self.crate_types.iter().all(|t| matches!(t.as_str(), "lib" | "rlib"))
+            && self.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"))
     }
 
     /// Target code goes through Forge; proc-macros (dylibs loaded by rustc)
@@ -387,15 +381,15 @@ impl Invocation {
     pub fn uses_forge(&self, ctx: &Ctx) -> bool {
         let target_code = (!ctx.cross || self.target.is_some())
             && (self.panic_abort || ctx.unwind)
-            && !self.crate_types.iter().any(|t| t == "proc-macro");
+            && !self.crate_types.contains(&"proc-macro");
         ctx.backend.is_some()
             && (target_code || (ctx.host_macros && self.host_code(ctx)))
             // With `-Zbuild-std`: its build script enables the `f16` and
             // `f128` routines from the cfgs of rustc's default backend,
             // and the plugin has neither type.
             && self.crate_name != "compiler_builtins"
-            && self.target.as_deref().is_none_or(supported_target)
-            && self.emit.iter().any(|e| e == "link")
+            && self.target.is_none_or(supported_target)
+            && self.emit.contains(&"link")
     }
 
     /// The host code `FORGE_HOST_MACROS` is about: a proc-macro, or a
@@ -407,8 +401,8 @@ impl Invocation {
     /// libraries whoever compiled them), not the test harness of a
     /// proc-macro crate, not a host `dylib`.
     pub fn host_code(&self, ctx: &Ctx) -> bool {
-        let proc_macro = self.crate_types.iter().any(|t| t == "proc-macro");
-        let library = !self.crate_types.is_empty() && self.crate_types.iter().all(|t| matches!(t.as_str(), "lib" | "rlib"));
+        let proc_macro = self.crate_types.contains(&"proc-macro");
+        let library = !self.crate_types.is_empty() && self.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"));
         let host_side = ctx.cross || !(self.panic_abort || ctx.unwind);
         self.target.is_none() && !self.is_test && (proc_macro || (library && host_side))
     }
@@ -428,51 +422,54 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn norm(&self, s: &str) -> String {
-        s.replace(&self.target_dir, "$TARGET")
+    fn norm<'a>(&self, s: &'a str) -> Cow<'a, str> {
+        replace_if_present(s, &self.target_dir, "$TARGET")
     }
 
-    fn norm_input(&self, path: &str) -> String {
+    fn norm_input<'a>(&self, path: &'a str) -> Cow<'a, str> {
         if let Some((real, remapped)) = &self.build_out {
             for prefix in [real, remapped] {
                 if let Some(rest) = path.strip_prefix(prefix.as_str()) {
-                    return format!("$OUT_DIR{rest}");
+                    return Cow::Owned(format!("$OUT_DIR{rest}"));
                 }
             }
         }
         self.norm(path)
     }
 
-    fn resolve_input(&self, stored: &str) -> Option<PathBuf> {
+    fn resolve_input<'a>(&self, stored: &'a str) -> Option<Cow<'a, Path>> {
         if let Some(rest) = stored.strip_prefix("$OUT_DIR") {
-            return Some(PathBuf::from(format!("{}{rest}", self.build_out.as_ref()?.0)));
+            return Some(Cow::Owned(PathBuf::from(format!("{}{rest}", self.build_out.as_ref()?.0))));
         }
-        Some(PathBuf::from(stored.replace("$TARGET", &self.target_dir)))
+        Some(match replace_if_present(stored, "$TARGET", &self.target_dir) {
+            Cow::Borrowed(path) => Cow::Borrowed(Path::new(path)),
+            Cow::Owned(path) => Cow::Owned(PathBuf::from(path)),
+        })
     }
 
     /// Text with this project's paths replaced by placeholders, or `None`
     /// if the text cannot be made relocatable.
-    fn to_template(&self, text: &str) -> Option<String> {
+    fn to_template<'a>(&self, text: &'a str) -> Option<Cow<'a, str>> {
         if text.contains("$FORGE{") {
             return None;
         }
         Some(self.template_paths(text, false, false))
     }
 
-    fn expand_template(&self, text: &str) -> String {
+    fn expand_template<'a>(&self, text: &'a str) -> Cow<'a, str> {
         self.template_paths(text, true, false)
     }
 
     /// rustc writes raw output paths and space-escaped input paths. Make the
     /// same distinction when restoring old manifests into a path with spaces.
-    fn depinfo_paths(&self, text: &str, expand: bool) -> Option<String> {
+    fn depinfo_paths<'a>(&self, text: &'a str, expand: bool) -> Option<Cow<'a, str>> {
         if !expand && text.contains("$FORGE{") {
             return None;
         }
         if !self.out_dir.contains(' ') && !self.build_out.as_ref().is_some_and(|b| b.0.contains(' ')) {
             return Some(self.template_paths(text, expand, false));
         }
-        let mut result = String::new();
+        let mut result = String::with_capacity(text.len());
         for line in text.split_inclusive('\n') {
             if line.starts_with('#') {
                 result.push_str(&self.template_paths(line, expand, false));
@@ -491,38 +488,38 @@ impl Paths {
                 result.push_str(line);
             }
         }
-        Some(result)
+        Some(Cow::Owned(result))
     }
 
-    fn template_paths(&self, text: &str, expand: bool, make_input: bool) -> String {
-        let mut result = text.to_owned();
+    fn template_paths<'a>(&self, text: &'a str, expand: bool, make_input: bool) -> Cow<'a, str> {
+        let mut result = Cow::Borrowed(text);
         // Replace narrower directories before the target root. Windows paths
         // appear literally in dep-info and escaped in rustc's JSON messages.
-        let mut path = |real: &str, tag: &str| {
-            let mut replace = |spelling: &str, form: &str| {
-                let marker = format!("$FORGE{{{tag}{form}}}");
-                let escaped;
-                let spelling = if make_input && spelling.contains(' ') {
-                    escaped = spelling.replace(' ', r"\ ");
-                    &escaped
-                } else {
-                    spelling
-                };
-                result = if expand { result.replace(&marker, spelling) } else { result.replace(spelling, &marker) };
+        let mut path = |real: &str, [raw, json, slash]: [&str; 3]| {
+            let mut replace = |spelling: &str, marker: &str| {
+                let spelling = if make_input { replace_if_present(spelling, " ", r"\ ") } else { Cow::Borrowed(spelling) };
+                let (from, to) = if expand { (marker, spelling.as_ref()) } else { (spelling.as_ref(), marker) };
+                if let Cow::Owned(replaced) = replace_if_present(&result, from, to) {
+                    result = Cow::Owned(replaced);
+                }
             };
             if cfg!(windows) && real.contains('\\') {
-                replace(&real.replace('\\', r"\\"), "_JSON");
-                replace(&real.replace('\\', "/"), "_SLASH");
+                replace(&real.replace('\\', r"\\"), json);
+                replace(&real.replace('\\', "/"), slash);
             }
-            replace(real, "");
+            replace(real, raw);
         };
-        path(&self.out_dir, "OUT");
+        path(&self.out_dir, ["$FORGE{OUT}", "$FORGE{OUT_JSON}", "$FORGE{OUT_SLASH}"]);
         if let Some((real, _)) = &self.build_out {
-            path(real, "BUILD_OUT");
+            path(real, ["$FORGE{BUILD_OUT}", "$FORGE{BUILD_OUT_JSON}", "$FORGE{BUILD_OUT_SLASH}"]);
         }
-        path(&self.target_dir, "TARGET");
+        path(&self.target_dir, ["$FORGE{TARGET}", "$FORGE{TARGET_JSON}", "$FORGE{TARGET_SLASH}"]);
         result
     }
+}
+
+fn replace_if_present<'a>(text: &'a str, from: &str, to: &str) -> Cow<'a, str> {
+    if text.contains(from) { Cow::Owned(text.replace(from, to)) } else { Cow::Borrowed(text) }
 }
 
 /// Cargo marks the root of a target directory with `CACHEDIR.TAG`.
@@ -580,7 +577,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
-pub fn tracked_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
+pub(super) fn tracks_env(name: &str) -> bool {
     const EXACT: &[&str] = &[
         "CARGO_CRATE_NAME", "CARGO_BIN_NAME", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_MANIFEST_LINKS",
         "CARGO_PRIMARY_PACKAGE", "OUT_DIR", "RUSTC_BOOTSTRAP", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE",
@@ -590,7 +587,7 @@ pub fn tracked_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<Str
     // flag it becomes).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS"];
-    vars.filter(|(k, _)| (EXACT.contains(&k.as_str()) || APPLE_TOOL_ENV.contains(&k.as_str()) || PREFIX.iter().any(|p| k.starts_with(p))) && !NOT.contains(&k.as_str())).collect()
+    (EXACT.contains(&name) || APPLE_TOOL_ENV.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))) && !NOT.contains(&name)
 }
 
 fn file_sha(path: &Path) -> Option<String> {
@@ -685,16 +682,15 @@ fn build_script_directives(text: &str) -> String {
 
 /// Existing files named in a flag's value (`link-arg=-Wl,-T,script.ld`,
 /// `profile-use=/x/merged.profdata`, ...).
-fn mentioned_files(value: &str, cwd: &Path) -> Vec<PathBuf> {
+fn mentioned_files<'a>(value: &'a str, cwd: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
     value
         .split([',', '='])
         .flat_map(|piece| piece.split_whitespace().chain(piece.contains(char::is_whitespace).then_some(piece)))
         .flat_map(|piece| [Some(piece), piece.strip_prefix("-T"), piece.strip_prefix("-L")])
         .flatten()
         .filter(|piece| piece.contains(['/', '.']) && !piece.starts_with('-'))
-        .map(|p| cwd.join(p))
+        .map(move |p| cwd.join(p))
         .filter(|p| p.is_file())
-        .collect()
 }
 
 fn id_file(artifact: &Path) -> PathBuf {
@@ -710,11 +706,10 @@ fn stamp(md: &fs::Metadata) -> String {
 /// Publish a small per-artifact record. Its final name can occupy the
 /// entire filesystem component, so stage it under an independent name.
 fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
-    fs::create_dir_all(path.parent().unwrap())?;
     let (tmp, mut file) = loop {
         let tmp = store::temp_sibling(path);
         if tmp == path { continue; }
-        match fs::File::create_new(&tmp) {
+        match store::with_parent(&tmp, || fs::File::create_new(&tmp)) {
             Ok(file) => break (tmp, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -744,7 +739,8 @@ fn write_id(artifact: &Path, k1: &str, sha: &str, complete: bool) {
 fn extern_id(artifact: &Path) -> (String, bool) {
     let Some(sha) = file_sha(artifact) else { return ("missing".into(), false) };
     if let Ok(text) = fs::read_to_string(id_file(artifact))
-        && let Some(rest) = text.trim_end().strip_prefix(&format!("2\t{sha}\t"))
+        && let Some((recorded, rest)) = text.trim_end().strip_prefix("2\t").and_then(|s| s.split_once('\t'))
+        && recorded == sha
         && let Some((k1, complete)) = rest.split_once('\t')
     {
         return (unit_id(k1, &sha), complete == "1");
@@ -788,14 +784,14 @@ pub fn level1_key(
     // The plugin only matters to the units it compiles; the others (host
     // code, checks, tests) are shared with LLVM-only builds.
     h.field(if uses_forge { ctx.backend_id.as_str() } else { "llvm" });
-    h.field(paths.norm(cwd));
+    h.field(paths.norm(cwd).as_bytes());
     h.field("args");
     for (flag, value) in &inv.hashed {
         h.field(flag);
-        h.field(paths.norm(value));
+        h.field(paths.norm(value).as_bytes());
         // A linker script, an object file or a PGO profile named by a flag
         // is an input that no dep-info lists.
-        if matches!(flag.as_str(), "-C" | "--codegen" | "-Z") {
+        if matches!(*flag, "-C" | "--codegen" | "-Z") {
             for file in mentioned_files(value, Path::new(cwd)) {
                 hash_inputs(&mut h, file_sha(&file));
             }
@@ -803,7 +799,7 @@ pub fn level1_key(
     }
     h.field("extra");
     for e in extra {
-        h.field(paths.norm(e));
+        h.field(paths.norm(e).as_bytes());
     }
     h.field("externs");
     for e in &inv.externs {
@@ -822,7 +818,7 @@ pub fn level1_key(
     h.field("search");
     for (kind, path) in &inv.search_dirs {
         h.field(kind);
-        h.field(paths.norm(path));
+        h.field(paths.norm(path).as_bytes());
         let dir = Path::new(cwd).join(path);
         let digest = if dir.starts_with(&paths.target_dir) {
             tree_hash(&dir)
@@ -843,10 +839,10 @@ pub fn level1_key(
             let unit_dir = Path::new(v).parent().unwrap_or(Path::new(v));
             for output in ["run/stdout", "output"] {
                 let text = fs::read_to_string(unit_dir.join(output)).unwrap_or_default();
-                h.field(paths.norm(&build_script_directives(&text)));
+                h.field(paths.norm(&build_script_directives(&text)).as_bytes());
             }
         } else {
-            h.field(paths.norm(v));
+            h.field(paths.norm(v).as_bytes());
         }
     }
     let trace = h.trace.take();
@@ -859,8 +855,7 @@ pub fn level1_key(
 
 /// Source files and tracked environment variables from a rustc dep-info
 /// file.
-pub fn parse_depinfo(text: &str) -> (Vec<String>, Vec<(String, Option<String>)>) {
-    let unescape = |s: &str| s.replace("\\ ", " ");
+fn parse_depinfo(text: &str) -> (Vec<Cow<'_, str>>, Vec<(String, Option<String>)>) {
     let (mut files, mut env) = (Vec::new(), Vec::new());
     for line in text.lines() {
         if let Some(dep) = line.strip_prefix("# env-dep:") {
@@ -871,7 +866,7 @@ pub fn parse_depinfo(text: &str) -> (Vec<String>, Vec<(String, Option<String>)>)
         } else if let Some(file) = line.strip_suffix(':') {
             // rustc adds an empty rule for every source file.
             if !line.starts_with('#') && !file.is_empty() {
-                files.push(unescape(file));
+                files.push(replace_if_present(file, "\\ ", " "));
             }
         }
     }
@@ -897,7 +892,10 @@ fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<Stri
 /// and in the environment now? `hashes` remembers the files already hashed:
 /// a crate edited many times has many manifests under one `K1`.
 fn inputs_match(m: &Manifest, paths: &Paths, hashes: &mut HashMap<String, Option<String>>) -> bool {
-    m.env.iter().all(|(k, v)| std::env::var(k).ok().map(|x| paths.norm(&x)) == *v)
+    m.env.iter().all(|(k, v)| {
+        let now = std::env::var(k).ok();
+        now.as_deref().map(|x| paths.norm(x)).as_deref() == v.as_deref()
+    })
         && m.inputs.iter().all(|(stored, sha)| {
             let now = hashes.entry(stored.clone()).or_insert_with(|| paths.resolve_input(stored).and_then(|p| file_sha(&p)));
             now.as_deref() == Some(sha)
@@ -915,21 +913,32 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && memchr::memmem::find(hay, needle).is_some()
 }
 
-/// The files rustc wrote for this unit: (path relative to `--out-dir`,
-/// absolute path). Other units may share the directory, so files are
-/// matched by name, and files not written since `since` are stale leftovers.
-fn collect_outputs(inv: &Invocation, since: SystemTime, before: Option<&HashMap<PathBuf, SystemTime>>) -> io::Result<Vec<(String, PathBuf)>> {
-    fn add(path: &Path, rel: String, since: SystemTime, before: Option<&HashMap<PathBuf, SystemTime>>, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
-        let md = fs::symlink_metadata(path)?;
+struct OutputFile {
+    rel: String,
+    path: PathBuf,
+    exec: bool,
+    #[cfg(windows)]
+    modified: SystemTime,
+}
+
+/// The files rustc wrote for this unit. Other units may share the directory,
+/// so files are matched by name and timestamp.
+fn collect_outputs(inv: &Invocation<'_>, since: SystemTime, before: Option<&HashMap<PathBuf, SystemTime>>) -> io::Result<Vec<OutputFile>> {
+    fn add(path: PathBuf, rel: String, since: SystemTime, before: Option<&HashMap<PathBuf, SystemTime>>, out: &mut Vec<OutputFile>) -> io::Result<()> {
+        let md = fs::symlink_metadata(&path)?;
         if md.is_dir() {
-            for e in fs::read_dir(path)? {
+            for e in fs::read_dir(&path)? {
                 let e = e?;
-                add(&e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), since, before, out)?;
+                add(e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), since, before, out)?;
             }
         } else if md.is_file() {
             let modified = md.modified()?;
-            if modified >= since || before.is_some_and(|files| files.get(path) != Some(&modified)) {
-                out.push((rel, path.to_path_buf()));
+            if modified >= since || before.is_some_and(|files| files.get(&path) != Some(&modified)) {
+                #[cfg(unix)]
+                let exec = std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o111 != 0;
+                #[cfg(windows)]
+                let exec = false;
+                out.push(OutputFile { rel, path, exec, #[cfg(windows)] modified });
             }
         } else {
             return Err(io::Error::other("unsupported file type in rustc output"));
@@ -937,22 +946,24 @@ fn collect_outputs(inv: &Invocation, since: SystemTime, before: Option<&HashMap<
         Ok(())
     }
     let stem = inv.output_stem();
+    let depinfo = format!("{stem}.d");
     let mut out = Vec::new();
-    for e in fs::read_dir(&inv.out_dir)? {
+    for e in fs::read_dir(inv.out_dir)? {
         let e = e?;
-        let name = e.file_name().to_string_lossy().into_owned();
+        let name = e.file_name();
+        let name = name.to_string_lossy();
         let rest = name.strip_prefix("lib").and_then(|n| n.strip_prefix(&stem)).or_else(|| name.strip_prefix(&stem));
         let ours = rest.is_some_and(|r| r.is_empty() || r.starts_with('.')) && !name.contains(".forge-tmp-");
-        if ours && name != format!("{stem}.d") {
-            add(&e.path(), name, since, before, &mut out)?;
+        if ours && name != depinfo {
+            add(e.path(), name.into_owned(), since, before, &mut out)?;
         }
     }
-    out.sort();
+    out.sort_unstable_by(|a, b| (&a.rel, &a.path).cmp(&(&b.rel, &b.path)));
     Ok(out)
 }
 
 fn session_log(ctx: &Ctx, kind: &str, inv: &Invocation, bytes: u64, ms: u64, detail: &str) {
-    session_line(ctx, kind, &inv.crate_name, bytes, ms, detail);
+    session_line(ctx, kind, inv.crate_name, bytes, ms, detail);
 }
 
 fn session_line(ctx: &Ctx, kind: &str, crate_name: &str, bytes: u64, ms: u64, detail: &str) {
@@ -992,11 +1003,11 @@ fn command(rustc: &str, args: &[String], extra: &[String], sdkroot: Option<&str>
 ///
 /// None of this is in the key: it is how the same link is run.
 fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<String>) -> Option<String> {
-    let mac = cfg!(target_os = "macos") && inv.target.as_deref().is_none_or(|t| t.ends_with("-apple-darwin"));
+    let mac = cfg!(target_os = "macos") && inv.target.is_none_or(|t| t.ends_with("-apple-darwin"));
     if !mac || !inv.is_link() {
         return None;
     }
-    let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.iter().any(|t| t == "proc-macro");
+    let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.contains(&"proc-macro");
     let strips = args.windows(2).any(|w| w[0] == "-C" && w[1] == "strip=debuginfo") || args.iter().any(|a| a == "-Cstrip=debuginfo");
     if host_only && strips {
         extra.push("-Cstrip=none".to_string());
@@ -1172,12 +1183,12 @@ struct HostRecord {
 impl HostRecord {
     fn of(inv: &Invocation, marker: &Path) -> HostRecord {
         HostRecord {
-            dir: inv.out_dir.clone(),
+            dir: inv.out_dir.to_owned(),
             lib: format!("lib{}", inv.output_stem()),
-            proc_macro: inv.crate_types.iter().any(|t| t == "proc-macro"),
-            crate_name: inv.crate_name.clone(),
+            proc_macro: inv.crate_types.contains(&"proc-macro"),
+            crate_name: inv.crate_name.to_owned(),
             marker: marker.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            externs: inv.externs.iter().filter_map(|e| e.path.as_ref().map(PathBuf::from)).collect(),
+            externs: inv.externs.iter().filter_map(|e| e.path.map(PathBuf::from)).collect(),
         }
     }
 
@@ -1242,7 +1253,7 @@ fn host_unit_done(ctx: &Ctx, inv: &Invocation, forge_marker: Option<&Path>) {
     if inv.host_code(ctx) {
         match forge_marker {
             Some(marker) => HostRecord::of(inv, marker).write(),
-            None => drop(fs::remove_file(HostRecord::file(&inv.out_dir, &format!("lib{}", inv.output_stem())))),
+            None => drop(fs::remove_file(HostRecord::file(inv.out_dir, &format!("lib{}", inv.output_stem())))),
         }
     }
     let _ = fs::remove_file(host_state(ctx, inv, "pending"));
@@ -1255,7 +1266,7 @@ fn host_unit_done(ctx: &Ctx, inv: &Invocation, forge_marker: Option<&Path>) {
 /// `serde`'s derives are `serde_derive`'s).
 fn host_macros_in_reach(inv: &Invocation) -> Vec<HostRecord> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let externs = inv.externs.iter().filter_map(|e| Path::new(e.path.as_ref()?).parent());
+    let externs = inv.externs.iter().filter_map(|e| Path::new(e.path?).parent());
     for dir in inv.dep_dirs.iter().map(Path::new).chain(externs) {
         if !dirs.iter().any(|d| d == dir) {
             dirs.push(dir.to_path_buf());
@@ -1452,7 +1463,7 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
     // The failures a broken proc-macro causes, with the proc-macros that
     // may be the one. First: this unit is a proc-macro of Forge's, and the
     // linker refuses its objects, or the ones of its libraries.
-    let proc_macro = inv.crate_types.iter().any(|t| t == "proc-macro");
+    let proc_macro = inv.crate_types.contains(&"proc-macro");
     let link_error = text.lines().find(|l| l.contains("linking with `") && l.contains("` failed"));
     let unloadable = unloadable_crates(&text);
     // `kind`: what a second failure must be to be the same one (for a
@@ -1465,7 +1476,7 @@ fn note_host_failure(ctx: &Ctx, inv: &Invocation, own_marker: Option<&Path>, exi
         // gives it (`--extern`), or by its own (a re-exported proc-macro).
         // (The text also holds the example of the error's explanation.)
         let names = |r: &HostRecord, name: &str| {
-            let direct = |e: &Extern| e.spec.rsplit(':').next() == Some(name) && e.path.as_deref().map(Path::new) == Some(r.artifact().as_path());
+            let direct = |e: &Extern<'_>| e.spec.rsplit(':').next() == Some(name) && e.path.map(Path::new) == Some(r.artifact().as_path());
             r.crate_name == name || inv.externs.iter().any(direct)
         };
         let named: Vec<HostRecord> = reach.iter().filter(|r| unloadable.iter().any(|(name, _)| names(r, name))).cloned().collect();
@@ -1557,7 +1568,7 @@ struct Unit<'a> {
     /// Set when this unit is being compiled by Forge.
     llvm_only_marker: Option<&'a Path>,
     ctx: &'a Ctx,
-    inv: &'a Invocation,
+    inv: &'a Invocation<'a>,
     paths: &'a Paths,
     store: &'a Store,
     k1: String,
@@ -1572,35 +1583,34 @@ impl Unit<'_> {
     fn restore(&self, manifest: &Path, m: &Manifest) -> io::Result<()> {
         let stderr = String::from_utf8(self.store.read_replay(&m.stderr)?).map_err(io::Error::other)?;
         let stdout = if m.stdout.is_empty() { Vec::new() } else { self.store.read_replay(&m.stdout)? };
-        let dep = match &m.depinfo {
-            Some((name, sha)) => {
-                let template = String::from_utf8(self.store.read_replay(sha)?).map_err(io::Error::other)?;
-                let text = self.paths.depinfo_paths(&template, true).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ambiguous dep-info path"))?;
-                Some((name, text))
-            }
-            None => None,
-        };
+        let template = m.depinfo.as_ref().map(|(_, sha)| {
+            String::from_utf8(self.store.read_replay(sha)?).map_err(io::Error::other)
+        }).transpose()?;
+        let dep = template.as_deref().map(|text| {
+            self.paths.depinfo_paths(text, true).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ambiguous dep-info path"))
+        }).transpose()?;
         let bad = |rel: &str| rel.is_empty() || Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_)));
-        if m.outputs.iter().any(|o| bad(&o.rel)) || dep.as_ref().is_some_and(|d| bad(d.0)) {
+        if m.outputs.iter().any(|o| bad(&o.rel)) || m.depinfo.as_ref().is_some_and(|(name, _)| bad(name)) {
             return Err(io::Error::other("bad path in manifest"));
         }
-        // Every file must be there, whole, before the out-dir is touched.
+        // Verify the exact clones or copies before publishing any output.
+        let mut scratch = Vec::new();
+        let mut staged = Vec::with_capacity(m.outputs.len());
         for o in &m.outputs {
-            if o.sha.len() != 64 || fs::metadata(self.store.blob_path(&o.sha))?.len() != o.size {
-                return Err(io::Error::other("store file missing or truncated"));
-            }
+            staged.push(self.store.stage_output(o, self.inv.out_dir.join(&o.rel), &mut scratch)?);
         }
+        drop(scratch);
         let (mut bytes, mut method) = (0, Method::Clone);
-        for o in &m.outputs {
-            let dest = self.inv.out_dir.join(&o.rel);
-            if self.store.materialize(&o.sha, &dest, o.exec)? == Method::Copy {
+        for (o, staged) in m.outputs.iter().zip(staged) {
+            let (dest, restored) = staged.publish()?;
+            if restored == Method::Copy {
                 method = Method::Copy;
             }
             write_id(&dest, &self.k1, &o.sha, self.complete);
             bytes += o.size;
         }
-        if let Some((name, text)) = dep {
-            fs::write(self.inv.out_dir.join(name), text)?;
+        if let (Some((name, _)), Some(text)) = (&m.depinfo, dep) {
+            fs::write(self.inv.out_dir.join(name), text.as_bytes())?;
         }
         self.store.touch(manifest);
         self.store.log_stat("hit", bytes, m.compile_ms, method);
@@ -1618,7 +1628,7 @@ impl Unit<'_> {
         // Snapshot this unit's names so such outputs still reach the manifest.
         #[cfg(windows)]
         let mut before = collect_outputs(self.inv, UNIX_EPOCH, None).ok().map(|files| {
-            files.into_iter().filter_map(|(_, path)| Some((path.clone(), path.metadata().ok()?.modified().ok()?))).collect::<HashMap<_, _>>()
+            files.into_iter().map(|file| (file.path, file.modified)).collect::<HashMap<_, _>>()
         });
         #[cfg(not(windows))]
         let before = None;
@@ -1673,19 +1683,20 @@ impl Unit<'_> {
             }
         };
         // Hash the outputs: for their ids, and for the store.
-        let needle = self.paths.target_dir.as_bytes();
+        let needle = memchr::memmem::Finder::new(self.paths.target_dir.as_bytes());
         #[cfg(windows)]
         let other_spellings = {
             let slash = self.paths.target_dir.replace('\\', "/");
             let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
             [wide(&self.paths.target_dir), wide(&slash), slash.into_bytes()]
         };
-        let mut recorded = Vec::new();
+        let output_count = outputs.len();
+        let mut recorded = Vec::with_capacity(output_count);
         let mut bytes = 0;
-        for (rel, path) in &outputs {
-            let Ok(data) = fs::read(path) else { continue };
+        for OutputFile { rel, path, exec, .. } in outputs {
+            let Ok(data) = fs::read(&path) else { continue };
             let sha = sha256::hex_of(&data);
-            write_id(path, &self.k1, &sha, self.complete);
+            write_id(&path, &self.k1, &sha, self.complete);
             let size = data.len() as u64;
             // A compressed IR body can still name the old target directory.
             // Its content address covers the exact on-disk bytes.
@@ -1695,25 +1706,23 @@ impl Unit<'_> {
             } else {
                 data
             };
-            let embeds_target = contains(&data, needle);
-            #[cfg(windows)]
-            let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(&data, n));
-            if embeds_target {
-                why_not = why_not.or(Some("output embeds the target directory"));
+            if why_not.is_none() {
+                let embeds_target = !self.paths.target_dir.is_empty() && needle.find(&data).is_some();
+                #[cfg(windows)]
+                let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(&data, n));
+                if embeds_target {
+                    why_not = Some("output embeds the target directory");
+                }
             }
-            #[cfg(windows)]
-            let exec = false;
-            #[cfg(unix)]
-            let exec = fs::metadata(path).is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0);
             bytes += size;
-            recorded.push((path, Output { rel: rel.clone(), sha, size, exec }));
+            recorded.push((path, Output { rel, sha, size, exec }));
         }
-        if recorded.len() != outputs.len() {
+        if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));
         }
         let stored = match why_not {
             Some(reason) => Err(reason),
-            None => self.put(started, ms, &recorded, &stderr_all, &stdout_all),
+            None => self.put(started, ms, recorded, &stderr_all, &stdout_all),
         };
         match stored {
             Ok(method) => {
@@ -1725,11 +1734,11 @@ impl Unit<'_> {
         0
     }
 
-    fn put(&self, started: SystemTime, ms: u64, outputs: &[(&PathBuf, Output)], stderr: &[u8], stdout: &[u8]) -> Result<Method, &'static str> {
+    fn put(&self, started: SystemTime, ms: u64, outputs: Vec<(PathBuf, Output)>, stderr: &[u8], stdout: &[u8]) -> Result<Method, &'static str> {
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
-        let mut inputs = Vec::new();
+        let mut inputs = Vec::with_capacity(files.len());
         for file in files {
             let stored = self.paths.norm_input(&file);
             let real = self.paths.resolve_input(&stored).ok_or("unresolvable source path")?;
@@ -1738,27 +1747,34 @@ impl Unit<'_> {
             if md.modified().map_or(true, |t| t >= started) {
                 return Err("source changed during the build");
             }
-            inputs.push((stored, file_sha(&real).ok_or("unreadable source file")?));
+            let sha = file_sha(&real).ok_or("unreadable source file")?;
+            let stored = match stored {
+                Cow::Borrowed(_) => file.into_owned(),
+                Cow::Owned(s) => s,
+            };
+            inputs.push((stored, sha));
         }
         // OUT_DIR is in the key by content, not by path.
-        let env: Vec<_> = env_deps.into_iter().filter(|(k, _)| k != "OUT_DIR").map(|(k, v)| (k, v.map(|v| self.paths.norm(&v)))).collect();
+        let env: Vec<_> = env_deps.into_iter().filter(|(k, _)| k != "OUT_DIR").map(|(k, v)| {
+            (k, v.map(|v| match self.paths.norm(&v) { Cow::Borrowed(_) => v, Cow::Owned(s) => s }))
+        }).collect();
         let k2 = level2_key(&self.k1, &inputs, &env);
         let io = |_| "store write failed";
         let stderr = self.paths.to_template(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?).ok_or("unrelocatable diagnostics")?;
         let dep = self.paths.depinfo_paths(&dep_text, false).ok_or("unrelocatable dep-info")?;
         let mut method = Method::Clone;
-        for (path, o) in outputs {
+        for (path, o) in &outputs {
             if self.store.ingest_file(path, &o.sha).map_err(io)? == Method::Copy {
                 method = Method::Copy;
             }
         }
         let m = Manifest {
-            crate_name: self.inv.crate_name.clone(),
+            crate_name: self.inv.crate_name.to_owned(),
             created: store::now_secs(),
             compile_ms: ms,
             inputs,
             env,
-            outputs: outputs.iter().map(|(_, o)| o.clone()).collect(),
+            outputs: outputs.into_iter().map(|(_, o)| o).collect(),
             depinfo: Some((dep_name, self.store.ingest_replay(dep.as_bytes()).map_err(io)?)),
             stderr: self.store.ingest_replay(stderr.as_bytes()).map_err(io)?,
             stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_replay(stdout).map_err(io)? },
@@ -1926,6 +1942,9 @@ fn probe_streams(record: &[u8]) -> Option<(&[u8], &[u8])> {
 /// `FORGE_NO_PROBE_CACHE=1` asks rustc every time.
 /// Returns the exit code if this was such a question.
 fn probe(ctx: &Ctx, rustc: &str, args: &[String]) -> Option<i32> {
+    if !matches!(args.first().map(String::as_str), Some("-vV" | "-")) {
+        return None;
+    }
     if std::env::var_os("FORGE_NO_PROBE_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
         return None;
     }
@@ -1977,10 +1996,10 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         rargs
     };
-    let Some(inv) = Invocation::parse(expanded) else { return exec_plain(rustc, rargs, &[], None) };
+    let Some(inv) = Invocation::parse(expanded.iter().map(String::as_str)) else { return exec_plain(rustc, rargs, &[], None) };
 
-    let depinfo = inv.emit.iter().any(|e| e == "dep-info").then(|| inv.out_dir.join(format!("{}.d", inv.output_stem())));
-    let apple = inv.target.as_deref().map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-"));
+    let depinfo = inv.emit.contains(&"dep-info").then(|| inv.out_dir.join(format!("{}.d", inv.output_stem())));
+    let apple = inv.target.map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-"));
     let code = run_invocation(ctx, inv, rustc, rargs, expanded);
     if code == 0 && let Some(path) = depinfo {
         let mut deps = vec![("__FORGE_CONFIG_ID", std::env::var("__FORGE_CONFIG_ID").ok())];
@@ -2047,7 +2066,7 @@ fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String], expa
     let marker = marker.filter(|_| uses_forge);
     // Rustc does not manage Forge sidecars. In particular an LLVM compile
     // or a store hit with no sidecar must retire the previous producer's IR.
-    if inv.crate_types.iter().any(|t| matches!(t.as_str(), "lib" | "rlib")) && inv.emit.iter().any(|e| e == "link") {
+    if inv.crate_types.iter().any(|t| matches!(*t, "lib" | "rlib")) && inv.emit.contains(&"link") {
         let path = inv.out_dir.join(format!("lib{}.forge-lto", inv.output_stem()));
         if let Err(e) = fs::remove_file(&path) && e.kind() != io::ErrorKind::NotFound {
             eprintln!("forge: cannot remove {}: {e}", path.display());
@@ -2065,7 +2084,14 @@ fn run_invocation(ctx: Ctx, inv: Invocation, rustc: &str, rargs: &[String], expa
 /// it, and this is where to note that it cannot.
 fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded: &[String], marker: Option<&Path>) -> i32 {
     let uses_forge = marker.is_some();
-    let env = tracked_env(std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))));
+    let env: BTreeMap<_, _> = if ctx.no_store {
+        BTreeMap::new()
+    } else {
+        std::env::vars_os().filter_map(|(k, v)| {
+            let k = k.into_string().ok().filter(|k| tracks_env(k))?;
+            Some((k, v.into_string().ok()?))
+        }).collect()
+    };
     let mut extra = Vec::new();
     if let Some(n) = &ctx.threads {
         extra.push(format!("-Zthreads={n}"));
@@ -2085,7 +2111,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
     // A dylib records its own path as its install name. rustc loads a
     // proc-macro by path and nothing links against it, so give it a fixed
     // name: the same proc-macro is then byte-identical in every project.
-    if inv.crate_types.iter().any(|t| t == "proc-macro") && cfg!(target_os = "macos") && !ctx.no_store {
+    if inv.crate_types.contains(&"proc-macro") && cfg!(target_os = "macos") && !ctx.no_store {
         extra.push(format!("-Clink-arg=-Wl,-install_name,@rpath/lib{}.dylib", inv.output_stem()));
     }
     // The standard library (`-Zbuild-std`; cargo marks its crates) at -O2
@@ -2093,7 +2119,8 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
     // (the backtrace symbolizer), and Forge's -O3 inlining makes that 7%
     // more text for the whole binary and 1.5% more cycles than its -O2
     // (synbench and realworld). Generic code is compiled by its users.
-    if uses_forge && is_sysroot_crate(expanded) && expanded.windows(2).any(|w| w[0] == "-C" && w[1] == "opt-level=3") {
+    let sysroot = uses_forge && is_sysroot_crate(expanded);
+    if sysroot && expanded.windows(2).any(|w| w[0] == "-C" && w[1] == "opt-level=3") {
         extra.push("-Copt-level=2".to_string());
     }
     let mut hashed_extra = extra.clone();
@@ -2103,7 +2130,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
     // What the plugin is told is part of the unit's key.
     // SAFETY: the wrapper has one thread.
     // (Not the standard library of `-Zbuild-std`: not tested.)
-    if inv.deferred_library(uses_forge) && !is_sysroot_crate(expanded) {
+    if inv.deferred_library(uses_forge) && !sysroot {
         hashed_extra.push("forge:deferred-native-code".to_string());
         unsafe { std::env::set_var("__FORGE_LAZY_LIB", "1") };
     } else {
@@ -2139,7 +2166,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
 
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let out_dir = inv.out_dir.to_string_lossy().into_owned();
-    let target_dir = find_target_dir(&inv.out_dir).map(|p| p.to_string_lossy().into_owned());
+    let target_dir = find_target_dir(inv.out_dir).map(|p| p.to_string_lossy().into_owned());
     let mut why_not = inv.uncacheable;
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
@@ -2153,11 +2180,11 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, rustc: &str, rargs: &[String], expanded
     if inv.is_link() && !complete {
         why_not = why_not.or(Some("a dependency was not built by forge"));
     }
-    let Ok(store) = Store::open(&ctx.store_root) else { return exec_plain(rustc, rargs, &extra, sdkroot) };
+    let store = Store::new(&ctx.store_root);
     // The backend keys whole-program objects and local library outputs on
     // their IR. Rustc still generates metadata specific to each checkout.
-    let local_library = inv.crate_types.iter().any(|ty| matches!(ty.as_str(), "lib" | "rlib"))
-        && inv.hashed.iter().any(|(flag, value)| flag == "input" && Path::new(value).is_relative());
+    let local_library = inv.crate_types.iter().any(|ty| matches!(*ty, "lib" | "rlib"))
+        && inv.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative());
     if uses_forge && (inv.is_link() || local_library) {
         let mut h = Sha256::new();
         h.field("forge-lto-cache-v1");
@@ -2236,6 +2263,10 @@ mod tests {
         s.split_whitespace().map(str::to_string).collect()
     }
 
+    fn parse_invocation(cmdline: &str) -> Option<Invocation<'_>> {
+        Invocation::parse(cmdline.split_whitespace())
+    }
+
     struct Fixture {
         dir: PathBuf,
         ctx: Ctx,
@@ -2296,7 +2327,7 @@ mod tests {
         }
 
         fn key_of(&self, cmdline: &str) -> String {
-            let inv = Invocation::parse(&args(cmdline)).expect("a compilation");
+            let inv = parse_invocation(cmdline).expect("a compilation");
             let forge = inv.uses_forge(&self.ctx);
             level1_key(&self.ctx, &inv, "/reg/foo-1.2.3", &self.paths, &self.env, &[], forge).0
         }
@@ -2344,7 +2375,8 @@ mod tests {
         let stderr = "{\"$message_type\":\"diagnostic\",\"message\":\"forge failed to compile foo.abc-cgu.0: register allocation failed: f: vreg %55 is live into the entry block\"}\n\
             error: could not compile `foo` (lib) due to 1 previous error\n";
         let f = Fixture::new("codegen-failure");
-        let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
         let marker = llvm_only_marker(&f.ctx, &inv);
         note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr.as_bytes());
         assert_eq!(marker_reason(&marker), "forge failed to compile foo.abc-cgu.0: register allocation failed: f: vreg %55 is live into the entry block");
@@ -2379,7 +2411,8 @@ mod tests {
         let session = f.dir.join("session");
         fs::File::create_new(&session).unwrap();
         f.ctx.session = Some(session.clone());
-        let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
         let marker = llvm_only_marker(&f.ctx, &inv);
         note_backend_failure(&f.ctx, &inv, &marker, Some(101), stderr.as_bytes());
         let reason = marker_reason(&marker);
@@ -2390,10 +2423,10 @@ mod tests {
 
     #[test]
     fn only_libraries_no_host_code_links_go_without_native_code() {
-        let parse = |line: &str| Invocation::parse(&args(line)).unwrap();
         let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
         let base = format!("--crate-name foo --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir {out}");
-        let lib = parse(&format!("{base} --crate-type lib --target aarch64-apple-darwin"));
+        let lib = format!("{base} --crate-type lib --target aarch64-apple-darwin");
+        let lib = parse_invocation(&lib).unwrap();
         // Under the automatic whole-program mode only, and not when turned off.
         assert!(lib.deferred_side_with(Some("auto"), None) && lib.plain_library(true));
         assert!(!lib.deferred_side_with(Some("1"), None));
@@ -2402,17 +2435,19 @@ mod tests {
         assert!(!lib.plain_library(false), "a unit LLVM compiles");
         // Without `--target` the library may be shared with proc-macros
         // and build scripts, unless it aborts on panics (they never do).
-        let shared = parse(&format!("{base} --crate-type lib"));
+        let shared = format!("{base} --crate-type lib");
+        let shared = parse_invocation(&shared).unwrap();
         assert!(!shared.deferred_side_with(Some("auto"), None));
-        let aborts = parse(&format!("{base} --crate-type lib -C panic=abort"));
+        let aborts = format!("{base} --crate-type lib -C panic=abort");
+        let aborts = parse_invocation(&aborts).unwrap();
         assert!(aborts.deferred_side_with(Some("auto"), None) && aborts.plain_library(true));
         // Every other form of a library keeps its code, and so do tests.
         for types in ["cdylib", "staticlib", "dylib", "proc-macro", "bin", "cdylib --crate-type rlib", "lib,staticlib"] {
-            let inv = parse(&format!("{base} --crate-type {types} --target aarch64-apple-darwin"));
-            assert!(!inv.plain_library(true), "{types}");
+            let cmd = format!("{base} --crate-type {types} --target aarch64-apple-darwin");
+            assert!(!parse_invocation(&cmd).unwrap().plain_library(true), "{types}");
         }
-        assert!(!parse(&format!("{base} --crate-type lib --test --target aarch64-apple-darwin")).plain_library(true));
-        assert!(!parse(&format!("{base} --target aarch64-apple-darwin")).plain_library(true), "an executable");
+        assert!(!parse_invocation(&format!("{base} --crate-type lib --test --target aarch64-apple-darwin")).unwrap().plain_library(true));
+        assert!(!parse_invocation(&format!("{base} --target aarch64-apple-darwin")).unwrap().plain_library(true), "an executable");
 
         // With one output directory per unit, the shared libraries too:
         // what a unit LLVM links can reach is read from its command line.
@@ -2422,9 +2457,10 @@ mod tests {
             fs::create_dir_all(unit(name)).unwrap();
         }
         let per_unit = |name: &str, rest: &str| {
-            parse(&format!("--crate-name {name} --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir {} {rest}", unit(name).display()))
+            format!("--crate-name {name} --edition=2021 src/lib.rs --emit=dep-info,metadata,link -C opt-level=3 -C metadata=abc -C extra-filename=-abc --out-dir {} {rest}", unit(name).display())
         };
         let lib = per_unit("a", "--crate-type lib");
+        let lib = parse_invocation(&lib).unwrap();
         assert!(lib.per_unit_dirs() && !shared.per_unit_dirs());
         assert!(lib.deferred_side_with(Some("auto"), None) && !lib.deferred_side_with(Some("auto"), Some("0")));
         // An actual stub with a missing sidecar must still cause a retry.
@@ -2438,17 +2474,21 @@ mod tests {
         fs::write(unit("c").join("libc-abc.rlib"), "!<arch>\n").unwrap();
         let ext = |name: &str| format!("--extern {name}={}/lib{name}-abc.rlib", unit(name).display());
         let dep = |name: &str| format!("-L dependency={}", unit(name).display());
-        let mac = |rest: &str| per_unit("mac", &format!("--crate-type proc-macro {rest}"));
-        assert!(!mac(&format!("{} {}", ext("a"), dep("c"))).links_deferred());
-        assert!(mac(&ext("b")).links_deferred(), "a direct dependency");
-        assert!(mac(&format!("{} {}", ext("a"), dep("b"))).links_deferred(), "a dependency of a dependency");
+        let mac_links_deferred = |rest: &str| {
+            let cmd = per_unit("mac", &format!("--crate-type proc-macro {rest}"));
+            parse_invocation(&cmd).unwrap().links_deferred()
+        };
+        assert!(!mac_links_deferred(&format!("{} {}", ext("a"), dep("c"))));
+        assert!(mac_links_deferred(&ext("b")), "a direct dependency");
+        assert!(mac_links_deferred(&format!("{} {}", ext("a"), dep("b"))), "a dependency of a dependency");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn parses_a_cargo_invocation() {
         let f = Fixture::new("parse");
-        let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
         assert_eq!(inv.crate_name, "foo");
         assert_eq!(inv.crate_types, ["lib"]);
         assert_eq!(inv.emit, ["dep-info", "metadata", "link"]);
@@ -2457,22 +2497,50 @@ mod tests {
         assert!(inv.panic_abort && !inv.is_link() && inv.uncacheable.is_none());
         assert!(inv.uses_forge(&f.ctx));
         // Probes and version queries are not compilations.
-        assert!(Invocation::parse(&args("-vV")).is_none());
-        assert!(Invocation::parse(&args("- --crate-name ___ --print=file-names --crate-type bin")).is_none());
+        assert!(parse_invocation("-vV").is_none());
+        assert!(parse_invocation("- --crate-name ___ --print=file-names --crate-type bin").is_none());
         // Incremental units are compiled but never stored.
-        let inc = Invocation::parse(&args(&format!("{} -C incremental=/x/incremental", f.cmdline()))).unwrap();
+        let inc = format!("{} -C incremental=/x/incremental", f.cmdline());
+        let inc = parse_invocation(&inc).unwrap();
         assert_eq!(inc.uncacheable, Some("incremental"));
+    }
+
+    #[test]
+    fn borrowed_arguments_keep_the_key_format_and_order() {
+        let f = Fixture::new("borrowed-arguments");
+        let dep = format!("priv:dep={}/libdep-1.rmeta", f.paths.out_dir);
+        let mut argv = [
+            "--crate-name", "widget", "--crate-type=lib,rlib", "src/a b.rs",
+            "--emit=dep-info,metadata,link", "-C", "panic=abort", "-Cextra-filename=-abc",
+            "--cfg=feature=\"δ\"", "--target", "aarch64-apple-darwin", "--out-dir", &f.paths.out_dir,
+            "--extern", &dep, "--extern=nop", "-L", "dependency=/deps", "--color=always",
+        ];
+        let key = |inv: &Invocation<'_>| {
+            level1_key(&f.ctx, inv, "/forge-fixture", &f.paths, &f.env, &["-Zthreads=4".into()], true)
+        };
+        let inv = Invocation::parse(argv).unwrap();
+        assert_eq!(inv.crate_types, ["lib", "rlib"]);
+        assert_eq!(inv.externs[0].spec, "priv:dep");
+        assert_eq!(inv.dep_dirs, ["/deps"]);
+        let (digest, complete, uncacheable) = key(&inv);
+        assert_eq!(digest, "8bd9797188c979d2e8d98237ea75e13f2c77b9fe37926a4e053efae6588b109c");
+        assert!(!complete && uncacheable.is_none());
+        argv[2] = "--crate-type=rlib,lib";
+        assert_ne!(key(&Invocation::parse(argv).unwrap()).0, digest);
+        assert!(Invocation::parse(["-δ"]).is_none());
+        assert!(Invocation::parse(["@args"]).is_none());
+        assert!(Invocation::parse(["--crate-name"]).is_none());
     }
 
     #[test]
     fn backend_choice_keeps_host_code_on_llvm() {
         let f = Fixture::new("backend");
         let base = f.cmdline();
-        let forge = |cmd: &str| Invocation::parse(&args(cmd)).unwrap().uses_forge(&f.ctx);
+        let forge = |cmd: &str| parse_invocation(cmd).unwrap().uses_forge(&f.ctx);
         assert!(forge(&base));
         assert!(!forge(&base.replace("-C panic=abort", "")), "host code of a panic=abort build stays on LLVM");
         let unwinding = Ctx { unwind: true, ..f.ctx.clone() };
-        let uw = |cmd: &str| Invocation::parse(&args(cmd)).unwrap().uses_forge(&unwinding);
+        let uw = |cmd: &str| parse_invocation(cmd).unwrap().uses_forge(&unwinding);
         assert!(uw(&base.replace("-C panic=abort", "")), "panic=unwind builds and tests go through Forge");
         assert!(!uw(&base.replace("--crate-type lib", "--crate-type proc-macro")));
         assert!(!forge(&base.replace("--crate-type lib", "--crate-type proc-macro")));
@@ -2480,8 +2548,8 @@ mod tests {
         assert!(forge(&format!("{base} --target aarch64-unknown-linux-gnu")));
         let cross = Ctx { cross: true, ..unwinding };
         let android = format!("{base} --target aarch64-linux-android");
-        assert!(Invocation::parse(&args(&android)).unwrap().uses_forge(&cross));
-        assert!(!Invocation::parse(&args(&base)).unwrap().uses_forge(&cross));
+        assert!(parse_invocation(&android).unwrap().uses_forge(&cross));
+        assert!(!parse_invocation(&base).unwrap().uses_forge(&cross));
         assert!(!forge(&format!("{base} --target wasm32-wasip1")));
         assert!(forge(&format!("{base} --target aarch64-apple-darwin")));
         assert!(!forge(&base.replace("dep-info,metadata,link", "dep-info,metadata")), "check builds generate no code");
@@ -2500,14 +2568,12 @@ mod tests {
 
     /// Compiles such a unit, as far as the wrapper can tell: its artifact
     /// is there, and the unit is done.
-    fn host_unit(f: &Fixture, name: &str, kind: &str, externs: &[&str]) -> Invocation {
-        let inv = Invocation::parse(&args(&host_cmdline(f, name, kind, externs))).unwrap();
-        fs::create_dir_all(&inv.out_dir).unwrap();
-        let ext = if kind == "proc-macro" { "dylib" } else { "rlib" };
-        fs::write(inv.out_dir.join(format!("lib{name}-1.{ext}")), name).unwrap();
-        let marker = inv.uses_forge(&f.ctx).then(|| llvm_only_marker(&f.ctx, &inv)).filter(|m| !m.exists());
-        host_unit_done(&f.ctx, &inv, marker.as_deref());
-        inv
+    fn host_unit(f: &Fixture, inv: &Invocation<'_>) {
+        fs::create_dir_all(inv.out_dir).unwrap();
+        let ext = if inv.crate_types.contains(&"proc-macro") { "dylib" } else { "rlib" };
+        fs::write(inv.out_dir.join(format!("lib{}.{ext}", inv.output_stem())), inv.crate_name).unwrap();
+        let marker = inv.uses_forge(&f.ctx).then(|| llvm_only_marker(&f.ctx, inv)).filter(|m| !m.exists());
+        host_unit_done(&f.ctx, inv, marker.as_deref());
     }
 
     const KILLED: Exit = Exit { code: None, signal: Some(9) };
@@ -2520,8 +2586,8 @@ mod tests {
         let mac = lib.replace("--crate-type lib", "--crate-type proc-macro");
         let script = lib.replace("--crate-type lib", "--crate-type bin").replace("--crate-name foo", "--crate-name build_script_build");
         let on = |ctx: &Ctx| Ctx { host_macros: true, ..ctx.clone() };
-        let forge = |ctx: &Ctx, cmd: &str| Invocation::parse(&args(cmd)).unwrap().uses_forge(ctx);
-        let host = |ctx: &Ctx, cmd: &str| Invocation::parse(&args(cmd)).unwrap().host_code(ctx);
+        let forge = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().uses_forge(ctx);
+        let host = |ctx: &Ctx, cmd: &str| parse_invocation(cmd).unwrap().host_code(ctx);
         // A `panic = "abort"` build for this machine: the units without
         // `-C panic=abort` are the host's.
         let abort = f.ctx.clone();
@@ -2550,7 +2616,7 @@ mod tests {
         // option: target code and LLVM's host code are the units of a
         // build without it.
         let key = |ctx: &Ctx, cmd: &str| {
-            let inv = Invocation::parse(&args(cmd)).unwrap();
+            let inv = parse_invocation(cmd).unwrap();
             level1_key(ctx, &inv, "/reg/foo-1.2.3", &f.paths, &f.env, &[], inv.uses_forge(ctx)).0
         };
         assert_ne!(key(&abort, &mac), key(&on(&abort), &mac));
@@ -2571,10 +2637,16 @@ mod tests {
         let generation = |f: &Fixture| host_generation(&f.ctx.store_root, &f.ctx.rustc_id, &f.ctx.backend_id);
         let first = generation(&f);
         // Two proc-macros that share a library, and a library below it.
-        let base = host_unit(&f, "base", "lib", &[]);
-        let shared = host_unit(&f, "shared", "lib", &["base"]);
-        let one = host_unit(&f, "one", "proc-macro", &["shared"]);
-        let two = host_unit(&f, "two", "proc-macro", &["shared"]);
+        let commands = [
+            host_cmdline(&f, "base", "lib", &[]),
+            host_cmdline(&f, "shared", "lib", &["base"]),
+            host_cmdline(&f, "one", "proc-macro", &["shared"]),
+            host_cmdline(&f, "two", "proc-macro", &["shared"]),
+        ];
+        let [base, shared, one, two] = commands.each_ref().map(|cmd| parse_invocation(cmd).unwrap());
+        for inv in [&base, &shared, &one, &two] {
+            host_unit(&f, inv);
+        }
         let marked = |f: &Fixture, inv: &Invocation| llvm_only_marker(&f.ctx, inv).exists();
         // A crate that names one, and can find the other through a
         // dependency (`-L dependency=`).
@@ -2582,7 +2654,7 @@ mod tests {
             "{} --extern uno={t}/release/build/one/out/libone-1.dylib -L dependency={t}/release/build/two/out",
             f.cmdline().replace("--crate-name foo", "--crate-name user")
         );
-        let user = Invocation::parse(&args(&user)).unwrap();
+        let user = parse_invocation(&user).unwrap();
         fs::create_dir_all(&user.out_dir).unwrap();
         let reach = |inv: &Invocation| host_macros_in_reach(inv).iter().map(|r| r.crate_name.clone()).collect::<Vec<_>>();
         assert_eq!(reach(&user), ["two", "one"]);
@@ -2623,8 +2695,8 @@ mod tests {
         assert_eq!(generation(&f), second);
         // Cargo compiles them again, with LLVM (the markers are there):
         // the records go.
-        for (name, kind, externs) in [("base", "lib", &[][..]), ("shared", "lib", &["base"]), ("one", "proc-macro", &["shared"])] {
-            host_unit(&f, name, kind, externs);
+        for inv in [&base, &shared, &one] {
+            host_unit(&f, inv);
         }
         assert_eq!(reach(&user), ["two"]);
         // Another failure is not the attempt's verdict; the crate
@@ -2643,7 +2715,7 @@ mod tests {
         assert!(marker_reason(&llvm_only_marker(&f.ctx, &two)).contains("was killed by signal 9, twice, before macro expansion was over (compiling `user`)"));
         let third = generation(&f);
         assert_ne!(third, second);
-        host_unit(&f, "two", "proc-macro", &["shared"]);
+        host_unit(&f, &two);
         assert!(reach(&user).is_empty());
         // The same crash with LLVM's: no second run, Forge's proc-macro was
         // not to blame, and it is Forge's again; the other fallback stays.
@@ -2652,7 +2724,7 @@ mod tests {
         assert!(!marked(&f, &two) && marked(&f, &one) && marked(&f, &shared));
         assert_ne!(generation(&f), third);
         assert!(fs::read_to_string(&session).unwrap().ends_with("hostclear\tuser\t0\t0\t\n"));
-        let two = host_unit(&f, "two", "proc-macro", &["shared"]);
+        host_unit(&f, &two);
         assert_eq!(reach(&user), ["two"]);
         // The crate is known to crash by itself: nothing is blamed, until
         // it compiles.
@@ -2662,12 +2734,14 @@ mod tests {
         assert!(crash_to_confirm(&f.ctx, &user, KILLED, b"", before));
 
         // rustc's crash handler names the images on the stack: only those.
-        let three = host_unit(&f, "three", "proc-macro", &[]);
-        let both = Invocation::parse(&args(&format!(
+        let three = host_cmdline(&f, "three", "proc-macro", &[]);
+        let three = parse_invocation(&three).unwrap();
+        host_unit(&f, &three);
+        let both = format!(
             "{} -L dependency={t}/release/build/two/out -L dependency={t}/release/build/three/out",
             f.cmdline().replace("--crate-name foo", "--crate-name both")
-        )))
-        .unwrap();
+        );
+        let both = parse_invocation(&both).unwrap();
         let trace = "error: rustc interrupted by SIGSEGV, printing backtrace\n2   libthree-1.dylib   0x00000001111f283c _RNvCs_5three4segv + 76\n";
         assert!(note_host_failure(&f.ctx, &both, None, Exit { code: None, signal: Some(11) }, trace.as_bytes(), before));
         assert!(marked(&f, &three) && !marked(&f, &two));
@@ -2680,7 +2754,9 @@ mod tests {
 
         // An artifact written again since its record (a build without the
         // option) has no record; nor has anything with the option off.
-        let four = host_unit(&f, "four", "proc-macro", &[]);
+        let four = host_cmdline(&f, "four", "proc-macro", &[]);
+        let four = parse_invocation(&four).unwrap();
+        host_unit(&f, &four);
         let dylib = four.out_dir.join("libfour-1.dylib");
         assert!(HostRecord::of_artifact(&dylib).is_some());
         fs::write(&dylib, "compiled by LLVM since").unwrap();
@@ -2720,7 +2796,7 @@ mod tests {
     fn large_explicit_link_inputs_are_keyed_by_bytes() {
         let f = Fixture::new("link-input");
         let cmd = format!("{} -C link-arg=objects/large.o", f.cmdline());
-        let inv = Invocation::parse(&args(&cmd)).unwrap();
+        let inv = parse_invocation(&cmd).unwrap();
         let key = || level1_key(&f.ctx, &inv, f.dir.to_str().unwrap(), &f.paths, &f.env, &[], true).0;
         let dir = f.dir.join("objects");
         fs::create_dir(&dir).unwrap();
@@ -2812,7 +2888,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let archive = dir.join("libchoice.a");
         let cmd = format!("{} -L native={}", f.cmdline(), dir.display());
-        let inv = Invocation::parse(&args(&cmd)).unwrap();
+        let inv = parse_invocation(&cmd).unwrap();
         let key = || level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
         fs::write(&archive, b"!<arch>\nfirst").unwrap();
         let (first, _, reason) = key();
@@ -2921,7 +2997,8 @@ mod tests {
         // Rendering-only flags do not matter either.
         assert_eq!(a.key_of(&a.cmdline()), a.key_of(&format!("{} --diagnostic-width=80", a.cmdline())));
         // But a path crate is tied to its directory: never shared by name.
-        let inv = Invocation::parse(&args(&a.cmdline())).unwrap();
+        let cmd = a.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
         let k = |cwd: &str| level1_key(&a.ctx, &inv, cwd, &a.paths, &a.env, &[], true).0;
         assert_ne!(k("/home/me/project-one"), k("/home/me/project-two"));
     }
@@ -2930,7 +3007,7 @@ mod tests {
     fn link_steps_need_complete_dependency_ids() {
         let f = Fixture::new("link");
         let bin = f.cmdline().replace("--crate-type lib", "--crate-type bin");
-        let inv = Invocation::parse(&args(&bin)).unwrap();
+        let inv = parse_invocation(&bin).unwrap();
         assert!(inv.is_link());
         let complete = |f: &Fixture| level1_key(&f.ctx, &inv, "/p", &f.paths, &f.env, &[], true).1;
         assert!(!complete(&f), "a dependency built outside forge has no id");
@@ -2955,6 +3032,8 @@ mod tests {
             ("BREAKS".into(), Some("one\ntwo\rend".into())),
         ]);
         assert_eq!(files, ["src/lib.rs", "src/a b.rs", "/t/build/out/gen.rs"]);
+        assert!(matches!(files[0], Cow::Borrowed(_)));
+        assert!(matches!(files[1], Cow::Owned(_)));
         assert_eq!(
             env,
             [("CARGO_PKG_NAME".to_string(), Some("foo".to_string())), ("OUT_DIR".to_string(), Some("/t/build/out".to_string())), ("MISSING".to_string(), None)]
@@ -2980,8 +3059,10 @@ mod tests {
         assert_eq!(q.expand_template(&t), "/b/t/release/deps/libx.rmeta: /reg/x/lib.rs /b/t/release/build/x/out/gen.rs\n");
         assert_eq!(p.norm_input("/a/target/release/build/x/out/gen.rs"), "$OUT_DIR/gen.rs");
         assert_eq!(p.norm_input("/forge-out-dir/x/gen.rs"), "$OUT_DIR/gen.rs");
-        assert_eq!(q.resolve_input("$OUT_DIR/gen.rs").unwrap(), Path::new("/b/t/release/build/x/out/gen.rs"));
+        assert_eq!(q.resolve_input("$OUT_DIR/gen.rs").unwrap().as_ref(), Path::new("/b/t/release/build/x/out/gen.rs"));
         assert!(p.to_template("already has $FORGE{OUT} in it").is_none());
+        assert!(matches!(p.to_template("announcement").unwrap(), Cow::Borrowed(_)));
+        assert!(matches!(p.resolve_input("src/lib.rs").unwrap(), Cow::Borrowed(_)));
     }
 
     #[test]
@@ -2992,7 +3073,8 @@ mod tests {
             format!("{root}/deps/lib.rmeta: {src} src/a\\ b.rs\n\n{src}:\n# env-dep:OUT_DIR={root}\n")
         };
         for from in ["/target", "/first worktree/target"] {
-            let saved = paths(from).depinfo_paths(&rule(from), false).unwrap();
+            let rule_text = rule(from);
+            let saved = paths(from).depinfo_paths(&rule_text, false).unwrap();
             for to in ["/other", "/another target"] {
                 assert_eq!(paths(to).depinfo_paths(&saved, true).unwrap(), rule(to));
             }
@@ -3009,7 +3091,7 @@ mod tests {
         let step = |f: &Fixture, cmdline: &str| {
             let a = args(cmdline);
             let mut extra = Vec::new();
-            let sdk = link_step(&f.ctx, &Invocation::parse(&a).unwrap(), &a, &mut extra);
+            let sdk = link_step(&f.ctx, &Invocation::parse(a.iter().map(String::as_str)).unwrap(), &a, &mut extra);
             (extra.join(" "), sdk)
         };
         let lib = f.cmdline();
@@ -3042,10 +3124,43 @@ mod tests {
         for name in ["libfoo-abc.rlib", "libfoo-abc.rmeta", "foo-abc.d", "foo-abc.1.rcgu.o", "libfoo-abcd.rlib", "libfoobar-abc.rlib"] {
             fs::write(out.join(name), name).unwrap();
         }
-        let inv = Invocation::parse(&args(&f.cmdline())).unwrap();
-        let names: Vec<String> = collect_outputs(&inv, before, Some(&HashMap::new())).unwrap().into_iter().map(|o| o.0).collect();
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let names: Vec<String> = collect_outputs(&inv, before, Some(&HashMap::new())).unwrap().into_iter().map(|o| o.rel).collect();
         assert_eq!(names, ["foo-abc.1.rcgu.o", "libfoo-abc.rlib", "libfoo-abc.rmeta"]);
         // Files older than the compilation are leftovers, not outputs.
         assert!(collect_outputs(&inv, SystemTime::now() + std::time::Duration::from_secs(5), None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_restore_keeps_the_previous_outputs_and_cleans_staging_files() {
+        let f = Fixture::new("failed-unit-restore");
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let store = Store::new(&f.ctx.store_root);
+        let unit = Unit { llvm_only_marker: None, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, sdkroot: None };
+        let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
+        let name = "libfoo-abc.rlib";
+        let old = inv.out_dir.join(name);
+        fs::write(&old, b"previous output").unwrap();
+        m.outputs.push(Output { rel: name.into(), sha: store.ingest_bytes(b"new output").unwrap(), size: 10, exec: false });
+        let sha = store.ingest_bytes(b"metadata").unwrap();
+        let blob = store.blob_path(&sha);
+        let other = inv.out_dir.join("libfoo-abc.rmeta");
+        m.outputs.push(Output { rel: "libfoo-abc.rmeta".into(), sha, size: 8, exec: false });
+        let manifest = f.dir.join("manifest");
+        for bad in [Some(&b"bad data"[..]), Some(&b"short"[..]), None] {
+            if let Some(bytes) = bad { fs::write(&blob, bytes).unwrap(); } else { fs::remove_file(&blob).unwrap(); }
+            assert!(unit.restore(&manifest, &m).is_err());
+            assert_eq!(fs::read(&old).unwrap(), b"previous output");
+            assert!(!other.exists());
+            assert!(!id_file(&old).exists());
+            assert!(fs::read_dir(inv.out_dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".forge-tmp-")));
+        }
+        store.ingest_bytes(b"metadata").unwrap();
+        unit.restore(&manifest, &m).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"new output");
+        assert_eq!(fs::read(&other).unwrap(), b"metadata");
+        assert_eq!(extern_id(&old), (unit_id("k1", &m.outputs[0].sha), true));
     }
 }

@@ -12,11 +12,13 @@
 //! and the store share the same disk blocks, copy-on-write, so neither can
 //! corrupt the other. Off APFS (or across volumes) it degrades to a copy.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -43,24 +45,23 @@ impl Method {
 }
 
 #[cfg(target_os = "macos")]
-fn try_clone(src: &Path, dst: &Path) -> bool {
+fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     use std::ffi::{c_char, c_int};
     unsafe extern "C" {
         fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
     }
     if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() {
-        return false;
+        return Err(io::ErrorKind::Unsupported.into());
     }
-    let (Ok(s), Ok(d)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) else {
-        return false;
-    };
+    let s = CString::new(src.as_os_str().as_bytes())?;
+    let d = CString::new(dst.as_os_str().as_bytes())?;
     // SAFETY: both are valid NUL-terminated paths.
-    unsafe { clonefile(s.as_ptr(), d.as_ptr(), 0) == 0 }
+    if unsafe { clonefile(s.as_ptr(), d.as_ptr(), 0) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn try_clone(_src: &Path, _dst: &Path) -> bool {
-    false
+fn clone_file(_src: &Path, _dst: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(target_os = "macos")]
@@ -94,7 +95,7 @@ fn can_replace_clone(path: &Path) -> bool {
 /// Copy-on-write clone of `src` at `dst` (which must not exist), or a plain
 /// copy where the filesystem cannot clone.
 pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<Method> {
-    if try_clone(src, dst) {
+    if clone_file(src, dst).is_ok() {
         return Ok(Method::Clone);
     }
     fs::copy(src, dst)?;
@@ -153,11 +154,31 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r")
+fn esc(s: &str) -> Cow<'_, str> {
+    let mut chars = s.match_indices(['\\', '\n', '\t', '\r']).peekable();
+    if chars.peek().is_none() {
+        return Cow::Borrowed(s);
+    }
+    let mut escaped = String::with_capacity(s.len() + 1);
+    let mut start = 0;
+    for (i, matched) in chars {
+        escaped.push_str(&s[start..i]);
+        escaped.push_str(match matched.as_bytes()[0] {
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\t' => "\\t",
+            _ => "\\r",
+        });
+        start = i + 1;
+    }
+    escaped.push_str(&s[start..]);
+    Cow::Owned(escaped)
 }
 
 pub(crate) fn unesc(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_owned();
+    }
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -195,14 +216,33 @@ fn valid_replay(reference: &str) -> bool {
     valid_blob_id(reference) || inline_parts(reference).is_some()
 }
 
-fn verified_bytes(path: &Path, sha: &str) -> io::Result<Vec<u8>> {
-    if !fs::symlink_metadata(path)?.is_file() {
+fn read_verified(path: &Path, sha: &str, size: Option<u64>, bytes: &mut Vec<u8>) -> io::Result<fs::File> {
+    let md = fs::symlink_metadata(path)?;
+    if !md.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
     }
-    let bytes = fs::read(path)?;
-    if sha256::hex_of(&bytes) != sha {
+    if size.is_some_and(|size| size != md.len()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
+    }
+    read_verified_file(path, sha, md.len(), bytes)
+}
+
+fn read_verified_file(path: &Path, sha: &str, size: u64, bytes: &mut Vec<u8>) -> io::Result<fs::File> {
+    let mut file = fs::File::open(path)?;
+    bytes.clear();
+    let len = usize::try_from(size).map_err(io::Error::other)?;
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    // The size is known. Limit the read in case the inode grew in the meantime.
+    Read::by_ref(&mut file).take(size.saturating_add(1)).read_to_end(bytes)?;
+    if bytes.len() != len || !sha256::matches(bytes, sha) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
     }
+    Ok(file)
+}
+
+fn verified_bytes(path: &Path, sha: &str) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_verified(path, sha, None, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -236,10 +276,10 @@ pub struct Manifest {
 impl Manifest {
     pub fn to_text(&self) -> String {
         let mut s = String::from("forge-manifest\t1\n");
-        s += &format!("crate\t{}\n", esc(&self.crate_name));
-        s += &format!("created\t{}\nms\t{}\n", self.created, self.compile_ms);
+        writeln!(s, "crate\t{}", esc(&self.crate_name)).unwrap();
+        writeln!(s, "created\t{}\nms\t{}", self.created, self.compile_ms).unwrap();
         for (path, sha) in &self.inputs {
-            s += &format!("in\t{sha}\t{}\n", esc(path));
+            writeln!(s, "in\t{sha}\t{}", esc(path)).unwrap();
         }
         for (name, value) in &self.env {
             match value {
@@ -247,18 +287,18 @@ impl Manifest {
                     // Older writers could mistake a literal backslash-n or
                     // backslash-r for a line break when reading rustc dep-info.
                     let kind = if v.contains(['\r', '\n']) { "env-multiline" } else { "env" };
-                    s += &format!("{kind}\t{}\t{}\n", esc(name), esc(v));
+                    writeln!(s, "{kind}\t{}\t{}", esc(name), esc(v)).unwrap();
                 }
-                None => s += &format!("unset\t{}\n", esc(name)),
+                None => writeln!(s, "unset\t{}", esc(name)).unwrap(),
             }
         }
         for o in &self.outputs {
-            s += &format!("out\t{}\t{}\t{}\t{}\n", o.sha, o.size, o.exec as u8, esc(&o.rel));
+            writeln!(s, "out\t{}\t{}\t{}\t{}", o.sha, o.size, o.exec as u8, esc(&o.rel)).unwrap();
         }
         if let Some((name, sha)) = &self.depinfo {
-            s += &format!("dep\t{sha}\t{}\n", esc(name));
+            writeln!(s, "dep\t{sha}\t{}", esc(name)).unwrap();
         }
-        s += &format!("stderr\t{}\nstdout\t{}\nend\n", self.stderr, self.stdout);
+        writeln!(s, "stderr\t{}\nstdout\t{}\nend", self.stderr, self.stdout).unwrap();
         s
     }
 
@@ -329,11 +369,46 @@ pub struct Store {
     root: PathBuf,
 }
 
+pub(super) struct StagedOutput {
+    tmp: PathBuf,
+    dest: PathBuf,
+    method: Method,
+    published: bool,
+}
+
+impl StagedOutput {
+    pub fn publish(mut self) -> io::Result<(PathBuf, Method)> {
+        fs::rename(&self.tmp, &self.dest)?;
+        self.published = true;
+        Ok((std::mem::take(&mut self.dest), self.method))
+    }
+}
+
+impl Drop for StagedOutput {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn temp_sibling(path: &Path) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     path.with_file_name(format!(".forge-tmp-{}-{n}", std::process::id()))
+}
+
+/// Try the operation on the existing directory first. Creating directories
+/// eagerly costs a syscall even when all the parents already exist.
+pub(super) fn with_parent<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match op() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && let Some(parent) = path.parent() => {
+            fs::create_dir_all(parent)?;
+            op()
+        }
+        result => result,
+    }
 }
 
 impl Store {
@@ -345,11 +420,17 @@ impl Store {
     }
 
     pub fn open(root: &Path) -> io::Result<Store> {
-        let root = root.join("v1");
+        let store = Self::new(root);
         for d in ["blobs", "units", "tmp"] {
-            fs::create_dir_all(root.join(d))?;
+            fs::create_dir_all(store.root.join(d))?;
         }
-        Ok(Store { root })
+        Ok(store)
+    }
+
+    /// The wrapper can read a store without creating its layout. Writers
+    /// create only the directories they need, even on the first build.
+    pub fn new(root: &Path) -> Store {
+        Store { root: root.join("v1") }
     }
 
     /// Where the Forge plugin keeps the objects of whole programs, by the
@@ -370,16 +451,15 @@ impl Store {
     /// Adds `file`, whose content hash is `sha`, to the store.
     pub fn ingest_file(&self, file: &Path, sha: &str) -> io::Result<Method> {
         let blob = self.blob_path(sha);
-        if blob.exists() && let Ok(method) = self.share_existing(file, &blob, sha) {
+        if let Ok(method) = self.share_existing(file, &blob, sha) {
             return Ok(method);
         }
-        fs::create_dir_all(blob.parent().unwrap())?;
         let tmp = self.tmp_path();
-        let method = clone_or_copy(file, &tmp)?;
         // Two worktrees can produce the same bytes at once. Keep the first
         // blob so their outputs can share one set of blocks.
         let result = (|| {
-            if let Err(e) = fs::hard_link(&tmp, &blob) {
+            let method = with_parent(&tmp, || clone_or_copy(file, &tmp))?;
+            if let Err(e) = with_parent(&blob, || fs::hard_link(&tmp, &blob)) {
                 if e.kind() == io::ErrorKind::AlreadyExists && let Ok(existing) = self.share_existing(file, &blob, sha) {
                     return Ok(existing);
                 }
@@ -394,47 +474,49 @@ impl Store {
     }
 
     fn share_existing(&self, file: &Path, blob: &Path, sha: &str) -> io::Result<Method> {
+        let src = fs::symlink_metadata(blob)?;
+        if !src.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular store file"));
+        }
         #[cfg(target_os = "macos")]
-        let shared = self.reclone_output(file, blob, sha).is_ok();
+        let shared = self.reclone_output(file, blob, sha, &src).is_ok();
         #[cfg(not(target_os = "macos"))]
         let shared = {
             let _ = file;
             false
         };
-        let method = if shared {
-            Method::Clone
+        let (method, blob) = if shared {
+            (Method::Clone, fs::File::open(blob).ok())
         } else {
-            verified_bytes(blob, sha)?;
-            Method::Copy
+            let file = read_verified_file(blob, sha, src.len(), &mut Vec::new())?;
+            (Method::Copy, Some(file))
         };
         // Keep a verified entry out of reach of a concurrent `gc` sweep.
-        let _ = fs::File::open(blob).and_then(|f| f.set_modified(SystemTime::now()));
+        if let Some(blob) = blob {
+            let _ = blob.set_modified(SystemTime::now());
+        }
         Ok(method)
     }
 
     #[cfg(target_os = "macos")]
-    fn reclone_output(&self, file: &Path, blob: &Path, sha: &str) -> io::Result<()> {
+    fn reclone_output(&self, file: &Path, blob: &Path, sha: &str, src: &fs::Metadata) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
         let md = fs::symlink_metadata(file)?;
-        let src = fs::symlink_metadata(blob)?;
-        if !md.is_file() || !src.is_file() || md.len() != src.len() || md.dev() != src.dev()
+        if !md.is_file() || md.len() != src.len() || md.dev() != src.dev()
             || md.nlink() != 1 || md.uid() != src.uid() || md.gid() != src.gid()
             || std::os::macos::fs::MetadataExt::st_flags(&md) != 0
-            || std::os::macos::fs::MetadataExt::st_flags(&src) != 0
+            || std::os::macos::fs::MetadataExt::st_flags(src) != 0
             || !can_replace_clone(file) || !can_replace_clone(blob)
         {
             return Err(io::Error::other("file cannot be safely replaced with a clone"));
         }
         let tmp = self.tmp_path();
-        if !try_clone(blob, &tmp) {
-            return Err(io::Error::other("file could not be cloned"));
-        }
+        with_parent(&tmp, || clone_file(blob, &tmp))?;
         let result = (|| {
             // A damaged store entry must never replace a successful compiler
             // output. Verify the temporary clone before publishing it.
-            verified_bytes(&tmp, sha)?;
-            let clone = fs::File::options().write(true).open(&tmp)?;
+            let clone = read_verified(&tmp, sha, Some(md.len()), &mut Vec::new())?;
             let cloned = clone.metadata()?;
             if cloned.uid() != md.uid() || cloned.gid() != md.gid()
                 || std::os::macos::fs::MetadataExt::st_flags(&cloned) != 0 || !can_replace_clone(&tmp)
@@ -460,11 +542,11 @@ impl Store {
     pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
         let sha = sha256::hex_of(data);
         let blob = self.blob_path(&sha);
-        if self.read_blob(&sha).is_err() {
-            fs::create_dir_all(blob.parent().unwrap())?;
-            let tmp = self.tmp_path();
-            fs::write(&tmp, data)?;
-            fs::rename(&tmp, &blob)?;
+        // We already have the bytes used to compute the address.
+        let present = fs::symlink_metadata(&blob).is_ok_and(|md| md.is_file() && md.len() == data.len() as u64)
+            && fs::read(&blob).is_ok_and(|existing| existing == data);
+        if !present {
+            self.write_file(&blob, data)?;
         }
         Ok(sha)
     }
@@ -484,16 +566,22 @@ impl Store {
             return self.read_blob(reference);
         };
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid inline store data");
-        let packed: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|pair| {
-            let digits = std::str::from_utf8(pair).map_err(|_| invalid())?;
-            u8::from_str_radix(digits, 16).map_err(|_| invalid())
-        }).collect::<io::Result<_>>()?;
+        let digit = |b| match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(invalid()),
+        };
+        let mut packed = Vec::with_capacity(hex.len() / 2);
+        for &[high, low] in hex.as_bytes().as_chunks::<2>().0 {
+            packed.push((digit(high)? << 4) | digit(low)?);
+        }
         let (size, block) = lz4_flex::block::uncompressed_size(&packed).map_err(|_| invalid())?;
         if size > MAX_INLINE || size > block.len().saturating_mul(255) {
             return Err(invalid());
         }
         let bytes = lz4_flex::block::decompress(block, size).map_err(|_| invalid())?;
-        if bytes.len() != size || sha256::hex_of(&bytes) != sha {
+        if bytes.len() != size || !sha256::matches(&bytes, sha) {
             return Err(invalid());
         }
         Ok(bytes)
@@ -506,62 +594,54 @@ impl Store {
         verified_bytes(&self.blob_path(sha), sha)
     }
 
-    /// Puts blob `sha` at `dest`, replacing what is there. The file appears
-    /// atomically and with a fresh mtime, as if rustc had just written it.
-    pub fn materialize(&self, sha: &str, dest: &Path, exec: bool) -> io::Result<Method> {
-        if !valid_blob_id(sha) {
+    /// Prepare a fresh, verified file beside its destination. The caller
+    /// can validate all the outputs of a unit before publishing any of them.
+    pub fn stage_output(&self, output: &Output, dest: PathBuf, bytes: &mut Vec<u8>) -> io::Result<StagedOutput> {
+        if !valid_blob_id(&output.sha) {
             return Err(io::Error::other("bad blob name"));
         }
-        let blob = self.blob_path(sha);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let blob = self.blob_path(&output.sha);
         // Keep the temporary name independent of the artifact: a valid
         // 255-character filename has no room for a suffix. Reserve a new
         // sibling even when another restore is running in this process.
         let direct_write = cfg!(windows) && !dest.extension().and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"));
         let (tmp, new_file) = loop {
-            let tmp = temp_sibling(dest);
+            let tmp = temp_sibling(&dest);
             if tmp == dest { continue; }
-            if !direct_write && try_clone(&blob, &tmp) {
+            if !direct_write && with_parent(&tmp, || clone_file(&blob, &tmp)).is_ok() {
                 break (tmp, None);
             }
-            match fs::File::create_new(&tmp) {
+            match with_parent(&tmp, || fs::File::create_new(&tmp)) {
                 Ok(file) => break (tmp, Some(file)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
         };
-        let done = (|| {
-            // Windows can restore ordinary artifacts from verified bytes.
-            // Keep the native file copy for executables and DLLs.
-            let method = if direct_write {
-                new_file.unwrap().write_all(&verified_bytes(&blob, sha)?)?;
-                Method::Copy
-            } else {
-                let method = if new_file.is_some() {
-                    drop(new_file);
-                    fs::copy(&blob, &tmp)?;
-                    Method::Copy
-                } else {
-                    Method::Clone
-                };
-                verified_bytes(&tmp, sha)?;
-                #[cfg(unix)]
-                fs::set_permissions(&tmp, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
-                #[cfg(not(unix))]
-                let _ = exec;
-                fs::File::options().write(true).open(&tmp)?.set_modified(SystemTime::now())?;
-                method
-            };
-            fs::rename(&tmp, dest)?;
-            Ok(method)
-        })();
-        if done.is_err() {
-            let _ = fs::remove_file(&tmp);
+        let method = if new_file.is_some() { Method::Copy } else { Method::Clone };
+        let staged = StagedOutput { tmp, dest, method, published: false };
+        // Windows can restore ordinary artifacts from verified bytes. Keep
+        // the native copy for executables and DLLs, and for Unix metadata.
+        if direct_write {
+            let mut file = new_file.unwrap();
+            read_verified(&blob, &output.sha, Some(output.size), bytes)?;
+            file.write_all(bytes)?;
+        } else {
+            if let Some(file) = new_file {
+                drop(file);
+                fs::copy(&blob, &staged.tmp)?;
+            }
+            let verified = read_verified(&staged.tmp, &output.sha, Some(output.size), bytes)?;
+            #[cfg(unix)]
+            {
+                verified.set_permissions(fs::Permissions::from_mode(if output.exec { 0o755 } else { 0o644 }))?;
+                verified.set_modified(SystemTime::now())?;
+            }
+            #[cfg(windows)]
+            fs::File::options().write(true).open(&staged.tmp)?.set_modified(SystemTime::now())?;
+            drop(verified);
         }
-        done
+        Ok(staged)
     }
 
     fn unit_dir(&self, k1: &str) -> PathBuf {
@@ -578,11 +658,17 @@ impl Store {
     }
 
     pub fn write_manifest(&self, k1: &str, k2: &str, m: &Manifest) -> io::Result<()> {
-        let dir = self.unit_dir(k1);
-        fs::create_dir_all(&dir)?;
+        self.write_file(&self.unit_dir(k1).join(k2), m.to_text().as_bytes())
+    }
+
+    fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
         let tmp = self.tmp_path();
-        fs::write(&tmp, m.to_text())?;
-        fs::rename(&tmp, dir.join(k2))
+        let result = with_parent(&tmp, || fs::write(&tmp, data))
+            .and_then(|()| with_parent(dest, || fs::rename(&tmp, dest)));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Marks a manifest as just used (`gc` prunes by this time).
@@ -889,6 +975,12 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    fn materialize(store: &Store, sha: &str, dest: &Path, exec: bool) -> io::Result<Method> {
+        let size = fs::metadata(store.blob_path(sha))?.len();
+        let output = Output { rel: String::new(), sha: sha.to_owned(), size, exec };
+        store.stage_output(&output, dest.to_owned(), &mut Vec::new())?.publish().map(|(_, method)| method)
+    }
+
     fn put(store: &Store, dir: &Path, k1: &str, k2: &str, name: &str, content: &[u8]) -> Manifest {
         let file = dir.join(name);
         fs::write(&file, content).unwrap();
@@ -934,6 +1026,14 @@ mod tests {
     }
 
     #[test]
+    fn manifest_escaping_preserves_the_existing_wire_format() {
+        let chars = "path/é\\n\n\t\rname";
+        assert_eq!(esc(chars), "path/é\\\\n\\n\\t\\rname");
+        assert_eq!(unesc(&esc(chars)), chars);
+        assert!(matches!(esc("src/lib.rs"), Cow::Borrowed(_)));
+    }
+
+    #[test]
     fn materialize_restores_content_and_never_aliases_the_store() {
         let dir = test_dir("materialize");
         let store = Store::open(&dir.join("store")).unwrap();
@@ -942,7 +1042,7 @@ mod tests {
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::write(&dest, b"stale").unwrap();
         let before = SystemTime::now() - Duration::from_secs(2);
-        store.materialize(&m.outputs[0].sha, &dest, true).unwrap();
+        materialize(&store, &m.outputs[0].sha, &dest, true).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"compiled bytes");
         let md = fs::metadata(&dest).unwrap();
         assert!(md.modified().unwrap() >= before, "materialized files must look freshly built");
@@ -955,7 +1055,7 @@ mod tests {
         fs::write(dir.join("libx.rlib"), b"changed").unwrap();
         assert_eq!(store.read_blob(&m.outputs[0].sha).unwrap(), b"compiled bytes");
         // A missing blob is an error, not an empty file.
-        assert!(store.materialize(&"0".repeat(64), &dir.join("nope"), false).is_err());
+        assert!(materialize(&store, &"0".repeat(64), &dir.join("nope"), false).is_err());
         assert!(!dir.join("nope").exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -970,7 +1070,7 @@ mod tests {
         for suffix in [".rlib", ".exe"] {
             let name = "x".repeat(255 - suffix.len()) + suffix;
             let dest = deep.join("target/release/deps").join(name);
-            store.materialize(&sha, &dest, true).unwrap();
+            materialize(&store, &sha, &dest, true).unwrap();
             assert_eq!(fs::read(&dest).unwrap(), bytes);
         }
         fs::remove_dir_all(dir).unwrap();
@@ -987,7 +1087,7 @@ mod tests {
         for damage in [&b"wrong contents"[..], b"short"] {
             fs::write(store.blob_path(&sha), damage).unwrap();
             assert!(store.read_blob(&sha).is_err());
-            assert!(store.materialize(&sha, &dest, false).is_err());
+            assert!(materialize(&store, &sha, &dest, false).is_err());
             assert_eq!(fs::read(&dest).unwrap(), bytes);
             store.ingest_file(&dest, &sha).unwrap();
             assert_eq!(store.read_blob(&sha).unwrap(), bytes);
@@ -1016,7 +1116,8 @@ mod tests {
         assert_eq!(store.read_replay(&m.stderr).unwrap(), b"");
         assert_eq!(store.read_replay(&m.stdout).unwrap(), b"binary\0stdout\xff");
         let (sha, hex) = inline_parts(reference).unwrap();
-        for bad in [format!("lz4:{sha}:ffffffff00"), format!("lz4:{sha}:zzzzzzzz"),
+        assert_eq!(store.read_replay(&format!("lz4:{sha}:{}", hex.to_ascii_uppercase())).unwrap(), text.as_bytes());
+        for bad in [format!("lz4:{sha}:ffffffff00"), format!("lz4:{sha}:zzzzzzzz"), format!("lz4:{sha}:+1{}", &hex[2..]),
                     format!("lz4:{}:{hex}", "0".repeat(64))] {
             assert!(store.read_replay(&bad).is_err());
         }
@@ -1036,6 +1137,37 @@ mod tests {
         let st = store.status();
         assert_eq!((st.units, st.blobs), (2, 2), "one output blob + one stderr blob");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writers_can_initialize_a_store_lazily() {
+        let dir = test_dir("concurrent-store");
+        let root = dir.join("store");
+        let reader = Store::new(&root);
+        let k1 = "a".repeat(64);
+        assert!(reader.manifests(&k1).next().is_none());
+        assert!(!root.exists());
+
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let (root, dir, k1, barrier) = (&root, &dir, &k1, &barrier);
+                scope.spawn(move || {
+                    let store = Store::new(root);
+                    barrier.wait();
+                    put(&store, dir, k1, &format!("{i:x}").repeat(64), &format!("output-{i}"), b"same artifact");
+                });
+            }
+        });
+        let manifests: Vec<_> = reader.manifests(&k1).collect();
+        assert_eq!(manifests.len(), 4);
+        for (_, m) in manifests {
+            assert_eq!(reader.read_blob(&m.outputs[0].sha).unwrap(), b"same artifact");
+            assert_eq!(reader.read_replay(&m.stderr).unwrap(), b"warning\n");
+        }
+        assert_eq!(reader.status().blobs, 2);
+        assert!(fs::read_dir(root.join("v1/tmp")).unwrap().next().is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]

@@ -8,8 +8,9 @@
 //! `metadata`, `add`, third-party subcommands, ...) is handed to cargo
 //! untouched.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -169,71 +170,34 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
     out
 }
 
-/// The `panic` strategy a profile gets from the workspace manifest
-/// (`unwind` unless the manifest says otherwise).
-pub fn profile_panic(manifest: &str, profile: &str) -> String {
-    profile_setting(manifest, profile, "panic").unwrap_or_else(|| "unwind".into())
+#[derive(Default)]
+struct Profile<'a> {
+    panic: Option<&'a str>,
+    lto: Option<&'a str>,
+    release: bool,
 }
 
-/// What the workspace manifest sets `key` to in a profile, directly or
-/// through `inherits`.
-pub fn profile_setting(manifest: &str, profile: &str, key: &str) -> Option<String> {
-    let mut section = String::new();
-    let mut settings: Vec<(String, String, String)> = Vec::new();
-    for line in manifest.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            section = header.trim().replace(['"', '\'', ' '], "");
-        } else if let Some((k, v)) = line.split_once('=') {
-            settings.push((section.clone(), k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string()));
-        }
-    }
-    let mut name = profile.to_string();
+fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, mut name: &'a str) -> Profile<'a> {
+    let profiles = manifest.and_then(|doc| doc.get("profile"));
+    let mut settings = Profile::default();
+    let mut release = None;
     for _ in 0..8 {
-        let section = format!("profile.{name}");
-        let get = |key: &str| settings.iter().find(|s| s.0 == section && s.1 == key).map(|s| s.2.clone());
-        if let Some(v) = get(key) {
-            return Some(v);
-        }
-        match get("inherits") {
-            Some(parent) => name = parent,
-            None => break,
-        }
+        release = release.or(match name {
+            "release" | "bench" => Some(true),
+            "dev" | "test" => Some(false),
+            _ => None,
+        });
+        let Some(profile) = profiles.and_then(|p| p.get(name)) else { break };
+        settings.panic = settings.panic.or_else(|| profile.get("panic").and_then(|v| v.as_str()));
+        settings.lto = settings.lto.or_else(|| {
+            let lto = profile.get("lto")?;
+            lto.as_str().or_else(|| lto.as_bool().map(|b| if b { "true" } else { "false" }))
+        });
+        let Some(parent) = profile.get("inherits").and_then(|v| v.as_str()) else { break };
+        name = parent;
     }
-    None
-}
-
-/// Whether a profile is `release`, `bench`, or inherits from one of them
-/// (per the workspace manifest): the profiles cargo optimizes by default.
-pub fn profile_is_release(manifest: &str, profile: &str) -> bool {
-    let mut name = profile.to_string();
-    for _ in 0..8 {
-        match name.as_str() {
-            "release" | "bench" => return true,
-            "dev" | "test" => return false,
-            _ => {}
-        }
-        // `inherits` only: `profile_setting` would follow it itself.
-        let section = format!("profile.{name}");
-        let mut here = false;
-        let mut parent = None;
-        for line in manifest.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                here = header.trim().replace(['"', '\'', ' '], "") == section;
-            } else if let Some((k, v)) = line.split_once('=')
-                && here
-                && k.trim() == "inherits"
-            {
-                parent = Some(v.trim().trim_matches(['"', '\'']).to_string());
-            }
-        }
-        match parent {
-            Some(p) => name = p,
-            None => return false,
-        }
-    }
-    false
+    settings.release = release.unwrap_or(false);
+    settings
 }
 
 /// Does a cargo configuration file that applies here (`.cargo/config.toml`
@@ -273,16 +237,23 @@ fn doctest_flags(encoded: Option<&str>, plain: Option<&str>, in_config: bool, pl
     Some(flags.join("\x1f"))
 }
 
-/// The manifest that holds the profiles: the outermost `Cargo.toml` with a
-/// `[workspace]` above the starting directory, or the nearest one.
-fn workspace_manifest(start: &Path) -> Option<String> {
-    let mut nearest = None;
-    for dir in start.ancestors() {
-        if let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) {
-            if text.lines().any(|l| l.trim().starts_with("[workspace")) {
-                return Some(text);
+fn read_manifest(dir: &Path) -> Option<toml_edit::Document<String>> {
+    toml_edit::Document::parse(fs::read_to_string(dir.join("Cargo.toml")).ok()?).ok()
+}
+
+/// The workspace manifest above the package, or the nearest manifest when
+/// the package is standalone. Reuse the package manifest for root selection.
+fn workspace_manifest<'a>(start: &Path, project: Option<&'a toml_edit::Document<String>>) -> Option<Cow<'a, toml_edit::Document<String>>> {
+    let mut nearest = project.map(Cow::Borrowed);
+    if project.is_some_and(|doc| doc.contains_key("workspace")) {
+        return nearest;
+    }
+    for dir in start.ancestors().skip(1) {
+        if let Some(doc) = read_manifest(dir) {
+            if doc.contains_key("workspace") {
+                return Some(Cow::Owned(doc));
             }
-            nearest.get_or_insert(text);
+            nearest.get_or_insert(Cow::Owned(doc));
         }
     }
     nearest
@@ -674,20 +645,20 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
 fn summarize(text: &str) -> Option<String> {
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored, mut copied) = (0u64, 0u64, 0u64, 0u64, 0u64, false);
     for line in text.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 5 {
-            continue;
-        }
-        match f[0] {
+        let mut fields = line.split('\t');
+        let (Some(kind), Some(_), Some(bytes), Some(ms), Some(detail), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else { continue };
+        match kind {
             "hit" => {
                 hits += 1;
-                hit_bytes += f[2].parse::<u64>().unwrap_or(0);
-                hit_ms += f[3].parse::<u64>().unwrap_or(0);
-                copied |= f[4] == "copy";
+                hit_bytes += bytes.parse::<u64>().unwrap_or(0);
+                hit_ms += ms.parse::<u64>().unwrap_or(0);
+                copied |= detail == "copy";
             }
             "miss" => {
                 misses += 1;
-                stored += (f[4] == "stored") as u64;
+                stored += (detail == "stored") as u64;
             }
             _ => {}
         }
@@ -735,23 +706,45 @@ pub struct CargoRun {
 /// Settings added by the wrapper are invisible to Cargo's command-line
 /// fingerprint. The wrapper records this digest as an environment dependency
 /// in every successful compilation's dep-info, including store hits.
-fn compilation_config(vars: impl Iterator<Item = (String, String)>) -> String {
-    let vars: BTreeMap<String, String> = vars.collect();
+fn compilation_config<'a>(
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+    overrides: impl Iterator<Item = (&'a OsStr, Option<&'a OsStr>)>,
+) -> String {
+    const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_THREADS", "__FORGE_UNWIND", "__FORGE_CROSS"];
+    const HOST_MACROS: &str = "__FORGE_HOST_MACROS";
+    let codegen = |name: &str| {
+        (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
+    };
+    let keep = |name: &str| SETTINGS.contains(&name) || name == HOST_MACROS || codegen(name);
+    let mut vars: BTreeMap<String, OsString> = inherited.filter_map(|(name, value)| {
+        let name = name.into_string().ok().filter(|name| keep(name))?;
+        Some((name, value))
+    }).collect();
+    for (name, value) in overrides {
+        let Some(name) = name.to_str().filter(|name| keep(name)) else { continue };
+        if let Some(value) = value {
+            vars.insert(name.to_owned(), value.to_owned());
+        } else {
+            vars.remove(name);
+        }
+    }
     let mut h = Sha256::new();
     h.field("forge-cargo-config-v2");
-    for name in ["__FORGE_BACKEND_ID", "__FORGE_THREADS", "__FORGE_UNWIND", "__FORGE_CROSS"] {
+    for &name in SETTINGS {
         h.field(name);
-        h.field(vars.get(name).map_or("", String::as_str));
+        h.field(vars.get(name).and_then(|v| v.to_str()).unwrap_or_default());
     }
     // Only when the option is on: the id of a build without it is what it
     // always was.
-    if let Some(generation) = vars.get("__FORGE_HOST_MACROS") {
-        h.field("__FORGE_HOST_MACROS");
+    if let Some(generation) = vars.get(HOST_MACROS).and_then(|v| v.to_str()) {
+        h.field(HOST_MACROS);
         h.field(generation);
     }
-    for (name, value) in crate::wrapper::tracked_env(vars.into_iter()).into_iter().filter(|(name, _)| name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) {
-        h.field(name);
-        h.field(value);
+    for (name, value) in vars {
+        if codegen(&name) && let Some(value) = value.to_str() {
+            h.field(name);
+            h.field(value);
+        }
     }
     h.hex()
 }
@@ -780,8 +773,18 @@ fn workspace_rlib_selection(tc: &Toolchain, dir: &Path, overrides: &[String], wo
     if !output.status.success() {
         return None;
     }
-    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let metadata = serde_json::from_slice(&output.stdout).ok()?;
+    metadata_publishes_rlib(&metadata, workspace, packages, roots)
+}
+
+fn metadata_publishes_rlib(metadata: &serde_json::Value, workspace: bool, packages: &[&str], roots: RlibRoots) -> Option<bool> {
     let defaults = metadata["workspace_default_members"].as_array()?;
+    let defaults: HashSet<_> = if !workspace && packages.is_empty() {
+        defaults.iter().filter_map(|id| id.as_str()).collect()
+    } else {
+        HashSet::new()
+    };
+    let packages: HashSet<_> = packages.iter().copied().collect();
     let mut matched = HashSet::new();
     let mut publishes = false;
     for package in metadata["packages"].as_array()? {
@@ -791,7 +794,7 @@ fn workspace_rlib_selection(tc: &Toolchain, dir: &Path, overrides: &[String], wo
                 continue;
             }
             matched.insert(name);
-        } else if !workspace && !defaults.contains(&package["id"]) {
+        } else if !workspace && !package["id"].as_str().is_some_and(|id| defaults.contains(id)) {
             continue;
         }
         for target in package["targets"].as_array()? {
@@ -811,13 +814,13 @@ fn workspace_rlib_selection(tc: &Toolchain, dir: &Path, overrides: &[String], wo
         }
     }
     // Globs, package IDs and non-workspace packages need Cargo's full selector.
-    packages.iter().all(|name| matched.contains(name)).then_some(publishes)
+    (packages.len() == matched.len()).then_some(publishes)
 }
 
 /// Decide simple root selections from the local manifest. A unit-graph
 /// query would resolve the registry and download packages before the actual
 /// build, even when its only question is whether src/lib.rs is a root.
-fn local_rlib_selection(args: &[String], dir: &Path, workspace_selection: impl FnOnce(bool, &[&str], RlibRoots) -> Option<bool>) -> Option<bool> {
+fn local_rlib_selection(args: &[String], dir: &Path, manifest: Option<&toml_edit::Document<String>>, workspace_selection: impl FnOnce(bool, &[&str], RlibRoots) -> Option<bool>) -> Option<bool> {
     let mut args = args.iter().map(String::as_str);
     let mut executable_roots = false;
     let mut examples = false;
@@ -862,7 +865,7 @@ fn local_rlib_selection(args: &[String], dir: &Path, workspace_selection: impl F
     if configured || workspace || !packages.is_empty() {
         return workspace_selection(workspace, &packages, RlibRoots::Library);
     }
-    let doc = toml_edit::Document::parse(fs::read_to_string(dir.join("Cargo.toml")).ok()?).ok()?;
+    let doc = manifest?;
     let package = doc.get("package").and_then(|p| p.as_table());
     if package.is_none() || doc.contains_key("lib") || doc.get("workspace").is_some_and(|w| w.get("default-members").is_some()) {
         return workspace_selection(false, &[], RlibRoots::Library);
@@ -877,13 +880,13 @@ fn local_rlib_selection(args: &[String], dir: &Path, workspace_selection: impl F
 /// from a previous executable build. Ask Cargo which targets it selected:
 /// a workspace's default members and explicit package/target selectors can
 /// both change the answer without changing any compiler arguments.
-fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path) -> bool {
+fn publishes_rlib(parsed: &CargoArgs, toolchain: &Toolchain, dir: &Path, manifest: Option<&toml_edit::Document<String>>) -> bool {
     match parsed.subcommand.as_deref() {
         Some("rustc") => return true, // arbitrary trailing rustc arguments
         Some("b" | "build") => {}
         _ => return false,
     }
-    if let Some(publishes) = local_rlib_selection(&parsed.cargo, dir, |all, names, roots| workspace_rlib_selection(toolchain, dir, &parsed.config_args.overrides, all, names, roots)) {
+    if let Some(publishes) = local_rlib_selection(&parsed.cargo, dir, manifest, |all, names, roots| workspace_rlib_selection(toolchain, dir, &parsed.config_args.overrides, all, names, roots)) {
         return publishes;
     }
     let graph = Command::new(&toolchain.cargo).env("RUSTC", &toolchain.rustc).args(&parsed.cargo).args(["-Zunstable-options", "--unit-graph"]).output();
@@ -922,15 +925,7 @@ fn eager_note_path(cmd: &Command) -> Option<PathBuf> {
 /// settings, such as the automatic FORGE_LTO value, rather than just the
 /// environment that launched this process.
 fn config_id(cmd: &Command) -> String {
-    let mut vars: BTreeMap<_, _> = std::env::vars_os().collect();
-    for (name, value) in cmd.get_envs() {
-        if let Some(value) = value {
-            vars.insert(name.to_owned(), value.to_owned());
-        } else {
-            vars.remove(name);
-        }
-    }
-    compilation_config(vars.into_iter().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))))
+    compilation_config(std::env::vars_os(), cmd.get_envs())
 }
 
 #[cfg(windows)]
@@ -1042,15 +1037,16 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             }
             // `install <crate>` builds a package from the registry or a git
             // repository: the manifest here says nothing about its profile.
-            let manifest = if elsewhere { None } else { workspace_manifest(&dir) };
-            let configured = match std::env::var(&var) {
-                Ok(v) => v,
-                Err(_) => manifest.as_deref().map_or("unwind".into(), |m| profile_panic(m, &parsed.profile)),
-            };
+            let project = (!elsewhere).then(|| read_manifest(&dir)).flatten();
+            let manifest = (!elsewhere).then(|| workspace_manifest(&dir, project.as_ref())).flatten();
+            let profile = profile_settings(manifest.as_deref(), &parsed.profile);
+            let configured = std::env::var(&var).ok();
+            let panic = configured.as_deref().or(profile.panic).unwrap_or("unwind");
             // The Forge backend has no LTO. Left on, the crate that links
             // would go to LLVM and find no bitcode in its dependencies.
             let prefix = var.strip_suffix("_PANIC").unwrap_or(&var);
-            let lto = std::env::var(format!("{prefix}_LTO")).ok().or_else(|| manifest.as_deref().and_then(|m| profile_setting(m, &parsed.profile, "lto")));
+            let configured_lto = std::env::var(format!("{prefix}_LTO")).ok();
+            let lto = configured_lto.as_deref().or(profile.lto);
             // The profile's LTO becomes Forge's whole-program mode
             // (`FORGE_LTO=1`): rustc itself is told nothing, and the
             // executable links its dependencies' Forge IR. A release
@@ -1060,12 +1056,12 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // `lto = false` or "off" does not. `FORGE_LTO` set by the user
             // decides either way (`FORGE_LTO=0`: off).
             if std::env::var_os("FORGE_LTO").is_none() {
-                match lto.as_deref() {
+                match lto {
                     Some("false" | "off") => {}
                     Some(_) => {
                         cmd.env("FORGE_LTO", "1");
                     }
-                    None if profile_is_release(manifest.as_deref().unwrap_or(""), &parsed.profile) => {
+                    None if profile.release => {
                         cmd.env("FORGE_LTO", "auto");
                     }
                     None => {}
@@ -1075,7 +1071,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             // command lines (and store keys) as a profile that does not
             // mention LTO. Not "off": `-C lto=off` changes what rustc
             // inlines across a crate's codegen units, and costs run time.
-            if lto.as_deref() != Some("off") {
+            if lto != Some("off") {
                 cmd.env(format!("{prefix}_LTO"), "false");
                 if kind == Kind::Tests {
                     cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
@@ -1086,10 +1082,10 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
                 && std::env::var_os("FORGE_LAZY_LIBS").as_deref() != Some(OsStr::new("0"))
                 && (targets.is_empty() || targets.iter().any(|t| t.contains("-apple-")))
                 && !install_bins
-                && publishes_rlib(parsed, &tc, &dir) {
+                && publishes_rlib(parsed, &tc, &dir, project.as_ref()) {
                 cmd.env("FORGE_LAZY_LIBS", "0");
             }
-            if configured != "abort" || kind == Kind::Tests || parsed.unwind {
+            if panic != "abort" || kind == Kind::Tests || parsed.unwind {
                 cmd.env("__FORGE_UNWIND", "1");
             } else {
                 cmd.env_remove("__FORGE_UNWIND");
@@ -1541,7 +1537,7 @@ mod tests {
         let dir = crate::store::test_dir("local-rlib");
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("Cargo.toml"), "[package]\nname='example'\nversion='1.0.0'\n").unwrap();
-        let selection = |cmd: &str| local_rlib_selection(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>(), &dir, |_, _, _| None);
+        let selection = |cmd: &str| local_rlib_selection(&cmd.split_whitespace().map(String::from).collect::<Vec<_>>(), &dir, read_manifest(&dir).as_ref(), |_, _, _| None);
         assert_eq!(selection("build --release -j4 --features=one,two"), Some(false));
         fs::write(dir.join("src/lib.rs"), "").unwrap();
         assert_eq!(selection("build -j 4 --manifest-path Cargo.toml --all-features"), Some(true));
@@ -1564,7 +1560,7 @@ mod tests {
             ("build --all-targets --bins", false, vec![], RlibRoots::LibraryAndExamples),
         ] {
             let args = flags.split_whitespace().map(String::from).collect::<Vec<_>>();
-            assert_eq!(local_rlib_selection(&args, &dir, |w, p, r| Some(w == all && p == names && r == roots)), Some(true));
+            assert_eq!(local_rlib_selection(&args, &dir, None, |w, p, r| Some(w == all && p == names && r == roots)), Some(true));
         }
         fs::write(dir.join("Cargo.toml"), "[package]\nautolib=false\n").unwrap();
         assert_eq!(selection("build"), Some(false));
@@ -1628,9 +1624,10 @@ mod tests {
 
     #[test]
     fn cargo_fingerprint_tracks_backend_contents_and_codegen_settings() {
-        let key = |pairs: &[(&str, &str)]| compilation_config(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let key = |pairs: &[(&str, &str)]| compilation_config(pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
         let base = [("__FORGE_BACKEND_ID", "forge:old"), ("FORGE_LTO", "auto")];
         assert_eq!(key(&base), key(&[base[1], base[0]]));
+        assert_eq!(key(&base), "bd232a473c5d2b71058c55d76a2e18a1107b572dbf4da72cbe78f558240574ab");
         for extra in [
             ("__FORGE_BACKEND_ID", "forge:new"),
             ("__FORGE_THREADS", "4"),
@@ -1652,6 +1649,40 @@ mod tests {
         let host = |generation| key(&[base[0], base[1], ("__FORGE_HOST_MACROS", generation)]);
         assert_ne!(key(&base), host("1"));
         assert_ne!(host("1"), host("1-0123456789abcdef"));
+    }
+
+    #[test]
+    fn cargo_fingerprint_applies_overrides_and_removals_before_hashing() {
+        let inherited = [
+            ("FORGE_LTO", "auto"), ("__FORGE_UNWIND", "1"), ("__FORGE_HOST_MACROS", "1"),
+            ("FORGE_VERBOSE", "1"), ("MACOSX_DEPLOYMENT_TARGET", "14.0"), ("PATH", "inherited"),
+        ];
+        let mut cmd = Command::new("cargo");
+        cmd.env("FORGE_LTO", "0").env("MACOSX_DEPLOYMENT_TARGET", "15.0").env("PATH", "overridden")
+            .env_remove("__FORGE_UNWIND").env_remove("__FORGE_HOST_MACROS");
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect::<Vec<_>>();
+        let expected = compilation_config(env(&[("FORGE_LTO", "0"), ("MACOSX_DEPLOYMENT_TARGET", "15.0")]).into_iter(), std::iter::empty());
+        assert_eq!(compilation_config(env(&inherited).into_iter(), cmd.get_envs()), expected);
+        cmd.env("MACOSX_DEPLOYMENT_TARGET", "16.0");
+        assert_ne!(compilation_config(env(&inherited).into_iter(), cmd.get_envs()), expected);
+    }
+
+    #[test]
+    fn workspace_metadata_matches_default_members_and_package_selectors() {
+        use serde_json::json;
+        let metadata = json!({
+            "workspace_default_members": ["member#bin"],
+            "packages": [
+                {"name": "app", "id": "member#bin", "targets": [{"kind": ["bin"], "crate_types": ["bin"]}]},
+                {"name": "lib", "id": "member#lib", "targets": [{"kind": ["lib"], "crate_types": ["lib"]}]},
+                {"name": "demo", "id": "member#example", "targets": [{"kind": ["example"], "crate_types": ["rlib"]}]},
+            ],
+        });
+        assert_eq!(metadata_publishes_rlib(&metadata, false, &[], RlibRoots::Library), Some(false));
+        assert_eq!(metadata_publishes_rlib(&metadata, true, &[], RlibRoots::Library), Some(true));
+        assert_eq!(metadata_publishes_rlib(&metadata, false, &["lib", "app", "lib"], RlibRoots::Library), Some(true));
+        assert_eq!(metadata_publishes_rlib(&metadata, false, &["lib", "absent"], RlibRoots::Library), None);
+        assert_eq!(metadata_publishes_rlib(&metadata, false, &["demo"], RlibRoots::Examples), None);
     }
 
     #[test]
@@ -1749,21 +1780,25 @@ mod tests {
 
     #[test]
     fn panic_strategy_comes_from_the_profile() {
-        let manifest = "[package]\nname = \"x\"\n\n[profile.release]\nopt-level = 3\npanic = \"abort\" # no unwinding\n\n\
-                        [profile.ci]\ninherits = \"release\"\n\n[profile.dev]\npanic = 'unwind'\n\n[profile.fast]\ninherits = \"dev\"\npanic = \"abort\"\n";
-        assert_eq!(profile_panic(manifest, "release"), "abort");
-        assert_eq!(profile_panic(manifest, "ci"), "abort");
-        assert_eq!(profile_panic(manifest, "dev"), "unwind");
-        assert_eq!(profile_panic(manifest, "fast"), "abort");
-        assert_eq!(profile_panic("[package]\nname = \"x\"\n", "release"), "unwind");
-        assert_eq!(profile_panic("[profile.release]\ndebug = true\n", "release"), "unwind");
-        assert_eq!(profile_setting(manifest, "ci", "opt-level").as_deref(), Some("3"));
-        assert_eq!(profile_setting("[profile.release]\nlto = true\n[profile.x]\ninherits = \"release\"\n", "x", "lto").as_deref(), Some("true"));
-        assert_eq!(profile_setting(manifest, "ci", "lto"), None);
-        // Whole-program mode by default: the release profiles.
-        assert!(profile_is_release(manifest, "release") && profile_is_release(manifest, "ci") && profile_is_release("", "bench"));
-        assert!(!profile_is_release(manifest, "dev") && !profile_is_release(manifest, "fast") && !profile_is_release("", "test"));
-        assert!(!profile_is_release(manifest, "unknown"));
+        let manifest = toml_edit::Document::parse("\
+            [profile.release]\npanic = 'abort' # no unwinding\nlto = true\n\
+            [profile.'ci']\ninherits = 'release'\nlto = false\n\
+            [profile.ship]\ninherits = 'release'\n\
+            [profile.dev]\npanic = 'unwind'\n\
+            [profile.fast]\ninherits = 'dev'\npanic = 'abort'\nlto = 'off'\n").unwrap();
+        for (name, panic, lto, release) in [
+            ("release", Some("abort"), Some("true"), true),
+            ("ci", Some("abort"), Some("false"), true),
+            ("ship", Some("abort"), Some("true"), true),
+            ("dev", Some("unwind"), None, false),
+            ("fast", Some("abort"), Some("off"), false),
+            ("bench", None, None, true),
+            ("test", None, None, false),
+            ("unknown", None, None, false),
+        ] {
+            let profile = profile_settings(Some(&manifest), name);
+            assert_eq!((profile.panic, profile.lto, profile.release), (panic, lto, release), "{name}");
+        }
     }
 
     #[test]

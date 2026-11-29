@@ -11,6 +11,7 @@ use crate::sha256::Sha256;
 
 const DRIVERS: &[&str] = &["cc", "c++", "clang", "clang++", "gcc", "g++"];
 const CHECK: &str = "forge-ccache-compiler-check";
+const CHECK_COMMAND: &str = "forge-ccache-compiler-check %compiler%";
 const WRAPPERS: &str = "__FORGE_NATIVE_WRAPPERS";
 const XCODE_DEVELOPER: &str = "__FORGE_NATIVE_DEVELOPER_DIR";
 const XCODE_SDK: &str = "__FORGE_NATIVE_SDKROOT";
@@ -24,21 +25,26 @@ fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
 
 pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
     let inherited = std::env::var_os(WRAPPERS);
+    let enabled = !no_store && std::env::var_os("FORGE_NATIVE_CACHE").as_deref() != Some(OsStr::new("0"));
+    cmd.env_remove(XCODE_DEVELOPER).env_remove(XCODE_SDK);
+    if !enabled && inherited.is_none() {
+        cmd.env("PATH", path);
+        return;
+    }
     let dirs: Vec<_> = std::env::split_paths(&path)
         .filter(|dir| Some(dir.as_os_str()) != inherited.as_deref())
         .collect();
-    let path = std::env::join_paths(&dirs).unwrap_or(path);
-    let check = format!("{CHECK} %compiler%");
-    cmd.env_remove(XCODE_DEVELOPER).env_remove(XCODE_SDK);
-    if inherited.is_some() {
+    let path = if inherited.is_some() {
         cmd.env_remove(WRAPPERS);
-        if std::env::var_os("CCACHE_COMPILERCHECK").as_deref() == Some(check.as_ref()) {
+        if std::env::var_os("CCACHE_COMPILERCHECK").as_deref() == Some(OsStr::new(CHECK_COMMAND)) {
             cmd.env_remove("CCACHE_COMPILERCHECK")
                 .env_remove("CCACHE_NODIRECT");
         }
-    }
-    if !no_store
-        && std::env::var_os("FORGE_NATIVE_CACHE").as_deref() != Some(OsStr::new("0"))
+        std::env::join_paths(&dirs).unwrap_or(path)
+    } else {
+        path
+    };
+    if enabled
         && let Some(cache) = find(&dirs, OsStr::new("ccache"))
         && respects_path(&cache, &path)
         && let Some(wrappers) = make_wrappers(&dirs, &cache)
@@ -51,7 +57,7 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) {
             .env("PATH", path)
             .env("CCACHE_NODIRECT", "1")
             .env_remove("CCACHE_DIRECT")
-            .env("CCACHE_COMPILERCHECK", check);
+            .env("CCACHE_COMPILERCHECK", CHECK_COMMAND);
         if let Some((developer, sdk)) = pinned_xcode() {
             cmd.env(XCODE_DEVELOPER, developer).env(XCODE_SDK, sdk);
         }
@@ -100,28 +106,33 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
         .join("cache")
         .join("native-wrappers")
         .join(hash.hex());
-    fs::create_dir_all(dir.parent()?).ok()?;
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+    let fresh = match crate::store::with_parent(&dir, || fs::DirBuilder::new().mode(0o700).create(&dir)) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(_) => return None,
-    }
+    };
     for (name, target) in drivers
         .into_iter()
         .map(|name| (name, cache))
         .chain([(CHECK, executable.as_path())])
     {
-        let link = dir.join(name);
-        if symlink(target, &link).is_err() && fs::read_link(link).ok().as_deref() != Some(target) {
+        if !ensure_alias(&dir.join(name), target, fresh) {
             return None;
         }
     }
     Some(dir)
 }
 
+fn ensure_alias(link: &Path, target: &Path, fresh: bool) -> bool {
+    let matches = || fs::read_link(link).is_ok_and(|p| p == target);
+    // Warm directories normally need a single readlink. Another process
+    // may be populating a new directory at the same time.
+    (!fresh && matches()) || symlink(target, link).is_ok() || matches()
+}
+
 /// Script-based launchers can dispatch to a compiler whose identity we
 /// cannot check. Keep them in charge.
-fn compiler_file(path: &Path) -> Option<fs::Metadata> {
+fn compiler_file(path: &Path) -> Option<fs::File> {
     if matches!(
         path.file_name()?.to_str()?,
         "ccache" | "sccache" | "distcc" | "icecc" | "cachepot" | "buildcache" | "kache"
@@ -134,7 +145,7 @@ fn compiler_file(path: &Path) -> Option<fs::Metadata> {
     if &magic == b"#!" {
         return None;
     }
-    file.metadata().ok()
+    Some(file)
 }
 
 fn pinned_xcode() -> Option<(OsString, OsString)> {
@@ -204,7 +215,7 @@ fn compiler_identity(compiler: &Path) -> Option<String> {
     } else {
         compiler.canonicalize().ok()?
     };
-    let metadata = compiler_file(&resolved)?;
+    let metadata = compiler_file(&resolved)?.metadata().ok()?;
     let mut hash = Sha256::new();
     hash.field("forge-native-compiler-v1");
     #[cfg(target_os = "macos")]
@@ -246,13 +257,11 @@ fn compiler_identity(compiler: &Path) -> Option<String> {
 
 /// Called by ccache with the original compiler path. A failed check makes
 /// ccache run the compiler without using the cache.
-pub(super) fn run(argv: &[OsString]) -> Option<u8> {
-    if Path::new(argv.first()?).file_name()? != CHECK || std::env::var_os(WRAPPERS).is_none() {
+pub(super) fn run(argv0: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Option<u8> {
+    if Path::new(argv0).file_name()? != CHECK || std::env::var_os(WRAPPERS).is_none() {
         return None;
     }
-    let identity = argv
-        .get(1)
-        .and_then(|path| compiler_identity(Path::new(path)));
+    let identity = args.next().and_then(|path| compiler_identity(Path::new(&path)));
     let Some(identity) = identity else {
         return Some(1);
     };
@@ -261,10 +270,31 @@ pub(super) fn run(argv: &[OsString]) -> Option<u8> {
 }
 
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_aliases_can_be_reused_and_never_replace_a_different_link() {
+        let dir = crate::store::test_dir("native-alias");
+        let alias = dir.join("cc");
+        let cache = dir.join("ccache");
+        assert!(ensure_alias(&alias, &cache, true));
+        assert!(ensure_alias(&alias, &cache, false));
+        assert!(ensure_alias(&alias, &cache, true), "another process installed the same alias");
+        assert!(!ensure_alias(&alias, &dir.join("other"), false));
+        assert_eq!(fs::read_link(alias).unwrap(), cache);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unrelated_invocations_keep_all_their_arguments() {
+        let mut args = std::iter::once(OsString::from("build"));
+        assert!(run(OsStr::new("forge"), &mut args).is_none());
+        assert_eq!(args.next().as_deref(), Some(OsStr::new("build")));
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn sdk_replacement_at_the_same_path_changes_native_identity() {
         let sdk = crate::store::test_dir("sdk-identity");

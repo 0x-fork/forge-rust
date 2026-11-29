@@ -67,8 +67,7 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-fn parse_args() -> Option<Args> {
-    let mut it = std::env::args().skip(1);
+fn parse_args(mut it: impl Iterator<Item = String>) -> Option<Args> {
     let cmd = it.next()?;
     let mut a = Args {
         cmd,
@@ -392,37 +391,38 @@ fn child_status_preserves_the_windows_exit_code() {
 }
 
 fn main() -> ExitCode {
-    let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let mut args = std::env::args_os();
+    let argv0 = args.next();
     #[cfg(unix)]
-    if let Some(status) = native_cache::run(&os_args) {
+    if let Some(status) = argv0.as_deref().and_then(|name| native_cache::run(name, &mut args)) {
         return ExitCode::from(status);
     }
-    let Some(argv) = os_args.iter().map(|a| a.to_str().map(str::to_string)).collect::<Option<Vec<String>>>() else {
+    let valid_name = argv0.as_deref().is_none_or(|name| name.to_str().is_some());
+    let Some(argv) = valid_name.then(|| args.map(|arg| arg.into_string().ok()).collect::<Option<Vec<String>>>()).flatten() else {
         // An argument that is not Unicode: nothing here can parse or key
         // it. Run what we stand in for (rustc as a wrapper, cargo otherwise).
-        let wrapped = std::env::var_os("__FORGE_WRAPPER").is_some() && os_args.len() > 1;
-        let mut cmd = if wrapped { Command::new(&os_args[1]) } else { Command::new("cargo") };
-        let status = cmd.args(&os_args[if wrapped { 2 } else { 1 }..]).status();
+        let mut args = std::env::args_os().skip(1);
+        let compiler = if std::env::var_os("__FORGE_WRAPPER").is_some() { args.next() } else { None };
+        let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
     // Cargo runs us as `forge <rustc> <args>` during a `forge build`.
-    if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.get(1).is_some_and(|arg| rustc_like(arg)) {
-        return child_exit_code(wrapper::run(&argv[1..]));
+    if std::env::var_os("__FORGE_WRAPPER").is_some() && argv.first().is_some_and(|arg| rustc_like(arg)) {
+        return child_exit_code(wrapper::run(&argv));
     }
-    let fir = |i: usize| argv.get(i).is_some_and(|a| a.ends_with(".fir"));
-    match argv.get(1).map(String::as_str) {
+    match argv.first().map(String::as_str) {
         None | Some("-h" | "--help") => return usage(),
-        Some("help") if argv.len() == 2 => return usage(),
+        Some("help") if argv.len() == 1 => return usage(),
         Some("compile" | "disasm" | "opt" | "gen") => {}
         // `forge bench x.fir` benchmarks the code generator; `forge bench`
         // is `cargo bench`.
-        Some("bench") if fir(2) => {}
-        Some("store") => return child_exit_code(front::store_cmd(&argv[2..])),
-        Some("du") => return child_exit_code(front::du_cmd(&argv[2..])),
-        Some("setup") => return child_exit_code(front::setup_cmd(&argv[2..])),
-        Some(_) => return child_exit_code(front::cargo(&argv[1..])),
+        Some("bench") if argv.get(1).is_some_and(|a| a.ends_with(".fir")) => {}
+        Some("store") => return child_exit_code(front::store_cmd(&argv[1..])),
+        Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
+        Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
+        Some(_) => return child_exit_code(front::cargo(&argv)),
     }
-    let Some(a) = parse_args() else { return usage() };
+    let Some(a) = parse_args(argv.into_iter()) else { return usage() };
     match run(a) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

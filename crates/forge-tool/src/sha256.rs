@@ -151,7 +151,19 @@ impl Sha256 {
             t.push_str(&String::from_utf8_lossy(data));
             t.push('\n');
         }
-        self.update(&(data.len() as u64).to_le_bytes());
+        let len = (data.len() as u64).to_le_bytes();
+        let start = self.buf_len;
+        // Most fields fit in the pending block. Copy the header and value
+        // together without running the streaming update path twice.
+        if data.len() < 56usize.saturating_sub(start) {
+            let end = start + len.len() + data.len();
+            self.buf[start..start + len.len()].copy_from_slice(&len);
+            self.buf[start + len.len()..end].copy_from_slice(data);
+            self.buf_len = end;
+            self.total += (len.len() + data.len()) as u64;
+            return;
+        }
+        self.update(&len);
         self.update(data);
     }
 
@@ -175,11 +187,13 @@ impl Sha256 {
     }
 }
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
 pub fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
-        s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
-        s.push(char::from_digit((b & 15) as u32, 16).unwrap());
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 15) as usize] as char);
     }
     s
 }
@@ -219,14 +233,25 @@ fn system_digest(data: &[u8]) -> Option<[u8; 32]> {
     (!result.is_null()).then_some(digest)
 }
 
-pub fn hex_of(data: &[u8]) -> String {
+fn digest(data: &[u8]) -> [u8; 32] {
     #[cfg(any(windows, target_os = "macos"))]
     if data.len() >= 16 * 1024 && let Some(digest) = system_digest(data) {
-        return hex(&digest);
+        return digest;
     }
     let mut h = Sha256::new();
     h.update(data);
-    h.hex()
+    h.finish()
+}
+
+pub fn hex_of(data: &[u8]) -> String {
+    hex(&digest(data))
+}
+
+pub fn matches(data: &[u8], expected: &str) -> bool {
+    let Ok(expected) = <&[u8; 64]>::try_from(expected.as_bytes()) else { return false };
+    digest(data).iter().zip(expected.as_chunks::<2>().0).all(|(b, digits)| {
+        *digits == [HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]
+    })
 }
 
 #[cfg(test)]
@@ -268,5 +293,28 @@ mod tests {
         b.field("a");
         b.field("bc");
         assert_ne!(a.hex(), b.hex());
+    }
+
+    #[test]
+    fn fields_match_the_wire_bytes_across_block_boundaries() {
+        let data = [0xab; 129];
+        for start in 0..64 {
+            for len in [0, 1, 7, 8, 47, 48, 55, 56, 57, 63, 64, 65, 129] {
+                let mut h = Sha256::new();
+                h.update(&data[..start]);
+                h.field(&data[..len]);
+                h.field("tail");
+                let mut wire = data[..start].to_vec();
+                wire.extend_from_slice(&(len as u64).to_le_bytes());
+                wire.extend_from_slice(&data[..len]);
+                wire.extend_from_slice(&4u64.to_le_bytes());
+                wire.extend_from_slice(b"tail");
+                let expected = hex_of(&wire);
+                assert_eq!(h.hex(), expected, "start={start}, len={len}");
+                assert!(matches(&wire, &expected));
+                assert!(!matches(&wire[..wire.len() - 1], &expected));
+                assert!(!matches(&wire, &expected[..63]));
+            }
+        }
     }
 }
