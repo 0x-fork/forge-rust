@@ -1763,6 +1763,38 @@ fn returning_switches_use_the_narrowest_lossless_lookup() {
     }
 }
 
+#[test]
+fn two_dispatches_address_the_same_value_array() {
+    use std::fmt::Write as _;
+    let table = [17u8, 99, 23, 201];
+    let mut src = String::from("func @pick(i32, i32) -> i64 export {\nblock0(a: i32, b: i32):\n");
+    for (index, first, join) in [("a", 1, 6), ("b", 7, 12)] {
+        let miss = first + table.len();
+        let cases = (0..table.len()).map(|i| format!("{i}: block{}", first + i)).collect::<Vec<_>>().join(", ");
+        writeln!(src, "  switch {index}, block{miss} [{cases}]").unwrap();
+        for (i, &v) in table.iter().chain([&77]).enumerate() {
+            let n = first + i;
+            writeln!(src, "block{n}:\n  v{n} = iconst.i64 {v}\n  jump block{join}(v{n})").unwrap();
+        }
+        writeln!(src, "block{join}(r{join}: i64):").unwrap();
+    }
+    src.push_str("  sum = iadd r6, r12\n  return sum\n}");
+    for triple in AARCH64_TARGETS {
+        let cf = compile_one(triple, &src, "pick");
+        let w = code_words(&cf.code);
+        let arrays: Vec<_> = cf.code.windows(4).enumerate().filter(|(_, v)| *v == table).collect();
+        assert_eq!(arrays.len(), 1, "{triple} {w:08x?}");
+        let adrs: Vec<_> = w.iter().enumerate().filter(|(_, w)| *w & 0x9f00_001f == 0x1000_0010).collect();
+        assert_eq!(adrs.len(), 2, "{triple} {w:08x?}");
+        for (pc, adr) in adrs {
+            let off = arrays[0].0 - 4 * pc;
+            if let Some(reference) = assemble_for(triple, &format!("adr x16, .+{off}")) {
+                assert_eq!(*adr, reference[0], "{triple}");
+            }
+        }
+    }
+}
+
 const PAIR_VALUES: [u64; 4] = [0x0102_0304, 1 << 50, 0x0102_0304, 1 << 50];
 
 #[test]

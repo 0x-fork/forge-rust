@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 pub(super) struct Pool {
     bytes: Vec<u8>,
     refs: Vec<(u32, u32)>,
+    offsets: FxHashMap<(Vec<u64>, usize), u32>,
     align: u32,
 }
 
@@ -18,6 +19,7 @@ impl Pool {
     pub(super) fn clear(&mut self) {
         self.bytes.clear();
         self.refs.clear();
+        self.offsets.clear();
         self.align = 4;
     }
 
@@ -25,13 +27,17 @@ impl Pool {
         for (at, _) in &mut self.refs { *at = shift(*at); }
     }
 
-    fn push(&mut self, at: u32, values: &[u64], width: usize) {
-        let align = width.max(4);
-        self.align = self.align.max(align as u32);
-        let offset = self.bytes.len().next_multiple_of(align);
-        self.refs.push((at, offset as u32));
-        self.bytes.resize(offset, 0);
-        for &value in values { self.bytes.extend_from_slice(&value.to_le_bytes()[..width]); }
+    fn push(&mut self, at: u32, values: Vec<u64>, width: usize) {
+        let offset = self.offsets.entry((values, width)).or_insert_with_key(|(values, width)| {
+            let width = *width;
+            let align = width.max(4);
+            self.align = self.align.max(align as u32);
+            let offset = self.bytes.len().next_multiple_of(align);
+            self.bytes.resize(offset, 0);
+            for &value in values { self.bytes.extend_from_slice(&value.to_le_bytes()[..width]); }
+            offset as u32
+        });
+        self.refs.push((at, *offset));
     }
 
     pub(super) fn append(&self, code: &mut Vec<u8>) -> Option<u32> {
@@ -403,7 +409,7 @@ pub(super) fn fold(ec: &mut EmitCtx, frameless: bool, use_pool: bool) -> u32 {
                 words.push(branch);
                 words.push(enc_alu_rrr(AluOp::Orr, Size::X, plan.dest, 31, rt));
             }
-            ec.value_pool.push(adr, &plan.values, elem);
+            ec.value_pool.push(adr, plan.values, elem);
             words
         } else {
             continue;
@@ -526,6 +532,30 @@ mod tests {
         assert_eq!(fold(&mut ec, false, true), 9);
         ec.code.resize(1 << 20, 0);
         assert_eq!(ec.value_pool.append(&mut ec.code), None);
+    }
+
+    #[test]
+    fn dispatches_share_identical_arrays_and_patch_each_adr() {
+        let mut pool = Pool::default();
+        let tags = vec![8, 16, 32, 64, 0];
+        pool.push(0, tags.clone(), 1);
+        pool.push(4, vec![u64::MAX, 1 << 60], 8);
+        pool.push(8, tags.clone(), 1);
+        pool.push(12, tags.clone(), 2);
+        let mut code = vec![0; 16];
+        assert_eq!(pool.append(&mut code), Some(8));
+        assert_eq!(&code[16..21], &[8, 16, 32, 64, 0]);
+        assert_eq!(word_at(&code, 0), Some(enc_adr(16, 16)));
+        assert_eq!(word_at(&code, 4), Some(enc_adr(16, 20)));
+        assert_eq!(word_at(&code, 8), Some(enc_adr(16, 8)));
+        assert_eq!(word_at(&code, 12), Some(enc_adr(16, 28)));
+        assert_eq!(code.len(), 52);
+
+        pool.clear();
+        pool.push(0, tags, 1);
+        let mut code = vec![0; 4];
+        assert_eq!(pool.append(&mut code), Some(4));
+        assert_eq!(&code[4..], &[8, 16, 32, 64, 0, 0, 0, 0]);
     }
 
     #[test]
