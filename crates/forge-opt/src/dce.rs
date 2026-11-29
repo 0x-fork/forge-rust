@@ -41,13 +41,16 @@ fn reader_call(f: &Function, decls: Option<&ModuleDecls>, b: Block, i: Inst) -> 
 
 fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     let Some(entry) = f.entry_block() else { return false };
+    if f.layout.len() == 1 && matches!(f.block_insts(entry), [t] if f.inst(*t).is_terminator()) {
+        return false;
+    }
     // For marking a live parameter, only the incoming argument lists matter.
     // Each head is a one-based index so that zero denotes an empty chain.
-    let mut arg_heads = Vec::new();
-    let mut arg_lists = Vec::new();
+    let mut arg_heads = SmallVec::<[usize; 8]>::new();
+    let mut arg_lists = SmallVec::<[(ValueList, usize); 8]>::new();
     let mut live_val = BitSet::new(f.values.len());
     let mut live_inst = BitSet::new(f.insts.len());
-    let mut work: Vec<Value> = Vec::new();
+    let mut work = SmallVec::<[Value; 16]>::new();
 
     macro_rules! mark {
         ($v:expr) => {{
@@ -58,8 +61,14 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
         }};
     }
 
+    let mut num_insts = 0;
+    let mut has_overflow = false;
+    let mut has_params = false;
     for &b in &f.layout {
-        for &i in f.block_insts(b) {
+        let block = &f.blocks[b.index()];
+        num_insts += block.insts.len();
+        has_params |= b != entry && !block.params.is_empty();
+        for &i in &block.insts {
             let d = f.inst(i);
             if d.is_terminator() {
                 live_inst.insert(i.index());
@@ -83,7 +92,9 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
                     }
                     _ => {}
                 }
-            } else if !d.is_removable_if_unused() && !reader_call(f, decls, b, i) {
+            } else if d.is_removable_if_unused() {
+                has_overflow |= matches!(d, InstData::Overflow { .. });
+            } else if !reader_call(f, decls, b, i) {
                 live_inst.insert(i.index());
                 f.for_each_arg(i, |v| mark!(v));
             }
@@ -111,6 +122,12 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     }
 
     drop((arg_heads, arg_lists));
+    // All marked instructions are placed (a root or the definition of a
+    // live operand), and each placed instruction occurs exactly once.
+    let remove_insts = live_inst.count() != num_insts;
+    if !remove_insts && !has_overflow && !has_params {
+        return false;
+    }
 
     // Only a parameter deletion needs the terminators and edge indices.
     // The sweep changes arguments but keeps every terminator and destination.
@@ -119,26 +136,30 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     let mut replaced = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
-        let n = f.blocks[b.index()].insts.len();
-        f.blocks[b.index()].insts.retain(|i| live_inst.contains(i.index()));
-        changed |= f.blocks[b.index()].insts.len() != n;
+        if remove_insts {
+            let insts = &mut f.blocks[b.index()].insts;
+            let n = insts.len();
+            insts.retain(|i| live_inst.contains(i.index()));
+            changed |= insts.len() != n;
+        }
         // Overflow ops whose flag is dead become plain arithmetic.
-        for k in 0..f.blocks[b.index()].insts.len() {
-            let i = f.blocks[b.index()].insts[k];
-            if let InstData::Overflow { op, args } = *f.inst(i)
-                && !live_val.contains(f.result(i, 1).index())
-            {
-                let bop = match op {
-                    OverflowOp::Uadd | OverflowOp::Sadd => BinaryOp::Iadd,
-                    OverflowOp::Usub | OverflowOp::Ssub => BinaryOp::Isub,
-                    OverflowOp::Umul | OverflowOp::Smul => BinaryOp::Imul,
-                };
-                let r0 = f.result(i, 0);
-                let (ni, nv) = make1(f, InstData::Binary { op: bop, args }, f.value_type(r0));
-                f.replace_uses(r0, nv);
-                f.blocks[b.index()].insts[k] = ni;
-                changed = true;
-                replaced = true;
+        if has_overflow {
+            for k in 0..f.blocks[b.index()].insts.len() {
+                let i = f.blocks[b.index()].insts[k];
+                if let InstData::Overflow { op, args } = *f.inst(i)
+                    && !live_val.contains(f.result(i, 1).index())
+                {
+                    let bop = match op {
+                        OverflowOp::Uadd | OverflowOp::Sadd => BinaryOp::Iadd,
+                        OverflowOp::Usub | OverflowOp::Ssub => BinaryOp::Isub,
+                        OverflowOp::Umul | OverflowOp::Smul => BinaryOp::Imul,
+                    };
+                    let r0 = f.result(i, 0);
+                    let (ni, nv) = make1(f, InstData::Binary { op: bop, args }, f.value_type(r0));
+                    f.replace_uses(r0, nv);
+                    f.blocks[b.index()].insts[k] = ni;
+                    replaced = true;
+                }
             }
         }
         if b != entry {
@@ -154,5 +175,58 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     if replaced {
         resolve_aliases(f);
     }
-    changed
+    changed | replaced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_ir::parse::parse_module;
+    use forge_ir::verify::verify_function;
+
+    #[test]
+    fn removes_dead_loop_parameter_cycle() {
+        let mut m = parse_module(r#"
+func @f(i64, i8, i64) -> i64 export {
+block0(v0: i64, v1: i8, v2: i64):
+  v3 = iconst.i64 1
+  jump block1(v0, v3)
+block1(v4: i64, v5: i64):
+  v6 = iadd v4, v3
+  v7 = iadd v5, v3
+  brif v1, block1(v6, v7), block2(v6)
+block2(v8: i64):
+  return v8
+}
+"#).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let [entry, header, exit] = *f.layout else { unreachable!() };
+        verify_function(f, Some(&m.decls)).unwrap();
+        assert!(dce(f));
+        assert_eq!(f.block_params(entry).len(), 3);
+        assert_eq!(f.block_params(header).len(), 1);
+        assert_eq!(f.block_params(exit).len(), 1);
+        assert_eq!(f.block_insts(header).len(), 2);
+        assert_eq!(edge(f, f.terminator(header).unwrap(), 0).args.len(), 1);
+        assert!(!dce(f));
+        verify_function(f, Some(&m.decls)).unwrap();
+    }
+
+    #[test]
+    fn simplifies_overflow_when_all_instructions_are_live() {
+        let mut m = parse_module(r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2, v3 = uadd_overflow v0, v1
+  return v2
+}
+"#).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let b = f.layout[0];
+        assert!(dce(f));
+        assert!(matches!(f.inst(f.block_insts(b)[0]), InstData::Binary { op: BinaryOp::Iadd, .. }));
+        assert!(find_aliased_operand(f).is_none());
+        assert!(!dce(f));
+        verify_function(f, Some(&m.decls)).unwrap();
+    }
 }

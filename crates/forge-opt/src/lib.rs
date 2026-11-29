@@ -182,6 +182,66 @@ thread_local! {
 /// enabled, see [`Options::vectorize`]).
 const VECTORIZERS: &[&str] = &["loop_vectorize", "slp", "slp_pairs"];
 
+#[derive(Clone, Copy)]
+enum Requirement {
+    None,
+    StackSlot,
+    SlotMerge,
+    MultipleBlocks,
+    ThreeBlocks,
+    ParamPair,
+    Loop,
+    BlockLayout,
+}
+
+impl Requirement {
+    fn for_pass(name: &str) -> Self {
+        match name {
+            "sroa" | "append_copy" => Self::StackSlot,
+            "tagphi" => Self::SlotMerge,
+            // The verifier forbids predecessors of the entry. A lone
+            // block therefore has no branches or non-entry parameters.
+            "cfg_simplify" | "deadloop" | "peel" | "tagsplit" | "jump_thread" | "eqprop" | "licm" | "loop_loads"
+            | "unroll" | "runroll" | "branch_dup" | "rotate" | "bump" | "field_cursor" | "chain_resumes" =>
+                Self::MultipleBlocks,
+            // Distinct branch targets (hoist, sink) or a pair of non-entry
+            // blocks to merge.
+            "hoist" | "sink" | "merge_ends" | "merge_tails" => Self::ThreeBlocks,
+            // coiv also simplifies block parameters on acyclic paths.
+            "coiv" => Self::ParamPair,
+            // These two passes look only for two-block cycles. The other
+            // loop passes already check for backward edges themselves.
+            "loop_vectorize" | "loop_idiom" => Self::Loop,
+            "layout" => Self::BlockLayout,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    fn met(self, f: &Function) -> bool {
+        match self {
+            Self::None => true,
+            Self::StackSlot => !f.slots.is_empty(),
+            Self::SlotMerge => f.layout.len() >= 3 && !f.slots.is_empty(),
+            Self::MultipleBlocks => f.layout.len() >= 2,
+            Self::ThreeBlocks => f.layout.len() >= 3,
+            Self::ParamPair => f.layout.iter().skip(1).any(|&b| f.block_params(b).len() >= 2),
+            Self::Loop => f.layout.len() >= 2 && util::may_have_loops(f),
+            // Layout clears a previously set emission order even when the
+            // entry is the only remaining block.
+            Self::BlockLayout => f.layout.len() >= 2 || !f.emit_order.is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PipelineStep {
+    requirement: Requirement,
+    enabled: bool,
+    vectorizer: bool,
+    shares_alias: bool,
+}
+
 pub fn pass_by_name(name: &str) -> Option<&'static Pass> {
     PASSES.iter().find(|p| p.name == name)
 }
@@ -334,6 +394,7 @@ pub(crate) struct Options {
     pub xcrate_inline: Option<usize>,
     /// Run the vectorizers in the pipelines (default; `FORGE_VECTORIZE=0` disables).
     pub vectorize: bool,
+    steps: [PipelineStep; PASSES.len()],
 }
 
 impl Options {
@@ -346,11 +407,21 @@ pub(crate) fn options() -> &'static Options {
     static O: OnceLock<Options> = OnceLock::new();
     O.get_or_init(|| {
         let env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
+        let disabled: Vec<String> = env("FORGE_OPT_DISABLE")
+            .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+            .unwrap_or_default();
+        let steps = std::array::from_fn(|i| {
+            let name = PASSES[i].name;
+            PipelineStep {
+                requirement: Requirement::for_pass(name),
+                enabled: !disabled.iter().any(|d| d == name),
+                vectorizer: VECTORIZERS.contains(&name),
+                shares_alias: alias::SHARING.contains(&name),
+            }
+        });
         Options {
             verify_each: env("FORGE_VERIFY_EACH_PASS").is_some_and(|s| s != "0"),
-            disabled: env("FORGE_OPT_DISABLE")
-                .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
-                .unwrap_or_default(),
+            disabled,
             print_after: env("FORGE_PRINT_AFTER"),
             print_func: env("FORGE_PRINT_FUNC"),
             time: env("FORGE_OPT_TIME").is_some_and(|s| s != "0"),
@@ -358,6 +429,7 @@ pub(crate) fn options() -> &'static Options {
             unwind_call_cost: env("FORGE_UNWIND_CALL_COST").and_then(|s| s.parse().ok()),
             xcrate_inline: env("FORGE_XCRATE_INLINE").and_then(|s| s.parse().ok()),
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
+            steps,
         }
     })
 }
@@ -379,7 +451,7 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     if opts.disabled.iter().any(|d| d == name) {
         return false;
     }
-    run_pass_at(pass_index(name), func, cx, opts)
+    run_pass_at(pass_index(name), func, cx, opts, Requirement::None)
 }
 
 fn pass_index(name: &str) -> usize {
@@ -402,10 +474,10 @@ pub(crate) fn pipeline_indices(level: OptLevel) -> (&'static [usize], &'static [
 }
 
 /// [`run_pass`] of `PASSES[idx]`, known to be enabled.
-fn run_pass_at(idx: usize, func: &mut Function, cx: &PassCtx, opts: &Options) -> bool {
+fn run_pass_at(idx: usize, func: &mut Function, cx: &PassCtx, opts: &Options, requirement: Requirement) -> bool {
     let name = PASSES[idx].name;
     let t0 = opts.time.then(Instant::now);
-    let mut changed = (PASSES[idx].run)(func, cx);
+    let mut changed = requirement.met(func) && (PASSES[idx].run)(func, cx);
     // Instructions a pass left after an invoking call run on the normal
     // edge only: give them their block, so that the next pass does not
     // take their values for available on the unwind path.
@@ -447,12 +519,21 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
 
 pub(crate) fn run_pass_indices(indices: impl IntoIterator<Item = usize>, func: &mut Function, cx: &PassCtx) {
     let opts = options();
+    run_pipeline(indices, func, cx, opts, &opts.steps);
+}
+
+fn run_pipeline(
+    indices: impl IntoIterator<Item = usize>,
+    func: &mut Function,
+    cx: &PassCtx,
+    opts: &Options,
+    steps: &[PipelineStep; PASSES.len()],
+) {
     if opts.time {
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
     let mut epoch = 0u32;
     let mut clean_at = [u32::MAX; PASSES.len()];
-    let disabled = &opts.disabled;
     let vectorize = VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
     // Alias facts are shared between steps of this pipeline only.
     struct Sharing;
@@ -463,20 +544,20 @@ pub(crate) fn run_pass_indices(indices: impl IntoIterator<Item = usize>, func: &
     }
     let _sharing = Sharing;
     for idx in indices {
-        let name = PASSES[idx].name;
-        if !vectorize && VECTORIZERS.contains(&name) {
+        let step = steps[idx];
+        if !vectorize && step.vectorizer {
             continue;
         }
         if clean_at[idx] == epoch {
             continue;
         }
-        if !disabled.is_empty() && disabled.iter().any(|d| d == name) {
+        if !step.enabled {
             clean_at[idx] = epoch;
             continue;
         }
-        alias::share(alias::SHARING.contains(&name));
+        alias::share(step.shares_alias);
         let made = (func.values.len(), func.insts.len());
-        if run_pass_at(idx, func, cx, opts) {
+        if run_pass_at(idx, func, cx, opts, step.requirement) {
             epoch += 1;
             alias::share(false);
         } else {

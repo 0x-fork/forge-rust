@@ -4,6 +4,7 @@
 //! tables). Run last so the backend gets tight arrays.
 
 use forge_ir::*;
+use smallvec::SmallVec;
 
 use crate::PassCtx;
 
@@ -13,6 +14,80 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 }
 
 pub fn compact(f: &mut Function) {
+    let ninsts = f.num_live_insts();
+    if ninsts != f.insts.len() || !is_canonical(f) {
+        rebuild(f, ninsts);
+    }
+}
+
+/// Would rebuilding leave exactly the same tables? Density alone does not
+/// establish this: instructions, results and argument lists can be reordered
+/// or shared, and side tables are numbered by first use.
+fn is_canonical(f: &Function) -> bool {
+    if f.layout.len() != f.blocks.len()
+        || f.insts.len() != f.results.len()
+        || !f.slots.is_empty()
+        || !f.sigs.is_empty()
+        || !f.switches.is_empty()
+        || (!f.locs.is_empty() && f.locs.len() != f.insts.len())
+    {
+        return false;
+    }
+
+    let mut next_inst = 0;
+    let mut next_value = 0;
+    let mut next_arg = 0;
+    let mut canonical_list = |args: ValueList| {
+        if args.is_empty() {
+            return args == ValueList::EMPTY;
+        }
+        let matches = args.start as usize == next_arg;
+        next_arg += args.len();
+        matches
+    };
+    for (block_index, &b) in f.layout.iter().enumerate() {
+        if b.index() != block_index {
+            return false;
+        }
+        for (k, &p) in f.block_params(b).iter().enumerate() {
+            if p.index() != next_value || f.values[next_value].def != ValueDef::Param(b, k as u16) {
+                return false;
+            }
+            next_value += 1;
+        }
+        for &i in f.block_insts(b) {
+            if i.index() != next_inst {
+                return false;
+            }
+            next_inst += 1;
+            let results = f.results[i.index()];
+            if results.first as usize != next_value {
+                return false;
+            }
+            let end = next_value + results.len as usize;
+            if f.values[next_value..end].iter().enumerate().any(|(k, v)| v.def != ValueDef::Result(i, k as u16)) {
+                return false;
+            }
+            next_value = end;
+            let canonical_args = match *f.inst(i) {
+                InstData::Call { args, .. } | InstData::Return { args } => canonical_list(args),
+                InstData::Jump { dest } => canonical_list(dest.args),
+                InstData::Brif { then_dest, else_dest, .. } => canonical_list(then_dest.args) && canonical_list(else_dest.args),
+                InstData::Invoke { normal, unwind, .. } => canonical_list(normal.args) && canonical_list(unwind.args),
+                InstData::StackAddr { .. } | InstData::CallIndirect { .. } | InstData::Switch { .. } => false,
+                _ => true,
+            };
+            if !canonical_args {
+                return false;
+            }
+        }
+    }
+    // Every value definition was checked, so all operand resolutions are
+    // now identity mappings. All blocks survive, including in emit_order.
+    next_inst == f.insts.len() && next_value == f.values.len() && next_arg == f.pool.len()
+}
+
+fn rebuild(f: &mut Function, ninsts: usize) {
     let mut g = Function::new(std::mem::take(&mut f.name), std::mem::take(&mut f.sig));
     g.ro_args = std::mem::take(&mut f.ro_args);
     g.noalias_args = std::mem::take(&mut f.noalias_args);
@@ -23,24 +98,23 @@ pub fn compact(f: &mut Function) {
     g.aarch64_fp16 = f.aarch64_fp16;
     let nb = f.blocks.len();
     // The new function's tables are filled to known sizes: allocate once.
-    let ninsts: usize = f.layout.iter().map(|&b| f.block_insts(b).len()).sum();
-    let mut blocks = Vec::with_capacity(f.layout.len());
-    g.layout.reserve(f.layout.len());
+    let mut layout = std::mem::take(&mut f.layout);
+    let mut blocks = Vec::with_capacity(layout.len());
     g.insts.reserve(ninsts);
     g.results.reserve(ninsts);
     g.values.reserve(ninsts);
-    let mut bmap = vec![Block::INVALID; nb];
-    let mut vmap = vec![Value::INVALID; f.values.len()];
+    let mut bmap = SmallVec::<[Block; 8]>::from_elem(Block::INVALID, nb);
+    let mut vmap = SmallVec::<[Value; 32]>::from_elem(Value::INVALID, f.values.len());
     let mut smap = vec![StackSlot::INVALID; f.slots.len()];
     let mut sigmap = vec![SigRef::INVALID; f.sigs.len()];
 
     // Assign every value before remapping uses, including forward references.
     // Keep the old instruction IDs in the live blocks until that second pass.
-    for &b in &f.layout {
+    for b in &mut layout {
         let new_block = Block::new(blocks.len());
         bmap[b.index()] = new_block;
-        g.layout.push(new_block);
         let mut block = std::mem::take(&mut f.blocks[b.index()]);
+        *b = new_block;
         for (idx, p) in block.params.iter_mut().enumerate() {
             let param = g.make_value(f.value_type(*p), ValueDef::Param(new_block, idx as u16));
             vmap[p.index()] = param;
@@ -57,7 +131,12 @@ pub fn compact(f: &mut Function) {
         }
         blocks.push(block);
     }
-    g.emit_order = f.emit_order.iter().filter(|b| bmap[b.index()] != Block::INVALID).map(|b| bmap[b.index()]).collect();
+    g.layout = layout;
+    g.emit_order = std::mem::take(&mut f.emit_order);
+    g.emit_order.retain_mut(|b| {
+        *b = bmap[b.index()];
+        b.is_valid()
+    });
     if !f.locs.is_empty() {
         g.locs.reserve(ninsts);
     }
@@ -193,12 +272,90 @@ fn remap_fixed(d: &mut InstData, mv: &dyn Fn(Value) -> Value) {
 }
 
 #[cfg(test)]
-mod half_feature_tests {
+mod tests {
+    use super::*;
+    use forge_ir::parse::parse_module;
+    use forge_ir::verify::verify_function;
+
     #[test]
     fn compaction_preserves_half_capability() {
-        let mut f = forge_ir::Function::new("half", forge_ir::Signature::default());
+        let mut f = Function::new("half", Signature::default());
         f.aarch64_fp16 = Some(false);
-        super::compact(&mut f);
+        compact(&mut f);
         assert_eq!(f.aarch64_fp16, Some(false));
+    }
+
+    #[test]
+    fn dense_ir_stays_in_place_and_matches_rebuilding() {
+        let mut m = parse_module(r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = imul v0, v1
+  return v2
+}
+"#).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        f.locs = vec![7, 0, 42];
+        assert!(is_canonical(f));
+        let mut expected = f.clone();
+        rebuild(&mut expected, f.num_live_insts());
+        let insts = f.insts.as_ptr();
+        compact(f);
+        assert_eq!(f.insts.as_ptr(), insts);
+        assert_eq!(format!("{f:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn compaction_rebuilds_shared_argument_lists() {
+        let mut m = parse_module(r#"
+decl @sink(i64) import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  call @sink(v0)
+  return v0
+}
+"#).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let [call, ret] = *f.block_insts(f.layout[0]) else { unreachable!() };
+        let InstData::Call { args, .. } = *f.inst(call) else { unreachable!() };
+        *f.inst_mut(ret) = InstData::Return { args };
+        f.pool.truncate(1);
+        assert!(!is_canonical(f));
+        compact(f);
+        assert!(is_canonical(f));
+        assert_eq!(f.pool, [Value::new(0), Value::new(0)]);
+        verify_function(f, Some(&m.decls)).unwrap();
+    }
+
+    #[test]
+    fn compaction_remaps_layout_and_locations_and_drops_dead_tables() {
+        let mut m = parse_module(r#"
+func @f() export {
+block0:
+  jump block1
+block1:
+  jump block2
+block2:
+  return
+}
+"#).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        f.layout.swap(1, 2);
+        let dead = f.create_block();
+        f.emit_order = vec![f.layout[0], dead, f.layout[2], f.layout[1]];
+        f.create_stack_slot(8, 8);
+        f.sigs.push(Signature::new(&[Type::I64], &[]));
+        f.locs = vec![41, 42];
+        f.aarch64_fp16 = Some(true);
+        compact(f);
+        assert_eq!(f.layout, [Block::new(0), Block::new(1), Block::new(2)]);
+        assert_eq!(f.emit_order, [Block::new(0), Block::new(2), Block::new(1)]);
+        assert_eq!(f.locs, [41, 0, 42]);
+        assert!(f.slots.is_empty() && f.sigs.is_empty());
+        assert_eq!(f.aarch64_fp16, Some(true));
+        assert!(is_canonical(f));
+        verify_function(f, Some(&m.decls)).unwrap();
     }
 }

@@ -199,8 +199,8 @@ pub fn num_edges(f: &Function, term: Inst) -> usize {
 /// Incoming edges of every block, `(terminator, edge index)`, stored flat:
 /// `edges[b.index()]` is the list of block `b`.
 pub struct IncomingEdges {
-    start: Vec<u32>,
-    data: Vec<(Inst, u32)>,
+    start: SmallVec<[u32; 10]>,
+    data: SmallVec<[(Inst, u32); 8]>,
 }
 
 impl std::ops::Index<usize> for IncomingEdges {
@@ -217,7 +217,7 @@ pub fn incoming_edges(f: &Function) -> IncomingEdges {
     let n = f.blocks.len();
     // Counts at `b + 2`: after the prefix sum `start[b + 1]` is the fill
     // cursor of `b`, and ends up as the start of `b + 1`.
-    let mut start = vec![0u32; n + 2];
+    let mut start = SmallVec::from_elem(0u32, n + 2);
     for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
             f.for_each_dest(t, |bc| start[bc.block.index() + 2] += 1);
@@ -226,7 +226,7 @@ pub fn incoming_edges(f: &Function) -> IncomingEdges {
     for i in 1..n + 2 {
         start[i] += start[i - 1];
     }
-    let mut data = vec![(Inst::INVALID, 0u32); start[n + 1] as usize];
+    let mut data = SmallVec::from_elem((Inst::INVALID, 0u32), start[n + 1] as usize);
     for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
             let mut i = 0u32;
@@ -287,6 +287,9 @@ pub fn inst_blocks(f: &Function) -> Vec<Block> {
 
 /// Number of uses of every (resolved) value among placed instructions.
 pub fn use_counts(f: &Function) -> Vec<u32> {
+    if f.values.is_empty() {
+        return Vec::new();
+    }
     let mut c = vec![0u32; f.values.len()];
     for &b in &f.layout {
         for &i in f.block_insts(b) {
@@ -298,9 +301,12 @@ pub fn use_counts(f: &Function) -> Vec<u32> {
 
 /// Removes blocks not reachable from the entry. Returns true if any was removed.
 pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
-    let Some(entry) = f.entry_block() else { return false };
+    if f.layout.len() <= 1 {
+        return false;
+    }
+    let entry = f.layout[0];
     let mut seen = BitSet::new(f.blocks.len());
-    let mut stack = Vec::with_capacity(f.layout.len().min(32));
+    let mut stack = SmallVec::<[Block; 16]>::new();
     stack.push(entry);
     seen.insert(entry.index());
     while let Some(b) = stack.pop() {
@@ -313,6 +319,9 @@ pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
         }
     }
     let before = f.layout.len();
+    if before == f.blocks.len() && seen.count() == before {
+        return false;
+    }
     f.layout.retain(|b| seen.contains(b.index()));
     f.layout.len() != before
 }
@@ -573,6 +582,11 @@ pub fn find_aliased_operand(f: &Function) -> Option<(Block, Inst, Value)> {
 /// Resolves every operand of every placed instruction (cheaper than
 /// `Function::resolve_all_aliases`: ignores dead instructions and lists).
 pub fn resolve_aliases(f: &mut Function) {
+    // The definitions are contiguous, unlike the placed instructions. Bound
+    // the probe so sparse bodies with many dead values don't pay for it.
+    if f.values.len() <= 64 && !f.values.iter().any(|v| matches!(v.def, ValueDef::Alias(_))) {
+        return;
+    }
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         for k in 0..f.blocks[b.index()].insts.len() {
@@ -586,7 +600,8 @@ pub fn resolve_aliases(f: &mut Function) {
 pub fn dom_preorder(dt: &DomTree) -> Vec<Block> {
     let mut out = Vec::with_capacity(dt.rpo.len());
     let Some(&entry) = dt.rpo.first() else { return out };
-    let mut stack = vec![entry];
+    let mut stack = SmallVec::<[Block; 16]>::new();
+    stack.push(entry);
     while let Some(b) = stack.pop() {
         out.push(b);
         for &c in dt.children[b.index()].iter().rev() {
@@ -599,14 +614,14 @@ pub fn dom_preorder(dt: &DomTree) -> Vec<Block> {
 /// Conservative loop test: false only if every edge goes forward in layout
 /// order (then the layout is a topological order and there is no cycle).
 pub fn may_have_loops(f: &Function) -> bool {
-    let mut pos = vec![u32::MAX; f.blocks.len()];
-    for (i, &b) in f.layout.iter().enumerate() {
-        pos[b.index()] = i as u32;
-    }
-    for (i, &b) in f.layout.iter().enumerate() {
+    let mut seen = BitSet::new(f.blocks.len());
+    for &b in &f.layout {
+        // Include b itself so self edges count. The layout lists each
+        // placed block once, so the set represents positions through b.
+        seen.insert(b.index());
         if let Some(t) = f.terminator(b) {
             let mut back = false;
-            f.for_each_dest(t, |bc| back |= pos[bc.block.index()] <= i as u32);
+            f.for_each_dest(t, |bc| back |= seen.contains(bc.block.index()));
             if back {
                 return true;
             }
@@ -631,11 +646,16 @@ pub fn mark_ro_arg_loads(f: &mut Function) -> bool {
     let params = f.block_params(entry);
     let ro: SmallVec<[(Value, i64); 4]> =
         f.ro_args.iter().filter_map(|&(i, n)| params.get(i as usize).map(|&p| (p, n as i64))).collect();
+    if ro.is_empty() {
+        return false;
+    }
+    let want = MemFlags::READONLY.with(MemFlags::NOTRAP).with(MemFlags::SCOPED);
     let mut changed = false;
-    for &b in &f.layout {
-        for &i in f.block_insts(b) {
+    for bi in 0..f.layout.len() {
+        let b = f.layout[bi];
+        for k in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
             let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { continue };
-            let want = MemFlags::READONLY.with(MemFlags::NOTRAP).with(MemFlags::SCOPED);
             if flags.contains(MemFlags::VOLATILE) || flags.contains(want) {
                 continue;
             }
@@ -645,33 +665,12 @@ pub fn mark_ro_arg_loads(f: &mut Function) -> bool {
                 && off >= 0
                 && off + ty.bytes() as i64 <= n
             {
+                *f.inst_mut(i) = InstData::Load { ty, flags: flags.with(want), addr, offset };
                 changed = true;
             }
         }
     }
-    if !changed {
-        return false;
-    }
-    let layout = f.layout.clone();
-    for b in layout {
-        for k in 0..f.blocks[b.index()].insts.len() {
-            let i = f.blocks[b.index()].insts[k];
-            let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { continue };
-            if flags.contains(MemFlags::VOLATILE) {
-                continue;
-            }
-            let (base, off) = crate::alias::decompose(f, addr, offset as i64);
-            let crate::alias::Base::Val(v) = base else { continue };
-            if let Some(&(_, n)) = ro.iter().find(|(p, _)| *p == v)
-                && off >= 0
-                && off + ty.bytes() as i64 <= n
-            {
-                let fl = flags.with(MemFlags::READONLY).with(MemFlags::NOTRAP).with(MemFlags::SCOPED);
-                *f.inst_mut(i) = InstData::Load { ty, flags: fl, addr, offset };
-            }
-        }
-    }
-    true
+    changed
 }
 
 /// Loads that now run on paths where they did not (hoisted out of a branch
@@ -682,5 +681,207 @@ pub(crate) fn drop_speculation_unsafe_flags(f: &mut Function, insts: &[Inst]) {
         if let InstData::Load { flags, .. } = &mut f.insts[i.index()] {
             *flags = flags.without(MemFlags::BOOL);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{OptLevel, PassCtx, Requirement};
+    use forge_ir::parse::parse_module;
+    use forge_ir::verify::{verify_function, verify_module};
+
+    const SHAPES: &str = r#"
+func @single(i8, i64, i64) -> i64 export {
+block0(v0: i8, v1: i64, v2: i64):
+  v3 = select v0, v1, v2
+  v4 = select v0, v2, v1
+  v5 = load.i64 notrap v3
+  v6 = load.i64 notrap v4
+  v7 = isub v5, v6
+  return v7
+}
+func @slot(i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store notrap stack v0, v1
+  v2 = load.i64 notrap stack v1
+  return v2
+}
+func @acyclic(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 8
+  v2 = iadd v0, v1
+  jump block1(v0, v2)
+block1(v3: i64, v4: i64):
+  v5 = iadd v3, v4
+  jump block2(v5)
+block2(v6: i64):
+  return v6
+}
+func @loopy(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  jump block1(v1)
+block1(v3: i64):
+  v4 = icmp ult v3, v0
+  brif v4, block2, block3
+block2:
+  v5 = iadd v3, v2
+  jump block1(v5)
+block3:
+  return v3
+}
+"#;
+
+    fn function<'a>(m: &'a Module, name: &str) -> &'a Function {
+        m.body(m.decls.func_by_name(name).unwrap()).unwrap()
+    }
+
+    fn compare_pipelines(f: &Function, decls: &ModuleDecls) {
+        let opts = crate::options();
+        let unguarded = opts.steps.map(|mut step| {
+            step.requirement = Requirement::None;
+            step
+        });
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let cx = PassCtx { decls, level, attrs: None };
+            let (early, late) = crate::pipeline_indices(level);
+            let mut actual = f.clone();
+            let mut expected = f.clone();
+            crate::optimize_function(&mut actual, decls, level);
+            crate::run_pipeline(early.iter().chain(late).copied(), &mut expected, &cx, opts, &unguarded);
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{} at {level:?}", f.name);
+        }
+    }
+
+    #[test]
+    fn pipeline_guards_preserve_function_tables() {
+        let m = parse_module(SHAPES).unwrap();
+        verify_module(&m).unwrap();
+        for (_, f) in m.defined_funcs() {
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+            for pass in crate::PASSES.iter().filter(|p| !Requirement::for_pass(p.name).met(f)) {
+                let mut reference = f.clone();
+                assert!(!(pass.run)(&mut reference, &cx), "{} on {}", pass.name, f.name);
+                assert_eq!(format!("{reference:?}"), format!("{f:?}"), "{} on {}", pass.name, f.name);
+            }
+            compare_pipelines(f, &m.decls);
+        }
+
+        let mut single = function(&m, "single").clone();
+        single.emit_order.clone_from(&single.layout);
+        assert!(Requirement::for_pass("layout").met(&single));
+        compare_pipelines(&single, &m.decls);
+
+        let mut acyclic = function(&m, "acyclic").clone();
+        assert!(!may_have_loops(&acyclic));
+        assert!(Requirement::for_pass("coiv").met(&acyclic));
+        acyclic.layout.swap(1, 2);
+        assert!(may_have_loops(&acyclic));
+        assert!(analyses_loops(&acyclic).li().loops.is_empty());
+        compare_pipelines(&acyclic, &m.decls);
+        assert!(may_have_loops(function(&m, "loopy")));
+    }
+
+    #[test]
+    fn pipeline_guards_preserve_generated_ir() {
+        use forge_interp::progen::{GenConfig, generate};
+
+        for seed in 0..32 {
+            let cfg = GenConfig { loops: seed % 2 == 0, memory: seed % 3 != 0, ..GenConfig::default() };
+            let m = generate(seed, &cfg).module;
+            for (_, f) in m.defined_funcs() {
+                compare_pipelines(f, &m.decls);
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_body_still_normalizes_invoke_tails() {
+        let m = parse_module(r#"
+unwind
+decl @may_throw() import
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  call @may_throw()
+  invoke block1, unwind block2
+block1:
+  return v0
+block2: cold
+  v1 = landingpad
+  trap 1
+}
+"#).unwrap();
+        let mut f = function(&m, "f").clone();
+        let entry = f.layout[0];
+        let (i, _) = make_const(&mut f, Type::I64, 1).unwrap();
+        f.blocks[entry.index()].insts.insert(1, i);
+        assert!(forge_ir::unwind::has_invoke_tail(&f));
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+        let idx = crate::pass_index("sroa");
+        let opts = crate::options();
+        let requirement = opts.steps[idx].requirement;
+        assert!(!requirement.met(&f));
+        let mut unguarded = f.clone();
+        assert!(crate::run_pass_at(idx, &mut unguarded, &cx, opts, Requirement::None));
+        assert!(crate::run_pass_at(idx, &mut f, &cx, opts, requirement));
+        assert!(!forge_ir::unwind::has_invoke_tail(&f));
+        assert_eq!(format!("{f:?}"), format!("{unguarded:?}"));
+    }
+
+    #[test]
+    fn analyses_reuse_graph_after_operand_change_and_refresh_after_edge_change() {
+        let m = parse_module(SHAPES).unwrap();
+        let mut f = function(&m, "acyclic").clone();
+        let [entry, middle, end] = *f.layout else { unreachable!() };
+        let cached = analyses_loops(&f);
+        let args = edge(&f, f.terminator(entry).unwrap(), 0).args;
+        f.list_mut(args)[1] = f.block_params(entry)[0];
+        assert!(Rc::ptr_eq(&cached, &analyses_loops(&f)));
+
+        let param = f.block_params(end)[0];
+        let dest = f.block_call(middle, &[param, param]);
+        let term = f.terminator(end).unwrap();
+        *f.inst_mut(term) = InstData::Jump { dest };
+        verify_function(&f, Some(&m.decls)).unwrap();
+        let updated = analyses_loops(&f);
+        assert!(!Rc::ptr_eq(&cached, &updated));
+        assert_eq!(updated.cfg.succs(end), [middle]);
+        assert_eq!(updated.li().loops[0].header, middle);
+    }
+
+    #[test]
+    fn reachability_preserves_order_with_detached_and_unreachable_blocks() {
+        let m = parse_module(SHAPES).unwrap();
+        let mut f = function(&m, "acyclic").clone();
+        let order = f.layout.clone();
+        assert!(!remove_unreachable_blocks(&mut f));
+        f.create_block();
+        let dead = f.append_block();
+        let trap = f.make_inst(InstData::Trap { code: TrapCode(1) }, &[]);
+        f.append_inst(dead, trap);
+        assert!(remove_unreachable_blocks(&mut f));
+        assert_eq!(f.layout, order);
+        assert!(!remove_unreachable_blocks(&mut f));
+    }
+
+    #[test]
+    fn counts_and_resolves_pooled_alias_chains() {
+        let mut f = Function::new("aliases", Signature::new(&[Type::I64], &[Type::I64]));
+        let b = f.append_block();
+        let p = f.append_block_param(b, Type::I64);
+        let a = f.make_value(Type::I64, ValueDef::Alias(p));
+        let c = f.make_value(Type::I64, ValueDef::Alias(a));
+        let args = f.make_list(&[c]);
+        let ret = f.make_inst(InstData::Return { args }, &[]);
+        f.append_inst(b, ret);
+        assert_eq!(use_counts(&f), [1, 0, 0]);
+        resolve_aliases(&mut f);
+        assert_eq!(f.list(args), [p]);
+        assert_eq!(f.values[c.index()].def, ValueDef::Alias(a));
+        assert!(find_aliased_operand(&f).is_none());
     }
 }
