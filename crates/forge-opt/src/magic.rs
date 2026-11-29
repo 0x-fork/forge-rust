@@ -18,29 +18,35 @@ fn ceil_log2(d: u128) -> u32 {
 /// Finds `(m, s)` with `m < 2^n` such that `floor(x * m / 2^(n+s)) == x / d`
 /// for all `x < 2^input_bits`.
 fn find_simple(d: u128, n: u32, input_bits: u32) -> Option<(u128, u32)> {
-    for s in 0..=n {
-        let e_shift = n + s;
-        if e_shift >= 127 {
-            return None;
-        }
-        let p = 1u128 << e_shift;
+    // For 2^s >= d the multiplier no longer fits n bits. This also keeps
+    // n+s <= 127, including divisors in the top half of the u64 range.
+    for s in 0..ceil_log2(d) {
+        let p = 1u128 << (n + s);
         let m = p.div_ceil(d);
-        if m >> n != 0 {
+        let e = m * d - p;
+        // x*e < p keeps the quotient exact even when x % d == d-1.
+        let bound = 1u128 << (n + s - input_bits);
+        if e > bound {
             continue;
         }
-        let e = m * d - p;
-        // Error bound: e * x < 2^(n+s) / d * ... => e <= 2^(n+s-input_bits)
-        let bound_shift = (n + s).saturating_sub(input_bits);
-        if e <= (1u128 << bound_shift) {
-            return Some((m, s));
+        // A bounded dividend can leave precision to spare. Round up to a
+        // single nonzero halfword when the same error proof still holds.
+        // AArch64 then materializes the reciprocal with one MOVZ.
+        if input_bits < n && m > u16::MAX as u128 {
+            let unit = 1u128 << (m.ilog2() / 16 * 16);
+            let short = (m + unit - 1) & !(unit - 1);
+            if short < (1u128 << n) && short * d - p <= bound {
+                return Some((short, s));
+            }
         }
+        return Some((m, s));
     }
     None
 }
 
 pub fn unsigned(d: u64, n: u32, input_bits: u32) -> UMagic {
     let d = d as u128;
-    debug_assert!(d > 1 && !d.is_power_of_two() && n <= 64);
+    debug_assert!(d > 1 && !d.is_power_of_two() && n <= 64 && d < (1u128 << n) && input_bits <= n);
     if let Some((m, s)) = find_simple(d, n, input_bits) {
         return UMagic::Simple { pre: 0, m, post: s };
     }
@@ -51,7 +57,8 @@ pub fn unsigned(d: u64, n: u32, input_bits: u32) -> UMagic {
         return UMagic::Simple { pre: tz, m, post: s };
     }
     let l = ceil_log2(d);
-    let m = (1u128 << (n + l)).div_ceil(d) - (1u128 << n);
+    // ceil(2^(n+l)/d) - 2^n, without forming 2^128 for a large u64 d.
+    let m = (((1u128 << l) - d) << n).div_ceil(d);
     UMagic::Add { m, post: l - 1 }
 }
 
@@ -102,7 +109,7 @@ mod tests {
 
     fn eval_u(mg: UMagic, x: u128, n: u32) -> u128 {
         let mask = (1u128 << n) - 1;
-        let mulhi = |a: u128, b: u128| (a * b) >> n; // n <= 32 in tests
+        let mulhi = |a: u128, b: u128| (a * b) >> n;
         match mg {
             UMagic::Simple { pre, m, post } => mulhi(x >> pre, m) >> post,
             UMagic::Add { m, post } => {
@@ -162,6 +169,66 @@ mod tests {
         // 7 needs the add form for full 32-bit inputs, but not for 8-bit inputs.
         assert!(matches!(unsigned(7, 32, 32), UMagic::Add { .. }));
         assert!(matches!(unsigned(7, 32, 8), UMagic::Simple { .. }));
+    }
+
+    #[test]
+    fn byte_quotient_and_remainder_share_a_single_halfword_reciprocal() {
+        use forge_interp::{Interpreter, Trap, Val};
+        use forge_ir::{BinaryOp, InstData};
+        for ty in [forge_ir::Type::I32, forge_ir::Type::I64] {
+            for d in [0, 7, 10, 100] {
+                let src = format!(r#"
+func @digits(i8) -> {ty}, {ty} export {{
+block0(byte: i8):
+  x = uext.{ty} byte
+  d = iconst.{ty} {d}
+  q = udiv x, d
+  r = urem x, d
+  return q, r
+}}"#);
+                let mut m = forge_ir::parse::parse_module(&src).unwrap();
+                let id = m.decls.func_by_name("digits").unwrap();
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+                crate::run_passes(&["instcombine", "cse", "dce"], f, &cx);
+                forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+                if d == 0 {
+                    assert_eq!(Interpreter::new(&m).call("digits", &[Val::i8(1)]), Err(Trap::DivByZero));
+                    continue;
+                }
+                let muls: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Binary { op: BinaryOp::Umulhi, args: [_, k] } => f.iconst_value(k),
+                    _ => None,
+                }).collect();
+                assert_eq!(muls.len(), 1);
+                let k = muls[0] as u64;
+                assert_eq!((0..4).filter(|i| (k >> (16 * i)) & 0xffff != 0).count(), 1);
+                for x in 0..=255 {
+                    let qr = Interpreter::new(&m).call("digits", &[Val::i8(x as i8)]).unwrap();
+                    assert_eq!(qr, [Val::new(ty, x / d), Val::new(ty, x % d)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsigned_64_quotient_boundaries() {
+        // Both the simple multiplier at shift 63 and the add form at
+        // ceil(log2(d)) == 64 are needed for full-width divisors.
+        let add = 0xc000_0000_0000_0003;
+        assert!(matches!(unsigned(add, 64, 64), UMagic::Add { .. }));
+        for d in [3, 7, 10, 25, 100, 1000, i64::MAX as u64, (1 << 63) + 1, add, u64::MAX - 1, u64::MAX] {
+            for bits in [1, 8, 16, 32, 48, 63, 64] {
+                let magic = unsigned(d, 64, bits);
+                let max = (1u128 << bits) - 1;
+                let d = u128::from(d);
+                for x in [0, d, (max / 2 / d) * d, (max / d) * d, max] {
+                    for x in [x.saturating_sub(1), x, x + 1].into_iter().filter(|&x| x <= max) {
+                        assert_eq!(eval_u(magic, x, 64), x / d, "bits={bits} x={x} d={d} {magic:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
