@@ -90,6 +90,44 @@ fn collect_region(f: &Function, dt: &DomTree, root: Block, cleanup: &[bool], blo
     true
 }
 
+/// A cold terminal block can serve all copies when its only inputs from a
+/// copy arrive as block arguments. In dominator-tree order any other such
+/// input must have been defined in an earlier block of the region. The
+/// exit's own definitions, including a landing pad, stay with the exit.
+fn share_cold_exits(f: &Function, region: &mut Vec<Block>, cleanup: &[bool]) {
+    let cold_exit = |b: Block| match f.terminator(b).map(|t| f.inst(t)) {
+        Some(InstData::Trap { .. }) => true,
+        Some(InstData::Return { .. }) => f.blocks[b.index()].cold || cleanup.get(b.index()) == Some(&true),
+        _ => false,
+    };
+    if !region[1..].iter().copied().any(cold_exit) {
+        return;
+    }
+    let root = region[0];
+    let mut copied = BitSet::new(f.values.len());
+    region.retain(|&b| {
+        if b != root && cold_exit(b) {
+            let needs_copy = f.block_insts(b).iter().any(|&i| {
+                let mut uses_copy = false;
+                f.for_each_arg(i, |v| uses_copy |= copied.contains(f.resolve(v).index()));
+                uses_copy
+            });
+            if !needs_copy {
+                return false;
+            }
+        }
+        for &v in f.block_params(b) {
+            copied.insert(v.index());
+        }
+        for &i in f.block_insts(b) {
+            for v in f.inst_results(i) {
+                copied.insert(v.index());
+            }
+        }
+        true
+    });
+}
+
 /// Test operands and cast edges, in the same block/instruction order as the
 /// hot region. Reuse them when several parameters have constant inputs.
 #[derive(Default)]
@@ -222,6 +260,7 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
                 continue;
             }
 
+            share_cold_exits(f, &mut region, cleanup.as_deref().unwrap_or_default());
             for c in groups {
                 let nb = clone_region(f, &region);
                 for &(term, e, args) in &incoming {
@@ -236,8 +275,8 @@ fn split_one(f: &mut Function, decls: &ModuleDecls) -> bool {
     false
 }
 
-/// Clones the blocks of a dominator subtree (first = its root); returns the
-/// copy of the root. Edges leaving the region keep their targets.
+/// Clones the selected region and returns the copy of its root. Edges
+/// leaving the region (including those to shared exits) keep their targets.
 fn clone_region(f: &mut Function, r: &[Block]) -> Block {
     clone_blocks(f, r)[&r[0]]
 }
@@ -302,6 +341,67 @@ pub(crate) fn clone_blocks(f: &mut Function, r: &[Block]) -> FxHashMap<Block, Bl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_shares_traps_and_only_cleanup_with_available_operands() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        let src = r#"
+unwind
+decl @__forge_test_throw(i64) import
+func @dispatch(i8, i64, i64) -> i64 export {
+block0(which: i8, dynamic: i64, payload: i64):
+  zero = iconst.i64 0
+  brif which, block1, block2(zero)
+block1:
+  jump block2(dynamic)
+block2(tag: i64):
+  first = icmp eq tag, zero
+  brif first, block3, block4
+block3:
+  jump block5
+block4:
+  jump block5
+block5:
+  switch tag, block6 [7: block7, 8: block8]
+block6:
+  call @__forge_test_throw(payload)
+  invoke block7, unwind block9(tag)
+block7:
+  trap 41
+block8:
+  return tag
+block9(passed: i64): cold
+  exc = landingpad
+  observed = iadd exc, passed
+  result = iadd observed, dynamic
+  return result
+}"#;
+        for captured in [false, true] {
+            let source = if captured { src.replace("iadd exc, passed", "iadd exc, tag") } else { src.to_owned() };
+            let original = forge_ir::parse::parse_module(&source).unwrap();
+            forge_ir::verify::verify_module(&original).unwrap();
+            let mut m = original.clone();
+            let id = m.decls.func_by_name("dispatch").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert!(split_one(f, &m.decls));
+            let count = |test: fn(&InstData) -> bool| f.layout_insts().filter(|&(_, i)| test(f.inst(i))).count();
+            assert_eq!(count(|d| matches!(d, InstData::Trap { .. })), 1);
+            assert_eq!(count(|d| matches!(d, InstData::LandingPad)), if captured { 2 } else { 1 });
+            assert_eq!(count(|d| matches!(d, InstData::Switch { .. })), 2);
+            forge_ir::verify::verify_module(&m).unwrap();
+            // Exercise the backend's preparation of a shared unwind target too.
+            forge_ir::unwind::split_unwind_edges(m.bodies[id.index()].as_mut().unwrap());
+            forge_ir::verify::verify_module(&m).unwrap();
+            for which in [0, 1] {
+                for tag in [0, 1, 7, 8, i64::MIN, -1] {
+                    let args = [Val::i8(which), Val::i64(tag), Val::i64(19)];
+                    let a = run_outcome(&original, id, &args, 500);
+                    let b = run_outcome(&m, id, &args, 500);
+                    check_refines(&a, &b).unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn switch_edges_keep_their_arguments_and_constant_group_order() {
