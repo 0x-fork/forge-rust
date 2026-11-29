@@ -834,6 +834,12 @@ struct Range {
     to: u32,
 }
 
+#[derive(Copy, Clone)]
+struct FixedCopy {
+    reg: PReg,
+    range: Range,
+}
+
 /// A use position: `pos << 1 | needs_reg`.
 type UsePos = u32;
 
@@ -972,15 +978,12 @@ type CopyScores = SmallVec<[(u8, CopyScore); 8]>;
 type RawEdit = (u32, u8, Loc, Loc, RegClass);
 
 /// The only other piece that holds this register across any of `ranges`,
-/// an empty register, or `Err` for fixed ranges or multiple holders.
+/// an empty register, or `Err` for multiple holders.
 fn copy_holder(occ: &[(Range, u32)], ranges: &[Range], skip: u32) -> Result<Option<u32>, ()> {
     let mut holder = None;
     for rg in ranges {
         let k = occ.partition_point(|x| x.0.to <= rg.from);
         for &(_, id) in occ[k..].iter().take_while(|x| x.0.from < rg.to) {
-            if id == NONE {
-                return Err(());
-            }
             if id == skip {
                 continue;
             }
@@ -1066,6 +1069,10 @@ pub struct RegAllocator {
 
     intervals: Vec<Interval>,
     fixed: Vec<Vec<Range>>,
+    /// The fixed register can overlap its source's interval after an
+    /// outgoing copy: both names refer to the same value until it is
+    /// overwritten. One such range per vreg is enough for the common case.
+    fixed_copy: Vec<Option<FixedCopy>>,
     /// Extra fixed ranges of the partially saved registers (calls), which
     /// only `Vector` intervals must respect.
     fixed_vec: Vec<Vec<Range>>,
@@ -1599,14 +1606,18 @@ impl RegAllocator {
         for v in &mut self.fixed_vec {
             v.clear();
         }
+        self.fixed_copy.clear();
+        self.fixed_copy.resize(nv, None);
         let has_vectors = f.vreg_class.contains(&RegClass::Vector);
         let mut pending: [u32; PREG_LIMIT as usize] = [NONE; PREG_LIMIT as usize];
         let mut touched: SmallVec<[u8; 16]> = SmallVec::new();
         for bl in f.blocks.iter() {
+            let mut next_clobber = 2 * bl.inst_end;
             for i in (bl.inst_start..bl.inst_end).rev() {
                 let ops = f.inst_operands(i as usize);
                 let ri = &f.insts[i as usize];
                 if ri.clobber != NO_CLOBBER {
+                    next_clobber = 2 * i + 1;
                     let cl = f.clobbers[ri.clobber as usize];
                     for p in cl.iter() {
                         if self.allocatable.contains(p) {
@@ -1634,6 +1645,21 @@ impl RegAllocator {
                     let pe = std::mem::replace(&mut pending[p.index()], NONE);
                     let to = if pe == NONE { from + 1 } else { pe };
                     self.fixed[p.index()].push(Range { from, to });
+                    if ri.flags & INST_IS_MOVE != 0
+                        && let [dst, src] = ops
+                        && dst.kind == OperandKind::Def
+                        && src.kind == OperandKind::Use
+                        && let Some(v) = src.reg.as_vreg()
+                        && f.vreg_class[v.index()] != RegClass::Vector
+                        && self.uses[self.use_start[v.index() + 1] as usize - 1] >> 1 >= from
+                    {
+                        // The last fixed read and the next call each bound
+                        // the range in which the names hold the same value.
+                        let to = to.min(next_clobber);
+                        if from < to {
+                            self.fixed_copy[v.index()].get_or_insert(FixedCopy { reg: p, range: Range { from, to } });
+                        }
+                    }
                 }
                 for op in ops {
                     let Some(p) = op.reg.as_preg() else { continue };
@@ -1878,6 +1904,19 @@ impl RegAllocator {
         }
     }
 
+    /// A whole-piece assignment can share the fixed range created by its
+    /// outgoing copy. Prefix allocation still respects the original fixed
+    /// range, so the hint cannot introduce an extra split at a clobber.
+    #[inline]
+    fn conflicts_with_fixed(&self, r: PReg, it: &Interval) -> bool {
+        let Some(pos) = self.next_fixed(r, it, it.start()) else { return false };
+        let Some(copy) = self.fixed_copy[it.vreg as usize] else { return true };
+        copy.reg != r
+            || pos < copy.range.from
+            || pos >= copy.range.to
+            || next_intersection(&self.fixed[r.index()], &it.ranges, copy.range.to).is_some()
+    }
+
     fn try_alloc_free(&mut self, id: u32, regs: &[PReg], env: &RegEnv) -> bool {
         let mut free_until = [u32::MAX; PREG_LIMIT as usize];
         let lazy = std::mem::take(&mut self.intervals[id as usize].lazy_until);
@@ -1893,7 +1932,7 @@ impl RegAllocator {
         }
         // Check fixed ranges on demand: a whole-interval candidate needs
         // only its own register to be free. Most intervals find one.
-        let whole = |r: PReg| free_until[r.index()] >= end && self.next_fixed(r, cur, start).is_none();
+        let whole = |r: PReg| free_until[r.index()] >= end && !self.conflicts_with_fixed(r, cur);
         if let Some(h) = self.hint_for(cur.vreg)
             && regs.contains(&h)
             && whole(h)
@@ -2414,7 +2453,7 @@ impl RegAllocator {
 
     fn copy_blocker(&self, occ: &[Vec<(Range, u32)>], id: u32, to: u8, skip: u32) -> Result<Option<u32>, ()> {
         let it = &self.intervals[id as usize];
-        if it.class == RegClass::Vector && next_intersection(&self.fixed_vec[to as usize], &it.ranges, it.start()).is_some() {
+        if self.conflicts_with_fixed(PReg(to), it) {
             return Err(());
         }
         copy_holder(&occ[to as usize], &it.ranges, skip)
@@ -2616,15 +2655,15 @@ impl RegAllocator {
         self.occ = occ;
     }
 
-    /// Per register, the ranges where it is taken, by which piece (NONE: a
-    /// fixed range), sorted by start.
+    /// The allocated virtual ranges of each register, sorted by start.
+    /// Fixed ranges are checked separately because a fixed and a virtual
+    /// name may overlap when both refer to the value of an outgoing copy.
     fn build_occ(&self, occ: &mut Vec<Vec<(Range, u32)>>) {
         if occ.len() < PREG_LIMIT as usize {
             occ.resize_with(PREG_LIMIT as usize, Vec::new);
         }
-        for (r, o) in occ.iter_mut().enumerate() {
+        for o in occ.iter_mut() {
             o.clear();
-            o.extend(self.fixed[r].iter().map(|&rg| (rg, NONE)));
         }
         for (i, it) in self.intervals.iter().enumerate() {
             if it.reg != NO_REG {
@@ -3461,6 +3500,77 @@ impl RegAllocator {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod copy_optimization_tests {
+    use super::*;
+    use OperandKind::{Def, EarlyDef, Use};
+
+    fn inst(f: &mut RaFunc, ops: &[(Reg, OperandKind)], flags: u8, clobber: u16) {
+        let start = f.operands.len() as u32;
+        f.operands.extend(ops.iter().map(|&(reg, kind)| Operand::new(reg, kind)));
+        f.add_inst(start, flags, clobber);
+    }
+
+    #[test]
+    fn argument_register_can_hold_a_value_still_used_at_the_call() {
+        let mut f = RaFunc::default();
+        let value = f.new_vreg(RegClass::Int).into();
+        let arg = PReg(0).into();
+        let clobbers = f.add_clobber_set(PRegSet::EMPTY.with(PReg(0)));
+        let env = RegEnv {
+            allocatable: [vec![PReg(1), PReg(0)], vec![]],
+            callee_saved: PRegSet::EMPTY.with(PReg(1)),
+            partially_saved: PRegSet::EMPTY,
+        };
+        f.begin_block();
+        inst(&mut f, &[(value, Def)], 0, NO_CLOBBER);
+        inst(&mut f, &[(arg, Def), (value, Use)], INST_IS_MOVE, NO_CLOBBER);
+        inst(&mut f, &[(value, Use), (arg, Use)], 0, clobbers);
+
+        let mut allocator = RegAllocator::new();
+        let mut out = RaOutput::default();
+        allocator.run(&f, &env, &mut out).unwrap();
+        assert_eq!(out.allocs, [PReg(0); 5]);
+        assert!(out.edits.is_empty());
+        assert!(!out.used.contains(PReg(1)));
+
+        // A use after the call needs the callee-saved register for the whole interval.
+        inst(&mut f, &[(value, Use)], 0, NO_CLOBBER);
+        allocator.run(&f, &env, &mut out).unwrap();
+        assert_eq!(out.allocs, [PReg(1), PReg(0), PReg(1), PReg(1), PReg(0), PReg(1)]);
+        assert!(out.edits.is_empty());
+    }
+
+    #[test]
+    fn argument_copy_preserves_other_fixed_values_before_and_after_it() {
+        let env = RegEnv {
+            allocatable: [vec![PReg(0), PReg(1)], vec![]],
+            callee_saved: PRegSet::EMPTY,
+            partially_saved: PRegSet::EMPTY,
+        };
+        for prior_use in [false, true] {
+            let mut f = RaFunc::default();
+            let value = f.new_vreg(RegClass::Int).into();
+            let arg = PReg(0).into();
+            f.begin_block();
+            inst(&mut f, &[(value, Def)], 0, NO_CLOBBER);
+            if prior_use {
+                inst(&mut f, &[(arg, Use)], 0, NO_CLOBBER);
+            }
+            inst(&mut f, &[(arg, Def), (value, Use)], INST_IS_MOVE, NO_CLOBBER);
+            inst(&mut f, &[(arg, Use), (value, Use)], 0, NO_CLOBBER);
+            if !prior_use {
+                inst(&mut f, &[(arg, EarlyDef), (value, Use)], 0, NO_CLOBBER);
+            }
+            let mut out = RaOutput::default();
+            RegAllocator::new().run(&f, &env, &mut out).unwrap();
+            assert_eq!(out.allocs[0], PReg(1));
+            assert_eq!(out.allocs.last(), Some(&PReg(1)));
+            assert!(out.edits.is_empty());
+        }
+    }
+}
 
 #[cfg(test)]
 impl RegAllocator {
