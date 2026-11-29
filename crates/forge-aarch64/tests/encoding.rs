@@ -1494,6 +1494,68 @@ block0(a: i64, n: i64, p: i64):
 }
 
 #[test]
+fn negated_bit_positions_use_a_single_right_rotate() {
+    for triple in AARCH64_TARGETS {
+        let src = "func @f(i64) -> i64 export {
+block0(x: i64):
+  bits = clz.i64 x
+  n = trunc.i32 bits
+  width = iconst.i32 64
+  left = isub width, n
+  count = uext.i64 left
+  one = iconst.i64 1
+  r = ishl one, count
+  return r
+}";
+        let w = code_words(&compile_one(triple, src, "f").code);
+        assert_eq!(w.len(), 4, "{triple} {w:08x?}");
+        let rotate = w[2];
+        let (bit, count) = ((rotate >> 5) & 31, (rotate >> 16) & 31);
+        let init = format!("mov x{bit}, #1");
+        let count_def = format!("clz x{count}, x0");
+        let (first, second) = if w[0] & 0xffff_fc00 == 0xdac0_1000 {
+            (&count_def, &init)
+        } else { (&init, &count_def) };
+        let asm = format!("{first}\n{second}\nror x0, x{bit}, x{count}\nret");
+        if let Some(reference) = assemble_for(triple, &asm) { assert_eq!(w, reference, "{triple}"); }
+
+        let src = "func @f(i32, i32) -> i32 export {
+block0(x: i32, n: i32):
+  neg = ineg.i32 n
+  r = rotl x, neg
+  return r
+}";
+        let w = code_words(&compile_one(triple, src, "f").code);
+        if let Some(reference) = assemble_for(triple, "ror w0, w0, w1\nret") { assert_eq!(w, reference, "{triple}"); }
+    }
+}
+
+#[test]
+fn shifts_rotate_only_a_single_low_bit_and_preserve_shared_counts() {
+    for (bit, k, keep, rotates) in [(2, 32, false, false), (1, 31, false, true), (1, 31, true, false), (1, 32, true, true)] {
+        let use_count = if keep { "store count, p" } else { "" };
+        let src = format!("func @f(i32, i64) -> i32 export {{
+block0(n: i32, p: i64):
+  k = iconst.i32 {k}
+  count = isub k, n
+  {use_count}
+  bit = iconst.i32 {bit}
+  r = ishl bit, count
+  return r
+}}");
+        let w = code_words(&compile_one(AARCH64_TARGETS[0], &src, "f").code);
+        assert_eq!(w.iter().any(|w| w & 0x7fe0_fc00 == 0x4b00_0000), keep || !rotates, "{w:08x?}");
+        if rotates && k == 31 {
+            let ror = w.iter().find(|w| *w & 0xffe0_fc00 == enc_alu_rrr(AluOp::Rorv, Size::W, 0, 0, 0)).unwrap();
+            let rd = (ror >> 5) & 31;
+            assert!(w.contains(&enc_movwide(2, Size::W, rd, 0x8000, 1)), "{w:08x?}");
+        }
+        let op = if rotates { AluOp::Rorv } else { AluOp::Lslv };
+        assert!(w.iter().any(|w| w & 0xffe0_fc00 == enc_alu_rrr(op, Size::W, 0, 0, 0)), "{w:08x?}");
+    }
+}
+
+#[test]
 fn legalized_wide_shift_tests_bit_six_in_place() {
     let src = "func @f(i128) -> i128 export {
 block0(n: i128):

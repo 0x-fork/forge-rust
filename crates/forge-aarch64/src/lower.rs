@@ -850,7 +850,7 @@ impl<'a> Lower<'a> {
     /// of this use can stay at its definition for any full-width readers.
     /// AArch64 variable shifts, for example, read only five or six bits of
     /// the count, even for the halves of a legalized 128-bit shift.
-    fn reg_for_bits(&mut self, mut v: Value, needed: u64) -> Reg {
+    fn value_for_bits(&mut self, mut v: Value, needed: u64) -> Value {
         // Keep repeated queries on a long chain of shared masks bounded.
         for _ in 0..8 {
             v = self.f.resolve(v);
@@ -876,6 +876,11 @@ impl<'a> Lower<'a> {
             v = self.f.resolve(src);
             self.c.uses[v.index()] += 1;
         }
+        v
+    }
+
+    fn reg_for_bits(&mut self, v: Value, needed: u64) -> Reg {
+        let v = self.value_for_bits(v, needed);
         self.reg(v)
     }
 
