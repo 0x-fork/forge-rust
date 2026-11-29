@@ -482,6 +482,15 @@ fn thread_and_merge(f: &mut Function, replaced: &mut bool) -> bool {
                 let di = f.block_insts(d)[0];
                 match f.insts[di.index()] {
                     InstData::Return { args } => {
+                        // With stack slots a return can expand to several frame
+                        // restores. Keep a shared epilogue for multiway exits,
+                        // but expose call + return so tail calls still lower.
+                        if !f.slots.is_empty() && npreds[d.index()] >= 3 {
+                            let ins = f.block_insts(p);
+                            if ins.len() < 2 || !f.inst(ins[ins.len() - 2]).is_call() {
+                                continue;
+                            }
+                        }
                         args_buf.clear();
                         args_buf.extend(f.list(dest.args).iter().copied());
                         subst_params(f, d, &args_buf, f.list(args), &mut buf);
@@ -857,6 +866,71 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn shared_return_keeps_frame_teardown_and_exposes_a_tail_call() {
+        let make_module = |frame, cases| {
+            let (slot, setup, value) = if frame {
+                ("ss0 = slot 8 align 8", "slot = stack_addr ss0\n  store x, slot", "load.i64 slot")
+            } else {
+                ("", "", "imul x, tag")
+            };
+            parse_module(&format!(r#"
+func @callee(i64) -> i64 local {{
+block0(x: i64):
+  return x
+}}
+func @f(i64, i64) -> i64 export {{
+  {slot}
+block0(tag: i64, x: i64):
+  {setup}
+  switch tag, block1 [{cases}]
+block1:
+  a = {value}
+  jump block5(a)
+block2:
+  b = iadd x, tag
+  jump block5(b)
+block3:
+  c = isub x, tag
+  jump block5(c)
+block4:
+  d = call @callee(x)
+  jump block5(d)
+block5(v: i64):
+  return v
+}}
+"#)).unwrap()
+        };
+        let cases = "1: block2, 2: block3, 3: block4";
+        let orig = make_module(true, cases);
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let blocks = f.layout.clone();
+        assert!(simplify(f));
+        for &b in &blocks[1..4] {
+            assert!(matches!(*f.inst(f.terminator(b).unwrap()), InstData::Jump { dest } if dest.block == blocks[5]));
+        }
+        let &[call, ret] = f.block_insts(blocks[4]) else { panic!("the call should return directly") };
+        assert!(f.inst(call).is_call());
+        assert!(matches!(f.inst(ret), InstData::Return { args } if f.list(*args) == [f.first_result(call)]));
+        verify_module(&m).unwrap();
+        for tag in 0..=4 {
+            let args = [Val::i64(tag), Val::i64(9)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+
+        // A function without stack slots or a two-way exit still gets local returns.
+        for (frame, cases) in [(false, cases), (true, "1: block2")] {
+            let mut m = make_module(frame, cases);
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let arm = f.layout[2];
+            simplify(f);
+            assert!(matches!(f.inst(f.terminator(arm).unwrap()), InstData::Return { .. }));
+            verify_module(&m).unwrap();
+        }
+    }
 
     fn check_switch(ty: Type, cases: &str, expected: &str, inputs: impl IntoIterator<Item = u64>) {
         let src = format!(r#"
