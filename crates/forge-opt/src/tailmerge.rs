@@ -1,6 +1,6 @@
 //! Tail merging: blocks that end with the same instructions and the same
-//! terminator (a jump or a branch to the same blocks, a return, a trap, an
-//! `invoke` with the same normal and unwind destinations) share one copy
+//! terminator (a jump, branch, or switch to the same blocks, a return, a
+//! trap, or an `invoke` with equivalent destinations) share one copy
 //! of those instructions.
 //!
 //! ```text
@@ -125,8 +125,19 @@ enum End {
     Jump(Block),
     Return,
     Brif(Block, Block),
-    Trap,
+    Switch { default: Block, cases: usize },
+    Trap(TrapCode),
     Invoke(InvokeEnd),
+}
+
+/// Match labels and destinations in operand order. The selector and the
+/// values passed by each edge are compared as operands of the tail.
+fn same_switch(f: &Function, a: SwitchRef, b: SwitchRef) -> bool {
+    let (a, b) = (&f.switches[a.index()], &f.switches[b.index()]);
+    let edge = |(label, bc): &(u64, BlockCall)| (*label, bc.block, bc.args.len);
+    a.default.block == b.default.block
+        && a.default.args.len == b.default.args.len
+        && a.cases.iter().map(edge).eq(b.cases.iter().map(edge))
 }
 
 /// `b` only traps (without parameters): with what code.
@@ -238,13 +249,13 @@ fn walk(f: &Function, a: Block, b: Block, ext: &[bool], out: &mut SmallVec<[(Ins
         }
         let (x, y) = (ia[pa - 1], ib[pb - 1]);
         // Invokes by where their edges lead, and only with pads that can go.
-        let same = match (invoke_end(f, x), invoke_end(f, y)) {
-            (Some(p), Some(q)) => p == q && pad_local(f, x, ext) && pad_local(f, y, ext),
-            (None, None) => {
+        let same = match (*f.inst(x), *f.inst(y)) {
+            (InstData::Invoke { .. }, InstData::Invoke { .. }) => invoke_end(f, x) == invoke_end(f, y) && pad_local(f, x, ext) && pad_local(f, y, ext),
+            (InstData::Switch { table: a, .. }, InstData::Switch { table: b, .. }) => same_switch(f, a, b),
+            _ => {
                 let s = shape(f, x);
                 s.is_some() && s == shape(f, y)
             }
-            _ => false,
         };
         if !same {
             return;
@@ -421,28 +432,36 @@ fn forward(f: &mut Function) -> bool {
 
 /// One round of merges.
 fn round(f: &mut Function) -> bool {
-    // Candidates by terminator: a jump to a block, a return, a branch to
-    // two blocks, a trap (after a call that does not return), an invoke
-    // by where its edges lead.
-    let mut groups: FxHashMap<End, Vec<Block>> = FxHashMap::default();
-    let mut keys: Vec<End> = Vec::new();
+    // A tail includes at least one non-constant instruction before its
+    // terminator. Use both shapes to keep unrelated arms from filling the
+    // comparison window in large groups with the same exit.
+    let mut groups: FxHashMap<(End, InstData), Vec<Block>> = FxHashMap::default();
+    let mut keys = Vec::new();
     for &b in &f.layout {
         let Some(t) = f.terminator(b) else { continue };
-        let key = match *f.inst(t) {
+        let end = match *f.inst(t) {
             InstData::Jump { dest } if dest.block != b => End::Jump(dest.block),
             InstData::Return { .. } => End::Return,
-            InstData::Trap { .. } => End::Trap,
+            InstData::Trap { code } => End::Trap(code),
             InstData::Brif { then_dest, else_dest, .. } if then_dest.block != b && else_dest.block != b => End::Brif(then_dest.block, else_dest.block),
+            InstData::Switch { table, .. } => {
+                let s = &f.switches[table.index()];
+                if s.default.block == b || s.cases.iter().any(|(_, bc)| bc.block == b) {
+                    continue;
+                }
+                End::Switch { default: s.default.block, cases: s.cases.len() }
+            }
             InstData::Invoke { normal, unwind, .. } if normal.block != b && unwind.block != b && call_before_invoke(f, b) => {
                 let Some(e) = invoke_end(f, t) else { continue };
                 End::Invoke(e)
             }
             _ => continue,
         };
-        // A tail needs an instruction before the terminator.
-        if f.block_insts(b).iter().filter(|&&i| !is_konst(f.inst(i))).count() < 2 {
+        let Some(prev) = f.block_insts(b).iter().rev().skip(1).copied().find(|&i| !is_konst(f.inst(i))) else { continue };
+        let Some(prev) = shape(f, prev) else {
             continue;
-        }
+        };
+        let key = (end, prev);
         let g = groups.entry(key).or_default();
         if g.is_empty() {
             keys.push(key);
@@ -478,7 +497,7 @@ fn round(f: &mut Function) -> bool {
     let mut dropped = false;
     let mut pair: SmallVec<[(Inst, Inst); 16]> = SmallVec::new();
     for key in keys {
-        let drops = matches!(key, End::Invoke(e) if matches!(e.normal, Dest::Trap(_)) || matches!(e.unwind, Dest::Pad { .. }));
+        let drops = matches!(key.0, End::Invoke(e) if matches!(e.normal, Dest::Trap(_)) || matches!(e.unwind, Dest::Pad { .. }));
         let mut avail = std::mem::take(groups.get_mut(&key).unwrap());
         while avail.len() >= 2 {
             let leader = avail.remove(0);
@@ -632,6 +651,17 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
                 then_dest.args = f.make_list(&ops[1..1 + nt]);
                 else_dest.args = f.make_list(&ops[1 + nt..]);
             }
+            InstData::Switch { arg, table } => {
+                let mut data = f.switches[table.index()].clone();
+                let mut rest = &ops[1..];
+                for bc in data.cases.iter_mut().map(|(_, bc)| bc).chain(std::iter::once(&mut data.default)) {
+                    let (args, tail) = rest.split_at(bc.args.len());
+                    bc.args = f.make_list(args);
+                    rest = tail;
+                }
+                *arg = ops[0];
+                *table = f.create_switch(data);
+            }
             // (`inst_args` lists the normal edge's arguments first.) With
             // a normal edge that only traps, the leader's trap does for
             // all. A landing pad that only jumps on is each arm's own: the
@@ -706,5 +736,187 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
     f.layout.insert(pos + 1, t);
     if let Some(p) = pad {
         f.layout.insert(pos + 2, p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    use super::*;
+    use crate::OptLevel;
+
+    fn merge(src: &str) -> (Module, Module, FuncId, bool) {
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
+        let changed = crate::run_pass("merge_tails", opt.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt).unwrap();
+        (orig, opt, id, changed)
+    }
+
+    fn check_run(orig: &Module, opt: &Module, id: FuncId, args: &[u64]) {
+        let args: Vec<_> = args.iter().copied().map(Val::u64).collect();
+        let before = run_outcome(orig, id, &args, 10_000);
+        assert!(before.result.is_ok(), "{before:?}");
+        check_refines(&before, &run_outcome(opt, id, &args, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn wide_match_finds_call_tails_past_unrelated_returns() {
+        let mut src = String::from("decl @sink(i64) import nounwind\nfunc @f(i64, i64) -> i64 export {\nblock0(tag: i64, x: i64):\n");
+        let last = MAX_CANDS + 2;
+        let cases = (1..last).map(|i| format!("{}: block{i}", i - 1)).collect::<Vec<_>>().join(", ");
+        writeln!(src, "  switch tag, block{last} [{cases}]").unwrap();
+        for i in 1..=last {
+            writeln!(src, "block{i}:\n  k{i} = iconst.i64 {i}\n  r{i} = iadd x, k{i}").unwrap();
+            if i == 1 || i == last {
+                writeln!(src, "  call @sink(r{i})").unwrap();
+            }
+            writeln!(src, "  return r{i}").unwrap();
+        }
+        src.push_str("}\n");
+
+        let (orig, opt, id, changed) = merge(&src);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        let calls: Vec<_> = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).collect();
+        assert_eq!(calls.len(), 1, "{opt}");
+        assert_eq!(f.block_params(calls[0].0).len(), 1, "{opt}");
+        for tag in [0, 1, MAX_CANDS as u64, last as u64] {
+            check_run(&orig, &opt, id, &[tag, 63]);
+        }
+    }
+
+    const SWITCH_TAILS: &str = r#"
+decl @sink(i64) import nounwind
+func @f(i64, i64, i64) -> i64 export {
+block0(tag: i64, mode: i64, x: i64):
+  brif tag, block1, block2
+block1:
+  k1 = iconst.i64 17
+  a1 = iadd x, k1
+  z1 = imul a1, a1
+  call @sink(z1)
+  switch mode, block5(a1, z1) [5: block3(a1), 0: block4(z1, mode)]
+block2:
+  k2 = iconst.i64 19
+  a2 = iadd x, k2
+  z2 = imul a2, a2
+  call @sink(z2)
+  switch mode, block5(a2, z2) [5: block3(a2), 0: block4(z2, mode)]
+block3(a3: i64):
+  return a3
+block4(a4: i64, m4: i64):
+  r4 = isub a4, m4
+  return r4
+block5(a5: i64, z5: i64):
+  r5 = bxor a5, z5
+  return r5
+}
+"#;
+
+    #[test]
+    fn switches_with_matching_edges_share_a_parameterized_tail() {
+        let (orig, opt, id, changed) = merge(SWITCH_TAILS);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        let switches: Vec<_> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Switch { .. })).collect();
+        assert_eq!(switches.len(), 1, "{opt}");
+        assert_eq!(f.block_params(switches[0].0).len(), 1, "{opt}");
+        for tag in [0, 1] {
+            for mode in [0, 5, 8] {
+                check_run(&orig, &opt, id, &[tag, mode, 11]);
+            }
+        }
+    }
+
+    #[test]
+    fn switches_with_different_labels_or_targets_keep_their_tails() {
+        for edge in ["6: block3(a2)", "5: block4(a2, mode)"] {
+            let src = SWITCH_TAILS.replace("5: block3(a2)", edge);
+            let (orig, opt, id, changed) = merge(&src);
+            assert!(!changed, "{opt}");
+            for mode in [0, 5, 6] {
+                check_run(&orig, &opt, id, &[0, mode, 11]);
+            }
+        }
+    }
+
+    #[test]
+    fn matching_switch_tails_on_invoke_normal_edges_keep_split_pads() {
+        let src = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @sink(i64) import nounwind
+func @step(i64) -> i64 local {
+block0(x: i64):
+  one = iconst.i64 1
+  odd = band one, x
+  brif odd, block1, block2
+block1: cold
+  call @__forge_test_throw(x)
+  trap 1
+block2:
+  return x
+}
+func @f(i64, i64, i64) -> i64 export {
+block0(tag: i64, mode: i64, x: i64):
+  brif tag, block1, block2
+block1:
+  a = call @step(x)
+  invoke block3(a), catch block5
+block2:
+  b = call @step(x)
+  invoke block4(b), catch block6
+block3(a3: i64):
+  k3 = iconst.i64 7
+  r3 = iadd a3, k3
+  call @sink(r3)
+  switch mode, block7(r3) [0: block8(r3), 5: block9(r3)]
+block4(b4: i64):
+  k4 = iconst.i64 11
+  r4 = iadd b4, k4
+  call @sink(r4)
+  switch mode, block7(r4) [0: block8(r4), 5: block9(r4)]
+block5: cold
+  e5 = landingpad
+  k5 = iconst.i64 101
+  r5 = iadd e5, k5
+  return r5
+block6: cold
+  e6 = landingpad
+  k6 = iconst.i64 103
+  r6 = imul e6, k6
+  return r6
+block7(a7: i64):
+  return a7
+block8(a8: i64):
+  r8 = iadd a8, x
+  return r8
+block9(a9: i64):
+  r9 = isub a9, x
+  return r9
+}
+"#;
+        let (orig, opt, id, changed) = merge(src);
+        assert!(changed);
+        let f = opt.body(id).unwrap();
+        assert!(!forge_ir::unwind::needs_unwind_split(orig.body(id).unwrap()));
+        assert!(!forge_ir::unwind::needs_unwind_split(f), "{opt}");
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Switch { .. })).count(), 1, "{opt}");
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Invoke { catch: true, .. })).count(), 2, "{opt}");
+        for tag in [0, 1] {
+            for mode in [0, 5, 8] {
+                for x in [2, 3] {
+                    check_run(&orig, &opt, id, &[tag, mode, x]);
+                }
+            }
+        }
     }
 }

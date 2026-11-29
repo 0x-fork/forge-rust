@@ -17,10 +17,9 @@
 //!   caller (`REPEAT_MAX`).
 //! * At O3, a call site estimated to run in at most one call of its
 //!   function out of eight (`rare_blocks`) gets the O2 threshold.
-//! * At O3, a call site outside the loops of a caller that has already
-//!   grown large gets the O2 threshold as well (`BIG_CALLER`), unless the
-//!   caller is recursive or called by a recursive function, may still move
-//!   into a loop, or the callee holds one end of an allocation.
+//! * At O3, large callers have tighter limits outside loops (`BIG_CALLER`).
+//!   A few sites can share an unhinted body that carries substantial work
+//!   into each copy without known arguments to specialize it.
 //! * Drop glue larger than `GLUE_THRESHOLD` stays a call outside loops.
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
@@ -220,6 +219,9 @@ struct Done {
     body: Function,
     cost: usize,
     predicate_path: Option<usize>,
+    /// An unhinted, mid-size body with several sites and work that is
+    /// likely to survive copying into a caller (see [`costly_to_duplicate`]).
+    costly_to_duplicate: bool,
     /// The body calls `__rust_alloc` itself.
     allocs: bool,
     /// The body calls `__rust_dealloc` itself.
@@ -708,6 +710,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
     let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
 
+    let refine_large_inlining = level == OptLevel::O3;
     let process = |fid: FuncId| {
         let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
         let level = crate::capped(level, &body);
@@ -715,7 +718,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let cx = PassCtx { decls, level, attrs };
         let t0 = Instant::now();
         let mut late: SmallVec<[FuncId; 2]> = SmallVec::new();
-        let inlined = inline_into(&mut body, fid, decls, &info, &done, level, &mut late);
+        let before_inline = inline_into(&mut body, fid, decls, &info, &done, level, &mut late);
+        let inlined = before_inline.is_some();
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") && crate::options().prints(&body.name) {
             eprintln!("; after inline\n{}", forge_ir::print::function_to_string(&body, Some(decls)));
@@ -756,7 +760,13 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let frees = body.layout_insts().any(|(_, i)| matches!(*body.inst(i), InstData::Call { callee, .. } if crate::heapfwd::callee_is(decls, callee, "__rust_dealloc")));
         let cold_tail = if level >= OptLevel::O2 && partial.is_none() && decls.whole_program { cold_tail_plan(&body, cost, decls) } else { None };
         let predicate_path = predicate_path_cost(&body);
-        let _ = done[fid.index()].set(Done { body, cost, predicate_path, allocs, frees, partial, cold_tail, late });
+        let costly_to_duplicate = refine_large_inlining
+            && decls.func(fid).inline == InlineHint::None
+            && (2..=O3_FEW_SITES).contains(&info.call_sites[fid.index()])
+            && (O3_DUPLICATE_COST..=O3_FEW_THRESHOLD).contains(&cost)
+            && predicate_path.is_none()
+            && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
+        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, allocs, frees, partial, cold_tail, late });
     };
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
@@ -1363,13 +1373,10 @@ fn rare_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
 }
 
 /// A caller that has grown past `BIG_CALLER` (its own code and what it
-/// has taken so far) gives its call sites outside loops the O2 threshold,
-/// `BIG_CALLER_THRESHOLD`. Such a function is not inlined anywhere itself,
-/// so the site runs once per call of a function that does at least that
-/// much work around it: the call that stays is a small part of it, the
-/// body that is not copied is 46 to 110 instructions at every such site
-/// (drop glue of a field inside the glue of a large type, a serializer's
-/// helper inside a derived `deserialize`).
+/// has taken so far) has tighter limits at sites outside loops. The call
+/// overhead is a small part of the work around the site. The tighter limit
+/// for allocating callees also avoids copying a whole allocation-heavy
+/// operation, such as an insertion, into each caller.
 ///
 /// Not when the caller is what a loop runs:
 /// * a member of a recursive family (a recursive-descent parser: the
@@ -1627,6 +1634,32 @@ const O3_FEW_THRESHOLD: usize = 400;
 const O3_FEW_LOOP_THRESHOLD: usize = 250;
 const O3_FEW_SITES: u32 = 8;
 
+/// Consider sharing an unhinted body of at least this cost between sites
+/// outside loops in large callers.
+const O3_DUPLICATE_COST: usize = 150;
+
+fn costly_to_duplicate(f: &Function, decls: &ModuleDecls, grew: bool) -> bool {
+    // Inlining can scalarize a by-value argument's private copy or resolve
+    // an indirect call when the caller supplies the closure or its vtable.
+    if f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
+        return false;
+    }
+    let mut costly = grew;
+    for (b, i) in f.layout_insts() {
+        match *f.inst(i) {
+            InstData::CallIndirect { .. } => return false,
+            InstData::Call { callee, .. } if !f.blocks[b.index()].cold => {
+                let d = decls.func(callee);
+                costly |= !d.cold && !d.noreturn;
+            }
+            InstData::Switch { table, .. } => costly |= f.switches[table.index()].cases.len() >= 8,
+            InstData::StackAddr { slot, .. } => costly |= f.slots[slot.index()].size >= 256,
+            _ => {}
+        }
+    }
+    costly || (crate::util::may_have_loops(f) && !crate::util::analyses_loops(f).li().loops.is_empty())
+}
+
 /// A callee with at least `MANY_SITES` call sites is taken outside loops
 /// up to `MANY_SITES_THRESHOLD` only (and its fast side when that fits):
 /// above it, what brings it in is `#[inline]` doubling the threshold, and
@@ -1843,7 +1876,8 @@ fn dropped_at_once(f: &Function, decls: &ModuleDecls, info: &DropInfo, b: Block,
     false
 }
 
-/// Inlines the profitable direct calls of `f`. Returns true if anything was inlined.
+/// Inlines the profitable direct calls of `f`. Returns its original cost
+/// when it grows, for the cost model of callers that may copy this body.
 fn inline_into(
     f: &mut Function,
     fid: FuncId,
@@ -1852,7 +1886,7 @@ fn inline_into(
     done: &[OnceLock<Done>],
     level: OptLevel,
     late: &mut SmallVec<[FuncId; 2]>,
-) -> bool {
+) -> Option<usize> {
     // Quick exit: no call has an inlinable callee.
     // A body optimized in its own crate (`pre_opt`): its calls were judged
     // there, and the callees other crates define were judged against
@@ -1873,7 +1907,7 @@ fn inline_into(
             && !judged(g)
     });
     if !any {
-        return false;
+        return None;
     }
     let orig_size = crate::inline::inline_cost(f).max(1);
     let max_size = (orig_size * 4).max(orig_size + 3000).min(MAX_CALLER_SIZE);
@@ -1974,8 +2008,16 @@ fn inline_into(
                     if ci.settled && !(ci.single && size <= BIG_SINGLE_CALLER) && !single && d.inline != InlineHint::Always && !(ends_meet(dn, ci) && choice.is_some_and(|(cost, _)| cost <= BIG_CALLER_MEET)) {
                         let base = if dn.allocs || dn.frees { BIG_CALLER_THRESHOLD } else { BIG_PLAIN_CALLER_THRESHOLD };
                         let limit = base * if d.inline == InlineHint::Hint { 2 } else { 1 } + 4 * nconst;
+                        let keep_shared = dn.costly_to_duplicate
+                            && !ci.single
+                            && decls.func(fid).inline != InlineHint::Always
+                            && nconst == 0
+                            && !f.list(args).iter().any(|&a| {
+                                slot_of(f, a).is_some()
+                                    || matches!(f.value_inst_data(a), Some(InstData::Vconst { .. } | InstData::TlsAddr { .. }))
+                            });
                         choice = match choice {
-                            Some((_, false)) if !dn.fits(limit) => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
+                            Some((_, false)) if keep_shared || !dn.fits(limit) => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
                             c => c.filter(|&(cost, partial)| cost <= limit || (!partial && dn.fits(limit))),
                         };
                     }
@@ -2134,7 +2176,7 @@ fn inline_into(
             forge_ir::unwind::split_unwind_edges(f);
         }
     }
-    changed
+    changed.then_some(orig_size)
 }
 
 /// Inlines `callee` at `call` (the `pos`-th instruction of `b`). Returns the
@@ -2570,4 +2612,209 @@ fn free_later(bodies: Vec<Function>) {
     }
     // If the thread cannot be started, the closure is dropped here.
     let _ = std::thread::Builder::new().spawn(move || drop(bodies));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    use super::*;
+
+    /// About 160 instructions at the inliner's cost model.
+    fn work(prefix: &str, a: &str, b: &str) -> String {
+        let mut body = format!("  {prefix}0 = bxor {a}, {b}\n");
+        for n in 0..80 {
+            writeln!(body, "  {prefix}mul{n} = imul {prefix}{n}, {b}").unwrap();
+            writeln!(body, "  {prefix}{} = iadd {prefix}mul{n}, {a}", n + 1).unwrap();
+        }
+        body
+    }
+
+    fn optimize_early(src: &str) -> (Module, Module) {
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        optimize_module_staged(&mut opt, OptLevel::O3, Some(&mut |_: &Module| {}), true);
+        verify_module(&opt).unwrap();
+        (orig, opt)
+    }
+
+    fn calls(m: &Module, caller: &str, callee: &str) -> bool {
+        let f = m.body(m.decls.func_by_name(caller).unwrap()).unwrap();
+        direct_callees(f).any(|g| m.decls.func(g).name == callee)
+    }
+
+    fn check_run(orig: &Module, opt: &Module, name: &str, args: &[u64]) {
+        let id = orig.decls.func_by_name(name).unwrap();
+        let args: Vec<_> = args.iter().copied().map(Val::u64).collect();
+        let before = run_outcome(orig, id, &args, 10_000);
+        assert!(before.result.is_ok(), "{before:?}");
+        check_refines(&before, &run_outcome(opt, id, &args, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn big_o3_callers_share_mid_size_work_without_known_arguments() {
+        let callee = work("v", "x", "y");
+        let caller = work("q", "x", "y");
+        for hint in ["", "inlinehint", "alwaysinline"] {
+            let src = format!(r#"
+decl @sink(i64) import nounwind
+func @work(i64, i64) -> i64 local {hint} {{
+block0(x: i64, y: i64):
+{callee}  call @sink(v80)
+  return v80
+}}
+func @large(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{caller}  r = call @work(q80, y)
+  return r
+}}
+func @constant(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{caller}  k = iconst.i64 3
+  r = call @work(q80, k)
+  return r
+}}
+func @small(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @work(x, y)
+  return r
+}}
+func @looped(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{caller}  one = iconst.i64 1
+  jump block1(q80, y)
+block1(acc: i64, n: i64):
+  r = call @work(acc, y)
+  next = isub n, one
+  brif next, block1(r, next), block2
+block2:
+  return r
+}}
+"#);
+            let (orig, opt) = optimize_early(&src);
+            assert_eq!(calls(&opt, "large", "work"), hint.is_empty(), "{hint}\n{opt}");
+            for name in ["large", "constant", "small", "looped"] {
+                if name != "large" {
+                    assert!(!calls(&opt, name, "work"), "{name}\n{opt}");
+                }
+                check_run(&orig, &opt, name, &[11, 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn stack_argument_and_single_site_still_inline_in_large_callers() {
+        let callee = work("v", "x", "y");
+        let caller = work("q", "x", "y");
+        let src = format!(r#"
+decl @sink(i64) import nounwind
+func @work(i64, i64) -> i64 local {{
+block0(x: i64, p: i64):
+  y = load.i64 p
+{callee}  call @sink(v80)
+  return v80
+}}
+func @once(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{callee}  call @sink(v80)
+  return v80
+}}
+func @stack(i64, i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(x: i64, y: i64):
+{caller}  base = stack_addr ss0
+  offset = iconst.i64 8
+  ptr = iadd base, offset
+  store y, ptr
+  r = call @work(q80, ptr)
+  return r
+}}
+func @other(i64, i64) -> i64 export {{
+block0(x: i64, p: i64):
+  r = call @work(x, p)
+  return r
+}}
+func @owner(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{caller}  r = call @once(q80, y)
+  return r
+}}
+"#);
+        let (orig, opt) = optimize_early(&src);
+        for (name, callee) in [("stack", "work"), ("owner", "once")] {
+            assert!(!calls(&opt, name, callee), "{name}\n{opt}");
+            check_run(&orig, &opt, name, &[11, 3]);
+        }
+    }
+
+    #[test]
+    fn big_o3_callers_share_bodies_grown_by_bottom_up_inlining() {
+        let leaf = work("v", "x", "y");
+        let caller = work("q", "x", "y");
+        let src = format!(r#"
+func @leaf(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{leaf}  return v80
+}}
+func @work(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+  r = call @leaf(x, y)
+  return r
+}}
+func @large(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{caller}  r = call @work(q80, y)
+  return r
+}}
+func @small(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @work(x, y)
+  return r
+}}
+"#);
+        let (orig, opt) = optimize_early(&src);
+        assert!(calls(&opt, "large", "work"), "{opt}");
+        assert!(!calls(&opt, "small", "work"), "{opt}");
+        assert!(!calls(&opt, "work", "leaf"), "{opt}");
+        check_run(&orig, &opt, "large", &[11, 3]);
+    }
+
+    #[test]
+    fn mid_size_body_with_an_indirect_call_keeps_its_inline_budget() {
+        let callee = work("v", "x", "y");
+        let caller = work("q", "x", "y");
+        let src = format!(r#"
+decl @sink(i64) import nounwind
+func @work(i64, i64, i64) local {{
+  sig0 = (i64)
+block0(x: i64, y: i64, cb: i64):
+{callee}  call @sink(v80)
+  call_indirect sig0, cb(v80)
+  return
+}}
+func @large(i64, i64, i64) export {{
+block0(x: i64, y: i64, cb: i64):
+{caller}  call @work(q80, y, cb)
+  return
+}}
+func @small(i64, i64, i64) export {{
+block0(x: i64, y: i64, cb: i64):
+  call @work(x, y, cb)
+  return
+}}
+func @run(i64, i64) export {{
+block0(x: i64, y: i64):
+  cb = symbol_addr @sink
+  call @large(x, y, cb)
+  return
+}}
+"#);
+        let (orig, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "large", "work"), "{opt}");
+        check_run(&orig, &opt, "run", &[11, 3]);
+    }
 }
