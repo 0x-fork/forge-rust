@@ -8,7 +8,8 @@
 //! Applies when the side blocks have a single predecessor, are not cold,
 //! contain at most a few pure instructions, and the join receives at most a
 //! few differing values. Triangles (`brif c, t, j` with `t: ...; jump j`)
-//! are handled the same way.
+//! are handled the same way. A private return arm can also be paired with
+//! a shared bare return whose operands are available on the branch edge.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -358,7 +359,7 @@ pub fn ifconv(f: &mut Function) -> bool {
         if tb == entry || eb == entry {
             continue;
         }
-        if let (Some(tr), Some(er)) = (side_return(f, tb, &npreds, h), side_return(f, eb, &npreds, h)) {
+        if let Some((tr, er)) = return_arms(f, h, tb, eb, &npreds) {
             // Both sides return: merge them into one select + return.
             let targs = subst(f, tb, then_dest.args, tr);
             let eargs = subst(f, eb, else_dest.args, er);
@@ -366,6 +367,11 @@ pub fn ifconv(f: &mut Function) -> bool {
                 continue;
             }
             for (side, bc) in [(tb, then_dest), (eb, else_dest)] {
+                // A shared return keeps its parameters for the remaining edges.
+                // Its return operands on this edge were translated by subst.
+                if npreds[side.index()] > 1 {
+                    continue;
+                }
                 let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(side));
                 let args: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
                 for (&p, &a) in params.iter().zip(&args) {
@@ -374,11 +380,14 @@ pub fn ifconv(f: &mut Function) -> bool {
             }
             let mut moved: Vec<Inst> = Vec::new();
             for side in [tb, eb] {
+                npreds[side.index()] -= 1;
+                if npreds[side.index()] != 0 {
+                    continue;
+                }
                 let insts = std::mem::take(&mut f.blocks[side.index()].insts);
                 let (&last, body) = insts.split_last().unwrap();
                 moved.extend_from_slice(body);
                 f.blocks[side.index()].insts = vec![last];
-                npreds[side.index()] = 0;
             }
             let cond = f.resolve(cond);
             let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
@@ -489,24 +498,44 @@ pub fn ifconv(f: &mut Function) -> bool {
     changed
 }
 
-/// If `b` is a small single-predecessor block of pure instructions ending in
-/// `return`, returns the return args.
-fn side_return(f: &Function, b: Block, npreds: &[u32], h: Block) -> Option<ValueList> {
-    if npreds[b.index()] != 1 || f.blocks[b.index()].cold || b == h {
+/// At least one return must be private: it moves into the head. A shared
+/// return stays in place and supplies only its operands on this edge.
+fn return_arms(f: &Function, h: Block, t: Block, e: Block, npreds: &[u32]) -> Option<(ValueList, ValueList)> {
+    let arm = |b: Block| {
+        let n = npreds[b.index()];
+        if n == 0 || b == h || f.blocks[b.index()].cold {
+            return None;
+        }
+        let (&last, body) = f.block_insts(b).split_last()?;
+        let InstData::Return { args } = *f.inst(last) else { return None };
+        (n == 1 || body.is_empty()).then_some((args, body))
+    };
+    let (ta, tb) = arm(t)?;
+    let (ea, eb) = arm(e)?;
+    let private = (npreds[t.index()] == 1, npreds[e.index()] == 1);
+    if private == (false, false) {
         return None;
     }
-    let insts = f.block_insts(b);
-    if insts.len() > MAX_SIDE_INSTS + 1 {
+    let mut insts = tb.iter().chain(eb);
+    if private == (true, true) && tb.len().max(eb.len()) <= MAX_SIDE_INSTS {
+        return insts.all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i)).then_some((ta, ea));
+    }
+    // Across a shared exit, or when small immediates pushed an arm over
+    // its usual limit, bound the cost of executing both sides together.
+    if tb.len() + eb.len() > MAX_SIDE_INSTS + 2 {
         return None;
     }
-    let (&last, body) = insts.split_last()?;
-    if !body.iter().all(|&i| f.inst(i).is_pure() || dereferenceable_load(f, i)) {
-        return None;
+    let mut immediates = 0;
+    for &i in insts {
+        match *f.inst(i) {
+            InstData::Iconst { ty, imm } if ty.bits() <= 64 && (-4095..=4095).contains(&imm) => immediates += 1,
+            InstData::Icmp { args: [x, _], .. }
+            | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor, args: [x, _] }
+                if f.value_type(x).bits() <= 64 => {}
+            _ => return None,
+        }
     }
-    match *f.inst(last) {
-        InstData::Return { args } => Some(args),
-        _ => None,
-    }
+    (immediates <= 2 && tb.len() + eb.len() - immediates <= MAX_SIDE_INSTS).then_some((ta, ea))
 }
 
 /// Join args of side block `s` with its params replaced by the branch args.
@@ -528,6 +557,123 @@ fn subst(f: &Function, s: Block, branch_args: ValueList, join_args: ValueList) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+
+    const SHARED_RETURN: &str = r#"
+func @f(i8, i8, i64, i64) -> i64, i64 export {
+block0(outer: i8, inner: i8, x: i64, y: i64):
+  brif outer, block1, block3(y, x)
+block1:
+  brif inner, block2(y), block3(x, y)
+block2(p: i64):
+  one = iconst.i64 1
+  sum = iadd p, one
+  return sum, y
+block3(a: i64, b: i64):
+  return b, a
+}
+"#;
+
+    #[test]
+    fn shared_return_keeps_other_edges_and_reorders_results() {
+        for branch in ["block2(y), block3(x, y)", "block3(x, y), block2(y)"] {
+            let src = SHARED_RETURN.replace("block2(y), block3(x, y)", branch);
+            let orig = forge_ir::parse::parse_module(&src).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert!(ifconv(f));
+            let text = forge_ir::print::function_to_string(f, None);
+            assert_eq!(text.matches("brif ").count(), 1, "{text}");
+            assert_eq!(text.matches("select ").count(), 2, "{text}");
+            assert_eq!(text.matches("return ").count(), 2, "{text}");
+            forge_ir::verify::verify_module(&m).unwrap();
+            for outer in [0, 1] {
+                for inner in [0, -1] {
+                    let args = [Val::i8(outer), Val::i8(inner), Val::i64(7), Val::i64(-1)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_return_only_speculates_cheap_private_integer_work() {
+        for (from, to) in [
+            ("block2(p: i64):", "block2(p: i64): cold"),
+            ("iadd p, one", "load.i64 p"),
+            ("iadd p, one", "udiv one, p"),
+            ("iadd p, one", "nonnull.i64 p"),
+            ("sum = iadd", "store one, p\n  sum = iadd"),
+            ("return b, a", "diff = isub b, a\n  return diff, a"),
+        ] {
+            let src = SHARED_RETURN.replace(from, to);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            assert!(!ifconv(f), "{src}");
+        }
+    }
+
+    #[test]
+    fn two_shared_returns_keep_their_original_return_sites() {
+        let mut m = forge_ir::parse::parse_module(r#"
+func @f(i8, i8, i64, i64) -> i64 export {
+block0(a: i8, b: i8, x: i64, y: i64):
+  brif a, block1, block2
+block1:
+  brif b, block3(x), block4(y)
+block2:
+  brif b, block3(y), block4(x)
+block3(p: i64):
+  return p
+block4(q: i64):
+  return q
+}
+"#).unwrap();
+        assert!(!ifconv(m.bodies[0].as_mut().unwrap()));
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn return_diamond_budgets_small_literals_and_work_on_both_sides() {
+        let src = r#"
+func @f(i8, i64) -> i64 export {
+block0(cond: i8, x: i64):
+  brif cond, block1, block2
+block1:
+  one = iconst.i64 1
+  inc = iadd x, one
+  seven = iconst.i64 7
+  masked = band inc, seven
+  return masked
+block2:
+  diff = isub x, x
+  return diff
+}
+"#;
+        for (other, expect) in [
+            ("diff = isub x, x", true),
+            ("diff = load.i64 x", false),
+            ("tmp = iadd x, x\n  diff = bxor x, tmp", false),
+        ] {
+            let orig = forge_ir::parse::parse_module(&src.replace("diff = isub x, x", other)).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(ifconv(f), expect);
+            forge_ir::verify::verify_module(&m).unwrap();
+            if expect {
+                assert_eq!(m.body(id).unwrap().layout.len(), 1);
+                for cond in [0, 3] {
+                    for x in [0, 6, 7, i64::MAX, -1] {
+                        let args = [Val::i8(cond), Val::i64(x)];
+                        check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn reference_fields_can_be_compared_without_short_circuit_branches() {
