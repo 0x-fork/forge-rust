@@ -1,5 +1,5 @@
-//! Loop idioms (`loop_idiom`): a loop that only fills bytes with a constant
-//! becomes a `memset`.
+//! Loop idioms (`loop_idiom`): a loop that fills memory with one byte
+//! becomes a `memset`. The byte can be a runtime value defined outside the loop.
 //!
 //! ```text
 //! H(p):  c = icmp ult p, n ; brif c, B, E(..)        G(p0): c = icmp ult p0, n ; brif c, M, E(..)
@@ -43,9 +43,38 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     changed
 }
 
+enum FillByte {
+    Invariant(Value),
+    Constant(u8),
+}
+
+impl FillByte {
+    fn from_store(f: &Function, value: Value, invariant: bool) -> Option<Self> {
+        let value = f.resolve(value);
+        let ty = f.value_type(value);
+        if ty == Type::I8 && invariant {
+            return Some(Self::Invariant(value));
+        }
+        let (_, bits) = iconst_of(f, value)?;
+        let byte = bits as u8;
+        (1..ty.bytes()).all(|i| (bits >> (8 * i)) as u8 == byte).then_some(Self::Constant(byte))
+    }
+
+    fn materialize(self, f: &mut Function, insts: &mut Vec<Inst>) -> Value {
+        match self {
+            Self::Invariant(v) => v,
+            Self::Constant(byte) => {
+                let (i, v) = make_const(f, Type::I8, u128::from(byte)).unwrap();
+                insts.push(i);
+                v
+            }
+        }
+    }
+}
+
 fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     let hp = f.block_params(h);
-    if hp.len() != 1 {
+    if hp.len() != 1 || f.entry_block() == Some(b) {
         return false;
     }
     let p = hp[0];
@@ -61,7 +90,11 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     let hi = f.block_insts(h);
     let (&ht, hbody) = hi.split_last().unwrap();
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { return false };
-    let (stay_true, exit) = if then_dest.block == b { (true, else_dest) } else { (false, then_dest) };
+    let (stay_true, exit) = match (then_dest.block == b, else_dest.block == b) {
+        (true, false) => (true, else_dest),
+        (false, true) => (false, then_dest),
+        _ => return false,
+    };
     if !hbody.iter().all(|&i| matches!(f.inst(i), InstData::Icmp { .. } | InstData::Iconst { .. })) {
         return false;
     }
@@ -133,17 +166,15 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     if defs.len() != 2 + shi.is_some() as usize || in_loop(f, base) {
         return false;
     }
-    // The stored constant is one byte repeated, and the stores are adjacent.
+    // Every store writes the same byte, and the stores are adjacent.
     let vty = f.value_type(value);
     if flags.contains(MemFlags::VOLATILE) || !matches!(vty, Type::I8 | Type::I16 | Type::I32 | Type::I64) || vty.bytes() != 1 << shift {
         return false;
     }
-    let Some((_, kbits)) = iconst_of(f, f.resolve(value)) else { return false };
-    let byte = kbits as u8;
-    if (0..vty.bytes()).any(|j| (kbits >> (8 * j)) as u8 != byte) {
-        return false;
-    }
-    // Nothing the loop defines is used outside it.
+    let Some(byte) = FillByte::from_store(f, value, !in_loop(f, value)) else { return false };
+    // Nothing the loop defines is used outside it. Check the entry values
+    // too, so a fill of 0..n can use n directly.
+    let mut from_zero = f.entry_block() != Some(h);
     for &blk in &f.layout {
         if blk == h || blk == b {
             continue;
@@ -155,34 +186,51 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
                 return false;
             }
         }
+        if from_zero && let Some(t) = f.terminator(blk) {
+            f.for_each_dest(t, |bc| {
+                if bc.block == h {
+                    from_zero &= matches!(f.list(bc.args), &[v] if iconst_of(f, v).is_some_and(|(_, k)| k == 0));
+                }
+            });
+        }
     }
-    // Build G(p0) and M; entry edges go to G.
-    let g = f.create_block();
-    let p0 = f.append_block_param(g, Type::I64);
-    let m = f.create_block();
-    let (ci, cv) = make1(f, InstData::Icmp { cc: if ne_form { IntCC::Ne } else { IntCC::Ult }, args: [p0, n] }, Type::I8);
-    f.append_inst(g, ci);
+    // Reuse the header and its initial index. The old body becomes unreachable.
+    let p0 = p;
     let exit_args: Vec<Value> = f.list(exit.args).to_vec();
-    let mc = f.block_call(m, &[]);
-    let ec = f.block_call(exit.block, &exit_args);
-    let br = f.make_inst(InstData::Brif { cond: cv, then_dest: mc, else_dest: ec }, &[]);
-    f.append_inst(g, br);
+    f.blocks[h.index()].insts.clear();
+    let m = if from_zero {
+        // A zero-length memop touches no memory, even for a dangling base.
+        h
+    } else {
+        let m = f.create_block();
+        let (ci, cv) = make1(f, InstData::Icmp { cc: if ne_form { IntCC::Ne } else { IntCC::Ult }, args: [p0, n] }, Type::I8);
+        f.append_inst(h, ci);
+        let mc = f.block_call(m, &[]);
+        let ec = f.block_call(exit.block, &exit_args);
+        let br = f.make_inst(InstData::Brif { cond: cv, then_dest: mc, else_dest: ec }, &[]);
+        f.append_inst(h, br);
+        let at = f.layout.iter().position(|&x| x == h).unwrap();
+        f.layout.insert(at + 1, m);
+        m
+    };
     // M: memset base + (p0 << s) + off, byte, (n - p0) << s.
     let mut mi: Vec<Inst> = Vec::new();
+    let k = byte.materialize(f, &mut mi);
     let mut ins = |f: &mut Function, d: InstData, ty: Type| {
         let (i, v) = make1(f, d, ty);
         mi.push(i);
         v
     };
-    let k = ins(f, InstData::Iconst { ty: Type::I8, imm: byte as i8 as i64 }, Type::I8);
-    let mut lv = ins(f, InstData::Binary { op: BinaryOp::Isub, args: [n, p0] }, Type::I64);
+    let mut lv = if from_zero { n } else { ins(f, InstData::Binary { op: BinaryOp::Isub, args: [n, p0] }, Type::I64) };
     let mut idx = p0;
     if shift != 0 {
         let sc = ins(f, InstData::Iconst { ty: Type::I64, imm: shift as i64 }, Type::I64);
         lv = ins(f, InstData::Binary { op: BinaryOp::Ishl, args: [lv, sc] }, Type::I64);
-        idx = ins(f, InstData::Binary { op: BinaryOp::Ishl, args: [p0, sc] }, Type::I64);
+        if !from_zero {
+            idx = ins(f, InstData::Binary { op: BinaryOp::Ishl, args: [p0, sc] }, Type::I64);
+        }
     }
-    let mut av = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, idx] }, Type::I64);
+    let mut av = if from_zero { base } else { ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, idx] }, Type::I64) };
     if offset != 0 {
         let oc = ins(f, InstData::Iconst { ty: Type::I64, imm: offset as i64 }, Type::I64);
         av = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [av, oc] }, Type::I64);
@@ -195,21 +243,6 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
     for i in mi {
         f.append_inst(m, i);
     }
-    let at = f.layout.iter().position(|&x| x == h).unwrap();
-    f.layout.insert(at, m);
-    f.layout.insert(at, g);
-    // Retarget the entry edges (all preds of H except B).
-    for blk in f.layout.clone() {
-        if blk == b || blk == g || blk == m {
-            continue;
-        }
-        let Some(t) = f.terminator(blk) else { continue };
-        for e in 0..num_edges(f, t) {
-            if edge(f, t, e).block == h {
-                edge_mut(f, t, e).block = g;
-            }
-        }
-    }
     true
 }
 
@@ -217,7 +250,7 @@ fn try_memset(f: &mut Function, h: Block, b: Block) -> bool {
 /// `c`, `B` decrements it.
 fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     let hp = f.block_params(h).to_vec();
-    if hp.len() != 2 || hp.iter().any(|&p| f.value_type(p) != Type::I64) {
+    if hp.len() != 2 || hp.iter().any(|&p| f.value_type(p) != Type::I64) || matches!(f.entry_block(), Some(e) if e == h || e == b) {
         return false;
     }
     let in_loop = |f: &Function, v: Value| match f.value_def(f.resolve(v)) {
@@ -261,7 +294,11 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     let Some((&ht, hbody)) = hi.split_last() else { return false };
     let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { return false };
     let cond = f.resolve(cond);
-    let (stay_true, exit) = if then_dest.block == b { (true, else_dest) } else { (false, then_dest) };
+    let (stay_true, exit) = match (then_dest.block == b, else_dest.block == b) {
+        (true, false) => (true, else_dest),
+        (false, true) => (false, then_dest),
+        _ => return false,
+    };
     let mut test = None;
     if cond != c {
         let Some(ti) = f.value_inst(cond) else { return false };
@@ -331,11 +368,7 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     {
         return false;
     }
-    let Some((_, kbits)) = iconst_of(f, f.resolve(value)) else { return false };
-    let byte = kbits as u8;
-    if (0..vty.bytes()).any(|j| (kbits >> (8 * j)) as u8 != byte) {
-        return false;
-    }
+    let Some(byte) = FillByte::from_store(f, value, !in_loop(f, value)) else { return false };
     // Only `i'` is used outside the loop.
     let exit_args: Vec<Value> = f.list(exit.args).iter().map(|&v| f.resolve(v)).collect();
     if exit_args.iter().any(|&a| a != next && in_loop(f, a)) {
@@ -361,6 +394,7 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
         std::mem::swap(&mut c0, &mut p0);
     }
     let mut gi: Vec<Inst> = Vec::new();
+    let k = byte.materialize(f, &mut gi);
     let mut ins = |f: &mut Function, d: InstData, ty: Type| {
         let (i, v) = make1(f, d, ty);
         gi.push(i);
@@ -369,7 +403,6 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     let one = ins(f, InstData::Iconst { ty: Type::I64, imm: 1 }, Type::I64);
     let trips = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [c0, one] }, Type::I64);
     let end = ins(f, InstData::Binary { op: BinaryOp::Iadd, args: [p0, trips] }, Type::I64);
-    let k = ins(f, InstData::Iconst { ty: Type::I8, imm: byte as i8 as i64 }, Type::I8);
     let (mut lv, mut idx) = (trips, p0);
     if shift != 0 {
         let sc = ins(f, InstData::Iconst { ty: Type::I64, imm: shift as i64 }, Type::I64);
@@ -404,6 +437,88 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block) -> bool {
     // H is unreachable now; what follows the loop reads `i'` from G.
     f.replace_uses(next, end);
     true
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+    use forge_interp::{Interpreter, Val};
+
+    const BYTE_FILL: &str = "func @fill(ptr, i64, i64, i8) export {
+block0(base: ptr, start: i64, end: i64, byte: i8):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(start)
+block1(i: i64):
+  more = icmp ult i, end
+  brif more, block2, block3
+block2:
+  addr = iadd base, i
+  store notrap byte, addr+1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}";
+
+    fn fill_pass(src: &str, expected: bool) -> Module {
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert_eq!(run(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None }), expected);
+        forge_ir::verify::verify_module(&m).unwrap();
+        m
+    }
+
+    #[test]
+    fn invariant_byte_fills_respect_the_start_and_empty_range() {
+        for (entry, from_zero) in [("jump block1(zero)", true), ("brif byte, block1(start), block1(zero)", false)] {
+            let m = fill_pass(&BYTE_FILL.replace("jump block1(start)", entry), true);
+            let f = m.bodies[0].as_ref().unwrap();
+            let count = |op| f.layout_insts().filter(|&(_, i)| f.inst(i).opcode_name() == op).count();
+            assert_eq!(count("memset"), 1);
+            assert_eq!(count("brif"), if from_zero { 0 } else { 2 });
+            let mut vm = Interpreter::new(&m);
+            vm.call("fill", &[Val::ptr(0), Val::u64(0), Val::u64(0), Val::i8(-1)]).unwrap();
+            let base = vm.mem.malloc(18).unwrap();
+            for (start, end, byte) in [(5, 3, 0x81), (3, 3, 0xff), (1, 17, 0xa5), (9, 13, 0)] {
+                vm.mem.slice_mut(base, 18).unwrap().fill(0x55);
+                vm.call("fill", &[Val::ptr(base), Val::u64(start), Val::u64(end), Val::i8(byte as i8)]).unwrap();
+                let start = if from_zero || byte == 0 { 0 } else { start };
+                for (i, &value) in vm.mem.slice(base, 18).unwrap().iter().enumerate() {
+                    assert_eq!(value, if (start + 1..end + 1).contains(&(i as u64)) { byte } else { 0x55 });
+                }
+            }
+        }
+        fill_pass(&BYTE_FILL.replace("store notrap", "store volatile"), false);
+        fill_pass(&BYTE_FILL.replace("store notrap byte", "varying = load.i8 addr\n  store notrap varying"), false);
+    }
+
+    #[test]
+    fn countdown_fill_uses_the_captured_byte_with_swapped_header_parameters() {
+        let src = "func @fill(ptr, i64) -> i64 export {
+block0(base: ptr, n: i64):
+  byte = load.i8 base+1
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, n)
+block1(i: i64, remaining: i64):
+  addr = iadd base, i
+  store notrap byte, addr
+  next = iadd i, one
+  brif remaining, block2, block3
+block2:
+  less = isub remaining, one
+  jump block1(next, less)
+block3:
+  return next
+}";
+        let m = fill_pass(src, true);
+        let mut vm = Interpreter::new(&m);
+        let base = vm.mem.malloc(9).unwrap();
+        vm.mem.slice_mut(base, 9).unwrap()[1] = 0x82;
+        assert_eq!(vm.call("fill", &[Val::ptr(base), Val::u64(7)]).unwrap()[0].as_u64(), 8);
+        assert_eq!(vm.mem.slice(base, 9).unwrap(), &[0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0]);
+    }
 }
 
 /// The destination only is `trap 1`: the front end says it is never
