@@ -1,7 +1,8 @@
 //! CFG simplification.
 //!
 //! * folds `brif`/`switch` on constants, `brif` with identical targets,
-//!   `switch` with 0/1 distinct case targets, drops impossible switch cases;
+//!   and small switches testing a range or two labels differing in one bit;
+//! * drops impossible and default-equivalent switch cases;
 //! * removes unreachable blocks;
 //! * threads edges through empty forwarding blocks (`block: jump other(args)`);
 //! * duplicates tiny `return`/`trap`-only blocks into their jump predecessors;
@@ -252,6 +253,57 @@ fn const_icmp(f: &Function, v: Value) -> Option<bool> {
     Some(crate::fold::icmp(cc, ty, a, b))
 }
 
+/// Test a small set of case labels with one comparison. A consecutive
+/// range needs at most a subtraction. Two labels differing in one bit
+/// (for example 'A' and 'a') compare equal after clearing that bit.
+fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRef) -> bool {
+    let sw = &f.switches[table.index()];
+    if sw.cases.is_empty() || sw.cases.len() > 3 {
+        return false;
+    }
+    let hit = sw.cases[0].1;
+    if !sw.cases[1..].iter().all(|(_, bc)| same_args(f, bc, &hit)) {
+        return false;
+    }
+    let default = sw.default;
+    let ty = f.value_type(arg);
+    let mut keys: SmallVec<[u64; 3]> = sw.cases.iter().map(|&(v, _)| v).collect();
+    keys.sort_unstable();
+    let lo = keys[0];
+    let hi = *keys.last().unwrap();
+    let (adjust, cc, limit) = if keys.len() == 1 {
+        (None, IntCC::Eq, lo)
+    } else if keys.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])) {
+        if lo == 0 {
+            (None, IntCC::Ule, hi)
+        } else if hi == ty.mask() {
+            (None, IntCC::Uge, lo)
+        } else {
+            (Some((BinaryOp::Isub, lo)), IntCC::Ule, hi - lo)
+        }
+    } else if keys.len() == 2 && (lo ^ hi).is_power_of_two() {
+        (Some((BinaryOp::Band, !(lo ^ hi))), IntCC::Eq, lo)
+    } else {
+        return false;
+    };
+    // Switch selectors are at most 64 bits, so every immediate fits.
+    let at = f.block_insts(b).len() - 1;
+    let x = if let Some((op, imm)) = adjust {
+        let (ki, k) = make_const(f, ty, imm as u128).unwrap();
+        let (i, x) = make1(f, InstData::Binary { op, args: [arg, k] }, ty);
+        f.blocks[b.index()].insts.splice(at..at, [ki, i]);
+        x
+    } else {
+        arg
+    };
+    let (ki, k) = make_const(f, ty, limit as u128).unwrap();
+    let (cmp, cond) = make1(f, InstData::Icmp { cc, args: [x, k] }, Type::I8);
+    let at = f.block_insts(b).len() - 1;
+    f.blocks[b.index()].insts.splice(at..at, [ki, cmp]);
+    f.insts[t.index()] = InstData::Brif { cond, then_dest: hit, else_dest: default };
+    true
+}
+
 /// Folds terminators whose outcome is known.
 pub fn fold_branches(f: &mut Function) -> bool {
     let mut changed = false;
@@ -285,30 +337,28 @@ pub fn fold_branches(f: &mut Function) -> bool {
                 }
                 // Drop cases that can never match or that behave like the default.
                 let default = f.switches[table.index()].default;
-                let cases = std::mem::take(&mut f.switches[table.index()].cases);
+                let mut cases = std::mem::take(&mut f.switches[table.index()].cases);
                 let n0 = cases.len();
-                let kept: Vec<(u64, BlockCall)> = cases
-                    .into_iter()
-                    .filter(|&(v, ref bc)| (v as u128) <= mask(ty, u128::MAX) && !same_args(f, bc, &default))
-                    .collect();
-                changed |= kept.len() != n0;
-                f.switches[table.index()].cases = kept;
-                let tb = &f.switches[table.index()];
-                if tb.cases.is_empty() {
-                    f.insts[t.index()] = InstData::Jump { dest: tb.default };
-                    changed = true;
-                } else if tb.cases.iter().all(|(_, bc)| same_args(f, bc, &tb.cases[0].1)) && tb.cases.len() == 1 {
-                    // One case: brif (arg == v), case, default
-                    let (v, case_bc) = tb.cases[0];
-                    if let Some((ci, cv)) = make_const(f, ty, v as u128) {
-                        let (cmp_i, cmp) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [arg, cv] }, Type::I8);
-                        let insts = &mut f.blocks[b.index()].insts;
-                        let pos = insts.len() - 1;
-                        insts.insert(pos, ci);
-                        insts.insert(pos + 1, cmp_i);
-                        f.insts[t.index()] = InstData::Brif { cond: cmp, then_dest: case_bc, else_dest: default };
-                        changed = true;
+                // A switch takes its first matching label. Removing a
+                // default-equivalent case also shadows later copies of it.
+                let mut to_default = rustc_hash::FxHashSet::default();
+                cases.retain(|&(v, bc)| {
+                    if v > ty.mask() {
+                        return false;
                     }
+                    if same_args(f, &bc, &default) {
+                        to_default.insert(v);
+                        return false;
+                    }
+                    !to_default.contains(&v)
+                });
+                changed |= cases.len() != n0;
+                f.switches[table.index()].cases = cases;
+                if f.switches[table.index()].cases.is_empty() {
+                    f.insts[t.index()] = InstData::Jump { dest: default };
+                    changed = true;
+                } else {
+                    changed |= small_switch(f, b, t, arg, table);
                 }
             }
             _ => {}
@@ -800,4 +850,60 @@ pub fn merge_ends(f: &mut Function, _cx: &PassCtx) -> bool {
         crate::util::remove_unreachable_blocks(f);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::{parse::parse_module, verify::verify_module};
+
+    fn check_switch(ty: Type, cases: &str, expected: &str, inputs: impl IntoIterator<Item = u64>) {
+        let src = format!(r#"
+func @f({ty}, i64, i64) -> i64 export {{
+block0(tag: {ty}, yes: i64, no: i64):
+  switch tag, block1(no) [{cases}]
+block1(result: i64):
+  return result
+}}
+"#);
+        let orig = parse_module(&src).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        fold_branches(f);
+        let text = forge_ir::print::function_to_string(f, None);
+        assert!(text.contains(expected), "{cases}\n{text}");
+        assert_eq!(text.contains("switch "), expected == "switch ", "{text}");
+        assert!(!fold_branches(f), "{text}");
+        verify_module(&m).unwrap();
+        for n in inputs {
+            let args = [Val::new(ty, n as u128), Val::i64(37), Val::i64(-5)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn small_switch_membership_matches_every_byte() {
+        for (cases, expected) in [
+            ("1: block1(yes), 0: block1(yes)", "icmp ule"),
+            ("42: block1(yes), 40: block1(yes), 41: block1(yes)", "isub "),
+            ("254: block1(yes), 255: block1(yes)", "icmp uge"),
+            ("97: block1(yes), 65: block1(yes)", "band "),
+            ("0: block1(yes), 9: block1(yes)", "switch "),
+            ("1: block1(yes), 3: block1(yes), 3: block1(yes)", "switch "),
+            ("1: block1(no), 1: block1(yes), 2: block1(yes), 3: block1(yes)", "icmp ule"),
+        ] {
+            check_switch(Type::I8, cases, expected, 0..=255);
+        }
+    }
+
+    #[test]
+    fn small_switch_respects_distinct_payloads_and_the_top_word_bit() {
+        check_switch(Type::I64, "0: block1(tag), 1: block1(yes)", "switch ", [0, 1, 2]);
+        check_switch(Type::I64, "9223372036854775809: block1(yes), 1: block1(yes)", "band ",
+            [0, 1, 2, 1 << 63, (1 << 63) + 1, u64::MAX]);
+        check_switch(Type::I64, "18446744073709551615: block1(yes), 18446744073709551614: block1(yes)", "icmp uge",
+            [0, u64::MAX - 2, u64::MAX - 1, u64::MAX]);
+    }
 }
