@@ -76,6 +76,51 @@ struct Fixup {
     src: u32,
 }
 
+impl FixKind {
+    fn table_entry(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Jt8 { base, .. } => Some((base, 1)),
+            Self::Jt16 { base, .. } => Some((base, 2)),
+            Self::Jt32 { base } => Some((base, 4)),
+            _ => None,
+        }
+    }
+}
+
+impl Fixup {
+    fn target(self, ec: &EmitCtx) -> Option<u32> {
+        match self.kind {
+            FixKind::Gone => None,
+            FixKind::B26At | FixKind::B19At | FixKind::B14At => Some(self.label),
+            _ => Some(ec.label_off[ec.forward[self.label as usize] as usize]),
+        }
+    }
+}
+
+fn word_at(code: &[u8], offset: u32) -> Option<u32> {
+    Some(u32::from_le_bytes(*code.get(offset as usize..)?.first_chunk()?))
+}
+
+/// The indexed load in the four instructions immediately before a jump
+/// table. Return its selector register and X/UXTW addressing option.
+fn jump_table_index(code: &[u8], base: u32, width: u32) -> Option<(u32, u32)> {
+    let adr = base.checked_sub(16)?;
+    let load = word_at(code, adr + 4)?;
+    let index = load >> 16 & 31;
+    let extend = load >> 13 & 7;
+    let (op, add) = match width {
+        1 => (LoadOp::U8, enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2)),
+        2 => (LoadOp::S16X, enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2)),
+        _ => (LoadOp::S32, enc_alu_rrr(AluOp::Add, Size::X, 16, 16, 17)),
+    };
+    (matches!(extend, 2 | 3)
+        && word_at(code, adr) == Some(enc_adr(16, 16))
+        && load == enc_ldst_reg(ldst_base_load(op), 17, 16, index, extend, width > 1)
+        && word_at(code, adr + 8) == Some(add)
+        && word_at(code, adr + 12) == Some(enc_br(16)))
+        .then_some((index, extend))
+}
+
 /// Per-thread emission scratch.
 #[derive(Default)]
 pub struct EmitCtx {
@@ -102,6 +147,7 @@ pub struct EmitCtx {
     pool: Vec<Literal>,
     /// (offset of the literal load, pool index)
     pool_fix: Vec<(u32, u32)>,
+    value_pool: value_tables::Pool,
     /// (offset of the call, landing pad label, catch) per unwind edge.
     call_sites: Vec<(u32, u32, bool)>,
     /// (offset of the call, packed source location): line-table rows.
@@ -374,6 +420,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.relocs.clear();
         ec.pool.clear();
         ec.pool_fix.clear();
+        ec.value_pool.clear();
         ec.call_sites.clear();
         ec.block_cold.clear();
         ec.dead_ends.clear();
@@ -439,8 +486,12 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         // that stay off, as for long branches.)
         num_insts -= merge_jump_tails(ec, long != 0 || !far_tests.is_empty());
         num_insts -= fold_uniform_jump_tables(ec);
-        if !no_pool {
-            num_insts -= value_tables::fold(ec);
+        num_insts -= value_tables::fold(ec, !frame.needs_frame, !no_pool);
+        if !lc.has_calls {
+            fold_small_jump_tables(ec, &mut num_insts);
+        }
+        if !frame.needs_frame {
+            num_insts -= fold_leaf_returns(ec);
         }
         // Resolve fixups.
         let mut ok = true;
@@ -450,11 +501,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         let mut new_far: Vec<u32> = Vec::new();
         let mut widen: Vec<u32> = Vec::new();
         for fx in ec.fixups.iter() {
-            let target = match fx.kind {
-                FixKind::Gone => continue,
-                FixKind::B26At | FixKind::B19At | FixKind::B14At => fx.label,
-                _ => ec.label_off[ec.forward[fx.label as usize] as usize],
-            };
+            let Some(target) = fx.target(ec) else { continue };
             if target == NONE {
                 return err(format!("unbound label {}", fx.label));
             }
@@ -535,6 +582,11 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
         }
         if ok {
+            let Some(value_align) = ec.value_pool.append(&mut ec.code) else {
+                no_pool = true;
+                continue;
+            };
+            align = align.max(value_align);
             let frame_code = compact_unwind(&frame);
             let unwind = if frame.ms && frame.needs_frame {
                 ec.win_epilogues.sort_unstable();
@@ -1663,22 +1715,16 @@ fn fuse_pre_index(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, stat
 /// instruction. Keep any preceding bounds guard, but replace the table's
 /// address/load/add/indirect-branch sequence with one direct branch.
 fn fold_uniform_jump_tables(ec: &mut EmitCtx) -> u32 {
-    let entry = |kind: FixKind| match kind {
-        FixKind::Jt8 { base, .. } => Some((base, 1)),
-        FixKind::Jt16 { base, .. } => Some((base, 2)),
-        FixKind::Jt32 { base } => Some((base, 4)),
-        _ => None,
-    };
     let mut cuts = Vec::new();
     let mut branches = Vec::new();
     let mut k = 0;
     while k < ec.fixups.len() {
-        let Some((base, width)) = entry(ec.fixups[k].kind) else { k += 1; continue };
+        let Some((base, width)) = ec.fixups[k].kind.table_entry() else { k += 1; continue };
         let first = k;
         let label = ec.fixups[k].label;
         let target = ec.label_off[ec.forward[label as usize] as usize];
         let mut same = target != NONE;
-        while k < ec.fixups.len() && entry(ec.fixups[k].kind) == Some((base, width)) {
+        while k < ec.fixups.len() && ec.fixups[k].kind.table_entry() == Some((base, width)) {
             same &= ec.label_off[ec.forward[ec.fixups[k].label as usize] as usize] == target;
             k += 1;
         }
@@ -1703,6 +1749,113 @@ fn fold_uniform_jump_tables(ec: &mut EmitCtx) -> u32 {
     ec.fixups.extend(branches);
     remove_code(ec, &cuts, &state);
     3 * cuts.len() as u32
+}
+
+/// In a leaf function, where dispatch can dominate a small case body,
+/// four in-range indices fit a two-bit decision tree, with a test of bit
+/// 2 for a fifth. The branches fit in the old dispatch and table.
+fn fold_small_jump_tables(ec: &mut EmitCtx, num_insts: &mut u32) {
+    use smallvec::SmallVec;
+
+    let mut cuts = Vec::new();
+    let mut branches = Vec::new();
+    let mut entries = None;
+    let mut k = 0;
+    while k < ec.fixups.len() {
+        let Some((base, width)) = ec.fixups[k].kind.table_entry() else { k += 1; continue };
+        let first = k;
+        while k < ec.fixups.len() && ec.fixups[k].kind.table_entry() == Some((base, width)) { k += 1; }
+        let n = k - first;
+        if !(4..=5).contains(&n) { continue; }
+        let Some((idx, _)) = jump_table_index(&ec.code, base, width) else { continue };
+        let table = &ec.fixups[first..k];
+        let adr = base - 16;
+        let end = align_up(base + n as u32 * width, 4);
+        if table.iter().enumerate().any(|(i, fx)| fx.at != base + i as u32 * width) { continue; }
+        let entries = entries.get_or_insert_with(|| {
+            let mut incoming = ec.label_off.clone();
+            incoming.extend(ec.fixups.iter().filter_map(|&f| f.target(ec)));
+            incoming.sort_unstable();
+            incoming
+        });
+        if entries.get(entries.partition_point(|&p| p <= adr)).is_some_and(|&p| p < end) { continue; }
+
+        let targets: SmallVec<[u32; 5]> = table.iter().map(|&f| f.target(ec).unwrap()).collect();
+        let mut code = SmallVec::<[(u32, Option<(u32, FixKind)>); 6]>::new();
+        let test = |bit, set, t| (enc_tbz(set, idx, bit, 0), Some((t, FixKind::B14At)));
+        if n == 5 { code.push(test(2, true, targets[4])); }
+        let swap = targets[..2].contains(&end);
+        code.push((enc_tbz(!swap, idx, 1, 12), None));
+        let (first_pair, last_pair) = if swap { (2, 0) } else { (0, 2) };
+        code.push(test(0, true, targets[first_pair + 1]));
+        code.push((enc_b(0), Some((targets[first_pair], FixKind::B26At))));
+        let (even, odd) = (targets[last_pair], targets[last_pair + 1]);
+        if odd == end {
+            code.push(test(0, false, even));
+        } else {
+            code.push(test(0, true, odd));
+            if even != end { code.push((enc_b(0), Some((even, FixKind::B26At)))); }
+        }
+        let fits = code.iter().enumerate().all(|(i, &(w, target))| {
+            target.is_none_or(|(t, _)| {
+                t != NONE && patch_branch(w, i64::from(t) - i64::from(adr + 4 * i as u32)).is_some()
+            })
+        });
+        if !fits { continue; }
+        for fx in &mut ec.fixups[first..k] { fx.kind = FixKind::Gone; }
+        for (i, &(w, target)) in code.iter().enumerate() {
+            let at = adr + 4 * i as u32;
+            ec.code[at as usize..at as usize + 4].copy_from_slice(&w.to_le_bytes());
+            if let Some((label, kind)) = target {
+                branches.push(Fixup { at, label, kind, src: NONE });
+            }
+        }
+        *num_insts += code.len() as u32 - 4;
+        let start = adr + 4 * code.len() as u32;
+        debug_assert!(start <= end);
+        if start < end { cuts.push((start, end, start, start)); }
+    }
+    ec.fixups.extend(branches);
+    if cuts.is_empty() { return; }
+    cuts.sort_unstable();
+    let mut state = vec![0; ec.code.len() / 4];
+    for &(start, end, _, _) in &cuts { state[start as usize / 4..end as usize / 4].fill(1); }
+    remove_code(ec, &cuts, &state);
+}
+
+/// A direct jump to a bare RET can itself return in a frameless function.
+/// Keep any RET that other paths can still reach.
+fn fold_leaf_returns(ec: &mut EmitCtx) -> u32 {
+    let mut targets = Vec::new();
+    for i in 0..ec.fixups.len() {
+        let fx = ec.fixups[i];
+        if !matches!(fx.kind, FixKind::B26 | FixKind::B26At) || word_at(&ec.code, fx.at) != Some(enc_b(0)) {
+            continue;
+        }
+        let target = fx.target(ec).unwrap();
+        if word_at(&ec.code, target) != Some(RET) { continue; }
+        ec.code[fx.at as usize..fx.at as usize + 4].copy_from_slice(&RET.to_le_bytes());
+        ec.fixups[i].kind = FixKind::Gone;
+        targets.push(target);
+    }
+    if targets.is_empty() { return 0; }
+    targets.sort_unstable();
+    targets.dedup();
+    let mut incoming: Vec<_> = ec.fixups.iter().filter_map(|&f| f.target(ec)).collect();
+    incoming.extend(ec.call_sites.iter().map(|&(_, pad, _)| ec.label_off[ec.forward[pad as usize] as usize]));
+    incoming.extend(ec.relocs.iter().map(|r| r.offset));
+    incoming.sort_unstable();
+    let cuts: Vec<_> = targets.into_iter().filter(|&at| {
+        starts_run(&ec.code, at)
+            // A long conditional branch still skips its now-replaced B.
+            && (at < 8 || !is_hop(word_at(&ec.code, at - 8).unwrap()))
+            && incoming.binary_search(&at).is_err()
+    }).map(|at| (at, at + 4, at, at)).collect();
+    if cuts.is_empty() { return 0; }
+    let mut state = vec![0; ec.code.len() / 4];
+    for &(at, _, _, _) in &cuts { state[at as usize / 4] = 1; }
+    remove_code(ec, &cuts, &state);
+    cuts.len() as u32
 }
 
 /// Removes the code of `merges` (by position: start and end of the removed
@@ -1747,6 +1900,7 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
         for f in ec.pool_fix.iter_mut() {
             f.0 = shift(f.0);
         }
+        ec.value_pool.shift_positions(shift);
         for c in ec.call_sites.iter_mut() {
             if c.0 != NONE {
                 c.0 = shift(c.0);
@@ -2600,7 +2754,10 @@ fn copyable_result(mi: &mut MInst) -> Option<&mut Reg> {
         | MInst::AluRRImm12 { rd, .. } | MInst::AluRRImmLogic { rd, .. } | MInst::AluRRRR { rd, .. }
         | MInst::BitRR { rd, .. } | MInst::Bfm { rd, .. } | MInst::Extr { rd, .. }
         | MInst::LoadConst { rd, .. } | MInst::Mov { rd, .. } | MInst::CSel { rd, .. }
-        | MInst::Load { rd, .. } | MInst::StackAddr { rd, .. } | MInst::SymbolAddr { rd, .. } => Some(rd),
+        | MInst::Load { rd, .. } | MInst::StackAddr { rd, .. } | MInst::SymbolAddr { rd, .. }
+        | MInst::MovFromFpu { rd, .. } | MInst::FpuToInt { rd, .. }
+        | MInst::VecGetHi { rd, .. } | MInst::VecUmov { rd, .. } => Some(rd),
+        MInst::LoadAcquire { rt, .. } => Some(rt),
         _ => None,
     }
 }
@@ -2642,12 +2799,13 @@ fn copy_producer(
     None
 }
 
-/// Coalesce a physical definition and a copy across up to three unrelated
+/// Coalesce a physical definition and a copy across up to seven unrelated
 /// instructions or allocator edits. Keep instruction indices intact for
 /// rematerialization and branch fixups. A self-copy emits no code.
 fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
     let int = |r: PReg| is_ra_preg(r) && !is_fpr(r);
-    let mut recent = std::collections::VecDeque::with_capacity(4);
+    const WINDOW: usize = 8;
+    let mut recent = std::collections::VecDeque::with_capacity(WINDOW);
     for mb in &lc.mblocks {
         recent.clear();
         let mut k = edits.partition_point(|e| e.gap < mb.start);
@@ -2688,7 +2846,7 @@ fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
                         }
                     }
                 }
-                if recent.len() == 4 { recent.pop_front(); }
+                if recent.len() == WINDOW { recent.pop_front(); }
                 recent.push_back(site);
             }
         }
@@ -3024,7 +3182,7 @@ impl Emitter<'_> {
     /// Emit a full register copy from its original source. For example, two
     /// live copies of x0 can both read x0 without depending on one another.
     fn copy(&mut self, d: PReg, s: PReg) {
-        if d == s {
+        if d == s || s == XZR && self.constants.get(d) == Some(0) {
             self.removed_moves += 1;
             return;
         }
@@ -4273,24 +4431,25 @@ impl Emitter<'_> {
                     }
                 }
             }
-            MInst::JumpTable { idx, start, len } => {
+            MInst::JumpTable { idx, sz, start, len } => {
                 // The table follows the `br`. Its entries are offsets from
                 // the table to the targets: in instructions, as unsigned
                 // bytes (targets within 1 KB after the table, the usual
                 // case) or signed halfwords, else in bytes as words.
                 let level = self.jt_wide.iter().find(|e| e.0 == start).map_or(0, |e| e.1);
+                let extend = if sz == Size::W { 2 } else { 3 }; // UXTW or LSL
                 self.put(enc_adr(16, 16));
                 match level {
                     0 => {
-                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, h(idx), 3, false));
+                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, h(idx), extend, false));
                         self.put(enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2));
                     }
                     1 => {
-                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::S16X), 17, 16, h(idx), 3, true));
+                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::S16X), 17, 16, h(idx), extend, true));
                         self.put(enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2));
                     }
                     _ => {
-                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::S32), 17, 16, h(idx), 3, true));
+                        self.put(enc_ldst_reg(ldst_base_load(LoadOp::S32), 17, 16, h(idx), extend, true));
                         self.put(enc_alu_rrr(AluOp::Add, Size::X, 16, 16, 17));
                     }
                 }
@@ -4778,6 +4937,30 @@ mod branch_tests {
         assert!(matches!(f(0), (0, 20, B19At)), "{:?}", f(0));
         assert!(matches!(f(1), (4, 16, B19At)), "{:?}", f(1));
         assert!(matches!(f(3), (16, 16, B26At)), "{:?}", f(3));
+    }
+
+    #[test]
+    fn leaf_returns_replace_jumps_and_keep_shared_targets() {
+        use super::FixKind::*;
+        let words = [enc_bcond(Cond::Eq, 0), enc_b(0), RET_WORD, RET_WORD];
+        for (target, removed) in [(8, 1), (12, 0)] {
+            let mut ec = ctx(&words, &[8, 12], &[(0, target, B19At), (4, 1, B26)]);
+            assert_eq!(super::fold_leaf_returns(&mut ec), removed);
+            assert!(matches!(ec.fixups[1].kind, Gone));
+            assert_eq!(super::word_at(&ec.code, 4), Some(RET_WORD));
+            assert_eq!(ec.code.len(), 16 - 4 * removed as usize);
+        }
+        let mut ec = ctx(&words, &[8, 12], &[(0, 0, B19), (4, 1, B26)]);
+        ec.call_sites.push((super::NONE, 1, false));
+        assert_eq!(super::fold_leaf_returns(&mut ec), 0);
+        assert_eq!(super::word_at(&ec.code, 12), Some(RET_WORD));
+
+        // The B's taken path returns directly, while the inverse bit
+        // test still hops over it to the original RET.
+        let words = [enc_tbz(false, 0, 62, 8), enc_b(0), RET_WORD];
+        let mut ec = ctx(&words, &[8], &[(4, 0, B26)]);
+        assert_eq!(super::fold_leaf_returns(&mut ec), 0);
+        assert_eq!(ec.code, bytes(&[words[0], RET_WORD, RET_WORD]));
     }
 
     #[test]

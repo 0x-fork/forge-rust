@@ -708,7 +708,7 @@ pub enum MInst {
     CondBr { kind: CondBrKind, taken: u32, not_taken: u32 },
     /// Indirect jump through an inline table; `idx` must be in range and
     /// zero-extended to 64 bits. Targets are `jt_targets[start..start+len]`.
-    JumpTable { idx: Reg, start: u32, len: u32 },
+    JumpTable { idx: Reg, sz: Size, start: u32, len: u32 },
     /// `after_noreturn`: the instruction before it is a call that never
     /// returns; no code is emitted when that call is what precedes it.
     Trap { code: u16, after_noreturn: bool },

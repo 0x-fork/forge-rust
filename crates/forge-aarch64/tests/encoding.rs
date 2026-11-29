@@ -9,9 +9,13 @@ use forge_aarch64::inst::*;
 use object::{Object, ObjectSection};
 
 fn assemble(asm: &str) -> Option<Vec<u32>> {
+    assemble_for("arm64-apple-darwin", asm)
+}
+
+fn assemble_for(triple: &str, asm: &str) -> Option<Vec<u32>> {
     let compiler = if cfg!(target_os = "macos") { "cc" } else { "clang" };
     let mut child = match Command::new(compiler)
-        .args(["-target", "arm64-apple-darwin", "-c", "-x", "assembler", "-march=armv8.1-a+lse", "-", "-o", "-"])
+        .args(["-target", triple, "-c", "-x", "assembler", "-march=armv8.1-a+lse", "-", "-o", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -26,12 +30,12 @@ fn assemble(asm: &str) -> Option<Vec<u32>> {
     let out = std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(asm.as_bytes()));
         let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "assembler failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{triple} assembler failed:\n{}", String::from_utf8_lossy(&out.stderr));
         writer.join().unwrap().unwrap();
         out
     });
     let file = object::File::parse(out.stdout.as_slice()).unwrap();
-    let text = file.section_by_name("__text").unwrap();
+    let text = file.section_by_name(if triple.contains("darwin") { "__text" } else { ".text" }).unwrap();
     let bytes = text.data().unwrap();
     Some(bytes.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
 }
@@ -1591,4 +1595,358 @@ block7:
         assert!(w[..pc].iter().any(|&w| w & 0xff00_0010 == 0x5400_0000), "{triple} lost default guard");
         assert!(cf.relocs.is_empty());
     }
+}
+
+const AARCH64_TARGETS: [&str; 3] = [
+    "aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc",
+];
+
+const LOOKUP_VALUES: [(&str, &str, [u64; 4]); 9] = [
+    ("ldrb", "w", [0, 255, 17, 201]),
+    ("ldrsb", "w", [0xffff_ff80, 127, 0xffff_ffff, 0]),
+    ("ldrsb", "x", [-128i64 as u64, 127, u64::MAX, 0]),
+    ("ldrh", "w", [0, 256, 65535, 777]),
+    ("ldrsh", "w", [0xffff_8000, 32767, 0xffff_9000, 200]),
+    ("ldrsh", "x", [-32768i64 as u64, 32767, -17i64 as u64, 256]),
+    ("ldr", "w", [0x01ff_cc04, 0x1214_7856, 0xffff_ffff, 0x1020_0408]),
+    ("ldrsw", "x", [-1_048_000i64 as u64, 1_000_000, i32::MIN as i64 as u64, -17i64 as u64]),
+    ("ldr", "x", [0x1234_5678_9abc_def0, 0xfffe_10f0_1234_6789, 0x8000_0000_4000_0000, 0x00df_0000_2000_3333]),
+];
+
+fn constant_switch(name: &str, values: [u64; 4]) -> String {
+    constant_cases(name, &[0, 1, 2, 3], &values)
+}
+
+fn constant_cases(name: &str, tags: &[u32], values: &[u64]) -> String {
+    use std::fmt::Write as _;
+    assert_eq!(tags.len(), values.len());
+    let miss = tags.len() + 1;
+    let cases = tags.iter().enumerate().map(|(i, tag)| format!("{tag}: block{}", i + 1)).collect::<Vec<_>>().join(", ");
+    let mut ir = format!("func @{name}(i32) -> i64 export {{\nblock0(tag: i32):\n  switch tag, block{miss} [{cases}]\n");
+    for (i, v) in (1..).zip(values) {
+        writeln!(ir, "block{i}:\n  v{i} = iconst.i64 {v}\n  return v{i}").unwrap();
+    }
+    write!(ir, "block{miss}:\n  miss = iconst.i64 37\n  return miss\n}}").unwrap();
+    ir
+}
+
+#[test]
+fn returning_switches_use_the_narrowest_lossless_lookup() {
+    for triple in AARCH64_TARGETS {
+        for (case, (mnemonic, reg, values)) in LOOKUP_VALUES.into_iter().enumerate() {
+            let cf = compile_one(triple, &constant_switch("pick", values), "pick");
+            let words = code_words(&cf.code);
+            assert!(!words.contains(&enc_br(16)), "{triple} {case}: {words:08x?}");
+            let adr = words.iter().position(|&w| w & 0x9f00_001f == 0x1000_0010).unwrap();
+            let off = ((words[adr] >> 5 & 0x7ffff) as usize) * 4;
+            let k = adr * 4 + off;
+            let log2 = match case { 0..=2 => 0, 3..=5 => 1, 6..=7 => 2, _ => 3 };
+            let width = 1 << log2;
+            let idx = (words[adr + 1] >> 16) & 31;
+            let rd = words[adr + 1] & 31;
+            let suffix = if log2 == 0 { String::new() } else { format!(" #{log2}") };
+            let asm = format!("adr x16, .+{off}\n{mnemonic} {reg}{rd}, [x16, w{idx}, uxtw{suffix}]");
+            if let Some(expected) = assemble_for(triple, &asm) {
+                assert_eq!(&words[adr..adr + 2], expected, "{triple}: {asm}");
+            }
+            assert_eq!(words[adr + 2], RET_WORD);
+            assert_eq!(k % width, 0);
+            assert_eq!(cf.code.len(), (k + 4 * width).next_multiple_of(4), "{triple} {case}: dead literals");
+            for (i, n) in values.into_iter().enumerate() {
+                assert_eq!(&cf.code[k + width * i..k + width * (i + 1)], &n.to_le_bytes()[..width]);
+            }
+            assert!(cf.relocs.is_empty());
+        }
+    }
+}
+
+const PAIR_VALUES: [u64; 4] = [0x0102_0304, 1 << 50, 0x0102_0304, 1 << 50];
+
+#[test]
+fn constant_pair_switches_use_register_bitmaps() {
+    for triple in AARCH64_TARGETS {
+        for (values, boolean) in [([0, 1, 0, 1], true), (PAIR_VALUES, false)] {
+            let cf = compile_one(triple, &constant_switch("pick", values), "pick");
+            let w = code_words(&cf.code);
+            assert_eq!(w.len(), cf.num_insts as usize, "{triple}: {w:08x?}");
+            assert!(!w.contains(&enc_br(16)), "{triple}: {w:08x?}");
+            let lsr = w.iter().position(|&w| w == enc_alu_rrr(AluOp::Lsrv, Size::W, 16, 16, 0)).unwrap();
+            if boolean
+                && let Some(expected) = assemble_for(triple, "mov w16, #10\nlsr w16, w16, w0\nubfx w0, w16, #0, #1")
+            {
+                assert_eq!(&w[lsr - 1..lsr + 2], expected, "{triple}");
+            }
+        }
+    }
+}
+
+const HOLED_TAGS: [u32; 6] = [10, 11, 12, 14, 15, 16];
+const HOLED_VALUES: [u64; 6] = [1, 2, 3, 4, 5, 6];
+
+#[test]
+fn lookup_copies_the_value_of_a_shared_default_into_holes() {
+    let src = constant_cases("holed", &HOLED_TAGS, &HOLED_VALUES);
+    for triple in AARCH64_TARGETS {
+        let cf = compile_one(triple, &src, "holed");
+        let w = code_words(&cf.code);
+        assert!(!w.contains(&enc_br(16)), "{triple}: {w:08x?}");
+        assert!(cf.code.ends_with(&[1, 2, 3, 37, 4, 5, 6, 0]), "{triple}: {w:08x?}");
+    }
+}
+
+const MEMBERSHIP_SWITCH: &str = "func @member(i64, i64, i64) -> i64 export {
+block0(tag: i64, hit: i64, miss: i64):
+  switch tag, block2(miss) [1001: block1(hit), 1005: block1(hit), 1064: block1(hit)]
+block1(r: i64):
+  return r
+block2(d: i64):
+  return d
+}";
+
+const RANGE_SWITCH: &str = "func @range(i64, i64, i64) -> i64 export {
+block0(tag: i64, hit: i64, miss: i64):
+  switch tag, block2(miss) [100: block1(hit), 101: block1(hit), 102: block1(hit), 103: block1(hit)]
+block1(r: i64):
+  return r
+block2(d: i64):
+  return d
+}";
+
+const TWO_TARGET_SWITCH: &str = "func @two_targets(i64, i64, i64, i64) -> i64 export {
+block0(tag: i64, first: i64, second: i64, miss: i64):
+  switch tag, block3(miss) [0: block1(first), 1: block2(second), 2: block1(first), 3: block2(second), 4: block1(first)]
+block1(a: i64):
+  return a
+block2(b: i64):
+  return b
+block3(d: i64):
+  return d
+}";
+
+const SWITCH_ARGUMENTS: &str = "func @switch_args(i8, i64, i64) -> i64 export {
+block0(tag: i8, a: i64, b: i64):
+  switch tag, block2(b) [1: block1(a), 1: block1(b), 2: block1(b), 3: block1(a), 4: block1(b), 5: block1(a), 300: block1(a)]
+block1(r: i64):
+  return r
+block2(miss: i64):
+  return miss
+}";
+
+const SPARSE_SWITCH: &str = "func @sparse(i32, i64) -> i64 export {
+block0(tag: i32, p: i64):
+  switch tag, block6 [0: block1, 2: block2, 5: block3, 8: block4, 11: block5]
+block1:
+  a = load.i64 p
+  return a
+block2:
+  b = load.i64 p+8
+  return b
+block3:
+  c = load.i64 p+16
+  return c
+block4:
+  d = load.i64 p+24
+  return d
+block5:
+  e = load.i64 p+32
+  return e
+block6:
+  z = iconst.i64 99
+  return z
+}";
+
+fn dense_switch() -> String {
+    SPARSE_SWITCH.replace("@sparse", "@dense")
+        .replace("2: block2, 5: block3, 8: block4, 11: block5", "1: block2, 2: block3, 3: block4, 4: block5")
+}
+
+#[test]
+fn grouped_switches_use_direct_branches_and_bitmaps() {
+    for triple in AARCH64_TARGETS {
+        for (name, src, mask) in [
+            ("member", MEMBERSHIP_SWITCH, true),
+            ("range", RANGE_SWITCH, false),
+            ("two_targets", TWO_TARGET_SWITCH, true),
+            ("switch_args", SWITCH_ARGUMENTS, true),
+        ] {
+            let cf = compile_one(triple, src, name);
+            let w = code_words(&cf.code);
+            assert_eq!(w.len(), cf.num_insts as usize, "{triple} {name}: {w:08x?}");
+            assert!(!w.contains(&enc_br(16)), "{triple} {name}: {w:08x?}");
+            assert_eq!(w.iter().any(|&w| tested_bit(w) == Some(0)), mask, "{triple} {name}: {w:08x?}");
+            if mask {
+                let lsr = *w.iter().find(|&&w| w & 0x7fe0_fc00 == 0x1ac0_2400).unwrap();
+                let dst = lsr & 31;
+                let rn = lsr >> 5 & 31;
+                let rm = lsr >> 16 & 31;
+                let reg = if lsr >> 31 == 0 { "w" } else { "x" };
+                let asm = format!("lsr {reg}{dst}, {reg}{rn}, {reg}{rm}");
+                if let Some(expected) = assemble_for(triple, &asm) { assert_eq!([lsr], expected.as_slice()); }
+            }
+            if name == "range" {
+                assert_eq!(w.iter().filter(|&&w| w & 0xff00_0010 == 0x5400_0000).count(), 1, "{triple}: {w:08x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn five_in_range_cases_dispatch_on_selector_bits() {
+    let src = dense_switch();
+    for triple in AARCH64_TARGETS {
+        let cf = compile_one(triple, &src, "dense");
+        let w = code_words(&cf.code);
+        assert_eq!(w.len(), cf.num_insts as usize, "{triple}: {w:08x?}");
+        assert!(!w.contains(&enc_br(16)), "{triple}: {w:08x?}");
+        assert!(w.iter().any(|&w| tested_bit(w) == Some(2)), "{triple}: {w:08x?}");
+        let decision = *w.iter().find(|&&w| tested_bit(w) == Some(1)).unwrap();
+        let mnemonic = if decision & (1 << 24) == 0 { "tbz" } else { "tbnz" };
+        let reg = decision & 31;
+        if let Some(expected) = assemble_for(triple, &format!("{mnemonic} w{reg}, #1, .+12")) {
+            assert_eq!([decision], expected.as_slice());
+        }
+    }
+}
+
+#[test]
+fn register_masks_feed_tests_and_superset_masks_disappear() {
+    let reg_test = "func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  m = band a, b
+  z = iconst.i64 0
+  c = icmp ne m, z
+  brif c, block1, block2
+block1:
+  return a
+block2:
+  return b
+}";
+    let masked = "func @f(i64) -> i64 export {
+block0(x: i64):
+  a = iconst.i64 6148914691236517205
+  y = band x, a
+  b = iconst.i64 8608480567731124087
+  r = band y, b
+  return r
+}";
+    for triple in AARCH64_TARGETS {
+        let w = code_words(&compile_one(triple, reg_test, "f").code);
+        assert_eq!(w[0], enc_alu_rrr(AluOp::Ands, Size::X, 31, 0, 1));
+        let w = code_words(&compile_one(triple, masked, "f").code);
+        if let Some(expected) = assemble_for(triple, "and x0, x0, #0x5555555555555555\nret") {
+            assert_eq!(w, expected, "{triple}");
+        }
+    }
+}
+
+#[test]
+fn conditional_compares_read_zero_directly() {
+    let src = "func @f(i64, i64, i64) -> i8 export {
+block0(a: i64, b: i64, c: i64):
+  first = icmp slt a, b
+  z = iconst.i64 0
+  second = icmp eq c, z
+  both = band first, second
+  return both
+}";
+    let asm = "cmp x0, x1\nccmp x2, xzr, #0, lt\ncset w0, eq\nret";
+    for triple in AARCH64_TARGETS {
+        let w = code_words(&compile_one(triple, src, "f").code);
+        assert_eq!(w[1], enc_ccmp(Size::X, 2, 31, 0, Cond::Lt));
+        if let Some(expected) = assemble_for(triple, asm) { assert_eq!(w, expected, "{triple}"); }
+    }
+}
+
+#[test]
+fn acquire_and_float_conversion_write_the_return_register() {
+    use forge_aarch64::regs::{vr, xr};
+    let copy = MInst::Mov { rd: xr(0), rm: xr(9) };
+    let ret = MInst::Ret { info: 0 };
+    check_emission(&[&[MInst::LoadAcquire { size: 3, rt: xr(9), rn: xr(1) }, copy, ret]], "ldar x0, [x1]\nret");
+    check_emission(&[&[
+        MInst::FpuToInt { signed: true, isz: Size::X, fsz: FSize::D, rd: xr(9), rn: vr(1) }, copy, ret,
+    ]], "fcvtzs x0, d1\nret");
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn optimized_switches_execute_on_arm64() {
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    let path = std::env::temp_dir().join(format!("forge-aarch64-switch-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let dir = TempDir(path);
+    let mut asm = String::from(".text\n");
+    let mut emit = |name: &str, src: &str| {
+        let cf = compile_one(AARCH64_TARGETS[0], src, name);
+        assert!(cf.relocs.is_empty());
+        writeln!(asm, ".p2align {}\n.globl _{name}\n_{name}:", cf.align.trailing_zeros()).unwrap();
+        for w in code_words(&cf.code) { writeln!(asm, ".long 0x{w:08x}").unwrap(); }
+    };
+    let mut decls = String::new();
+    let mut checks = String::new();
+    for (i, values) in LOOKUP_VALUES.map(|(_, _, values)| values).into_iter()
+        .chain([[0, 1, 0, 1], PAIR_VALUES]).enumerate()
+    {
+        let name = format!("lookup_{i}");
+        emit(&name, &constant_switch(&name, values));
+        writeln!(decls, "uint64_t {name}(uint32_t);").unwrap();
+        for (tag, value) in values.into_iter().enumerate() {
+            writeln!(checks, "assert({name}({tag}) == UINT64_C({value}));").unwrap();
+        }
+        writeln!(checks, "assert({name}(4) == 37 && {name}(UINT32_MAX) == 37);").unwrap();
+    }
+    emit("member", MEMBERSHIP_SWITCH);
+    emit("range", RANGE_SWITCH);
+    emit("two_targets", TWO_TARGET_SWITCH);
+    emit("switch_args", SWITCH_ARGUMENTS);
+    emit("sparse", SPARSE_SWITCH);
+    emit("dense", &dense_switch());
+    emit("holed", &constant_cases("holed", &HOLED_TAGS, &HOLED_VALUES));
+    let c = format!("#include <assert.h>
+#include <stdint.h>
+{decls}
+uint64_t member(uint64_t, uint64_t, uint64_t);
+uint64_t range(uint64_t, uint64_t, uint64_t);
+uint64_t two_targets(uint64_t, uint64_t, uint64_t, uint64_t);
+uint64_t switch_args(uint8_t, uint64_t, uint64_t);
+uint64_t sparse(uint32_t, const uint64_t *);
+uint64_t dense(uint32_t, const uint64_t *);
+uint64_t holed(uint32_t);
+int main(void) {{
+  {checks}
+  for (uint64_t i = 998; i < 1135; ++i) {{
+    uint64_t expected = (i == 1001 || i == 1005 || i == 1064) ? 8 : 19;
+    assert(member(i, 8, 19) == expected);
+  }}
+  assert(member(UINT64_MAX, 8, 19) == 19);
+  for (uint64_t i = 98; i < 106; ++i)
+    assert(range(i, 42, 81) == (i >= 100 && i <= 103 ? 42 : 81));
+  for (uint64_t i = 0; i < 80; ++i)
+    assert(two_targets(i, 41, 55, 69) == (i > 4 ? 69 : (i & 1 ? 55 : 41)));
+  for (unsigned i = 0; i <= UINT8_MAX; ++i)
+    assert(switch_args(i, 17, 26) == (i == 1 || i == 3 || i == 5 ? 17 : 26));
+  const uint64_t data[] = {{10, 11, 12, 13, 14}};
+  for (uint32_t i = 0; i < 15; ++i)
+    assert(sparse(i, data) == (i == 0 ? 10 : i == 2 ? 11 : i == 5 ? 12 : i == 8 ? 13 : i == 11 ? 14 : 99));
+  assert(sparse(UINT32_MAX, data) == 99);
+  for (uint32_t i = 0; i < 25; ++i)
+    assert(dense(i, data) == (i < 5 ? data[i] : 99));
+  for (uint32_t i = 9; i <= 17; ++i)
+    assert(holed(i) == (i >= 10 && i <= 12 ? i - 9 : i >= 14 && i <= 16 ? i - 10 : 37));
+  return 0;
+}}");
+    fs::write(dir.0.join("switches.s"), asm).unwrap();
+    fs::write(dir.0.join("test.c"), c).unwrap();
+    let cc = Command::new("cc").current_dir(&dir.0).args(["switches.s", "test.c", "-o", "test"]).output().unwrap();
+    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    let test = Command::new(dir.0.join("test")).output().unwrap();
+    assert!(test.status.success(), "{}", String::from_utf8_lossy(&test.stderr));
 }

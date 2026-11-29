@@ -138,6 +138,19 @@ struct AuxBlock {
     args: (u32, u32),
 }
 
+#[derive(Clone, Copy)]
+struct SwitchRange {
+    lo: u64,
+    hi: u64,
+    dest: BlockCall,
+}
+
+#[derive(Clone, Copy)]
+enum SwitchTest {
+    Below(u64),
+    InRange(u64, u64),
+}
+
 const NONE: u32 = u32::MAX;
 
 pub struct Lower<'a> {
@@ -1154,31 +1167,6 @@ impl<'a> Lower<'a> {
         rd
     }
 
-    /// `v` (any int <= 64 bits) zero- or sign-extended to 64 bits.
-    fn ext64(&mut self, v: Value, signed: bool) -> Reg {
-        let ty = self.ty(v);
-        if ty.bits() == 64 || (!signed && self.known_zext(v)) {
-            return self.reg(v);
-        }
-        if let Some(c) = self.iconst(v) {
-            let val = if signed { sext_bits(c, ty.bits()) as u64 } else { c };
-            self.consume(v);
-            let r = self.new_int();
-            self.emit(MInst::LoadConst { sz: Size::X, rd: r, value: val });
-            return r;
-        }
-        let rn = self.reg(v);
-        let rd = self.new_int();
-        if signed {
-            self.emit(MInst::Bfm { signed: true, sz: Size::X, rd, rn, immr: 0, imms: (ty.bits() - 1) as u8 });
-        } else if ty.bits() == 32 {
-            self.emit(MInst::AluRRR { op: AluOp::Orr, sz: Size::W, rd, rn: zr(), rm: rn });
-        } else {
-            self.emit(MInst::Bfm { signed: false, sz: Size::W, rd, rn, immr: 0, imms: (ty.bits() - 1) as u8 });
-        }
-        rd
-    }
-
     fn load_const(&mut self, sz: Size, value: u64) -> Reg {
         let r = self.new_int();
         self.emit(MInst::LoadConst { sz, rd: r, value });
@@ -1447,7 +1435,7 @@ impl<'a> Lower<'a> {
                 Ok(none)
             }
             InstData::Switch { arg, table } => {
-                self.lower_switch(arg, table, inst)?;
+                self.lower_switch(arg, table);
                 Ok(none)
             }
             InstData::Return { args } => {
@@ -1622,6 +1610,7 @@ impl<'a> Lower<'a> {
                 }
                 // brif (x & (1 << k)): tbnz.
                 InstData::Binary { op: BinaryOp::Band, args: [x, m] } => {
+                    let (x, m) = if self.iconst(m).is_some() { (x, m) } else { (m, x) };
                     if let Some(k) = self.iconst(m)
                         && k.is_power_of_two()
                         && (k.trailing_zeros()) < self.ty(x).bits()
@@ -1633,6 +1622,9 @@ impl<'a> Lower<'a> {
                     }
                     if let Some(r) = self.var_bit(d, [x, m]) {
                         return CondBrKind::TestBit(r, 0, true);
+                    }
+                    if self.tst_of(cond, Some(user)) {
+                        return CondBrKind::Cond(Cond::Ne);
                     }
                 }
                 _ => {}
@@ -1791,9 +1783,8 @@ impl<'a> Lower<'a> {
         Some(int_cond(cc))
     }
 
-    /// `a` is `x & m` with `m` a bitmask immediate:
-    /// emits `tst x, #m` (Z set when `a` is zero) and returns true; else
-    /// false, with nothing fused or emitted.
+    /// Emit TST for an AND used as a condition. A register test of a
+    /// narrow type needs at least one operand with the other bits clear.
     fn tst_of(&mut self, a: Value, user: Option<Inst>) -> bool {
         let bits = self.ty(a).bits();
         if bits > 64 {
@@ -1805,27 +1796,38 @@ impl<'a> Lower<'a> {
             return false;
         }
         let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d) else { return false };
-        let (x, m) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
-        let Some(mask) = self.iconst(m) else { return false };
+        let (x, m) = if self.iconst(args[0]).is_some() { (args[1], args[0]) } else { (args[0], args[1]) };
         let sz = if bits == 64 { Size::X } else { Size::W };
-        let Some(imm) = logical_imm(mask, sz.bits()) else { return false };
-        let (rn, imm) = if user.is_some_and(|u| self.fusable(a, u) == Some(d)) && mask.is_power_of_two() {
+        let single = user.is_some_and(|u| self.fusable(a, u) == Some(d));
+        if let Some(mask) = self.iconst(m)
+            && let Some(imm) = logical_imm(mask, sz.bits())
+        {
+            if single {
+                self.fuse(d);
+                self.consume(m);
+            } else {
+                // A repeated compare can read the source directly each
+                // time. DCE drops the AND when all uses do so.
+                self.consume(a);
+                self.c.uses[self.f.resolve(x).index()] += 1;
+            }
+            let (rn, bits) = if single && mask.is_power_of_two() {
+                let (rn, bit) = self.bit_source(x, mask.trailing_zeros(), d);
+                (rn, logical_imm(1u64 << bit, sz.bits()).unwrap())
+            } else {
+                (self.reg_for_bits(x, mask), imm)
+            };
+            self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd: zr(), rn, bits });
+            return true;
+        }
+        if single && (bits >= 32 || self.known_zext32(x) || self.known_zext32(m)) {
             self.fuse(d);
-            self.consume(m);
-            let (rn, bit) = self.bit_source(x, mask.trailing_zeros(), d);
-            // (A single bit below the width is always a bitmask immediate.)
-            (rn, logical_imm(1u64 << bit, sz.bits()).expect("single-bit mask"))
-        } else {
-            // Repeated selects on the same comparison each request its
-            // flags. Read the source directly each time. If this was the
-            // last use of the AND, ordinary dead-code removal drops it.
-            self.consume(a);
-            let x = self.f.resolve(x);
-            self.c.uses[x.index()] += 1;
-            (self.reg_for_bits(x, mask), imm)
-        };
-        self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd: zr(), rn, bits: imm });
-        true
+            let rn = self.reg(x);
+            let rm = self.reg(m);
+            self.emit(MInst::AluRRR { op: AluOp::Ands, sz, rd: zr(), rn, rm });
+            return true;
+        }
+        false
     }
 
     /// `icmp ne (x & (1 << j)), 0` as a value, the `and` only feeding it:
@@ -1913,6 +1915,9 @@ impl<'a> Lower<'a> {
                                 self.consume(b);
                                 return CondBrKind::TestBit(r, 0, cc == IntCC::Ne);
                             }
+                            if self.tst_and(cc, a, b, Some(icmp)).is_some() {
+                                return CondBrKind::Cond(int_cond(cc));
+                            }
                         }
                         self.consume(b);
                         let r = self.reg(a);
@@ -1939,6 +1944,9 @@ impl<'a> Lower<'a> {
                         self.consume(m);
                         let (r, bit) = self.bit_source(x, mask.trailing_zeros(), d);
                         return CondBrKind::TestBit(r, bit, cc == IntCC::Ne);
+                    }
+                    if self.tst_and(cc, a, b, Some(icmp)).is_some() {
+                        return CondBrKind::Cond(int_cond(cc));
                     }
                 }
                 self.consume(b);
@@ -2269,7 +2277,20 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn lower_switch(&mut self, arg: Value, table: SwitchRef, inst: Inst) -> R<()> {
+    fn same_switch_edge(&self, a: BlockCall, b: BlockCall) -> bool {
+        a.block == b.block && a.args.len() == b.args.len()
+            && self.f.list(a.args).iter().zip(self.f.list(b.args)).all(|(&a, &b)| {
+                self.f.resolve(a) == self.f.resolve(b) || self.iconst(a).is_some_and(|v| self.iconst(b) == Some(v))
+            })
+    }
+
+    fn discard_switch_edge(&mut self, edge: BlockCall) {
+        for &v in self.f.list(edge.args) {
+            self.consume(v);
+        }
+    }
+
+    fn lower_switch(&mut self, arg: Value, table: SwitchRef) {
         let f = self.f;
         let data = &f.switches[table.index()];
         let mut cases = std::mem::take(&mut self.c.cases);
@@ -2277,79 +2298,161 @@ impl<'a> Lower<'a> {
         cases.extend(data.cases.iter().copied());
         cases.sort_by_key(|c| c.0);
         let default = data.default;
-        if cases.is_empty() {
-            // Degenerates to a jump; reuse the edge machinery.
-            let t = self.edge_target(default);
-            self.emit(MInst::Jump { target: t });
-            self.c.cases = cases;
-            return Ok(());
-        }
-        let _ = inst;
-        let n = cases.len() as u64;
-        let min = cases[0].0;
-        let max = cases[cases.len() - 1].0;
-        let range = max.wrapping_sub(min).wrapping_add(1);
-        if n >= 4 && range != 0 && range <= 3 * n && range <= 1 << 16 {
-            // Dense: bounds check + jump table, unless the front end
-            // guarantees that the default can never be reached.
-            let default_insts = f.block_insts(default.block);
-            let exhaustive = self.decls.unreachable_traps && f.list(default.args).is_empty()
-                && default_insts.len() == 1
-                && matches!(*f.inst(default_insts[0]), InstData::Trap { code } if code.0 == 1);
-            let sel = self.ext64(arg, false);
-            let idx = if min == 0 {
-                sel
-            } else {
-                let rd = self.new_int();
-                if let Some((imm, lsl12)) = imm12(min) {
-                    self.emit(MInst::AluRRImm12 { op: AluOp::Sub, sz: Size::X, rd, rn: sel, imm, lsl12 });
-                } else {
-                    let c = self.load_const(Size::X, min);
-                    self.emit(MInst::AluRRR { op: AluOp::Sub, sz: Size::X, rd, rn: sel, rm: c });
-                }
-                rd
-            };
-            let guarded = if exhaustive {
-                None
-            } else {
-                let def_main = self.edge_target_ex(default, true);
-                let jt_id = self.new_mblock_id();
-                self.cmp_imm(idx, range - 1, Size::X);
-                self.emit(MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken: def_main, not_taken: jt_id });
-                let main_cur = std::mem::take(&mut self.c.cur);
-                self.dup_args(default);
-                Some((jt_id, main_cur))
-            };
-            let def_jt = self.edge_target_ex(default, true);
-            let start = self.c.jt_targets.len() as u32;
-            let mut ci = 0;
-            for v in 0..range {
-                let key = min.wrapping_add(v);
-                let t = if ci < cases.len() && cases[ci].0 == key {
-                    ci += 1;
-                    self.edge_target(cases[ci - 1].1)
-                } else {
-                    def_jt
-                };
-                self.c.jt_targets.push(t);
+        let ty = self.ty(arg);
+        let key_mask = ty.mask();
+        let mut prev = None;
+        let mut ranges = SmallVec::<[SwitchRange; 16]>::new();
+        let mut n = 0u64;
+        for &(key, dest) in &cases {
+            // The first occurrence wins. Out-of-width cases cannot match.
+            let duplicate = prev == Some(key);
+            prev = Some(key);
+            if duplicate || key > key_mask || self.same_switch_edge(dest, default) {
+                self.discard_switch_edge(dest);
+                continue;
             }
-            self.emit(MInst::JumpTable { idx, start, len: range as u32 });
-            if let Some((jt_id, main_cur)) = guarded {
-                self.push_aux(jt_id, (0, 0));
-                self.c.cur = main_cur;
+            n += 1;
+            if let Some(last) = ranges.last_mut()
+                && last.hi.checked_add(1) == Some(key) && self.same_switch_edge(last.dest, dest)
+            {
+                last.hi = key;
+                self.discard_switch_edge(dest);
+            } else {
+                ranges.push(SwitchRange { lo: key, hi: key, dest });
             }
-        } else if self.ty(arg).bits() <= 32 && cases.iter().all(|c| c.0 <= u32::MAX as u64) {
-            // The tests of a selector of at most 32 bits are `w` compares:
-            // it only has to be extended to 32 bits, which a 32-bit value
-            // and a narrow one the calling convention extends already are.
-            let sel = self.ext32(arg, false);
-            self.switch_tree(sel, Size::W, &cases, default);
-        } else {
-            let sel = self.ext64(arg, false);
-            self.switch_tree(sel, Size::X, &cases, default);
         }
         self.c.cases = cases;
-        Ok(())
+        let Some(first) = ranges.first() else {
+            self.consume(arg);
+            let target = self.edge_target(default);
+            self.emit(MInst::Jump { target });
+            return;
+        };
+        let sz = size_of(ty);
+        let sel = if sz == Size::X { self.reg(arg) } else { self.ext32(arg, false) };
+        let span = ranges.last().unwrap().hi - first.lo;
+        let default_insts = f.block_insts(default.block);
+        let exhaustive = self.decls.unreachable_traps && default.args.is_empty()
+            && default_insts.len() == 1
+            && matches!(*f.inst(default_insts[0]), InstData::Trap { code } if code.0 == 1);
+        let second = ranges.iter().position(|r| !self.same_switch_edge(r.dest, first.dest));
+        let full = span.checked_add(1) == Some(n);
+        if n >= 3 && ranges.len() > 1 && span < 64
+            && second.is_none_or(|j| {
+                ranges.len() > 2 && (full || exhaustive) && ranges[j + 1..].iter().all(|r| {
+                    self.same_switch_edge(r.dest, first.dest) || self.same_switch_edge(r.dest, ranges[j].dest)
+                })
+            })
+        {
+            self.switch_bitmap(sel, sz, &ranges, second, default, exhaustive);
+        } else if ranges.len() >= 4 && span < 3 * n && span < 1 << 16 {
+            self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive);
+        } else {
+            self.switch_tree(sel, sz, &ranges, default);
+        }
+    }
+
+    /// Subtract the first key modulo the selector width, so a single
+    /// unsigned comparison rejects keys on both sides of a range.
+    fn switch_index(&mut self, sel: Reg, sz: Size, base: u64) -> Reg {
+        if base == 0 { return sel; }
+        let rd = self.new_int();
+        let neg = base.wrapping_neg() & (u64::MAX >> (64 - sz.bits()));
+        if let Some((imm, lsl12)) = imm12(base) {
+            self.emit(MInst::AluRRImm12 { op: AluOp::Sub, sz, rd, rn: sel, imm, lsl12 });
+        } else if let Some((imm, lsl12)) = imm12(neg) {
+            self.emit(MInst::AluRRImm12 { op: AluOp::Add, sz, rd, rn: sel, imm, lsl12 });
+        } else {
+            let rm = self.load_const(sz, base);
+            self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: sel, rm });
+        }
+        rd
+    }
+
+    fn switch_bitmap(&mut self, sel: Reg, sz: Size, ranges: &[SwitchRange], second: Option<usize>, default: BlockCall, exhaustive: bool) {
+        let lo = ranges[0].lo;
+        let hi = ranges.last().unwrap().hi;
+        let mut mask = 0u64;
+        for (i, r) in ranges.iter().enumerate() {
+            if self.same_switch_edge(r.dest, ranges[0].dest) {
+                mask |= (u64::MAX >> (63 - (r.hi - r.lo))) << (r.lo - lo);
+            }
+            if i != 0 && Some(i) != second { self.discard_switch_edge(r.dest); }
+        }
+        let shift_size = |hi| if hi < 32 { Size::W } else { Size::X };
+        // When an unshifted table fits, spend at most one extra word on
+        // the mask to avoid subtracting from the selector at runtime.
+        let (base, mask) = if hi < 64 && const_cost(mask << lo, shift_size(hi)) <= const_cost(mask, shift_size(hi - lo)) + 1 {
+            (0, mask << lo)
+        } else {
+            (lo, mask)
+        };
+        let dest = self.edge_target(ranges[0].dest);
+        let idx = self.switch_index(sel, sz, base);
+        let guard = (!exhaustive).then(|| self.switch_guard(idx, sz, hi - base, default, second.is_none()));
+        let miss = if let Some(j) = second {
+            if exhaustive { self.discard_switch_edge(default); }
+            self.edge_target(ranges[j].dest)
+        } else {
+            if guard.is_some() { self.dup_args(default); }
+            self.edge_target_ex(default, guard.is_some())
+        };
+        let sz = shift_size(hi - base);
+        // The bitmap should stay in registers even when it needs three or
+        // four halfwords. 32-bit constants never spill to the literal pool.
+        let rn = if const_cost(mask, sz) < 3 {
+            self.load_const(sz, mask)
+        } else {
+            let rn = self.load_const(Size::W, mask & u32::MAX as u64);
+            let rm = self.load_const(Size::W, mask >> 32);
+            let rd = self.new_int();
+            self.emit(MInst::AluRRRShift { op: AluOp::Orr, sz, rd, rn, rm, shift: ShiftOp::Lsl, amt: 32 });
+            rd
+        };
+        let rd = self.new_int();
+        self.emit(MInst::AluRRR { op: AluOp::Lsrv, sz, rd, rn, rm: idx });
+        self.emit(MInst::CondBr { kind: CondBrKind::TestBit(rd, 0, true), taken: dest, not_taken: miss });
+        self.finish_switch_guard(guard);
+    }
+
+    fn switch_jump_table(&mut self, sel: Reg, sz: Size, ranges: &[SwitchRange], n: u64, default: BlockCall, exhaustive: bool) {
+        let min = ranges[0].lo;
+        let span = ranges.last().unwrap().hi - min;
+        let idx = self.switch_index(sel, sz, min);
+        let holes = span + 1 != n;
+        let guard = (!exhaustive).then(|| self.switch_guard(idx, sz, span, default, holes));
+        let miss = if holes {
+            if guard.is_some() { self.dup_args(default); }
+            self.edge_target_ex(default, guard.is_some())
+        } else {
+            if exhaustive { self.discard_switch_edge(default); }
+            NONE
+        };
+        let start = self.c.jt_targets.len();
+        self.c.jt_targets.resize(start + span as usize + 1, miss);
+        for r in ranges {
+            let dest = self.edge_target(r.dest);
+            self.c.jt_targets[start + (r.lo - min) as usize..=start + (r.hi - min) as usize].fill(dest);
+        }
+        self.emit(MInst::JumpTable { idx, sz, start: start as u32, len: span as u32 + 1 });
+        self.finish_switch_guard(guard);
+    }
+
+    /// Split the bounds check from the indexed dispatch. Variable shifts
+    /// wrap their count and table loads must stay within the table.
+    fn switch_guard(&mut self, idx: Reg, sz: Size, span: u64, default: BlockCall, split: bool) -> (u32, Vec<MInst>) {
+        let taken = self.edge_target_ex(default, split);
+        let dispatch = self.new_mblock_id();
+        self.cmp_imm(idx, span, sz);
+        self.emit(MInst::CondBr { kind: CondBrKind::Cond(Cond::Hi), taken, not_taken: dispatch });
+        (dispatch, std::mem::take(&mut self.c.cur))
+    }
+
+    fn finish_switch_guard(&mut self, guard: Option<(u32, Vec<MInst>)>) {
+        if let Some((dispatch, cur)) = guard {
+            self.push_aux(dispatch, (0, 0));
+            self.c.cur = cur;
+        }
     }
 
     fn cmp_imm(&mut self, rn: Reg, c: u64, sz: Size) {
@@ -2363,50 +2466,48 @@ impl<'a> Lower<'a> {
 
     /// Emits a binary/linear compare tree for `cases`; the first test goes
     /// into the current (main) block, the others into auxiliary blocks.
-    fn switch_tree(&mut self, sel: Reg, sz: Size, cases: &[(u64, BlockCall)], default: BlockCall) {
-        let mut nodes: Vec<(u32, u64, Cond, u32, u32)> = Vec::new();
+    fn switch_tree(&mut self, sel: Reg, sz: Size, ranges: &[SwitchRange], default: BlockCall) {
+        let mut nodes = Vec::new();
         // With more than one leaf chain, several blocks fall back to default.
-        let force = cases.len() > 3;
+        let force = ranges.len() > 3;
         let mut ndef = 0;
-        self.tree_nodes(cases, default, force, NONE, &mut nodes, &mut ndef);
-        for (id, val, cond, t, e) in nodes {
-            if id == NONE {
-                let kind = self.switch_test(sel, sz, val, cond);
-                self.emit(MInst::CondBr { kind, taken: t, not_taken: e });
-            } else {
-                let saved = std::mem::take(&mut self.c.cur);
-                let kind = self.switch_test(sel, sz, val, cond);
-                self.emit(MInst::CondBr { kind, taken: t, not_taken: e });
+        self.tree_nodes(ranges, default, force, NONE, &mut nodes, &mut ndef);
+        for (id, test, taken, not_taken) in nodes {
+            let saved = (id != NONE).then(|| std::mem::take(&mut self.c.cur));
+            let kind = self.switch_test(sel, sz, test);
+            self.emit(MInst::CondBr { kind, taken, not_taken });
+            if let Some(saved) = saved {
                 self.push_aux(id, (0, 0));
                 self.c.cur = saved;
             }
         }
     }
 
-    /// The test `sel cond val` of a switch tree node: `cbz` for case 0,
-    /// else a compare and the condition.
-    fn switch_test(&mut self, sel: Reg, sz: Size, val: u64, cond: Cond) -> CondBrKind {
-        if val == 0 && cond == Cond::Eq {
-            return CondBrKind::Zero(sel, sz);
-        }
-        self.cmp_imm(sel, val, sz);
+    fn switch_test(&mut self, sel: Reg, sz: Size, test: SwitchTest) -> CondBrKind {
+        let (reg, val, cond) = match test {
+            SwitchTest::Below(val) => (sel, val, Cond::Lo),
+            SwitchTest::InRange(0, 0) => return CondBrKind::Zero(sel, sz),
+            SwitchTest::InRange(lo, hi) if lo == hi => (sel, lo, Cond::Eq),
+            SwitchTest::InRange(lo, hi) => (self.switch_index(sel, sz, lo), hi - lo, Cond::Ls),
+        };
+        self.cmp_imm(reg, val, sz);
         CondBrKind::Cond(cond)
     }
 
     fn tree_nodes(
         &mut self,
-        cases: &[(u64, BlockCall)],
+        ranges: &[SwitchRange],
         default: BlockCall,
         force: bool,
         id: u32,
-        nodes: &mut Vec<(u32, u64, Cond, u32, u32)>,
+        nodes: &mut Vec<(u32, SwitchTest, u32, u32)>,
         ndef: &mut u32,
     ) {
-        if cases.len() <= 3 {
+        if ranges.len() <= 3 {
             let mut cur_id = id;
-            for (k, &(val, bc)) in cases.iter().enumerate() {
-                let t = self.edge_target(bc);
-                let next = if k + 1 == cases.len() {
+            for (k, &r) in ranges.iter().enumerate() {
+                let t = self.edge_target(r.dest);
+                let next = if k + 1 == ranges.len() {
                     if *ndef > 0 {
                         self.dup_args(default);
                     }
@@ -2415,17 +2516,17 @@ impl<'a> Lower<'a> {
                 } else {
                     self.new_mblock_id()
                 };
-                nodes.push((cur_id, val, Cond::Eq, t, next));
+                nodes.push((cur_id, SwitchTest::InRange(r.lo, r.hi), t, next));
                 cur_id = next;
             }
             return;
         }
-        let mid = cases.len() / 2;
+        let mid = ranges.len() / 2;
         let left = self.new_mblock_id();
         let right = self.new_mblock_id();
-        nodes.push((id, cases[mid].0, Cond::Lo, left, right));
-        self.tree_nodes(&cases[..mid], default, force, left, nodes, ndef);
-        self.tree_nodes(&cases[mid..], default, force, right, nodes, ndef);
+        nodes.push((id, SwitchTest::Below(ranges[mid].lo), left, right));
+        self.tree_nodes(&ranges[..mid], default, force, left, nodes, ndef);
+        self.tree_nodes(&ranges[mid..], default, force, right, nodes, ndef);
     }
 }
 
@@ -2665,6 +2766,9 @@ fn fold_into_users(c: &mut LowerCtx) {
         for i in start..end {
             let mi = c.insts[i];
             match mi {
+                MInst::LoadConst { rd, value: 0, .. } => {
+                    fold_zero(c, &mut uses, &defs, i, end, rd, &mut users);
+                }
                 MInst::Bfm { signed: false, immr, imms, .. } if immr == imms + 1 => {
                     fold_shift(c, &mut uses, &defs, &edge, start, i, end, &mut users);
                 }
@@ -2673,6 +2777,57 @@ fn fold_into_users(c: &mut LowerCtx) {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+/// Use ZR directly where register 31 denotes zero. Immediate adds and
+/// address bases, for example, interpret register 31 as SP.
+fn zero_operands(mi: &mut MInst, from: Reg) -> u32 {
+    let mut n = 0;
+    let mut zero = |r: &mut Reg| {
+        if *r == from {
+            *r = zr();
+            n += 1;
+        }
+    };
+    match mi {
+        MInst::AluRRR { rn, rm, .. }
+        | MInst::AluRRRShift { rn, rm, .. }
+        | MInst::CSel { rn, rm, .. }
+        | MInst::CCmp { rn, rm, .. }
+        | MInst::Extr { rn, rm, .. } => { zero(rn); zero(rm); }
+        MInst::AluRRRR { rn, rm, ra, .. } => { zero(rn); zero(rm); zero(ra); }
+        MInst::AluRRRExt { rm, .. } => zero(rm),
+        MInst::AluRRImmLogic { rn, .. } | MInst::Bfm { rn, .. }
+        | MInst::BitRR { rn, .. } | MInst::MovToFpu { rn, .. }
+        | MInst::IntToFpu { rn, .. } => zero(rn),
+        MInst::Store { op: StoreOp::B8 | StoreOp::H16 | StoreOp::W32 | StoreOp::X64, rt, .. }
+        | MInst::StoreRelease { rt, .. } => zero(rt),
+        MInst::StorePair { op: StoreOp::W32 | StoreOp::X64, rt1, rt2, .. } => { zero(rt1); zero(rt2); }
+        _ => {}
+    }
+    n
+}
+
+fn fold_zero(c: &mut LowerCtx, uses: &mut [u32], defs: &[u32], i: usize, end: usize, r: Reg, users: &mut SmallVec<[usize; 8]>) {
+    let Some(v) = r.as_vreg() else { return };
+    let total = uses[v.index()];
+    if defs[v.index()] != 1 || total == 0 { return; }
+    users.clear();
+    let mut seen = 0;
+    for j in i + 1..end.min(i + 33) {
+        let mut mi = c.insts[j];
+        let mut count = 0;
+        mi.visit_operands(&c.call_infos, &mut |op, k| count += u32::from(*op == r && k == OperandKind::Use));
+        if count == 0 { continue; }
+        if zero_operands(&mut mi, r) != count { return; }
+        users.push(j);
+        seen += count;
+        if seen == total {
+            for &j in users.iter() { zero_operands(&mut c.insts[j], r); }
+            uses[v.index()] = 0;
+            return;
         }
     }
 }
@@ -3245,6 +3400,21 @@ mod extract_tests {
 
     fn virt(n: u32) -> Reg {
         Reg::vreg(VReg(n))
+    }
+
+    #[test]
+    fn zero_register_folds_require_legal_operands_and_no_live_out() {
+        let [zero, base, value] = [virt(0), virt(1), virt(2)];
+        let def = MInst::LoadConst { sz: Size::X, rd: zero, value: 0 };
+        let alu = MInst::AluRRRExt { op: AluOp::Add, sz: Size::X, rd: value, rn: base, rm: zero, ext: ExtOp::Uxtw, amt: 0 };
+        let store = MInst::Store { op: StoreOp::X64, rt: zero, mem: AMode::RegOff { rn: base, off: 0 } };
+        let new = folded(&[&[def, alu, store]], &[]);
+        assert!(matches!(new[1], MInst::AluRRRExt { rm, .. } if rm == zr()));
+        assert!(matches!(new[2], MInst::Store { rt, .. } if rt == zr()));
+        let uses_sp = MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: base, rn: zero, imm: 8, lsl12: false };
+        for (block, live) in [(&[def, alu, store][..], &[0][..]), (&[def, alu, uses_sp, store][..], &[][..])] {
+            assert_eq!(folded(&[block], live), block);
+        }
     }
 
     /// `lsl rd, rn, #k`.

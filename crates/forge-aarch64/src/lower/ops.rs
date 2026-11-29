@@ -1021,6 +1021,12 @@ impl<'a> Lower<'a> {
         }
         // Immediate forms.
         if let Some(c) = self.iconst(b) {
+            if c == 0 && (bits != 32 || self.known_zext(a)) {
+                self.consume(b);
+                let rm = self.reg(a);
+                self.emit(MInst::Mov { rd, rm });
+                return;
+            }
             let cv = sext_bits(c, bits.min(64));
             let cv = if bits == 32 { cv as i32 as i64 } else { cv };
             let (pos, mag) = if cv >= 0 { (is_add, cv as u64) } else { (!is_add, cv.unsigned_abs()) };
@@ -1229,6 +1235,25 @@ impl<'a> Lower<'a> {
         Some((x1, y1, ca))
     }
 
+    /// Bits that may be set in the whole register, including any implicit
+    /// zero-extension by a narrow load or compare.
+    fn possible_int_bits(&self, v: Value, depth: u8) -> Option<u64> {
+        let v = self.f.resolve(v);
+        let ValueDef::Result(i, result) = self.f.value_def(v) else { return None };
+        match *self.f.inst(i) {
+            InstData::Icmp { .. } | InstData::Fcmp { .. } => Some(1),
+            InstData::Overflow { .. } if result == 1 => Some(1),
+            InstData::Load { ty, .. } if ty.is_int() => Some(ty.mask()),
+            InstData::Iconst { .. } => self.iconst(v),
+            InstData::Unary { op: UnaryOp::Uext, arg, .. } => {
+                let mask = self.ty(arg).mask();
+                Some(if depth == 0 { mask } else { self.possible_int_bits(arg, depth - 1).unwrap_or(mask) & mask })
+            }
+            InstData::Binary { op: BinaryOp::Band, args: [a, b] } => self.iconst(a).or_else(|| self.iconst(b)),
+            _ => None,
+        }
+    }
+
     fn lower_logic(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
         if let Some(c) = self.boolean_compare_flags(inst) {
             self.cset(rd, c);
@@ -1244,6 +1269,15 @@ impl<'a> Lower<'a> {
             _ => (AluOp::Eor, AluOp::Eon),
         };
         for (x, y) in [(a, b), (b, a)] {
+            if op == BinaryOp::Band
+                && let Some(mask) = self.iconst(y)
+                && self.possible_int_bits(x, 3).is_some_and(|bits| bits & !mask == 0)
+            {
+                self.consume(y);
+                let rm = self.reg(x);
+                self.emit(MInst::Mov { rd, rm });
+                return;
+            }
             if let Some(c) = self.iconst(y)
                 && let Some(bits) = logical_imm(c, sz.bits())
             {

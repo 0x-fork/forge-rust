@@ -63,6 +63,22 @@ pub fn logical_imm(imm: u64, reg_bits: u32) -> Option<u16> {
     Some(((n << 12) | (immr << 6) | (nimms & 0x3f)) as u16)
 }
 
+/// Expand the N:immr:imms field of a logical immediate.
+pub(crate) fn decode_logical_imm(bits: u16, sz: Size) -> Option<u64> {
+    let n = u32::from(bits >> 12);
+    let s = u32::from(bits & 63);
+    let len = (n << 6) | (!s & 63);
+    if len < 2 { return None; }
+    let width = 1 << len.ilog2();
+    let ones = (s & (width - 1)) + 1;
+    if width > sz.bits() || ones == width { return None; }
+    let r = u32::from(bits >> 6) & (width - 1);
+    let element = ((1u64 << ones) - 1).rotate_right(r);
+    let mask = u64::MAX >> (64 - width);
+    let rotated = (element | (element >> (64 - width))) & mask;
+    Some((0..sz.bits()).step_by(width as usize).fold(0, |v, j| v | (rotated << j)))
+}
+
 /// The 8-bit `fmov` immediate for `bits` (raw IEEE), if representable.
 pub fn fp_imm8(bits: u64, sz: FSize) -> Option<u8> {
     match sz {
