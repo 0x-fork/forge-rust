@@ -8,7 +8,8 @@
 //! fields: identical `(offset, size)` accesses form a field of that type
 //! (int/float punning via `bitcast`); overlapping accesses of different sizes
 //! form an integer field (≤ 8 bytes) accessed with shifts/masks
-//! (little-endian). Each field becomes an SSA variable: block params are
+//! (little-endian). An overlap too wide to represent stays in memory.
+//! Each representable field becomes an SSA variable: block params are
 //! placed at the iterated dominance frontier of its stores, pruned by
 //! liveness, and uses are renamed in one dominator-tree walk. Reads of
 //! never-written bytes produce zero.
@@ -146,7 +147,7 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
                         if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
                         } else {
-                            su.accesses.push(Access { inst: i, block: b, off: o + offset as i64, ty, store: false });
+                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: false });
                         }
                     }
                 }
@@ -158,7 +159,7 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
                         if flags.contains(MemFlags::VOLATILE) {
                             su.bad = true;
                         } else {
-                            su.accesses.push(Access { inst: i, block: b, off: o + offset as i64, ty, store: true });
+                            su.accesses.push(Access { inst: i, block: b, off: o.wrapping_add(offset as i64), ty, store: true });
                         }
                     }
                 }
@@ -196,7 +197,7 @@ fn analyze(f: &Function, rpo: &[Block]) -> Analysis {
     // Out-of-bounds accesses: leave such slots alone.
     for (si, su) in a.slots.iter_mut().enumerate() {
         let size = f.slots[si].size as i64;
-        if su.accesses.iter().any(|x| x.off < 0 || x.off + x.ty.bytes() as i64 > size) {
+        if su.accesses.iter().any(|x| x.off < 0 || x.off > size - x.ty.bytes() as i64) {
             su.bad = true;
         }
     }
@@ -440,7 +441,7 @@ fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<Bi
         if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128
             || su.accesses.iter().any(|a| a.off % 4 != 0 || !matches!(a.ty, Type::I32 | Type::I64))
             || su.accesses.iter().any(|a| matches!(*f.inst(a.inst), InstData::Load { offset, .. } | InstData::Store { offset, .. } if offset.checked_add(4).is_none()))
-            || partition(&su.accesses).is_some() { continue; }
+            || partition(&su.accesses, false).1.len() == su.accesses.len() { continue; }
         for a in &su.accesses {
             if a.ty == Type::I64 && a.off % 8 != 0 { todo.insert(a.inst.index()); }
         }
@@ -499,14 +500,16 @@ struct AccInfo {
     store: bool,
 }
 
-type AccessFields = Vec<(usize, u32)>;
+/// (Access index, field index, shift) for the accesses we can promote.
+type AccessFields = Vec<(usize, usize, u32)>;
 
-/// Partitions a slot's accesses into fields. Returns `None` if impossible.
-fn partition(accs: &[Access]) -> Option<(Vec<Field>, AccessFields)> {
+/// Every transitively overlapping group is independent of the next one.
+/// An unsupported group can keep using memory alongside the promoted ones.
+fn partition(accs: &[Access], store_back: bool) -> (Vec<Field>, AccessFields) {
     let mut idx: Vec<usize> = (0..accs.len()).collect();
     idx.sort_by_key(|&i| (accs[i].off, accs[i].ty.bytes()));
     let mut fields: Vec<Field> = Vec::new();
-    let mut map = vec![(0usize, 0u32); accs.len()];
+    let mut map = Vec::with_capacity(accs.len());
     let mut i = 0;
     while i < idx.len() {
         let start = accs[idx[i]].off;
@@ -517,24 +520,30 @@ fn partition(accs: &[Access]) -> Option<(Vec<Field>, AccessFields)> {
             j += 1;
         }
         let group = &idx[i..j];
+        i = j;
         let exact = group.iter().all(|&g| accs[g].off == start && accs[g].ty.bytes() as i64 == end - start);
         let ty = if exact {
             group.iter().map(|&g| accs[g].ty).find(|t| t.is_int()).unwrap_or(accs[group[0]].ty)
         } else {
             let span = (end - start) as u32;
             if span > 8 {
-                return None;
+                continue;
             }
-            Type::int(span.next_power_of_two() * 8)?
+            Type::int(span.next_power_of_two() * 8).unwrap()
         };
+        // A store-back must fit the physical field. A rounded-up integer
+        // in SSA is fine, but spilling its padding could overwrite the next
+        // group or extend beyond the end of the slot.
+        if store_back && (ty.bytes() as i64 != end - start || i32::try_from(start).is_err()) {
+            continue;
+        }
         let fi = fields.len();
         fields.push(Field { off: start, ty });
         for &g in group {
-            map[g] = (fi, ((accs[g].off - start) * 8) as u32);
+            map.push((g, fi, ((accs[g].off - start) * 8) as u32));
         }
-        i = j;
     }
-    Some((fields, map))
+    (fields, map)
 }
 
 fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[Option<BitSet>]) -> bool {
@@ -591,7 +600,10 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         if su.bad || !su.memops.is_empty() || su.accesses.is_empty() {
             continue;
         }
-        let Some((fields, map)) = partition(&su.accesses) else { continue };
+        let (fields, map) = partition(&su.accesses, regions[si].is_some());
+        if fields.is_empty() {
+            continue;
+        }
         if regions[si].is_some() && ((over_budget && store_backs[si] > MAX_SLOT_STORE_BACKS) || pad_backs[si] > MAX_PAD_STORE_BACKS) {
             continue;
         }
@@ -614,7 +626,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             partial.push((StackSlot::new(si), base, fields.clone()));
         }
         written.resize(var_ty.len(), 0);
-        for (a, &(fi, shift)) in su.accesses.iter().zip(&map) {
+        for (index, fi, shift) in map {
+            let a = &su.accesses[index];
             acc_of[a.inst.index()] = accs.len() as u32;
             accs.push(AccInfo { var: base + fi as u32, shift, ty: a.ty, store: a.store });
             if a.store {
@@ -848,10 +861,12 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                                             a
                                         }
                                     };
-                                    let st = f.make_inst(
-                                        InstData::Store { flags: MemFlags::trusted().with(MemFlags::STACK), value: v, addr: a, offset: off as i32 },
-                                        &[],
-                                    );
+                                    let width = f.value_type(v).bytes();
+                                    let mut flags = MemFlags::NOTRAP.with(MemFlags::STACK);
+                                    if f.slots[slot.index()].align >= width && off % i64::from(width) == 0 {
+                                        flags = flags.with(MemFlags::ALIGNED);
+                                    }
+                                    let st = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: off as i32 }, &[]);
                                     f.append_inst(sb, st);
                                 }
                                 let j = f.make_inst(InstData::Jump { dest: bc }, &[]);
@@ -974,6 +989,83 @@ fn insert_bits(f: &mut Function, out: &mut Vec<Inst>, old: Value, val: Value, sh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_interp::{Val, run_outcome};
+
+    fn scalarize(src: &str) -> (Module, Module, FuncId) {
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let id = before.decls.func_by_name("f").unwrap();
+        assert!(sroa(after.bodies[id.index()].as_mut().unwrap()));
+        forge_ir::verify::verify_module(&after).unwrap();
+        (before, after, id)
+    }
+
+    #[test]
+    fn promotes_disjoint_tag_around_overlapping_payload() {
+        let (before, after, id) = scalarize(r#"
+func @f(i128, i64, i8) -> i64, i8 export {
+  ss0 = slot 24 align 16
+block0(payload: i128, part: i64, which: i8):
+  p = stack_addr ss0
+  store payload, p
+  store part, p+4
+  store which, p+16
+  brif which, block1, block2
+block1:
+  tag = iconst.i8 37
+  store tag, p+16
+  jump block2
+block2:
+  word = load.i64 p+8
+  result = load.i8 p+16
+  return word, result
+}
+"#);
+        let f = after.body(id).unwrap();
+        assert_eq!(f.block_params(f.layout[2]).len(), 1);
+        let memory: Vec<_> = f.layout_insts().filter_map(|(_, i)| match f.inst(i) {
+            InstData::Store { offset, .. } | InstData::Load { offset, .. } => Some(*offset),
+            _ => None,
+        }).collect();
+        assert_eq!(memory, [0, 4, 8]);
+        for which in [0, 1, -1] {
+            let args = [Val::i128(-123456789012345678901), Val::i64(0x123456789abcdef0), Val::i8(which)];
+            assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+        }
+    }
+
+    #[test]
+    fn spill_at_escape_fits_the_field_and_the_slot() {
+        let (before, after, id) = scalarize(r#"
+func @observe(i64) -> i32, i16 local {
+block0(p: i64):
+  low = load.i32 p
+  high = load.i16 p+4
+  return low, high
+}
+func @f(i32, i16, i8) -> i32, i16 export {
+  ss0 = slot 6 align 2
+block0(x: i32, y: i16, z: i8):
+  p = stack_addr ss0
+  store x, p
+  store y, p+3
+  store z, p+5
+  jump block1
+block1:
+  a, b = call @observe(p)
+  return a, b
+}
+"#);
+        let f = after.body(id).unwrap();
+        let widths: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+            InstData::Store { value, .. } => Some(f.value_type(value).bytes()),
+            _ => None,
+        }).collect();
+        assert_eq!(widths, [4, 2, 1]);
+        let args = [Val::i32(0x12345678), Val::i16(0x4321), Val::i8(-13)];
+        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+    }
 
     #[test]
     fn removes_unreachable_predecessor_with_slots() {
