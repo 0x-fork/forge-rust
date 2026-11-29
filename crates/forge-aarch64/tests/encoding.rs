@@ -1344,8 +1344,14 @@ fn copies_use_the_final_destination_or_the_original_live_source() {
     check_emission(&[&[add(9, 1), mov(10, 9), mov(0, 10), ret]], "add x0, x1, #7\nret");
     check_emission(&[&[mov(9, 2), mov(10, 9), store(9, 1), store(10, 0), ret]],
         "mov x9, x2\nmov x10, x2\nstr x9, [x1]\nstr x10, [x0]\nret");
-    // A write to the root leaves the surviving copy as the only old value.
-    check_emission(&[&[mov(9, 2), add(2, 1), mov(0, 9), ret]], "mov x9, x2\nadd x2, x1, #7\nmov x0, x9\nret");
+    // When the old value has a second reader, it survives a write to its root.
+    check_emission(&[&[mov(9, 2), add(2, 1), store(9, 1), mov(0, 9), ret]],
+        "mov x9, x2\nadd x2, x1, #7\nstr x9, [x1]\nmov x0, x9\nret");
+    check_emission(&[&[mov(9, 2), add(2, 1), mov(0, 9), ret]], "mov x0, x2\nadd x2, x1, #7\nret");
+    // Retargeting the load must preserve an earlier store's input and base.
+    let load = MInst::Load { op: LoadOp::X64, rd: xr(9), mem: AMode::RegOff { rn: xr(1), off: 0 } };
+    check_emission(&[&[load, store(3, 1), mov(0, 9), ret]], "ldr x0, [x1]\nstr x3, [x1]\nret");
+    check_emission(&[&[load, store(3, 0), mov(0, 9), ret]], "ldr x9, [x1]\nstr x3, [x0]\nmov x0, x9\nret");
     // The branch successor still reads the intermediate.
     check_emission(&[&[mov(9, 2), mov(0, 9), MInst::Jump { target: 1 }], &[store(9, 1), ret]],
         "mov x9, x2\nmov x0, x2\nstr x9, [x1]\nret");
@@ -1449,4 +1455,140 @@ fn a_join_forgets_constants_known_on_only_one_incoming_edge() {
         &[load(19), store(2), MInst::Jump { target: 3 }],
         &[load(19), store(3), MInst::Ret { info: 0 }],
     ], "cbnz x0, 1f\nmov x9, #11\nstr x9, [x1]\nb 2f\n1: mov x9, #19\nstr x9, [x2]\n2: mov x9, #19\nstr x9, [x3]\nret");
+}
+
+#[test]
+fn register_shifts_read_only_the_architectural_count_bits() {
+    for (ty, reg, mask) in [("i32", "w", 31), ("i64", "x", 63)] {
+        for (op, asm) in [("ishl", "lsl"), ("ushr", "lsr"), ("sshr", "asr"), ("rotr", "ror")] {
+            let src = format!("func @f({ty}, {ty}) -> {ty} export {{
+block0(a: {ty}, n: {ty}):
+  k = iconst.{ty} {mask}
+  m = band n, k
+  r = {op} a, m
+  return r
+}}");
+            check_assembly(&code_words(&compile_one("aarch64-apple-darwin", &src, "f").code),
+                &format!("{asm} {reg}0, {reg}0, {reg}1\nret"));
+        }
+    }
+    // A missing count bit changes the shift (e.g. n=32). A masked
+    // value returned to another reader still needs its own definition.
+    for (mask, tail) in [(31, "return r"), (63, "store m, p\n  return r")] {
+        let src = format!("func @f(i64, i64, i64) -> i64 export {{
+block0(a: i64, n: i64, p: i64):
+  k = iconst.i64 {mask}
+  m = band n, k
+  r = ishl a, m
+  {tail}
+}}");
+        let w = code_words(&compile_one("aarch64-apple-darwin", &src, "f").code);
+        assert!(w.iter().copied().any(is_and_imm), "{w:08x?}");
+        let shift = w.iter().copied().find(|w| w & 0xffe0_fc00 == 0x9ac0_2000).unwrap();
+        assert_eq!((shift >> 16) & 31 == 1, mask == 63, "{w:08x?}");
+    }
+}
+
+#[test]
+fn legalized_wide_shift_tests_bit_six_in_place() {
+    let src = "func @f(i128) -> i128 export {
+block0(n: i128):
+  one = iconst.i128 1
+  r = ishl one, n
+  return r
+}";
+    let w = code_words(&compile_one("aarch64-apple-darwin", src, "f").code);
+    let tst = enc_logic_imm(AluOp::Ands, Size::X, 31, 0, logical_imm(64, 64).unwrap());
+    assert_eq!(w.iter().filter(|&&i| i & !(31 << 5) == tst).count(), 1, "{w:08x?}");
+    assert!(!w.iter().any(|&i| is_and_imm(i) || is_bitfield(i)), "{w:08x?}");
+    assert_eq!(w.iter().filter(|&&i| i & 0xffe0_0c00 == 0x9a80_0000).count(), 2, "{w:08x?}");
+}
+
+#[test]
+fn independent_instructions_and_multiple_selects_share_nz_flags() {
+    use forge_aarch64::regs::{xr, zr};
+    let add = MInst::AluRRR { op: AluOp::Add, sz: Size::W, rd: xr(9), rn: xr(1), rm: xr(2) };
+    let store = MInst::Store { op: StoreOp::W32, rt: xr(9), mem: AMode::RegOff { rn: xr(3), off: 0 } };
+    let cmp = MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::W, rd: zr(), rn: xr(9), imm: 0, lsl12: false };
+    let sel = |rd, cond| MInst::CSel { op: CselOp::Csel, sz: Size::W, cond, rd: xr(rd), rn: xr(1), rm: xr(2) };
+    let ret = MInst::Ret { info: 0 };
+    check_emission(&[&[add, store, cmp, sel(1, Cond::Eq), sel(0, Cond::Mi), ret]],
+        "adds w9, w1, w2\nstr w9, [x3]\ncsel w1, w1, w2, eq\ncsel w0, w1, w2, mi\nret");
+    check_emission(&[&[add, store, cmp, sel(1, Cond::Eq), sel(0, Cond::Vs), ret]],
+        "add w9, w1, w2\nstr w9, [x3]\ncmp w9, #0\ncsel w1, w1, w2, eq\ncsel w0, w1, w2, vs\nret");
+}
+
+#[test]
+fn aligned_allocation_bounds_branch_on_the_sign_bit() {
+    for (ty, bits) in [("i32", 32), ("i64", 64)] {
+        let sign = 1u64 << (bits - 1);
+        for (calc, k, below_sign, folded) in [
+            ("ishl n, k", 3, 8, true),
+            ("ishl n, k", bits + 2, 8, false),
+            ("imul k, n", 24, 8, true),
+            ("imul n, k", 12, 8, false),
+            ("umul_overflow n, k", 40, 8, true),
+            ("band n, k", -8, 9, false),
+        ] {
+            for cc in ["ugt", "ule"] {
+                let result = if calc.starts_with("umul") { "p, overflow" } else { "p" };
+                let src = format!("func @f({ty}, {ty}) -> {ty} export {{
+block0(n: {ty}, other: {ty}):
+  k = iconst.{ty} {k}
+  {result} = {calc}
+  max = iconst.{ty} {}
+  c = icmp {cc} p, max
+  brif c, block1, block2
+block1:
+  return p
+block2:
+  return other
+}}", sign - below_sign);
+                let w = code_words(&compile_one("aarch64-apple-darwin", &src, "f").code);
+                assert_eq!(w.iter().any(|&w| tested_bit(w) == Some(bits as u32 - 1)), folded, "{src}\n{w:08x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_switch_loads_its_case_values_with_a_byte_index() {
+    let src = "func @f(i64, i64) -> i32 export {
+block0(tag: i64, p: i64):
+  switch tag, block7 [2: block1, 3: block2, 4: block3, 5: block4, 6: block5, 7: block3, 8: block4, 9: block5, 10: block2]
+block1:
+  a = iconst.i32 8
+  jump block6(a)
+block2:
+  b = iconst.i32 16
+  jump block6(b)
+block3:
+  c = iconst.i32 32
+  jump block6(c)
+block4:
+  d = iconst.i32 64
+  jump block6(d)
+block5:
+  e = iconst.i32 128
+  jump block6(e)
+block6(r: i32):
+  store r, p
+  return r
+block7:
+  z = iconst.i32 3
+  return z
+}";
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc"] {
+        let cf = compile_one(triple, src, "f");
+        let w = code_words(&cf.code);
+        let pc = w.iter().position(|&w| w & 0x9f00_001f == 0x1000_0010).unwrap();
+        assert_ne!(w[pc + 2], enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2), "{triple} {w:08x?}");
+        let table = cf.code.windows(9).position(|v| v == [8, 16, 32, 64, 128, 32, 64, 128, 16]).unwrap();
+        let offset = table as i64 - 4 * pc as i64;
+        let idx = (w[pc + 1] >> 16) & 31;
+        let rd = w[pc + 1] & 31;
+        check_assembly(&w[pc..pc + 2], &format!("adr x16, .+{offset}\nldrb w{rd}, [x16, x{idx}]"));
+        assert!(w[..pc].iter().any(|&w| w & 0xff00_0010 == 0x5400_0000), "{triple} lost default guard");
+        assert!(cf.relocs.is_empty());
+    }
 }

@@ -833,6 +833,39 @@ impl<'a> Lower<'a> {
         *u = u.saturating_sub(1);
     }
 
+    /// Read only `needed` bits of an operand. A mask or extension upstream
+    /// of this use can stay at its definition for any full-width readers.
+    /// AArch64 variable shifts, for example, read only five or six bits of
+    /// the count, even for the halves of a legalized 128-bit shift.
+    fn reg_for_bits(&mut self, mut v: Value, needed: u64) -> Reg {
+        // Keep repeated queries on a long chain of shared masks bounded.
+        for _ in 0..8 {
+            v = self.f.resolve(v);
+            let Some(d) = self.f.value_inst(v) else { break };
+            if self.c.inst_block[d.index()] != self.cur_block || self.c.fused[d.index()] {
+                break;
+            }
+            let src = match *self.f.inst(d) {
+                InstData::Binary { op: BinaryOp::Band, args: [x, y] } => {
+                    if self.iconst(y).is_some_and(|m| m & needed == needed) {
+                        x
+                    } else if self.iconst(x).is_some_and(|m| m & needed == needed) {
+                        y
+                    } else {
+                        break;
+                    }
+                }
+                InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc, arg, .. }
+                    if needed & !(self.ty(v).mask() & self.ty(arg).mask()) == 0 => arg,
+                _ => break,
+            };
+            self.consume(v);
+            v = self.f.resolve(src);
+            self.c.uses[v.index()] += 1;
+        }
+        self.reg(v)
+    }
+
     /// If `v` is defined by an instruction that may be folded into `user`
     /// (same block, single use, pure or a load with no intervening side
     /// effect), returns that instruction.
@@ -1740,17 +1773,17 @@ impl<'a> Lower<'a> {
             let r = self.reg(y);
             return (r, (j + k) as u8);
         }
-        (self.reg(x), j as u8)
+        (self.reg_for_bits(x, 1u64 << j), j as u8)
     }
 
-    /// `(x & m) == 0` or `!= 0` (`a cc b`), the `and` only feeding `user`:
+    /// `(x & m) == 0` or `!= 0` (`a cc b`):
     /// `tst x, #m`, which sets Z as `cmp (x & m), #0` does, with no `and`
     /// to make (a single bit through [`Self::bit_source`]: `ubfx x10, x12,
     /// #62, #1; cmp x10, #0` is `tst x12, #(1 << 62)`). Returns the
     /// condition, or None (nothing fused or emitted) when `m` is no
     /// bitmask immediate. The flags differ from the compare's in C (and N):
     /// only `eq` and `ne` read them.
-    fn tst_and(&mut self, cc: IntCC, a: Value, b: Value, user: Inst) -> Option<Cond> {
+    fn tst_and(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>) -> Option<Cond> {
         if !matches!(cc, IntCC::Eq | IntCC::Ne) || self.iconst(b) != Some(0) || !self.tst_of(a, user) {
             return None;
         }
@@ -1758,30 +1791,38 @@ impl<'a> Lower<'a> {
         Some(int_cond(cc))
     }
 
-    /// `a` is `x & m`, read only by `user`, with `m` a bitmask immediate:
+    /// `a` is `x & m` with `m` a bitmask immediate:
     /// emits `tst x, #m` (Z set when `a` is zero) and returns true; else
     /// false, with nothing fused or emitted.
-    fn tst_of(&mut self, a: Value, user: Inst) -> bool {
+    fn tst_of(&mut self, a: Value, user: Option<Inst>) -> bool {
         let bits = self.ty(a).bits();
         if bits > 64 {
             return false;
         }
-        let Some(d) = self.fusable(a, user) else { return false };
+        let a = self.f.resolve(a);
+        let Some(d) = self.f.value_inst(a) else { return false };
+        if self.c.inst_block[d.index()] != self.cur_block || self.c.fused[d.index()] {
+            return false;
+        }
         let InstData::Binary { op: BinaryOp::Band, args } = *self.f.inst(d) else { return false };
         let (x, m) = if self.iconst(args[1]).is_some() { (args[0], args[1]) } else { (args[1], args[0]) };
         let Some(mask) = self.iconst(m) else { return false };
         let sz = if bits == 64 { Size::X } else { Size::W };
-        let (rn, imm) = if mask.is_power_of_two() {
+        let Some(imm) = logical_imm(mask, sz.bits()) else { return false };
+        let (rn, imm) = if user.is_some_and(|u| self.fusable(a, u) == Some(d)) && mask.is_power_of_two() {
             self.fuse(d);
             self.consume(m);
             let (rn, bit) = self.bit_source(x, mask.trailing_zeros(), d);
             // (A single bit below the width is always a bitmask immediate.)
             (rn, logical_imm(1u64 << bit, sz.bits()).expect("single-bit mask"))
         } else {
-            let Some(imm) = logical_imm(mask, sz.bits()) else { return false };
-            self.fuse(d);
-            self.consume(m);
-            (self.reg(x), imm)
+            // Repeated selects on the same comparison each request its
+            // flags. Read the source directly each time. If this was the
+            // last use of the AND, ordinary dead-code removal drops it.
+            self.consume(a);
+            let x = self.f.resolve(x);
+            self.c.uses[x.index()] += 1;
+            (self.reg_for_bits(x, mask), imm)
         };
         self.emit(MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd: zr(), rn, bits: imm });
         true
@@ -1839,9 +1880,12 @@ impl<'a> Lower<'a> {
             std::mem::swap(&mut a, &mut b);
             cc = cc.swap();
         }
-        // Above the largest signed value (the overflow check of a reference
-        // count, `n > isize::MAX`): the sign bit is set.
-        if bits >= 32 && matches!(cc, IntCC::Ugt | IntCC::Ule) && self.iconst(b) == Some((1u64 << (bits - 1)) - 1) {
+        // Allocation-size checks use isize::MAX rounded down to the
+        // element's alignment. No aligned product lies in that gap.
+        if matches!(bits, 32 | 64) && matches!(cc, IntCC::Ugt | IntCC::Ule)
+            && let Some(limit) = self.iconst(b)
+            && self.is_sign_boundary(a, limit, bits)
+        {
             self.consume(b);
             let r = self.reg(a);
             return CondBrKind::TestBit(r, (bits - 1) as u8, cc == IntCC::Ugt);
@@ -1912,6 +1956,28 @@ impl<'a> Lower<'a> {
         CondBrKind::Cond(c)
     }
 
+    /// Is `v > limit` (unsigned) exactly a test of v's sign bit?
+    fn is_sign_boundary(&self, v: Value, limit: u64, bits: u32) -> bool {
+        let max = (1u64 << (bits - 1)) - 1;
+        if limit >= max {
+            return limit == max;
+        }
+        let ValueDef::Result(i, 0) = self.f.value_def(self.f.resolve(v)) else { return false };
+        let zeros = match *self.f.inst(i) {
+            InstData::Binary { op: BinaryOp::Ishl, args: [_, n] } => {
+                let Some(k) = self.iconst(n) else { return false };
+                k as u32 & (bits - 1)
+            }
+            InstData::Binary { op: BinaryOp::Imul | BinaryOp::Band, args: [a, b] }
+            | InstData::Overflow { op: OverflowOp::Umul | OverflowOp::Smul, args: [a, b] } => {
+                let Some(k) = self.iconst(a).or_else(|| self.iconst(b)) else { return false };
+                k.trailing_zeros().min(bits - 1)
+            }
+            _ => return false,
+        };
+        (max - limit) >> zeros == 0
+    }
+
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>) -> Cond {
         let mut ty = self.ty(a);
@@ -1940,9 +2006,7 @@ impl<'a> Lower<'a> {
             a_user = Some(d);
         }
         // `(x & m) ==/!= 0`: `tst x, #m`.
-        if let Some(u) = a_user
-            && let Some(c) = self.tst_and(cc, a, b, u)
-        {
+        if let Some(c) = self.tst_and(cc, a, b, a_user) {
             return c;
         }
         let bits = ty.bits();
@@ -2153,7 +2217,7 @@ impl<'a> Lower<'a> {
                 _ => {}
             }
             // `x & m` as a condition: `tst x, #m`, no `and` to make.
-            if matches!(self.f.inst(d), InstData::Binary { op: BinaryOp::Band, .. }) && self.tst_of(cond, user) {
+            if matches!(self.f.inst(d), InstData::Binary { op: BinaryOp::Band, .. }) && self.tst_of(cond, Some(user)) {
                 return Cond::Ne;
             }
         }

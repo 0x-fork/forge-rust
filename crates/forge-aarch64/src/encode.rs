@@ -875,7 +875,8 @@ pub fn enc_ldr_int_literal(sz: Size, rt: u32, off: i64) -> u32 {
     base | (((off / 4) as u32 & 0x7ffff) << 5) | rt
 }
 
-/// Patches the 19-bit offset of an `ldr` literal; None if out of range.
+/// Patches an LDR literal or a word-aligned ADR to a literal. Both encode
+/// displacement bits 20..2 in the same field (ADR's low bits stay zero).
 pub fn patch_literal(word: u32, off: i64) -> Option<u32> {
     if off % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&off) {
         return None;

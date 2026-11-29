@@ -33,6 +33,8 @@ use crate::inst::*;
 use crate::lower::LowerCtx;
 use crate::regs::*;
 
+mod value_tables;
+
 const NONE: u32 = u32::MAX;
 const NO_COPY: u8 = u8::MAX;
 
@@ -437,6 +439,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         // that stay off, as for long branches.)
         num_insts -= merge_jump_tails(ec, long != 0 || !far_tests.is_empty());
         num_insts -= fold_uniform_jump_tables(ec);
+        if !no_pool {
+            num_insts -= value_tables::fold(ec);
+        }
         // Resolve fixups.
         let mut ok = true;
         // A branch out of reach that is not a short bit test.
@@ -2497,16 +2502,13 @@ fn emit_body(
             // Compute a value and its comparison in one flag-setting ALU
             // instruction. A comparison of the result with zero can share N/Z
             // only when the subsequent condition cannot observe carry/overflow.
-            if skip_at == NONE && bumped.is_none() && i + 1 < mb.end
-                && edits.get(ek).is_none_or(|e| e.gap != i + 1)
-                && let cmp = lc.insts[i as usize + 1]
-                && is_compare(&cmp)
-                && let Some((fused, exact)) = alu_with_compare(mi, cmp, &lc.insts[i as usize + 2..mb.end as usize])
+            if skip_at == NONE && bumped.is_none()
+                && let Some((j, fused, exact)) = alu_compare_at(lc, &edits[ek..], i, mb.end)
             {
                 em.emit_inst(&fused, next, forward, &lc.jt_targets)?;
                 em.cp_after(&mi);
-                em.last_cmp = exact.then_some(cmp);
-                skip_at = i + 1;
+                em.last_cmp = exact.then_some(lc.insts[j as usize]);
+                skip_at = j;
                 continue;
             }
             // A compare identical to the last one, with neither the flags
@@ -2609,37 +2611,66 @@ enum AllocSite {
     Edit(usize),
 }
 
-/// Coalesce adjacent physical definitions and copies, including allocator
-/// edits between machine instructions. Leave instruction indices intact for
+/// Find the definition of `src` that can write `dst` directly. Nothing
+/// between it and the copy may read or write either register.
+fn copy_producer(
+    recent: impl Iterator<Item = AllocSite>, lc: &LowerCtx, edits: &[Edit], src: PReg, dst: PReg,
+) -> Option<AllocSite> {
+    let touches = |r| r == src || r == dst;
+    for site in recent {
+        match site {
+            AllocSite::Inst(j) => {
+                let mut mi = lc.insts[j];
+                if copyable_result(&mut mi).is_some_and(|r| r.to_preg() == src) {
+                    return Some(site);
+                }
+                if mi.is_call() || matches!(mi, MInst::Raw { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. }
+                    | MInst::CondBr { .. } | MInst::Invoke { .. } | MInst::JumpTable { .. } | MInst::Trap { .. }) {
+                    break;
+                }
+                let mut hit = false;
+                mi.visit_operands(&lc.call_infos, &mut |r, _| hit |= touches(r.to_preg()));
+                if hit { break; }
+            }
+            AllocSite::Edit(j) => {
+                let e = edits[j];
+                if e.class == RegClass::Int && e.to == Loc::Reg(src) { return Some(site); }
+                if [e.from, e.to].iter().any(|loc| matches!(loc, Loc::Reg(r) if touches(*r))) { break; }
+            }
+        }
+    }
+    None
+}
+
+/// Coalesce a physical definition and a copy across up to three unrelated
+/// instructions or allocator edits. Keep instruction indices intact for
 /// rematerialization and branch fixups. A self-copy emits no code.
 fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
     let int = |r: PReg| is_ra_preg(r) && !is_fpr(r);
+    let mut recent = std::collections::VecDeque::with_capacity(4);
     for mb in &lc.mblocks {
-        let mut previous = None;
+        recent.clear();
         let mut k = edits.partition_point(|e| e.gap < mb.start);
         for i in mb.start..mb.end {
             let first = k;
             while k < edits.len() && edits[k].gap == i { k += 1; }
             for site in (first..k).map(AllocSite::Edit).chain(std::iter::once(AllocSite::Inst(i as usize))) {
-                let (result, source) = match site {
-                    AllocSite::Inst(j) => {
-                        let source = match lc.insts[j] {
-                            MInst::Mov { rm, .. } => Some(rm.to_preg()),
-                            MInst::FMov { rd, rn } | MInst::VMov { rd, rn } if rd == rn => continue,
-                            _ => None,
-                        };
-                        (copyable_result(&mut lc.insts[j]).map(|r| r.to_preg()), source)
-                    }
+                let copy = match site {
+                    AllocSite::Inst(j) => match lc.insts[j] {
+                        MInst::Mov { rd, rm } => Some((rd.to_preg(), rm.to_preg())),
+                        MInst::FMov { rd, rn } | MInst::VMov { rd, rn } if rd == rn => continue,
+                        _ => None,
+                    },
                     AllocSite::Edit(j) => match edits[j] {
-                        Edit { to: Loc::Reg(d), from, class: RegClass::Int, .. } => {
-                            (Some(d), if let Loc::Reg(s) = from { Some(s) } else { None })
-                        }
-                        _ => (None, None),
+                        Edit { to: Loc::Reg(d), from: Loc::Reg(s), class: RegClass::Int, .. } => Some((d, s)),
+                        _ => None,
                     },
                 };
-                if let (Some(d), Some(s)) = (result, source) {
+                if let Some((d, s)) = copy {
                     if d == s { continue; }
-                    if int(d) && int(s) && let Some((last, producer)) = previous && last == s {
+                    if int(d) && int(s)
+                        && let Some(producer) = copy_producer(recent.iter().rev().copied(), lc, edits, s, d)
+                    {
                         let (start, rest) = match site {
                             AllocSite::Inst(_) => (i + 1, &edits[k..]),
                             AllocSite::Edit(j) => (i, &edits[j + 1..]),
@@ -2653,12 +2684,12 @@ fn fold_result_copies(lc: &mut LowerCtx, edits: &mut Vec<Edit>) {
                                 AllocSite::Inst(j) => lc.insts[j] = MInst::Mov { rd: Reg::preg(d), rm: Reg::preg(d) },
                                 AllocSite::Edit(j) => edits[j].from = Loc::Reg(d),
                             }
-                            previous = Some((d, producer));
                             continue;
                         }
                     }
                 }
-                previous = result.filter(|&r| int(r)).map(|r| (r, site));
+                if recent.len() == 4 { recent.pop_front(); }
+                recent.push_back(site);
             }
         }
     }
@@ -2821,17 +2852,59 @@ fn post_index_word(access: MInst, base: Reg, off: i64, bump: i32) -> Option<u32>
     }
 }
 
+fn alu_fields(mi: &mut MInst) -> Option<(&mut AluOp, &mut Reg, Size)> {
+    match mi {
+        MInst::AluRRR { op, rd, sz, .. } | MInst::AluRRRShift { op, rd, sz, .. } | MInst::AluRRRExt { op, rd, sz, .. }
+        | MInst::AluRRImm12 { op, rd, sz, .. } | MInst::AluRRImmLogic { op, rd, sz, .. } => Some((op, rd, *sz)),
+        _ => None,
+    }
+}
+
+/// Move the setting of NZCV back to its producer. Instructions between
+/// them may neither read nor write flags. Allocator edits preserve flags
+/// but may change the value that the compare would read.
+fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u32, MInst, bool)> {
+    let mut alu = lc.insts[i as usize];
+    let (op, rd, _) = alu_fields(&mut alu)?;
+    let rd = *rd;
+    if !matches!(*op, AluOp::Add | AluOp::Adds | AluOp::Sub | AluOp::Subs | AluOp::And | AluOp::Ands)
+        || !is_ra_preg(rd.to_preg())
+    {
+        return None;
+    }
+    let mut edits = edits.iter().peekable();
+    let mut adjacent = true;
+    for j in i + 1..end.min(i + 9) {
+        while let Some(e) = edits.next_if(|e| e.gap == j) {
+            if e.to == Loc::Reg(rd.to_preg()) { return None; }
+            adjacent = false;
+        }
+        let mut next = lc.insts[j as usize];
+        if is_compare(&next) {
+            // For recomputing the operation itself, its inputs must also
+            // survive. Keep that fold adjacent. CMP of the result only
+            // needs the result to survive the gap.
+            if !adjacent && !matches!(next, MInst::AluRRImm12 { op: AluOp::Subs, rn, imm: 0, .. } if rn == rd) {
+                return None;
+            }
+            let (fused, exact) = alu_with_compare(alu, next, &lc.insts[j as usize + 1..end as usize])?;
+            return Some((j, fused, exact));
+        }
+        if !keeps_flags(&next) || matches!(next, MInst::CSel { .. } | MInst::FpuCsel { .. } | MInst::CondBr { .. } | MInst::Jump { .. }) {
+            break;
+        }
+        let mut changed = false;
+        next.visit_operands(&lc.call_infos, &mut |r, k| changed |= k != OperandKind::Use && *r == rd);
+        if changed { break; }
+        adjacent = false;
+    }
+    None
+}
+
 /// Returns the fused instruction and whether all four flags match `cmp`.
 fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MInst, bool)> {
-    fn fields(mi: &mut MInst) -> Option<(&mut AluOp, &mut Reg, Size)> {
-        match mi {
-            MInst::AluRRR { op, rd, sz, .. } | MInst::AluRRRShift { op, rd, sz, .. } | MInst::AluRRRExt { op, rd, sz, .. }
-            | MInst::AluRRImm12 { op, rd, sz, .. } | MInst::AluRRImmLogic { op, rd, sz, .. } => Some((op, rd, *sz)),
-            _ => None,
-        }
-    }
     let mut expected = alu;
-    let (op, dst, sz) = fields(&mut alu)?;
+    let (op, dst, sz) = alu_fields(&mut alu)?;
     let dst = *dst;
     if !is_ra_preg(dst.to_preg()) { return None; }
     *op = match *op {
@@ -2840,7 +2913,7 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
         AluOp::And | AluOp::Ands => AluOp::Ands,
         _ => return None,
     };
-    let (cmp_op, cmp_dst, _) = fields(&mut expected)?;
+    let (cmp_op, cmp_dst, _) = alu_fields(&mut expected)?;
     *cmp_op = *op;
     *cmp_dst = zr();
     if cmp == expected {
@@ -2851,17 +2924,24 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
     if !matches!(cmp, MInst::AluRRImm12 { op: AluOp::Subs, sz: cmp_sz, rd, rn, imm: 0, .. } if cmp_sz == sz && rd == zr() && rn == dst) {
         return None;
     }
-    // A terminal branch, or a selection returned directly (coalesced ABI
-    // moves may precede RET). Allocator edits preserve flags. A later block
-    // establishes its own flags, provided the emitter forgets this compare.
+    // CMP r,#0 supplies C=1 and V=0. Only N and Z are guaranteed to
+    // agree. Check every reader up to a fresh flag definition or block
+    // exit. The emitter forgets partial matches at the fusion site.
     let nz = |c| matches!(c, Cond::Eq | Cond::Ne | Cond::Mi | Cond::Pl);
-    let only_nz = match after {
-        [MInst::CondBr { kind: CondBrKind::Cond(c), .. }] => nz(*c),
-        [MInst::CSel { cond, .. } | MInst::FpuCsel { cond, .. }, moves @ .., MInst::Ret { .. }] =>
-            nz(*cond) && moves.iter().all(|mi| matches!(mi, MInst::Mov { .. } | MInst::FMov { .. } | MInst::VMov { .. })),
-        _ => false,
-    };
-    only_nz.then_some((alu, false))
+    for mut mi in after.iter().copied().take(64) {
+        match mi {
+            MInst::CSel { cond, .. } | MInst::FpuCsel { cond, .. } if nz(cond) => continue,
+            MInst::CSel { .. } | MInst::FpuCsel { .. } => return None,
+            MInst::CCmp { cond, .. } | MInst::CondBr { kind: CondBrKind::Cond(cond), .. } =>
+                return nz(cond).then_some((alu, false)),
+            MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Jump { .. } | MInst::CondBr { .. }
+            | MInst::Call { .. } | MInst::CallInd { .. } | MInst::FpuCmp { .. } => return Some((alu, false)),
+            _ if keeps_flags(&mi) => continue,
+            // Among ALU operations only ADDS/SUBS/ANDS fail keeps_flags.
+            _ => return alu_fields(&mut mi).is_some().then_some((alu, false)),
+        }
+    }
+    None
 }
 
 /// A flag-setting compare with no other effect.
@@ -2893,6 +2973,8 @@ fn keeps_flags(mi: &MInst) -> bool {
         | MInst::Extr { .. }
         | MInst::LoadConst { .. }
         | MInst::Mov { .. }
+        | MInst::StackAddr { .. }
+        | MInst::SymbolAddr { .. }
         | MInst::CSel { .. }
         | MInst::Load { .. }
         | MInst::Store { .. }
@@ -4379,6 +4461,28 @@ mod post_alloc_tests {
     }
 
     #[test]
+    fn allocator_edits_and_flag_readers_bound_compare_fusion() {
+        let alu = MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd: xr(9), rn: xr(1), rm: xr(2) };
+        let mov = |d, s| MInst::Mov { rd: xr(d), rm: xr(s) };
+        let cmp = MInst::AluRRImm12 { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(9), imm: 0, lsl12: false };
+        let sel = |cond| MInst::CSel { op: CselOp::Csel, sz: Size::X, cond, rd: xr(0), rn: xr(3), rm: xr(4) };
+        let ret = MInst::Ret { info: 0 };
+        let lc = block(&[alu, mov(1, 3), cmp, sel(Cond::Eq), sel(Cond::Ne), ret]);
+        let fused = |c: &LowerCtx, edits: &[Edit]| alu_compare_at(c, edits, 0, c.insts.len() as u32).is_some();
+        assert!(fused(&lc, &[edit(2, Loc::Reg(x(9)), Loc::Stack(0))]));
+        assert!(!fused(&lc, &[edit(2, Loc::Stack(0), Loc::Reg(x(9)))]));
+        for gap in [mov(9, 3), sel(Cond::Eq), MInst::CallInd { rn: xr(3), info: 0 }] {
+            assert!(!fused(&block(&[alu, gap, cmp, sel(Cond::Eq), ret]), &[]));
+        }
+        for cond in [Cond::Hs, Cond::Vs, Cond::Gt] {
+            assert!(!fused(&block(&[alu, cmp, sel(Cond::Eq), sel(cond), ret]), &[]));
+        }
+        let ccmp = |cond| MInst::CCmp { sz: Size::X, rn: xr(1), rm: xr(2), nzcv: 4, cond };
+        assert!(fused(&block(&[alu, cmp, ccmp(Cond::Ne), sel(Cond::Vs), ret]), &[]));
+        assert!(!fused(&block(&[alu, cmp, ccmp(Cond::Hi), ret]), &[]));
+    }
+
+    #[test]
     fn coalesces_copies_across_machine_instructions_and_ordered_edits() {
         let reg = |n| Loc::Reg(x(n));
         let mov = |d, s| MInst::Mov { rd: xr(d), rm: xr(s) };
@@ -4400,6 +4504,33 @@ mod post_alloc_tests {
         let original = edits.clone();
         fold_result_copies(&mut lc, &mut edits);
         assert_eq!(edits, original);
+    }
+
+    #[test]
+    fn intervening_register_uses_protect_chained_copies() {
+        let reg = |n| Loc::Reg(x(n));
+        let mov = |d, s| MInst::Mov { rd: xr(d), rm: xr(s) };
+        let load = |d| MInst::Load { op: LoadOp::X64, rd: xr(d), mem: AMode::RegOff { rn: xr(1), off: 0 } };
+        let ret = MInst::Ret { info: 0 };
+        let insts = [load(9), mov(0, 9), ret];
+        let mut lc = block(&insts);
+        let mut edits = vec![edit(1, reg(3), Loc::Stack(0))];
+        fold_result_copies(&mut lc, &mut edits);
+        assert_eq!(lc.insts, [load(0), mov(0, 0), ret]);
+        assert_eq!(edits, [edit(1, reg(3), Loc::Stack(0))]);
+        for gap in [edit(1, reg(0), Loc::Stack(0)), edit(1, reg(9), Loc::Stack(0)), edit(1, Loc::Stack(0), reg(0))] {
+            let mut lc = block(&insts);
+            let mut edits = vec![gap];
+            fold_result_copies(&mut lc, &mut edits);
+            assert_eq!(lc.insts, insts);
+            assert_eq!(edits, [gap]);
+        }
+        // The first copy can move onto the load. A store of the old x0
+        // still stands between that load and the second copy.
+        let store = MInst::Store { op: StoreOp::X64, rt: xr(0), mem: AMode::RegOff { rn: xr(1), off: 0 } };
+        let mut lc = block(&[load(9), store, mov(10, 9), mov(0, 10), ret]);
+        fold_result_copies(&mut lc, &mut Vec::new());
+        assert_eq!(lc.insts, [load(10), store, mov(10, 10), mov(0, 10), ret]);
     }
 
     #[test]

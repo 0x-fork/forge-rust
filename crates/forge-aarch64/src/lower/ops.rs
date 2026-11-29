@@ -1264,7 +1264,7 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::AluRRImmLogic { op: aop, sz: Size::W, rd, rn, bits });
                     return;
                 }
-                let rn = self.reg(x);
+                let rn = if op == BinaryOp::Band { self.reg_for_bits(x, c) } else { self.reg(x) };
                 self.emit(MInst::AluRRImmLogic { op: aop, sz, rd, rn, bits });
                 return;
             }
@@ -1367,7 +1367,7 @@ impl<'a> Lower<'a> {
         }
         if bits >= 32 {
             let rn = self.reg(a);
-            let rm = self.reg(b);
+            let rm = self.reg_for_bits(b, u64::from(bits - 1));
             match op {
                 BinaryOp::Ishl => self.emit(MInst::AluRRR { op: AluOp::Lslv, sz, rd, rn, rm }),
                 BinaryOp::Ushr => self.emit(MInst::AluRRR { op: AluOp::Lsrv, sz, rd, rn, rm }),
