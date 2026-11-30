@@ -510,12 +510,9 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
     // Whether some edge carries to a param that has a root (the recheck
     // below has nothing to do otherwise).
     let mut rooted = false;
+    let mut converged = false;
     for _ in 0..8 {
         let mut changed = false;
-        // A round in which no block param changed is the last one that
-        // changes anything: every instruction saw the roots its operands
-        // have now (they are computed before it in this order), and every
-        // edge the arguments it carries now.
         let mut param_changed = false;
         for &b in rpo {
             for &i in f.block_insts(b) {
@@ -528,7 +525,13 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
                             _ => ROOT_MIXED,
                         }
                     }
-                    InstData::Binary { op: BinaryOp::Isub, args: [x, y] } if root[f.resolve(y).index()] == ROOT_NONE => root[f.resolve(x).index()],
+                    InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                        if root[f.resolve(y).index()] == ROOT_NONE {
+                            root[f.resolve(x).index()]
+                        } else {
+                            ROOT_MIXED
+                        }
+                    }
                     InstData::Select { args: [x, y], .. } => {
                         let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
                         if rx == ROOT_NONE || ry == ROOT_NONE { if rx == ry { ROOT_NONE } else { ROOT_MIXED } } else { join(rx, ry) }
@@ -561,25 +564,88 @@ fn noalias_roots(f: &Function, rpo: &[Block]) -> Vec<u32> {
             }
         }
         if !changed || !param_changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return Vec::new();
     }
     if !rooted {
         return root;
     }
     // A param that some edge feeds with a plain value is not rooted: the
-    // join above treats "plain" as "unknown yet"; recheck every edge.
+    // join above treats "plain" as "unknown yet"; recheck every edge and
+    // propagate any newly mixed params to their derived values.
+    let mut mixed_any = false;
     for &b in rpo {
         if let Some(t) = f.terminator(b) {
             for e in 0..crate::util::num_edges(f, t) {
                 let bc = crate::util::edge(f, t, e);
                 for (k, &a) in f.list(bc.args).iter().enumerate() {
                     let pv = f.block_params(bc.block)[k];
-                    if root[pv.index()] != ROOT_NONE && root[f.resolve(a).index()] == ROOT_NONE {
+                    if root[pv.index()] != ROOT_NONE && root[pv.index()] != ROOT_MIXED && root[f.resolve(a).index()] == ROOT_NONE {
                         root[pv.index()] = ROOT_MIXED;
+                        mixed_any = true;
                     }
                 }
             }
+        }
+    }
+    if mixed_any {
+        let mut prop_converged = false;
+        for _ in 0..8 {
+            let mut changed = false;
+            for &b in rpo {
+                for &i in f.block_insts(b) {
+                    let r = match *f.inst(i) {
+                        InstData::Unary { op: UnaryOp::NonNull, arg, .. } => root[f.resolve(arg).index()],
+                        InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => {
+                            let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
+                            match (rx, ry) {
+                                (ROOT_NONE, r) | (r, ROOT_NONE) => r,
+                                _ => ROOT_MIXED,
+                            }
+                        }
+                        InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => {
+                            if root[f.resolve(y).index()] == ROOT_NONE {
+                                root[f.resolve(x).index()]
+                            } else {
+                                ROOT_MIXED
+                            }
+                        }
+                        InstData::Select { args: [x, y], .. } => {
+                            let (rx, ry) = (root[f.resolve(x).index()], root[f.resolve(y).index()]);
+                            if rx == ROOT_NONE || ry == ROOT_NONE { if rx == ry { ROOT_NONE } else { ROOT_MIXED } } else { join(rx, ry) }
+                        }
+                        _ => continue,
+                    };
+                    let v = f.first_result(i);
+                    if r == ROOT_MIXED && root[v.index()] != ROOT_MIXED {
+                        root[v.index()] = ROOT_MIXED;
+                        changed = true;
+                    }
+                }
+                if let Some(t) = f.terminator(b) {
+                    for e in 0..crate::util::num_edges(f, t) {
+                        let bc = crate::util::edge(f, t, e);
+                        for (k, &a) in f.list(bc.args).iter().enumerate() {
+                            let pv = f.block_params(bc.block)[k];
+                            if root[f.resolve(a).index()] == ROOT_MIXED && root[pv.index()] != ROOT_MIXED {
+                                root[pv.index()] = ROOT_MIXED;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                prop_converged = true;
+                break;
+            }
+        }
+        if !prop_converged {
+            return Vec::new();
         }
     }
     root
