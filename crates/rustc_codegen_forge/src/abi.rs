@@ -10,7 +10,7 @@ use rustc_index::Idx;
 use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_span::Spanned;
-use rustc_target::callconv::{ArgAbi, ArgAttributes, ArgExtension, CastTarget, FnAbi, IndirectMode, PassMode};
+use rustc_target::callconv::{ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, FnAbi, IndirectMode, PassMode};
 use smallvec::{SmallVec, smallvec};
 
 use crate::base::{FunctionCx, LocalInfo, codegen_operand, codegen_place, scalar_to_ir};
@@ -141,6 +141,109 @@ fn ret_abi_params<'tcx>(tcx: TyCtxt<'tcx>, ret: &ArgAbi<'tcx, Ty<'tcx>>) -> (Opt
         PassMode::Indirect { .. } => (Some(AbiParam::sret()), vec![]),
         PassMode::IndirectUnsized { .. } => bug(format_args!("unsized return value")),
         _ => (None, arg_abi_params(tcx, ret).into_vec()),
+    }
+}
+
+/// What holds for the memory behind a pointer parameter while the function
+/// runs.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct PointerFacts {
+    /// Memory accessed through it is accessed through no other pointer, if
+    /// something writes that memory.
+    pub noalias: bool,
+    /// The bytes that stay readable until the function returns.
+    pub dereferenceable: u32,
+    /// Nothing changes those bytes.
+    pub readonly: bool,
+}
+
+impl PointerFacts {
+    /// `pointee_size` alone is a promise about function entry: a `Box` can
+    /// be freed (and its memory unmapped) by the function. Only with
+    /// `NoFree` do the bytes stay valid wherever a load of them is placed.
+    /// Without `NonNull` (`Option<&T>`) the promise needs a null check.
+    fn new(attrs: &ArgAttributes) -> Self {
+        let has = |a| attrs.regular.contains(a);
+        let stays = has(ArgAttribute::NonNull | ArgAttribute::NoFree);
+        PointerFacts {
+            noalias: has(ArgAttribute::NoAlias),
+            dereferenceable: if stays { u32::try_from(attrs.pointee_size.bytes()).unwrap_or(u32::MAX) } else { 0 },
+            readonly: stays && has(ArgAttribute::NoAlias | ArgAttribute::ReadOnly),
+        }
+    }
+}
+
+/// The facts of each parameter `mode` takes, one per
+/// [`arg_param_count`]. Nothing is known about the parts of a cast value.
+fn mode_facts(mode: &PassMode) -> SmallVec<[PointerFacts; 2]> {
+    match mode {
+        PassMode::Ignore => smallvec![],
+        PassMode::Direct(attrs) | PassMode::Indirect { attrs, .. } => smallvec![PointerFacts::new(attrs)],
+        PassMode::Pair(a, b) | PassMode::IndirectUnsized { attrs: a, meta_attrs: b } => {
+            smallvec![PointerFacts::new(a), PointerFacts::new(b)]
+        }
+        PassMode::Cast { .. } => smallvec![PointerFacts::default(); arg_param_count(mode)],
+    }
+}
+
+/// The facts of every parameter of a (non-variadic) function, in the order
+/// of [`sig_from_fn_abi`]: the return slot first.
+pub(crate) fn pointer_facts<'tcx>(fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Vec<PointerFacts> {
+    let sret = matches!(fn_abi.ret.mode, PassMode::Indirect { .. }).then(|| PointerFacts {
+        // It starts out uninitialized: there is nothing to preserve.
+        readonly: false,
+        ..mode_facts(&fn_abi.ret.mode)[0]
+    });
+    sret.into_iter().chain(fn_abi.args.iter().flat_map(|arg| mode_facts(&arg.mode))).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_facts_follow_rustc_lane_by_lane() {
+    use rustc_target::callconv::Uniform;
+    let attrs = |regular, size| {
+        let mut a = ArgAttributes::new();
+        a.regular = regular;
+        a.pointee_size = Size::from_bytes(size);
+        a
+    };
+    use ArgAttribute as A;
+    let shared = attrs(A::NoAlias | A::ReadOnly | A::NonNull | A::NoFree | A::NoUndef, 24);
+    let unique = attrs(A::NoAlias | A::NonNull | A::NoFree | A::NoUndef, 16);
+    let boxed = attrs(A::NoAlias | A::NonNull | A::NoUndef, 16);
+    let optional = attrs(A::NoAlias | A::ReadOnly | A::NoFree, 24);
+    let cell = attrs(A::NonNull | A::NoUndef, 0);
+    let int = ArgAttributes::new();
+    let huge = attrs(A::NonNull | A::NoFree, 1u64 << 40);
+    let facts = |noalias, dereferenceable, readonly| PointerFacts { noalias, dereferenceable, readonly };
+    let (fs, fu) = (facts(true, 24, true), facts(true, 16, false));
+    let none = PointerFacts::default();
+    let cases = [
+        (shared, fs),
+        (unique, fu),
+        // Freed by the function, or null: no load may move past the check.
+        (boxed, facts(true, 0, false)),
+        (optional, facts(true, 0, false)),
+        (cell, none),
+        (int, none),
+        (huge, facts(false, u32::MAX, false)),
+        // Readable and not written through it, but not known unaliased.
+        (attrs(A::ReadOnly | A::NonNull | A::NoFree, 8), facts(false, 8, false)),
+    ];
+    for (a, expected) in cases {
+        let facts = PointerFacts::new(&a);
+        assert_eq!((facts.noalias, facts.dereferenceable, facts.readonly && facts.dereferenceable > 0),
+            (expected.noalias, expected.dereferenceable, expected.readonly), "{a:?}");
+        // Each lane of a pair has its own.
+        assert_eq!(mode_facts(&PassMode::Pair(int, a))[..], [none, facts]);
+        assert_eq!(mode_facts(&PassMode::Pair(a, unique))[..], [facts, fu]);
+        assert_eq!(mode_facts(&PassMode::IndirectUnsized { attrs: a, meta_attrs: shared })[..], [facts, fs]);
+        let indirect = PassMode::Indirect { attrs: a, address_space: None, mode: IndirectMode::Pointer };
+        assert_eq!(mode_facts(&indirect)[..], [facts]);
+    }
+    let cast = PassMode::Cast { cast: Box::new(CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(16)))), pad_i32_count: 1 };
+    for mode in [PassMode::Ignore, PassMode::Direct(shared), PassMode::Pair(int, shared), cast] {
+        assert_eq!(mode_facts(&mode).len(), arg_param_count(&mode));
     }
 }
 

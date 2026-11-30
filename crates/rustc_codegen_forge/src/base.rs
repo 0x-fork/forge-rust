@@ -705,7 +705,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     }
     mcx.ssa = ssa;
     if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
-        mark_readonly_arg_loads(&mut func, fn_abi);
+        mark_pointer_params(&mut func, fn_abi);
     }
 
     if let Some(filter) = &mcx.dump_ir
@@ -724,62 +724,30 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     mcx.module.define_func(func_id, func);
 }
 
-/// Records the `&T` arguments rustc marks `noalias readonly nonnull` (T has
-/// no interior mutability) with their dereferenceable size: nothing changes
-/// that memory during the call and loads from it cannot fault. The
-/// `ro_args` pass flags such loads `readonly notrap scoped` (also after
+/// Records what rustc guarantees about the memory behind each pointer
+/// parameter, see [`crate::abi::PointerFacts`]. The `ro_args` pass flags
+/// loads through the readonly ones `readonly notrap scoped` (also after
 /// inlining), so LICM can hoist them, e.g. a sort pivot.
-fn mark_readonly_arg_loads<'tcx>(
+fn mark_pointer_params<'tcx>(
     func: &mut forge_ir::Function,
     fn_abi: &rustc_target::callconv::FnAbi<'tcx, rustc_middle::ty::Ty<'tcx>>,
 ) {
-    use rustc_target::callconv::{ArgAttribute, PassMode};
     if fn_abi.c_variadic {
         return;
     }
     let Some(entry) = func.entry_block() else { return };
     let num_params = func.block_params(entry).len();
-    let mut idx = usize::from(matches!(fn_abi.ret.mode, PassMode::Indirect { .. }));
-    let mut add_deref = |idx: usize, size: u64| {
-        if size > 0 && idx < num_params {
-            func.deref_args.push((idx as u32, size.min(u32::MAX as u64) as u32));
+    for (idx, facts) in crate::abi::pointer_facts(fn_abi).into_iter().enumerate().take(num_params) {
+        let idx = idx as u32;
+        if facts.noalias {
+            func.noalias_args.push(idx);
         }
-    };
-    if idx == 1 {
-        // The return slot: the caller hands out memory nothing else names.
-        if num_params != 0 {
-            func.noalias_args.push(0);
-        }
-        add_deref(0, fn_abi.ret.layout.size.bytes());
-    }
-    for arg in fn_abi.args.iter() {
-        let attrs = match arg.mode {
-            PassMode::Direct(attrs) | PassMode::Pair(attrs, _) | PassMode::Indirect { attrs, .. } => Some(attrs),
-            _ => None,
-        };
-        if idx < num_params && attrs.is_some_and(|a| a.regular.contains(ArgAttribute::NoAlias)) {
-            func.noalias_args.push(idx as u32);
-        }
-        // rustc sets a pointee size only where the memory stays valid for
-        // the whole call (`&T` of a `Freeze` type, `&mut T` of an `Unpin`
-        // one: not `Box`); `Option<&T>` has it too but may be null.
-        if let Some(attrs) = attrs && attrs.regular.contains(ArgAttribute::NonNull) {
-            add_deref(idx, attrs.pointee_size.bytes());
-        }
-        if let PassMode::Direct(attrs) = arg.mode {
-            let size = attrs.pointee_size.bytes() as i64;
-            // `Option<&T>` carries the same attributes and pointee size but
-            // may be null (LLVM's `dereferenceable_or_null`): a load from it
-            // can fault, so it must stay behind its null check.
-            let ro_attrs = ArgAttribute::NoAlias | ArgAttribute::ReadOnly | ArgAttribute::NonNull;
-            if attrs.regular.contains(ro_attrs)
-                && size > 0
-                && idx < num_params
-            {
-                func.ro_args.push((idx as u32, size as u32));
+        if facts.dereferenceable > 0 {
+            func.deref_args.push((idx, facts.dereferenceable));
+            if facts.readonly {
+                func.ro_args.push((idx, facts.dereferenceable));
             }
         }
-        idx += crate::abi::arg_param_count(&arg.mode);
     }
 }
 
