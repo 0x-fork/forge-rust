@@ -1192,15 +1192,16 @@ mod volatile {
             forge_ir::verify::verify_module(&m).unwrap();
             forge::optimize_module(&mut m, forge::OptLevel::O3);
             forge_ir::verify::verify_module(&m).unwrap();
-            let f = m.bodies[id.index()].as_ref().unwrap();
             let mut c = Counts { loads: 0, stores: 0, memops: 0 };
-            for &b in &f.layout {
-                for &i in f.block_insts(b) {
-                    match *f.inst(i) {
-                        InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE) => c.loads += 1,
-                        InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE) => c.stores += 1,
-                        InstData::MemOp { .. } => c.memops += 1,
-                        _ => {}
+            for f in m.bodies.iter().flatten() {
+                for &b in &f.layout {
+                    for &i in f.block_insts(b) {
+                        match *f.inst(i) {
+                            InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE) => c.loads += 1,
+                            InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE) => c.stores += 1,
+                            InstData::MemOp { .. } => c.memops += 1,
+                            _ => {}
+                        }
                     }
                 }
             }
