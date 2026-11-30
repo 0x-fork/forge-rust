@@ -61,6 +61,11 @@ const MAX_SLOT_STORE_BACKS: usize = 32;
 /// with 32. Nothing changes without `panic=unwind`.
 const MAX_PAD_STORE_BACKS: usize = 32;
 
+/// Field stores on the edges into escaped regions a function has before
+/// the edges that store the same share them (see [`insert_store_backs`]).
+/// Many slots that are each below the limits above add up.
+const MAX_PRIVATE_STORE_BACKS: usize = 32;
+
 #[derive(Copy, Clone, Debug)]
 struct Access {
     inst: Inst,
@@ -790,6 +795,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let mut stack: Vec<Frame> = Vec::new();
     let mut pending = Some(entry);
     let mut out: Vec<Inst> = Vec::new();
+    let mut shareable: Vec<StoreBack> = Vec::new();
     loop {
         if let Some(b) = pending.take() {
             let mark = log.len();
@@ -836,7 +842,11 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                                     }
                                 }
                             }
-                            if !back.is_empty() {
+                            // (An invoke's edges take no arguments and an
+                            // unwind destination belongs to its invoke.)
+                            if !back.is_empty() && !matches!(f.inst(i), InstData::Invoke { .. }) {
+                                shareable.push(StoreBack { term: i, edge: e, dest: s, fields: back });
+                            } else if !back.is_empty() {
                                 let bc = edge(f, i, e);
                                 let sb = f.create_block();
                                 f.blocks[sb.index()].cold = f.blocks[s.index()].cold;
@@ -850,25 +860,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                                     f.blocks[s.index()].insts.retain(|&i| i != lp);
                                     f.append_inst(sb, lp);
                                 }
-                                let mut addr: Option<(StackSlot, Value)> = None;
-                                for (slot, off, v) in back {
-                                    let a = match addr {
-                                        Some((s0, a)) if s0 == slot => a,
-                                        _ => {
-                                            let (ai, a) = make1(f, InstData::StackAddr { slot, offset: 0 }, Type::PTR);
-                                            f.append_inst(sb, ai);
-                                            addr = Some((slot, a));
-                                            a
-                                        }
-                                    };
-                                    let width = f.value_type(v).bytes();
-                                    let mut flags = MemFlags::NOTRAP.with(MemFlags::STACK);
-                                    if f.slots[slot.index()].align >= width && off % i64::from(width) == 0 {
-                                        flags = flags.with(MemFlags::ALIGNED);
-                                    }
-                                    let st = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: off as i32 }, &[]);
-                                    f.append_inst(sb, st);
-                                }
+                                append_store_backs(f, sb, &back);
                                 let j = f.make_inst(InstData::Jump { dest: bc }, &[]);
                                 f.append_inst(sb, j);
                                 *edge_mut(f, i, e) = BlockCall { block: sb, args: ValueList::EMPTY };
@@ -914,7 +906,115 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             cur[v as usize] = old;
         }
     }
+    insert_store_backs(f, shareable);
     true
+}
+
+/// A slot, an offset in it and the value it holds.
+type FieldBack = (StackSlot, i64, Value);
+type FieldBacks = SmallVec<[FieldBack; 4]>;
+
+/// Fields to store back on an edge that enters an escaped region.
+struct StoreBack {
+    term: Inst,
+    edge: usize,
+    dest: Block,
+    fields: FieldBacks,
+}
+
+fn append_store_backs(f: &mut Function, b: Block, fields: &[FieldBack]) {
+    let mut addr: Option<(StackSlot, Value)> = None;
+    for &(slot, off, v) in fields {
+        let a = match addr {
+            Some((s0, a)) if s0 == slot => a,
+            _ => {
+                let (ai, a) = make1(f, InstData::StackAddr { slot, offset: 0 }, Type::PTR);
+                f.append_inst(b, ai);
+                addr = Some((slot, a));
+                a
+            }
+        };
+        let width = f.value_type(v).bytes();
+        let mut flags = MemFlags::NOTRAP.with(MemFlags::STACK);
+        if f.slots[slot.index()].align >= width && off % i64::from(width) == 0 {
+            flags = flags.with(MemFlags::ALIGNED);
+        }
+        let st = f.make_inst(InstData::Store { flags, value: v, addr: a, offset: off as i32 }, &[]);
+        f.append_inst(b, st);
+    }
+}
+
+/// Block that stores `fields` and goes on to `dest` with the arguments it
+/// is given.
+fn store_back_block(f: &mut Function, dest: Block, fields: &[FieldBack]) -> Block {
+    let sb = f.create_block();
+    f.blocks[sb.index()].cold = f.blocks[dest.index()].cold;
+    f.layout.push(sb);
+    let tys: SmallVec<[Type; 4]> = f.block_params(dest).iter().map(|&p| f.value_type(p)).collect();
+    let args: SmallVec<[Value; 4]> = tys.iter().map(|&ty| f.append_block_param(sb, ty)).collect();
+    append_store_backs(f, sb, fields);
+    let bc = f.block_call(dest, &args);
+    let j = f.make_inst(InstData::Jump { dest: bc }, &[]);
+    f.append_inst(sb, j);
+    sb
+}
+
+/// The store-backs on the edges into one escaped region. The landing pads
+/// of the calls a local is live across all lead to the one cleanup that
+/// drops it, and a field that no call in between changed has the same value
+/// on each of those edges: what they agree on is stored once, in a block
+/// they share, and only the rest on the edges themselves (again one block
+/// for the edges that store the same). A value that reaches every edge
+/// into a block dominates it.
+fn insert_store_backs(f: &mut Function, mut todo: Vec<StoreBack>) {
+    if todo.iter().map(|x| x.fields.len()).sum::<usize>() <= MAX_PRIVATE_STORE_BACKS {
+        for x in todo {
+            let sb = f.create_block();
+            f.blocks[sb.index()].cold = f.blocks[x.dest.index()].cold;
+            f.layout.push(sb);
+            append_store_backs(f, sb, &x.fields);
+            let dest = edge(f, x.term, x.edge);
+            let j = f.make_inst(InstData::Jump { dest }, &[]);
+            f.append_inst(sb, j);
+            *edge_mut(f, x.term, x.edge) = BlockCall { block: sb, args: ValueList::EMPTY };
+        }
+        return;
+    }
+    for x in &mut todo {
+        for field in &mut x.fields {
+            field.2 = f.resolve(field.2);
+        }
+    }
+    // Edges of one destination together, in the order they were found.
+    todo.sort_by_key(|x| x.dest.0);
+    let mut rest = &todo[..];
+    while let Some(first) = rest.first() {
+        let n = rest.iter().take_while(|x| x.dest == first.dest).count();
+        let (group, next) = rest.split_at(n);
+        rest = next;
+        let mut dest = first.dest;
+        let mut common = FieldBacks::new();
+        if n > 1 {
+            common.extend(first.fields.iter().copied().filter(|x| group[1..].iter().all(|g| g.fields.contains(x))));
+        }
+        if !common.is_empty() {
+            dest = store_back_block(f, dest, &common);
+        }
+        let mut made: SmallVec<[(FieldBacks, Block); 4]> = SmallVec::new();
+        for g in group {
+            let own: FieldBacks = g.fields.iter().copied().filter(|x| !common.contains(x)).collect();
+            let to = if own.is_empty() {
+                dest
+            } else if let Some(m) = made.iter().find(|m| m.0 == own) {
+                m.1
+            } else {
+                let b = store_back_block(f, dest, &own);
+                made.push((own, b));
+                b
+            };
+            edge_mut(f, g.term, g.edge).block = to;
+        }
+    }
 }
 
 fn push1(f: &mut Function, out: &mut Vec<Inst>, d: InstData, ty: Type) -> Value {
@@ -1065,6 +1165,115 @@ block1:
         assert_eq!(widths, [4, 2, 1]);
         let args = [Val::i32(0x12345678), Val::i16(0x4321), Val::i8(-13)];
         assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+    }
+
+    /// `n` calls that may unwind into one cleanup that drops three locals
+    /// of three words; `grow` stores a word of the first again before each.
+    fn cleanup_heavy(n: usize, grow: bool) -> String {
+        let mut src = String::from(
+            r#"
+decl @__forge_test_throw(i64) import
+func @drop(i64) -> i64 local noinline {
+block0(p: i64):
+  a = load.i64 p
+  b = load.i64 p+8
+  c = load.i64 p+16
+  d = isub a, b
+  e = imul d, c
+  return e
+}
+func @g(i64) local noinline {
+block0(c: i64):
+  brif c, block1, block2
+block1:
+  call @__forge_test_throw(c)
+  trap 1
+block2:
+  return
+}
+func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 24 align 8
+  ss1 = slot 24 align 8
+  ss2 = slot 24 align 8
+block0(x: i64, y: i64, at: i64):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  u = stack_addr ss2
+  store x, p
+  store y, p+8
+  store x, p+16
+  store y, q
+  store x, q+8
+  store y, q+16
+  store x, u
+  store x, u+8
+  store y, u+16
+  jump block1
+"#,
+        );
+        for k in 1..=n {
+            let write = if grow { format!("  h{k} = iadd x, k{k}\n  store h{k}, p+16\n") } else { String::new() };
+            src += &format!(
+                "block{k}:\n  k{k} = iconst.i64 {k}\n{write}  c{k} = icmp eq at, k{k}\n  w{k} = uext.i64 c{k}\n  call @g(w{k})\n  invoke block{}, catch block{}\n",
+                k + 1,
+                100 + k
+            );
+        }
+        src += &format!("block{}:\n  r = load.i64 p+16\n  s = load.i64 q+8\n  t = iadd r, s\n  v = load.i64 u+16\n  z = iadd t, v\n  return z\n", n + 1);
+        for k in 1..=n {
+            src += &format!("block{}: cold\n  e{k} = landingpad\n  jump block99(e{k})\n", 100 + k);
+        }
+        src + "block99(e: i64): cold\n  m = call @drop(p)\n  n = call @drop(q)\n  l = call @drop(u)\n  o = iadd m, n\n  o1 = iadd o, l\n  o2 = iadd o1, e\n  return o2\n}\n"
+    }
+
+    #[test]
+    fn store_backs_that_agree_are_shared_by_the_edges_of_a_cleanup() {
+        for (n, grow, stores) in [
+            // Under the limit every edge has its own.
+            (3, false, 27),
+            // Three slots of three fields, once.
+            (4, false, 9),
+            // The field that changes between the calls stays on its edge.
+            (4, true, 8 + 4),
+        ] {
+            let (before, after, id) = scalarize(&cleanup_heavy(n, grow));
+            let f = after.body(id).unwrap();
+            let count = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
+            assert_eq!(count, stores, "{n} {grow}\n{f}");
+            for at in 0..=n as i64 + 1 {
+                let args = [Val::i64(11), Val::i64(5), Val::i64(at)];
+                let (a, b) = (run_outcome(&before, id, &args, 1000), run_outcome(&after, id, &args, 1000));
+                assert_eq!(a.result.unwrap(), b.result.unwrap(), "{n} {grow} {at}\n{f}");
+            }
+        }
+    }
+
+    #[test]
+    fn store_backs_are_not_shared_with_an_edge_that_stores_something_else() {
+        // The first call unwinds before the locals are written, and its
+        // pad fills them with something else.
+        let mut fill = String::new();
+        for k in 0..3 {
+            fill += &format!("  f{k} = stack_addr ss{k}\n  store ex, f{k}\n  store ex, f{k}+8\n  store ex, f{k}+16\n");
+        }
+        let first = format!(
+            "  k = iconst.i64 99\n  c = icmp eq at, k\n  w = uext.i64 c\n  call @g(w)\n  invoke block50, catch block51\nblock51: cold\n  ex = landingpad\n{fill}  jump block99(ex)\nblock50:\n"
+        );
+        let early = cleanup_heavy(3, false)
+            .replace("at: i64):\n", &format!("at: i64):\n{first}"))
+            .replace("call @drop(p)", "call @drop(p9)")
+            .replace("call @drop(q)", "call @drop(q9)")
+            .replace("call @drop(u)", "call @drop(u9)")
+            .replace("block99(e: i64): cold\n", "block99(e: i64): cold\n  p9 = stack_addr ss0\n  q9 = stack_addr ss1\n  u9 = stack_addr ss2\n");
+        let (before, after, id) = scalarize(&early);
+        let f = after.body(id).unwrap();
+        let count = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
+        assert_eq!(count, 9 + 9, "{f}");
+        for at in [0, 1, 3, 4, 99] {
+            let args = [Val::i64(11), Val::i64(5), Val::i64(at)];
+            let (a, b) = (run_outcome(&before, id, &args, 1000), run_outcome(&after, id, &args, 1000));
+            assert_eq!(a.result.unwrap(), b.result.unwrap(), "{at}\n{f}");
+        }
     }
 
     #[test]
