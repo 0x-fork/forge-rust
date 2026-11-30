@@ -15,6 +15,8 @@
 //! * Unwind information is `.pdata` / `.xdata` (see [`xdata`]), associated
 //!   with the function's COMDAT section.
 
+use std::borrow::Cow;
+
 use forge_codegen::{Arch, CompiledFunction, RelocKind, RelocTarget, Triple, UnwindInfo};
 use forge_ir::{DataKind, FuncId, Linkage, ModuleDecls, Symbol as IrSymbol};
 use object::pe;
@@ -416,20 +418,16 @@ pub(crate) fn write(
         let fsym = syms.funcs[id.index()].unwrap();
         let leader = text_leader[k];
         let record = match cf.unwind {
-            UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => {
-                let mut record = record.clone();
-                if !cf.lsda.is_empty() { record[0] |= 3 << 3; } // EHANDLER | UHANDLER
-                Some(record)
-            }
+            UnwindInfo::WindowsX64 { ref record, .. } if opts.unwind_info => Some(Cow::Borrowed(record.as_slice())),
             UnwindInfo::CompactUnwind(enc) if !amd64 && opts.unwind_info => {
-                xdata(enc, cf.code.len(), false, false, &[]).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
+                xdata(enc, cf.code.len(), false, false, &[]).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?.map(Cow::Owned)
             }
             UnwindInfo::WindowsArm64 { frame, varargs_home, reset_sp, ref epilogues } if opts.unwind_info => {
-                xdata(frame, cf.code.len(), varargs_home, reset_sp, epilogues).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?
+                xdata(frame, cf.code.len(), varargs_home, reset_sp, epilogues).map_err(|m| ObjectError(format!("{}: {m}", d.name)))?.map(Cow::Owned)
             }
             _ => None,
         };
-        if let Some(record) = record {
+        if let Some(mut record) = record {
             let own = own_section(d.linkage);
             let section = |obj: &mut Object<'_>, name: &[u8], slot: &mut Option<SectionId>| {
                 *slot.get_or_insert_with(|| {
@@ -448,6 +446,9 @@ pub(crate) fn write(
             let (xsec, xoff) = if let Some(placement) = recipe.as_ref().and_then(|r| recipes.get(r).copied()) {
                 placement
             } else {
+                if amd64 && !cf.lsda.is_empty() {
+                    record.to_mut()[0] |= 3 << 3; // EHANDLER | UHANDLER
+                }
                 let mut standalone = None;
                 let slot = if !own { &mut shared_xdata } else if recipe.is_some() { &mut standalone } else { &mut associated[leader].0 };
                 let sec = section(&mut obj, b".xdata", slot);
