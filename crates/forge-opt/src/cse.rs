@@ -1506,7 +1506,11 @@ struct SlotWrites {
 
 fn slot_writes_of(f: &Function, cx: &PassCtx, alias: &AliasInfo, b: Block) -> SlotWrites {
     let mut w = SlotWrites::default();
-    let derived = |v: Value| alias.slot_of.get(f.resolve(v).index()).copied().filter(|s| s.is_valid());
+    let derived = |w: &mut SlotWrites, v: Value| {
+        let s = alias.private_slot_of(f, v);
+        w.unknown |= s.is_err();
+        s.ok().flatten()
+    };
     for &i in f.block_insts(b) {
         match *f.inst(i) {
             InstData::Store { addr, .. }
@@ -1516,12 +1520,16 @@ fn slot_writes_of(f: &Function, cx: &PassCtx, alias: &AliasInfo, b: Block) -> Sl
             | InstData::AtomicCas { addr, .. } => match decompose(f, addr, 0).0 {
                 Base::Slot(s) => w.slots.push(s),
                 Base::Unknown => w.unknown = true,
+                Base::Val(v) => {
+                    let s = derived(&mut w, v);
+                    w.slots.extend(s);
+                }
                 _ => {}
             },
             InstData::Call { callee, args } => {
                 let sum = crate::fnattr::summary_of(cx, callee);
                 for (j, &a) in f.list(args).iter().enumerate() {
-                    if let Some(s) = derived(a)
+                    if let Some(s) = derived(&mut w, a)
                         && !sum.is_some_and(|x| x.arg_readonly(j))
                     {
                         w.slots.push(s);
@@ -1529,9 +1537,8 @@ fn slot_writes_of(f: &Function, cx: &PassCtx, alias: &AliasInfo, b: Block) -> Sl
                 }
             }
             InstData::CallIndirect { .. } => f.for_each_arg(i, |a| {
-                if let Some(s) = derived(a) {
-                    w.slots.push(s);
-                }
+                let s = derived(&mut w, a);
+                w.slots.extend(s);
             }),
             _ => {}
         }

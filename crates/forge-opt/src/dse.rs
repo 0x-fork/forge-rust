@@ -310,7 +310,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                 InstData::Load { ty, addr, offset, .. } => {
                     let l = loc(f, addr, offset as i64, ty.bytes() as u64);
                     killed.retain(|k| !alias.may_alias(k, &l));
-                    mark_read(&l, &mut read_after, nslots);
+                    mark_read(f, &alias, &l, &mut read_after, nslots);
                 }
                 InstData::MemOp { kind, args: [dst, src, len] } => {
                     // Backward scan: the write (dst) happens after the read (src).
@@ -326,19 +326,19 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     if kind != MemOpKind::Set {
                         let ls = loc(f, src, 0, size);
                         killed.retain(|k| !alias.may_alias(k, &ls));
-                        mark_read(&ls, &mut read_after, nslots);
+                        mark_read(f, &alias, &ls, &mut read_after, nslots);
                     }
                 }
                 InstData::AtomicLoad { addr, ty, .. } => {
                     let l = loc(f, addr, 0, ty.bytes() as u64);
-                    mark_read(&l, &mut read_after, nslots);
+                    mark_read(f, &alias, &l, &mut read_after, nslots);
                     // Even a non-escaping slot can be read atomically. A
                     // later overwrite cannot kill the value this load sees.
                     killed.retain(|k| alias.is_local(k.base) && !alias.may_alias(k, &l));
                 }
                 InstData::AtomicRmw { addr, ty, .. } | InstData::AtomicCas { addr, ty, .. } => {
                     let l = loc(f, addr, 0, ty.bytes() as u64);
-                    mark_read(&l, &mut read_after, nslots);
+                    mark_read(f, &alias, &l, &mut read_after, nslots);
                     killed.retain(|k| alias.is_local(k.base) && !alias.may_alias(k, &l));
                 }
                 InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() => {
@@ -350,10 +350,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     let unwinds = cx.call_may_unwind(f, i);
                     killed.retain(|k| !alias.call_may_read(f, cx, i, k) && (!unwinds || alias.is_local(k.base)));
                     f.for_each_arg(i, |a| {
-                        let s = alias.slot_of.get(f.resolve(a).index()).copied().unwrap_or(StackSlot::INVALID);
-                        if s.is_valid() {
-                            read_after.insert(s.index());
-                        }
+                        mark_slot(alias.private_slot_of(f, a), &mut read_after, nslots);
                     });
                 }
                 InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Fence { .. } | InstData::AtomicStore { .. } => {
@@ -396,18 +393,26 @@ fn read_slots(f: &Function, slots: &[StackSlot]) -> BitSet {
     read
 }
 
-fn mark_read(l: &Loc, read_after: &mut BitSet, nslots: usize) {
-    match l.base {
-        Base::Slot(s) => {
+fn mark_read(f: &Function, alias: &AliasInfo, l: &Loc, read_after: &mut BitSet, nslots: usize) {
+    let slot = match l.base {
+        Base::Slot(s) => Ok(Some(s)),
+        Base::Unknown => Err(()),
+        Base::Val(v) => alias.private_slot_of(f, v),
+        _ => Ok(None),
+    };
+    mark_slot(slot, read_after, nslots);
+}
+
+fn mark_slot(slot: Result<Option<StackSlot>, ()>, read_after: &mut BitSet, nslots: usize) {
+    match slot {
+        Ok(Some(s)) => {
             read_after.insert(s.index());
         }
-        Base::Unknown => {
-            // Could read any slot.
-            for i in 0..nslots {
-                read_after.insert(i);
-            }
-        }
-        _ => {}
+        Ok(None) => {}
+        // Could read any slot.
+        Err(()) => (0..nslots).for_each(|i| {
+            read_after.insert(i);
+        }),
     }
 }
 

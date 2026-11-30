@@ -8,7 +8,11 @@
 //! * a stack slot whose address never escapes (only used as a load/store/
 //!   memop address, possibly through constant offsets) aliases nothing but
 //!   accesses to the same slot, and is not touched by calls;
-//! * the same base with non-overlapping constant ranges does not alias;
+//!   A slot whose address is only computed on (indexed, selected, carried
+//!   in block params) and used as an address or handed to `nocapture`
+//!   parameters is not captured either: see `slot_objects`;
+//! * the same base with non-overlapping constant ranges does not alias, nor
+//!   with bounded dynamic offsets (`spans`) whose ranges do not overlap;
 //! * everything else may alias.
 
 use forge_ir::*;
@@ -108,6 +112,8 @@ pub fn loc(f: &Function, addr: Value, off: i64, size: u64) -> Loc {
 struct LowerBounds {
     walk: Vec<(Value, i64, bool)>,
     iv: rustc_hash::FxHashMap<Value, (Value, i64)>,
+    /// The `stack_addr`s, as roots: their slot and offset.
+    slots: rustc_hash::FxHashMap<Value, (StackSlot, i64)>,
 }
 
 /// Lower bounds of addresses (see [`LowerBounds`]). A non-negative offset
@@ -232,6 +238,7 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
             _ => false,
         }
     };
+    let mut slots: rustc_hash::FxHashMap<Value, (StackSlot, i64)> = rustc_hash::FxHashMap::default();
     let mut walk = vec![(Value::INVALID, 0i64, true); n];
     let mut defb = vec![Block::INVALID; n];
     let get = |walk: &[(Value, i64, bool)], v: Value| -> (Value, i64, bool) {
@@ -285,6 +292,10 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
                     }
                     None => (r, 0, true),
                 },
+                InstData::StackAddr { slot, offset } => {
+                    slots.insert(r, (slot, i64::from(offset)));
+                    (r, 0, true)
+                }
                 _ => (r, 0, true),
             };
             walk[r.index()] = w;
@@ -348,7 +359,130 @@ fn lower_bounds(f: &Function, rpo: &[Block]) -> LowerBounds {
             break;
         }
     }
-    LowerBounds { walk, iv }
+    LowerBounds { walk, iv, slots }
+}
+
+/// A dynamic address: it is `base + o` for some `lo <= o <= hi`.
+type Span = (Base, i64, i64);
+type Spans = rustc_hash::FxHashMap<Value, Span>;
+
+/// Offsets past this are not followed: sums of two of them and an access
+/// size stay far from the width of an address.
+const MAX_SPAN: i64 = 1 << 48;
+
+fn span_of(f: &Function, spans: &Spans, v: Value) -> Option<Span> {
+    let (base, off) = decompose(f, v, 0);
+    let (base, lo, hi) = match base {
+        Base::Unknown => return None,
+        Base::Val(r) => spans.get(&r).copied().unwrap_or((base, 0, 0)),
+        _ => (base, 0, 0),
+    };
+    let (lo, hi) = (lo.checked_add(off)?, hi.checked_add(off)?);
+    (lo >= -MAX_SPAN && hi <= MAX_SPAN).then_some((base, lo, hi))
+}
+
+/// The bounded dynamic addresses of `f`: a base plus or minus an integer
+/// that its own definition bounds (`(x & 7) << 3`, a zero-extended narrow
+/// integer times a constant), and selects and block params (but not loop
+/// headers) of addresses over one base. Only arithmetic is used: nothing is
+/// assumed of the object the base points to.
+fn spans(f: &Function, rpo: &[Block]) -> Spans {
+    let mut spans = Spans::default();
+    let bound = |v: Value| -> Option<i64> {
+        let v = f.resolve(v);
+        let m = match f.value_inst_data(v) {
+            Some(&InstData::Binary { op: BinaryOp::Imul, args: [x, y] }) => {
+                let (x, k) = match (iconst_of(f, x), iconst_of(f, y)) {
+                    (_, Some((_, k))) => (x, k),
+                    (Some((_, k)), _) => (y, k),
+                    _ => return None,
+                };
+                crate::instcombine::umax_upto(f, x, 0, 3).checked_mul(k)?
+            }
+            _ => crate::instcombine::umax_upto(f, v, 0, 3),
+        };
+        (m <= MAX_SPAN as u128).then_some(m as i64)
+    };
+    let hull = |a: Span, b: Span| (a.0 == b.0).then(|| (a.0, a.1.min(b.1), a.2.max(b.2)));
+    // Per block: the edges into it seen so far and their number. Per
+    // param: what those edges agree on.
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    let mut joined: rustc_hash::FxHashMap<Value, Option<Span>> = rustc_hash::FxHashMap::default();
+    let entry = rpo.first().copied();
+    let carries = |b: Block| Some(b) != entry && f.block_params(b).iter().any(|&p| f.value_type(p) == Type::I64);
+    if rpo.iter().any(|&b| carries(b)) {
+        edges = vec![(0, 0); f.blocks.len()];
+        for &b in rpo {
+            if let Some(t) = f.terminator(b) {
+                f.for_each_dest(t, |bc| edges[bc.block.index()].1 += 1);
+            }
+        }
+    }
+    for &b in rpo {
+        if !edges.is_empty() && carries(b) && edges[b.index()].0 == edges[b.index()].1 {
+            for &p in f.block_params(b) {
+                if let Some(&Some(s)) = joined.get(&p) {
+                    spans.insert(p, s);
+                }
+            }
+        }
+        for &i in f.block_insts(b) {
+            let s = match *f.inst(i) {
+                InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Isub), args: [x, y] } => {
+                    let r = f.first_result(i);
+                    if f.value_type(r) != Type::I64 || iconst_of(f, y).is_some() || iconst_of(f, x).is_some() {
+                        continue;
+                    }
+                    let (root, m) = match (bound(y), op) {
+                        (Some(m), _) => (x, m),
+                        (None, BinaryOp::Iadd) => match bound(x) {
+                            Some(m) => (y, m),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    let (down, up) = if op == BinaryOp::Iadd { (0, m) } else { (m, 0) };
+                    // (Both bounds are at most 2^49 in magnitude here.)
+                    span_of(f, &spans, root).map(|(base, lo, hi)| (base, lo - down, hi + up))
+                }
+                InstData::Select { args: [x, y], .. } if f.value_type(f.first_result(i)) == Type::I64 => {
+                    match (span_of(f, &spans, x), span_of(f, &spans, y)) {
+                        (Some(x), Some(y)) => hull(x, y),
+                        _ => None,
+                    }
+                }
+                _ => continue,
+            };
+            if let Some(s) = s.filter(|s| s.1 >= -MAX_SPAN && s.2 <= MAX_SPAN) {
+                spans.insert(f.first_result(i), s);
+            }
+        }
+        if edges.is_empty() {
+            continue;
+        }
+        let Some(t) = f.terminator(b) else { continue };
+        for e in 0..crate::util::num_edges(f, t) {
+            let bc = crate::util::edge(f, t, e);
+            edges[bc.block.index()].0 += 1;
+            if Some(bc.block) == entry {
+                continue;
+            }
+            for (k, &a) in f.list(bc.args).iter().enumerate() {
+                let Some(&p) = f.block_params(bc.block).get(k) else { continue };
+                if f.value_type(p) != Type::I64 || joined.get(&p) == Some(&None) {
+                    continue;
+                }
+                let s = span_of(f, &spans, a);
+                let s = match (joined.get(&p), s) {
+                    (None, s) => s,
+                    (Some(&Some(x)), Some(y)) => hull(x, y),
+                    _ => None,
+                };
+                joined.insert(p, s);
+            }
+        }
+    }
+    spans
 }
 
 const ROOT_NONE: u32 = u32::MAX; // not computed / not derived
@@ -572,15 +706,170 @@ struct SlotFacts {
     escaped: BitSet,
     captured: BitSet,
     slot_of: Vec<StackSlot>,
+    /// See [`slot_objects`]; empty when `slot_of` says it all.
+    object: Vec<StackSlot>,
     fresh: Vec<(Value, u32, Block)>,
+}
+
+/// The slot each value points into, also through dynamic offsets, `select`s
+/// and block params, and the slots whose address may be kept: some value
+/// that points into them goes where this cannot follow it.
+///
+/// The slots of the values are a guess (found in a few rounds) that a last
+/// walk checks one instruction at a time: an instruction whose operands
+/// and result do not fit captures every slot they are said to point into.
+/// So a value that points into a slot that is not captured is always known
+/// to, and one that is said to point into such a slot does.
+///
+/// Arithmetic stays inside an object: an address plus an integer that was
+/// not made from an address of the same object points into that object or
+/// is not dereferenced. Where such an integer could come from (a difference
+/// of addresses of two objects, a truncation, ...) counts as a capture.
+/// Comparing addresses of two objects does as well: what follows may use
+/// one for the other.
+fn slot_objects(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> (Vec<StackSlot>, BitSet) {
+    const NONE: StackSlot = StackSlot::INVALID;
+    let mut obj = vec![NONE; f.values.len()];
+    let entry = rpo.first().copied();
+    // The slot of the result of an instruction that carries an address.
+    let carried = |obj: &[StackSlot], i: Inst| -> Option<StackSlot> {
+        let of = |v: Value| obj[f.resolve(v).index()];
+        Some(match *f.inst(i) {
+            InstData::StackAddr { slot, .. } => slot,
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => of(arg),
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => match (of(x), of(y)) {
+                (s, NONE) | (NONE, s) => s,
+                _ => NONE,
+            },
+            InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => match (of(x), of(y)) {
+                (s, NONE) => s,
+                _ => NONE,
+            },
+            InstData::Select { args: [x, y], .. } if of(x) == of(y) => of(x),
+            InstData::Select { .. } => NONE,
+            _ => return None,
+        })
+    };
+    for _ in 0..4 {
+        let mut again = false;
+        for &b in rpo {
+            for &i in f.block_insts(b) {
+                if let Some(s) = carried(&obj, i)
+                    && s.is_valid()
+                {
+                    obj[f.first_result(i).index()] = s;
+                }
+            }
+            let Some(t) = f.terminator(b) else { continue };
+            for e in 0..crate::util::num_edges(f, t) {
+                let bc = crate::util::edge(f, t, e);
+                if Some(bc.block) == entry {
+                    continue;
+                }
+                for (&p, &a) in f.block_params(bc.block).iter().zip(f.list(bc.args)) {
+                    let s = obj[f.resolve(a).index()];
+                    if s.is_valid() && !obj[p.index()].is_valid() {
+                        obj[p.index()] = s;
+                        again = true;
+                    }
+                }
+            }
+        }
+        if !again {
+            break;
+        }
+    }
+    let mut captured = BitSet::new(f.slots.len());
+    for &b in rpo {
+        for &i in f.block_insts(b) {
+            let of = |v: Value| obj[f.resolve(v).index()];
+            let mut cap = |s: StackSlot| {
+                if s.is_valid() {
+                    captured.insert(s.index());
+                }
+            };
+            match *f.inst(i) {
+                InstData::StackAddr { slot, .. } => {
+                    if of(f.first_result(i)) != slot {
+                        cap(slot);
+                        cap(of(f.first_result(i)));
+                    }
+                }
+                InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } | InstData::Select { .. } => {
+                    // (The result may have been replaced by another value.)
+                    let r = obj[f.first_result(i).index()];
+                    let expected = carried(&obj, i).unwrap_or(NONE);
+                    let difference = matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Isub, args: [x, y] } if of(x) == of(y));
+                    if r != expected || (!expected.is_valid() && !difference) {
+                        cap(r);
+                        f.for_each_arg(i, |v| cap(of(v)));
+                    }
+                    if let InstData::Select { cond, .. } = *f.inst(i) {
+                        cap(of(cond));
+                    }
+                }
+                // Two addresses of one object compare by their offsets.
+                InstData::Icmp { args: [x, y], .. } if of(x) == of(y) => {}
+                InstData::Load { .. } | InstData::AtomicLoad { .. } => {}
+                InstData::Store { value, .. } | InstData::AtomicStore { value, .. } | InstData::AtomicRmw { value, .. } => cap(of(value)),
+                InstData::AtomicCas { expected, replacement, .. } => {
+                    cap(of(expected));
+                    cap(of(replacement));
+                }
+                InstData::MemOp { kind, args } => {
+                    cap(of(args[2]));
+                    if kind == MemOpKind::Set {
+                        cap(of(args[1]));
+                    }
+                }
+                InstData::Call { callee, args } if let Some(cx) = cx => {
+                    let noreturn = crate::fnattr::ignores_noreturn_call(cx.decls, callee);
+                    let s = crate::fnattr::summary_of(cx, callee);
+                    for (j, &a) in f.list(args).iter().enumerate() {
+                        if !noreturn && !s.is_some_and(|s| s.arg_nocapture(j)) {
+                            cap(of(a));
+                        }
+                    }
+                }
+                InstData::CallIndirect { sig, callee, args } if cx.is_some() => {
+                    let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
+                    cap(of(callee));
+                    for (j, &a) in f.list(args).iter().enumerate() {
+                        if j >= crate::fnattr::MAX_ARGS || abi >> j & 1 == 0 {
+                            cap(of(a));
+                        }
+                    }
+                }
+                InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                    if let InstData::Brif { cond: v, .. } | InstData::Switch { arg: v, .. } = *f.inst(i) {
+                        cap(of(v));
+                    }
+                    for e in 0..crate::util::num_edges(f, i) {
+                        let bc = crate::util::edge(f, i, e);
+                        let ps = f.block_params(bc.block);
+                        for (k, &a) in f.list(bc.args).iter().enumerate() {
+                            let (s, r) = (of(a), ps.get(k).map_or(NONE, |p| obj[p.index()]));
+                            if s != r {
+                                cap(s);
+                                cap(r);
+                            }
+                        }
+                    }
+                }
+                _ => f.for_each_arg(i, |v| cap(of(v))),
+            }
+        }
+    }
+    (obj, captured)
 }
 
 /// The first walk of [`AliasInfo::compute_with_order_cx`]: the slots whose
 /// address escapes, those of them that may be kept, the slot each value
 /// points into, and the results of allocation calls (with their definition
 /// number and block, unsorted). The escaped slots and the slot of a value
-/// are the same with and without function attributes (`cx`).
-fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> SlotFacts {
+/// are the same with and without function attributes (`cx`). Which slots
+/// are captured is only worked out with `captures`.
+fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>, captures: bool) -> SlotFacts {
     let mut escaped = BitSet::new(f.slots.len());
     let mut captured = BitSet::new(f.slots.len());
     let mut fresh: Vec<(Value, u32, Block)> = Vec::new();
@@ -605,8 +894,11 @@ fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> SlotF
                 }
             }
         }
-        return SlotFacts { escaped, captured, slot_of, fresh };
+        return SlotFacts { escaped, captured, slot_of, object: Vec::new(), fresh };
     }
+    // Slots that only the arithmetic on their address captured so far, and
+    // those that something else did.
+    let mut soft = BitSet::new(f.slots.len());
     let derived = |slot_of: &[StackSlot], v: Value| -> Option<StackSlot> {
         let s = slot_of[f.resolve(v).index()];
         s.is_valid().then_some(s)
@@ -651,7 +943,7 @@ fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> SlotF
                         (sx, sy) => {
                             for s in sx.into_iter().chain(sy) {
                                 escaped.insert(s.index());
-                                captured.insert(s.index());
+                                soft.insert(s.index());
                             }
                         }
                     }
@@ -678,11 +970,28 @@ fn slot_facts(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> SlotF
                     esc(&slot_of, replacement);
                 }
                 InstData::MemOp { args, .. } => esc(&slot_of, args[2]),
+                InstData::Unary { op: UnaryOp::NonNull, .. }
+                | InstData::Select { .. }
+                | InstData::Icmp { .. }
+                | InstData::Jump { .. }
+                | InstData::Brif { .. }
+                | InstData::Switch { .. }
+                | InstData::Invoke { .. } => f.for_each_arg(i, |v| {
+                    if let Some(s) = derived(&slot_of, v) {
+                        escaped.insert(s.index());
+                        soft.insert(s.index());
+                    }
+                }),
                 _ => f.for_each_arg(i, |v| esc(&slot_of, v)),
             }
         }
     }
-    SlotFacts { escaped, captured, slot_of, fresh }
+    // Where the arithmetic is all there is, follow its results.
+    let mut object = Vec::new();
+    if captures && soft.iter().any(|s| !captured.contains(s)) {
+        (object, captured) = slot_objects(f, rpo, cx);
+    }
+    SlotFacts { escaped, captured, slot_of, object, fresh }
 }
 
 /// Per-function alias facts.
@@ -699,6 +1008,11 @@ pub struct AliasInfo {
     /// For each value: the slot it points into (if derived from `stack_addr`
     /// through constant offsets).
     pub slot_of: Vec<StackSlot>,
+    /// Like `slot_of`, through dynamic offsets and joins as well; empty if
+    /// that adds nothing (see [`slot_objects`]).
+    object: Vec<StackSlot>,
+    /// Bounded dynamic addresses (see [`spans`]).
+    spans: Spans,
     /// `noalias` param root of each value (see `noalias_roots`).
     root: Vec<u32>,
     /// Per value, the `noalias` params it may be computed from, and the
@@ -801,7 +1115,7 @@ impl AliasInfo {
     /// function attributes), for a pass that asks nothing else.
     pub fn slots(f: &Function) -> (BitSet, Vec<StackSlot>) {
         let ana = crate::util::analyses_rpo(f);
-        let SlotFacts { escaped, slot_of, .. } = slot_facts(f, ana.rpo(), None);
+        let SlotFacts { escaped, slot_of, .. } = slot_facts(f, ana.rpo(), None, false);
         (escaped, slot_of)
     }
 
@@ -830,7 +1144,7 @@ impl AliasInfo {
 
     pub fn compute_with_order_cx(f: &Function, rpo: &[Block], cx: Option<&crate::PassCtx>) -> AliasInfo {
         let cx = cx.filter(|c| c.attrs.is_some());
-        let SlotFacts { escaped, captured, slot_of, mut fresh } = slot_facts(f, rpo, cx);
+        let SlotFacts { escaped, captured, slot_of, object, mut fresh } = slot_facts(f, rpo, cx, true);
         // Definition numbers, only if they will be asked for.
         let mut seq: Vec<(u32, Block)> = Vec::new();
         if !fresh.is_empty() {
@@ -854,7 +1168,8 @@ impl AliasInfo {
         let (taint, kept) = if f.noalias_args.is_empty() { (Vec::new(), u32::MAX) } else { noalias_taint(f, rpo, cx) };
         let root_bit = if taint.is_empty() { Vec::new() } else { f.noalias_args.iter().take(32).enumerate().map(|(k, &i)| (i, 1u32 << k)).collect() };
         let lb = lower_bounds(f, rpo);
-        AliasInfo { escaped, captured, slot_of, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID), lb }
+        let spans = spans(f, rpo);
+        AliasInfo { escaped, captured, slot_of, object, spans, root, taint, kept, root_bit, fresh, seq, entry: rpo.first().copied().unwrap_or(Block::INVALID), lb }
     }
 
     /// A base that only this function can access (non-escaping slot).
@@ -863,11 +1178,84 @@ impl AliasInfo {
         matches!(base, Base::Slot(s) if !self.escaped.contains(s.index()))
     }
 
+    /// The slot `v` points into, if it is not captured: every value that
+    /// points into it is known to. `Err` if `v` was made after the analysis
+    /// and could point into such a slot.
+    #[inline]
+    fn private_object(&self, v: Value) -> Result<Option<StackSlot>, ()> {
+        if self.object.is_empty() {
+            return Ok(None);
+        }
+        match self.object.get(v.index()) {
+            Some(&s) => Ok(Some(s).filter(|s| s.is_valid() && !self.captured.contains(s.index()))),
+            None => Err(()),
+        }
+    }
+
+    /// The slots the address `v` may point into, among those that are not
+    /// captured: none, one, or (`Err`) any.
+    pub(crate) fn private_slot_of(&self, f: &Function, v: Value) -> Result<Option<StackSlot>, ()> {
+        let v = f.resolve(v);
+        match self.slot_of.get(v.index()) {
+            Some(&s) if s.is_valid() => Ok(Some(s)),
+            _ => self.private_object(v),
+        }
+    }
+
+    /// `a` and `b` are apart by the bounds of their offsets from one base.
+    fn span_apart(&self, a: &Loc, b: &Loc) -> bool {
+        if self.spans.is_empty() || a.size == u64::MAX || b.size == u64::MAX {
+            return false;
+        }
+        let span = |l: &Loc| match l.base {
+            Base::Val(v) => self.spans.get(&v).copied().unwrap_or((l.base, 0, 0)),
+            _ => (l.base, 0, 0),
+        };
+        let ((ba, alo, ahi), (bb, blo, bhi)) = (span(a), span(b));
+        if ba != bb || ba == Base::Unknown {
+            return false;
+        }
+        // Far from the width of an address, so that nothing wraps.
+        let small = |l: &Loc| l.off.unsigned_abs() <= MAX_SPAN as u64 && l.size <= MAX_SPAN as u64;
+        small(a)
+            && small(b)
+            && (ahi + a.off + a.size as i64 <= blo + b.off || bhi + b.off + b.size as i64 <= alo + a.off)
+    }
+
+    /// The access `a` of slot `s` is before whatever is accessed as `b`
+    /// based on `v`, by the lower bounds of [`lower_bounds`].
+    fn slot_lb_apart(&self, s: StackSlot, a: &Loc, v: Value, b: &Loc) -> bool {
+        if a.size == u64::MAX || b.size == u64::MAX {
+            return false;
+        }
+        let Some(&w) = self.lb.walk.get(v.index()) else { return false };
+        let (r, o) = if w.0.is_valid() { (w.0, w.1) } else { (v, 0) };
+        let (r, o) = match self.lb.iv.get(&r) {
+            Some(&(root, lo)) => (root, lo.saturating_add(o)),
+            None => (r, o),
+        };
+        self.lb.slots.get(&r).is_some_and(|&(rs, ro)| {
+            rs == s && i128::from(ro) + i128::from(o) + i128::from(b.off) >= i128::from(a.off) + i128::from(a.size)
+        })
+    }
+
     pub fn may_alias(&self, a: &Loc, b: &Loc) -> bool {
         use Base::*;
+        if a.base != b.base {
+            if self.span_apart(a, b) {
+                return false;
+            }
+            if !self.object.is_empty()
+                && let Some(answer) = self.objects_alias(a, b)
+            {
+                return answer;
+            }
+        }
         match (a.base, b.base) {
             (Unknown, _) | (_, Unknown) => true,
             (Slot(x), Slot(y)) => x == y && a.overlaps(b),
+            (Slot(s), Val(v)) if self.slot_lb_apart(s, a, v, b) => false,
+            (Val(v), Slot(s)) if self.slot_lb_apart(s, b, v, a) => false,
             (Slot(s), Val(v)) | (Val(v), Slot(s)) => self.captured.contains(s.index()) && self.fresh_of(v).is_none() && self.private_root(v) == 0,
             (Slot(_), _) | (_, Slot(_)) => false,
             (Sym(x), Sym(y)) => x == y && a.overlaps(b),
@@ -890,6 +1278,33 @@ impl AliasInfo {
             // what a `noalias` param that is not kept points to.
             (Val(v), _) | (_, Val(v)) => self.fresh_of(v).is_none() && self.private_root(v) == 0,
             _ => true,
+        }
+    }
+
+    /// What the objects of two accesses with different bases say: `None` if
+    /// neither is known to be in a slot that is not captured.
+    fn objects_alias(&self, a: &Loc, b: &Loc) -> Option<bool> {
+        use Base::*;
+        let object = |l: &Loc| match l.base {
+            Val(v) => self.private_object(v),
+            Slot(s) if !self.captured.contains(s.index()) => Ok(Some(s)),
+            _ => Ok(None),
+        };
+        if a.base == Unknown || b.base == Unknown {
+            return None;
+        }
+        match (object(a), object(b)) {
+            (Ok(None), Ok(None)) => None,
+            (Ok(Some(x)), Ok(Some(y))) if x == y => Some(match (a.base, b.base) {
+                (Slot(s), Val(v)) => !self.slot_lb_apart(s, a, v, b),
+                (Val(v), Slot(s)) => !self.slot_lb_apart(s, b, v, a),
+                (Val(x), Val(y)) => !self.lb_apart(x, a, y, b),
+                _ => true,
+            }),
+            (Ok(_), Ok(_)) => Some(false),
+            // Made after the analysis: it could point into any of them.
+            (Err(()), Ok(None)) | (Ok(None), Err(())) => None,
+            _ => Some(true),
         }
     }
 
@@ -1013,14 +1428,15 @@ impl AliasInfo {
     /// Does `call` receive a pointer into slot `s`? With `written`, only
     /// through a parameter the callee may write through.
     fn passes_slot(&self, f: &Function, cx: &crate::PassCtx, call: Inst, s: StackSlot, written: bool) -> bool {
+        let into = |a: Value| self.private_slot_of(f, a).map_or(true, |x| x == Some(s));
         match *f.inst(call) {
             InstData::Call { callee, args } => {
                 let sum = crate::fnattr::summary_of(cx, callee);
                 f.list(args).iter().enumerate().any(|(j, &a)| {
-                    self.slot_of.get(f.resolve(a).index()) == Some(&s) && !(written && sum.is_some_and(|x| x.arg_readonly(j)))
+                    into(a) && !(written && sum.is_some_and(|x| x.arg_readonly(j)))
                 })
             }
-            InstData::CallIndirect { args, .. } => f.list(args).iter().any(|&a| self.slot_of.get(f.resolve(a).index()) == Some(&s)),
+            InstData::CallIndirect { args, .. } => f.list(args).iter().any(|&a| into(a)),
             _ => true,
         }
     }
@@ -1045,6 +1461,7 @@ impl AliasInfo {
         match l.base {
             Base::Slot(s) if !self.escaped.contains(s.index()) => false,
             Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, true),
+            Base::Val(v) if let Ok(Some(s)) = self.private_object(v) => self.passes_slot(f, cx, call, s, true),
             Base::Val(v) if self.call_blind_to(f, call, v) => false,
             _ => !no_write(),
         }
@@ -1055,8 +1472,243 @@ impl AliasInfo {
         match l.base {
             Base::Slot(s) if !self.escaped.contains(s.index()) => false,
             Base::Slot(s) if !self.captured.contains(s.index()) => self.passes_slot(f, cx, call, s, false),
+            Base::Val(v) if let Ok(Some(s)) = self.private_object(v) => self.passes_slot(f, cx, call, s, false),
             Base::Val(v) => !self.call_blind_to(f, call, v),
             _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether the first two memory accesses of `@f` may alias.
+    fn first_two_alias(src: &str) -> bool {
+        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let a = AliasInfo::compute(f);
+        let l: Vec<Loc> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(ty.bytes()))),
+                InstData::Store { value, addr, offset, .. } => Some(loc(f, addr, i64::from(offset), u64::from(f.value_type(value).bytes()))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(a.may_alias(&l[0], &l[1]), a.may_alias(&l[1], &l[0]), "{src}");
+        a.may_alias(&l[0], &l[1])
+    }
+
+    #[test]
+    fn indexing_a_slot_keeps_it_private_until_its_address_goes_elsewhere() {
+        for (extra, alias) in [
+            ("", false),
+            // Derived values stay followed.
+            ("n = nonnull.i64 at\n  store v, n", false),
+            ("s = select v, at, p\n  store v, s", false),
+            ("d = isub at, p\n  store v, p+8\n  store d, q", false),
+            ("c = icmp ult at, p\n  store c, q", false),
+            // What cannot be followed captures.
+            ("store at, q", true),
+            ("call @g(at)", true),
+            ("s = select v, at, q\n  store v, s", true),
+            ("m = band at, v\n  store v, m", true),
+            ("d = isub q, at\n  store v, d", true),
+            ("t = trunc.i32 at\n  store t, q", true),
+            ("c = icmp eq at, q\n  store c, q", true),
+            ("z = iadd at, p\n  store v, z", true),
+            ("store v, p+8\n  jump block1(at)\nblock1(x: i64):\n  store v, x", false),
+            ("brif v, block1(at), block1(q)\nblock1(x: i64):\n  store v, x", true),
+            ("brif v, block1(at), block1(p)\nblock1(x: i64):\n  store v, x", false),
+        ] {
+            let src = format!(
+                r#"
+decl @g(i64) import
+func @f(i64, i64) -> i64 export {{
+  ss0 = slot 64 align 8
+block0(q: i64, v: i64):
+  p = stack_addr ss0
+  three = iconst.i64 3
+  o = ishl v, three
+  at = iadd p, o
+  a = load.i64 p+8
+  b = load.i64 q
+  store v, at
+  {extra}
+  return a
+}}
+"#
+            );
+            assert_eq!(first_two_alias(&src), alias, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_dynamic_slot_address_reaches_its_own_slot_only() {
+        for (first, second, alias) in [
+            // Its slot, any constant offset; another slot; a global; an argument.
+            ("at", "p+8", true),
+            ("at", "r", false),
+            ("at", "g", false),
+            ("at", "q", false),
+            ("at", "rat", false),
+            // Around a loop, the pointer is still in its slot.
+            ("cur", "p", true),
+            ("cur", "r", false),
+            ("cur", "q", false),
+        ] {
+            let src = format!(
+                r#"
+data @d local data align 8 zero 64
+func @f(i64, i64) export {{
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0(q: i64, v: i64):
+  p = stack_addr ss0
+  r = stack_addr ss1
+  g = symbol_addr @d
+  three = iconst.i64 3
+  o = ishl v, three
+  at = iadd p, o
+  rat = iadd r, o
+  jump block1(p)
+block1(cur: i64):
+  store v, {first}
+  store v, {second}
+  next = iadd cur, o
+  brif v, block1(next), block2
+block2:
+  return
+}}
+"#
+            );
+            assert_eq!(first_two_alias(&src), alias, "{first} {second}");
+        }
+    }
+
+    #[test]
+    fn a_pointer_that_enters_a_loop_from_elsewhere_captures() {
+        for (start, alias) in [("p", false), ("q", true)] {
+            let src = format!(
+                r#"
+func @f(i64, i64) export {{
+  ss0 = slot 64 align 8
+block0(q: i64, v: i64):
+  p = stack_addr ss0
+  jump block1({start})
+block1(cur: i64):
+  store v, p
+  store v, q
+  store v, cur
+  brif v, block1(p), block2
+block2:
+  return
+}}
+"#
+            );
+            assert_eq!(first_two_alias(&src), alias, "{start}");
+        }
+    }
+
+    #[test]
+    fn bounded_offsets_keep_accesses_apart_only_inside_their_bounds() {
+        for (make, first, second, alias) in [
+            // (v & 24) + p is at most p + 24.
+            ("o = band v, k24\n  at = iadd q, o", "at", "q+32", false),
+            ("o = band v, k24\n  at = iadd q, o", "at", "q+31", true),
+            ("o = band v, k24\n  at = iadd q, o", "at", "q-8", false),
+            ("o = band v, k24\n  at = iadd q, o", "at+8", "q", false),
+            ("o = band v, k24\n  at = isub q, o", "at", "q+8", false),
+            ("o = band v, k24\n  at = isub q, o", "at", "q-24", true),
+            ("o = band v, k24\n  at = isub q, o", "at", "q-32", false),
+            // Scaled, from a narrow integer.
+            ("n = trunc.i8 v\n  w = uext.i64 n\n  o = imul w, k24\n  at = iadd q, o", "at+16", "q+8", false),
+            ("n = trunc.i8 v\n  w = uext.i64 n\n  o = imul w, k24\n  at = iadd q, o", "at", "q+6136", false),
+            ("n = trunc.i8 v\n  w = uext.i64 n\n  o = imul w, k24\n  at = iadd q, o", "at", "q+6120", true),
+            // An unbounded offset may wrap.
+            ("o = imul v, k24\n  at = iadd q, o", "at+16", "q", true),
+            ("n = trunc.i8 v\n  w = sext.i64 n\n  at = iadd q, w", "at+16", "q", true),
+            // Selects and joins over one base, and over two.
+            ("a1 = iadd q, k24\n  at = select v, q, a1", "at", "q+32", false),
+            ("a1 = iadd q, k24\n  at = select v, q, a1", "at", "q+24", true),
+            ("a1 = iadd q, k24\n  at = select v, q, v", "at", "q+32", true),
+            ("a1 = iadd q, k24\n  brif v, block1(q), block1(a1)\nblock1(at: i64):", "at", "q+32", false),
+            // (What lies between the arms counts as theirs.)
+            ("a1 = iadd q, k24\n  brif v, block1(q), block1(a1)\nblock1(at: i64):", "at", "q+8", true),
+            ("a1 = iadd q, k24\n  brif v, block1(q), block1(v)\nblock1(at: i64):", "at", "q+32", true),
+            // Around a loop nothing bounds the steps.
+            ("jump block1(q)\nblock1(at: i64):\n  a1 = isub at, k24\n  brif v, block1(a1), block2\nblock2:", "at", "q+32", true),
+        ] {
+            let src = format!(
+                r#"
+func @f(i64, i64) export {{
+block0(q: i64, v: i64):
+  k24 = iconst.i64 24
+  {make}
+  store v, {first}
+  store v, {second}
+  return
+}}
+"#
+            );
+            assert_eq!(first_two_alias(&src), alias, "{src}");
+        }
+    }
+
+    #[test]
+    fn bounded_offsets_in_a_slot_stay_behind_its_header() {
+        for (second, alias) in [("p+8", false), ("p+16", true), ("p+48", false), ("p+40", true)] {
+            let src = format!(
+                r#"
+func @f(i64) export {{
+  ss0 = slot 64 align 8
+block0(v: i64):
+  p = stack_addr ss0
+  body = stack_addr ss0+16
+  k24 = iconst.i64 24
+  o = band v, k24
+  at = iadd body, o
+  store v, at
+  store v, {second}
+  return
+}}
+"#
+            );
+            assert_eq!(first_two_alias(&src), alias, "{second}");
+        }
+    }
+
+    #[test]
+    fn a_dead_store_is_kept_for_a_read_through_a_dynamic_address() {
+        // The slot is private, and read before the return through an index.
+        for (read, stores) in [("at", 1), ("other", 0)] {
+            let src = format!(
+                r#"
+func @f(i64) -> i64 export {{
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0(v: i64):
+  p = stack_addr ss0
+  other = stack_addr ss1
+  k24 = iconst.i64 24
+  o = band v, k24
+  at = iadd p, o
+  store v, p+8
+  r = load.i64 {read}
+  return r
+}}
+"#
+            );
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let before = m.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = crate::PassCtx { decls: &before.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::dse::run(f, &cx);
+            let n = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
+            assert_eq!(n, stores, "{read}");
         }
     }
 }
