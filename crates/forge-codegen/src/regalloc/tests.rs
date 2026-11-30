@@ -1814,3 +1814,70 @@ fn loops_laid_out_below_their_body_are_loops() {
     let l = Some((1, 4));
     assert_eq!(loops_of(&[&[3], &[2], &[3], &[4, 5], &[1], &[]]), [None, l, l, l, l, None]);
 }
+
+/// `forward_reloads` on `edits`.
+fn forwarded(f: &RaFunc, e: &RegEnv, allocs: &[PReg], edits: Vec<Edit>) -> Vec<Edit> {
+    let mut o = RaOutput { allocs: allocs.to_vec(), edits, ..Default::default() };
+    forward_reloads(f, e, &mut o);
+    o.edits
+}
+
+#[test]
+fn values_already_in_the_register_are_not_moved_there() {
+    let (f, allocs) = edit_func(&[(&[N; 6], &[])]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (r, s) = (|n| Loc::Reg(PReg(n)), Loc::Stack);
+    let e = env(6);
+    // Two registers mirror slot 0: a reload into the second is nothing
+    // (and not a move from the first), nor is a move between them.
+    let first = [mv(0, r(1), s(0)), mv(1, r(1), r(2))];
+    let mut edits = first.to_vec();
+    edits.extend([mv(2, s(0), r(2)), mv(3, r(2), r(1))]);
+    assert_eq!(forwarded(&f, &e, &allocs, edits), first);
+    // A register that mirrors two slots hands on both.
+    let first = [mv(0, r(1), s(0)), mv(1, r(1), s(1)), mv(2, r(1), r(2))];
+    let mut edits = first.to_vec();
+    edits.extend([mv(3, s(0), r(2)), mv(4, s(1), r(2))]);
+    assert_eq!(forwarded(&f, &e, &allocs, edits), first);
+}
+
+#[test]
+fn constants_still_in_their_register_are_not_loaded_again() {
+    // B0: v0 = const (p3); brif B1, B2     B1: ..; jump B3
+    // B2: v1 = .. (p3); jump B3            B3: ..; call (clobbers p3); ..
+    let (mut f, allocs) = edit_func(&[(&[(Some(3), &[]), N], &[1, 2]), (&[N, N], &[3]), (&[(Some(3), &[]), N], &[3]), (&[N, (None, &[3]), N], &[])]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (r3, c) = (Loc::Reg(PReg(3)), Loc::Remat(0));
+    f.remat = vec![true, false];
+    let e = env(5);
+    // In B0 and B1 the definition is still there; B2 wrote the register,
+    // so B3 cannot know; the second load of B3 finds it, the one after the
+    // call does not.
+    let edits = vec![mv(1, c, r3), mv(3, c, r3), mv(6, c, r3), mv(7, c, r3), mv(8, c, r3)];
+    assert_eq!(forwarded(&f, &e, &allocs, edits), [mv(6, c, r3), mv(8, c, r3)]);
+    // Another register, or another width, is another matter.
+    let other = vec![mv(1, c, Loc::Reg(PReg(4))), Edit { gap: 3, from: c, to: r3, class: RegClass::Float }];
+    assert_eq!(forwarded(&f, &e, &allocs, other.clone()), other);
+}
+
+#[test]
+fn calls_keep_scalars_in_partially_saved_registers() {
+    // [store p64 -> s0]; call; [reload s0 -> p64]
+    let (f, allocs) = edit_func(&[(&[N, (None, &[0]), N], &[])]);
+    let mut e = env(5);
+    e.partially_saved.insert(PReg(FB));
+    let v = Loc::Reg(PReg(FB));
+    for (class, gone) in [(RegClass::Float, true), (RegClass::Vector, false)] {
+        let edits = vec![Edit { gap: 0, from: v, to: Loc::Stack(0), class }, Edit { gap: 2, from: Loc::Stack(0), to: v, class }];
+        assert_eq!(forwarded(&f, &e, &allocs, edits).len(), if gone { 1 } else { 2 });
+    }
+    // The store of such a value moves past the call to the way that reads
+    // it; that of a vector stays.
+    let (f, allocs) = edit_func(&[(&[N, (None, &[0]), N], &[1, 2]), (&[N, N], &[3]), (&[N], &[3]), (&[N], &[])]);
+    for (class, gap) in [(RegClass::Float, 3), (RegClass::Vector, 1)] {
+        let edits = vec![Edit { gap: 1, from: v, to: Loc::Stack(0), class }, Edit { gap: 4, from: Loc::Stack(0), to: v, class }];
+        let mut o = RaOutput { allocs: allocs.clone(), edits, num_spill_slots: 2, ..Default::default() };
+        sink_spill_stores(&f, &e, &mut o);
+        assert_eq!(o.edits[0].gap, gap, "{class:?}");
+    }
+}
