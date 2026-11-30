@@ -1509,6 +1509,9 @@ fn reload_of_a_value_still_in_its_register_is_a_register_move() {
     assert_eq!(o.edits, vec![mv(1, p3, Loc::Stack(0)), mv(3, p3, p1), mv(5, Loc::Stack(0), p2), mv(5, p2, p3)]);
 }
 
+/// An instruction of [`edit_func`] that touches no register.
+const N: (Option<u8>, &[u8]) = (None, &[]);
+
 type EditTestBlock<'a> = (&'a [(Option<u8>, &'a [u8])], &'a [u32]);
 
 /// A function for the tests of the passes over the allocator's moves:
@@ -1641,4 +1644,121 @@ fn moves_after_a_call_that_ends_a_block_are_not_made_on_its_unwind_edge() {
     let mut o = RaOutput { allocs, edits: edits.clone(), num_spill_slots: 1, ..Default::default() };
     forward_reloads(&f, &env(5), &mut o);
     assert_eq!(o.edits, vec![edits[0], edits[1], mv(4, p4, p1), mv(6, p4, p1)]);
+}
+
+/// `color_spill_slots` on `edits` (of a function with `slots` slots).
+fn colored(f: &RaFunc, allocs: &[PReg], edits: Vec<Edit>, slots: u32) -> RaOutput {
+    let mut o = RaOutput { allocs: allocs.to_vec(), edits, num_spill_slots: slots, ..Default::default() };
+    color_spill_slots(f, &[], &mut o);
+    o
+}
+
+#[test]
+fn spill_slots_share_places_unless_both_are_needed() {
+    // One block of eight instructions; every gap can hold moves.
+    let (f, allocs) = edit_func(&[(&[N; 8], &[])]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (r, s) = (|n| Loc::Reg(PReg(n)), Loc::Stack);
+    // Only unused slots: the area goes away.
+    let o = colored(&f, &allocs, vec![mv(0, r(0), r(1))], 5);
+    assert_eq!((o.num_spill_slots, o.edits), (0, vec![mv(0, r(0), r(1))]));
+    // Slot 3, then slot 7, then 3 again: one place.
+    let seq = |a, b| vec![mv(0, r(0), s(a)), mv(1, s(a), r(1)), mv(2, r(1), s(b)), mv(3, s(b), r(2)), mv(4, r(2), s(a)), mv(5, s(a), r(0))];
+    let o = colored(&f, &allocs, seq(3, 7), 8);
+    assert_eq!((o.num_spill_slots, o.edits), (1, seq(0, 0)));
+    // Slot 3 is read again after slot 7 is written: two places.
+    let mut both = seq(3, 7);
+    both[4].to = s(5);
+    let o = colored(&f, &allocs, both, 8);
+    assert_eq!(o.num_spill_slots, 2);
+    assert_ne!(o.edits[2].to, o.edits[4].from);
+    // A read before a write in one gap frees the place; the order is kept.
+    let o = colored(&f, &allocs, vec![mv(0, r(0), s(1)), mv(1, s(1), r(2)), mv(1, r(3), s(4)), mv(2, s(4), r(0))], 6);
+    assert_eq!((o.num_spill_slots, o.edits[1], o.edits[2]), (1, mv(1, s(0), r(2)), mv(1, r(3), s(0))));
+    // A store nothing reads still must not write into a slot in use.
+    let o = colored(&f, &allocs, vec![mv(0, r(0), s(0)), mv(1, r(1), s(1)), mv(2, s(0), r(0))], 2);
+    assert_eq!(o.num_spill_slots, 2);
+    // A move from slot to slot disappears when they get one place, and
+    // stays when the first is written while the second is in use.
+    let o = colored(&f, &allocs, vec![mv(0, r(0), s(1)), mv(1, s(1), s(3)), mv(2, s(3), r(0)), mv(3, s(1), r(0))], 4);
+    assert_eq!((o.num_spill_slots, o.edits.len()), (1, 3));
+    let o = colored(&f, &allocs, vec![mv(0, r(0), s(1)), mv(1, s(1), s(3)), mv(2, r(1), s(1)), mv(3, s(3), r(0)), mv(4, s(1), r(0))], 4);
+    assert_eq!((o.num_spill_slots, o.edits.len()), (2, 5));
+}
+
+#[test]
+fn spill_slot_places_keep_pairs_and_vector_alignment() {
+    let (f, allocs) = edit_func(&[(&[N; 6], &[])]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let wide = |gap, from, to| Edit { gap, from, to, class: RegClass::Vector };
+    let (r, s) = (|n| Loc::Reg(PReg(n)), Loc::Stack);
+    // Slots 2 and 9 are stored and reloaded together: neighbours, and the
+    // moves in the order of their places.
+    let o = colored(
+        &f,
+        &allocs,
+        vec![mv(0, r(5), s(6)), mv(1, r(0), s(9)), mv(1, r(1), s(2)), mv(3, s(2), r(1)), mv(3, s(9), r(0)), mv(4, s(6), r(5))],
+        10,
+    );
+    assert_eq!(o.num_spill_slots, 3);
+    let slots: Vec<u32> = o.edits.iter().map(|e| if let (Loc::Stack(x), _) | (_, Loc::Stack(x)) = (e.from, e.to) { x } else { unreachable!() }).collect();
+    assert_eq!(slots[1] + 1, slots[2]);
+    assert_eq!(slots[3] + 1, slots[4]);
+    // 16-byte slots start at even places, and two of them share one.
+    let v = |n| Loc::Reg(PReg(FB + n));
+    let o = colored(
+        &f,
+        &allocs,
+        vec![wide(0, v(0), s(2)), mv(0, r(0), s(7)), wide(1, s(2), v(0)), wide(2, v(1), s(4)), wide(3, s(4), v(1)), mv(4, s(7), r(0))],
+        8,
+    );
+    assert_eq!(o.num_spill_slots, 4);
+    assert_eq!(o.edits[0].to, s(2));
+    assert_eq!(o.edits[3].to, s(2));
+    assert_eq!(o.edits[1].to, s(0));
+}
+
+#[test]
+fn spill_slots_live_around_a_loop_or_on_an_unwind_edge_keep_their_place() {
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (r, s) = (|n| Loc::Reg(PReg(n)), Loc::Stack);
+    // B0: [store s0]; jump B1
+    // B1: [reload s0]; [store s1]; [reload s1]; brif B2, B3
+    // B2: jump B1          B3: ret
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[])];
+    let (f, allocs) = edit_func(&[(j, &[1]), (&[N; 4], &[2, 3]), (j, &[1]), (j, &[])]);
+    let edits = vec![mv(0, r(0), s(0)), mv(1, s(0), r(0)), mv(2, r(1), s(1)), mv(3, s(1), r(1))];
+    assert_eq!(colored(&f, &allocs, edits.clone(), 2).num_spill_slots, 2);
+    // Without the way back, the reload of s0 is the last.
+    let (f, allocs) = edit_func(&[(j, &[1]), (&[N; 4], &[2, 3]), (j, &[3]), (j, &[])]);
+    assert_eq!(colored(&f, &allocs, edits, 2).num_spill_slots, 1);
+
+    // B0: [store s0]; [store s1]; [reload s1]; call; [store s0]; invoke B1, B2
+    // B1: ret                  B2: [reload s0]; ret
+    // The store after the call is not made when it unwinds: s0 is needed
+    // from the first one on.
+    let (mut f, allocs) = edit_func(&[(&[(None, &[]), (None, &[]), (None, &[0]), (None, &[])], &[1, 2]), (j, &[]), (j, &[])]);
+    let edits = vec![mv(0, r(3), s(0)), mv(1, r(1), s(1)), mv(2, s(1), r(1)), mv(3, r(4), s(0)), mv(5, s(0), r(1))];
+    assert_eq!(colored(&f, &allocs, edits.clone(), 2).num_spill_slots, 1);
+    f.insts[3].flags = INST_UNWINDS;
+    assert_eq!(colored(&f, &allocs, edits, 2).num_spill_slots, 2);
+}
+
+#[test]
+fn slots_of_calls_in_a_row_share_the_frame() {
+    // Each call finds two values live, and no two calls the same ones:
+    // two places do for all six.
+    let mut f = RaFunc::default();
+    let e = RegEnv { allocatable: [(0..4).map(PReg).collect(), vec![]], callee_saved: PRegSet::EMPTY, partially_saved: PRegSet::EMPTY };
+    let c = f.add_clobber_set((0..4).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r))));
+    f.begin_block();
+    for _ in 0..3 {
+        let (a, b) = (f.new_vreg(RegClass::Int).into(), f.new_vreg(RegClass::Int).into());
+        copy_test_inst(&mut f, &[(a, OperandKind::Def), (b, OperandKind::Def)], 0, NO_CLOBBER);
+        copy_test_inst(&mut f, &[], 0, c);
+        copy_test_inst(&mut f, &[(a, OperandKind::Use), (b, OperandKind::Use)], 0, NO_CLOBBER);
+    }
+    let mut o = RaOutput::default();
+    RegAllocator::new().run(&f, &e, &mut o).unwrap();
+    assert_eq!(o.num_spill_slots, 2, "{:?}", o.edits);
 }

@@ -822,6 +822,361 @@ fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
     out.edits = kept;
 }
 
+/// Renumbers the spill slots the final moves still use, without gaps, and
+/// gives two slots of one width that are never needed at once the same
+/// place in the frame.
+///
+/// Every spilled value got a slot of its own while its pieces were being
+/// allocated; since then slots were joined ([`RegAllocator::share_slots`])
+/// and many lost all their moves ([`forward_reloads`],
+/// [`sink_spill_stores`]). What a slot holds matters from a store to the
+/// reloads it reaches, so liveness is that of the slots in the moves, not
+/// of the values (a slot can outlive or fall short of the pieces of its
+/// value in registers). Two slots interfere when one is written while the
+/// other may still be read; a move from one to the other does not make
+/// them interfere (it disappears when they get one place).
+///
+/// Slots moved by neighbouring moves are placed side by side first, by
+/// weight (see [`RegAllocator::pair_slots`]: `ldp` / `stp`), then the rest,
+/// the most used first, each at the lowest place that is free. 16-byte
+/// slots come after the 8-byte ones, which the pair instructions only
+/// reach near the start of the area. A function too large for the bit
+/// matrix only loses its unused slots.
+fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOutput) {
+    const MAX_CELLS: usize = 1024;
+    const MAX_WORDS: usize = 1 << 17;
+    const MAX_ROUNDS: usize = 16;
+    let nslots = out.num_spill_slots as usize;
+    if nslots == 0 {
+        return;
+    }
+    // Slots still in use, by their first unit: 1 or 2 units.
+    let mut width = vec![0u8; nslots];
+    for e in &out.edits {
+        for l in [e.from, e.to] {
+            if let Loc::Stack(s) = l {
+                let n = e.class.slot_units() as u8;
+                let w = &mut width[s as usize];
+                debug_assert!(*w == 0 || *w == n, "slot {s} used with two widths");
+                *w = (*w).max(n);
+            }
+        }
+    }
+    let cells: Vec<u32> = (0..nslots as u32).filter(|&s| width[s as usize] != 0).collect();
+    let nc = cells.len();
+    let mut cell_of = vec![NONE; nslots];
+    for (c, &s) in cells.iter().enumerate() {
+        cell_of[s as usize] = c as u32;
+    }
+    let wide = |c: usize| width[cells[c] as usize] == 2;
+    let cell = |l: Loc| match l {
+        Loc::Stack(s) => Some(cell_of[s as usize] as usize),
+        _ => None,
+    };
+    let w = nc.div_ceil(64);
+    let nb = f.blocks.len();
+    let mut interfere = if nc > 1 && nc <= MAX_CELLS && nb * w <= MAX_WORDS {
+        let ranges = block_edits(f, &out.edits);
+        slot_interference(f, &out.edits, &ranges, nc, cell, MAX_ROUNDS)
+    } else {
+        None
+    };
+    // The place of every cell, in units of its width.
+    let mut place = vec![NONE; nc];
+    let mut used = [0u32; 2];
+    if let Some(interfere) = &mut interfere {
+        place_slots(f, block_weight, &out.edits, interfere, &wide, &cell, &mut place, &mut used);
+    } else {
+        for c in 0..nc {
+            let u = &mut used[wide(c) as usize];
+            place[c] = *u;
+            *u += 1;
+        }
+    }
+    let wide_start = if used[1] != 0 { used[0].next_multiple_of(2) } else { used[0] };
+    for e in &mut out.edits {
+        for l in [&mut e.from, &mut e.to] {
+            if let Some(c) = cell(*l) {
+                *l = Loc::Stack(if wide(c) { wide_start + 2 * place[c] } else { place[c] });
+            }
+        }
+    }
+    out.edits.retain(|e| e.from != e.to);
+    out.num_spill_slots = wide_start + 2 * used[1];
+    sort_spill_runs(&mut out.edits);
+}
+
+/// The slots (as `cell` numbers the `nc` of them) that interfere, as a
+/// symmetric bit matrix. `None` when liveness did not settle in `rounds`.
+fn slot_interference(f: &RaFunc, edits: &[Edit], ranges: &[(u32, u32)], nc: usize, cell: impl Fn(Loc) -> Option<usize>, rounds: usize) -> Option<Vec<u64>> {
+    let nb = f.blocks.len();
+    let w = nc.div_ceil(64);
+    let set = |s: &mut [u64], c: usize| s[c / 64] |= 1 << (c % 64);
+    let mut live_in = vec![0u64; nb * w];
+    let mut defs = vec![0u64; nb * w];
+    for b in 0..nb {
+        let (u, d) = (&mut live_in[b * w..(b + 1) * w], &mut defs[b * w..(b + 1) * w]);
+        let tail = after_invoking_call(f, b).unwrap_or(u32::MAX);
+        for e in &edits[ranges[b].0 as usize..ranges[b].1 as usize] {
+            if let Some(c) = cell(e.from)
+                && d[c / 64] >> (c % 64) & 1 == 0
+            {
+                set(u, c);
+            }
+            // (A store after an invoking call is not made on the unwind edge.)
+            if let Some(c) = cell(e.to)
+                && e.gap < tail
+            {
+                set(d, c);
+            }
+        }
+    }
+    let mut settled = false;
+    for _ in 0..rounds {
+        let mut changed = false;
+        for b in (0..nb).rev() {
+            for k in 0..w {
+                let live = f.block_succs(b).iter().fold(0, |l, &s| l | live_in[s as usize * w + k]);
+                let v = live_in[b * w + k] | (live & !defs[b * w + k]);
+                changed |= v != live_in[b * w + k];
+                live_in[b * w + k] = v;
+            }
+        }
+        if !changed {
+            settled = true;
+            break;
+        }
+    }
+    if !settled {
+        return None;
+    }
+    let mut interfere = vec![0u64; nc * w];
+    let mut live = vec![0u64; w];
+    for b in 0..nb {
+        if ranges[b].0 == ranges[b].1 {
+            continue;
+        }
+        live.fill(0);
+        for &s in f.block_succs(b) {
+            for k in 0..w {
+                live[k] |= live_in[s as usize * w + k];
+            }
+        }
+        let tail = after_invoking_call(f, b).unwrap_or(u32::MAX);
+        for e in edits[ranges[b].0 as usize..ranges[b].1 as usize].iter().rev() {
+            let from = cell(e.from);
+            if let Some(c) = cell(e.to) {
+                for k in 0..w {
+                    let copied = from.filter(|s| s / 64 == k).map_or(0, |s| 1 << (s % 64));
+                    interfere[c * w + k] |= live[k] & !copied;
+                }
+                if e.gap < tail {
+                    live[c / 64] &= !(1 << (c % 64));
+                }
+            }
+            if let Some(c) = from {
+                set(&mut live, c);
+            }
+        }
+    }
+    for c in 0..nc {
+        interfere[c * w + c / 64] &= !(1 << (c % 64));
+        for k in 0..w {
+            let mut bits = interfere[c * w + k];
+            while bits != 0 {
+                let d = 64 * k + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                set(&mut interfere[d * w..(d + 1) * w], c);
+            }
+        }
+    }
+    Some(interfere)
+}
+
+/// Chooses the places of [`color_spill_slots`]: `place` per cell, `used`
+/// per width how many there are.
+#[allow(clippy::too_many_arguments)]
+fn place_slots(
+    f: &RaFunc,
+    block_weight: &[u32],
+    edits: &[Edit],
+    interfere: &[u64],
+    wide: &impl Fn(usize) -> bool,
+    cell: &impl Fn(Loc) -> Option<usize>,
+    place: &mut [u32],
+    used: &mut [u32; 2],
+) {
+    let nc = place.len();
+    let w = nc.div_ceil(64);
+    // How often each slot is moved, the slots moved together, and the
+    // moves from slot to slot.
+    let mut weight = vec![0u32; nc];
+    let mut want: Vec<(u32, u32, u32)> = Vec::new();
+    let mut copies: Vec<(usize, usize)> = Vec::new();
+    let mut run: SmallVec<[u32; 16]> = SmallVec::new();
+    let mut b = 0;
+    let mut k = 0;
+    while k < edits.len() {
+        let e = edits[k];
+        while b + 1 < f.blocks.len() && e.gap >= f.blocks[b].inst_end {
+            b += 1;
+        }
+        let at = block_weight.get(b).copied().unwrap_or(1);
+        let n = spill_run(&edits[k..]);
+        for e in &edits[k..k + n] {
+            let (from, to) = (cell(e.from), cell(e.to));
+            for c in [from, to].into_iter().flatten() {
+                weight[c] = weight[c].saturating_add(at);
+            }
+            if let (Some(x), Some(y)) = (from, to) {
+                copies.push((x, y));
+            }
+        }
+        if n > 1 {
+            // Two by two, starting with the neighbours there are.
+            run.clear();
+            let one = |e: &Edit| cell(e.from).or(cell(e.to)).unwrap() as u32;
+            let slot = |e: &Edit| match (e.from, e.to) {
+                (Loc::Stack(s), _) | (_, Loc::Stack(s)) => s,
+                _ => NONE,
+            };
+            let mut i = k;
+            while i < k + n {
+                if i + 1 < k + n && slot(&edits[i]).abs_diff(slot(&edits[i + 1])) == 1 {
+                    let (x, y) = (one(&edits[i]), one(&edits[i + 1]));
+                    want.push((x.min(y), x.max(y), at));
+                    i += 2;
+                } else {
+                    run.push(one(&edits[i]));
+                    i += 1;
+                }
+            }
+            for p in run.chunks_exact(2).filter(|p| p[0] != p[1]) {
+                want.push((p[0].min(p[1]), p[0].max(p[1]), at));
+            }
+        }
+        k += n;
+    }
+    copies.sort_unstable();
+    copies.dedup();
+    copies.truncate(256);
+    want.sort_unstable();
+    want.dedup_by(|x, y| {
+        let same = (x.0, x.1) == (y.0, y.1);
+        if same {
+            y.2 = y.2.saturating_add(x.2);
+        }
+        same
+    });
+    want.sort_unstable_by(|x, y| y.2.cmp(&x.2).then(x.cmp(y)));
+
+    // Per cell, the places its neighbours took.
+    let mut blocked = vec![0u64; nc * w];
+    let free = |c: usize, at: u32, blocked: &[u64]| blocked[c * w + at as usize / 64] >> (at % 64) & 1 == 0;
+    let mut todo: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut put = |c: usize, at: u32, place: &mut [u32], used: &mut [u32; 2], blocked: &mut [u64]| {
+        let u = &mut used[wide(c) as usize];
+        *u = (*u).max(at + 1);
+        todo.push(c);
+        while let Some(c) = todo.pop() {
+            if place[c] != NONE || !free(c, at, blocked) {
+                continue;
+            }
+            place[c] = at;
+            for k in 0..w {
+                let mut bits = interfere[c * w + k];
+                while bits != 0 {
+                    let d = 64 * k + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if wide(d) == wide(c) {
+                        blocked[d * w + at as usize / 64] |= 1 << (at % 64);
+                    }
+                }
+            }
+            // A slot it is moved to or from goes to the same place.
+            for &(x, y) in &copies {
+                if x == c || y == c {
+                    todo.push(x ^ y ^ c);
+                }
+            }
+        }
+    };
+    for &(x, y, _) in &want {
+        let (x, y) = (x as usize, y as usize);
+        match (place[x], place[y]) {
+            (NONE, NONE) => {
+                let n = used[0];
+                // (The place at `n` is new: free for anything.)
+                let found = (0..n).find_map(|p| {
+                    let fits = |a: usize, b: usize| free(a, p, &blocked) && (p + 1 == n || free(b, p + 1, &blocked));
+                    if fits(x, y) {
+                        Some((p, p + 1))
+                    } else if fits(y, x) {
+                        Some((p + 1, p))
+                    } else {
+                        None
+                    }
+                });
+                let (px, py) = found.unwrap_or((n, n + 1));
+                put(x, px, place, used, &mut blocked);
+                if place[y] == NONE && (py >= n || free(y, py, &blocked)) {
+                    put(y, py, place, used, &mut blocked);
+                }
+            }
+            (NONE, p) | (p, NONE) => {
+                let c = if place[x] == NONE { x } else { y };
+                let at = [Some(p + 1), p.checked_sub(1)].into_iter().flatten().find(|&q| q >= used[0] || free(c, q, &blocked));
+                if let Some(q) = at {
+                    put(c, q, place, used, &mut blocked);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut order: Vec<usize> = (0..nc).collect();
+    order.sort_by_key(|&c| std::cmp::Reverse(weight[c]));
+    for c in order {
+        if place[c] != NONE {
+            continue;
+        }
+        let n = used[wide(c) as usize];
+        let at = (0..n).find(|&p| free(c, p, &blocked)).unwrap_or(n);
+        put(c, at, place, used, &mut blocked);
+    }
+}
+
+/// How many of the first `edits` are 8-byte stores of one bank, or 8-byte
+/// reloads of one bank, in one gap (1 for anything else).
+fn spill_run(edits: &[Edit]) -> usize {
+    let kind = |e: &Edit| match (e.from, e.to) {
+        _ if e.class.slot_units() != 1 => None,
+        (Loc::Reg(_), Loc::Stack(_)) => Some((e.gap, true, e.class.bank())),
+        (Loc::Stack(_), Loc::Reg(_)) => Some((e.gap, false, e.class.bank())),
+        _ => None,
+    };
+    let Some(first) = edits.first().and_then(kind) else { return 1 };
+    edits.iter().take_while(|e| kind(e) == Some(first)).count()
+}
+
+/// Puts consecutive stores, and consecutive reloads, in slot order (see
+/// [`order_spill_moves`]). Moves of one kind do not read what others of it
+/// write; only two to one place keep their order.
+fn sort_spill_runs(edits: &mut [Edit]) {
+    let mut k = 0;
+    while k < edits.len() {
+        let n = spill_run(&edits[k..]);
+        let run = &mut edits[k..k + n];
+        k += n;
+        if n < 2 || (1..n).any(|i| run[..i].iter().any(|e| e.to == run[i].to)) {
+            continue;
+        }
+        run.sort_by_key(|e| match (e.from, e.to) {
+            (Loc::Stack(s), _) | (_, Loc::Stack(s)) => s,
+            _ => NONE,
+        });
+    }
+}
+
 /// `FORGE_RA_STATS=1` prints per-function allocator statistics to stderr.
 fn stats_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1138,6 +1493,7 @@ impl RegAllocator {
             forward_reloads(f, env, out);
             sink_spill_stores(f, env, out);
         }
+        color_spill_slots(f, &self.block_weight, out);
         let t4 = now();
         if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {
             eprintln!(
