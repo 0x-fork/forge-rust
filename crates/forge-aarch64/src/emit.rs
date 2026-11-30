@@ -1647,20 +1647,10 @@ fn fuse_pre_index(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, stat
         }
         let (rn, k) = (a & 31, (a >> 10 & 0xfff) as i32);
         let k = if a & 0x4000_0000 == 0 { k } else { -k };
-        if a >> 5 & 31 != rn || rn == 31 || k == 0 || !(-256..256).contains(&k) {
+        if a >> 5 & 31 != rn || rn == 31 || k == 0 {
             continue;
         }
-        // ldr / str rt, [xN] (unsigned offset 0), not a prefetch; an
-        // integer rt is another register.
-        let b = word(&ec.code, at);
-        let fpr = b & 0x0400_0000 != 0;
-        if b & 0x3b00_0000 != 0x3900_0000
-            || b >> 10 & 0xfff != 0
-            || b >> 5 & 31 != rn
-            || (!fpr && (b & 31 == rn || b & 0xffc0_0000 == 0xf980_0000))
-        {
-            continue;
-        }
+        let Some(w) = pre_index_word(word(&ec.code, at), rn, k) else { continue };
         if !ready {
             // 3: carries a fixup or a relocation (its immediate is not
             // final), 4: something leads here, 7: both.
@@ -1693,7 +1683,6 @@ fn fuse_pre_index(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, stat
         if state[at / 4 - 1] & 3 != 0 || state[at / 4] != 0 {
             continue;
         }
-        let w = enc_ldst_simm9(b & !0x003f_fc00, 0, 0, k) | 0xc00;
         ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
         let p = at as u32 - 4;
         merges.push((p, p + 4, p, p));
@@ -1709,6 +1698,31 @@ fn fuse_pre_index(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, stat
         state[m.0 as usize / 4] = 1;
     }
     remove_code(ec, merges, state)
+}
+
+/// The access `w` at `[x<rn>]`, of one register or two, which also adds `k`
+/// to its base first. An integer register it moves is not the base.
+fn pre_index_word(w: u32, rn: u32, k: i32) -> Option<u32> {
+    if w >> 5 & 31 != rn { return None; }
+    let fpr = w & 1 << 26 != 0;
+    let free = |r: u32| fpr || r & 31 != rn;
+    // ldr / str rt, [xN] (unsigned offset 0), not a prefetch
+    if w & 0x3b00_0000 == 0x3900_0000 && w >> 10 & 0xfff == 0 {
+        return ((-256..256).contains(&k) && free(w) && (fpr || w & 0xffc0_0000 != 0xf980_0000))
+            .then(|| enc_ldst_simm9(w & !0x003f_fc00, 0, 0, k) | 0xc00);
+    }
+    // ldp / stp rt, rt2, [xN] (signed offset 0)
+    if w & 0x3bbf_8000 != 0x2900_0000 || !free(w) || !free(w >> 10) { return None; }
+    let load = w & 1 << 22 != 0;
+    let size = match (w >> 30, fpr) {
+        (0, _) => 4,
+        (1, true) => 8,
+        (1, false) if load => 4, // ldpsw
+        (2, false) => 8,
+        (2, true) => 16,
+        _ => return None,
+    };
+    pair_fits(i64::from(k), size).then(|| w | 1 << 23 | ((k / size as i32) as u32 & 0x7f) << 15)
 }
 
 /// Tail merging can make every entry of a jump table lead to the same
@@ -2199,8 +2213,21 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
     let mut max_align = 16;
     ec.slot_off.clear();
     let slots_at = off;
-    for s in &f.slots {
-        let a = s.align.max(1);
+    // A pair of Q registers needs an offset that is a multiple of 16.
+    let mut vector_slots = forge_ir::BitSet::new(f.slots.len());
+    if !f.slots.is_empty() {
+        for mi in &lc.insts {
+            if let MInst::LoadPair { op: LoadOp::Q128, mem: AMode::Slot { slot, off }, .. }
+            | MInst::StorePair { op: StoreOp::Q128, mem: AMode::Slot { slot, off }, .. } = *mi
+                && off % 16 == 0
+            {
+                vector_slots.insert(slot as usize);
+            }
+        }
+    }
+    let align_of = |i: usize| f.slots[i].align.max(if vector_slots.contains(i) { 16 } else { 1 });
+    for (i, s) in f.slots.iter().enumerate() {
+        let a = align_of(i);
         max_align = max_align.max(a);
         off = align_up(off, a);
         ec.slot_off.push(off);
@@ -2228,7 +2255,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> Frame {
             off = slots_at;
             let mut place = |i: u32, off: &mut u32| {
                 let s = &f.slots[i as usize];
-                *off = align_up(*off, s.align.max(1));
+                *off = align_up(*off, align_of(i as usize));
                 ec.slot_off[i as usize] = *off;
                 *off += s.size;
             };
@@ -2562,7 +2589,7 @@ fn emit_body(
         targets_of(mb, &mut prev_targets);
         let mut skip_at = NONE;
         // An increment held back for the access that absorbs it (see
-        // `post_index_at`): its position, the access's, the word.
+        // `writeback_at`): its position, the access's, the word.
         let mut bumped: Option<(u32, u32, u32)> = None;
         // Constants materialized straight into the registers of the block
         // parameters they are passed to (see `const_arg_forward`): the
@@ -2625,7 +2652,7 @@ fn emit_body(
                     continue;
                 }
             } else if skip_at == NONE
-                && let Some((j, word, bump_first)) = post_index_at(lc, edits, ek, i, mb.end, !em.no_bumped)
+                && let Some((j, word, bump_first)) = writeback_at(lc, edits, ek, i, mb.end, !em.no_bumped)
             {
                 if bump_first {
                     bumped = Some((i, j, word));
@@ -2953,27 +2980,38 @@ fn const_arg_forward(
 /// Window searched after a load/store for the increment of its base.
 const POST_INDEX_WINDOW: u32 = 4;
 
-/// Fuse either access then increment, or increment then access at the old
-/// address. Only the increment moves. Intervening instructions must leave
+/// Fuse an access with an increment of its base before or after it, when
+/// the access is at the old address (post-index) or at the new one
+/// (pre-index). Only the increment moves. Intervening instructions must leave
 /// its register untouched, and each gap must be free of allocator edits.
-fn post_index_at(lc: &LowerCtx, edits: &[Edit], ek: usize, i: u32, end: u32, allow_bump_first: bool) -> Option<(u32, u32, bool)> {
+fn writeback_at(lc: &LowerCtx, edits: &[Edit], ek: usize, i: u32, end: u32, allow_bump_first: bool) -> Option<(u32, u32, bool)> {
     let first = lc.insts[i as usize];
     let (base, bump_first) = match first {
         MInst::Load { mem, .. } | MInst::Store { mem, .. } | MInst::LoadPair { mem, .. } | MInst::StorePair { mem, .. } => {
-            let AMode::RegOff { rn, off: 0 } = mem else { return None };
+            let AMode::RegOff { rn, .. } = mem else { return None };
             (rn, false)
         }
         _ if allow_bump_first => (base_increment(first)?.0, true),
         _ => return None,
     };
     if !is_ra_preg(base.to_preg()) { return None; }
-    for j in i + 1..end.min(i + 1 + POST_INDEX_WINDOW) {
+    // Most accesses are fields. One already at the new address fuses with
+    // the next instruction only.
+    let first_off = match first {
+        MInst::Load { mem: AMode::RegOff { off, .. }, .. }
+        | MInst::Store { mem: AMode::RegOff { off, .. }, .. }
+        | MInst::LoadPair { mem: AMode::RegOff { off, .. }, .. }
+        | MInst::StorePair { mem: AMode::RegOff { off, .. }, .. } => off,
+        _ => 0,
+    };
+    let window = if first_off == 0 { POST_INDEX_WINDOW } else { 1 };
+    for j in i + 1..end.min(i + 1 + window) {
         if edits.get(ek).is_some_and(|e| e.gap <= j) { break; }
         let mut other = lc.insts[j as usize];
         let (access, bump) = if bump_first { (other, first) } else { (first, other) };
         if let Some((rn, k)) = base_increment(bump)
             && rn == base
-            && let Some(word) = post_index_word(access, base, if bump_first { -i64::from(k) } else { 0 }, k)
+            && let Some(word) = writeback_word(access, base, bump_first, k)
         {
             return Some((j, word, bump_first));
         }
@@ -2994,18 +3032,29 @@ fn base_increment(mi: MInst) -> Option<(Reg, i32)> {
     (rd == rn && imm != 0).then_some((rn, if op == AluOp::Add { i32::from(imm) } else { -i32::from(imm) }))
 }
 
-fn post_index_word(access: MInst, base: Reg, off: i64, bump: i32) -> Option<u32> {
+/// The access that also adds `bump` to its base. `bumped`: its offset is
+/// from the new base.
+fn writeback_word(access: MInst, base: Reg, bumped: bool, bump: i32) -> Option<u32> {
     let h = |r: Reg| hw(r.to_preg());
-    let expected = AMode::RegOff { rn: base, off };
+    let mode = |mem| {
+        let AMode::RegOff { rn, off } = mem else { return None };
+        // From the old base.
+        let off = if bumped { off.checked_add(bump.into())? } else { off };
+        if rn != base { None } else if off == 0 { Some(1) } else { (off == i64::from(bump)).then_some(3) }
+    };
+    let (MInst::Load { mem, .. } | MInst::Store { mem, .. } | MInst::LoadPair { mem, .. } | MInst::StorePair { mem, .. }) = access else {
+        return None;
+    };
+    let mode = mode(mem)?;
     match access {
-        MInst::Load { op, rd, mem } if mem == expected && rd != base && (-256..256).contains(&bump) =>
-            Some(enc_ldst_simm9(ldst_base_load(op), h(rd), h(base), bump) | 0x400),
-        MInst::Store { op, rt, mem } if mem == expected && rt != base && (-256..256).contains(&bump) =>
-            Some(enc_ldst_simm9(ldst_base_store(op), h(rt), h(base), bump) | 0x400),
-        MInst::LoadPair { op, rd1, rd2, mem } if mem == expected && rd1 != rd2 && rd1 != base && rd2 != base && pair_fits(i64::from(bump), 1 << op.log2()) =>
-            Some(enc_pair(true, is_fpr(rd1.to_preg()), op.log2(), 1, h(rd1), h(rd2), h(base), bump)),
-        MInst::StorePair { op, rt1, rt2, mem } if mem == expected && rt1 != base && rt2 != base && pair_fits(i64::from(bump), 1 << op.log2()) =>
-            Some(enc_pair(false, is_fpr(rt1.to_preg()), op.log2(), 1, h(rt1), h(rt2), h(base), bump)),
+        MInst::Load { op, rd, .. } if rd != base && (-256..256).contains(&bump) =>
+            Some(enc_ldst_simm9(ldst_base_load(op), h(rd), h(base), bump) | mode << 10),
+        MInst::Store { op, rt, .. } if rt != base && (-256..256).contains(&bump) =>
+            Some(enc_ldst_simm9(ldst_base_store(op), h(rt), h(base), bump) | mode << 10),
+        MInst::LoadPair { op, rd1, rd2, .. } if rd1 != rd2 && rd1 != base && rd2 != base && pair_fits(i64::from(bump), 1 << op.log2()) =>
+            Some(enc_pair(true, is_fpr(rd1.to_preg()), op.log2(), mode, h(rd1), h(rd2), h(base), bump)),
+        MInst::StorePair { op, rt1, rt2, .. } if rt1 != base && rt2 != base && pair_fits(i64::from(bump), 1 << op.log2()) =>
+            Some(enc_pair(false, is_fpr(rt1.to_preg()), op.log2(), mode, h(rt1), h(rt2), h(base), bump)),
         _ => None,
     }
 }
@@ -4481,7 +4530,7 @@ impl Emitter<'_> {
                     self.put(enc_brk(if code >= forge_ir::TRAP_BRK_IMM { code } else { 1 }))
                 }
             }
-            MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, h(dst), h(src), len)?,
+            MInst::MemInline { kind, dst, src, len } => self.mem_inline(kind, dst, src, len)?,
         }
         Ok(())
     }
@@ -4517,7 +4566,13 @@ impl Emitter<'_> {
         self.relocs.push(Reloc { offset: self.pos(), kind, target, addend });
     }
 
-    fn mem_inline(&mut self, kind: MemKind, dst: u32, src: u32, len: u32) -> R<()> {
+    fn mem_inline(&mut self, kind: MemKind, dst: Place, src: Place, len: u32) -> R<()> {
+        let base = |p: Place| match p {
+            Place::Reg(r) => (hw(r.to_preg()), 0),
+            Place::Slot { slot, off } => (31, i64::from(self.slot_off[slot as usize]) + i64::from(off)),
+        };
+        let dst_place = dst;
+        let ((dst, dst_off), (src, src_off)) = (base(dst), base(src));
         let len = len as i64;
         // Chunks (offset, log2 size) covering [0, len), possibly overlapping.
         let mut chunks: smallvec::SmallVec<[(i64, u32); 12]> = smallvec::SmallVec::new();
@@ -4562,20 +4617,32 @@ impl Emitter<'_> {
             MemKind::Set => {
                 for &(o, lg) in &chunks {
                     if lg == 4 {
-                        self.put(enc_ldp_stp(false, false, 2, src, src, dst, o as i32));
+                        let mem = match dst_place {
+                            Place::Reg(rn) => AMode::RegOff { rn, off: o },
+                            Place::Slot { slot, off } => AMode::Slot { slot, off: i64::from(off) + o },
+                        };
+                        self.mem_pair(false, ldst_base_store(StoreOp::X64), 3, false, src, src, mem)?;
                     } else {
-                        self.store(sop(lg), src, dst, o)?;
+                        self.store(sop(lg), src, dst, dst_off + o)?;
                     }
                 }
             }
             MemKind::Copy => {
                 for &(o, lg) in &chunks {
-                    if lg == 4 {
-                        self.put(enc_ldp_stp(true, false, 2, 16, 17, src, o as i32));
-                        self.put(enc_ldp_stp(false, false, 2, 16, 17, dst, o as i32));
+                    let (s, d) = (src_off + o, dst_off + o);
+                    if lg < 4 {
+                        self.load(lop(lg), 16, src, s)?;
+                        self.store(sop(lg), 16, dst, d)?;
+                    } else if pair_fits(s, 8) && pair_fits(d, 8) {
+                        self.put(enc_ldp_stp(true, false, 2, 16, 17, src, s as i32));
+                        self.put(enc_ldp_stp(false, false, 2, 16, 17, dst, d as i32));
                     } else {
-                        self.load(lop(lg), 16, src, o)?;
-                        self.store(sop(lg), 16, dst, o)?;
+                        // A slot out of reach (its frame holds many spills):
+                        // x17 may have to hold its address.
+                        for o in [0, 8] {
+                            self.load(LoadOp::X64, 16, src, s + o)?;
+                            self.store(StoreOp::X64, 16, dst, d + o)?;
+                        }
                     }
                 }
             }
@@ -4707,16 +4774,68 @@ mod post_alloc_tests {
         let mem = AMode::RegOff { rn: xr(0), off: 0 };
         let pair = MInst::LoadPair { op: LoadOp::X64, rd1: xr(1), rd2: xr(2), mem };
         for k in [-520, -511, 1, 512] {
-            assert!(post_index_word(pair, xr(0), 0, k).is_none());
+            assert!(writeback_word(pair, xr(0), false, k).is_none());
         }
         let bump = MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(0), rn: xr(0), imm: 16, lsl12: false };
         let lc = block(&[pair, bump]);
-        assert!(post_index_at(&lc, &[], 0, 0, 2, true).is_some());
-        assert!(post_index_at(&lc, &[edit(1, Loc::Reg(x(0)), Loc::Reg(x(3)))], 0, 0, 2, true).is_none());
+        assert!(writeback_at(&lc, &[], 0, 0, 2, true).is_some());
+        assert!(writeback_at(&lc, &[edit(1, Loc::Reg(x(0)), Loc::Reg(x(3)))], 0, 0, 2, true).is_none());
         for middle in [MInst::CompilerBarrier, MInst::Mov { rd: xr(3), rm: xr(0) }, MInst::CallInd { rn: xr(8), info: 0 }] {
             let lc = block(&[pair, middle, bump]);
-            assert!(post_index_at(&lc, &[], 0, 0, 3, true).is_none());
+            assert!(writeback_at(&lc, &[], 0, 0, 3, true).is_none());
         }
+    }
+
+    #[test]
+    fn accesses_at_the_new_address_use_pre_index_writeback() {
+        let at = |off| AMode::RegOff { rn: xr(0), off };
+        let bump = MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(0), rn: xr(0), imm: 16, lsl12: false };
+        let pre = enc_pair(true, false, 3, 3, 1, 2, 0, 16);
+        let ldp = |off| MInst::LoadPair { op: LoadOp::X64, rd1: xr(1), rd2: xr(2), mem: at(off) };
+        assert_eq!(writeback_at(&block(&[ldp(16), bump]), &[], 0, 0, 2, true), Some((1, pre, false)));
+        assert_eq!(writeback_at(&block(&[bump, ldp(0)]), &[], 0, 0, 2, true), Some((1, pre, true)));
+        assert_eq!(writeback_at(&block(&[ldp(8), bump]), &[], 0, 0, 2, true), None);
+        assert_eq!(writeback_at(&block(&[bump, ldp(16)]), &[], 0, 0, 2, true), None);
+        let str = MInst::Store { op: StoreOp::X64, rt: xr(3), mem: at(16) };
+        assert_eq!(
+            writeback_at(&block(&[str, bump]), &[], 0, 0, 2, true),
+            Some((1, enc_ldst_simm9(ldst_base_store(StoreOp::X64), 3, 0, 16) | 0xc00, false))
+        );
+        // Only the next instruction; the data is not the base.
+        let nop = MInst::Mov { rd: xr(5), rm: xr(6) };
+        assert_eq!(writeback_at(&block(&[ldp(16), nop, bump]), &[], 0, 0, 3, true), None);
+        for bad in [
+            MInst::LoadPair { op: LoadOp::X64, rd1: xr(1), rd2: xr(0), mem: at(16) },
+            MInst::StorePair { op: StoreOp::X64, rt1: xr(0), rt2: xr(1), mem: at(16) },
+            MInst::Store { op: StoreOp::X64, rt: xr(0), mem: at(16) },
+        ] {
+            assert_eq!(writeback_at(&block(&[bad, bump]), &[], 0, 0, 2, true), None);
+        }
+    }
+
+    #[test]
+    fn emitted_increments_fuse_into_pairs() {
+        let pair = |load, fp, log2, r1, r2, k| enc_pair(load, fp, log2, if k == 0 { 2 } else { 3 }, r1, r2, 9, k);
+        for (load, fp, log2, k) in [(true, false, 3, 16), (false, false, 2, -256), (true, true, 4, 1008), (false, true, 3, -512)] {
+            assert_eq!(pre_index_word(pair(load, fp, log2, 1, 2, 0), 9, k), Some(pair(load, fp, log2, 1, 2, k)));
+            assert_eq!(pre_index_word(pair(load, fp, log2, 1, 2, 0), 8, k), None);
+            // Not a multiple of the register size, or out of range.
+            assert_eq!(pre_index_word(pair(load, fp, log2, 1, 2, 0), 9, 2), None);
+            assert_eq!(pre_index_word(pair(load, fp, log2, 1, 2, 0), 9, 64 << log2), None);
+        }
+        assert_eq!(pre_index_word(0x6940_0921, 9, 4), Some(0x69c0_8921)); // ldpsw x1, x2, [x9]
+        assert_eq!(pre_index_word(0x6900_0921, 9, 16), None); // stgp
+        for (r1, r2) in [(9, 1), (1, 9)] {
+            assert_eq!(pre_index_word(pair(true, false, 3, r1, r2, 0), 9, 16), None);
+            assert!(pre_index_word(pair(true, true, 3, r1, r2, 0), 9, 16).is_some());
+        }
+        assert_eq!(pre_index_word(enc_pair(true, false, 3, 2, 1, 2, 9, 16), 9, 16), None);
+        assert_eq!(pre_index_word(enc_pair(true, false, 3, 1, 1, 2, 9, 0), 9, 16), None);
+        // ldnp has no writeback; ldr, prfm.
+        assert_eq!(pre_index_word(0xa840_0921, 9, 16), None);
+        let ldr = enc_ldst_uimm(ldst_base_load(LoadOp::X64), 1, 9, 0);
+        assert_eq!(pre_index_word(ldr, 9, 16), Some(enc_ldst_simm9(ldst_base_load(LoadOp::X64), 1, 9, 16) | 0xc00));
+        assert_eq!(pre_index_word(0xf980_0120, 9, 16), None);
     }
 }
 

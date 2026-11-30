@@ -150,7 +150,7 @@ impl<'a> Lower<'a> {
                 }
             }
 
-            InstData::MemOp { kind, args } => self.lower_memop(kind, args)?,
+            InstData::MemOp { kind, args } => self.lower_memop(inst, kind, args)?,
             InstData::AtomicLoad { ty, order, addr } => {
                 let rd = self.vreg(f.first_result(inst));
                 if !ty.is_int() || ty == Type::I128 {
@@ -1982,7 +1982,42 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------ memops
 
-    fn lower_memop(&mut self, kind: MemOpKind, args: [Value; 3]) -> R<()> {
+    /// The stack slot `addr` points into, when an access of `size` bytes
+    /// there keeps its alignment.
+    fn slot_place(&self, addr: Value, size: u32) -> Option<(u32, i32)> {
+        let Some(&InstData::StackAddr { slot, offset }) = self.f.value_inst_data(addr) else { return None };
+        (offset >= 0 && offset % size as i32 == 0).then_some((slot.0, offset))
+    }
+
+    /// The base of `n` bytes accessed by pairs of Q registers: an address
+    /// the pairs reach directly, or a register.
+    fn pair_base(&mut self, addr: Value, n: i64, slots: bool, user: Inst) -> AMode {
+        // Q pairs in a slot place it at a multiple of 16 (`layout_frame`).
+        if slots && let Some((slot, off)) = self.slot_place(addr, 16) {
+            self.consume(addr);
+            return AMode::Slot { slot, off: off.into() };
+        }
+        if let Some(d) = self.fusable(addr, user)
+            && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
+        {
+            for (x, y) in [(args[0], args[1]), (args[1], args[0])] {
+                if let Some(c) = self.iconst(y)
+                    && let c = c as i64
+                    && c % 16 == 0
+                    && c >= -1024
+                    && c <= 1024 - n
+                    && !matches!(self.f.value_inst_data(x), Some(InstData::StackAddr { .. }))
+                {
+                    self.fuse(d);
+                    self.consume(y);
+                    return AMode::RegOff { rn: self.reg(x), off: c };
+                }
+            }
+        }
+        AMode::RegOff { rn: self.reg(addr), off: 0 }
+    }
+
+    fn lower_memop(&mut self, inst: Inst, kind: MemOpKind, args: [Value; 3]) -> R<()> {
         let [dst, src, len] = args;
         let limit = match kind {
             MemOpKind::Move => 16,
@@ -2001,39 +2036,50 @@ impl<'a> Lower<'a> {
                 self.consume(src);
                 return Ok(());
             }
-            let d = self.reg(dst);
+            // The frame is laid out after allocation. Estimate it from the
+            // slots: in a large one, two slots may be out of each other's
+            // reach, and an unaligned tail out of a slot's.
+            let frame: u64 = self.f.slots.iter().map(|s| u64::from(s.size)).sum();
+            let at = |m, o| match m {
+                AMode::Slot { slot, off } => AMode::Slot { slot, off: off + o },
+                AMode::RegOff { rn, off } => AMode::RegOff { rn, off: off + o },
+                _ => unreachable!(),
+            };
             if kind == MemOpKind::Set && n >= 64 && self.iconst(src).is_some_and(|b| b & 0xff == 0) {
                 // Zeroes: 32 bytes per `stp q` of one zeroed vector register
                 // (16 per `stp xzr, xzr`); the tail is one or two
                 // overlapping 16-byte stores.
                 self.consume(src);
+                let d = self.pair_base(dst, n as i64, n % 16 == 0 || frame <= 256, inst);
                 let z = self.new_vreg(RegClass::Vector);
                 self.emit(MInst::VecLoadConst { rd: z, bits: [0, 0] });
                 let n = n as i64;
                 let mut off = 0i64;
                 while n - off >= 32 {
-                    self.emit(MInst::StorePair { op: StoreOp::Q128, rt1: z, rt2: z, mem: AMode::RegOff { rn: d, off } });
+                    self.emit(MInst::StorePair { op: StoreOp::Q128, rt1: z, rt2: z, mem: at(d, off) });
                     off += 32;
                 }
                 let rem = n - off;
                 if rem > 16 {
-                    self.emit(MInst::Store { op: StoreOp::Q128, rt: z, mem: AMode::RegOff { rn: d, off } });
+                    self.emit(MInst::Store { op: StoreOp::Q128, rt: z, mem: at(d, off) });
                 }
                 if rem > 0 {
-                    self.emit(MInst::Store { op: StoreOp::Q128, rt: z, mem: AMode::RegOff { rn: d, off: n - 16 } });
+                    self.emit(MInst::Store { op: StoreOp::Q128, rt: z, mem: at(d, n - 16) });
                 }
                 return Ok(());
             }
             if kind == MemOpKind::Copy && n >= 32 {
                 // 32 bytes per load/store pair of vector registers (16 with
                 // x16/x17); the tail is one or two overlapping 16-byte copies.
-                let s = self.reg(src);
+                let slots = n % 16 == 0 || frame <= 256;
+                let d = self.pair_base(dst, n as i64, slots, inst);
+                let s = self.pair_base(src, n as i64, slots && (frame <= 768 || !matches!(d, AMode::Slot { .. })), inst);
                 let n = n as i64;
                 let mut off = 0i64;
                 while n - off >= 32 {
                     let (a, b) = (self.new_vreg(RegClass::Vector), self.new_vreg(RegClass::Vector));
-                    self.emit(MInst::LoadPair { op: LoadOp::Q128, rd1: a, rd2: b, mem: AMode::RegOff { rn: s, off } });
-                    self.emit(MInst::StorePair { op: StoreOp::Q128, rt1: a, rt2: b, mem: AMode::RegOff { rn: d, off } });
+                    self.emit(MInst::LoadPair { op: LoadOp::Q128, rd1: a, rd2: b, mem: at(s, off) });
+                    self.emit(MInst::StorePair { op: StoreOp::Q128, rt1: a, rt2: b, mem: at(d, off) });
                     off += 32;
                 }
                 let rem = n - off;
@@ -2046,14 +2092,26 @@ impl<'a> Lower<'a> {
                 }
                 for o in tail {
                     let a = self.new_vreg(RegClass::Vector);
-                    self.emit(MInst::Load { op: LoadOp::Q128, rd: a, mem: AMode::RegOff { rn: s, off: o } });
-                    self.emit(MInst::Store { op: StoreOp::Q128, rt: a, mem: AMode::RegOff { rn: d, off: o } });
+                    self.emit(MInst::Load { op: LoadOp::Q128, rd: a, mem: at(s, o) });
+                    self.emit(MInst::Store { op: StoreOp::Q128, rt: a, mem: at(d, o) });
                 }
                 return Ok(());
             }
+            // A copy uses both scratch registers for its data, and has none
+            // left for a far address.
+            let slots = kind != MemOpKind::Move && frame <= 384;
+            let size = if n >= 8 { 8 } else { 1 << n.ilog2() };
+            let place = |this: &mut Self, addr| match this.slot_place(addr, size) {
+                Some((slot, off)) if slots && this.f.slots[slot as usize].align >= size => {
+                    this.consume(addr);
+                    Place::Slot { slot, off }
+                }
+                _ => Place::Reg(this.reg(addr)),
+            };
+            let d = place(self, dst);
             let (mk, s) = match kind {
-                MemOpKind::Copy => (MemKind::Copy, self.reg(src)),
-                MemOpKind::Move => (MemKind::Move, self.reg(src)),
+                MemOpKind::Copy => (MemKind::Copy, place(self, src)),
+                MemOpKind::Move => (MemKind::Move, place(self, src)),
                 MemOpKind::Set => {
                     let s = if let Some(byte) = self.iconst(src) {
                         self.consume(src);
@@ -2066,7 +2124,7 @@ impl<'a> Lower<'a> {
                         self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz: Size::X, rd: t, rn: b, rm: k, ra: zr() });
                         t
                     };
-                    (MemKind::Set, s)
+                    (MemKind::Set, Place::Reg(s))
                 }
             };
             self.emit(MInst::MemInline { kind: mk, dst: d, src: s, len: n as u32 });

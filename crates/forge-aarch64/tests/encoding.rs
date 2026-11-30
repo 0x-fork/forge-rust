@@ -2201,3 +2201,104 @@ int main(void) {{
     let test = Command::new(dir.0.join("test")).output().unwrap();
     assert!(test.status.success(), "{}", String::from_utf8_lossy(&test.stderr));
 }
+
+/// Copy `n` bytes from `p` to a slot, to a second slot, then to `q`. With
+/// `pad`, two large slots push the others out of every pair's reach.
+fn slot_copies(name: &str, n: u32, align: u32, pad: u32) -> String {
+    let mut slots = String::new();
+    if pad != 0 { slots += &format!("ss0 = slot {pad} align 8\n  "); }
+    let k = u32::from(pad != 0);
+    slots += &format!("ss{k} = slot {n} align {align}\n  ss{} = slot {n} align {align}\n", k + 1);
+    let touch = if pad != 0 { "  z = stack_addr ss0\n  store.i64 p, z\n  zz = load.i64 z\n  call @use(zz)\n" } else { "" };
+    format!("decl @use(i64) import\nfunc @{name}(i64, i64) export {{\n  {slots}block0(p: i64, q: i64):\n{touch}  a = stack_addr ss{k}\n  b = stack_addr ss{}\n  n = iconst.i64 {n}\n  memcpy a, p, n\n  memcpy b, a, n\n  memcpy q, b, n\n  return\n}}\n", k + 1)
+}
+
+#[test]
+fn inline_copies_address_stack_slots_directly() {
+    for triple in AARCH64_TARGETS {
+        for (n, align, asm) in [
+            (64, 8, "ldp q0, q1, [sp]\nstp q0, q1, [sp, #64]"),
+            (16, 8, "ldp x16, x17, [sp]\nstp x16, x17, [sp, #16]"),
+            (24, 8, "ldp x16, x17, [sp]\nstp x16, x17, [sp, #24]"),
+            (8, 8, "ldr x16, [sp]\nstr x16, [sp, #8]"),
+            (5, 4, "ldr w16, [sp]\nstr w16, [sp, #8]"),
+        ] {
+            let cf = compile_one(triple, &slot_copies("f", n, align, 0), "f");
+            let w = code_words(&cf.code);
+            // No `add xN, sp, #off` but the frame's own.
+            let addresses = w.iter().filter(|&&w| w & 0xff80_03e0 == 0x9100_03e0 && !matches!(w & 31, 29 | 31)).count();
+            assert_eq!(addresses, 0, "{triple} {n}: {w:08x?}");
+            if let Some(expected) = assemble_for(triple, asm) {
+                // The vector registers are the allocator's choice.
+                let mask = if n == 64 { !0x7c1f } else { !0 };
+                assert!(
+                    w.windows(expected.len()).any(|x| x.iter().zip(&expected).all(|(a, b)| a & mask == b & mask)),
+                    "{triple} {n}: {w:08x?}"
+                );
+            }
+        }
+        // A byte-aligned slot could put a pair at an unencodable offset.
+        let cf = compile_one(triple, &slot_copies("f", 16, 1, 0), "f");
+        assert!(code_words(&cf.code).iter().any(|w| w & 0xff80_03e0 == 0x9100_03e0));
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn slot_copies_and_fills_execute_on_arm64() {
+    use std::fmt::Write as _;
+    let mut asm = String::from(".text\n");
+    let (mut decls, mut checks) = (String::new(), String::new());
+    let mut emit = |name: &str, src: &str| {
+        let cf = compile_one(AARCH64_TARGETS[0], src, name);
+        writeln!(asm, ".p2align {}\n.globl _{name}\n_{name}:", cf.align.trailing_zeros()).unwrap();
+        for (i, w) in code_words(&cf.code).into_iter().enumerate() {
+            match cf.relocs.iter().find(|r| r.offset as usize == 4 * i) {
+                Some(_) => asm.push_str("bl _use\n"),
+                None => writeln!(asm, ".long 0x{w:08x}").unwrap(),
+            }
+        }
+    };
+    for n in (1..=40).chain([47, 48, 63, 64, 65, 80, 96, 111, 128, 200, 255, 256, 383, 384]) {
+        for align in [1, 4, 8, 16] {
+            for pad in [0, 200, 1000, 40000] {
+                let name = format!("copy_{n}_{align}_{pad}");
+                emit(&name, &slot_copies(&name, n, align, pad));
+                writeln!(decls, "void {name}(const void *, void *);").unwrap();
+                writeln!(checks, "check({name}, {n});").unwrap();
+            }
+        }
+        if n <= 192 {
+            let name = format!("zero_{n}");
+            emit(&name, &format!("func @{name}(i64) export {{\n  ss0 = slot 8 align 8\n  ss1 = slot {n} align 8\nblock0(q: i64):\n  g = stack_addr ss0\n  gv = iconst.i64 -1\n  store.i64 gv, g\n  a = stack_addr ss1\n  z = iconst.i8 0\n  n = iconst.i64 {n}\n  memset a, z, n\n  memcpy q, a, n\n  gw = load.i64 g\n  store.i64 gw, q+200\n  return\n}}\n"));
+            writeln!(decls, "void {name}(void *);").unwrap();
+            writeln!(checks, "memset(out, 1, 512); {name}(out); for (int i = 0; i < 512; ++i) assert(out[i] == (i < {n} ? 0 : i >= 200 && i < 208 ? 255 : 1));").unwrap();
+        }
+    }
+    let path = std::env::temp_dir().join(format!("forge-aarch64-slots-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let c = format!("#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+{decls}
+static unsigned char in[512], out[512];
+void use(uint64_t x) {{ assert(x == (uint64_t)in); volatile unsigned char junk[64]; for (int i = 0; i < 64; ++i) junk[i] = 0xa5; }}
+static void check(void (*f)(const void *, void *), int n) {{
+  memset(out, 0xee, 512);
+  f(in, out + 8);
+  for (int i = 0; i < 512; ++i) assert(out[i] == (i >= 8 && i < n + 8 ? in[i - 8] : 0xee));
+}}
+int main(void) {{
+  for (int i = 0; i < 512; ++i) in[i] = (unsigned char)(i * 7 + (i >> 8) + 3);
+  {checks}
+  return 0;
+}}");
+    std::fs::write(path.join("slots.s"), asm).unwrap();
+    std::fs::write(path.join("test.c"), c).unwrap();
+    let cc = Command::new("cc").current_dir(&path).args(["slots.s", "test.c", "-o", "test"]).output().unwrap();
+    let run = cc.status.success().then(|| Command::new(path.join("test")).output().unwrap());
+    std::fs::remove_dir_all(&path).unwrap();
+    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    let run = run.unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}

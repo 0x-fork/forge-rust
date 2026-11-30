@@ -552,6 +552,14 @@ pub enum VecShiftOp {
     Sshr,
 }
 
+/// An operand of [`MInst::MemInline`]: a register (an address, or the
+/// value a fill stores), or the address of an IR stack slot + offset.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Place {
+    Reg(Reg),
+    Slot { slot: u32, off: i32 },
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MemKind {
     Copy,
@@ -715,7 +723,7 @@ pub enum MInst {
 
     /// Inline memcpy/memmove/memset of `len` constant bytes. For `Set`, `src`
     /// holds the byte value.
-    MemInline { kind: MemKind, dst: Reg, src: Reg, len: u32 },
+    MemInline { kind: MemKind, dst: Place, src: Place, len: u32 },
 }
 
 const _: () = assert!(std::mem::size_of::<MInst>() <= 32);
@@ -928,8 +936,11 @@ impl MInst {
             },
             MInst::JumpTable { idx, .. } => v(idx, Use),
             MInst::MemInline { dst, src, .. } => {
-                v(dst, Use);
-                v(src, Use)
+                for p in [dst, src] {
+                    if let Place::Reg(r) = p {
+                        v(r, Use)
+                    }
+                }
             }
         }
     }
