@@ -61,6 +61,58 @@ fn abs(size: u8) -> RelocationFlags {
     RelocationFlags::Generic { kind: RelocationKind::Absolute, encoding: RelocationEncoding::Generic, size }
 }
 
+// The special opcodes of the line program: one byte appends a row after
+// advancing the address by `(op - OPCODE_BASE) / LINE_RANGE` and the line
+// by `LINE_BASE + (op - OPCODE_BASE) % LINE_RANGE`.
+const LINE_BASE: i8 = -5;
+const LINE_RANGE: u32 = 14;
+const OPCODE_BASE: u32 = 13;
+/// What `DW_LNS_const_add_pc` adds to the address.
+const CONST_ADD_PC: u32 = (255 - OPCODE_BASE) / LINE_RANGE;
+
+/// The rows `(code offset, packed location)` of a function of `size` bytes,
+/// after its `DW_LNE_set_address`, and the end of the sequence.
+fn line_sequence(line: &mut Vec<u8>, rows: impl Iterator<Item = (u32, u32)>, size: u64) {
+    let (mut file, mut ln, mut at) = (1u32, 1u32, 0u32);
+    for (off, loc) in rows {
+        let (f, l) = forge_ir::unpack_loc(loc);
+        if l == 0 || (f + 1 == file && l == ln && off != 0) {
+            continue;
+        }
+        if f + 1 != file {
+            line.push(4); // DW_LNS_set_file
+            uleb(line, f as u64 + 1);
+            file = f + 1;
+        }
+        let mut step = l as i64 - ln as i64 - i64::from(LINE_BASE);
+        ln = l;
+        if !(0..i64::from(LINE_RANGE)).contains(&step) {
+            line.push(3); // DW_LNS_advance_line
+            sleb(line, step + i64::from(LINE_BASE));
+            step = -i64::from(LINE_BASE);
+        }
+        let step = step as u32;
+        let mut pc = off.saturating_sub(at);
+        at += pc;
+        // The furthest a special opcode advances the address with `step`.
+        let reach = (255 - OPCODE_BASE - step) / LINE_RANGE;
+        if pc > reach {
+            if (CONST_ADD_PC..=CONST_ADD_PC + reach).contains(&pc) {
+                line.push(8); // DW_LNS_const_add_pc
+                pc -= CONST_ADD_PC;
+            } else {
+                line.push(2); // DW_LNS_advance_pc
+                uleb(line, pc as u64);
+                pc = 0;
+            }
+        }
+        line.push((OPCODE_BASE + step + LINE_RANGE * pc) as u8);
+    }
+    line.push(2);
+    uleb(line, size.saturating_sub(at as u64));
+    line.extend_from_slice(&[0, 1, 1]); // DW_LNE_end_sequence
+}
+
 /// `cu_range`: start (symbol and addend) and size of the code all the
 /// functions are in, when it is one range (Mach-O: lldb finds the unit of
 /// an address by it).
@@ -121,7 +173,7 @@ pub(crate) fn emit(
     line.extend_from_slice(&[0; 4]); // unit_length
     line.extend_from_slice(&4u16.to_le_bytes());
     line.extend_from_slice(&[0; 4]); // header_length
-    line.extend_from_slice(&[1, 1, 1, (-5i8) as u8, 14, 13]);
+    line.extend_from_slice(&[1, 1, 1, LINE_BASE as u8, LINE_RANGE as u8, OPCODE_BASE as u8]);
     line.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
     line.push(0); // no include directories: names are relative to comp_dir
     for f in &dbg.files {
@@ -136,34 +188,9 @@ pub(crate) fn emit(
         line.extend_from_slice(&[0, 9, 2]); // DW_LNE_set_address
         line_relocs.push((line.len() as u64, r.sym, r.addend));
         line.extend_from_slice(&[0; 8]);
-        let (mut file, mut ln, mut at) = (1u32, 1u32, 0u32);
         let first = (0u32, forge_ir::pack_loc(r.func.file, r.func.line));
         let head = r.rows.first().is_none_or(|x| x.0 != 0).then_some(first);
-        for &(off, loc) in head.iter().chain(r.rows) {
-            let (f, l) = forge_ir::unpack_loc(loc);
-            if l == 0 || (f + 1 == file && l == ln && off != 0) {
-                continue;
-            }
-            if off > at {
-                line.push(2); // DW_LNS_advance_pc
-                uleb(&mut line, (off - at) as u64);
-                at = off;
-            }
-            if f + 1 != file {
-                line.push(4); // DW_LNS_set_file
-                uleb(&mut line, f as u64 + 1);
-                file = f + 1;
-            }
-            if l != ln {
-                line.push(3); // DW_LNS_advance_line
-                sleb(&mut line, l as i64 - ln as i64);
-                ln = l;
-            }
-            line.push(1); // DW_LNS_copy
-        }
-        line.push(2);
-        uleb(&mut line, r.size.saturating_sub(at as u64));
-        line.extend_from_slice(&[0, 1, 1]); // DW_LNE_end_sequence
+        line_sequence(&mut line, head.iter().chain(r.rows).copied(), r.size);
     }
     let len = (line.len() - 4) as u32;
     line[0..4].copy_from_slice(&len.to_le_bytes());
@@ -218,4 +245,123 @@ pub(crate) fn emit(
         obj.add_relocation(info_sec, Relocation { offset: stmt_at, symbol: l, addend: 0, flags: abs(32) }).map_err(err)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_ir::{pack_loc, unpack_loc};
+
+    fn read(p: &[u8], i: &mut usize, signed: bool) -> i64 {
+        let (mut v, mut shift) = (0i64, 0);
+        loop {
+            let b = p[*i];
+            *i += 1;
+            v |= i64::from(b & 0x7f) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                return if signed && b & 0x40 != 0 { v | -1 << shift } else { v };
+            }
+        }
+    }
+
+    /// The state machine of DWARF 4, 6.2: rows (address, file, line), and
+    /// the address of the end of the sequence.
+    fn decode(p: &[u8]) -> (Vec<(i64, i64, i64)>, i64) {
+        let (mut pc, mut file, mut line, mut rows, mut i) = (0i64, 1, 1, Vec::new(), 0);
+        loop {
+            let op = p[i];
+            i += 1;
+            match op {
+                0 => {
+                    assert_eq!(p[i..], [1, 1], "only the end of the sequence");
+                    return (rows, pc);
+                }
+                1 => rows.push((pc, file, line)),
+                2 => pc += read(p, &mut i, false),
+                3 => line += read(p, &mut i, true),
+                4 => file = read(p, &mut i, false),
+                8 => pc += (255 - 13) / 14,
+                13.. => {
+                    let op = i64::from(op) - 13;
+                    pc += op / 14;
+                    line += op % 14 - 5;
+                    rows.push((pc, file, line));
+                }
+                _ => panic!("opcode {op}"),
+            }
+        }
+    }
+
+    /// The rows `line_sequence` must describe.
+    fn expected(rows: &[(u32, u32)], size: u64) -> (Vec<(i64, i64, i64)>, i64) {
+        let (mut at, mut last, mut out) = (0, (1, 1), Vec::new());
+        for &(off, loc) in rows {
+            let (f, l) = unpack_loc(loc);
+            let pos = (i64::from(f) + 1, i64::from(l));
+            if l == 0 || (pos == last && off != 0) {
+                continue;
+            }
+            at = at.max(i64::from(off));
+            last = pos;
+            out.push((at, pos.0, pos.1));
+        }
+        (out, at.max(size as i64))
+    }
+
+    fn check(rows: &[(u32, u32)], size: u64) -> Vec<u8> {
+        let mut p = Vec::new();
+        line_sequence(&mut p, rows.iter().copied(), size);
+        assert_eq!(decode(&p), expected(rows, size), "{rows:?}");
+        p
+    }
+
+    #[test]
+    fn common_rows_are_one_byte() {
+        let row = |off, line| (off, pack_loc(0, line));
+        // +4 bytes, +1 line; then -5 lines at the same address; then +17, -5.
+        let p = check(&[row(0, 10), row(4, 11), row(4, 6), row(21, 1)], 24);
+        assert_eq!(p, [3, 9, 18, 0x4b, 13, 251, 2, 3, 0, 1, 1]);
+        // Out of reach: the line, the address (once 17 more), both.
+        let p = check(&[row(0, 1), row(4, 10), row(39, 9), row(60, 9 + 8), row(1000, 1)], 1000);
+        assert_eq!(p, [
+            18, // line 1
+            3, 9, 18 + 4 * 14, // +9 lines, then +4 bytes
+            2, 35, 17, // +35 bytes, then -1 line
+            8, 13 + 13 + 4 * 14, // +17 bytes, then +4 bytes and +8 lines
+            3, 0x70, 2, 0xac, 7, 18, // -16 lines, +940 bytes
+            2, 0, 0, 1, 1,
+        ]);
+    }
+
+    #[test]
+    fn decoded_rows_are_unchanged() {
+        // Every line step and address step around the limits.
+        for line in -20i64..=20 {
+            for pc in (0..60).chain([127, 128, 16383, 16384, 1 << 20]) {
+                check(&[(0, pack_loc(0, 100)), (pc, pack_loc(0, (100 + line) as u32)), (pc + 3, pack_loc(0, 7))], u64::from(pc) + 9);
+            }
+        }
+        // Other files, rows without a line, repeats, several rows at one
+        // address, no first row, none at all.
+        check(&[], 0);
+        check(&[], 12);
+        check(&[(5, pack_loc(3, 8))], 5);
+        check(&[(0, pack_loc(0, 1)), (0, pack_loc(0, 1)), (0, pack_loc(2, 1)), (6, pack_loc(2, 1)), (7, pack_loc(1, 900))], 7);
+        check(&[(0, pack_loc(1, 4)), (8, pack_loc(1, 0)), (9, pack_loc(1, 5)), (9, pack_loc(0, 5)), (9, pack_loc(0, 65000))], 40);
+        let mut seed = 99u32;
+        for _ in 0..2000 {
+            let mut next = |n: u32| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) % n
+            };
+            let (mut off, mut line) = (0, 50i64);
+            let rows: Vec<_> = (0..next(20)).map(|_| {
+                off += [0, 4, 17, 18, 35, 300][next(6) as usize];
+                line = (line + i64::from(next(40)) - 20).max(0);
+                (off, pack_loc(next(3), line as u32))
+            }).collect();
+            check(&rows, u64::from(off + next(50)));
+        }
+    }
 }
