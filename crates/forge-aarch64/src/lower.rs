@@ -2386,8 +2386,10 @@ impl<'a> Lower<'a> {
         }
         let shift_size = |hi| if hi < 32 { Size::W } else { Size::X };
         // When an unshifted table fits, spend at most one extra word on
-        // the mask to avoid subtracting from the selector at runtime.
-        let (base, mask) = if hi < 64 && const_cost(mask << lo, shift_size(hi)) <= const_cost(mask, shift_size(hi - lo)) + 1 {
+        // the mask to avoid subtracting from the selector at runtime. A
+        // clear bit below `lo` would reach the second target, so with two
+        // targets the guard must reject keys on both sides of the range.
+        let (base, mask) = if (lo == 0 || second.is_none() || exhaustive) && hi < 64 && const_cost(mask << lo, shift_size(hi)) <= const_cost(mask, shift_size(hi - lo)) + 1 {
             (0, mask << lo)
         } else {
             (lo, mask)

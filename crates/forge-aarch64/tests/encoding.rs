@@ -1858,6 +1858,21 @@ block3(d: i64):
   return d
 }";
 
+/// Key 0 lies below two explicit targets and reaches the default.
+const NONZERO_TARGETS_SWITCH: &str = "func @nonzero_targets(i64) -> i64 export {
+block0(tag: i64):
+  switch tag, block3 [1: block1, 2: block2, 3: block1]
+block1:
+  a = iconst.i64 41
+  return a
+block2:
+  b = iconst.i64 55
+  return b
+block3:
+  d = iconst.i64 69
+  return d
+}";
+
 const SWITCH_ARGUMENTS: &str = "func @switch_args(i8, i64, i64) -> i64 export {
 block0(tag: i8, a: i64, b: i64):
   switch tag, block2(b) [1: block1(a), 1: block1(b), 2: block1(b), 3: block1(a), 4: block1(b), 5: block1(a), 300: block1(a)]
@@ -1902,6 +1917,7 @@ fn grouped_switches_use_direct_branches_and_bitmaps() {
             ("member", MEMBERSHIP_SWITCH, true),
             ("range", RANGE_SWITCH, false),
             ("two_targets", TWO_TARGET_SWITCH, true),
+            ("nonzero_targets", NONZERO_TARGETS_SWITCH, true),
             ("switch_args", SWITCH_ARGUMENTS, true),
         ] {
             let cf = compile_one(triple, src, name);
@@ -2043,6 +2059,7 @@ fn optimized_switches_execute_on_arm64() {
     emit("mixed_zero", &SIDE_EXIT_SWITCH.replace("@mixed(", "@mixed_zero(").replace("iconst.i64 8", "iconst.i64 0"));
     emit("range", RANGE_SWITCH);
     emit("two_targets", TWO_TARGET_SWITCH);
+    emit("nonzero_targets", NONZERO_TARGETS_SWITCH);
     emit("switch_args", SWITCH_ARGUMENTS);
     emit("sparse", SPARSE_SWITCH);
     emit("dense", &dense_switch());
@@ -2055,6 +2072,7 @@ uint64_t mixed(uint64_t);
 uint64_t mixed_zero(uint64_t);
 uint64_t range(uint64_t, uint64_t, uint64_t);
 uint64_t two_targets(uint64_t, uint64_t, uint64_t, uint64_t);
+uint64_t nonzero_targets(uint64_t);
 uint64_t switch_args(uint8_t, uint64_t, uint64_t);
 uint64_t sparse(uint32_t, const uint64_t *);
 uint64_t dense(uint32_t, const uint64_t *);
@@ -2076,6 +2094,10 @@ int main(void) {{
     assert(range(i, 42, 81) == (i >= 100 && i <= 103 ? 42 : 81));
   for (uint64_t i = 0; i < 80; ++i)
     assert(two_targets(i, 41, 55, 69) == (i > 4 ? 69 : (i & 1 ? 55 : 41)));
+  const uint64_t nonzero_values[] = {{69, 41, 55, 41, 69}};
+  for (unsigned i = 0; i < 5; ++i)
+    assert(nonzero_targets(i) == nonzero_values[i]);
+  assert(nonzero_targets(64) == 69 && nonzero_targets(65) == 69 && nonzero_targets(UINT64_MAX) == 69);
   for (unsigned i = 0; i <= UINT8_MAX; ++i)
     assert(switch_args(i, 17, 26) == (i == 1 || i == 3 || i == 5 ? 17 : 26));
   const uint64_t data[] = {{10, 11, 12, 13, 14}};
