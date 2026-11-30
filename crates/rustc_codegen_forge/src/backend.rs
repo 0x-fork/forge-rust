@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, OptLevel, SystemAlloc, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir};
+pub(crate) use forge::{CompileOptions, InlinePolicy, OptLevel, SystemAlloc, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir};
 
 /// Whether Forge has a backend for the LLVM-style `triple`.
 #[cfg(feature = "backend")]
@@ -23,6 +23,12 @@ mod stub {
         O3,
     }
 
+    #[derive(Copy, Clone, Debug)]
+    pub(crate) enum InlinePolicy {
+        Default,
+        ShareCallees,
+    }
+
     #[derive(Clone, Debug)]
     pub(crate) struct CompileOptions {
         pub triple: String,
@@ -32,6 +38,7 @@ mod stub {
         pub function_sections: bool,
         pub private_statics: Vec<String>,
         pub import_redirects: Vec<(String, String)>,
+        pub inline_policy: InlinePolicy,
         pub system_alloc: Option<SystemAlloc>,
     }
 

@@ -11504,7 +11504,7 @@ fn reflected_crc_byte_uses_the_target_crc_or_one_nibble_table() {
                 .collect();
             for target in ["x86_64-pc-windows-gnu", "aarch64-apple-darwin"] {
                 let mut m = parse(&src);
-                optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, target);
+                optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, target, crate::InlinePolicy::Default);
                 verify_module(&m).unwrap();
                 assert_eq!(m.decls.datas.len(), usize::from(!wrong_bit && target.starts_with("x86_64")));
                 check_runs(&src, &m, &runs);

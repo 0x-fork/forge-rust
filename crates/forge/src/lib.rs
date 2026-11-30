@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub use forge_codegen as codegen;
 pub use forge_codegen::{CodegenError, CompiledFunction, TargetIsa, Triple};
 pub use forge_ir as ir;
-pub use forge_opt::OptLevel;
+pub use forge_opt::{InlinePolicy, OptLevel};
 
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
@@ -38,6 +38,8 @@ pub struct CompileOptions {
     /// executable. Resolve them after optimization to preserve its inlining
     /// decisions for code that remains live.
     pub private_statics: Vec<String>,
+    /// How freely shared bodies are copied (see [`InlinePolicy`]).
+    pub inline_policy: InlinePolicy,
 }
 
 /// Allocator entry points that end in the C allocator the way Rust's
@@ -65,6 +67,7 @@ impl Default for CompileOptions {
             function_sections: true,
             import_redirects: Vec::new(),
             private_statics: Vec::new(),
+            inline_policy: InlinePolicy::Default,
             system_alloc: None,
         }
     }
@@ -161,7 +164,7 @@ pub fn compile_module_hooked(
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(e.to_string()))?;
     }
-    forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple);
+    forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple, opts.inline_policy);
     lap("optimize");
     if opts.verify {
         ir::verify::verify_module(&module).map_err(|e| Error(format!("after optimization: {e}")))?;

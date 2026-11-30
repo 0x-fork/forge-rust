@@ -22,6 +22,8 @@
 //!   into each copy without known arguments to specialize it.
 //! * At O3, callers of `LARGE_CALLER` and more copy fewer bodies that they
 //!   share with other callers, and specialize nothing in them.
+//! * Under `InlinePolicy::ShareCallees` (O3), that goes for callers of any
+//!   size, with tighter limits.
 //! * Drop glue larger than `GLUE_THRESHOLD` stays a call outside loops.
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
@@ -215,6 +217,8 @@ struct ModInfo {
     /// Functions called by a recursive function: what they do runs as
     /// often as the recursion turns.
     rec_called: BitSet,
+    /// Shared callees have the limits of [`InlinePolicy::ShareCallees`].
+    share_callees: bool,
 }
 
 struct Done {
@@ -571,6 +575,20 @@ fn sccs(n: usize, succ: &[Vec<FuncId>]) -> Vec<u32> {
     comp
 }
 
+/// How freely bodies that other callers share are copied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InlinePolicy {
+    #[default]
+    Default,
+    /// At O3 outside loops, a copy of a body that stays in the module for
+    /// other callers is limited by what survives of it once the caller has
+    /// specialized it (`SHARED_THRESHOLD`); above that the call takes the
+    /// body's fast side ([`partial_plan`]) or stays. For one of several
+    /// modules of a crate: most of what it inlines is compiled again by the
+    /// others. Nothing in a whole program, or with `FORGE_INLINE_THRESHOLD`.
+    ShareCallees,
+}
+
 pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
     optimize_module_hooked(m, level, None)
 }
@@ -581,14 +599,14 @@ pub fn optimize_module_with_inlining(m: &mut Module, level: OptLevel) {
 /// functions removed. That is what a library writes for the whole-program
 /// mode: the executable's optimizer does not redo that work.
 pub fn optimize_module_hooked(m: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>) {
-    optimize_module_staged(m, level, after_inline, false)
+    optimize_module_staged(m, level, after_inline, false, InlinePolicy::Default)
 }
 
-/// [`optimize_module_hooked`]; with `stop_after_hook`, returns once
+/// [`optimize_module_hooked`] under `policy`; with `stop_after_hook`, returns once
 /// `after_inline` has seen the module: the late pipeline is left to
 /// whoever compiles the module the hook wrote (its bodies stay marked
 /// [`Function::pre_opt`]).
-pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, stop_after_hook: bool) {
+pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, stop_after_hook: bool, policy: InlinePolicy) {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
     // In a whole program, most of what the libraries define for other
@@ -709,7 +727,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let summaries = crate::fnattr::Summaries::new(decls);
     let no_attrs = std::env::var_os("FORGE_NO_FNATTR").is_some();
     let print_attrs = std::env::var_os("FORGE_PRINT_FNATTR").is_some();
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called };
+    let share_callees = policy == InlinePolicy::ShareCallees
+        && level >= OptLevel::O3
+        && !decls.whole_program
+        && crate::options().inline_threshold.is_none();
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, share_callees };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -734,6 +756,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
 
     let refine_large_inlining = level == OptLevel::O3;
+    // The cheapest body that `surviving_cost` is asked about.
+    let specialize_above = if info.share_callees { SHARED_THRESHOLD } else { LARGE_CALLER_SPENT };
     let process = |fid: FuncId| {
         let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
         let level = crate::capped(level, &body);
@@ -793,7 +817,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && (O3_DUPLICATE_COST..=O3_FEW_THRESHOLD).contains(&cost)
             && predicate_path.is_none()
             && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
-        let specializes = if refine_large_inlining && cost > LARGE_CALLER_SPENT { specializes(&body) } else { Specializes::default() };
+        let specializes = if refine_large_inlining && cost > specialize_above { specializes(&body) } else { Specializes::default() };
         let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, specializes, allocs, frees, partial, cold_tail, late });
     };
 
@@ -1708,6 +1732,23 @@ const LARGE_CALLER_SPENT: usize = 120;
 const LARGE_CALLER_HINT_SPENT: usize = 180;
 const LARGE_CALLER_COPIES: usize = 512;
 
+/// [`InlinePolicy::ShareCallees`]: what may survive of a copy of a body that
+/// stays shared with other callers, at a call outside loops and whatever
+/// the size of the caller (`SHARED_HINT` with an `#[inline]` hint).
+///
+/// A compiler built at O3 with 16 CGUs per crate and no LTO (`__text` of
+/// its dynamic library, 53.1 MB from LLVM; instructions it retires on four
+/// type-checking runs):
+///
+/// * without: 66.2 MB;
+/// * 180 and 300: 64.8 MB, 0.2 to 0.4% more instructions;
+/// * as chosen: 63.9 MB, 0.4 to 1.0% more instructions, the cycles within
+///   the noise between two builds of the same code;
+/// * without the fast sides: the same size, 0.1% more instructions still;
+/// * only at sites that run in half the calls or fewer: 65.5 MB.
+const SHARED_THRESHOLD: usize = 110;
+const SHARED_HINT: usize = 220;
+
 /// What the arguments of a call may remove of a body.
 #[derive(Default)]
 struct Specializes {
@@ -2170,18 +2211,24 @@ fn inline_into(
                 // A body that stays shared, copied outside the loops of a
                 // large caller (see `LARGE_CALLER`).
                 shared_copy = false;
+                let mut capped = false;
                 if level >= OptLevel::O3 && lvl_depth == 0 && choice.is_some_and(|(cost, partial)| !partial && cost > REPEAT_COST) {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
                     shared_copy = !single && d.inline != InlineHint::Always;
-                    if shared_copy && size >= LARGE_CALLER && choice.is_some_and(|(cost, _)| cost > LARGE_CALLER_SPENT) {
+                    let shared_limit = if d.inline == InlineHint::Hint { SHARED_HINT } else { SHARED_THRESHOLD };
+                    let large = size >= LARGE_CALLER && choice.is_some_and(|(cost, _)| cost > LARGE_CALLER_SPENT);
+                    capped = shared_copy && info.share_callees && choice.is_some_and(|(cost, _)| cost > shared_limit);
+                    if capped || (shared_copy && large) {
                         let dn = done[callee.index()].get().unwrap();
                         let limit = match (d.inline == InlineHint::Hint, copies > orig_size.max(LARGE_CALLER_COPIES)) {
+                            _ if !large => shared_limit,
                             (false, false) => LARGE_CALLER_THRESHOLD,
                             (true, false) => LARGE_CALLER_HINT,
                             (false, true) => LARGE_CALLER_SPENT,
                             (true, true) => LARGE_CALLER_HINT_SPENT,
                         };
+                        let limit = if capped { limit.min(shared_limit) } else { limit };
                         let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
                         choice = choice.filter(|&(cost, _)| dn.predicate_path.is_some() || surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls) <= limit)
                             .or_else(|| dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)));
@@ -2241,12 +2288,17 @@ fn inline_into(
                         orig_size <= DROPPED_RESULT_CALLER && d.allocs
                     }
                 });
-                if choice.is_none() && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                // (A call that `SHARED_THRESHOLD` cut down to its fast side still
+                // takes the whole body of a result that is dropped at once.)
+                if (choice.is_none() || capped) && choice.is_none_or(|(_, partial)| partial) && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
-                        choice = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst, &consts, false, true).filter(|&(_, partial)| !partial);
-                        dropped = choice.is_some();
+                        let whole = should_inline(fid, callee, decls, info, done, level, cold, lvl_depth, nconst, &consts, false, true).filter(|&(_, partial)| !partial);
+                        dropped = whole.is_some();
+                        if dropped {
+                            choice = whole;
+                        }
                     }
                 }
                 if let Some((cost, _)) = choice {
@@ -2820,7 +2872,7 @@ mod tests {
         let orig = parse_module(src).unwrap();
         verify_module(&orig).unwrap();
         let mut opt = orig.clone();
-        optimize_module_staged(&mut opt, OptLevel::O3, Some(&mut |_: &Module| {}), true);
+        optimize_module_staged(&mut opt, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
         verify_module(&opt).unwrap();
         (orig, opt)
     }
@@ -2948,7 +3000,7 @@ block2:
                 }
                 let orig = parse_module(&src).unwrap();
                 let mut opt = orig.clone();
-                optimize_module_staged(&mut opt, level, Some(&mut |_: &Module| {}), true);
+                optimize_module_staged(&mut opt, level, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
                 verify_module(&opt).unwrap();
                 let guard = opt.decls.func_by_name("guard").unwrap();
                 let site = opt.decls.func_by_name("site0").unwrap();
@@ -3210,5 +3262,213 @@ block0(x: i64, y: i64, p: ptr):
         let left = (0..n).filter(|k| calls(&opt, "large", &format!("work{k}"))).count();
         assert!((1..n).contains(&left), "{left}");
         check_run(&orig, &opt, "large", &[3, 2]);
+    }
+
+    fn optimize_sharing(src: &str) -> (Module, Module) {
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        optimize_module_staged(&mut opt, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::ShareCallees);
+        verify_module(&opt).unwrap();
+        (orig, opt)
+    }
+
+    /// `@work` (about 160) and small callers of it, with what specializes it.
+    fn shared_module() -> String {
+        let body = chain("v", "x", "y", 78);
+        let mut fields = String::from("  s0 = bxor x, x\n");
+        for k in 0..32 {
+            writeln!(fields, "  l{k} = load.i64 p+{}\n  store x, p+{}\n  t{k} = imul s{k}, x\n  s{} = iadd t{k}, l{k}", k * 8, k * 8, k + 1).unwrap();
+        }
+        let hinted = chain("v", "x", "y", 100);
+        format!(r#"
+decl @sink(i64) import nounwind
+func @work(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{body}  call @sink(v78)
+  return v78
+}}
+func @hinted(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{hinted}  call @sink(v100)
+  return v100
+}}
+func @required(i64, i64) -> i64 local alwaysinline {{
+block0(x: i64, y: i64):
+{body}  call @sink(v78)
+  return v78
+}}
+func @once(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{body}  call @sink(v78)
+  return v78
+}}
+func @lazy(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+  brif y, block1, block2
+block1:
+  r = iadd x, y
+  return r
+block2:
+{body}  call @sink(v78)
+  return v78
+}}
+func @select(i64, i64) -> i64 local {{
+block0(x: i64, mode: i64):
+  call @sink(x)
+  brif mode, block1, block2
+block1:
+  r = iadd x, mode
+  return r
+block2:
+{wide}  return w78
+}}
+func @fields(i64, ptr) -> i64 local {{
+block0(x: i64, p: ptr):
+{fields}  return s32
+}}
+func @shared(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @work(x, y)
+  return r
+}}
+func @guarded(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @lazy(x, y)
+  return r
+}}
+func @memory(i64, ptr) -> i64 export {{
+block0(x: i64, p: ptr):
+  r = call @fields(x, p)
+  return r
+}}
+func @constant(i64) -> i64 export {{
+block0(x: i64):
+  k = iconst.i64 3
+  r = call @select(x, k)
+  return r
+}}
+func @stack(i64) -> i64 export {{
+  ss0 = slot 256 align 8
+block0(x: i64):
+  p = stack_addr ss0
+{stores}  r = call @fields(x, p)
+  return r
+}}
+func @hint(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @hinted(x, y)
+  return r
+}}
+func @always(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @required(x, y)
+  return r
+}}
+func @owner(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  r = call @once(x, y)
+  return r
+}}
+func @looped(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  one = iconst.i64 1
+  jump block1(x, y)
+block1(acc: i64, n: i64):
+  r = call @work(acc, y)
+  next = isub n, one
+  brif next, block1(r, next), block2
+block2:
+  return r
+}}
+func @others(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  a = call @select(x, y)
+  b = call @lazy(a, y)
+  c = call @hinted(b, y)
+  d = call @required(c, y)
+  return d
+}}
+"#, wide = chain("w", "x", "mode", 78),
+            stores = (0..32).map(|k| format!("  pp{k} = stack_addr ss0+{}\n  store x, pp{k}\n", k * 8)).collect::<String>())
+    }
+
+    const SHARED_RUNS: [(&str, &str, &[u64]); 8] = [
+        ("shared", "work", &[11, 3]), ("guarded", "lazy", &[11, 0]), ("guarded", "lazy", &[11, 3]), ("constant", "select", &[11]),
+        ("stack", "fields", &[11]), ("hint", "hinted", &[11, 3]), ("owner", "once", &[11, 3]), ("looped", "work", &[11, 3]),
+    ];
+
+    #[test]
+    fn sharing_keeps_unspecialized_bodies_out_of_small_callers() {
+        let (orig, opt) = optimize_sharing(&shared_module());
+        assert!(calls(&opt, "shared", "work"), "{opt}");
+        assert!(calls(&opt, "memory", "fields"), "{opt}");
+        for (name, _, args) in SHARED_RUNS {
+            check_run(&orig, &opt, name, args);
+        }
+        let (orig, opt) = optimize_early(&shared_module());
+        assert!(!calls(&opt, "shared", "work"), "{opt}");
+        assert!(!calls(&opt, "memory", "fields"), "{opt}");
+        check_run(&orig, &opt, "shared", &[11, 3]);
+    }
+
+    #[test]
+    fn sharing_takes_the_fast_side_of_a_body_it_turns_down() {
+        let (_, opt) = optimize_sharing(&shared_module());
+        let f = opt.body(opt.decls.func_by_name("guarded").unwrap()).unwrap();
+        // The fast side, and the call that is left of the slow one.
+        assert!(calls(&opt, "guarded", "lazy"), "{opt}");
+        assert!(f.layout.len() > 1 && inline_cost(f) < 20, "{opt}");
+        let (_, opt) = optimize_early(&shared_module());
+        assert!(!calls(&opt, "guarded", "lazy"), "{opt}");
+    }
+
+    #[test]
+    fn sharing_takes_what_the_arguments_cut_down() {
+        let (_, opt) = optimize_sharing(&shared_module());
+        for (caller, callee) in [("constant", "select"), ("stack", "fields")] {
+            assert!(!calls(&opt, caller, callee), "{caller}\n{opt}");
+        }
+    }
+
+    #[test]
+    fn sharing_leaves_loops_hints_required_and_moved_bodies_alone() {
+        let (_, opt) = optimize_sharing(&shared_module());
+        for (caller, callee) in [("looped", "work"), ("hint", "hinted"), ("always", "required"), ("owner", "once")] {
+            assert!(!calls(&opt, caller, callee), "{caller}\n{opt}");
+        }
+    }
+
+    #[test]
+    fn sharing_does_nothing_in_a_whole_program_or_below_o3() {
+        let mut whole = parse_module(&shared_module()).unwrap();
+        whole.decls.whole_program = true;
+        let mut o2 = parse_module(&shared_module()).unwrap();
+        for (m, level) in [(&mut whole, OptLevel::O3), (&mut o2, OptLevel::O2)] {
+            let mut usual = m.clone();
+            optimize_module_staged(m, level, Some(&mut |_: &Module| {}), true, InlinePolicy::ShareCallees);
+            optimize_module_staged(&mut usual, level, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+            assert_eq!(m.to_string(), usual.to_string());
+        }
+        assert!(!calls(&whole, "shared", "work"));
+    }
+
+    #[test]
+    fn sharing_does_nothing_with_an_explicit_threshold() {
+        // The options are read once per process: again in a child with it set.
+        const NAME: &str = "FORGE_INLINE_THRESHOLD";
+        if std::env::var_os(NAME).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "inline::tests::sharing_does_nothing_with_an_explicit_threshold"])
+                .env(NAME, "400")
+                .output()
+                .unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{out:?}");
+            return;
+        }
+        let (_, sharing) = optimize_sharing(&shared_module());
+        let (_, usual) = optimize_early(&shared_module());
+        assert_eq!(sharing.to_string(), usual.to_string());
+        assert!(!calls(&sharing, "shared", "work"));
     }
 }

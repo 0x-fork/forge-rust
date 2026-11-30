@@ -212,6 +212,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         function_sections: tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections),
         import_redirects: allocator_redirects(tcx),
         private_statics: Vec::new(),
+        inline_policy: crate::backend::InlinePolicy::Default,
         system_alloc: system_alloc(tcx),
     }
 }
@@ -795,6 +796,25 @@ fn finish_assembly(
     Ok(None)
 }
 
+/// The CGUs of an optimized crate that stay separate (`lto = "off"`) each
+/// copy the bodies they share, which makes a large unwinding program much
+/// larger for hardly any speed. Only where this is measured: AArch64 macOS.
+fn inline_policy(module: &ForgeModule) -> crate::backend::InlinePolicy {
+    let decls = &module.module.decls;
+    let triple = &module.opts.triple;
+    let measured = (triple.starts_with("arm64") || triple.starts_with("aarch64")) && triple.contains("-apple-macosx");
+    if measured
+        && !module.whole_crate
+        && !decls.whole_program
+        && decls.unwind
+        && matches!(module.opts.opt_level, crate::backend::OptLevel::O3)
+    {
+        crate::backend::InlinePolicy::ShareCallees
+    } else {
+        crate::backend::InlinePolicy::Default
+    }
+}
+
 fn emit_module(
     output_filenames: &rustc_session::config::OutputFilenames,
     save_temps: bool,
@@ -834,6 +854,7 @@ fn emit_module(
         let _ = std::fs::remove_file(&tmp_file);
     }
     whole_program(&mut module, &name, &mut cache)?;
+    module.opts.inline_policy = inline_policy(&module);
     let t0 = Instant::now();
     if module.dump_ir {
         eprintln!("; ===== module {name} =====\n{}", module.module);

@@ -69,6 +69,8 @@ pub mod unroll;
 pub mod util;
 pub mod vectorize;
 
+pub use inline::InlinePolicy;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -621,15 +623,16 @@ pub fn optimize_module(module: &mut Module, level: OptLevel) {
 /// [`optimize_module`], with a look at the module between inlining and the
 /// late pipeline (see [`inline::optimize_module_hooked`]). Not called at O0.
 pub fn optimize_module_hooked(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>) {
-    optimize_module_hooked_for_target(module, level, after_inline, "");
+    optimize_module_hooked_for_target(module, level, after_inline, "", InlinePolicy::Default);
 }
 
-/// Optimize using the target's register argument limits when outlining a tail call.
-pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, triple: &str) {
+/// Optimize under `policy`, using the target's register argument limits when
+/// outlining a tail call.
+pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, after_inline: Option<&mut dyn FnMut(&Module)>, triple: &str, policy: InlinePolicy) {
     if level == OptLevel::O0 {
         return;
     }
-    inline::optimize_module_hooked(module, level, after_inline);
+    inline::optimize_module_staged(module, level, after_inline, false, policy);
     if level >= OptLevel::O2 {
         // Apple arm64 already turns these bit steps into a single hardware CRC.
         if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
@@ -661,7 +664,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
 /// gives the code [`optimize_module`] would have led to. `level` is not O0.
 pub fn optimize_module_early(module: &mut Module, level: OptLevel, after_inline: &mut dyn FnMut(&Module)) {
     debug_assert!(level != OptLevel::O0);
-    inline::optimize_module_staged(module, level, Some(after_inline), true);
+    inline::optimize_module_staged(module, level, Some(after_inline), true, InlinePolicy::Default);
     if options().time {
         print_timings();
     }
