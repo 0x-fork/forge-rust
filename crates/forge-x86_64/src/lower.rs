@@ -1292,6 +1292,17 @@ impl<'a> Lower<'a> {
                 return Cc::Ne;
             }
         }
+        // Both are read where the flags are set, perhaps after the mask.
+        if self.c.inst_color[mask.index()] == self.c.inst_color[at.index()] {
+            for (reg, loaded) in [(x, m), (m, x)] {
+                if self.fusable(loaded, mask).is_some_and(|d| matches!(self.f.inst(d), InstData::Load { ty: lty, .. } if *lty == ty)) {
+                    let rn = self.reg(reg);
+                    let mem = self.mem_operand(loaded, mask, ty).unwrap();
+                    self.emit(MInst::TestMem { sz: nat_sz(ty), rn, mem });
+                    return Cc::Ne;
+                }
+            }
+        }
         let rn = self.reg(x);
         let rm = self.reg(m);
         self.emit(MInst::Test { sz: nat_sz(ty), rn, rm });

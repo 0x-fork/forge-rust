@@ -1400,6 +1400,18 @@ fn cases() -> Vec<Case> {
         t.c(mem(set, rdx, r9, 145), want);
     }
 
+    // ---------------------------------------------- ImulMemImm, TestMem
+    let imulm = |sz, rd, mem, imm| MInst::ImulMemImm { sz, rd, mem, imm };
+    t.c(imulm(L, rax, mb(rcx, 0), 100), "imul eax, dword ptr [rcx], 100");
+    t.c(imulm(Q, r9, mx(r9, rcx, 3, 8), -7), "imul r9, qword ptr [r9 + rcx*8 + 8], -7");
+    t.c(imulm(Q, rdx, mb(r12, 0), 1000), "imul rdx, qword ptr [r12], 1000");
+    t.c(imulm(L, r8, mb(rsp, 16), -70000), "imul r8d, dword ptr [rsp + 16], -70000");
+    let testm = |sz, rn, mem| MInst::TestMem { sz, rn, mem };
+    t.c(testm(B, rsi, mb(rdx, 0)), "test byte ptr [rdx], sil");
+    t.c(testm(W, rcx, mb(r13, 0)), "test word ptr [r13], cx");
+    t.c(testm(L, r10, mx(rbx, rcx, 2, 0)), "test dword ptr [rbx + rcx*4], r10d");
+    t.c(testm(Q, rax, mb(rdi, 0x200)), "test qword ptr [rdi + 0x200], rax");
+
     // ------------------------------------------------------------ VAluMem
     let vmem = |op, rd, rn, mem| MInst::VAluMem { op, rd, rn, mem };
     t.c(vmem(ADDSD, x(0), x(0), mb(rax, 0)), "addsd xmm0, qword ptr [rax]");
@@ -1699,4 +1711,47 @@ block2: cold
     assert_eq!(f.code[f.code.len() - 2], 0xeb);
     let target = f.code.len() as isize + isize::from(*f.code.last().unwrap() as i8);
     assert_eq!(target, exits[0] as isize);
+}
+
+#[test]
+fn products_and_tests_read_single_use_loads() {
+    let product = |ty: &str, body: &str| compile(&format!("func @f(ptr, {ty}) -> {ty} export {{\nblock0(p: ptr, y: {ty}):\n{body}\n return r\n}}"), SYSV).code;
+    // mov rax, rsi; imul rax, [rdi + 8]
+    for args in ["m, y", "y, m"] {
+        assert_eq!(product("i64", &format!(" m = load.i64 p + 8\n r = imul {args}")), [0x48, 0x89, 0xf0, 0x48, 0x0f, 0xaf, 0x47, 8, 0xc3]);
+        assert_eq!(product("i32", &format!(" m = load.i32 p\n r = imul {args}")), [0x89, 0xf0, 0x0f, 0xaf, 0x07, 0xc3]);
+    }
+    // imul rax, [rdi], 100; imul eax, [rdi], 1000
+    assert_eq!(product("i64", " m = load.i64 p\n k = iconst.i64 100\n r = imul m, k"), [0x48, 0x6b, 0x07, 100, 0xc3]);
+    assert_eq!(product("i32", " m = load.i32 p\n k = iconst.i32 1000\n r = imul k, m"), [0x69, 0x07, 0xe8, 3, 0, 0, 0xc3].to_vec());
+    // A load that is volatile, has another use, is narrow or is followed by
+    // a store before the product stays a load.
+    let folded = |code: &[u8]| code.windows(3).any(|w| w[0] == 0x0f && w[1] == 0xaf && w[2] < 0xc0);
+    for (ty, body) in [
+        ("i64", " m = load.i64 volatile p\n r = imul m, y"),
+        ("i64", " m = load.i64 p\n s = imul m, y\n r = bxor s, m"),
+        ("i64", " m = load.i64 p\n store.i64 y, p\n r = imul m, y"),
+        ("i64", " m = load.i64 p\n r = imul m, m"),
+        ("i16", " m = load.i16 p\n r = imul m, y"),
+    ] {
+        assert!(!folded(&product(ty, body)), "{body}");
+    }
+
+    let test = |ty: &str, load: &str, body: &str| {
+        compile(&format!("func @f(ptr, {ty}) -> i8 export {{\nblock0(p: ptr, y: {ty}):\n m = {load} p\n{body} z = iconst.{ty} 0\n r = icmp ne t, z\n return r\n}}"), SYSV).code
+    };
+    for (ty, bytes) in [("i8", &[0x40, 0x84, 0x37][..]), ("i16", &[0x66, 0x85, 0x37]), ("i32", &[0x85, 0x37]), ("i64", &[0x48, 0x85, 0x37])] {
+        for args in ["m, y", "y, m"] {
+            let code = test(ty, &format!("load.{ty}"), &format!(" t = band {args}\n"));
+            assert!(code.starts_with(bytes), "{ty}: {code:02x?}");
+        }
+        for (load, body) in [
+            (format!("load.{ty} volatile"), " t = band m, y\n".to_string()),
+            (format!("load.{ty}"), format!(" t = band m, y\n store.{ty} y, p\n")),
+            (format!("load.{ty}"), format!(" store.{ty} y, p\n t = band m, y\n")),
+        ] {
+            let code = test(ty, &load, &body);
+            assert!(!code.windows(bytes.len()).any(|w| w == bytes), "{ty} {body}: {code:02x?}");
+        }
+    }
 }

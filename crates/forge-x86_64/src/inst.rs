@@ -446,6 +446,8 @@ pub enum MInst {
     AluImm { op: AluOp, sz: Sz, flags: bool, rd: Reg, rn: Reg, imm: i32 },
     /// rd = rn op [mem]
     AluMem { op: AluOp, sz: Sz, rd: Reg, rn: Reg, mem: AMode },
+    /// rd = [mem] * imm (`sz` L or Q)
+    ImulMemImm { sz: Sz, rd: Reg, mem: AMode, imm: i32 },
     Cmp { sz: Sz, rn: Reg, rm: Reg },
     CmpImm { sz: Sz, rn: Reg, imm: i32 },
     /// cmp [mem], imm
@@ -453,6 +455,8 @@ pub enum MInst {
     /// cmp rn, [mem]
     CmpMem { sz: Sz, rn: Reg, mem: AMode },
     Test { sz: Sz, rn: Reg, rm: Reg },
+    /// test [mem], rn
+    TestMem { sz: Sz, rn: Reg, mem: AMode },
     TestImm { sz: Sz, rn: Reg, imm: i32 },
     TestMemImm { sz: Sz, mem: AMode, imm: i32 },
     /// CF = bit `bit` of rn. Only a carry condition may consume this test.
@@ -666,7 +670,7 @@ impl MInst {
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
             MInst::LockAluImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
-            MInst::CmpMem { rn, mem, .. } => {
+            MInst::CmpMem { rn, mem, .. } | MInst::TestMem { rn, mem, .. } => {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
@@ -681,7 +685,7 @@ impl MInst {
                 v(rm, Use);
                 if amt.is_none() { v(&mut rr(RCX), Use); }
             }
-            MInst::Lea { rd, mem, .. } | MInst::Load { rd, mem, .. } => {
+            MInst::Lea { rd, mem, .. } | MInst::ImulMemImm { rd, mem, .. } | MInst::Load { rd, mem, .. } => {
                 v(rd, Def);
                 amode(mem, &mut v)
             }

@@ -684,7 +684,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         }),
         MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
-        | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
+        | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
         | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
         MInst::ShiftImm { sz: Sz::L, rd, amt, .. } if amt & 31 != 0 => (rd, 32),
         _ => return None,
@@ -974,6 +974,8 @@ fn slot_of(mi: &MInst) -> Option<u32> {
         | MInst::TestMemImm { mem, .. }
         | MInst::CmpMemImm { mem, .. }
         | MInst::CmpMem { mem, .. }
+        | MInst::TestMem { mem, .. }
+        | MInst::ImulMemImm { mem, .. }
         | MInst::Lea { mem, .. }
         | MInst::Load { mem, .. }
         | MInst::Store { mem, .. }
@@ -1342,7 +1344,7 @@ fn emit_body(
                     let body_follows = i + 1 < mb.end && matches!(lc.insts[i as usize + 1],
                         MInst::Load { .. } | MInst::Store { .. } | MInst::StoreImm { .. }
                         | MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::CmpMem { .. } | MInst::CmpMemImm { .. }
-                        | MInst::Test { .. } | MInst::TestImm { .. } | MInst::TestMemImm { .. }
+                        | MInst::Test { .. } | MInst::TestImm { .. } | MInst::TestMem { .. } | MInst::TestMemImm { .. }
                         | MInst::Call { .. } | MInst::CallInd { .. });
                     if !body_follows { em.b(0x90); }
                 }
@@ -2201,6 +2203,21 @@ impl Emitter<'_> {
             MInst::CmpMem { sz, rn, mem } => {
                 let m = self.amode(mem);
                 self.grp1_rm(7, sz, h(rn), m);
+            }
+            MInst::TestMem { sz, rn, mem } => {
+                let m = self.amode(mem);
+                let byte = sz == Sz::B;
+                enc::rm(self.code, if sz == Sz::W { 0x66 } else { 0 }, sz == Sz::Q, if byte { 0x84 } else { 0x85 }, h(rn), m, byte);
+            }
+            MInst::ImulMemImm { sz, rd, mem, imm } => {
+                let m = self.amode(mem);
+                if (-128..=127).contains(&imm) {
+                    enc::rm(self.code, 0, sz == Sz::Q, 0x6b, h(rd), m, false);
+                    enc::imm8(self.code, imm);
+                } else {
+                    enc::rm(self.code, 0, sz == Sz::Q, 0x69, h(rd), m, false);
+                    enc::imm32(self.code, imm);
+                }
             }
             MInst::TestMemImm { sz, mem, imm } => {
                 let m = self.amode(mem);

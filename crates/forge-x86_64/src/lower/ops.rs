@@ -1025,8 +1025,22 @@ impl<'a> Lower<'a> {
                         }
                         if let Some(imm) = self.imm(y) {
                             self.consume(y);
+                            if bits >= 32 && let Some(mem) = self.mem_operand(x, inst, ty) {
+                                self.emit(MInst::ImulMemImm { sz, rd, mem, imm });
+                                return Ok(());
+                            }
                             let rn = self.reg(x);
                             self.emit(MInst::AluImm { op: AluOp::Imul, sz, flags: false, rd, rn, imm });
+                            return Ok(());
+                        }
+                    }
+                }
+                if bits >= 32 {
+                    for (x, y) in [(a, b), (b, a)] {
+                        if self.fusable(y, inst).is_some_and(|d| matches!(f.inst(d), InstData::Load { ty: lty, .. } if *lty == ty)) {
+                            let rn = self.reg(x);
+                            let mem = self.mem_operand(y, inst, ty).unwrap();
+                            self.emit(MInst::AluMem { op: AluOp::Imul, sz, rd, rn, mem });
                             return Ok(());
                         }
                     }
