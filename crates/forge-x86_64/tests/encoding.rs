@@ -1449,6 +1449,10 @@ fn cases() -> Vec<Case> {
     t.c(MInst::BtImm { rn: rcx, bit: 12 }, "bt ecx, 12");
     t.c(MInst::BtImm { rn: r12, bit: 30 }, "bt r12d, 30");
     t.c(MInst::BtImm { rn: r9, bit: 44 }, "bt r9, 44");
+    t.c(MInst::Bt { sz: L, rn: rcx, rm: r12 }, "bt ecx, r12d");
+    t.c(MInst::Bt { sz: Q, rn: r9, rm: rcx }, "bt r9, rcx");
+    t.c(MInst::LoadTable { op: LoadOp::U8, rd: rcx, idx: r9, start: 0, len: 0 }, "lea rcx, [rip]; movzx ecx, byte ptr [rcx + r9]");
+    t.c(MInst::LoadTable { op: LoadOp::S32Q, rd: r9, idx: r9, start: 0, len: 0 }, "lea r11, [rip]; movsxd r9, dword ptr [r11 + 4*r9]");
     t.live(alu(Add, Q, false, rax, rcx, rdx), "mov rax, rcx; add rax, rdx");
     t.live(alui(Add, L, false, rax, rcx, 1), "mov eax, ecx; inc eax");
     t.c(alu(Adc, Q, false, rdx, rcx, rdx), "adc rdx, rcx");

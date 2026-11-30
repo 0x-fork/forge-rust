@@ -1,0 +1,385 @@
+//! Switch lowering: every selector takes the arm the IR says. The compiled
+//! functions run (under Rosetta on an Apple host) where that is possible;
+//! their shape is checked everywhere.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+
+use forge_codegen::{CompiledFunction, Triple};
+
+fn compile(ir: &str) -> CompiledFunction {
+    let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    let (_, body) = module.defined_funcs().next().unwrap();
+    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+    let f = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"));
+    assert!(f.relocs.is_empty());
+    f
+}
+
+fn has(code: &[u8], bytes: &[u8]) -> bool {
+    code.windows(bytes.len()).any(|w| w == bytes)
+}
+
+/// `bt r32, r32` / `bt r64, r64`.
+fn has_bt(f: &CompiledFunction) -> bool {
+    has(&f.code, &[0x0f, 0xa3])
+}
+
+/// The `movsxd` / `add` / `jmp` of a jump table (an indirect jump).
+fn has_jump_table(f: &CompiledFunction) -> bool {
+    f.code.windows(2).any(|w| w[0] == 0xff && w[1] & 0xf8 == 0xe0)
+}
+
+type Runs = Vec<(CompiledFunction, Vec<(u64, u64)>)>;
+
+/// Runs functions (System V, one integer argument, an integer result) in
+/// one program and compares their results. Quietly skipped without a C compiler for the
+/// target or a way to run its programs.
+fn run(name: &str, funcs: &Runs) {
+    let mut asm = String::from(".text\n");
+    let mut c = String::from("#include <stdio.h>\n#include <stdint.h>\n");
+    let mut main = String::from("int main(void) {\n int bad = 0;\n");
+    for (i, (f, cases)) in funcs.iter().enumerate() {
+        let sym = if cfg!(target_os = "macos") { format!("_f{i}") } else { format!("f{i}") };
+        let bytes: Vec<_> = f.code.iter().map(|b| b.to_string()).collect();
+        writeln!(asm, ".globl {sym}\n.p2align 4\n{sym}: .byte {}", bytes.join(",")).unwrap();
+        writeln!(c, "uint64_t f{i}(uint64_t);\nstatic const uint64_t t{i}[][2] = {{").unwrap();
+        for (x, y) in cases {
+            writeln!(c, "{{{x}u, {y}u}},").unwrap();
+        }
+        writeln!(c, "}};").unwrap();
+        writeln!(
+            main,
+            " for (int k = 0; k < {}; k++) {{ uint64_t y = f{i}(t{i}[k][0]); if (y != t{i}[k][1]) {{ bad = 1;\n\
+             printf(\"f{i}(%llx) = %llx, not %llx\\n\", (long long)t{i}[k][0], (long long)y, (long long)t{i}[k][1]); }} }}",
+            cases.len()
+        )
+        .unwrap();
+    }
+    c += &main;
+    c += " if (!bad) puts(\"ok\");\n return bad;\n}\n";
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let [s, o, exe] = ["s", "c", "exe"].map(|e| dir.join(format!("x64-switch-{name}.{e}")));
+    std::fs::write(&s, asm).unwrap();
+    std::fs::write(&o, c).unwrap();
+    let arch: &[&str] = if cfg!(target_os = "macos") {
+        &["-arch", "x86_64"]
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        &[]
+    } else {
+        return;
+    };
+    let built = Command::new("cc").args(arch).arg("-w").arg(&s).arg(&o).arg("-o").arg(&exe).output();
+    if built.is_ok_and(|b| b.status.success())
+        && let Ok(out) = Command::new(&exe).output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text == "ok\n", "{}\n{text}{}", out.status, String::from_utf8_lossy(&out.stderr));
+    } else {
+        eprintln!("x86-64 programs do not run here: {name} only compiled");
+    }
+    for f in [s, o, exe] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// Selectors at and around the cases, and the extremes of the type.
+fn probes(bits: u32, keys: impl Iterator<Item = u64>) -> Vec<u64> {
+    let mask = u64::MAX >> (64 - bits);
+    let mut v: Vec<u64> = (0..140).chain([63, 64, 127, 128, 255, 256, 1 << 16, 1 << 31, 1 << 32, mask, mask >> 1, (mask >> 1) + 1]).collect();
+    for k in keys {
+        v.extend([k.wrapping_sub(1), k, k.wrapping_add(1), k ^ (1 << (bits - 1)), k.wrapping_add(32), k.wrapping_add(64)]);
+    }
+    for x in &mut v {
+        *x &= mask;
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// A selector in a register whose bits above the type are garbage.
+fn dirty(bits: u32, x: u64) -> u64 {
+    if bits == 64 { x } else { x | 0xdead_beef_5a5a_a5a5 << bits }
+}
+
+/// `switch` over `i<bits>` whose arms make observable work (`x * mul +
+/// add`), so that the dispatch itself is what is tested.
+fn dispatch_ir(bits: u32, cases: &[(u64, usize)], arms: usize, trap_default: bool) -> String {
+    let ty = format!("i{bits}");
+    let list: Vec<_> = cases.iter().map(|(k, a)| format!("{k}: block{}", a + 1)).collect();
+    let mut ir = format!("func @f({ty}, i64) -> i64 export {{\nblock0(x: {ty}, y: i64):\n switch x, block{} [{}]\n", arms + 1, list.join(", "));
+    for a in 1..=arms + 1 {
+        if a == arms + 1 && trap_default {
+            writeln!(ir, "block{a}:\n trap 1").unwrap();
+        } else {
+            // y is whatever rsi holds: keep the result independent of it
+            // without letting the arm look like a constant.
+            writeln!(ir, "block{a}:\n k{a} = iconst.i64 {}\n z{a} = bxor y, y\n r{a} = iadd z{a}, k{a}\n return r{a}", a * 100).unwrap();
+        }
+    }
+    ir + "}\n"
+}
+
+fn check_dispatch(all: &mut Runs, bits: u32, cases: &[(u64, usize)], arms: usize) -> CompiledFunction {
+    let f = compile(&dispatch_ir(bits, cases, arms, false));
+    let runs = probes(bits, cases.iter().map(|c| c.0))
+        .into_iter()
+        .map(|x| {
+            let arm = cases.iter().find(|c| c.0 == x).map_or(arms, |c| c.1);
+            (dirty(bits, x), (arm as u64 + 1) * 100)
+        })
+        .collect();
+    all.push((f.clone(), runs));
+    f
+}
+
+/// Two arms over every key of `lo..=hi`: the bit test's clear bits are the
+/// second arm, which no selector outside the range may reach.
+#[test]
+fn bitmaps_with_two_arms_reject_selectors_outside_the_range() {
+    let mut all = Runs::new();
+    for bits in [8, 16, 32, 64] {
+        for (lo, hi) in [(0u64, 2u64), (1, 3), (1, 31), (1, 32), (5, 40), (2, 63), (60, 70), (100, 127)] {
+            let cases: Vec<_> = (lo..=hi).map(|k| (k, usize::from(k % 3 == (lo + 1) % 3 || k == lo + 7))).collect();
+            let f = check_dispatch(&mut all, bits, &cases, 2);
+            assert!(has_bt(&f) && !has_jump_table(&f), "{bits} {lo}..{hi}: {:02x?}", f.code);
+            // `cmp` with the number of keys, not the last key, when `lo` is
+            // subtracted: 0 is below the range and must wrap above it.
+            if lo == 1 && hi == 3 {
+                assert!(f.code.windows(2).any(|w| w[0] & 0xf8 == 0xf8 && w[1] == 2), "{:02x?}", f.code);
+            }
+        }
+    }
+    run("bitmaps_with_two_arms_reject_selectors_outside_the_range", &all);
+}
+
+#[test]
+fn bitmaps_with_one_arm_need_no_subtraction() {
+    let mut all = Runs::new();
+    for bits in [8, 32, 64] {
+        for keys in [&[1u64, 3, 5][..], &[9, 10, 13, 32], &[0, 31, 32, 63], &[33, 47, 92], &[70, 72, 74, 120]] {
+            let cases: Vec<_> = keys.iter().map(|&k| (k, 0)).collect();
+            let f = check_dispatch(&mut all, bits, &cases, 1);
+            assert!(has_bt(&f), "{:02x?}", f.code);
+        }
+    }
+    // Far from zero: only the index gets below 64.
+    let top = u64::MAX - 10;
+    check_dispatch(&mut all, 64, &[(top, 0), (top + 2, 0), (top + 5, 0), (u64::MAX, 0)], 1);
+    run("bitmaps_with_one_arm_need_no_subtraction", &all);
+}
+
+#[test]
+fn unreachable_defaults_need_no_bounds_check() {
+    let ir = dispatch_ir(32, &[(1, 0), (2, 1), (3, 0)], 2, true);
+    let mut module = forge_ir::parse::parse_module(&ir).unwrap();
+    module.decls.unreachable_traps = true;
+    let (_, body) = module.defined_funcs().next().unwrap();
+    let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
+    let f = isa.compile_function(&module.decls, body, &mut Default::default()).unwrap();
+    // `bt r32, edi` with the mask 0b1010, and no comparison.
+    let bt = f.code.windows(2).position(|w| w == [0x0f, 0xa3]).unwrap();
+    assert!(has(&f.code[..bt], &[0b1010, 0, 0, 0]) && !has(&f.code, &[0x83, 0xff]), "{:02x?}", f.code);
+    run("unreachable", &vec![(f, vec![(1, 100), (2, 200), (3, 100)])]);
+}
+
+#[test]
+fn ranges_and_jump_tables() {
+    let mut all = Runs::new();
+    for bits in [8, 16, 32, 64] {
+        // One range: a subtraction and a comparison.
+        let digits: Vec<_> = (48..58).map(|k| (k, 0)).collect();
+        let f = check_dispatch(&mut all, bits, &digits, 1);
+        assert!(!has_bt(&f) && !has_jump_table(&f), "{:02x?}", f.code);
+        let many: Vec<_> = (3..30).filter(|k| k % 7 != 0).map(|k| (k, (k % 5) as usize)).collect();
+        assert!(has_jump_table(&check_dispatch(&mut all, bits, &many, 5)));
+        let sparse: Vec<_> = [0, 1, 2, 60, 61, 90, 110, 127].iter().enumerate().map(|(i, &k)| (k, i / 2)).collect();
+        check_dispatch(&mut all, bits, &sparse, 4);
+    }
+    let wide: Vec<_> = [1u64 << 40, (1 << 40) + 1, (1 << 40) + 2, 1 << 63, u64::MAX].into_iter().enumerate().map(|(i, k)| (k, i % 3)).collect();
+    check_dispatch(&mut all, 64, &wide, 3);
+    run("ranges_and_jump_tables", &all);
+}
+
+/// Arms that jump to a join with a constant (or return it), by case.
+struct Values {
+    bits: u32,
+    ret: u32,
+    cases: Vec<(u64, i64)>,
+    default: i64,
+    direct: bool,
+    join: bool,
+}
+
+impl Values {
+    fn ir(&self) -> String {
+        let (ty, rt) = (format!("i{}", self.bits), format!("i{}", self.ret));
+        let list: Vec<_> = (0..self.cases.len())
+            .map(|i| if self.direct { format!("{}: block99(c{i}, x)", self.cases[i].0) } else { format!("{}: block{}", self.cases[i].0, i + 1) })
+            .collect();
+        let mut ir = format!("func @f({ty}) -> {rt} export {{\nblock0(x: {ty}):\n");
+        if self.direct {
+            for (i, (_, v)) in self.cases.iter().enumerate() {
+                writeln!(ir, " c{i} = iconst.{rt} {v}").unwrap();
+            }
+        }
+        writeln!(ir, " switch x, block98 [{}]", list.join(", ")).unwrap();
+        if !self.direct {
+            for (i, (_, v)) in self.cases.iter().enumerate() {
+                let exit = if self.join { format!("jump block99(v{i}, x)") } else { format!("return v{i}") };
+                writeln!(ir, "block{}:\n v{i} = iconst.{rt} {v}\n {exit}", i + 1).unwrap();
+            }
+        }
+        writeln!(ir, "block98:\n d = iconst.{rt} {}", self.default).unwrap();
+        ir += if self.join || self.direct { " jump block99(d, x)\n" } else { " return d\n" };
+        if self.join || self.direct {
+            // The second parameter is the same on every edge.
+            writeln!(ir, "block99(r: {rt}, w: {ty}):\n m = bxor w, x\n n = iconst.{ty} 0\n o = icmp eq m, n\n t = select o, r, r\n return t").unwrap();
+        }
+        ir + "}\n"
+    }
+
+    fn check(&self, all: &mut Runs) -> CompiledFunction {
+        let f = compile(&self.ir());
+        let mask = u64::MAX >> (64 - self.ret);
+        let runs = probes(self.bits, self.cases.iter().map(|c| c.0))
+            .into_iter()
+            .map(|x| (dirty(self.bits, x), self.cases.iter().find(|c| c.0 == x).map_or(self.default, |c| c.1) as u64 & mask))
+            .collect();
+        // Bits above the result type are undefined.
+        push_masked(all, &f, runs, mask);
+        f
+    }
+}
+
+/// For a result of fewer than 64 bits: a wrapper masks it.
+fn push_masked(all: &mut Runs, f: &CompiledFunction, runs: Vec<(u64, u64)>, mask: u64) {
+    if mask == u64::MAX {
+        return all.push((f.clone(), runs));
+    }
+    // call f; mov rcx, mask; and rax, rcx; ret; then f itself.
+    let mut code = vec![0x48, 0x83, 0xec, 8, 0xe8, 0, 0, 0, 0, 0x48, 0x83, 0xc4, 8, 0x48, 0xb9];
+    code.extend_from_slice(&mask.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x21, 0xc8, 0xc3]);
+    code.resize(code.len().next_multiple_of(16), 0xcc);
+    let rel = code.len() as i32 - 9;
+    code[5..9].copy_from_slice(&rel.to_le_bytes());
+    code.extend_from_slice(&f.code);
+    all.push((CompiledFunction { code, ..f.clone() }, runs));
+}
+
+#[test]
+fn constant_arms_load_from_the_narrowest_table() {
+    let mut all = Runs::new();
+    let sets: [(&str, &[i64], u32); 9] = [
+        ("u8", &[3, 250, 17, 9, 200, 0, 1, 77], 1),
+        ("s8", &[-3, 100, -128, 127, 5, 6, -1, 0], 1),
+        ("u16", &[300, 2, 65535, 4, 999, 12, 1, 0], 2),
+        ("s16", &[-300, 2, -32768, 4, 999, 12, 1, 0], 2),
+        ("u32", &[300, 2, 4_000_000_000, 4, 999, 12, 1, 0], 4),
+        ("s32", &[300, -2_000_000_000, 5, 4, 999, 12, 1, 0], 4),
+        ("x64", &[300, 1 << 50, 5, 4, 999, 12, 1, -9], 8),
+        ("bool", &[1, 0, 0, 1, 1, 0, 1, 1], 0),
+        ("dup", &[4, 4, 9, 9, 4, 7, 7, 9], 1),
+    ];
+    for (tag, set, width) in sets {
+        for bits in [8, 32, 64] {
+            for ret in [8, 16, 32, 64] {
+                let half = 1i64 << (ret - 1).min(62);
+                if ret < 64 && set.iter().any(|&v| v < -half || v >= 2 * half) {
+                    continue;
+                }
+                for (direct, join) in [(false, true), (true, true), (false, false)] {
+                    for lo in [0u64, 2, 40, 100] {
+                        let cases: Vec<_> = set.iter().enumerate().map(|(i, &v)| (lo + i as u64, v)).collect();
+                        let v = Values { bits, ret, cases, default: 1, direct, join };
+                        let f = v.check(&mut all);
+                        // Wide tables may cost more than the arms.
+                        if width <= 4 {
+                            assert!(!has_jump_table(&f), "{tag} {bits} {ret} {lo}: {:02x?}", f.code);
+                            assert_eq!(has_bt(&f), width == 0, "{tag} {bits} {ret} {lo}: {:02x?}", f.code);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    run("constant_arms_load_from_the_narrowest_table", &all);
+}
+
+#[test]
+fn holes_take_the_default_value() {
+    let mut all = Runs::new();
+    for default in [5, -70000] {
+        let cases: Vec<_> = (4..20u64).filter(|k| k % 3 != 0).map(|k| (k, (k * 7 % 50) as i64)).collect();
+        let v = Values { bits: 32, ret: 64, cases, default, direct: false, join: true };
+        let f = v.check(&mut all);
+        assert!(!has_jump_table(&f), "{:02x?}", f.code);
+    }
+    // Membership as a value.
+    let cases: Vec<_> = [9u64, 10, 13, 32, 47].into_iter().map(|k| (k, 1)).collect();
+    let v = Values { bits: 8, ret: 8, cases, default: 0, direct: false, join: true };
+    let f = v.check(&mut all);
+    assert!(has_bt(&f), "{:02x?}", f.code);
+    // Eight 64-bit elements: the array is aligned and follows the code.
+    let cases: Vec<_> = (0..8u64).map(|k| (k, 0x0123_4567_89ab_cdef_i64.wrapping_mul(k as i64 | 1))).collect();
+    let v = Values { bits: 32, ret: 64, cases: cases.clone(), default: 7, direct: false, join: true };
+    let f = v.check(&mut all);
+    if !has_jump_table(&f) {
+        assert_eq!((f.code.len() % 8, f.align), (0, 16));
+        assert_eq!(f.code[f.code.len() - 64..][..8], cases[0].1.to_le_bytes());
+    }
+    run("holes_take_the_default_value", &all);
+}
+
+/// An arm that another block also jumps to keeps its code; one that does
+/// not only make constants keeps the jump table.
+#[test]
+fn shared_and_computing_arms() {
+    let arms: String = (1..=6).map(|i| format!("block{i}:\n v{i} = iconst.i64 {}\n jump block9(v{i})\n", i * 11)).collect();
+    let cases: Vec<_> = (0..6).map(|i| format!("{i}: block{}", i + 1)).collect();
+    let cases = cases.join(", ");
+    let ir = format!(
+        "func @f(i64) -> i64 export {{\nblock0(x: i64):\n h = iconst.i64 100\n c = icmp ugt x, h\n brif c, block3, block7\n\
+         block7:\n switch x, block8 [{cases}]\n{arms}block8:\n d = imul x, x\n jump block9(d)\n\
+         block9(r: i64):\n return r\n}}"
+    );
+    let f = compile(&ir);
+    assert!(!has_jump_table(&f), "{:02x?}", f.code);
+    let want = |x: u64| if x > 100 { 33 } else if x < 6 { (x + 1) * 11 } else { x * x };
+    run("shared-arm", &vec![(f, probes(64, 0..6).into_iter().map(|x| (x, want(x))).collect())]);
+
+    let ir = ir.replace("v2 = iconst.i64 22\n jump", "w2 = iconst.i64 22\n v2 = iadd w2, x\n jump");
+    assert!(has_jump_table(&compile(&ir)));
+}
+
+/// Two constants and one value that every edge passes along; identical
+/// arrays are stored once.
+#[test]
+fn several_join_arguments() {
+    let arms: String = (1..=8)
+        .map(|i| format!("block{i}:\n a{i} = iconst.i64 {}\n b{i} = iconst.i32 {}\n jump block10(a{i}, y, b{i})\n", i * 13 % 101, i * 29 % 211))
+        .collect();
+    let cases: Vec<_> = (0..8).map(|i| format!("{}: block{}", i + 20, i + 1)).collect();
+    let ir = format!(
+        "func @f(i32) -> i64 export {{\nblock0(x: i32):\n k = iconst.i32 3\n z = imul x, k\n y = uext.i64 z\n switch x, block9 [{}]\n{arms}\
+         block9:\n d = iconst.i64 1\n e = iconst.i32 2\n jump block10(d, y, e)\n\
+         block10(p: i64, q: i64, s: i32):\n t = uext.i64 s\n u = iadd p, q\n v = iadd u, t\n return v\n}}",
+        cases.join(", ")
+    );
+    let f = compile(&ir);
+    assert!(!has_jump_table(&f), "{:02x?}", f.code);
+    let want = |x: u64| {
+        let y = u64::from((x as u32).wrapping_mul(3));
+        if (20..28).contains(&x) { y + (x - 19) * 13 % 101 + (x - 19) * 29 % 211 } else { y + 3 }
+    };
+    run("several", &vec![(f, probes(32, 20..28).into_iter().map(|x| (dirty(32, x), want(x))).collect())]);
+
+    let twice = (1..=8).fold(ir, |ir, i| ir.replace(&format!("b{i} = iconst.i32 {}\n", i * 29 % 211), &format!("b{i} = iconst.i32 {}\n", i * 13 % 101)));
+    let g = compile(&twice);
+    let array: Vec<u8> = (1..=8).map(|i| (i * 13 % 101) as u8).collect();
+    assert_eq!(g.code.windows(8).filter(|w| *w == &array[..]).count(), 1);
+}

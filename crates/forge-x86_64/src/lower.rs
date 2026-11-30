@@ -27,6 +27,7 @@ use crate::inst::*;
 use crate::regs::*;
 
 mod ops;
+mod switch;
 mod vec;
 
 /// A machine block produced by lowering.
@@ -98,8 +99,10 @@ pub struct LowerCtx {
     rev: Vec<MInst>,
     aux: Vec<AuxBlock>,
     aux_insts: Vec<MInst>,
-    cases: Vec<(u64, BlockCall)>,
     stack: Vec<Block>,
+    /// Switches lowered to value tables, and the tables' elements.
+    value_switches: Vec<switch::ValueSwitch>,
+    pub table_values: Vec<u64>,
 }
 
 struct AuxBlock {
@@ -207,6 +210,13 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
     }
 }
 
+/// A returned value, or the register an inlined return already has it in.
+#[derive(Copy, Clone)]
+enum RetArg {
+    Value(Value),
+    Reg(Reg, Type),
+}
+
 impl<'a> Lower<'a> {
     // ------------------------------------------------------------ setup
 
@@ -253,6 +263,8 @@ impl<'a> Lower<'a> {
         c.params_pool.clear();
         c.args_pool.clear();
         c.jt_targets.clear();
+        c.value_switches.clear();
+        c.table_values.clear();
         c.call_infos.clear();
         c.call_locs.clear();
         c.cur_loc = 0;
@@ -274,18 +286,24 @@ impl<'a> Lower<'a> {
         c.stack.clear();
         c.stack.push(entry);
         c.reachable[entry.index()] = true;
-        while let Some(b) = c.stack.pop() {
-            if let Some(t) = f.terminator(b) {
-                f.for_each_dest(t, |bc| {
-                    if !c.reachable[bc.block.index()] {
-                        c.reachable[bc.block.index()] = true;
-                        c.stack.push(bc.block);
-                    }
-                });
+        while let Some(b) = self.c.stack.pop() {
+            let Some(t) = f.terminator(b) else { return Err(CodegenError::Invalid(format!("{b} has no terminator"))) };
+            let plan = self.plan_value_switch(t);
+            let c = &mut *self.c;
+            let mut visit = |block: Block| {
+                if !c.reachable[block.index()] {
+                    c.reachable[block.index()] = true;
+                    c.stack.push(block);
+                }
+            };
+            if let Some(plan) = plan {
+                plan.successors().for_each(&mut visit);
+                c.value_switches.push(plan);
             } else {
-                return Err(CodegenError::Invalid(format!("{b} has no terminator")));
+                f.for_each_dest(t, |bc| visit(bc.block));
             }
         }
+        let c = &mut *self.c;
         // Block order: layout order, cold blocks last.
         for &b in &f.layout {
             if c.reachable[b.index()] && (!f.blocks[b.index()].cold || b == entry) {
@@ -318,11 +336,18 @@ impl<'a> Lower<'a> {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
-                f.for_each_arg(inst, |v| {
+                let plan = matches!(d, InstData::Switch { .. })
+                    .then(|| c.value_switches.iter().position(|p| p.inst == inst)).flatten();
+                let count = |v| {
                     let v = f.resolve(v).index();
                     c.uses[v] += 1;
                     c.other_uses[v] = c.other_uses[v].saturating_add(1);
-                });
+                };
+                if let Some(k) = plan {
+                    c.value_switches[k].args(f).for_each(count);
+                } else {
+                    f.for_each_arg(inst, count);
+                }
                 if let InstData::Load { addr, offset: 0, .. } | InstData::Store { addr, offset: 0, .. } = *d {
                     let a = f.resolve(addr);
                     if f.value_inst(a).is_some_and(|di| c.inst_block[di.index()] == b.0) {
@@ -333,10 +358,16 @@ impl<'a> Lower<'a> {
                     let r = f.first_result(inst);
                     c.alias[r.index()] = f.resolve(arg).0;
                 }
-                f.for_each_dest(inst, |bc| {
-                    c.in_edges[bc.block.index()] += 1;
-                    c.last_pred[bc.block.index()] = b;
-                });
+                let edge = |block: Block| {
+                    c.in_edges[block.index()] += 1;
+                    c.last_pred[block.index()] = b;
+                };
+                if let Some(k) = plan {
+                    c.value_switches[k].successors().for_each(edge);
+                } else {
+                    let mut edge = edge;
+                    f.for_each_dest(inst, |bc| edge(bc.block));
+                }
             }
         }
         for v in &f.values {
@@ -974,7 +1005,10 @@ impl<'a> Lower<'a> {
                 Ok(none)
             }
             InstData::Switch { arg, table } => {
-                self.lower_switch(arg, table)?;
+                if let Some(k) = self.c.value_switches.iter().position(|p| p.inst == inst) {
+                    return self.lower_value_switch(k);
+                }
+                self.lower_switch(arg, table);
                 Ok(none)
             }
             InstData::Return { args } => {
@@ -982,42 +1016,8 @@ impl<'a> Lower<'a> {
                     self.c.tail_call = Some(call);
                     return Ok(none);
                 }
-                let abi = classify(&f.sig, &[], self.c.win64)?;
-                let mut uses = PRegSet::EMPTY;
-                let mut moves: SmallVec<[(Reg, Reg, Type); 4]> = SmallVec::new();
-                let vals = f.list(args);
-                let mut vi = 0;
-                for (k, loc) in abi.rets.iter().copied().enumerate() {
-                    let regs: SmallVec<[PReg; 2]> = match loc {
-                        ArgLoc::Reg(p) => smallvec::smallvec![p],
-                        ArgLoc::RegPair(a, b) => smallvec::smallvec![a, b],
-                        _ => return unsupported("stack return value"),
-                    };
-                    for p in regs {
-                        let a = vals[vi];
-                        vi += 1;
-                        let ty = self.ty(a);
-                        let ext = f.sig.returns[k].ext;
-                        let r = if ty.is_int() && ty.bits() < 32 && ext != ArgExt::None {
-                            self.ext32(a, ext == ArgExt::Sext)
-                        } else {
-                            self.reg(a)
-                        };
-                        moves.push((Reg::preg(p), r, ty));
-                        uses.insert(p);
-                    }
-                }
-                if let Some(s) = self.c.sret
-                    && !uses.contains(RAX)
-                {
-                    moves.push((rr(RAX), s, Type::I64));
-                    uses.insert(RAX);
-                }
-                for (p, r, ty) in moves {
-                    self.emit(copy_inst(ty, p, r));
-                }
-                let info = self.add_info(CallInfo { uses, ..Default::default() });
-                self.emit(MInst::Ret { info });
+                let args: SmallVec<[_; 4]> = f.list(args).iter().map(|&v| RetArg::Value(v)).collect();
+                self.emit_return(&args)?;
                 Ok(none)
             }
             InstData::Trap { code } => {
@@ -1080,6 +1080,57 @@ impl<'a> Lower<'a> {
             }
             _ => Err(CodegenError::Invalid("block does not end in a terminator".into())),
         }
+    }
+
+    /// Moves the results into their ABI registers and returns.
+    fn emit_return(&mut self, vals: &[RetArg]) -> R<()> {
+        let f = self.f;
+        let abi = classify(&f.sig, &[], self.c.win64)?;
+        let mut uses = PRegSet::EMPTY;
+        let mut moves: SmallVec<[(Reg, Reg, Type); 4]> = SmallVec::new();
+        let mut vi = 0;
+        for (k, loc) in abi.rets.iter().copied().enumerate() {
+            let regs: SmallVec<[PReg; 2]> = match loc {
+                ArgLoc::Reg(p) => smallvec::smallvec![p],
+                ArgLoc::RegPair(a, b) => smallvec::smallvec![a, b],
+                _ => return unsupported("stack return value"),
+            };
+            for p in regs {
+                let arg = vals[vi];
+                vi += 1;
+                let ty = match arg {
+                    RetArg::Value(v) => self.ty(v),
+                    RetArg::Reg(_, ty) => ty,
+                };
+                let ext = f.sig.returns[k].ext;
+                let narrow = ty.is_int() && ty.bits() < 32 && ext != ArgExt::None;
+                let signed = ext == ArgExt::Sext;
+                let r = match arg {
+                    RetArg::Value(v) if narrow => self.ext32(v, signed),
+                    RetArg::Value(v) => self.reg(v),
+                    RetArg::Reg(rn, _) if narrow => {
+                        let rd = self.new_int();
+                        self.emit(MInst::Ext { signed, from: nat_sz(ty), to: Sz::L, rd, rn });
+                        rd
+                    }
+                    RetArg::Reg(r, _) => r,
+                };
+                moves.push((Reg::preg(p), r, ty));
+                uses.insert(p);
+            }
+        }
+        if let Some(s) = self.c.sret
+            && !uses.contains(RAX)
+        {
+            moves.push((rr(RAX), s, Type::I64));
+            uses.insert(RAX);
+        }
+        for (p, r, ty) in moves {
+            self.emit(copy_inst(ty, p, r));
+        }
+        let info = self.add_info(CallInfo { uses, ..Default::default() });
+        self.emit(MInst::Ret { info });
+        Ok(())
     }
 
     /// The direct call right before `ret` if it can become a tail call. A
@@ -1445,138 +1496,6 @@ impl<'a> Lower<'a> {
             InstData::CallIndirect { .. } => before_unreachable && self.decls.unreachable_traps,
             _ => false,
         }
-    }
-
-    fn lower_switch(&mut self, arg: Value, table: SwitchRef) -> R<()> {
-        let f = self.f;
-        let data = &f.switches[table.index()];
-        let mut cases = std::mem::take(&mut self.c.cases);
-        cases.clear();
-        cases.extend(data.cases.iter().copied());
-        cases.sort_by_key(|c| c.0);
-        let default = data.default;
-        if cases.is_empty() {
-            let t = self.edge_target(default);
-            self.consume(arg);
-            self.emit(MInst::Jump { target: t });
-            self.c.cases = cases;
-            return Ok(());
-        }
-        let sel = self.ext64(arg, false);
-        let n = cases.len() as u64;
-        let min = cases[0].0;
-        let max = cases[cases.len() - 1].0;
-        let range = max.wrapping_sub(min).wrapping_add(1);
-        if n >= 4 && range != 0 && range <= 3 * n && range <= 1 << 16 {
-            // Dense: bounds check + jump table. The table jump overwrites
-            // its index register, so it always gets a fresh one.
-            let idx = self.new_int();
-            if min == 0 {
-                self.emit(MInst::Mov { rd: idx, rm: sel });
-            } else if let Ok(m) = i32::try_from(min as i64)
-                && m != i32::MIN
-            {
-                self.emit(MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: idx, rn: sel, imm: -m });
-            } else {
-                let c = self.load_const(Sz::Q, min);
-                self.emit(MInst::Alu { op: AluOp::Sub, sz: Sz::Q, flags: false, rd: idx, rn: sel, rm: c });
-            }
-            let def_main = self.edge_target_ex(default, true);
-            let jt_id = self.new_mblock_id();
-            self.cmp_imm(idx, range - 1);
-            self.emit(MInst::CondBr { cc: Cc::A, taken: def_main, not_taken: jt_id });
-            let main_cur = std::mem::take(&mut self.c.cur);
-            self.dup_args(default);
-            let def_jt = self.edge_target_ex(default, true);
-            let start = self.c.jt_targets.len() as u32;
-            let mut ci = 0;
-            for v in 0..range {
-                let key = min.wrapping_add(v);
-                let t = if ci < cases.len() && cases[ci].0 == key {
-                    ci += 1;
-                    self.edge_target(cases[ci - 1].1)
-                } else {
-                    def_jt
-                };
-                self.c.jt_targets.push(t);
-            }
-            let idx2 = self.new_int();
-            self.emit(MInst::Mov { rd: idx2, rm: idx });
-            self.emit(MInst::JumpTable { idx: idx2, start, len: range as u32 });
-            self.push_aux(jt_id, (0, 0));
-            self.c.cur = main_cur;
-        } else {
-            self.switch_tree(sel, &cases, default);
-        }
-        self.c.cases = cases;
-        Ok(())
-    }
-
-    /// 64-bit compare of `rn` with the constant `c`.
-    fn cmp_imm(&mut self, rn: Reg, c: u64) {
-        let s = c as i64;
-        if s == s as i32 as i64 {
-            self.emit(MInst::CmpImm { sz: Sz::Q, rn, imm: s as i32 });
-        } else {
-            let r = self.load_const(Sz::Q, c);
-            self.emit(MInst::Cmp { sz: Sz::Q, rn, rm: r });
-        }
-    }
-
-    /// Emits a binary/linear compare tree for `cases`; the first test goes
-    /// into the current (main) block, the others into auxiliary blocks.
-    fn switch_tree(&mut self, sel: Reg, cases: &[(u64, BlockCall)], default: BlockCall) {
-        let mut nodes: Vec<(u32, u64, Cc, u32, u32)> = Vec::new();
-        let force = cases.len() > 3;
-        let mut ndef = 0;
-        self.tree_nodes(cases, default, force, NONE, &mut nodes, &mut ndef);
-        for (id, val, cc, t, e) in nodes {
-            if id == NONE {
-                self.cmp_imm(sel, val);
-                self.emit(MInst::CondBr { cc, taken: t, not_taken: e });
-            } else {
-                let saved = std::mem::take(&mut self.c.cur);
-                self.cmp_imm(sel, val);
-                self.emit(MInst::CondBr { cc, taken: t, not_taken: e });
-                self.push_aux(id, (0, 0));
-                self.c.cur = saved;
-            }
-        }
-    }
-
-    fn tree_nodes(
-        &mut self,
-        cases: &[(u64, BlockCall)],
-        default: BlockCall,
-        force: bool,
-        id: u32,
-        nodes: &mut Vec<(u32, u64, Cc, u32, u32)>,
-        ndef: &mut u32,
-    ) {
-        if cases.len() <= 3 {
-            let mut cur_id = id;
-            for (k, &(val, bc)) in cases.iter().enumerate() {
-                let t = self.edge_target(bc);
-                let next = if k + 1 == cases.len() {
-                    if *ndef > 0 {
-                        self.dup_args(default);
-                    }
-                    *ndef += 1;
-                    self.edge_target_ex(default, force)
-                } else {
-                    self.new_mblock_id()
-                };
-                nodes.push((cur_id, val, Cc::E, t, next));
-                cur_id = next;
-            }
-            return;
-        }
-        let mid = cases.len() / 2;
-        let left = self.new_mblock_id();
-        let right = self.new_mblock_id();
-        nodes.push((id, cases[mid].0, Cc::B, left, right));
-        self.tree_nodes(&cases[..mid], default, force, left, nodes, ndef);
-        self.tree_nodes(&cases[mid..], default, force, right, nodes, ndef);
     }
 }
 

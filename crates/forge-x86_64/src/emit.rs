@@ -99,6 +99,7 @@ pub struct EmitCtx {
     live_blocks: Vec<usize>,
     pool: Vec<Literal>,
     pool_fix: Vec<(u32, u32)>,
+    value_tables: ValueTables,
     /// Calls, TLS sequences and explicit traps, in emission order. Branch
     /// relaxation remaps these offsets along with the protected calls.
     unwind_barriers: Vec<u32>,
@@ -112,6 +113,59 @@ pub struct EmitCtx {
     /// `FORGE_RELAX_VERIFY`: per branch ordinal, the forward branch is
     /// short (the function is emitted again that way and compared).
     short_br: Vec<bool>,
+}
+
+/// Constant arrays after the code, each distinct one once.
+#[derive(Default)]
+struct ValueTables {
+    bytes: Vec<u8>,
+    /// Where each array lies in `bytes`.
+    arrays: Vec<(u32, u32)>,
+    /// (offset of a rel32 in the code, its array's offset in `bytes`).
+    fixups: Vec<(u32, u32)>,
+}
+
+impl ValueTables {
+    const ALIGN: usize = 8;
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.arrays.clear();
+        self.fixups.clear();
+    }
+
+    fn push(&mut self, at: u32, values: &[u64], width: usize) {
+        let start = self.bytes.len().next_multiple_of(width);
+        let end = self.bytes.len();
+        self.bytes.resize(start, 0);
+        for v in values {
+            self.bytes.extend_from_slice(&v.to_le_bytes()[..width]);
+        }
+        let (old, new) = self.bytes.split_at(start);
+        let same = self.arrays.iter().find(|&&(o, n)| o as usize % width == 0 && &old[o as usize..(o + n) as usize] == new);
+        let offset = if let Some(&(o, _)) = same {
+            self.bytes.truncate(end);
+            o
+        } else {
+            self.arrays.push((start as u32, (self.bytes.len() - start) as u32));
+            start as u32
+        };
+        self.fixups.push((at, offset));
+    }
+
+    fn append(&self, code: &mut Vec<u8>) {
+        if self.fixups.is_empty() {
+            return;
+        }
+        let base = code.len().next_multiple_of(Self::ALIGN);
+        code.resize(base, 0xCC);
+        code.extend_from_slice(&self.bytes);
+        for &(at, offset) in &self.fixups {
+            let at = at as usize;
+            let v = (base + offset as usize) as i64 - (at as i64 + 4);
+            code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
+        }
+    }
 }
 
 struct Frame {
@@ -136,6 +190,8 @@ struct Emitter<'a> {
     call_locs: &'a [u32],
     lines: &'a mut Vec<(u32, u32)>,
     remat_def: &'a [u32],
+    table_values: &'a [u64],
+    value_tables: &'a mut ValueTables,
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
     relocs: &'a mut Vec<Reloc>,
@@ -252,9 +308,10 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
             ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
         }
-    } else if ec.code.len() < 16 {
+    } else if ec.code.len() < 16 && ec.value_tables.fixups.is_empty() {
         align = 4;
     }
+    ec.value_tables.append(&mut ec.code);
     // Landing pads: the call-site table (the pool after the code is never
     // a return address; the table covers it all the same).
     let mut lsda = Vec::new();
@@ -389,6 +446,7 @@ fn emit_once(
     ec.relocs.clear();
     ec.pool.clear();
     ec.pool_fix.clear();
+    ec.value_tables.clear();
     ec.unwind_barriers.clear();
     ec.lines.clear();
     ec.label_off.clear();
@@ -400,6 +458,8 @@ fn emit_once(
         call_locs: &lc.call_locs,
         lines: &mut ec.lines,
         remat_def: &ec.remat_def,
+        table_values: &lc.table_values,
+        value_tables: &mut ec.value_tables,
         code: &mut ec.code,
         fixups: &mut ec.fixups,
         relocs: &mut ec.relocs,
@@ -516,6 +576,9 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     for f in ec.pool_fix.iter_mut() {
         map(&mut f.0);
     }
+    for f in ec.value_tables.fixups.iter_mut() {
+        map(&mut f.0);
+    }
     for at in &mut ec.unwind_barriers {
         map(at);
     }
@@ -597,6 +660,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::GprToXmm { .. }
         | MInst::XmmToGpr { .. }
         | MInst::StackAddr { .. }
+        | MInst::LoadTable { .. }
         | MInst::SymbolAddr { .. } => true,
         _ => false,
     }
@@ -612,7 +676,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         MInst::Setcc { rd, .. } => (rd, 1),
         MInst::Bit { rd, .. } => (rd, 7),
         MInst::VExtr { rd, size, .. } => (rd, 8 << size),
-        MInst::Load { op, rd, .. } | MInst::LoadSymbol { op, rd, .. } => (rd, match op {
+        MInst::Load { op, rd, .. } | MInst::LoadSymbol { op, rd, .. } | MInst::LoadTable { op, rd, .. } => (rd, match op {
             LoadOp::U8 => 8,
             LoadOp::U16 => 16,
             LoadOp::U32 | LoadOp::S8L | LoadOp::S16L => 32,
@@ -2154,6 +2218,10 @@ impl Emitter<'_> {
                 enc::rr(self.code, 0, bit >= 32, 0x0fba, 4, h(rn), 0);
                 self.b(bit);
             }
+            MInst::Bt { sz, rn, rm } => {
+                debug_assert!(matches!(sz, Sz::L | Sz::Q));
+                enc::rr(self.code, 0, sz == Sz::Q, 0x0fa3, h(rm), h(rn), 0);
+            }
             MInst::TestImm { sz, rn, imm } => {
                 let r = h(rn);
                 if r == hw(RAX) {
@@ -2750,6 +2818,15 @@ impl Emitter<'_> {
                 }
                 self.dead_end = self.pos();
             }
+            MInst::LoadTable { op, rd, idx, start, len } => {
+                let (d, i) = (h(rd), h(idx));
+                let base = if d == i { R11H } else { d };
+                let at = enc::rm(self.code, 0, true, 0x8D, base, Mem::rip(), false);
+                let values = &self.table_values[start as usize..(start + len) as usize];
+                let width = op.bytes();
+                self.value_tables.push(at as u32, values, width as usize);
+                self.load_reg(op, d, Mem { base, index: i, shift: width.trailing_zeros() as u8, disp: 0 });
+            }
             MInst::Trap { after_noreturn, .. } => {
                 // Nothing after a call that does not return (as LLVM does
                 // for Rust): one instruction per panic site.
@@ -3041,6 +3118,8 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         call_locs: &[],
         lines: &mut lines,
         remat_def: &[],
+        table_values: &[],
+        value_tables: &mut ValueTables::default(),
         code: &mut code,
         fixups: &mut fixups,
         relocs: &mut relocs,

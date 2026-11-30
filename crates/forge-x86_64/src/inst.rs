@@ -457,6 +457,9 @@ pub enum MInst {
     TestMemImm { sz: Sz, mem: AMode, imm: i32 },
     /// CF = bit `bit` of rn. Only a carry condition may consume this test.
     BtImm { rn: Reg, bit: u8 },
+    /// CF = bit rm (modulo the width) of rn. Only a carry condition may
+    /// consume this test.
+    Bt { sz: Sz, rn: Reg, rm: Reg },
     Un { op: UnOp, sz: Sz, rd: Reg, rn: Reg },
     /// rd = rn shifted by `cl` (rcx is an implicit use).
     Shift { op: ShOp, sz: Sz, rd: Reg, rn: Reg },
@@ -576,6 +579,9 @@ pub enum MInst {
     /// Indirect jump through an inline table; `idx` is in range, zero
     /// extended, and dead afterwards (the instruction overwrites it).
     JumpTable { idx: Reg, start: u32, len: u32 },
+    /// rd = element `idx` (zero extended, in range) of a constant array
+    /// after the code: `op`-sized elements of `table_values`.
+    LoadTable { op: LoadOp, rd: Reg, idx: Reg, start: u32, len: u32 },
     /// `after_noreturn`: the instruction before it is a call that never
     /// returns; no code is emitted when that call is what precedes it.
     Trap { code: u16, after_noreturn: bool },
@@ -654,7 +660,7 @@ impl MInst {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
-            MInst::Cmp { rn, rm, .. } | MInst::Test { rn, rm, .. } | MInst::FCmp { rn, rm, .. } => {
+            MInst::Cmp { rn, rm, .. } | MInst::Test { rn, rm, .. } | MInst::Bt { rn, rm, .. } | MInst::FCmp { rn, rm, .. } => {
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -750,6 +756,10 @@ impl MInst {
                 }
             }
             MInst::JumpTable { idx, .. } => v(idx, Use),
+            MInst::LoadTable { rd, idx, .. } => {
+                v(rd, Def);
+                v(idx, Use)
+            }
             MInst::Avx2Binary { lo, hi, args, .. } => {
                 v(lo, Def);
                 if let Some(hi) = hi { v(hi, Def); }
@@ -840,6 +850,7 @@ impl MInst {
                 | MInst::Lea { .. }
                 | MInst::Ext { .. }
                 | MInst::LoadSymbol { .. }
+                | MInst::LoadTable { .. }
                 | MInst::Load { .. }
                 | MInst::Store { .. }
                 | MInst::StoreImm { .. }
