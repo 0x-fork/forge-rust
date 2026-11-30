@@ -225,6 +225,126 @@ fn store_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, vals
     finish_dest(fx, d);
 }
 
+fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+}
+
+/// Encoding of the NEON saturating add or subtract of whole registers with
+/// `bits`-wide lanes. "Three same": 0 Q U 01110 size 1 Rm opcode 1 Rn Rd.
+fn saturating_word(add: bool, signed: bool, bits: u32) -> u32 {
+    let opcode = if add { 0b00001 } else { 0b00101 };
+    0x4E20_0400 | (u32::from(!signed) << 29) | ((bits.trailing_zeros() - 3) << 22) | (opcode << 11)
+}
+
+/// Lane-wise saturating addition or subtraction, if the target does it
+/// without going through scalars.
+fn saturating<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, n: &str, vt: VecTy) -> Option<impl Fn(&mut FunctionCx<'_, '_, 'tcx>, Value, Value) -> Value + use<'tcx>> {
+    let neon = is_aarch64(fx);
+    if vt.shape.is_float() || (!neon && vt.shape.lane_bits() > 32) {
+        return None;
+    }
+    let add = n == "simd_saturating_add";
+    let VecTy { shape, signed, .. } = vt;
+    Some(move |fx: &mut FunctionCx<'_, '_, 'tcx>, a, b| {
+        if neon {
+            let name = format!("__forge_a64_raw_{:08x}_Dnm_v128v128v128", saturating_word(add, signed, shape.lane_bits()));
+            return fx.lib_call(&name, &[Type::V128; 2], &[Type::V128], &[a, b])[0];
+        }
+        saturating_ops(&mut fx.bcx, shape, add, signed, a, b)
+    })
+}
+
+/// [`saturating`] in terms of other vector operations.
+fn saturating_ops(bcx: &mut forge_ir::builder::FunctionBuilder<'_>, shape: VecShape, add: bool, signed: bool, a: Value, b: Value) -> Value {
+    use BinaryOp::{Band, Bxor, Iadd, Isub, Umin};
+    match (signed, add) {
+        // a + min(b, MAX - a)
+        (false, true) => {
+            let room = bcx.vunary(UnaryOp::Bnot, shape, a);
+            let b = bcx.vbinary(Umin, shape, b, room);
+            bcx.vbinary(Iadd, shape, a, b)
+        }
+        // a - min(a, b)
+        (false, false) => {
+            let b = bcx.vbinary(Umin, shape, a, b);
+            bcx.vbinary(Isub, shape, a, b)
+        }
+        // Overflow: the result's sign differs from the first operand's, and
+        // the operands' signs are equal (add) or differ (sub). It is then
+        // opposite to the exact result's.
+        (true, _) => {
+            let r = bcx.vbinary(if add { Iadd } else { Isub }, shape, a, b);
+            let ar = bcx.vbinary(Bxor, shape, a, r);
+            let other = bcx.vbinary(Bxor, shape, b, if add { r } else { a });
+            let of = bcx.vbinary(Band, shape, ar, other);
+            let zero = bcx.vconst(0);
+            let of = bcx.vicmp(IntCC::Slt, shape, of, zero);
+            let negative = bcx.vicmp(IntCC::Slt, shape, r, zero);
+            let lane = shape.lane_ty();
+            let min = bcx.iconst(lane, 1i64 << (lane.bits() - 1));
+            let min = bcx.splat(shape, min);
+            let sat = bcx.vbinary(Bxor, shape, negative, min);
+            bcx.vselect(of, sat, r)
+        }
+    }
+}
+
+/// `a * b + c` per lane, rounded once (NEON `fmla`, on baseline AArch64).
+fn fused_multiply_add(fx: &mut FunctionCx<'_, '_, '_>, shape: VecShape, a: Value, b: Value, c: Value) -> Value {
+    let word = fused_word(shape);
+    // The accumulator goes last, as the tied operand.
+    let name = format!("__forge_a64_raw_{word:08x}_Dnmt_v128v128v128v128");
+    fx.lib_call(&name, &[Type::V128; 3], &[Type::V128], &[a, b, c])[0]
+}
+
+/// Float "three same": 0 Q U 01110 a sz 1 Rm opcode 1 Rn Rd.
+fn fused_word(shape: VecShape) -> u32 {
+    0x4E20_CC00 | (u32::from(shape == VecShape::F64x2) << 22)
+}
+
+#[cfg(test)]
+#[test]
+fn neon_words() {
+    // Register fields zero: op v0, v0, v0.
+    assert_eq!(saturating_word(true, true, 8), 0x4E20_0C00); // sqadd.16b
+    assert_eq!(saturating_word(true, false, 8), 0x6E20_0C00); // uqadd.16b
+    assert_eq!(saturating_word(false, true, 16), 0x4E60_2C00); // sqsub.8h
+    assert_eq!(saturating_word(false, false, 64), 0x6EE0_2C00); // uqsub.2d
+    assert_eq!(fused_word(VecShape::F32x4), 0x4E20_CC00); // fmla.4s
+    assert_eq!(fused_word(VecShape::F64x2), 0x4E60_CC00); // fmla.2d
+}
+
+#[cfg(all(test, feature = "backend"))]
+#[test]
+fn saturating_ops_compile_on_x86() {
+    use forge_ir::builder::{FunctionBuilder, SsaState};
+    use forge_ir::{Function, Linkage, Module, Signature};
+    let mut m = Module::new();
+    for shape in [VecShape::I8x16, VecShape::I16x8, VecShape::I32x4] {
+        for (add, signed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let name = format!("{}_{add}_{signed}", shape.name());
+            let sig = Signature::new(&[Type::V128; 2], &[Type::V128]);
+            let id = m.declare_func(&name, sig.clone(), Linkage::Export);
+            let mut f = Function::new(name, sig);
+            let mut ssa = SsaState::default();
+            let mut bcx = FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = bcx.create_block();
+            let [a, b] = [(); 2].map(|_| bcx.append_block_param(entry, Type::V128));
+            bcx.switch_to_block(entry);
+            bcx.seal_block(entry);
+            let v = saturating_ops(&mut bcx, shape, add, signed, a, b);
+            bcx.ret(&[v]);
+            bcx.finalize();
+            m.define_func(id, f);
+        }
+    }
+    for opt_level in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        let triple = "x86_64-apple-darwin".to_owned();
+        let options = forge::CompileOptions { triple, opt_level, verify: true, ..Default::default() };
+        assert!(!forge::compile_module(m.clone(), &options).unwrap().is_empty());
+    }
+}
+
 /// Wide operations are legal inside an AVX2 function or when the
 /// compilation explicitly targets AVX2. The default executable stays portable.
 fn win_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
@@ -342,6 +462,24 @@ fn try_wide_vector_intrinsic<'tcx>(
             }
             let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
             let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vbinary(bop, vt.shape, a[h], b[h])).collect();
+            store_chunks(fx, ret, &v);
+        }
+        "simd_saturating_add" | "simd_saturating_sub" => {
+            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(sat) = saturating(fx, n, vt) else { return false };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
+            let v: Vec<Value> = a.into_iter().zip(b).map(|(a, b)| sat(fx, a, b)).collect();
+            store_chunks(fx, ret, &v);
+        }
+        "simd_fma" => {
+            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            if !vt.shape.is_float() || !is_aarch64(fx) {
+                return false;
+            }
+            let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (a, b, c) = (load_chunks(fx, x, k), load_chunks(fx, y, k), load_chunks(fx, z, k));
+            let v: Vec<Value> = (0..k as usize).map(|h| fused_multiply_add(fx, vt.shape, a[h], b[h], c[h])).collect();
             store_chunks(fx, ret, &v);
         }
         "simd_shuffle" => {
@@ -514,6 +652,24 @@ fn try_vector_intrinsic<'tcx>(
             let m = fx.bcx.vbitmask(vt.shape, v);
             let m = fx.bcx.int_cast(m, rty, false);
             ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
+        }
+        "simd_saturating_add" | "simd_saturating_sub" => {
+            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(sat) = saturating(fx, n, vt) else { return false };
+            let (x, y) = (op(fx, 0), op(fx, 1));
+            let (a, b) = (load_v(fx, x, vt), load_v(fx, y, vt));
+            let v = sat(fx, a, b);
+            store_v(fx, ret, v, vt);
+        }
+        "simd_fma" if is_aarch64(fx) => {
+            let Some(vt) = vec_ty(fx, arg_ty(fx, 0)) else { return false };
+            if !vt.shape.is_float() {
+                return false;
+            }
+            let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (a, b, c) = (load_v(fx, x, vt), load_v(fx, y, vt), load_v(fx, z, vt));
+            let v = fused_multiply_add(fx, vt.shape, a, b, c);
+            store_v(fx, ret, v, vt);
         }
         "simd_relaxed_fma" => {
             // Fusing is optional for the relaxed form; mul + add is a valid result.

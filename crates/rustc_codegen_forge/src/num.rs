@@ -171,22 +171,24 @@ pub(crate) fn codegen_saturating_int_binop<'tcx>(
     let checked = codegen_checked_int_binop(fx, bin_op, lhs, rhs);
     let (val, of) = checked.load_scalar_pair(fx);
     let ty = fx.bcx.ty(val);
+    let r = rhs.load_scalar(fx);
     let (min, max) = int_min_max(fx, ty, signed);
     let v = match (bin_op, signed) {
         (BinOp::Add, false) => fx.bcx.select(of, max, val),
         (BinOp::Sub, false) => fx.bcx.select(of, min, val),
-        (BinOp::Add, true) => {
-            let r = rhs.load_scalar(fx);
-            let z = fx.bcx.iconst(ty, 0);
-            let ge = fx.bcx.icmp(IntCC::Sge, r, z);
-            let sat = fx.bcx.select(ge, max, min);
+        // An exact result out of range has the sign of the first operand.
+        (_, true) if matches!(ty, Type::I32 | Type::I64) && fx.bcx.func.iconst_value(r).is_none() => {
+            let k = fx.bcx.iconst(ty, i64::from(ty.bits()) - 1);
+            let l = lhs.load_scalar(fx);
+            let sign = fx.bcx.sshr(l, k);
+            let sat = fx.bcx.bxor(sign, max);
             fx.bcx.select(of, sat, val)
         }
-        (BinOp::Sub, true) => {
-            let r = rhs.load_scalar(fx);
+        (_, true) => {
             let z = fx.bcx.iconst(ty, 0);
             let ge = fx.bcx.icmp(IntCC::Sge, r, z);
-            let sat = fx.bcx.select(ge, min, max);
+            let (up, down) = if bin_op == BinOp::Add { (max, min) } else { (min, max) };
+            let sat = fx.bcx.select(ge, up, down);
             fx.bcx.select(of, sat, val)
         }
         _ => unreachable!(),

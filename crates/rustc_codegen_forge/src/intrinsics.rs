@@ -2,7 +2,7 @@
 //! intrinsic's Rust fallback body (returned as `Err(instance)`).
 
 use forge_ir::{
-    AtomicOrdering, AtomicRmwOp, BinaryOp, Block, IntCC, MemFlags, MemOpKind, Type, UnaryOp, Value,
+    AtomicOrdering, AtomicRmwOp, BinaryOp, Block, IntCC, MemFlags, MemOpKind, Type, UnaryOp, Value, VecShape,
 };
 use rustc_abi::{BackendRepr, Size};
 use rustc_middle::mir::{self, BinOp, Operand};
@@ -11,6 +11,8 @@ use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
 use rustc_middle::ty::{self, Instance};
 use rustc_middle::ty::layout::HasTypingEnv;
 use rustc_span::{Spanned, sym};
+
+use std::num::NonZero;
 
 use crate::base::{FunctionCx, codegen_operand, type_sign};
 use crate::place::{CPlace, CValue, Pointer};
@@ -26,30 +28,66 @@ macro_rules! args {
     };
 }
 
-/// The byte distance is an exact multiple of the element size. Shift
-/// out its power of two, then divide by its odd part by multiplying by
-/// the inverse modulo 2^64. This also gives negative signed distances.
-fn element_distance(fx: &mut FunctionCx<'_, '_, '_>, diff: Value, stride: u64, unsigned: bool) -> Value {
-    if stride == 0 {
-        let zero = fx.bcx.iconst(Type::PTR, 0);
-        return fx.bcx.binary(if unsigned { BinaryOp::Udiv } else { BinaryOp::Sdiv }, diff, zero);
-    }
-    let shift = stride.trailing_zeros();
-    let mut q = diff;
+/// `x / d` for an exact multiple `x` of `d`. Shift out the power of two in
+/// `d`, then divide by its odd part by multiplying by the inverse modulo
+/// the width of `x`. This also gives negative signed quotients.
+fn exact_div(fx: &mut FunctionCx<'_, '_, '_>, x: Value, d: NonZero<u64>, unsigned: bool) -> Value {
+    let (shift, odd, inverse) = exact_divisor(d);
+    let mut q = x;
     if shift != 0 {
-        let k = fx.bcx.iconst(Type::PTR, i64::from(shift));
+        let ty = fx.bcx.ty(x);
+        let k = fx.bcx.iconst(ty, i64::from(shift));
         q = fx.bcx.binary(if unsigned { BinaryOp::Ushr } else { BinaryOp::Sshr }, q, k);
     }
-    let odd = stride >> shift;
     if odd != 1 {
-        let mut inverse = 1u64;
-        // Each Newton step doubles the number of correct low bits.
-        for _ in 0..6 {
-            inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
-        }
         q = fx.bcx.imul_imm(q, inverse as i64);
     }
     q
+}
+
+/// The exponent of two in `d`, its odd part, and the inverse of that modulo
+/// 2^64 (so, truncated, modulo any smaller power of two).
+fn exact_divisor(d: NonZero<u64>) -> (u32, u64, u64) {
+    let shift = d.trailing_zeros();
+    let odd = d.get() >> shift;
+    let mut inverse = 1u64;
+    // Each Newton step doubles the number of correct low bits.
+    for _ in 0..6 {
+        inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
+    }
+    (shift, odd, inverse)
+}
+
+#[cfg(test)]
+#[test]
+fn exact_divisors_invert_exact_multiples() {
+    for d in (1..=1000).chain([u64::MAX, 1 << 63, (1 << 63) - 1]) {
+        let (shift, _, inverse) = exact_divisor(NonZero::new(d).unwrap());
+        for q in [0, 1, 2, 3, 12345, u64::MAX / d] {
+            if let Some(x) = d.checked_mul(q) {
+                assert_eq!((x >> shift).wrapping_mul(inverse), q, "{x} / {d}");
+            }
+            if let Some(x) = (d as i64).checked_mul(-(q as i32 as i64)).filter(|_| d < 1 << 31) {
+                assert_eq!((x >> shift).wrapping_mul(inverse as i64), -(q as i32 as i64), "{x} / {d}");
+            }
+            // Narrower: the low bits alone.
+            if d < 256 && (q as u8 as u64) * d < 256 {
+                let x = q as u8 * d as u8;
+                assert_eq!((x >> shift).wrapping_mul(inverse as u8), q as u8, "{x} / {d}");
+            }
+        }
+    }
+}
+
+/// Distance in elements of two pointers `diff` bytes apart.
+fn element_distance(fx: &mut FunctionCx<'_, '_, '_>, diff: Value, stride: u64, unsigned: bool) -> Value {
+    match NonZero::new(stride) {
+        Some(stride) => exact_div(fx, diff, stride, unsigned),
+        None => {
+            let zero = fx.bcx.iconst(Type::PTR, 0);
+            fx.bcx.binary(if unsigned { BinaryOp::Udiv } else { BinaryOp::Sdiv }, diff, zero)
+        }
+    }
 }
 
 pub(crate) fn codegen_intrinsic_call<'tcx>(
@@ -142,7 +180,18 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         }
         sym::exact_div => {
             args!(fx, args => (x, y));
-            let r = crate::num::codegen_int_binop(fx, BinOp::Div, x, y);
+            let signed = type_sign(x.layout().ty);
+            let (a, b) = (x.load_scalar(fx), y.load_scalar(fx));
+            let ty = fx.bcx.ty(a);
+            // A positive constant divisor (constants are zero-extended).
+            let divisor = fx.bcx.func.iconst_value(b).filter(|_| ty.bits() <= 64).and_then(|d| {
+                let negative = signed && (d as u64) >> (ty.bits() - 1) & 1 != 0;
+                NonZero::new(d as u64).filter(|_| !negative)
+            });
+            let r = match divisor {
+                Some(d) => CValue::by_val(exact_div(fx, a, d, !signed), x.layout()),
+                None => crate::num::codegen_int_binop(fx, BinOp::Div, x, y),
+            };
             ret.write_cvalue(fx, r);
         }
         sym::integer_max | sym::integer_min if ret.layout().size <= Size::from_bits(64) => {
@@ -157,6 +206,22 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             };
             let v = fx.bcx.binary(op, a, b);
             ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        }
+        // Aggregates take the branch of the fallback body.
+        sym::select_unpredictable
+            if matches!(ret.layout().backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. }) =>
+        {
+            args!(fx, args => (cond, yes, no));
+            let cond = cond.load_scalar(fx);
+            let layout = ret.layout();
+            let v = if let BackendRepr::Scalar(_) = layout.backend_repr {
+                let (a, b) = (yes.load_scalar(fx), no.load_scalar(fx));
+                CValue::by_val(fx.bcx.select(cond, a, b), layout)
+            } else {
+                let ((a0, a1), (b0, b1)) = (yes.load_scalar_pair(fx), no.load_scalar_pair(fx));
+                CValue::by_val_pair(fx.bcx.select(cond, a0, b0), fx.bcx.select(cond, a1, b1), layout)
+            };
+            ret.write_cvalue(fx, v);
         }
         sym::saturating_add | sym::saturating_sub => {
             args!(fx, args => (lhs, rhs));
@@ -424,6 +489,10 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let a = fx.bcx.load(t, MemFlags::NOTRAP, l, 0);
                 let b = fx.bcx.load(t, MemFlags::NOTRAP, r, 0);
                 fx.bcx.icmp(IntCC::Eq, a, b)
+            } else if (33..=64).contains(&size.bytes()) && fx.emit_nonnull {
+                // Past what the optimizer expands of a `memcmp`.
+                let neon = fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
+                vector_eq(&mut fx.bcx, neon, l, r, size.bytes())
             } else {
                 let n = fx.bcx.iconst(Type::PTR, size.bytes() as i64);
                 let c = fx.lib_call("memcmp", &[Type::PTR, Type::PTR, Type::PTR], &[Type::I32], &[l, r, n])[0];
@@ -561,6 +630,28 @@ fn finish(fx: &mut FunctionCx<'_, '_, '_>, target: Option<Block>) {
     }
 }
 
+/// Whether the `n` (at least 16) bytes at `l` and `r` are equal: compares
+/// 16 at a time, the last block overlapping the one before.
+fn vector_eq(bcx: &mut forge_ir::builder::FunctionBuilder<'_>, neon: bool, l: Value, r: Value, n: u64) -> Value {
+    let mut equal = None;
+    for at in (0..n.div_ceil(16)).map(|k| (16 * k).min(n - 16) as i32) {
+        let a = bcx.load(Type::V128, MemFlags::NOTRAP, l, at);
+        let b = bcx.load(Type::V128, MemFlags::NOTRAP, r, at);
+        let eq = bcx.vicmp(IntCC::Eq, VecShape::I8x16, a, b);
+        equal = Some(match equal {
+            None => eq,
+            Some(e) => bcx.vbinary(BinaryOp::Band, VecShape::I8x16, e, eq),
+        });
+    }
+    let (all, ones) = if neon {
+        (bcx.vreduce(BinaryOp::Umin, VecShape::I32x4, equal.unwrap()), 0xffff_ffff)
+    } else {
+        let mask = bcx.vbitmask(VecShape::I8x16, equal.unwrap());
+        (bcx.int_cast(mask, Type::I32, false), 0xffff)
+    };
+    bcx.icmp_imm(IntCC::Eq, all, ones)
+}
+
 /// Reads `tmp` back through a volatile load so its contents are opaque.
 fn escape_and_reload<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
@@ -582,7 +673,15 @@ fn escape_and_reload<'tcx>(
             let vb = fx.bcx.load(tb, MemFlags::VOLATILE, p, b_offset.bytes() as i32);
             CValue::by_val_pair(va, vb, layout)
         }
-        _ => CValue::by_ref(ptr, layout),
+        _ => {
+            // Through a pointer that is itself opaque: it may name `tmp` or
+            // any other memory.
+            let a = ptr.get_addr(fx);
+            let slot = fx.create_stack_slot(8, 8).get_addr(fx);
+            fx.bcx.store(MemFlags::VOLATILE, a, slot, 0);
+            let p = fx.bcx.load(Type::PTR, MemFlags::VOLATILE, slot, 0);
+            CValue::by_ref(Pointer::new(p), layout)
+        }
     }
 }
 
@@ -821,7 +920,19 @@ fn codegen_float_intrinsic<'tcx>(
             let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
             fx.lib_call("__forge_a64_fma16", &[ty; 3], &[ty], &vals)[0]
         }
-        "fma" | "fmuladd" => libcall(fx, "fmaf", "fma", 3),
+        "fma" | "fmuladd" if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => {
+            let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+            // fmadd Rd, Rn, Rm, Ra
+            let name = format!("__forge_a64_raw_{:08x}_Dnma_{ty}{ty}{ty}{ty}", if f32 { 0x1F00_0000 } else { 0x1F40_0000 });
+            fx.lib_call(&name, &[ty; 3], &[ty], &vals)[0]
+        }
+        // Fusing is optional: a `fma` call costs more than both operations.
+        "fmuladd" => {
+            let vals: Vec<Value> = args[..3].iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+            let m = fx.bcx.binary(BinaryOp::Fmul, vals[0], vals[1]);
+            fx.bcx.binary(BinaryOp::Fadd, m, vals[2])
+        }
+        "fma" => libcall(fx, "fmaf", "fma", 3),
         "exp" => libcall(fx, "expf", "exp", 1),
         "exp2" => libcall(fx, "exp2f", "exp2", 1),
         "log" => libcall(fx, "logf", "log", 1),
