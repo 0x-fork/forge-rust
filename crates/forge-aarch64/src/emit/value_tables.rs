@@ -1,5 +1,6 @@
-//! Collapse jump tables whose arms only produce an integer and rejoin or
-//! return. The allocated code shows which register each arm writes.
+//! Collapse jump tables whose arms only produce an integer, or load from
+//! one base at evenly spaced offsets, and rejoin or return. The allocated
+//! code shows which register each arm writes.
 
 use super::*;
 use rustc_hash::FxHashMap;
@@ -100,8 +101,12 @@ enum Exit {
 
 struct Arm {
     end: u32,
+    /// The constant, or the byte offset of `load`.
     value: u64,
     dest: u32,
+    /// A load with its offset cleared (the base and destination remain),
+    /// or 0 for a constant.
+    load: u32,
     exit: Exit,
     branch: Option<usize>,
     literal: Option<usize>,
@@ -114,9 +119,33 @@ struct Case {
 }
 
 impl Case {
-    fn result(&self) -> Option<(u32, Exit)> {
-        self.arm.as_ref().map(|a| (a.dest, a.exit))
+    fn result(&self) -> Option<(u32, u32, Exit)> {
+        self.arm.as_ref().map(|a| (a.dest, a.load, a.exit))
     }
+}
+
+/// log2 of the bytes accessed by a load with an immediate offset.
+fn load_log2(w: u32) -> u32 {
+    if w & 0x0480_0000 == 0x0480_0000 { 4 } else { w >> 30 }
+}
+
+/// A load with a scaled or unscaled immediate: the word in its scaled form
+/// with the offset cleared, and the byte offset.
+fn load_word(w: u32) -> Option<(u32, i64)> {
+    // Stores have opc 0, or opc 2 for a Q register. An X-sized integer opc
+    // 2 is a prefetch.
+    let (size, opc, fp) = (w >> 30, w >> 22 & 3, w & 1 << 26 != 0);
+    let is_load = if fp { opc == 1 || (opc == 3 && size == 0) } else { opc == 1 || (opc >= 2 && size + opc < 5) };
+    if !is_load { return None; }
+    let (word, off) = if w & 0x3b00_0000 == 0x3900_0000 {
+        (w & !0x003f_fc00, i64::from(w >> 10 & 0xfff) << load_log2(w))
+    } else if w & 0x3b20_0c00 == 0x3800_0000 {
+        (w & !0x001f_f000 | 1 << 24, i64::from((w << 11) as i32 >> 23))
+    } else {
+        return None;
+    };
+    // The dispatch clobbers x16 and x17.
+    (!matches!(w >> 5 & 31, 16 | 17)).then_some((word, off))
 }
 
 /// A constant as materialized by the emitter: MOVZ/MOVN, ORR immediate,
@@ -147,6 +176,15 @@ fn constant_word(w: u32, dest: u32, value: Option<u64>) -> Option<u64> {
 
 fn read_arm(ec: &EmitCtx, sites: &Sites, at: u32, frameless: bool) -> Option<Arm> {
     let w = word_at(&ec.code, at)?;
+    // A relocated offset is not final.
+    if let Some((load, off)) = load_word(w)
+        && sites.metadata.binary_search(&at).is_err()
+    {
+        // A vector register's number is free for any use of its own.
+        if load & 1 << 26 == 0 && !is_ra_preg(PReg((w & 31) as u8)) { return None; }
+        let (end, exit, branch) = read_exit(ec, sites, at + 4, frameless)?;
+        return Some(Arm { end, value: off as u64, dest: w & 31, load, exit, branch, literal: None });
+    }
     let dest = w & 31;
     if !is_ra_preg(PReg(dest as u8)) { return None; }
     let literal = sites.literals.get(&at).copied().filter(|_| w & 0xbf00_0000 == 0x1800_0000);
@@ -163,7 +201,13 @@ fn read_arm(ec: &EmitCtx, sites: &Sites, at: u32, frameless: bool) -> Option<Arm
         value = next;
         end += 4;
     }
+    let (end, exit, branch) = read_exit(ec, sites, end, frameless)?;
+    Some(Arm { end, value, dest, load: 0, exit, branch, literal })
+}
 
+/// Where an arm goes from `end`: the end of its own code, its exit and the
+/// branch it takes there.
+fn read_exit(ec: &EmitCtx, sites: &Sites, mut end: u32, frameless: bool) -> Option<(u32, Exit, Option<usize>)> {
     let word = word_at(&ec.code, end);
     let branch = sites.branches.get(&end).copied().filter(|_| word == Some(enc_b(0)));
     let exit = if let Some(k) = branch {
@@ -176,11 +220,12 @@ fn read_arm(ec: &EmitCtx, sites: &Sites, at: u32, frameless: bool) -> Option<Arm
     } else {
         Exit::Join(end)
     };
-    Some(Arm { end, value, dest, exit, branch, literal })
+    Some((end, exit, branch))
 }
 
 struct Lookup {
     dest: u32,
+    load: u32,
     index: u32,
     extend: u32,
     end: u32,
@@ -223,7 +268,7 @@ fn lookup(ec: &EmitCtx, sites: &Sites, base: u32, width: u32, table: &[Fixup], f
         Some(b) if b != a => keys.next().filter(|&c| c == a || c == b)?,
         _ => a,
     };
-    let (dest, exit) = common;
+    let (dest, load, exit) = common;
     let mut end = first;
     let mut detached: SmallVec<[(u32, u32); 4]> = SmallVec::new();
     let mut branches = SmallVec::new();
@@ -231,7 +276,7 @@ fn lookup(ec: &EmitCtx, sites: &Sites, base: u32, width: u32, table: &[Fixup], f
     let mut side = None;
     for case in &cases {
         let at = case.at;
-        let Some(arm) = case.arm.as_ref().filter(|a| (a.dest, a.exit) == common) else {
+        let Some(arm) = case.arm.as_ref().filter(|a| (a.dest, a.load, a.exit) == common) else {
             if side.replace(at).is_some() { return None; }
             continue;
         };
@@ -288,7 +333,7 @@ fn lookup(ec: &EmitCtx, sites: &Sites, base: u32, width: u32, table: &[Fixup], f
     }).collect();
     let detached_bytes: u32 = detached.iter().map(|&(s, e)| e - s).sum();
     let instructions = ((end - adr) - (first - base) + detached_bytes) as usize / 4;
-    Some(Lookup { dest, index, extend, end, exit, side_exit, detached, values, branches, literals, instructions })
+    Some(Lookup { dest, load, index, extend, end, exit, side_exit, detached, values, branches, literals, instructions })
 }
 
 fn load_op(values: &[u64]) -> LoadOp {
@@ -353,6 +398,86 @@ fn bitmap(plan: &Lookup) -> Option<SmallVec<[u32; 8]>> {
     Some(words)
 }
 
+/// The first value and the step of evenly spaced, distinct values.
+fn affine(plan: &Lookup) -> Option<(u64, u64)> {
+    let (&first, &second) = (plan.values.first()?, plan.values.get(1)?);
+    let step = second.wrapping_sub(first);
+    (plan.side_exit.is_none() && step != 0
+        && plan.values.windows(2).all(|v| v[1].wrapping_sub(v[0]) == step))
+        .then_some((first, step))
+}
+
+/// One load through the index replaces arms that read the same base at
+/// evenly spaced offsets. It stays where the dispatch was, behind its
+/// bounds check, and reads exactly what the selected arm read.
+fn indexed_load(plan: &Lookup) -> Option<SmallVec<[u32; 8]>> {
+    let (first, step) = affine(plan)?;
+    let (off, step) = (first as i64, step as i64);
+    let (log2, rn) = (load_log2(plan.load), plan.load >> 5 & 31);
+    let load = plan.load & !0x3ff;
+    if off == 0 && (step == 1 || step == 1 << log2) {
+        return Some(smallvec::smallvec![enc_ldst_reg(load, plan.dest, rn, plan.index, plan.extend, step != 1)]);
+    }
+    let shift = step.unsigned_abs().trailing_zeros();
+    if !step.unsigned_abs().is_power_of_two() || shift > 4 { return None; }
+    let (op, ext) = (if step < 0 { AluOp::Sub } else { AluOp::Add }, if plan.extend == 2 { ExtOp::Uxtw } else { ExtOp::Uxtx });
+    let mut words = smallvec::smallvec![enc_alu_rrr_ext(op, Size::X, 16, rn, plan.index, ext, shift as u8)];
+    let size = 1i64 << log2;
+    words.push(if off >= 0 && off % size == 0 && off / size < 4096 {
+        enc_ldst_uimm(load, plan.dest, 16, (off / size) as u32)
+    } else {
+        // Every other offset came from an unscaled load.
+        enc_ldst_simm9(load, plan.dest, 16, off as i32)
+    });
+    Some(words)
+}
+
+/// Evenly spaced constants are arithmetic on the index. Only its low word
+/// is known to be clean.
+fn affine_constant(plan: &Lookup) -> Option<SmallVec<[u32; 8]>> {
+    let (first, step) = affine(plan)?;
+    let (dest, index) = (plan.dest, plan.index);
+    let narrow = plan.values.iter().all(|&v| v <= u64::from(u32::MAX));
+    if first == 0 && step.is_power_of_two() && step.trailing_zeros() < 32 {
+        let shift = step.trailing_zeros();
+        return Some(smallvec::smallvec![if shift == 0 {
+            enc_alu_rrr(AluOp::Orr, Size::W, dest, 31, index)
+        } else {
+            enc_bfm(false, Size::X, dest, index, 64 - shift as u8, 31)
+        }]);
+    }
+    if step == 1 && (narrow || plan.extend == 3) {
+        let sz = if narrow { Size::W } else { Size::X };
+        let neg = first.wrapping_neg() & (u64::MAX >> (64 - sz.bits()));
+        for (op, imm) in [(AluOp::Add, first), (AluOp::Sub, neg)] {
+            if let Some((imm, lsl12)) = imm12(imm) {
+                return Some(smallvec::smallvec![enc_alu_imm12(op, sz, dest, index, imm, lsl12)]);
+            }
+        }
+    }
+    let mut words = SmallVec::new();
+    let (neg, size) = ((step as i64) < 0, (step as i64).unsigned_abs());
+    if size.is_power_of_two() && size <= 16 {
+        let (op, ext) = (if neg { AluOp::Sub } else { AluOp::Add }, if plan.extend == 2 { ExtOp::Uxtw } else { ExtOp::Uxtx });
+        materialize_const(16, first, if first <= u64::from(u32::MAX) { Size::W } else { Size::X }, |w| words.push(w));
+        words.push(enc_alu_rrr_ext(op, Size::X, dest, 16, index, ext, size.trailing_zeros() as u8));
+        return Some(words);
+    }
+    let op = if step <= u64::from(u32::MAX) {
+        Alu3Op::Umaddl
+    } else if i32::try_from(step as i64).is_ok() {
+        Alu3Op::Smaddl
+    } else {
+        return None;
+    };
+    materialize_const(16, step & u64::from(u32::MAX), Size::W, |w| words.push(w));
+    if first != 0 {
+        materialize_const(17, first, if first <= u64::from(u32::MAX) { Size::W } else { Size::X }, |w| words.push(w));
+    }
+    words.push(enc_alu3(op, Size::X, dest, index, 16, if first == 0 { 31 } else { 17 }));
+    (words.len() <= 3).then_some(words)
+}
+
 pub(super) fn fold(ec: &mut EmitCtx, frameless: bool, use_pool: bool) -> u32 {
     if !ec.fixups.iter().any(|fx| fx.kind.table_entry().is_some()) { return 0; }
     let sites = Sites::new(ec);
@@ -373,20 +498,22 @@ pub(super) fn fold(ec: &mut EmitCtx, frameless: bool, use_pool: bool) -> u32 {
             Exit::Join(_) => None,
         };
         let term_words = usize::from(term.is_some());
-        let op = load_op(&plan.values);
+        let op = if plan.load == 0 { load_op(&plan.values) } else { LoadOp::X64 };
         let elem = 1 << op.log2();
         let lookup_words = if plan.side_exit.is_some() { 4 } else { 2 };
         let lookup_bytes = (plan.values.len() * elem).next_multiple_of(4) + (elem.max(4) - 4) + 4 * (lookup_words + term_words);
-        let inline = bitmap(&plan).filter(|w| {
+        let words = if plan.load != 0 { indexed_load(&plan) } else { bitmap(&plan).or_else(|| affine_constant(&plan)) };
+        let inline = words.filter(|w| {
             let n = w.len() + term_words;
-            n <= plan.instructions && 4 * n <= lookup_bytes.min((plan.end - adr) as usize)
+            n <= plan.instructions && 4 * n <= (plan.end - adr) as usize
+                && (plan.load != 0 || 4 * n <= lookup_bytes)
                 // Every original path dispatched in four instructions
                 // and materialized at least one constant.
                 && (plan.detached.is_empty() || n <= 5)
         });
         let mut words = if let Some(w) = inline {
             w
-        } else if use_pool && 4 * (lookup_words + term_words) <= (plan.end - adr) as usize
+        } else if plan.load == 0 && use_pool && 4 * (lookup_words + term_words) <= (plan.end - adr) as usize
             && lookup_words + term_words <= plan.instructions
             && lookup_bytes <= 4 * plan.instructions + (ec.fixups[first..k].len() * width as usize).next_multiple_of(4)
         {
@@ -716,5 +843,134 @@ mod tests {
         assert_eq!(ec.fixups[5].at, ec.label_off[1] + 4);
         assert_eq!(ec.fixups[5].target(&ec), Some(ec.label_off[0]));
         assert_eq!(word_at(&ec.code, ec.label_off[0]), Some(enc_movwide(2, Size::W, 0, 0, 0)));
+    }
+
+    /// Jump through `index` to arms that each hold one of `arms` and then
+    /// branch to a shared return.
+    fn word_cases(arms: &[u32]) -> EmitCtx {
+        let n = arms.len() as u32;
+        let table = align_up(n, 4);
+        let mut words = vec![
+            enc_adr(16, 16),
+            enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, 2, 2, false),
+            enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2),
+            enc_br(16),
+        ];
+        words.resize(4 + table as usize / 4, 0);
+        let mut fixups: Vec<_> = (0..n)
+            .map(|i| Fixup { at: 16 + i, label: i, kind: FixKind::Jt8 { base: 16, table: 0 }, src: NONE })
+            .collect();
+        let mut label_off = Vec::new();
+        for &arm in arms {
+            label_off.push(words.len() as u32 * 4);
+            words.push(arm);
+            fixups.push(Fixup { at: words.len() as u32 * 4, label: n, kind: FixKind::B26, src: NONE });
+            words.push(enc_b(0));
+        }
+        label_off.push(words.len() as u32 * 4);
+        words.push(RET);
+        EmitCtx {
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            forward: (0..=n).collect(),
+            label_off,
+            fixups,
+            ..Default::default()
+        }
+    }
+
+    fn folded(arms: &[u32]) -> Option<Vec<u32>> {
+        let mut ec = word_cases(arms);
+        let removed = fold(&mut ec, false, false);
+        assert!(ec.value_pool.refs.is_empty());
+        (removed > 0).then(|| (0..ec.code.len() as u32 / 4).map(|i| word_at(&ec.code, 4 * i).unwrap()).collect())
+    }
+
+    #[test]
+    fn evenly_spaced_loads_index_their_base() {
+        let ldr = |op, off: u32| enc_ldst_uimm(ldst_base_load(op), 0, 1, off);
+        let ldur = |op, off| enc_ldst_simm9(ldst_base_load(op), 0, 1, off);
+        let reg = |op, shift| enc_ldst_reg(ldst_base_load(op), 0, 1, 2, 2, shift);
+        for (op, log2) in [(LoadOp::U8, 0), (LoadOp::S16W, 1), (LoadOp::S32, 2), (LoadOp::X64, 3), (LoadOp::F32, 2), (LoadOp::F64, 3), (LoadOp::Q128, 4)] {
+            let arms: Vec<_> = (0..4).map(|i| ldr(op, i)).collect();
+            assert_eq!(load_word(arms[3]), Some((arms[0], 3 << log2)));
+            assert_eq!(folded(&arms), Some(vec![reg(op, log2 != 0), RET]));
+        }
+        let add = |op, amt| enc_alu_rrr_ext(op, Size::X, 16, 1, 2, ExtOp::Uxtw, amt);
+        let from = |op, off| enc_ldst_uimm(ldst_base_load(op), 0, 16, off);
+        // A field of each 16-byte element, and elements in reverse.
+        let arms = [1, 3, 5, 7].map(|i| ldr(LoadOp::X64, i));
+        assert_eq!(folded(&arms), Some(vec![add(AluOp::Add, 4), from(LoadOp::X64, 1), RET]));
+        let arms = [7, 6, 5, 4].map(|i| ldr(LoadOp::U32, i));
+        assert_eq!(folded(&arms), Some(vec![add(AluOp::Sub, 2), from(LoadOp::U32, 7), RET]));
+        // Unscaled offsets, below the base.
+        let arms = [-16, -8, 0, 8].map(|o| if o < 0 { ldur(LoadOp::X64, o) } else { ldr(LoadOp::X64, o as u32 / 8) });
+        assert_eq!(
+            folded(&arms),
+            Some(vec![add(AluOp::Add, 3), enc_ldst_simm9(ldst_base_load(LoadOp::X64), 0, 16, -16), RET])
+        );
+    }
+
+    #[test]
+    fn only_equal_loads_at_even_offsets_fold() {
+        let arms = [0u32, 1, 2, 3].map(|i| enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 1, i));
+        for other in [
+            enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 1, 4),  // uneven
+            enc_ldst_uimm(ldst_base_load(LoadOp::S32), 0, 1, 2),  // another width
+            enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 3, 1),  // another base
+            enc_ldst_uimm(ldst_base_load(LoadOp::X64), 3, 1, 1),  // another result
+            enc_movwide(2, Size::X, 0, 8, 0),                    // a constant
+        ] {
+            let mut arms = arms;
+            arms[1] = other;
+            assert_eq!(folded(&arms), None, "{other:08x}");
+        }
+        // Step 24 has no shift.
+        assert_eq!(folded(&[0u32, 3, 6, 9].map(|i| enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 1, i))), None);
+        // The dispatch overwrites the base; the offset is not final.
+        assert_eq!(folded(&[0u32, 1, 2, 3].map(|i| enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 17, i))), None);
+        let mut ec = word_cases(&arms);
+        ec.relocs.push(Reloc { offset: ec.label_off[1], kind: RelocKind::Arm64PageOff12, target: RelocTarget::Func(forge_ir::FuncId(0)), addend: 0 });
+        assert_eq!(fold(&mut ec, false, true), 0);
+        // Stores and prefetches.
+        for w in [
+            enc_ldst_uimm(ldst_base_store(StoreOp::X64), 0, 1, 1),
+            enc_ldst_uimm(ldst_base_store(StoreOp::Q128), 0, 1, 1),
+            enc_ldst_uimm(ldst_base_store(StoreOp::F64), 0, 1, 1),
+            0xf980_0420,
+            enc_ldst_reg(ldst_base_load(LoadOp::X64), 0, 1, 2, 3, false),
+            enc_ldst_simm9(ldst_base_load(LoadOp::X64), 0, 1, 8) | 0x400, // post-index
+        ] {
+            assert_eq!(load_word(w), None, "{w:08x}");
+        }
+    }
+
+    #[test]
+    fn evenly_spaced_constants_are_arithmetic() {
+        let consts = |first: u64, step: u64| -> Vec<u32> {
+            (0..6).map(|i| first.wrapping_add(step.wrapping_mul(i))).map(|v| {
+                let mut words = Vec::new();
+                materialize_const(0, v, if v <= u64::from(u32::MAX) { Size::W } else { Size::X }, |w| words.push(w));
+                assert_eq!(words.len(), 1, "{v}");
+                words[0]
+            }).collect()
+        };
+        let (w, x) = (Size::W, Size::X);
+        let ext = |op, rn, amt| enc_alu_rrr_ext(op, x, 0, rn, 2, ExtOp::Uxtw, amt);
+        for (first, step, expected) in [
+            (0, 1, vec![enc_alu_rrr(AluOp::Orr, w, 0, 31, 2)]),
+            (0, 8, vec![enc_bfm(false, x, 0, 2, 61, 31)]),
+            (7, 1, vec![enc_alu_imm12(AluOp::Add, w, 0, 2, 7, false)]),
+            (u64::from(u32::MAX) - 5, 1, vec![enc_alu_imm12(AluOp::Sub, w, 0, 2, 6, false)]),
+            // The 64-bit subtraction would read the upper half of x2.
+            ((-5i64) as u64, 1, vec![enc_movwide(0, x, 16, 4, 0), ext(AluOp::Add, 16, 0)]),
+            (3, 4, vec![enc_movwide(2, w, 16, 3, 0), ext(AluOp::Add, 16, 2)]),
+            (90, (-8i64) as u64, vec![enc_movwide(2, w, 16, 90, 0), ext(AluOp::Sub, 16, 3)]),
+            (0, 10, vec![enc_movwide(2, w, 16, 10, 0), enc_alu3(Alu3Op::Umaddl, x, 0, 2, 16, 31)]),
+            (5, (-24i64) as u64, vec![enc_movwide(0, w, 16, 23, 0), enc_movwide(2, w, 17, 5, 0), enc_alu3(Alu3Op::Smaddl, x, 0, 2, 16, 17)]),
+        ] {
+            let mut expected = expected;
+            expected.push(RET);
+            assert_eq!(folded(&consts(first, step)), Some(expected), "{first} + {step}i");
+        }
     }
 }

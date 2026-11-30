@@ -1024,7 +1024,7 @@ fn exhaustive_jump_tables_do_not_test_the_unreachable_default() {
     use forge_ir::parse::parse_module;
     let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
     for unreachable in [false, true] {
-        let mut m = parse_module("func @dispatch(i64, i64) -> i64 export {\nblock0(tag: i64, p: i64):\n  switch tag, block5 [0: block1, 1: block2, 2: block3, 3: block4]\nblock1:\n  a = load.i64 p\n  return a\nblock2:\n  b = load.i64 p+8\n  return b\nblock3:\n  c = load.i64 p+16\n  return c\nblock4:\n  d = load.i64 p+24\n  return d\nblock5:\n  trap 1\n}\n").unwrap();
+        let mut m = parse_module("func @dispatch(i64, i64) -> i64 export {\nblock0(tag: i64, p: i64):\n  switch tag, block5 [0: block1, 1: block2, 2: block3, 3: block4]\nblock1:\n  a = load.i64 p\n  return a\nblock2:\n  b = load.i64 p+8\n  return b\nblock3:\n  c = load.i64 p+16\n  return c\nblock4:\n  d = load.i64 p+32\n  return d\nblock5:\n  trap 1\n}\n").unwrap();
         m.decls.unreachable_traps = unreachable;
         let f = m.body(m.decls.func_by_name("dispatch").unwrap()).unwrap();
         let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
@@ -1908,6 +1908,65 @@ block6:
 fn dense_switch() -> String {
     SPARSE_SWITCH.replace("@sparse", "@dense")
         .replace("2: block2, 5: block3, 8: block4, 11: block5", "1: block2, 2: block3, 3: block4, 4: block5")
+        // Unevenly spaced loads keep their arms.
+        .replace("p+32", "p+40")
+}
+
+/// `cases` arms that each `load` from `p + first + step * i`.
+#[allow(clippy::too_many_arguments)]
+fn load_switch(name: &str, sel: &str, base: u64, cases: i64, load: &str, first: i64, step: i64, float: bool) -> String {
+    use std::fmt::Write as _;
+    let ret = if float { "f64" } else { "i64" };
+    let miss = cases + 1;
+    let list = (0..cases).map(|i| format!("{}: block{}", base + i as u64, i + 1)).collect::<Vec<_>>().join(", ");
+    let mut ir = format!("func @{name}({sel}, i64) -> {ret} export {{\nblock0(tag: {sel}, p: i64):\n  switch tag, block{miss} [{list}]\n");
+    for i in 0..cases {
+        let off = first + step * i;
+        writeln!(ir, "block{}:\n  v{i} = {load} p{}{off}\n  return v{i}", i + 1, if off < 0 { "" } else { "+" }).unwrap();
+    }
+    let zero = if float { "fconst.f64 0x4058c00000000000" } else { "iconst.i64 99" };
+    write!(ir, "block{miss}:\n  miss = {zero}\n  return miss\n}}").unwrap();
+    ir
+}
+
+#[test]
+fn switches_over_evenly_spaced_loads_index_the_base() {
+    for triple in AARCH64_TARGETS {
+        for (src, asm, words) in [
+            (load_switch("f", "i64", 0, 4, "load.i64", 0, 8, false), "ldr x0, [x1, x0, lsl #3]", 5),
+            (load_switch("f", "i32", 0, 4, "load.i64", 0, 8, false), "ldr x0, [x1, w0, uxtw #3]", 5),
+            (load_switch("f", "i64", 0, 9, "load.f64", 0, 8, true), "ldr d0, [x1, x0, lsl #3]", 0),
+            (load_switch("f", "i64", 0, 4, "load.i64", 8, 16, false), "add x16, x1, x0, uxtx #4\nldr x0, [x16, #8]", 0),
+        ] {
+            let cf = compile_one(triple, &src, "f");
+            let w = code_words(&cf.code);
+            assert!(!w.contains(&enc_br(16)), "{triple}: {w:08x?}");
+            if words != 0 { assert!(w.len() <= words + 2, "{triple}: {w:08x?}"); }
+            // The load stays behind the bounds check.
+            let guard = w.iter().position(|w| w & 0xff00_0010 == 0x5400_0000).unwrap();
+            if let Some(expected) = assemble_for(triple, asm) {
+                let at = w.windows(expected.len()).position(|x| x == expected);
+                assert!(at.is_some_and(|at| at > guard), "{triple} {asm}: {w:08x?}");
+            }
+        }
+        for (first, step, asm) in [
+            (0i64, 1, "mov w0, w0"),
+            (0, 8, "ubfiz x0, x0, #3, #32"),
+            (3, 4, "mov w16, #3\nadd x0, x16, w0, uxtw #2"),
+            (90, -8, "mov w16, #90\nsub x0, x16, w0, uxtw #3"),
+            (-24, 8, "mov x16, #-24\nadd x0, x16, w0, uxtw #3"),
+            (5, -24, "mov w16, #-24\nmov w17, #5\nsmaddl x0, w0, w16, x17"),
+        ] {
+            let values: Vec<u64> = (0..6).map(|i| (first + step * i) as u64).collect();
+            let cf = compile_one(triple, &constant_cases("f", &[0, 1, 2, 3, 4, 5], &values), "f");
+            let w = code_words(&cf.code);
+            assert!(!w.contains(&enc_br(16)), "{triple}: {w:08x?}");
+            assert_eq!(w.len(), cf.num_insts as usize, "{triple}: {w:08x?}");
+            if let Some(expected) = assemble_for(triple, asm) {
+                assert!(w.windows(expected.len()).any(|x| x == expected), "{triple} {asm}: {w:08x?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -2043,6 +2102,30 @@ fn optimized_switches_execute_on_arm64() {
     };
     let mut decls = String::new();
     let mut checks = String::new();
+    for (i, (first, step)) in [(0i64, 1), (0, 8), (7, 1), (-5, 1), (3, 4), (90, -8), (-24, 8), (5, -24), (0, 10)].into_iter().enumerate() {
+        let name = format!("even_{i}");
+        let values: Vec<u64> = (0..6).map(|k| (first + step * k) as u64).collect();
+        emit(&name, &constant_cases(&name, &[2, 3, 4, 5, 6, 7], &values));
+        writeln!(decls, "int64_t {name}(uint32_t);").unwrap();
+        for k in -1..7 {
+            let expected = if (0..6).contains(&k) { first + step * k } else { 37 };
+            writeln!(checks, "assert({name}({}) == {expected});", k + 2).unwrap();
+        }
+        writeln!(checks, "assert({name}(0) == 37 && {name}(UINT32_MAX) == 37);").unwrap();
+    }
+    // Each word and its neighbours stay behind the guard: out of range
+    // reads nothing (the pointer is null).
+    for (i, (sel, base, first, step)) in [("i64", 0, 0, 8i64), ("i32", 0, 0, 8), ("i32", 5, 8, 16), ("i64", 5, 24, -8), ("i8", 3, -16, 8)].into_iter().enumerate() {
+        let name = format!("loads_{i}");
+        emit(&name, &load_switch(&name, sel, base, 4, "load.i64", first, step, false));
+        let ty = match sel { "i64" => "uint64_t", "i32" => "uint32_t", _ => "uint8_t" };
+        writeln!(decls, "uint64_t {name}({ty}, const uint64_t *);").unwrap();
+        for k in 0..4 {
+            let byte = first + step * k;
+            writeln!(checks, "assert({name}({}, words + 2) == words[{}]);", base as i64 + k, 2 + byte / 8).unwrap();
+        }
+        writeln!(checks, "assert({name}({}, 0) == 99 && {name}(({ty})-1, 0) == 99 && {name}(({ty})({base} - 1), 0) == 99);", base + 4).unwrap();
+    }
     for (i, values) in LOOKUP_VALUES.map(|(_, _, values)| values).into_iter()
         .chain([[0, 1, 0, 1], PAIR_VALUES]).enumerate()
     {
@@ -2078,6 +2161,7 @@ uint64_t sparse(uint32_t, const uint64_t *);
 uint64_t dense(uint32_t, const uint64_t *);
 uint64_t holed(uint32_t);
 int main(void) {{
+  const uint64_t words[] = {{1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011}};
   {checks}
   const uint64_t mixed_values[] = {{8, 16, 32, 64, 104, 32, 106}};
   for (unsigned i = 0; i < 7; ++i) {{
@@ -2100,12 +2184,12 @@ int main(void) {{
   assert(nonzero_targets(64) == 69 && nonzero_targets(65) == 69 && nonzero_targets(UINT64_MAX) == 69);
   for (unsigned i = 0; i <= UINT8_MAX; ++i)
     assert(switch_args(i, 17, 26) == (i == 1 || i == 3 || i == 5 ? 17 : 26));
-  const uint64_t data[] = {{10, 11, 12, 13, 14}};
+  const uint64_t data[] = {{10, 11, 12, 13, 14, 15}};
   for (uint32_t i = 0; i < 15; ++i)
     assert(sparse(i, data) == (i == 0 ? 10 : i == 2 ? 11 : i == 5 ? 12 : i == 8 ? 13 : i == 11 ? 14 : 99));
   assert(sparse(UINT32_MAX, data) == 99);
   for (uint32_t i = 0; i < 25; ++i)
-    assert(dense(i, data) == (i < 5 ? data[i] : 99));
+    assert(dense(i, data) == (i < 4 ? data[i] : i == 4 ? 15 : 99));
   for (uint32_t i = 9; i <= 17; ++i)
     assert(holed(i) == (i >= 10 && i <= 12 ? i - 9 : i >= 14 && i <= 16 ? i - 10 : 37));
   return 0;
