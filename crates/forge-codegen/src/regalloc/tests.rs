@@ -1762,3 +1762,55 @@ fn slots_of_calls_in_a_row_share_the_frame() {
     RegAllocator::new().run(&f, &e, &mut o).unwrap();
     assert_eq!(o.num_spill_slots, 2, "{:?}", o.edits);
 }
+
+/// The loop each block is in, as (first, last) of the innermost one.
+fn loops_of(succs: &[&[u32]]) -> Vec<Option<(u32, u32)>> {
+    let mut f = RaFunc::default();
+    let mut ra = RegAllocator::new();
+    for s in succs {
+        f.begin_block();
+        f.add_inst(0, 0, NO_CLOBBER);
+        s.iter().for_each(|&x| f.add_succ(x));
+    }
+    ra.pred_start.push(0);
+    for b in 0..succs.len() as u32 {
+        ra.preds.extend((0..succs.len() as u32).filter(|&p| succs[p as usize].contains(&b)));
+        ra.pred_start.push(ra.preds.len() as u32);
+    }
+    ra.find_loops(&f);
+    (0..succs.len()).map(|b| Some(ra.loop_inner[b]).filter(|&h| h != NONE).map(|h| (h, ra.loop_end[h as usize]))).collect()
+}
+
+#[test]
+fn rarely_run_blocks_at_the_end_do_not_make_loops() {
+    // B4, at the end, jumps back to the code it left.
+    assert_eq!(loops_of(&[&[1, 4], &[2], &[3], &[], &[2]]), [None; 5]);
+    // The same in a loop (B1 to B3): the loop ends at its own jump back.
+    let l = Some((1, 3));
+    assert_eq!(loops_of(&[&[1], &[2, 5], &[3], &[1, 4], &[], &[2]]), [None, l, l, l, None, None]);
+    // One goes around again: the loop still ends at the last jump back of
+    // the blocks before the rarely run ones.
+    let got = loops_of(&[&[1], &[2, 5], &[3], &[1, 4], &[], &[6, 7], &[2], &[1]]);
+    assert_eq!(got, [None, l, l, l, None, None, None, None]);
+    // Into a loop, from before it.
+    let l = Some((2, 3));
+    assert_eq!(loops_of(&[&[1, 5], &[2], &[3, 4], &[2], &[], &[2]]), [None, None, l, l, None, None]);
+    // A loop among the rarely run blocks is one.
+    let l = Some((3, 5));
+    assert_eq!(loops_of(&[&[1, 3], &[2], &[], &[4], &[5, 6], &[3], &[1]]), [None, None, None, l, l, l, None]);
+    // The only way around a loop, whatever is done out of line elsewhere.
+    let l = Some((2, 5));
+    assert_eq!(loops_of(&[&[1, 6], &[2], &[3, 4], &[5], &[5], &[2, 7], &[1], &[]]), [None, None, l, l, l, l, None, None]);
+}
+
+#[test]
+fn loops_laid_out_below_their_body_are_loops() {
+    // B0 jumps to the test B3, which goes back to the body.
+    let l = Some((1, 3));
+    assert_eq!(loops_of(&[&[3], &[2], &[3], &[1, 4], &[]]), [None, l, l, l, None]);
+    // With a rarely run block that goes back into the body.
+    assert_eq!(loops_of(&[&[3], &[2, 5], &[3], &[1, 4], &[], &[2]]), [None, l, l, l, None, None]);
+    // Through an edge block after the test.
+    let l = Some((1, 4));
+    assert_eq!(loops_of(&[&[3], &[2], &[3], &[4, 5], &[1], &[]]), [None, l, l, l, l, None]);
+}

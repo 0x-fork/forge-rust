@@ -1380,8 +1380,10 @@ pub struct RegAllocator {
     preds: Vec<u32>,
     block_mark: Vec<u32>,
     worklist: Vec<u32>,
+    /// Per entry of `RaFunc::succs`: see [`RegAllocator::find_loop_edges`].
+    loop_edge: Vec<bool>,
     /// Loops, taken from the linear block order: a block that is the target
-    /// of a backward edge heads the loop of all blocks up to the last such
+    /// of a backward edge (a `loop_edge`) heads the loop of all blocks up to the last such
     /// edge. Per block: the last block of the loop it heads (or NONE), the
     /// header of the innermost loop it is in (itself for a header), and for
     /// a header the header of the enclosing loop.
@@ -1535,11 +1537,16 @@ impl RegAllocator {
         self.block_start.extend(f.blocks.iter().map(|b| 2 * b.inst_start));
         self.block_weight.clear();
         self.block_weight.resize(nb, 1);
+        if !(0..nb).any(|b| f.block_succs(b).iter().any(|&s| s as usize <= b)) {
+            return;
+        }
+        self.find_loop_edges(f);
         let mut any = false;
         for b in 0..nb {
-            for &s in f.block_succs(b) {
-                let e = &mut self.loop_end[s as usize];
-                if s as usize <= b && (*e == NONE || (*e as usize) < b) {
+            let bl = &f.blocks[b];
+            for k in bl.succ_start as usize..(bl.succ_start + bl.succ_len) as usize {
+                let e = &mut self.loop_end[f.succs[k] as usize];
+                if self.loop_edge[k] && (*e == NONE || (*e as usize) < b) {
                     *e = b as u32;
                     any = true;
                 }
@@ -1576,9 +1583,10 @@ impl RegAllocator {
         self.back_pos.clear();
         self.back_pos.resize(nb, NONE);
         for b in (0..nb).rev() {
-            for &s in f.block_succs(b) {
-                if s as usize <= b {
-                    stack[s as usize] = 2 * f.blocks[b].inst_end;
+            let bl = &f.blocks[b];
+            for k in bl.succ_start as usize..(bl.succ_start + bl.succ_len) as usize {
+                if self.loop_edge[k] {
+                    stack[f.succs[k] as usize] = 2 * bl.inst_end;
                 }
             }
             let h = self.loop_inner[b];
@@ -1588,6 +1596,91 @@ impl RegAllocator {
         }
         stack.clear();
         self.worklist = stack;
+    }
+
+    /// Which edges (as indices into `f.succs`) close a loop in the linear
+    /// block order. Not every backward edge does: a block laid out at the
+    /// end because it rarely runs (a call that grows a buffer, say) jumps
+    /// back to the code it left. Taken for a loop, all between the two would
+    /// seem to run many times, and every loop around the place it goes back
+    /// to would seem to last to the end of the function: a value would be
+    /// kept from being spilled for a next turn that never comes, and
+    /// reloads would be put where a loop does not start.
+    ///
+    /// A backward edge closes a loop when a depth-first search finds its
+    /// target still open (it goes to a loop's header), or when it enters
+    /// the body of a loop whose header was moved below it. A header jumped
+    /// to from the rarely run blocks too ends its loop at the last of the
+    /// other jumps.
+    fn find_loop_edges(&mut self, f: &RaFunc) {
+        let nb = f.blocks.len();
+        self.loop_edge.clear();
+        self.loop_edge.resize(f.succs.len(), false);
+        // Depth-first search. Per block: 0 not seen, 1 open, 2 done.
+        let mut state = vec![0u8; nb];
+        // Per loop header, the first block that jumps back to it.
+        let mut latch = vec![NONE; nb];
+        let mut work: Vec<(u32, u32)> = Vec::new();
+        state[0] = 1;
+        work.push((0, f.blocks[0].succ_start));
+        while let Some((b, k)) = work.last_mut() {
+            let bl = &f.blocks[*b as usize];
+            if *k == bl.succ_start + bl.succ_len {
+                state[*b as usize] = 2;
+                work.pop();
+                continue;
+            }
+            let s = f.succs[*k as usize];
+            if state[s as usize] == 1 {
+                self.loop_edge[*k as usize] = s <= *b;
+                latch[s as usize] = latch[s as usize].min(*b);
+            }
+            *k += 1;
+            if state[s as usize] == 0 {
+                state[s as usize] = 1;
+                work.push((s, f.blocks[s as usize].succ_start));
+            }
+        }
+        // The test of a loop laid out below the body: its header, or one
+        // of the few blocks right after it that only it leads to.
+        let enters_body = |b: u32, s: u32| {
+            let mut h = b;
+            while latch[h as usize] == NONE {
+                let (ps, pe) = (self.pred_start[h as usize] as usize, self.pred_start[h as usize + 1] as usize);
+                if pe - ps != 1 || self.preds[ps] >= h || b - self.preds[ps] > 4 {
+                    return false;
+                }
+                h = self.preds[ps];
+            }
+            (s..h).contains(&latch[h as usize])
+        };
+        // The first block that jumps back to where it came from; the
+        // rarely run blocks are the last.
+        let mut cold = NONE;
+        for b in 0..nb as u32 {
+            let bl = &f.blocks[b as usize];
+            for k in bl.succ_start..bl.succ_start + bl.succ_len {
+                let s = f.succs[k as usize];
+                if s <= b && !self.loop_edge[k as usize] {
+                    self.loop_edge[k as usize] = state[b as usize] == 0 || enters_body(b, s);
+                    if !self.loop_edge[k as usize] {
+                        cold = cold.min(b);
+                    }
+                }
+            }
+        }
+        if cold == NONE {
+            return;
+        }
+        for b in cold..nb as u32 {
+            let bl = &f.blocks[b as usize];
+            for k in bl.succ_start..bl.succ_start + bl.succ_len {
+                let s = f.succs[k as usize];
+                if s < cold && (latch[s as usize] < cold) {
+                    self.loop_edge[k as usize] = false;
+                }
+            }
+        }
     }
 
     /// Where to reload a value that waits in its slot from `lo` to a use at
