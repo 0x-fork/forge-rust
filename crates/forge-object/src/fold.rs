@@ -360,6 +360,17 @@ pub(crate) fn content_keys(decls: &ModuleDecls, dcanon: &[u32]) -> Vec<Option<u1
         .collect()
 }
 
+/// A 128-bit key of `bytes`: like [`content_keys`], without relocations.
+pub(crate) fn bytes_key(bytes: &[u8]) -> u128 {
+    use std::hash::Hasher;
+    let mut h = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
+    h[1].write_u8(0x5a);
+    for h in &mut h {
+        h.write(bytes);
+    }
+    ((h[0].finish() as u128) << 64) | h[1].finish() as u128
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

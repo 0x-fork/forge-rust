@@ -33,6 +33,15 @@ fn x86_reloc_type(kind: RelocKind) -> Option<u8> {
     })
 }
 
+/// `prefix` and 22 digits of 6 bits: the object's string table is sorted.
+fn keyed_name(prefix: &[u8], key: u128) -> Vec<u8> {
+    const DIGITS: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+    let mut name = Vec::with_capacity(prefix.len() + 22);
+    name.extend_from_slice(prefix);
+    name.extend((0..22).map(|n| DIGITS[(key >> (6 * n)) as usize & 63]));
+    name
+}
+
 pub(crate) fn write(
     triple: &Triple,
     decls: &ModuleDecls,
@@ -230,11 +239,7 @@ pub(crate) fn write(
         if let Some(k) = keys[i] {
             by_key.insert(k, i);
             let s = obj.symbol_mut(sym);
-            s.name.reserve_exact(10 + 22);
-            s.name.extend_from_slice(b"l_forge.c.");
-            // 22 digits of 6 bits: the object's string table is sorted.
-            const DIGITS: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
-            s.name.extend((0..22).map(|n| DIGITS[(k >> (6 * n)) as usize & 63]));
+            s.name = keyed_name(b"l_forge.c.", k);
             s.scope = SymbolScope::Linkage;
             s.weak = true;
         } else if let Some(suffix) = local_suffix {
@@ -492,9 +497,13 @@ pub(crate) fn write(
             };
             // Call-site and landing-pad offsets are relative to each function.
             // Equal tables can use one atom even when their functions differ.
+            let keyed = opts.fold_identical && std::env::var_os("FORGE_NO_LSDA_KEYS").is_none();
             let mut tables = FxHashMap::default();
             for (at, k) in lsda_relocs {
                 let table = funcs[k].1.lsda.as_slice();
+                // The tables have no relocations: another object's table
+                // with the same bytes is the same table.
+                let key = keyed.then(|| crate::fold::bytes_key(table));
                 let sym = *tables.entry(table).or_insert_with(|| {
                     let sym = obj.add_symbol(Symbol {
                         name: format!("GCC_except_table{k}").into_bytes(),
@@ -507,7 +516,14 @@ pub(crate) fn write(
                         flags: SymbolFlags::None,
                     });
                     // Linker-private: not in the linked symbol table.
-                    obj.symbol_mut(sym).name = format!("lGCC_except_table{k}").into_bytes();
+                    let s = obj.symbol_mut(sym);
+                    if let Some(key) = key {
+                        s.name = keyed_name(b"l_forge.e.", key);
+                        s.scope = SymbolScope::Linkage;
+                        s.weak = true;
+                    } else {
+                        s.name = format!("lGCC_except_table{k}").into_bytes();
+                    }
                     obj.add_symbol_data(sym, et, table, crate::lsda_align(table));
                     sym
                 });
@@ -659,6 +675,39 @@ block0(v0: i64):
         let refs: Vec<_> = unwind.relocations().filter(|(at, _)| at % 32 == 24).map(|(_, r)| (r.target(), r.addend())).collect();
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0], refs[1]);
+    }
+
+    /// The linker keeps one table of all the objects that have it: a weak
+    /// private definition named after its contents.
+    #[test]
+    fn exception_tables_are_named_after_their_contents() {
+        let m = forge_ir::parse::parse_module(IR).unwrap();
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let tables = |name: &str, word: u32, pad: u32, fold_identical: bool| {
+            let cf = CompiledFunction {
+                code: [word, 0xd65f03c0].into_iter().flat_map(u32::to_le_bytes).collect(),
+                align: 4,
+                unwind: UnwindInfo::CompactUnwind(0x0400_0000),
+                lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite { start: 0, len: 4, pad, catch: false }], 8),
+                ..Default::default()
+            };
+            let funcs = [(m.decls.func_by_name(name).unwrap(), cf)];
+            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical }).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let sec = obj.section_by_name("__gcc_except_tab").unwrap().index();
+            let syms: Vec<_> = obj.symbols().filter(|s| s.section_index() == Some(sec)).collect();
+            assert_eq!(syms.len(), 1);
+            assert_eq!((syms[0].is_weak(), syms[0].is_global()), (fold_identical, fold_identical));
+            if fold_identical {
+                assert_eq!(syms[0].scope(), SymbolScope::Linkage); // not exported by the linked image
+            }
+            syms[0].name().unwrap().to_string()
+        };
+        let key = tables("a", 0xd63f0000, 4, true);
+        assert!(key.starts_with("l_forge.e.") && key.len() == 32, "{key}");
+        assert_eq!(tables("b", 0xd63f0020, 4, true), key);
+        assert_ne!(tables("b", 0xd63f0020, 8, true), key);
+        assert_eq!(tables("a", 0xd63f0000, 4, false), "lGCC_except_table0");
     }
 
     #[test]
