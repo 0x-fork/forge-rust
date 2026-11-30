@@ -49,12 +49,15 @@ impl Cfg {
                 Destinations::None => {}
                 Destinations::One(s) => succ_data.push(s),
                 Destinations::Two(a, b) => succ_data.extend([a, b]),
-                Destinations::Switch(t) => {
+                Destinations::Switch(t) if t.cases.len() < LARGE_SWITCH => {
                     for s in switch_targets(t) {
                         if !succ_data[start..].contains(&s) {
                             succ_data.push(s);
                         }
                     }
+                }
+                Destinations::Switch(t) => {
+                    BlockMarks::with(n, |marks| succ_data.extend(switch_targets(t).filter(|&s| marks.insert(s))));
                 }
             }
             for &s in &succ_data[start..] {
@@ -106,6 +109,9 @@ impl Cfg {
                 Destinations::None => expected.is_empty(),
                 Destinations::One(s) => expected == [s],
                 Destinations::Two(a, b) => expected == [a, b],
+                Destinations::Switch(t) if t.cases.len() >= LARGE_SWITCH => BlockMarks::with(f.blocks.len(), |marks| {
+                    switch_targets(t).filter(|&s| marks.insert(s)).eq(expected.iter().copied())
+                }),
                 Destinations::Switch(t) => {
                     let mut matched = 0;
                     for s in switch_targets(t) {
@@ -163,6 +169,46 @@ impl<'a> Destinations<'a> {
 
 fn switch_targets(t: &SwitchData) -> impl Iterator<Item = Block> + '_ {
     t.cases.iter().map(|(_, bc)| bc.block).chain(std::iter::once(t.default.block))
+}
+
+/// A switch with this many cases is searched for duplicate destinations
+/// with [`BlockMarks`] instead of by scanning the earlier ones.
+const LARGE_SWITCH: usize = 24;
+
+/// A set of blocks that empties in constant time: a block is in it when
+/// its stamp is the current generation.
+#[derive(Default)]
+struct BlockMarks {
+    stamps: Vec<u32>,
+    generation: u32,
+}
+
+impl BlockMarks {
+    /// Calls `g` with an empty set for blocks below `n`, in storage that
+    /// the thread keeps.
+    fn with<T>(n: usize, g: impl FnOnce(&mut BlockMarks) -> T) -> T {
+        thread_local!(static MARKS: std::cell::RefCell<BlockMarks> = std::cell::RefCell::default());
+        MARKS.with_borrow_mut(|marks| {
+            marks.reset(n);
+            g(marks)
+        })
+    }
+
+    fn reset(&mut self, n: usize) {
+        if self.stamps.len() < n {
+            self.stamps.resize(n, 0);
+        }
+        self.generation = self.generation.checked_add(1).unwrap_or_else(|| {
+            self.stamps.fill(0);
+            1
+        });
+    }
+
+    /// Was `b` not in the set?
+    #[inline]
+    fn insert(&mut self, b: Block) -> bool {
+        std::mem::replace(&mut self.stamps[b.index()], self.generation) != self.generation
+    }
 }
 
 /// Per-block lists stored flat; indexing by block index gives the list.
@@ -474,6 +520,66 @@ mod tests {
                 assert_eq!(cfg.is_current(&f), cfg.succs(entry) == expected, "{old:?} -> {new:?}");
             }
         }
+    }
+
+    #[test]
+    fn large_switches_keep_the_first_occurrence_of_each_destination() {
+        let mut seed = 7u32;
+        for cases in (LARGE_SWITCH - 2..LARGE_SWITCH + 3).chain([100, 3000]) {
+            for distinct in [1, 2, 5, 40, 2000] {
+                let mut f = Function::default();
+                let entry = f.append_block();
+                let cond = f.append_block_param(entry, crate::Type::I32);
+                let blocks: Vec<Block> = (0..distinct).map(|_| f.append_block()).collect();
+                let mut dest = || {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    BlockCall { block: blocks[(seed >> 8) as usize % distinct], args: ValueList::EMPTY }
+                };
+                let data = SwitchData { cases: (0..cases as u64).map(|k| (k, dest())).collect(), default: dest() };
+                let mut expected = Vec::new();
+                for b in switch_targets(&data) {
+                    if !expected.contains(&b) {
+                        expected.push(b);
+                    }
+                }
+                f.switches.push(data);
+                let t = f.make_inst(InstData::Switch { arg: cond, table: SwitchRef(0) }, &[]);
+                f.append_inst(entry, t);
+                let cfg = Cfg::compute(&f);
+                assert_eq!(cfg.succs(entry), expected);
+                for &b in &blocks {
+                    assert_eq!(cfg.preds(b).len(), usize::from(expected.contains(&b)));
+                }
+                assert!(cfg.is_current(&f));
+                // The same destinations in another order, one less, one more.
+                let last = f.switches[0].cases.len() - 1;
+                f.switches[0].cases.swap(0, last);
+                let order: Vec<_> = switch_targets(&f.switches[0]).fold(Vec::new(), |mut v, b| {
+                    if !v.contains(&b) { v.push(b); }
+                    v
+                });
+                assert_eq!(cfg.is_current(&f), order == expected);
+                f.switches[0].cases.swap(0, last);
+                assert!(cfg.is_current(&f));
+                let extra = f.append_block();
+                f.switches[0].default.block = extra;
+                let fewer = Cfg::compute(&f);
+                assert_eq!(fewer.succs(entry).last(), Some(&extra));
+                assert!(!cfg.is_current(&f));
+            }
+        }
+    }
+
+    #[test]
+    fn block_marks_forget_earlier_generations() {
+        let mut marks = BlockMarks { generation: u32::MAX - 1, ..Default::default() };
+        for n in [3, 3, 8, 2] {
+            marks.reset(n);
+            for b in 0..n as u32 {
+                assert!(marks.insert(Block(b)) && !marks.insert(Block(b)));
+            }
+        }
+        assert_eq!(marks.generation, 3);
     }
 
     #[test]

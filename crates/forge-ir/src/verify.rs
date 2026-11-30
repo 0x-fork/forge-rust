@@ -79,22 +79,29 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
         }
     }
 
-    let cfg = Cfg::compute(f);
-    if !cfg.preds(entry).is_empty() {
-        return err("entry block has predecessors".into());
-    }
-    let dt = DomTree::compute(f, &cfg);
+    // One block that ends the function dominates itself only.
+    let single = f.layout.len() == 1 && matches!(f.terminator(entry).map(|t| f.inst(t)), Some(InstData::Return { .. } | InstData::Trap { .. }));
+    let dt = if single {
+        None
+    } else {
+        let cfg = Cfg::compute(f);
+        if !cfg.preds(entry).is_empty() {
+            return err("entry block has predecessors".into());
+        }
+        Some(DomTree::compute(f, &cfg))
+    };
+    let dominates = |a: Block, b: Block| dt.as_ref().map_or(a == b, |dt| dt.dominates(a, b));
 
     // Is `v` available at instruction `user` (in block `ub`)?
     let available = |v: Value, ub: Block, upos: u32| -> bool {
         match f.value_def(v) {
-            ValueDef::Param(b, _) => in_layout.contains(b.index()) && dt.dominates(b, ub),
+            ValueDef::Param(b, _) => in_layout.contains(b.index()) && dominates(b, ub),
             ValueDef::Result(di, _) => {
                 let db = inst_block[di.index()];
                 if !db.is_valid() {
                     return false;
                 }
-                if db == ub { inst_pos[di.index()] < upos } else { dt.dominates(db, ub) }
+                if db == ub { inst_pos[di.index()] < upos } else { dominates(db, ub) }
             }
             ValueDef::Alias(_) => false,
         }
@@ -392,4 +399,59 @@ fn check_call(f: &Function, sig: &Signature, args: &[Value], inst: Inst) -> Opti
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_block_is_checked_by_position() {
+        let parse = |body: &str| {
+            let m = crate::parse::parse_module(&format!("func @f(i64) -> i64 export {{\nblock0(x: i64):\n{body}}}\n")).unwrap();
+            m.bodies.into_iter().flatten().next().unwrap()
+        };
+        let body = " a = iadd x, x\n b = imul a, x\n return b\n";
+        let good = parse(body);
+        verify_function(&good, None).unwrap();
+        verify_function(&parse(" trap 1\n"), None).unwrap();
+        let entry = good.entry_block().unwrap();
+        let insts = good.block_insts(entry).to_vec();
+        let message = |f: &Function| verify_function(f, None).unwrap_err().msg;
+
+        // Use before definition, and of its own result.
+        let mut f = good.clone();
+        f.blocks[entry.index()].insts.swap(0, 1);
+        assert!(message(&f).contains("does not dominate"), "{}", message(&f));
+        let mut f = good.clone();
+        let own = f.first_result(insts[0]);
+        let InstData::Binary { args, .. } = &mut f.insts[insts[0].index()] else { panic!() };
+        args[1] = own;
+        assert!(message(&f).contains("does not dominate"), "{}", message(&f));
+
+        // A result whose instruction is in no block, and a parameter of a
+        // block that is not in the layout.
+        let mut f = good.clone();
+        f.blocks[entry.index()].insts.remove(0);
+        assert!(message(&f).contains("does not dominate"), "{}", message(&f));
+        let mut f = good.clone();
+        let detached = f.append_block();
+        let p = f.append_block_param(detached, Type::I64);
+        f.layout.retain(|&b| b != detached);
+        let InstData::Binary { args, .. } = &mut f.insts[insts[1].index()] else { panic!() };
+        args[1] = p;
+        assert!(message(&f).contains("does not dominate"), "{}", message(&f));
+
+        // Structure and types are still checked.
+        let mut f = good.clone();
+        f.blocks[entry.index()].insts.pop();
+        assert!(message(&f).contains("terminator placement"), "{}", message(&f));
+        let mut f = good.clone();
+        let t = *insts.last().unwrap();
+        f.insts[t.index()] = InstData::Jump { dest: BlockCall { block: entry, args: ValueList::EMPTY } };
+        assert!(message(&f).contains("entry block has predecessors"), "{}", message(&f));
+        let mut f = good;
+        f.insts[t.index()] = InstData::Return { args: ValueList::EMPTY };
+        assert!(verify_function(&f, None).is_err());
+    }
 }
