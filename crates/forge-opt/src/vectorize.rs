@@ -381,6 +381,109 @@ pub(crate) fn vunary_shape(op: UnaryOp, from: Type, to: Type) -> Option<VecShape
     ok.then_some(shape)
 }
 
+/// Where an address comes from, for the elision of an overlap check.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Root {
+    /// Not reached yet (optimistic).
+    Top,
+    /// Nothing it is computed from is a `noalias` param.
+    Plain,
+    /// This `noalias` param on every path, plus plain offsets.
+    Param(u32),
+    Mixed,
+}
+
+impl Root {
+    fn proven(self) -> bool {
+        matches!(self, Root::Plain | Root::Param(_))
+    }
+
+    fn join(self, o: Root) -> Root {
+        match (self, o) {
+            (Root::Top, r) | (r, Root::Top) => r,
+            (a, b) if a == b => a,
+            _ => Root::Mixed,
+        }
+    }
+}
+
+/// The [`Root`] of every value, at the fixpoint over all edges.
+///
+/// `AliasInfo` bounds its rounds and does not carry what its last one finds
+/// to dependent values: a pointer handed along by loop params may keep the
+/// root of its first source. Wherever this analysis says `Plain` or
+/// `Param(i)`, the root in `AliasInfo` is none, `i` or mixed, never another
+/// param, so its answer can be trusted. `None`: no fixpoint within the
+/// budget.
+fn noalias_roots(f: &Function, cfg: &Cfg) -> Option<Vec<Root>> {
+    const MAX_ROUNDS: usize = 64;
+    let entry = f.entry_block()?;
+    let rpo = forge_ir::analysis::reverse_postorder(f, cfg);
+    let mut root = vec![Root::Top; f.values.len()];
+    for (k, &p) in f.block_params(entry).iter().enumerate() {
+        root[p.index()] = if f.noalias_args.contains(&(k as u32)) { Root::Param(k as u32) } else { Root::Plain };
+    }
+    for _ in 0..MAX_ROUNDS {
+        let mut changed = false;
+        for &b in &rpo {
+            for &i in f.block_insts(b) {
+                if f.num_results(i) == 0 {
+                    continue;
+                }
+                let get = |v: Value| root[f.resolve(v).index()];
+                let r = match *f.inst(i) {
+                    // What memory holds is covered by the capture of params.
+                    InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::Icmp { .. } | InstData::Fcmp { .. } => Root::Plain,
+                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => get(arg),
+                    InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => match (get(x), get(y)) {
+                        (Root::Top, _) | (_, Root::Top) => Root::Top,
+                        (Root::Plain, r) | (r, Root::Plain) => r,
+                        _ => Root::Mixed,
+                    },
+                    InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => match (get(x), get(y)) {
+                        (Root::Top, _) | (_, Root::Top) => Root::Top,
+                        (r, Root::Plain) => r,
+                        // A pointer difference: added to one pointer it may
+                        // give one into the other object.
+                        _ => Root::Mixed,
+                    },
+                    InstData::Select { args: [x, y], .. } => get(x).join(get(y)),
+                    _ => {
+                        let mut r = Root::Plain;
+                        f.for_each_arg(i, |v| {
+                            r = match (r, get(v)) {
+                                (Root::Mixed, _) | (_, Root::Mixed | Root::Param(_)) => Root::Mixed,
+                                (Root::Top, _) | (_, Root::Top) => Root::Top,
+                                _ => Root::Plain,
+                            }
+                        });
+                        r
+                    }
+                };
+                for v in f.inst_results(i) {
+                    changed |= root[v.index()] != r;
+                    root[v.index()] = r;
+                }
+            }
+            let Some(t) = f.terminator(b) else { continue };
+            for e in 0..num_edges(f, t) {
+                let bc = edge(f, t, e);
+                let args = f.list(bc.args);
+                for (k, &p) in f.block_params(bc.block).iter().enumerate() {
+                    let a = args.get(k).map_or(Root::Mixed, |&a| root[f.resolve(a).index()]);
+                    let r = root[p.index()].join(a);
+                    changed |= root[p.index()] != r;
+                    root[p.index()] = r;
+                }
+            }
+        }
+        if !changed {
+            return Some(root);
+        }
+    }
+    None
+}
+
 fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> {
     let b = if blocks[0] == h { blocks[1] } else { blocks[0] };
     if b == h || !f.blocks[b.index()].params.is_empty() || cfg.preds(b) != [h] {
@@ -586,7 +689,7 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
         };
         (i, store, (addr, offset), loc(f, addr, offset as i64, u64::MAX))
     }).collect();
-    let mut alias = None;
+    let mut alias: Option<(AliasInfo, Option<Vec<Root>>)> = None;
     for (si, &(s, st, sa, sl)) in accesses.iter().enumerate() {
         if !st {
             continue;
@@ -601,12 +704,16 @@ fn analyze(f: &Function, cfg: &Cfg, h: Block, blocks: &[Block]) -> Option<Plan> 
                 (Base::Slot(_), Base::Sym(_)) | (Base::Sym(_), Base::Slot(_)) => true,
                 _ => false,
             };
-            if distinct
-                || (!f.noalias_args.is_empty()
-                    // These ranges cover all iterations. Only object-level
-                    // disjointness suffices, even if single lanes are apart.
-                    && !alias.get_or_insert_with(|| AliasInfo::compute(f)).may_alias(&sl, &al))
-            {
+            let mut apart = || {
+                let (alias, roots) = alias.get_or_insert_with(|| (AliasInfo::compute(f), noalias_roots(f, cfg)));
+                // The ranges cover all iterations. Only object-level
+                // disjointness suffices, even if single lanes are apart.
+                [sl.base, al.base].iter().all(|b| match *b {
+                    Base::Val(v) => roots.as_ref().is_some_and(|r| r[v.index()].proven()),
+                    _ => true,
+                }) && !alias.may_alias(&sl, &al)
+            };
+            if distinct || (!f.noalias_args.is_empty() && apart()) {
                 continue;
             }
             checks.push((s, a));
@@ -1215,5 +1322,96 @@ block0(displacement: i64, n: i64):
     fn volatile_reads_block_vectorization_even_when_unused() {
         let source = LOOP.replace("  x = load", "  observed = load.i32 volatile from\n  x = load");
         assert!(!optimize(&source).2);
+    }
+
+    /// `kernel(dst, src, n)` with both pointers `noalias`: an outer loop hands
+    /// `p` (at first `dst`) along, the inner one stores `src[i] + 7` through
+    /// `p[i + 1]`.
+    fn carried(params: &str, entry: &str, latch: &str, setup: &str) -> String {
+        format!(r#"
+data @bytes local data align 16 zero 512
+data @cell local data align 8 zero 8
+func @kernel(i64, i64, i64) local {{
+  noalias_args 0 1
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+{setup}  jump block1(zero, {entry})
+block1(round: i64, {params}):
+  outer = iconst.i64 16
+  again = icmp ult round, outer
+  brif again, block2(zero), block5
+block2(i: i64):
+  go = icmp ult i, n
+  brif go, block3, block4
+block3:
+  shift = iconst.i64 2
+  offset = ishl i, shift
+  from = iadd src, offset
+  to = iadd p0, offset
+  x = load.i32 from
+  seven = iconst.i32 7
+  y = iadd x, seven
+  store y, to+4
+  next = iadd i, one
+  jump block2(next)
+block4:
+  following = iadd round, one
+  {latch}
+block5:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(displacement: i64, n: i64):
+  src = symbol_addr @bytes
+  dst = iadd src, displacement
+  call @kernel(dst, src, n)
+  return
+}}
+"#)
+    }
+
+    fn check_carried(source: &str, checks: usize) {
+        let (original, optimized, changed) = optimize(source);
+        assert!(changed);
+        let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+        let found = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Ule, .. })).count();
+        assert_eq!(found, checks, "{f}");
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in [0, 7, 8, 17, 32] {
+            let args = [Val::i64(256), Val::i64(n)];
+            let before = run_outcome(&original, driver, &args, 100_000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_long_chain_of_loop_params_reaching_the_source_keeps_the_guard() {
+        // `p0` is `dst` for eleven rounds, then `src`: the facts need one
+        // round of propagation per link.
+        let params: Vec<_> = (0..12).map(|k| format!("p{k}: i64")).collect();
+        let shifted: Vec<_> = (1..12).chain([11]).map(|k| format!("p{k}")).collect();
+        let latch = format!("jump block1(following, {})", shifted.join(", "));
+        let entry = format!("{}src", "dst, ".repeat(11));
+        check_carried(&carried(&params.join(", "), &entry, &latch, ""), 2);
+        // The same chain without the second source needs none.
+        check_carried(&carried(&params.join(", "), &format!("{}dst", "dst, ".repeat(11)), &latch, ""), 0);
+    }
+
+    #[test]
+    fn a_reloaded_pointer_merged_with_a_param_keeps_the_guard() {
+        // The entry edge carries `src` through memory: no root of its own.
+        let setup = "  slot = symbol_addr @cell\n  store src, slot\n  reloaded = load.i64 slot\n";
+        check_carried(&carried("p0: i64", "reloaded", "jump block1(following, dst)", setup), 2);
+        let direct = "jump block1(following, src)";
+        check_carried(&carried("p0: i64", "dst", direct, ""), 2);
+    }
+
+    #[test]
+    fn a_pointer_difference_keeps_the_guard() {
+        // `dst + (src - dst)` is `src`.
+        let latch = "gap = isub src, dst\n  across = iadd dst, gap\n  jump block1(following, across)";
+        check_carried(&carried("p0: i64", "dst", latch, ""), 2);
     }
 }
