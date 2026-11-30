@@ -103,13 +103,18 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         }
         sym::volatile_copy_memory | sym::volatile_copy_nonoverlapping_memory => {
             args!(fx, args => (dst, src, count));
-            let elem = fx.layout_of(generic_args.type_at(0)).size.bytes();
+            let elem = fx.layout_of(generic_args.type_at(0));
             let (d, s, c) = (dst.load_scalar(fx), src.load_scalar(fx), count.load_scalar(fx));
-            let bytes = fx.bcx.imul_imm(c, elem as i64);
-            let kind = if intrinsic == sym::volatile_copy_memory { MemOpKind::Move } else { MemOpKind::Copy };
-            fx.bcx.memop(kind, d, s, bytes);
+            let overlap = intrinsic == sym::volatile_copy_memory;
+            volatile::copy(&mut fx.bcx, overlap, d, s, c, elem.size.bytes(), elem.align.bytes());
         }
-        sym::write_bytes | sym::volatile_set_memory => {
+        sym::volatile_set_memory => {
+            args!(fx, args => (dst, val, count));
+            let elem = fx.layout_of(generic_args.type_at(0));
+            let (d, v, c) = (dst.load_scalar(fx), val.load_scalar(fx), count.load_scalar(fx));
+            volatile::set(&mut fx.bcx, d, v, c, elem.size.bytes(), elem.align.bytes());
+        }
+        sym::write_bytes => {
             args!(fx, args => (dst, val, count));
             let pointee = dst.layout().ty.builtin_deref(true).unwrap();
             let elem = fx.layout_of(pointee).size.bytes();
@@ -852,5 +857,309 @@ fn cas_order(success: AtomicOrdering, failure: AtomicOrdering) -> AtomicOrdering
         (Relaxed, Acquire) => Acquire,
         (Release, Acquire) => AcqRel,
         (s, _) => s,
+    }
+}
+
+/// Volatile bulk memory operations. `MemOp` has no volatile flag, so the
+/// optimizer may delete, merge or forward one. These emit volatile loads and
+/// stores instead, which every pass must keep: inline for a small constant
+/// extent, a loop otherwise. Exactly `count * elem` bytes are accessed, each
+/// once, and none when that is zero.
+mod volatile {
+    use forge_ir::builder::FunctionBuilder;
+    use forge_ir::{IntCC, MemFlags, Type, Value};
+
+    const WORD: u64 = 8;
+    /// The largest constant extent accessed without a loop.
+    const INLINE_BYTES: u64 = 64;
+
+    fn int_of(bytes: u64) -> Type {
+        Type::int(bytes as u32 * 8).unwrap()
+    }
+
+    /// The extent in bytes, if constant.
+    fn const_extent(bcx: &FunctionBuilder<'_>, count: Value, elem: u64) -> Option<u64> {
+        if elem == 0 {
+            return Some(0);
+        }
+        let n = (bcx.func.iconst_value(count)? as u64).checked_mul(elem)?;
+        (n <= INLINE_BYTES).then_some(n)
+    }
+
+    /// `(offset, type)` of the accesses covering `n` bytes: words, then the
+    /// tail by halves.
+    fn pieces(n: u64) -> impl Iterator<Item = (i32, Type)> {
+        let mut off = 0;
+        std::iter::from_fn(move || {
+            let left = n - off;
+            let size = match left {
+                0 => return None,
+                WORD.. => WORD,
+                _ => 1 << left.ilog2(),
+            };
+            let at = off as i32;
+            off += size;
+            Some((at, int_of(size)))
+        })
+    }
+
+    /// The access sizes of the loops: words, then (unless the extent is a
+    /// multiple of a word) units of the element's alignment, of which the
+    /// extent is always a multiple.
+    fn steps(count: Option<i64>, elem: u64, align: u64) -> impl Iterator<Item = u64> {
+        let words = elem.wrapping_mul(count.unwrap_or(1) as u64).is_multiple_of(WORD);
+        [WORD, align.min(WORD)].into_iter().take(if words { 1 } else { 2 })
+    }
+
+    /// Runs `access(offset)` for ascending offsets, `step` bytes apart, from
+    /// `start` while a whole step fits below `end`. Returns the offset after
+    /// the last one.
+    fn ascending(
+        bcx: &mut FunctionBuilder<'_>,
+        start: Value,
+        end: Value,
+        step: u64,
+        access: impl FnOnce(&mut FunctionBuilder<'_>, Value),
+    ) -> Value {
+        let (head, body, done) = (bcx.create_block(), bcx.create_block(), bcx.create_block());
+        let off = bcx.append_block_param(head, Type::PTR);
+        bcx.jump(head, &[start]);
+        bcx.switch_to_block(head);
+        let left = bcx.isub(end, off);
+        let more = bcx.icmp_imm(IntCC::Uge, left, step as i64);
+        bcx.brif(more, body, &[], done, &[]);
+        bcx.seal_block(body);
+        bcx.seal_block(done);
+        bcx.switch_to_block(body);
+        access(bcx, off);
+        let next = bcx.iadd_imm(off, step as i64);
+        bcx.jump(head, &[next]);
+        bcx.seal_block(head);
+        bcx.switch_to_block(done);
+        off
+    }
+
+    /// Runs `access(offset)` for descending offsets: from `end` down while a
+    /// whole step is left. Returns the bytes left.
+    fn descending(
+        bcx: &mut FunctionBuilder<'_>,
+        end: Value,
+        step: u64,
+        access: impl FnOnce(&mut FunctionBuilder<'_>, Value),
+    ) -> Value {
+        let (head, body, done) = (bcx.create_block(), bcx.create_block(), bcx.create_block());
+        let left = bcx.append_block_param(head, Type::PTR);
+        bcx.jump(head, &[end]);
+        bcx.switch_to_block(head);
+        let more = bcx.icmp_imm(IntCC::Uge, left, step as i64);
+        bcx.brif(more, body, &[], done, &[]);
+        bcx.seal_block(body);
+        bcx.seal_block(done);
+        bcx.switch_to_block(body);
+        let off = bcx.iadd_imm(left, -(step as i64));
+        access(bcx, off);
+        bcx.jump(head, &[off]);
+        bcx.seal_block(head);
+        bcx.switch_to_block(done);
+        left
+    }
+
+    /// Copies `count` elements of `elem` bytes; with `overlap`, like `memmove`.
+    pub(super) fn copy(bcx: &mut FunctionBuilder<'_>, overlap: bool, dst: Value, src: Value, count: Value, elem: u64, align: u64) {
+        if let Some(n) = const_extent(bcx, count, elem) {
+            // Everything is read before anything is written.
+            let vals: Vec<_> = pieces(n).map(|(off, ty)| (off, bcx.load(ty, MemFlags::VOLATILE, src, off))).collect();
+            for (off, v) in vals {
+                bcx.store(MemFlags::VOLATILE, v, dst, off);
+            }
+            return;
+        }
+        let bytes = bcx.imul_imm(count, elem as i64);
+        let known = bcx.func.iconst_value(count);
+        let access = |step: u64| {
+            move |bcx: &mut FunctionBuilder<'_>, off: Value| {
+                let (s, d) = (bcx.iadd(src, off), bcx.iadd(dst, off));
+                let v = bcx.load(int_of(step), MemFlags::VOLATILE, s, 0);
+                bcx.store(MemFlags::VOLATILE, v, d, 0);
+            }
+        };
+        let forward = |bcx: &mut FunctionBuilder<'_>| {
+            let mut off = bcx.iconst(Type::PTR, 0);
+            for step in steps(known, elem, align) {
+                off = ascending(bcx, off, bytes, step, access(step));
+            }
+        };
+        if !overlap {
+            return forward(bcx);
+        }
+        // Ascending, every byte is read before it is overwritten unless
+        // `dst` lies inside the source. Then descending does: words from
+        // the end, the rest of the start last.
+        let (up, down, done) = (bcx.create_block(), bcx.create_block(), bcx.create_block());
+        let dist = bcx.isub(dst, src);
+        let safe = bcx.icmp(IntCC::Uge, dist, bytes);
+        bcx.brif(safe, up, &[], down, &[]);
+        bcx.seal_block(up);
+        bcx.seal_block(down);
+        bcx.switch_to_block(up);
+        forward(bcx);
+        bcx.jump(done, &[]);
+        bcx.switch_to_block(down);
+        let mut left = bytes;
+        for step in steps(known, elem, align) {
+            left = descending(bcx, left, step, access(step));
+        }
+        bcx.jump(done, &[]);
+        bcx.seal_block(done);
+        bcx.switch_to_block(done);
+    }
+
+    /// Sets the bytes of `count` elements of `elem` bytes to `byte` (an i8).
+    pub(super) fn set(bcx: &mut FunctionBuilder<'_>, dst: Value, byte: Value, count: Value, elem: u64, align: u64) {
+        // The byte repeated in a word.
+        let word = bcx.int_cast(byte, Type::I64, false);
+        let word = bcx.imul_imm(word, 0x0101_0101_0101_0101);
+        let fill = |bcx: &mut FunctionBuilder<'_>, ty: Type| if ty == Type::I8 { byte } else { bcx.int_cast(word, ty, false) };
+        if let Some(n) = const_extent(bcx, count, elem) {
+            for (off, ty) in pieces(n) {
+                let v = fill(bcx, ty);
+                bcx.store(MemFlags::VOLATILE, v, dst, off);
+            }
+            return;
+        }
+        let bytes = bcx.imul_imm(count, elem as i64);
+        let known = bcx.func.iconst_value(count);
+        let mut off = bcx.iconst(Type::PTR, 0);
+        for step in steps(known, elem, align) {
+            let v = fill(bcx, int_of(step));
+            off = ascending(bcx, off, bytes, step, |bcx, off| {
+                let d = bcx.iadd(dst, off);
+                bcx.store(MemFlags::VOLATILE, v, d, 0);
+            });
+        }
+    }
+
+    #[cfg(all(test, feature = "backend"))]
+    mod tests {
+        use super::*;
+        use forge_ir::{Function, InstData, Linkage, MemOpKind, Module, Signature};
+
+        #[derive(Debug, PartialEq)]
+        struct Counts {
+            loads: usize,
+            stores: usize,
+            memops: usize,
+        }
+
+        /// Optimizes a function that runs `op(bcx, dst, src, count)` on a
+        /// `size`-byte local overwritten right after and never read, with
+        /// the memory of a `noalias` argument as the other operand. Counts
+        /// its volatile accesses and memory operations.
+        fn optimized(size: u32, count: Option<i64>, op: impl Fn(&mut FunctionBuilder<'_>, Value, Value, Value)) -> Counts {
+            let sig = Signature::new(&[Type::PTR, Type::PTR], &[]);
+            let mut m = Module::new();
+            let id = m.declare_func("f", sig.clone(), Linkage::Export);
+            let mut f = Function::new("f", sig);
+            let slot = f.create_stack_slot(size, 8);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut bcx = FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = bcx.create_block();
+            let src = bcx.append_block_param(entry, Type::PTR);
+            let n = bcx.append_block_param(entry, Type::PTR);
+            bcx.switch_to_block(entry);
+            bcx.seal_block(entry);
+            let dst = bcx.stack_addr(slot, 0);
+            let n = count.map_or(n, |c| bcx.iconst(Type::PTR, c));
+            op(&mut bcx, dst, src, n);
+            let zero = bcx.iconst(Type::I8, 0);
+            let len = bcx.iconst(Type::PTR, size.into());
+            bcx.memop(MemOpKind::Set, dst, zero, len);
+            bcx.ret(&[]);
+            bcx.finalize();
+            f.noalias_args = vec![0];
+            m.define_func(id, f);
+            forge_ir::verify::verify_module(&m).unwrap();
+            forge::optimize_module(&mut m, forge::OptLevel::O3);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies[id.index()].as_ref().unwrap();
+            let mut c = Counts { loads: 0, stores: 0, memops: 0 };
+            for &b in &f.layout {
+                for &i in f.block_insts(b) {
+                    match *f.inst(i) {
+                        InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE) => c.loads += 1,
+                        InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE) => c.stores += 1,
+                        InstData::MemOp { .. } => c.memops += 1,
+                        _ => {}
+                    }
+                }
+            }
+            c
+        }
+
+        #[test]
+        fn dead_bulk_operations_survive_only_as_volatile() {
+            // The optimizer does delete the ordinary operations.
+            let plain = |kind| {
+                optimized(64, Some(24), move |b, d, s, n| {
+                    let s = if kind == MemOpKind::Set { b.iconst(Type::I8, 7) } else { s };
+                    b.memop(kind, d, s, n);
+                })
+            };
+            for kind in [MemOpKind::Copy, MemOpKind::Move, MemOpKind::Set] {
+                assert_eq!(plain(kind), Counts { loads: 0, stores: 0, memops: 0 });
+            }
+            for overlap in [false, true] {
+                let c = optimized(64, Some(27), |b, d, s, n| copy(b, overlap, d, s, n, 1, 1));
+                assert_eq!(c, Counts { loads: 5, stores: 5, memops: 0 });
+                let c = optimized(64, Some(3), |b, d, s, n| copy(b, overlap, d, s, n, 12, 4));
+                assert_eq!(c, Counts { loads: 5, stores: 5, memops: 0 });
+                // Runtime and large constant extents: loops. The overwriting
+                // memset may stay after one, nothing else.
+                for (elem, align) in [(1, 1), (4, 4), (12, 4), (16, 8)] {
+                    for count in [None, Some(4096)] {
+                        let c = optimized(1 << 16, count, |b, d, s, n| copy(b, overlap, d, s, n, elem, align));
+                        assert!(c.loads >= 1 && c.loads == c.stores && c.memops <= 1, "{c:?}");
+                    }
+                }
+            }
+            let byte = |b: &mut FunctionBuilder<'_>| b.iconst(Type::I8, 7);
+            let c = optimized(64, Some(27), |b, d, _, n| { let v = byte(b); set(b, d, v, n, 1, 1) });
+            assert_eq!(c, Counts { loads: 0, stores: 5, memops: 0 });
+            for count in [None, Some(4096)] {
+                let c = optimized(1 << 16, count, |b, d, _, n| { let v = byte(b); set(b, d, v, n, 2, 2) });
+                assert!(c.loads == 0 && c.stores >= 1 && c.memops <= 1, "{c:?}");
+            }
+        }
+
+        #[test]
+        fn empty_bulk_operations_access_nothing() {
+            for (count, elem) in [(Some(0), 8), (None, 0), (Some(5), 0)] {
+                let none = Counts { loads: 0, stores: 0, memops: 0 };
+                assert_eq!(optimized(64, count, |b, d, s, n| copy(b, true, d, s, n, elem, 1)), none);
+                assert_eq!(optimized(64, count, |b, d, s, n| copy(b, false, d, s, n, elem, 1)), none);
+                assert_eq!(optimized(64, count, |b, d, _, n| { let v = b.iconst(Type::I8, 7); set(b, d, v, n, elem, 1) }), none);
+            }
+        }
+
+        #[test]
+        fn pieces_and_steps_cover_every_byte_once() {
+            for n in 0..=INLINE_BYTES {
+                let mut end = 0;
+                for (off, ty) in pieces(n) {
+                    assert_eq!(off as u64, end);
+                    end += u64::from(ty.bytes());
+                }
+                assert_eq!(end, n);
+            }
+            for elem in 1..=40u64 {
+                for align in [1, 2, 4, 8, 16].into_iter().filter(|a| elem.is_multiple_of(*a)) {
+                    // What the last step leaves must be nothing.
+                    assert!(elem.is_multiple_of(steps(None, elem, align).last().unwrap()));
+                    for count in 0..40 {
+                        assert!((elem * count).is_multiple_of(steps(Some(count as i64), elem, align).last().unwrap()));
+                    }
+                }
+            }
+        }
     }
 }
