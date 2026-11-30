@@ -20,6 +20,8 @@
 //! * At O3, large callers have tighter limits outside loops (`BIG_CALLER`).
 //!   A few sites can share an unhinted body that carries substantial work
 //!   into each copy without known arguments to specialize it.
+//! * At O3, callers of `LARGE_CALLER` and more copy fewer bodies that they
+//!   share with other callers, and specialize nothing in them.
 //! * Drop glue larger than `GLUE_THRESHOLD` stays a call outside loops.
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
@@ -222,6 +224,8 @@ struct Done {
     /// An unhinted, mid-size body with several sites and work that is
     /// likely to survive copying into a caller (see [`costly_to_duplicate`]).
     costly_to_duplicate: bool,
+    /// What a caller may remove of the body (see [`Specializes`]).
+    specializes: Specializes,
     /// The body calls `__rust_alloc` itself.
     allocs: bool,
     /// The body calls `__rust_dealloc` itself.
@@ -789,7 +793,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && (O3_DUPLICATE_COST..=O3_FEW_THRESHOLD).contains(&cost)
             && predicate_path.is_none()
             && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
-        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, allocs, frees, partial, cold_tail, late });
+        let specializes = if refine_large_inlining && cost > LARGE_CALLER_SPENT { specializes(&body) } else { Specializes::default() };
+        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, specializes, allocs, frees, partial, cold_tail, late });
     };
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(todo.len() / 4 + 1);
@@ -1683,6 +1688,120 @@ fn costly_to_duplicate(f: &Function, decls: &ModuleDecls, grew: bool) -> bool {
     costly || (crate::util::may_have_loops(f) && !crate::util::analyses_loops(f).li().loops.is_empty())
 }
 
+/// A caller of this size (its own code and what it has taken so far, about
+/// 1 KiB of machine code) copies a body that stays shared with other
+/// callers only up to `LARGE_CALLER_THRESHOLD` outside loops
+/// (`LARGE_CALLER_HINT` with an `#[inline]` hint), recursive or not: the
+/// tighter limits of [`BIG_CALLER`] do not reach the members of a recursive
+/// family or what they call, which in a large crate is most of the code.
+/// What the arguments remove of the body is not counted (see
+/// [`surviving_cost`]). Loops, callees that move and `Always` ones have no
+/// part in this.
+const LARGE_CALLER: usize = 256;
+const LARGE_CALLER_THRESHOLD: usize = 180;
+const LARGE_CALLER_HINT: usize = 250;
+/// Once such copies have added as much as the caller's own code (and no
+/// less than `LARGE_CALLER_COPIES`), the limits go down to these. Above the
+/// 100 to 112 of the parsers' token functions, dozens of which one caller
+/// takes (see `MANY_SITES`).
+const LARGE_CALLER_SPENT: usize = 120;
+const LARGE_CALLER_HINT_SPENT: usize = 180;
+const LARGE_CALLER_COPIES: usize = 512;
+
+/// What the arguments of a call may remove of a body.
+#[derive(Default)]
+struct Specializes {
+    /// Per param, the accesses through it and the address arithmetic for
+    /// them (none if its address goes anywhere else): they disappear with a
+    /// stack slot of the caller's.
+    access: SmallVec<[u32; 4]>,
+    /// A param is called, or a function is loaded through it.
+    callback: bool,
+}
+
+fn specializes(f: &Function) -> Specializes {
+    let Some(entry) = f.entry_block() else { return Specializes::default() };
+    let params = f.block_params(entry);
+    let mut access: SmallVec<[Option<u32>; 4]> = SmallVec::from_elem(Some(0), params.len());
+    // The param behind an address in one of its objects.
+    let base = |mut v: Value| {
+        for _ in 0..4 {
+            v = f.resolve(v);
+            match f.value_def(v) {
+                ValueDef::Param(b, k) => return (b == entry).then_some(k as usize),
+                _ => v = match *f.value_inst_data(v)? {
+                    InstData::Unary { op: UnaryOp::NonNull, arg, .. } => arg,
+                    InstData::Binary { op: BinaryOp::Iadd, args: [a, k] } if f.iconst_value(k).is_some() => a,
+                    _ => return None,
+                },
+            }
+        }
+        None
+    };
+    let mut callback = false;
+    for (_, i) in f.layout_insts() {
+        let mut credit = |v: Value, n: u32| {
+            if let Some(k) = base(v) {
+                access[k] = access[k].map(|c| c + n);
+            }
+        };
+        let addr = match *f.inst(i) {
+            InstData::Load { addr, flags, .. } | InstData::Store { addr, flags, .. } if !flags.contains(MemFlags::VOLATILE) => {
+                credit(addr, 1);
+                Some(addr)
+            }
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => Some(arg),
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, k] } if f.iconst_value(k).is_some() => {
+                credit(a, 1);
+                Some(a)
+            }
+            InstData::Icmp { .. } => continue,
+            InstData::CallIndirect { callee, .. } => {
+                let mut c = f.resolve(callee);
+                if let Some(&InstData::Load { addr, .. }) = f.value_inst_data(c) {
+                    c = addr;
+                }
+                callback |= base(c).is_some();
+                None
+            }
+            _ => None,
+        };
+        // A stored value, a call's argument: the address escapes there.
+        let mut skip = addr.is_some();
+        f.for_each_arg(i, |v| {
+            if skip && Some(v) == addr {
+                skip = false;
+            } else if let Some(k) = base(v) {
+                access[k] = None;
+            }
+        });
+    }
+    Specializes { access: access.iter().map(|c| c.unwrap_or(0)).collect(), callback }
+}
+
+/// What of a copy of `callee` with `args` is left once the caller has
+/// simplified it: the blocks that the constants leave, without the accesses
+/// to the caller's stack slots. Zero if the copy resolves calls, or scalarizes
+/// an argument passed by value.
+fn surviving_cost(f: &Function, args: &[Value], callee: &Done, consts: &[(usize, u128)], cost: usize, meets: bool, decls: &ModuleDecls) -> usize {
+    let arg = |a: Value| f.value_inst_data(f.resolve(a));
+    let sp = &callee.specializes;
+    if callee.body.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
+        || (sp.callback && args.iter().any(|&a| matches!(arg(a), Some(InstData::SymbolAddr { .. }))))
+    {
+        return 0;
+    }
+    let mut left = if consts.is_empty() { cost } else { cost.min(pruned_cost(&callee.body, consts, decls)) };
+    for (k, &a) in args.iter().enumerate() {
+        left = left.saturating_sub(match arg(a) {
+            Some(InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } | InstData::SymbolAddr { .. } | InstData::TlsAddr { .. }) => 4,
+            _ if slot_of(f, a).is_some() => 4 + sp.access.get(k).copied().unwrap_or(0) as usize,
+            _ => 0,
+        });
+    }
+    left.saturating_sub(if meets { O2_THRESHOLD } else { 0 })
+}
+
 /// A callee with at least `MANY_SITES` call sites is taken outside loops
 /// up to `MANY_SITES_THRESHOLD` only (and its fast side when that fits):
 /// above it, what brings it in is `#[inline]` doubling the threshold, and
@@ -1969,6 +2088,8 @@ fn inline_into(
     let mut big: Option<CallerInfo> = None;
     // Copies taken per callee (see `REPEAT_MAX`).
     let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
+    // Cost of the shared bodies copied outside loops (see `LARGE_CALLER`).
+    let mut copies = 0usize;
     // Only small callers can take a first dropped-result callee. A larger
     // caller therefore has no nested dropped-result sites to revisit either.
     let mut swept = level < OptLevel::O2 || orig_size > DROPPED_RESULT_CALLER;
@@ -2001,6 +2122,7 @@ fn inline_into(
         let ponly = pruned_only.contains(&b);
         let pad = in_pad.get(b.index()).copied().unwrap_or(false);
         let mut pick = None;
+        let mut shared_copy = false;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let InstData::Call { callee, args } = *f.inst(i) {
                 if judged(callee) {
@@ -2043,6 +2165,26 @@ fn inline_into(
                             Some((_, false)) if keep_shared || !dn.fits(limit) => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
                             c => c.filter(|&(cost, partial)| cost <= limit || (!partial && dn.fits(limit))),
                         };
+                    }
+                }
+                // A body that stays shared, copied outside the loops of a
+                // large caller (see `LARGE_CALLER`).
+                shared_copy = false;
+                if level >= OptLevel::O3 && lvl_depth == 0 && choice.is_some_and(|(cost, partial)| !partial && cost > REPEAT_COST) {
+                    let d = decls.func(callee);
+                    let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
+                    shared_copy = !single && d.inline != InlineHint::Always;
+                    if shared_copy && size >= LARGE_CALLER && choice.is_some_and(|(cost, _)| cost > LARGE_CALLER_SPENT) {
+                        let dn = done[callee.index()].get().unwrap();
+                        let limit = match (d.inline == InlineHint::Hint, copies > orig_size.max(LARGE_CALLER_COPIES)) {
+                            (false, false) => LARGE_CALLER_THRESHOLD,
+                            (true, false) => LARGE_CALLER_HINT,
+                            (false, true) => LARGE_CALLER_SPENT,
+                            (true, true) => LARGE_CALLER_HINT_SPENT,
+                        };
+                        let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
+                        choice = choice.filter(|&(cost, _)| dn.predicate_path.is_some() || surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls) <= limit)
+                            .or_else(|| dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)));
                     }
                 }
                 if pad && decls.func(callee).inline != InlineHint::Always {
@@ -2145,6 +2287,9 @@ fn inline_into(
             }
         }
         size += cost;
+        if shared_copy && !partial {
+            copies += cost;
+        }
         count += 1;
         let d = depth.get(b.index()).copied().unwrap_or(0);
         depth.resize(f.blocks.len(), d);
@@ -2937,5 +3082,133 @@ block0(x: i64, y: i64):
         let (orig, opt) = optimize_early(&src);
         assert!(!calls(&opt, "large", "work"), "{opt}");
         check_run(&orig, &opt, "run", &[11, 3]);
+    }
+
+    /// `n` pairs of instructions nothing folds, on values of block 0.
+    fn chain(prefix: &str, a: &str, b: &str, n: usize) -> String {
+        let mut body = format!("  {prefix}0 = bxor {a}, {b}\n");
+        for k in 0..n {
+            writeln!(body, "  {prefix}mul{k} = imul {prefix}{k}, {b}").unwrap();
+            writeln!(body, "  {prefix}{} = iadd {prefix}mul{k}, {a}", k + 1).unwrap();
+        }
+        body
+    }
+
+    /// A recursive caller, which `BIG_CALLER` leaves alone, of `pairs`
+    /// instruction pairs that calls `@work` in `site`.
+    fn recursive(name: &str, pairs: usize, site: &str) -> String {
+        format!(r#"
+func @{name}(i64, i64) -> i64 export {{
+  ss0 = slot 512 align 8
+block0(x: i64, y: i64):
+  brif y, block1, block2
+block1:
+  one = iconst.i64 1
+  down = isub y, one
+  deep = call @{name}(x, down)
+{caller}{site}block2:
+  return x
+}}
+"#, caller = chain("q", "deep", "x", pairs), site = site.replace("$q", &format!("q{pairs}")))
+    }
+
+    #[test]
+    fn large_recursive_callers_share_bodies_nothing_specializes() {
+        let body = chain("v", "x", "y", 130);
+        let src = format!(r#"
+decl @sink(i64) import nounwind
+func @work(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{body}  return v130
+}}
+func @required(i64, i64) -> i64 local alwaysinline {{
+block0(x: i64, y: i64):
+{body}  return v130
+}}
+func @once(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{body}  return v130
+}}
+func @select(i64, i64) -> i64 local {{
+block0(x: i64, mode: i64):
+  call @sink(x)
+  brif mode, block1, block2
+block1:
+  r = iadd x, mode
+  return r
+block2:
+{wide}  return w130
+}}
+func @fields(i64, ptr) -> i64 local {{
+block0(x: i64, p: ptr):
+{fields}  return s64
+}}
+func @apply(i64, i64, ptr) -> i64 local {{
+  sig0 = (i64)
+block0(x: i64, y: i64, cb: ptr):
+{body}  call_indirect sig0, cb(v130)
+  return v130
+}}
+{large}{memory}{small}{always}{owner}{constant}{stack}{callback}{looped}
+func @others(i64, i64, ptr) -> i64 export {{
+block0(x: i64, y: i64, p: ptr):
+  a = call @work(x, y)
+  b = call @select(a, y)
+  c = call @fields(b, p)
+  d = call @apply(c, y, p)
+  return d
+}}
+"#,
+            wide = chain("w", "x", "mode", 130),
+            fields = {
+                let mut t = String::from("  s0 = bxor x, x\n");
+                for k in 0..64 {
+                    writeln!(t, "  l{k} = load.i64 p+{}\n  store x, p+{}\n  t{k} = imul s{k}, x\n  s{} = iadd t{k}, l{k}", k * 8, k * 8, k + 1).unwrap();
+                }
+                t
+            },
+            large = recursive("large", 130, "  r = call @work($q, x)\n  return r\n"),
+            memory = recursive("memory", 130, "  r = call @fields($q, x)\n  return r\n"),
+            small = recursive("small", 4, "  r = call @work($q, x)\n  return r\n"),
+            always = recursive("always", 130, "  r = call @required($q, x)\n  return r\n"),
+            owner = recursive("owner", 130, "  r = call @once($q, x)\n  return r\n"),
+            constant = recursive("constant", 130, "  k = iconst.i64 3\n  r = call @select($q, k)\n  return r\n"),
+            stack = recursive("stack", 130, &((0..64).map(|k| format!("  pp{k} = stack_addr ss0+{}\n  store x, pp{k}\n", k * 8)).collect::<String>() + "  r = call @fields($q, pp0)\n  return r\n")),
+            callback = recursive("callback", 130, "  cb = symbol_addr @sink\n  r = call @apply($q, x, cb)\n  return r\n"),
+            looped = recursive("looped", 130, "  jump block3($q, x)\nblock3(acc: i64, n: i64):\n  r = call @work(acc, y)\n  next = isub n, one\n  brif next, block3(r, next), block4\nblock4:\n  return r\n"));
+        let (orig, opt) = optimize_early(&src);
+        for (caller, callee) in [("large", "work"), ("memory", "fields")] {
+            assert!(calls(&opt, caller, callee), "{caller}");
+        }
+        for (caller, callee) in [
+            ("small", "work"), ("always", "required"), ("owner", "once"), ("constant", "select"),
+            ("stack", "fields"), ("callback", "apply"), ("looped", "work"),
+        ] {
+            assert!(!calls(&opt, caller, callee), "{caller}");
+        }
+        for name in ["large", "small", "always", "owner", "constant", "stack", "callback", "looped"] {
+            check_run(&orig, &opt, name, &[3, 2]);
+        }
+    }
+
+    #[test]
+    fn a_large_caller_stops_copying_shared_bodies_once_it_has_doubled() {
+        // Bodies of about 150, each called from two places.
+        let n = 8;
+        let mut src = String::new();
+        let (mut large, mut other) = (String::new(), String::new());
+        for k in 0..n {
+            src += &format!("func @work{k}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{}  return v75\n}}\n", chain("v", "x", "y", 75).replacen("bxor", ["bxor", "iadd", "isub", "imul", "band", "bor", "ishl", "ushr"][k], 1));
+            let from = if k == 0 { "$q".into() } else { format!("r{}", k - 1) };
+            writeln!(large, "  r{k} = call @work{k}({from}, x)").unwrap();
+            let from = if k == 0 { "x".into() } else { format!("r{}", k - 1) };
+            writeln!(other, "  r{k} = call @work{k}({from}, y)").unwrap();
+        }
+        src += &recursive("large", 130, &format!("{large}  return r{}\n", n - 1));
+        src += &format!("func @others(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{other}  return r{}\n}}\n", n - 1);
+        let (orig, opt) = optimize_early(&src);
+        let left = (0..n).filter(|k| calls(&opt, "large", &format!("work{k}"))).count();
+        assert!((1..n).contains(&left), "{left}");
+        check_run(&orig, &opt, "large", &[3, 2]);
     }
 }
