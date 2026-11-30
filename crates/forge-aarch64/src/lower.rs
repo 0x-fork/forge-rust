@@ -70,8 +70,8 @@ pub struct LowerCtx {
     block_hoist: Vec<u32>,
     /// Innermost loop of each block and parent of each loop (`NONE`: no
     /// loop); empty when the function has no loop.
-    loop_of: Vec<u32>,
-    loop_parent: Vec<u32>,
+    pub(crate) loop_of: Vec<u32>,
+    pub(crate) loop_parent: Vec<u32>,
     loop_has_call: Vec<bool>,
     /// Constants created by the lowering itself inside loops: (preheader
     /// block, bits, vreg), materialized before the preheader's terminator.
@@ -85,7 +85,7 @@ pub struct LowerCtx {
     /// block, an edge out of one or into one). Missing entries: false.
     pub cold_ids: Vec<bool>,
     reachable: Vec<bool>,
-    order: Vec<Block>,
+    pub(crate) order: Vec<Block>,
     // output
     pub insts: Vec<MInst>,
     pub mblocks: Vec<MBlock>,

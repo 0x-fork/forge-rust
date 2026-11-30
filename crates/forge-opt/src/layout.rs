@@ -162,6 +162,42 @@ fn postorder(entry: Block, n: usize, cfg: &Cfg, stays: &impl Fn(Block, Block) ->
 
 type Fallthroughs = [(Block, f64); 2];
 
+/// The blocks the last branch of a lowered switch goes to: either can be
+/// next. None after a jump table.
+fn switch_fallthrough(f: &Function, sw: &SwitchData) -> (Block, Block) {
+    let same = |a: BlockCall, b: BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
+    let mut cases: SmallVec<[(u64, BlockCall); 16]> = sw.cases.iter().copied().collect();
+    // (Stable: the first of two equal keys wins.)
+    cases.sort_by_key(|c| c.0);
+    cases.dedup_by_key(|c| c.0);
+    cases.retain(|c| !same(c.1, sw.default));
+    let (Some(&(lo, first)), Some(&(hi, last))) = (cases.first(), cases.last()) else {
+        return (sw.default.block, Block::INVALID);
+    };
+    let n = cases.len() as u64;
+    let span = hi - lo;
+    // Runs of adjacent keys with one target are one range test.
+    let ranges = 1 + cases.windows(2).filter(|w| w[0].0 + 1 != w[1].0 || !same(w[0].1, w[1].1)).count();
+    if n >= 3 && ranges > 1 && span < 64 {
+        // One bit test selects between two targets. Holes reach the
+        // default, so a second target must leave none.
+        let second = cases.iter().map(|c| c.1).find(|&d| !same(d, first));
+        match second {
+            None => return (first.block, sw.default.block),
+            Some(second) if ranges > 2 && span + 1 == n && cases.iter().all(|c| same(c.1, first) || same(c.1, second)) => {
+                return (first.block, second.block);
+            }
+            Some(_) => {}
+        }
+    }
+    if ranges >= 4 && span < 3 * n && span < 1 << 16 {
+        (Block::INVALID, Block::INVALID)
+    } else {
+        // A tree of compares in ascending key order.
+        (last.block, sw.default.block)
+    }
+}
+
 fn emission_order(
     f: &Function,
     base: &[Block],
@@ -209,14 +245,7 @@ fn emission_order(
         let (first, second) = match term {
             Some(InstData::Jump { dest } | InstData::Invoke { normal: dest, .. }) => (dest.block, Block::INVALID),
             Some(InstData::Brif { then_dest, else_dest, .. }) => (then_dest.block, else_dest.block),
-            // Short switches lower to compares in ascending label order. Either
-            // outcome of the last compare can fall through. Larger switches
-            // may dispatch through a jump table instead.
-            Some(InstData::Switch { table, .. }) if f.switches[table.index()].cases.len() <= 3 => {
-                let sw = &f.switches[table.index()];
-                let last = sw.cases.iter().max_by_key(|(key, _)| *key).map_or(sw.default, |(_, dest)| *dest);
-                (last.block, sw.default.block)
-            }
+            Some(InstData::Switch { table, .. }) => switch_fallthrough(f, &f.switches[table.index()]),
             _ => (Block::INVALID, Block::INVALID),
         };
         for (k, &s) in succs.iter().enumerate() {
@@ -234,7 +263,9 @@ fn emission_order(
             let Some(l) = li.block_loop[s.index()] else {
                 continue;
             };
-            if s == entry || s == b {
+            // Nothing falls through a jump table: its edges neither form a
+            // chain nor outrank an edge that could.
+            if s == entry || s == b || (s != first && s != second) {
                 continue;
             }
             let (first, second) = &mut best_in[s.index()];
@@ -581,6 +612,60 @@ block5:
             assert_eq!(next(&f, b[1]), Some(b[3]), "{cases}: {:?}", f.emit_order);
             assert_eq!(next(&f, b[2]), Some(b[4]), "{cases}: {:?}", f.emit_order);
         }
+    }
+
+    #[test]
+    fn switch_fallthrough_follows_the_lowered_dispatch() {
+        for (cases, expected) in [
+            // Compares, a range and a tree end in the last key's test.
+            ("0: block1, 9: block2", Some((2, 5))),
+            ("0: block1, 1: block1, 2: block1, 3: block1, 4: block2, 5: block2", Some((2, 5))),
+            ("0: block1, 100: block2, 200: block3, 300: block4", Some((4, 5))),
+            // Keys that go to the default anyway, and a repeated key.
+            ("0: block1, 1: block2, 2: block3, 3: block5, 2: block4", Some((3, 5))),
+            // Bit tests.
+            ("1: block1, 3: block1, 7: block1, 9: block1", Some((1, 5))),
+            ("1: block1, 2: block2, 3: block1, 4: block2", Some((1, 2))),
+            // Jump tables.
+            ("0: block1, 1: block2, 2: block3, 3: block4", None),
+            ("1: block1, 2: block2, 3: block1, 5: block2", None),
+        ] {
+            let m = parse_module(&format!(
+                "func @test(i32) export {{\nblock0(x: i32):\n  switch x, block5 [{cases}]\n\
+                 block1:\n  return\nblock2:\n  return\nblock3:\n  return\nblock4:\n  return\nblock5:\n  return\n}}\n"
+            ))
+            .unwrap();
+            let f = m.bodies.iter().flatten().next().unwrap();
+            let expected = expected.map_or((Block::INVALID, Block::INVALID), |(a, b)| (f.layout[a], f.layout[b]));
+            assert_eq!(switch_fallthrough(f, &f.switches[0]), expected, "{cases}");
+        }
+    }
+
+    #[test]
+    fn a_jump_table_edge_does_not_take_a_chain_position() {
+        // The table's edge into block5 is hotter than block2's jump, but
+        // cannot fall through.
+        let (f, b) = lay_out(
+            r#"
+func @test(i32) export {
+block0(x: i32):
+  jump block1
+block1:
+  switch x, block6 [0: block2, 1: block3, 2: block4, 3: block5]
+block2:
+  jump block5
+block3:
+  jump block1
+block4:
+  jump block1
+block5:
+  jump block1
+block6:
+  return
+}
+"#,
+        );
+        assert_eq!(next(&f, b[2]), Some(b[5]), "{:?}", f.emit_order);
     }
 
     #[test]
