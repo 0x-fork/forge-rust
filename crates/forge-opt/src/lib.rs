@@ -332,9 +332,11 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "dce",
             "cfg_simplify",
-            "runroll",
+            // Fills and SIMD get the loops they recognize as they are; scalar
+            // unrolling takes those they decline.
             "loop_idiom",
             "loop_vectorize",
+            "runroll",
             // Unrolling makes addresses constant only after the folds above;
             // promote the stack slots that became scalarizable.
             "sroa",

@@ -20,7 +20,9 @@
 //! A step with the sign bit set counts down (`k = -m`, reversed slice
 //! iterators): the distance left is then `p - end`, tested against `4m`.
 //! Steps whose fourfold does not fit the type are left alone, since the
-//! guard constant would wrap.
+//! guard constant would wrap. So are the scalar loops that finish a
+//! vectorized one ([`crate::vectorize::is_vector_tail`]): they run fewer
+//! iterations than one vector step.
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -172,6 +174,9 @@ fn find(f: &Function, done: &[Block]) -> Option<Plan> {
         // Header values must not be used after the loop except through the
         // exit edge's arguments (the copies never exit).
         let _ = &dt;
+        if crate::vectorize::is_vector_tail(f, cfg, h, iv) {
+            continue;
+        }
         return Some(Plan { h, b, iv, step, end });
     }
     None

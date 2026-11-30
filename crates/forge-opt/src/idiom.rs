@@ -494,6 +494,26 @@ block3:
     }
 
     #[test]
+    fn o3_turns_an_indexed_not_equal_fill_into_a_memset() {
+        let src = BYTE_FILL.replace("icmp ult i, end", "icmp ne i, end").replace("jump block1(start)", "jump block1(zero)");
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        crate::optimize_module(&mut m, crate::OptLevel::O3);
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let count = |op| f.layout_insts().filter(|&(_, i)| f.inst(i).opcode_name() == op).count();
+        assert_eq!((count("memset"), count("store"), count("brif")), (1, 0, 0), "{f}");
+        let mut vm = Interpreter::new(&m);
+        let base = vm.mem.malloc(40).unwrap();
+        for n in [0, 1, 3, 4, 5, 31, 38] {
+            vm.mem.slice_mut(base, 40).unwrap().fill(0x55);
+            vm.call("fill", &[Val::ptr(base), Val::u64(0), Val::u64(n), Val::i8(-3)]).unwrap();
+            for (i, &v) in vm.mem.slice(base, 40).unwrap().iter().enumerate() {
+                assert_eq!(v, if (1..=n as usize).contains(&i) { 0xfd } else { 0x55 });
+            }
+        }
+    }
+
+    #[test]
     fn countdown_fill_uses_the_captured_byte_with_swapped_header_parameters() {
         let src = "func @fill(ptr, i64) -> i64 export {
 block0(base: ptr, n: i64):

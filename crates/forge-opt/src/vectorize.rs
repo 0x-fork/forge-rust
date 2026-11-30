@@ -48,8 +48,43 @@ const MAX_CHECKS: usize = 16;
 /// Interleave by 2 when at most this many vector instructions per part.
 const MAX_VEC_FOR_UF2: usize = 24;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
-    loop_vectorize(f)
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    let mut changed = false;
+    // Canonical reductions (`c ? a + x : a` -> `a + (c ? x : 0)`) first. The
+    // O2 pipeline leaves them alone, and so does its vectorizer.
+    if cx.level == crate::OptLevel::O3 && two_block_loops(f).iter().any(|&(h, b)| {
+        [h, b].iter().any(|&x| f.block_insts(x).iter().any(|&i| matches!(f.inst(i), InstData::Select { .. })))
+    }) {
+        changed |= crate::run_pass("instcombine", f, cx);
+        changed |= crate::run_pass("dce", f, cx);
+    }
+    changed | loop_vectorize(f)
+}
+
+/// `h` runs what is left of a vector loop: an entry edge comes from the block
+/// after a SIMD loop, which hands over the value its induction reached as the
+/// header's param `iv`. (The fallback of a failed overlap check is the same
+/// loop.)
+pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bool {
+    cfg.preds(h).iter().any(|&mid| {
+        let &[v] = cfg.preds(mid) else { return false };
+        if v == mid || !cfg.preds(v).contains(&v) {
+            return false;
+        }
+        let Some(InstData::Jump { dest }) = f.terminator(mid).map(|t| *f.inst(t)) else { return false };
+        let from_v = |x: Value| match f.value_def(x) {
+            ValueDef::Param(b, _) => b == v,
+            ValueDef::Result(i, _) => f.block_insts(v).contains(&i),
+            ValueDef::Alias(_) => false,
+        };
+        f.list(dest.args).get(iv).is_some_and(|&x| from_v(f.resolve(x)))
+            && f.block_insts(v).iter().any(|&i| match *f.inst(i) {
+                InstData::Load { ty, .. } => ty == Type::V128,
+                InstData::Store { value, .. } => f.value_type(value) == Type::V128,
+                InstData::VBinary { .. } => true,
+                _ => false,
+            })
+    })
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
@@ -60,6 +95,10 @@ pub fn loop_vectorize(f: &mut Function) -> bool {
     let mut changed = false;
     let mut cfg = Cfg::compute(f);
     for (h, b) in cands {
+        // A cold loop is not worth a guard and a second copy.
+        if f.blocks[h.index()].cold || f.blocks[b.index()].cold {
+            continue;
+        }
         if let Some(plan) = analyze(f, &cfg, h, &[h, b]) {
             transform(f, &plan);
             changed = true;
@@ -1413,5 +1452,99 @@ block0(displacement: i64, n: i64):
         // `dst + (src - dst)` is `src`.
         let latch = "gap = isub src, dst\n  across = iadd dst, gap\n  jump block1(following, across)";
         check_carried(&carried("p0: i64", "dst", latch, ""), 2);
+    }
+
+    /// The exported functions of `source` after the whole O3 pipeline.
+    fn o3(source: &str) -> (Module, Module) {
+        let original = parse_module(source).unwrap();
+        let mut optimized = original.clone();
+        crate::optimize_module(&mut optimized, crate::OptLevel::O3);
+        verify_module(&optimized).unwrap();
+        (original, optimized)
+    }
+
+    const ZIP: &str = r#"
+data @bytes local data align 16 zero 2048
+func @zip(i64, i64, i64) -> i64 export {
+block0(src: i64, dst: i64, n: i64):
+  three = iconst.i64 3
+  len = ishl n, three
+  end = iadd src, len
+  zero = iconst.i64 0
+  jump block1(src, dst, zero)
+block1(p: i64, q: i64, i: i64):
+  done = icmp eq p, end
+  brif done, block3, block2
+block2:
+  x = load.i64 notrap p
+  y = imul i, three
+  z = iadd x, y
+  store notrap z, q
+  step = iconst.i64 8
+  p2 = iadd p, step
+  q2 = iadd q, step
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(p2, q2, i2)
+block3:
+  return i
+}
+func @drive(i64, i64) -> i64 export {
+block0(displacement: i64, n: i64):
+  src = symbol_addr @bytes
+  dst = iadd src, displacement
+  r = call @zip(src, dst, n)
+  return r
+}
+"#;
+
+    #[test]
+    fn o3_vectorizes_a_pointer_zip_and_leaves_its_tail_alone() {
+        let (original, optimized) = o3(ZIP);
+        let f = optimized.body(optimized.decls.func_by_name("zip").unwrap()).unwrap();
+        let loads = |ty: Type| f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: t, .. } if t == ty)).count();
+        assert!(loads(Type::V128) >= 1, "{f}");
+        // One scalar load: the rest is not unrolled.
+        assert_eq!(loads(Type::I64), 1, "{f}");
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for displacement in [0, 8, 24, 1024] {
+            for n in (0..20).chain([63, 64, 65]) {
+                let args = [Val::i64(displacement), Val::i64(n)];
+                let before = run_outcome(&original, driver, &args, 10_000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(&optimized, driver, &args, 10_000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn o3_still_unrolls_what_the_vectorizer_declines() {
+        // Float reductions keep their order.
+        let source = r#"
+func @sum(i64, i64) -> f64 export {
+block0(p0: i64, end: i64):
+  zero = fconst.f64 0x0
+  jump block1(p0, zero)
+block1(p: i64, acc: f64):
+  more = icmp ne p, end
+  brif more, block2, block3
+block2:
+  x = load.f64 p
+  sum = fadd acc, x
+  step = iconst.i64 8
+  next = iadd p, step
+  jump block1(next, sum)
+block3:
+  return acc
+}"#;
+        let (_, optimized) = o3(source);
+        let f = optimized.bodies[0].as_ref().unwrap();
+        let loads = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::F64, .. })).count();
+        assert_eq!(loads, 5, "{f}");
+    }
+
+    #[test]
+    fn cold_loops_are_not_vectorized() {
+        assert!(!optimize(&LOOP.replace("block2:", "block2: cold")).2);
     }
 }
