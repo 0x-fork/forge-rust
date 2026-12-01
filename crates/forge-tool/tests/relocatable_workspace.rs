@@ -1,0 +1,355 @@
+//! Two checkouts of one workspace share the crates that did not change, and
+//! nothing that knows where it was compiled.
+//!
+//! Compiles with LLVM, or with the plugin `FORGE_BACKEND` names.
+#![cfg(unix)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const FILES: &[(&str, &str)] = &[
+    ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
+    ("crates/base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    ("crates/base/src/lib.rs", "pub mod part;\npub fn source() -> &'static str { file!() }\npub fn old_code() { let unused = 1; }\n"),
+    ("crates/base/src/part.rs", "pub fn part() -> &'static str { \"part one\" }\n"),
+    // A build script, and generated code.
+    ("crates/generated/Cargo.toml", "[package]\nname = \"generated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    ("crates/generated/build.rs", "fn main() { std::fs::write(format!(\"{}/gen.rs\", std::env::var(\"OUT_DIR\").unwrap()), \"pub fn number() -> u32 { 42 }\").unwrap(); println!(\"cargo:rerun-if-changed=build.rs\"); }\n"),
+    ("crates/generated/src/lib.rs", "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n"),
+    ("crates/tool/Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nbase = { path = \"../base\" }\ngenerated = { path = \"../generated\" }\n"),
+    ("crates/tool/src/main.rs", "fn main() { println!(\"{} {} {}\", base::source(), base::part::part(), generated::number()); }\n"),
+    // Reads its own path, two crates below the executable.
+    ("crates/place/Cargo.toml", "[package]\nname = \"place\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    ("crates/place/src/lib.rs", "#[inline(never)] pub fn place() -> String { env!(\"CARGO_MANIFEST_DIR\").to_string() }\n"),
+    ("crates/middle/Cargo.toml", "[package]\nname = \"middle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nplace = { path = \"../place\" }\n"),
+    ("crates/middle/src/lib.rs", "#[inline(never)] pub fn place() -> String { place::place() }\n"),
+    // Reads its own path, and keeps only its length.
+    ("crates/length/Cargo.toml", "[package]\nname = \"length\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    ("crates/length/src/lib.rs", "pub const LENGTH: usize = env!(\"CARGO_MANIFEST_DIR\").len();\n"),
+    // A proc-macro that reads a file of the crate it is used in.
+    ("crates/reader/Cargo.toml", "[package]\nname = \"reader\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+    ("crates/reader/src/lib.rs", "#[proc_macro]\npub fn note(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    let dir = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n    format!(\"{:?}\", std::fs::read_to_string(format!(\"{dir}/note.txt\")).unwrap().trim()).parse().unwrap()\n}\n"),
+    ("crates/locate/Cargo.toml", "[package]\nname = \"locate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmiddle = { path = \"../middle\" }\nlength = { path = \"../length\" }\nreader = { path = \"../reader\" }\n"),
+    ("crates/locate/note.txt", "note A\n"),
+    ("crates/locate/src/main.rs", "fn main() { println!(\"{} {} {}\", middle::place(), length::LENGTH, reader::note!()); }\n"),
+];
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(name: &str) -> Sandbox {
+        // Not canonical: `/var` is a symbolic link on macOS.
+        let dir = std::env::temp_dir().join(format!("forge-relocate-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Sandbox(dir)
+    }
+
+    fn checkout(&self, name: &str) -> PathBuf {
+        let root = self.0.join(name);
+        for (file, text) in FILES {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    fn forge(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        let backend = std::env::var_os("FORGE_BACKEND");
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy().into_owned();
+            let ours = ["CARGO", "RUST", "FORGE_", "__FORGE_"].iter().any(|p| name.starts_with(p));
+            if ours && !matches!(name.as_str(), "CARGO_HOME" | "RUSTUP_HOME") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.args(args).current_dir(cwd);
+        match backend {
+            Some(plugin) => drop(cmd.env("FORGE_BACKEND", plugin)),
+            None => drop(cmd.arg("--llvm")),
+        }
+        cmd.env("FORGE_CARGO", std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into()));
+        cmd.env("FORGE_HOME", self.0.join("home")).env("FORGE_VERBOSE", "1").env("FORGE_NATIVE_CACHE", "0").env("CARGO_NET_OFFLINE", "true");
+        cmd.envs(env.iter().copied()).output().unwrap()
+    }
+
+    /// The build's units: the ones from the store, and what was compiled,
+    /// each with what became of it.
+    fn build(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (BTreeSet<String>, Vec<(String, String)>) {
+        let out = self.forge(cwd, args, env);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        let (mut hits, mut misses) = (BTreeSet::new(), Vec::new());
+        for line in log.lines().filter_map(|l| l.strip_prefix("forge:   ")) {
+            let f: Vec<&str> = line.splitn(5, ' ').collect();
+            match f[0] {
+                "hit" => drop(hits.insert(f[1].to_string())),
+                "miss" => misses.push((f[1].to_string(), f[4].to_string())),
+                _ => {}
+            }
+        }
+        misses.sort();
+        (hits, misses)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+fn names(misses: &[(String, String)]) -> BTreeSet<String> {
+    misses.iter().map(|(n, _)| n.clone()).collect()
+}
+
+fn run(program: &Path) -> String {
+    let out = Command::new(program).output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn a_second_checkout_reuses_unchanged_crates_and_never_another_s_path() {
+    let sandbox = Sandbox::new("release");
+    let (a, b) = (sandbox.checkout("first"), sandbox.checkout("second-checkout"));
+    fs::write(b.join("crates/locate/note.txt"), "note B\n").unwrap();
+
+    let (hits, misses) = sandbox.build(&a, &["build", "--release"], &[]);
+    assert_eq!(hits, set(&[]));
+    let fate = |name: &str| misses.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name}: {misses:?}")).1.as_str();
+    for name in ["base", "generated", "build_script_build", "tool", "reader"] {
+        assert_eq!(fate(name), "stored", "{name}");
+    }
+    assert_eq!(fate("place"), "output embeds the workspace path");
+    assert_ne!(fate("length"), "stored");
+    assert_eq!(fate("locate"), "output embeds the workspace path");
+
+    // From another directory, through a path that is not canonical.
+    let manifest = b.join("Cargo.toml");
+    let build_b = ["build", "--release", "--manifest-path", manifest.to_str().unwrap()];
+    let (hits, misses) = sandbox.build(&sandbox.0, &build_b, &[]);
+    assert!(hits.is_superset(&set(&["base", "generated", "build_script_build", "tool", "reader"])), "{hits:?} {misses:?}");
+    assert_eq!(names(&misses), set(&["place", "middle", "length", "locate"]), "{misses:?}");
+
+    let (tool_a, tool_b) = (run(&a.join("target/release/tool")), run(&b.join("target/release/tool")));
+    assert_eq!(tool_a, "crates/base/src/lib.rs part one 42");
+    assert_eq!(tool_a, tool_b);
+    let a_real = a.canonicalize().unwrap();
+    assert_eq!(run(&a.join("target/release/locate")), format!("{} {} note A", a_real.join("crates/place").display(), a_real.join("crates/length").as_os_str().len()));
+    // Cargo was given this spelling of B, and env! says what cargo says.
+    assert_eq!(run(&b.join("target/release/locate")), format!("{} {} note B", b.join("crates/place").display(), b.join("crates/length").as_os_str().len()));
+
+    // Cargo believes what came from the store: nothing to do, until a file
+    // of this checkout changes.
+    assert_eq!(sandbox.build(&sandbox.0, &build_b, &[]), (set(&[]), vec![]));
+    fs::write(b.join("crates/base/src/part.rs"), "pub fn part() -> &'static str { \"part two\" }\n").unwrap();
+    let (hits, misses) = sandbox.build(&sandbox.0, &build_b, &[]);
+    assert_eq!((hits, names(&misses)), (set(&[]), set(&["base", "tool"])));
+    assert_eq!(run(&b.join("target/release/tool")), "crates/base/src/lib.rs part two 42");
+    // The other checkout is as it was, and takes that edit from the store.
+    assert_eq!(sandbox.build(&a, &["build", "--release"], &[]), (set(&[]), vec![]));
+    assert_eq!(run(&a.join("target/release/tool")), "crates/base/src/lib.rs part one 42");
+    fs::write(a.join("crates/base/src/part.rs"), "pub fn part() -> &'static str { \"part two\" }\n").unwrap();
+    let (hits, misses) = sandbox.build(&a, &["build", "--release"], &[]);
+    assert_eq!((hits, misses), (set(&["base", "tool"]), vec![]));
+    assert_eq!(run(&a.join("target/release/tool")), "crates/base/src/lib.rs part two 42");
+
+    // Off: crates are tied to their checkout, as they were.
+    let c = sandbox.checkout("third");
+    let (hits, _) = sandbox.build(&c, &["build", "--release"], &[("FORGE_RELOCATE_WORKSPACE", "0")]);
+    assert_eq!(hits, set(&[]));
+}
+
+#[test]
+fn the_first_dev_build_of_a_checkout_uses_the_store_and_the_next_ones_are_incremental() {
+    let sandbox = Sandbox::new("dev");
+    // Escaped in dep-info.
+    let (a, b) = (sandbox.checkout("first"), sandbox.checkout("with space/second"));
+    let args = ["build", "-p", "tool"];
+    let (hits, misses) = sandbox.build(&a, &args, &[]);
+    assert_eq!(hits, set(&[]));
+    assert!(misses.iter().any(|m| m == &("base".into(), "stored".into())), "{misses:?}");
+    let (hits, misses) = sandbox.build(&b, &args, &[]);
+    assert!(hits.is_superset(&set(&["base"])), "{hits:?} {misses:?}");
+    assert!(!names(&misses).contains("base"));
+    assert_eq!(run(&b.join("target/debug/tool")), "crates/base/src/lib.rs part one 42");
+    // Same units for cargo: nothing is compiled again.
+    assert_eq!(sandbox.build(&b, &args, &[]), (set(&[]), vec![]));
+    fs::write(b.join("crates/base/src/part.rs"), "pub fn part() -> &'static str { \"part two\" }\n").unwrap();
+    let (hits, misses) = sandbox.build(&b, &args, &[]);
+    assert_eq!((hits, names(&misses)), (set(&[]), set(&["base", "tool"])));
+    assert!(misses.iter().all(|(_, why)| why == "incremental"), "{misses:?}");
+    assert_eq!(run(&b.join("target/debug/tool")), "crates/base/src/lib.rs part two 42");
+
+    // The user's choice, and the option.
+    for (name, env) in [("chosen", ("CARGO_INCREMENTAL", "1")), ("off", ("FORGE_RELOCATE_WORKSPACE", "0"))] {
+        let (hits, misses) = sandbox.build(&sandbox.checkout(name), &["build", "-p", "base"], &[env]);
+        assert_eq!((hits, misses), (set(&[]), vec![("base".into(), "incremental".into())]), "{name}");
+    }
+}
+
+/// Makes the workspace say where its generated source is.
+fn name_generated_source(root: &Path) {
+    fs::write(root.join("crates/generated/build.rs"), "fn main() { std::fs::write(format!(\"{}/gen.rs\", std::env::var(\"OUT_DIR\").unwrap()), \"pub fn number() -> u32 { 42 }\\npub fn source() -> &'static str { file!() }\").unwrap(); println!(\"cargo:rerun-if-changed=build.rs\"); }\n").unwrap();
+    fs::write(root.join("crates/tool/src/main.rs"), "fn main() { println!(\"{} {}\", generated::source(), base::part::part()); }\n").unwrap();
+}
+
+#[test]
+fn a_generated_source_has_one_name_wherever_the_target_directory_is() {
+    let sandbox = Sandbox::new("generated");
+    let checkouts = [("inside", None), ("outside", Some("elsewhere")), ("with space", None), ("spaced out", Some("some where"))].map(|(name, target)| {
+        let root = sandbox.checkout(name);
+        name_generated_source(&root);
+        let target = target.map_or_else(|| root.join("target"), |t| sandbox.0.join(t));
+        (root, target)
+    });
+    // Whichever is first: what it stores is what the others would compile.
+    for first in 0..checkouts.len() {
+        let home = sandbox.0.join(format!("home-{first}"));
+        let order = checkouts.iter().cycle().skip(first).take(checkouts.len());
+        for (i, (root, target)) in order.enumerate() {
+            let _ = fs::remove_dir_all(target);
+            let env = [("FORGE_HOME", home.to_str().unwrap()), ("CARGO_TARGET_DIR", target.to_str().unwrap())];
+            for package in [&["build", "--release", "-p", "generated"][..], &["build", "--release"]] {
+                let (hits, misses) = sandbox.build(root, package, &env);
+                if i == 0 {
+                    assert!(misses.iter().all(|(n, why)| n != "generated" || why == "stored"), "{misses:?}");
+                } else {
+                    assert!(!names(&misses).contains("generated"), "{}: {hits:?} {misses:?}", root.display());
+                }
+                // The generated source is where cargo looks for it.
+                assert_eq!(sandbox.build(root, package, &env), (set(&[]), vec![]), "{}", root.display());
+            }
+            assert_eq!(run(&target.join("release/tool")), "/forge-out-dir/generated/gen.rs part one", "{}", root.display());
+        }
+    }
+}
+
+#[test]
+fn the_option_takes_effect_in_a_target_directory_that_exists() {
+    let sandbox = Sandbox::new("toggle");
+    let root = sandbox.checkout("ws");
+    name_generated_source(&root);
+    // Both packages are primary: the option decides how their paths are written.
+    let args = ["build", "--release", "-p", "tool", "-p", "generated"];
+    let off = [("FORGE_RELOCATE_WORKSPACE", "0")];
+    let tool = root.join("target/release/tool");
+    let shared = "/forge-out-dir/generated/gen.rs part one";
+    for round in 0..2 {
+        let (hits, misses) = sandbox.build(&root, &args, &[]);
+        assert!(hits.contains("generated") == (round > 0) && names(&misses).contains("generated") == (round == 0), "{hits:?} {misses:?}");
+        assert_eq!(run(&tool), shared);
+        assert_eq!(sandbox.build(&root, &args, &[]), (set(&[]), vec![]));
+
+        let (hits, misses) = sandbox.build(&root, &args, &off);
+        assert!(names(&misses).contains("generated"), "{hits:?} {misses:?}");
+        assert!(run(&tool).starts_with(root.canonicalize().unwrap().to_str().unwrap()), "{}", run(&tool));
+        assert_eq!(sandbox.build(&root, &args, &off), (set(&[]), vec![]));
+    }
+    // Any other value is the default.
+    sandbox.build(&root, &args, &[]);
+    assert_eq!(sandbox.build(&root, &args, &[("FORGE_RELOCATE_WORKSPACE", "1")]), (set(&[]), vec![]));
+}
+
+#[test]
+fn the_first_dev_build_keeps_the_user_s_incremental_directory() {
+    let sandbox = Sandbox::new("user-incremental");
+    let dir = sandbox.0.join("incremental dir");
+    let dir = dir.to_str().unwrap();
+    let encoded = format!("-C\x1fincremental={dir}");
+    let one = sandbox.0.join("one");
+    let plain = format!("-Cincremental={}", one.display());
+    for (i, (env, dir)) in [(("CARGO_ENCODED_RUSTFLAGS", encoded.as_str()), Path::new(dir)), (("RUSTFLAGS", plain.as_str()), &one)].into_iter().enumerate() {
+        let root = sandbox.checkout(&format!("ws-{i}"));
+        let (hits, misses) = sandbox.build(&root, &["build", "-p", "base"], &[env]);
+        assert_eq!((hits, misses), (set(&[]), vec![("base".into(), "incremental".into())]));
+        assert!(fs::read_dir(dir).unwrap().next().is_some());
+    }
+}
+
+/// The DWARF the backend emits (Forge's, with `FORGE_BACKEND`): the
+/// compilation directory and the line tables' files, in a checkout with one
+/// spelling and in one reached through a symbolic link.
+#[test]
+#[cfg(target_os = "macos")]
+fn debug_info_names_the_workspace_not_the_checkout() {
+    let sandbox = Sandbox::new("dwarf");
+    let root = sandbox.checkout("ws").canonicalize().unwrap();
+    let link = root.parent().unwrap().join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    for (i, spelled) in [&root, &link].into_iter().enumerate() {
+        // Its own store: both are compiled.
+        let home = sandbox.0.join(format!("home-{i}"));
+        let manifest = spelled.join("Cargo.toml");
+        let args = ["build", "-p", "tool", "--manifest-path", manifest.to_str().unwrap()];
+        let _ = fs::remove_dir_all(root.join("target"));
+        let (_, misses) = sandbox.build(&sandbox.0, &args, &[("FORGE_HOME", home.to_str().unwrap())]);
+        for (name, source) in [("base", "/forge-workspace/crates/base/src/lib.rs"), ("generated", "/forge-out-dir/generated/gen.rs")] {
+            assert!(misses.iter().any(|m| m == &(name.into(), "stored".into())), "{misses:?}");
+            // dwarfdump prints the path it is given.
+            let rlib = sandbox.0.join("inspected.rlib");
+            fs::copy(find_rlib(&root.join("target/debug"), name).unwrap(), &rlib).unwrap();
+            let dump = |section: &str| {
+                let out = Command::new("dwarfdump").arg(section).arg(&rlib).output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let (info, lines) = (dump("--debug-info"), dump("--debug-line"));
+            let dirs: BTreeSet<&str> = info.lines().filter_map(|l| l.trim().strip_prefix("DW_AT_comp_dir")).collect();
+            assert_eq!(dirs, BTreeSet::from(["\t(\"/forge-workspace\")"]), "{info}");
+            if std::env::var_os("FORGE_BACKEND").is_some() {
+                assert!(info.contains("forge (rustc_codegen_forge)"), "not Forge's: {info}");
+            }
+            assert!(table_files(&lines).iter().any(|f| f == source), "{source}: {lines}");
+            for path in [&root, &link] {
+                let path = path.to_str().unwrap();
+                assert!(!info.contains(path) && !lines.contains(path), "{path}: {info}{lines}");
+            }
+        }
+    }
+}
+
+/// The library of `name` below `dir`, in any of cargo's layouts.
+#[cfg(target_os = "macos")]
+fn find_rlib(dir: &Path, name: &str) -> Option<PathBuf> {
+    fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).find_map(|path| {
+        if path.is_dir() {
+            return find_rlib(&path, name);
+        }
+        let stem = path.file_stem()?.to_str()?.split('-').next()?;
+        (path.extension()? == "rlib" && stem == format!("lib{name}")).then_some(path)
+    })
+}
+
+/// The files of dumped line tables, as their whole paths.
+#[cfg(target_os = "macos")]
+fn table_files(dump: &str) -> Vec<String> {
+    let quoted = |l: &str| l.split('"').nth(1).unwrap_or_default().to_owned();
+    let (mut dirs, mut files, mut name) = (Vec::new(), Vec::new(), String::new());
+    for line in dump.lines().map(str::trim) {
+        if line.starts_with("debug_line[") {
+            // Before DWARF 5, directory 0 is the compilation directory.
+            dirs = vec![(0, "/forge-workspace".to_owned())];
+        } else if line.starts_with("include_directories[") {
+            let index: usize = line["include_directories[".len()..].split(']').next().unwrap().trim().parse().unwrap();
+            dirs.retain(|(i, _)| *i != index);
+            dirs.push((index, quoted(line)));
+        } else if line.starts_with("name:") {
+            name = quoted(line);
+        } else if let Some(index) = line.strip_prefix("dir_index:") {
+            let index: usize = index.trim().parse().unwrap();
+            let dir = dirs.iter().find(|(i, _)| *i == index).map_or("", |(_, d)| d);
+            files.push(Path::new("/forge-workspace").join(dir).join(&name).to_str().unwrap().to_owned());
+        }
+    }
+    files
+}
