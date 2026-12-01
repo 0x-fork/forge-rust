@@ -19,6 +19,9 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::install::Json;
+use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
+use crate::scheduler;
 use crate::sha256::Sha256;
 use crate::store::{self, GcOpts, Store, human};
 use crate::wrapper::{FORGE_TARGETS, HOST_TARGET};
@@ -76,6 +79,12 @@ pub struct CargoArgs {
     pub quiet: bool,
     pub profile: String,
     pub targets: Vec<String>,
+    /// `--power`.
+    pub power: Option<String>,
+    /// `-j` / `--jobs`, which cargo gets too.
+    pub jobs: Option<String>,
+    /// Where the subcommand is in `cargo`.
+    pub subcommand_at: usize,
     /// Global options needed to query the same configuration as the build.
     pub config_args: ConfigArgs,
     /// The directory of the package the command is about, when it is not
@@ -121,6 +130,12 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
             "--unwind" => out.unwind = true,
             "--no-store" => out.no_store = true,
             "--host-macros" => out.host_macros = true,
+            "--power" => {
+                // (A missing value is refused like a wrong one.)
+                out.power = Some(args.get(i).cloned().unwrap_or_default());
+                i += 1;
+            }
+            _ if a.starts_with("--power=") => out.power = a.strip_prefix("--power=").map(str::to_string),
             _ => {
                 let before = i;
                 if let Some(v) = value_of("--config", &mut i) {
@@ -135,6 +150,7 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
                         i += 1;
                     } else if !a.starts_with('-') {
                         out.subcommand = Some(a.to_string());
+                        out.subcommand_at = out.cargo.len();
                     }
                 } else if a == "--release" || a == "-r" {
                     out.profile = "release".into();
@@ -142,6 +158,8 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
                     out.profile = p;
                 } else if let Some(t) = value_of("--target", &mut i) {
                     out.targets.push(t);
+                } else if let Some(j) = value_of("--jobs", &mut i).or_else(|| value_of("-j", &mut i)) {
+                    out.jobs = Some(j);
                 } else if let Some(m) = value_of("--manifest-path", &mut i) {
                     out.project = Path::new(&m).parent().map(Path::to_path_buf);
                 } else if let Some(p) = value_of("--path", &mut i) {
@@ -215,6 +233,60 @@ pub fn cargo_config_mentions(needles: &[&str]) -> bool {
         }
     }
     false
+}
+
+/// Cargo's `build.jobs`, `CARGO_BUILD_JOBS` included. As for the targets
+/// ([`effective_targets`]), plain files are read here; `--config` and included
+/// files are cargo's to resolve. `?`: cargo could not.
+fn config_jobs(args: &CargoArgs, tc: &Toolchain) -> Option<String> {
+    let unknown = || Some("?".to_string());
+    let Ok(place) = ConfigPlace::of(args) else { return unknown() };
+    let query = || match query_config(tc, &args.config_args, &place, "build.jobs") {
+        Ok(Some(Json::Num(jobs) | Json::Str(jobs))) => Some(jobs),
+        Ok(None) => None,
+        _ => unknown(),
+    };
+    if !args.config_args.overrides.is_empty() {
+        // (They win over the variable.)
+        return query();
+    }
+    if let Some(jobs) = std::env::var("CARGO_BUILD_JOBS").ok().filter(|v| !v.trim().is_empty()) {
+        return Some(jobs);
+    }
+    for dir in place.dirs() {
+        let path = config_file(&dir);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return query(),
+        };
+        let Ok(doc) = toml_edit::Document::parse(text) else { return query() };
+        // A file's own value wins over the ones it includes.
+        if let Some(jobs) = doc.get("build").and_then(|b| b.get("jobs")) {
+            return jobs.as_integer().map(|n| n.to_string()).or_else(|| jobs.as_str().map(str::to_string)).or_else(query);
+        }
+        if doc.contains_key("include") {
+            return query();
+        }
+    }
+    None
+}
+
+/// What `--power`, `-j` and their variables come to.
+fn power_plan(parsed: &CargoArgs, tc: &Toolchain) -> Result<(Budget, Jobs), String> {
+    let var = |name: &str| std::env::var(name).ok();
+    let mode = Mode::choose(parsed.power.as_deref(), var("FORGE_POWER").as_deref())?;
+    let budget = Budget::of(mode, &Host).with_threads(var("FORGE_THREADS").as_deref())?;
+    let forge = var("FORGE_JOBS").filter(|v| !v.trim().is_empty());
+    let cargo = if parsed.jobs.is_some() || forge.is_some() { None } else { config_jobs(parsed, tc) };
+    let settings = JobSettings {
+        flag: parsed.jobs.as_deref(),
+        forge: forge.as_deref(),
+        cargo: cargo.as_deref(),
+        jobserver: power::inherited_jobserver(|name| var(name).filter(|v| !v.is_empty())),
+    };
+    let jobs = Jobs::choose(&settings, &budget, Host.cores())?;
+    Ok((budget, jobs))
 }
 
 /// `CARGO_ENCODED_RUSTDOCFLAGS` that makes rustdoc compile the doc tests
@@ -438,6 +510,42 @@ fn version_marker(plugin: &Path) -> PathBuf {
     plugin.with_extension("rustc-version")
 }
 
+/// Where cargo looks for its configuration.
+struct ConfigPlace {
+    cwd: PathBuf,
+    cargo_home: PathBuf,
+    /// None: only `cargo_home`.
+    start: Option<PathBuf>,
+}
+
+impl ConfigPlace {
+    fn of(args: &CargoArgs) -> Result<ConfigPlace, String> {
+        let mut cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        if let Some(dir) = &args.config_args.directory {
+            cwd = cwd.join(dir).canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
+        let start = if args.subcommand.as_deref() == Some("install") {
+            // Registry installs ignore local config. Path installs start at the package.
+            args.project.as_ref().map(|p| cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?
+        } else {
+            Some(cwd.clone())
+        };
+        Ok(ConfigPlace { cwd, cargo_home, start })
+    }
+
+    /// The directories that can have a configuration file, nearest first.
+    fn dirs(&self) -> impl Iterator<Item = PathBuf> {
+        self.start.iter().flat_map(|p| p.ancestors().map(|d| d.join(".cargo"))).chain(std::iter::once(self.cargo_home.clone()))
+    }
+}
+
+/// As in cargo, `config` hides `config.toml`.
+fn config_file(dir: &Path) -> PathBuf {
+    let legacy = dir.join("config");
+    if legacy.exists() { legacy } else { dir.join("config.toml") }
+}
+
 /// Cargo resolves config from its invocation directory, regardless of --manifest-path.
 /// Read simple target settings in-process. Cargo handles merged arrays, includes
 /// and --config overrides, which can themselves be paths or TOML expressions.
@@ -445,25 +553,14 @@ fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, St
     if !args.targets.is_empty() {
         return Ok(args.targets.clone());
     }
-    let mut cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    if let Some(dir) = &args.config_args.directory {
-        cwd = cwd.join(dir).canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    let cargo_home = std::env::var_os("CARGO_HOME").map(|p| cwd.join(p)).unwrap_or_else(|| home().join(".cargo"));
-    let start = if args.subcommand.as_deref() == Some("install") {
-        // Registry installs ignore local config. Path installs start at the package.
-        args.project.as_ref().map(|p| cwd.join(p).canonicalize()).transpose().map_err(|e| e.to_string())?
-    } else {
-        Some(cwd.clone())
-    };
-    let query = || query_targets(tc, &args.config_args, &cwd, start.as_deref(), &cargo_home);
+    let place = ConfigPlace::of(args)?;
+    let query = || query_targets(tc, &args.config_args, &place);
     if !args.config_args.overrides.is_empty() {
         return query();
     }
 
     let env_target = std::env::var_os("CARGO_BUILD_TARGET");
-    let dirs = start.iter().flat_map(|p| p.ancestors().map(|d| d.join(".cargo"))).chain(std::iter::once(cargo_home.clone()));
-    match read_targets(dirs, env_target.as_deref())? {
+    match read_targets(place.dirs(), env_target.as_deref())? {
         Some(targets) => Ok(targets),
         None => query(),
     }
@@ -474,8 +571,7 @@ fn effective_targets(args: &CargoArgs, tc: &Toolchain) -> Result<Vec<String>, St
 fn read_targets(dirs: impl Iterator<Item = PathBuf>, env_target: Option<&OsStr>) -> Result<Option<Vec<String>>, String> {
     let mut array_targets = None;
     for dir in dirs {
-        let legacy = dir.join("config");
-        let path = if legacy.exists() { legacy } else { dir.join("config.toml") };
+        let path = config_file(&dir);
         let data = match fs::read_to_string(&path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -507,11 +603,15 @@ fn read_targets(dirs: impl Iterator<Item = PathBuf>, env_target: Option<&OsStr>)
     Ok(Some(targets))
 }
 
-fn query_targets(tc: &Toolchain, opts: &ConfigArgs, cwd: &Path, start: Option<&Path>, cargo_home: &Path) -> Result<Vec<String>, String> {
-    use crate::install::Json;
-
+/// The value cargo itself gives `key`.
+fn query_config(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace, key: &str) -> Result<Option<Json>, String> {
+    let ConfigPlace { cwd, cargo_home, start } = place;
+    let start = start.as_deref();
     let mut query = Command::new(&tc.cargo);
     query.current_dir(start.unwrap_or(Path::new("/"))).env("CARGO_HOME", cargo_home);
+    if !tc.nightly() {
+        query.env("RUSTC_BOOTSTRAP", "1");
+    }
     for flag in &opts.unstable {
         query.arg("-Z").arg(flag);
     }
@@ -526,16 +626,21 @@ fn query_targets(tc: &Toolchain, opts: &ConfigArgs, cwd: &Path, start: Option<&P
             query.arg(value);
         }
     }
-    let output = query.args(["-Zunstable-options", "config", "get", "build.target", "--format=json-value", "--color=never"])
-        .output().map_err(|e| format!("querying Cargo build.target: {e}"))?;
+    let output = query.args(["-Zunstable-options", "config", "get", key, "--format=json-value", "--color=never"])
+        .output().map_err(|e| format!("querying Cargo {key}: {e}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        if err.lines().any(|l| l == "error: config value `build.target` is not set") {
-            return Ok(Vec::new());
+        if err.lines().any(|l| l == format!("error: config value `{key}` is not set")) {
+            return Ok(None);
         }
-        return Err(format!("querying Cargo build.target: {}", err.trim()));
+        return Err(format!("querying Cargo {key}: {}", err.trim()));
     }
-    match Json::parse(&String::from_utf8_lossy(&output.stdout)) {
+    Json::parse(&String::from_utf8_lossy(&output.stdout)).map(Some).ok_or_else(|| format!("expected JSON for Cargo {key}"))
+}
+
+fn query_targets(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace) -> Result<Vec<String>, String> {
+    match query_config(tc, opts, place, "build.target")? {
+        None => Ok(Vec::new()),
         Some(Json::Str(target)) => Ok(vec![target]),
         Some(Json::Arr(targets)) => targets.into_iter().map(|t| match t {
             Json::Str(target) => Ok(target),
@@ -710,7 +815,11 @@ fn compilation_config<'a>(
     inherited: impl Iterator<Item = (OsString, OsString)>,
     overrides: impl Iterator<Item = (&'a OsStr, Option<&'a OsStr>)>,
 ) -> String {
-    const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_THREADS", "__FORGE_UNWIND", "__FORGE_CROSS"];
+    // Not `__FORGE_THREADS`: what rustc compiles with another number of
+    // front-end threads is as good (the option is UNTRACKED there), and the
+    // power mode sets it. A laptop that is unplugged does not build
+    // everything again.
+    const SETTINGS: &[&str] = &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"];
     const HOST_MACROS: &str = "__FORGE_HOST_MACROS";
     let codegen = |name: &str| {
         (name.starts_with("FORGE_") || name.ends_with("_DEPLOYMENT_TARGET")) && crate::wrapper::tracks_env(name)
@@ -729,7 +838,7 @@ fn compilation_config<'a>(
         }
     }
     let mut h = Sha256::new();
-    h.field("forge-cargo-config-v2");
+    h.field("forge-cargo-config-v3");
     for &name in SETTINGS {
         h.field(name);
         h.field(vars.get(name).and_then(|v| v.to_str()).unwrap_or_default());
@@ -955,6 +1064,13 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
+    let (budget, jobs) = match power_plan(parsed, &tc) {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("forge: {e}");
+            return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
+        }
+    };
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let session_path = std::env::temp_dir().join(format!("forge-session-{}-{nanos}", std::process::id()));
     let link_tools = LinkTools::find(&session_path);
@@ -1136,17 +1252,46 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
             cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID");
         }
     }
+    if jobs.forward {
+        // Right after the subcommand: what follows can be the program's.
+        let at = parsed.subcommand_at + 1;
+        cargo_args.splice(at..at, ["-j".to_string(), jobs.count.to_string()]);
+    }
     cmd.args(&cargo_args);
     // rustc's parallel frontend (nightly). Measured on cold release builds:
-    // 19-26% less wall time for 13-24% more CPU with 4 threads; 8 threads
-    // buy nothing more on the bigger project. rustc takes the extra threads
-    // from cargo's jobserver, so the machine is not oversubscribed.
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let threads = std::env::var("FORGE_THREADS").unwrap_or_else(|_| if cores >= 4 { "4".into() } else { "1".into() });
-    if tc.nightly() && threads != "0" && threads != "1" {
-        cmd.env("__FORGE_THREADS", threads);
+    // 19-26% less wall time for 13-24% more CPU with 4 threads, which is why
+    // only `max` has 4 (see `power.rs`). rustc takes the extra threads from
+    // its jobserver, so the machine is not oversubscribed.
+    for (name, threads) in [("__FORGE_THREADS", budget.threads), ("__FORGE_LLVM_THREADS", budget.llvm_threads)] {
+        if tc.nightly() && threads > 1 {
+            cmd.env(name, threads.to_string());
+        } else {
+            cmd.env_remove(name);
+        }
+    }
+    // Every build of the machine shares its cores. A number of jobs the user
+    // asked for is theirs to have, if it is more than the mode's.
+    let scheduled = if std::env::var("FORGE_SCHEDULER").is_ok_and(|v| v == "0") {
+        None
     } else {
-        cmd.env_remove("__FORGE_THREADS");
+        scheduler::Build::start(&store::forge_home().join("scheduler"), budget.jobs.max(jobs.count), jobs.count)
+            .map(|build| build.with_jobserver(power::inherited_jobserver(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))))
+            .ok()
+    };
+    match &scheduled {
+        Some(build) => build.configure(&mut cmd),
+        None => scheduler::disable(&mut cmd),
+    }
+    // The programs `run`, `test` and `bench` start are the user's: there,
+    // only the compilers are clamped, by the wrapper.
+    let clamp = budget.background && power::can_clamp();
+    let runs_programs = matches!(parsed.subcommand.as_deref(), Some("run" | "r" | "test" | "t" | "bench"));
+    cmd.env_remove("__FORGE_CLAMP");
+    if clamp && runs_programs {
+        cmd.env("__FORGE_CLAMP", "1");
+    }
+    if std::env::var_os("FORGE_VERBOSE").is_some() {
+        note(&format!("{} jobs, {} front-end thread(s){}", jobs.count, budget.threads, if clamp { ", utility QoS" } else { "" }));
     }
     // A unit LLVM links was found here by an earlier build (see below):
     // the libraries keep their native code.
@@ -1178,13 +1323,15 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     // wrapper records it, and cargo is run again with LLVM for that crate.
     let mut stdout = String::new();
     let mut spawn = |cmd: &mut Command| -> std::io::Result<std::process::ExitStatus> {
-        if !install_bins {
-            return cmd.status();
+        let mut clamped = None;
+        let cmd = if clamp && !runs_programs { clamped.insert(power::clamped(cmd)) } else { cmd };
+        if install_bins {
+            cmd.stdout(Stdio::piped());
         }
-        let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+        let mut cargo = scheduler::Build::spawn(scheduled.as_ref(), cmd)?;
         stdout.clear();
-        let read = child.stdout.take().map(|mut out| out.read_to_string(&mut stdout));
-        let status = child.wait()?;
+        let read = cargo.child.stdout.take().map(|mut out| out.read_to_string(&mut stdout));
+        let status = cargo.child.wait()?;
         read.transpose().map(|_| status)
     };
     let mut status = spawn(&mut cmd);
@@ -1290,6 +1437,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         let _ = fs::remove_file(path);
     }
     link_tools.remove();
+    drop(scheduled);
     if let Some(dir) = temp_target {
         // The store keeps what was compiled.
         let _ = fs::remove_dir_all(dir);
@@ -1627,10 +1775,9 @@ mod tests {
         let key = |pairs: &[(&str, &str)]| compilation_config(pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
         let base = [("__FORGE_BACKEND_ID", "forge:old"), ("FORGE_LTO", "auto")];
         assert_eq!(key(&base), key(&[base[1], base[0]]));
-        assert_eq!(key(&base), "bd232a473c5d2b71058c55d76a2e18a1107b572dbf4da72cbe78f558240574ab");
+        assert_eq!(key(&base), "a0450b77a71eaa03f8e87cb330b5021d185982be1691c29de563d2cc9f58f296");
         for extra in [
             ("__FORGE_BACKEND_ID", "forge:new"),
-            ("__FORGE_THREADS", "4"),
             ("__FORGE_UNWIND", "1"),
             ("FORGE_OPT", "0"),
             ("FORGE_LTO", "0"),
@@ -1641,6 +1788,9 @@ mod tests {
         for extra in [
             ("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"),
             ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"),
+            // A build unplugged half way goes on where it was.
+            ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("FORGE_THREADS", "4"),
+            ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_CODEGEN_THREADS", "2"),
         ] {
             assert_eq!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }
