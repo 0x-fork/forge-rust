@@ -2436,6 +2436,16 @@ impl<'a> Lower<'a> {
 
     /// Emits a flag-setting comparison for `a cc b`; returns the condition.
     fn emit_icmp(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>) -> Cond {
+        self.emit_icmp_flags(cc, a, b, user, false)
+    }
+
+    /// [`Self::emit_icmp`]; with `exact`, the flags are those of `cmp a, b`
+    /// (or `cmp b, a` when a constant `a` moves second) and the condition is
+    /// `int_cond` of the predicate, so the caller can read other conditions
+    /// of the same compare off them (a three-way comparison reads `<` next to
+    /// `>`). Without it a constant may turn the compare into a test of other
+    /// bits (`x >u 0xffff` is `tst x, #~0xffff`, `ne`).
+    fn emit_icmp_flags(&mut self, cc: IntCC, a: Value, b: Value, user: Option<Inst>, exact: bool) -> Cond {
         let mut ty = self.ty(a);
         let (mut a, mut b, mut cc) = (a, b, cc);
         if self.iconst(a).is_some() && self.iconst(b).is_none() {
@@ -2448,7 +2458,8 @@ impl<'a> Lower<'a> {
         // An unsigned compare of a zero-extended word with a constant that
         // fits the word compares the word: no extension to make
         // (`sid as usize > MAX`).
-        if ty == Type::I64
+        if !exact
+            && ty == Type::I64
             && !signed
             && self.iconst(b).is_some_and(|k| k <= u32::MAX as u64)
             && let Some(u) = user
@@ -2462,14 +2473,16 @@ impl<'a> Lower<'a> {
             a_user = Some(d);
         }
         // `(x & m) ==/!= 0`: `tst x, #m`.
-        if let Some(c) = self.tst_and(cc, a, b, a_user) {
+        if !exact
+            && let Some(c) = self.tst_and(cc, a, b, a_user)
+        {
             return c;
         }
         let bits = ty.bits();
         if bits >= 32 {
             let sz = size_of(ty);
             // Above the largest signed value: negative.
-            if matches!(cc, IntCC::Ugt | IntCC::Ule) && self.iconst(b) == Some((1u64 << (bits - 1)) - 1) {
+            if !exact && matches!(cc, IntCC::Ugt | IntCC::Ule) && self.iconst(b) == Some((1u64 << (bits - 1)) - 1) {
                 self.consume(b);
                 let rn = self.reg(a);
                 self.emit(MInst::AluRRImm12 { op: AluOp::Subs, sz, rd: zr(), rn, imm: 0, lsl12: false });
@@ -2496,6 +2509,7 @@ impl<'a> Lower<'a> {
                 let full = if bits == 32 { 0xffff_ffff } else { u64::MAX };
                 let c = c & full;
                 let above = match cc {
+                    _ if exact => None,
                     IntCC::Ugt | IntCC::Ule if c != full && (c + 1).is_power_of_two() => Some(!c & full),
                     IntCC::Uge | IntCC::Ult if c.is_power_of_two() => Some(!(c - 1) & full),
                     _ => None,
@@ -2524,7 +2538,7 @@ impl<'a> Lower<'a> {
         // halfword just loaded loads it sign-extended (ldrsb / ldrsh). (The
         // compare may itself be emitted later, at the branch that uses it:
         // nothing may write memory from the load to the end of the block.)
-        let ra = if self.is_range_check(cc, a, b) {
+        let ra = if !exact && self.is_range_check(cc, a, b) {
             self.reg(a)
         } else if signed
             && let Some(u) = user
