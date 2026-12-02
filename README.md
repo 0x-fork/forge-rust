@@ -161,7 +161,7 @@ forge worktree seed [FROM]        # start a git worktree with the dependencies b
 see below). Environment: `FORGE_STORE`
 (store location), `FORGE_HOME` (default `~/.forge`), `FORGE_BACKEND` (path
 of the plugin), `FORGE_POWER`, `FORGE_JOBS`, `FORGE_THREADS` (`1` turns the
-parallel frontend off), `FORGE_CODEGEN_THREADS`, `FORGE_SCHEDULER=0`,
+parallel frontend off), `FORGE_CODEGEN_THREADS`, `FORGE_NO_JOBSERVER_THREADS`, `FORGE_SCHEDULER=0`,
 `FORGE_VERBOSE=1` (one line per rustc invocation: hit or miss, and why a unit
 was not stored), `FORGE_KEY_TRACE=<dir>` (what went into each key),
 `FORGE_RELOCATE_WORKSPACE=0` (workspace crates stay in their checkout, see
@@ -222,10 +222,23 @@ only the number of rustc processes is shared. Under an inherited jobserver
 (`make -j`) that is the case too: rustc's threads are the ones make has tokens
 for. `FORGE_SCHEDULER=0` turns all of it off.
 
-**Threads inside rustc.** Under a jobserver that is not a FIFO (the pipe of
-plain cargo with `-Zcodegen-backend`, of `FORGE_SCHEDULER=0`, or of `make -j`)
-the optimizer and the code generator use one thread per rustc, whatever
-`FORGE_CODEGEN_THREADS` says: they take no tokens from a pipe. Elsewhere
+**Threads inside rustc.** Under a pipe jobserver (the one of plain cargo
+with `-Zcodegen-backend`, of `FORGE_SCHEDULER=0`, or of `make -j`) the
+optimizer and the code generator take an extra thread per token, like under
+a FIFO: a helper thread waits on the pipe (which stays blocking: it is
+shared with cargo) while a pool could use more threads and the rustc has room
+for one, and every token goes back when its thread ends, also when it panics.
+When the last pool that wants threads ends, it does not return before the
+helper is out of its read (`SIGUSR1` interrupts it, as in rustc's own
+jobserver client) and every token not in use is back, so a rustc whose pools
+are done holds none, as long as `SIGUSR1` can still interrupt the read: if
+something else changes its handler mid-run, the pool stops signaling and
+returns rather than hang, and the helper reads no more after its current
+read. On macOS a `SIGUSR1` handler Forge did not install (rustc's is
+vouched for by the backend) is not used, so there is then one thread per
+rustc.
+`FORGE_NO_JOBSERVER_THREADS=1` brings back one thread per rustc there. Under
+any other jobserver there is one thread per rustc. Everywhere
 `FORGE_CODEGEN_THREADS=<n>` is the most threads one rustc's pools use. Reading
 the dependencies' modules ahead of a link counts as one of them. A rustc
 started without any jobserver uses every core.
