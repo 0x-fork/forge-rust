@@ -24,6 +24,9 @@
 //!   share with other callers, and specialize nothing in them.
 //! * Under `InlinePolicy::ShareCallees` (O3), that goes for callers of any
 //!   size, with tighter limits.
+//! * At O3, the shared copies a caller takes outside loops are charged
+//!   against a footprint budget of its own size (`FOOTPRINT_MIN`); past it,
+//!   only what the arguments cut down still goes in.
 //! * Drop glue larger than `GLUE_THRESHOLD` stays a call outside loops.
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
@@ -219,6 +222,9 @@ struct ModInfo {
     rec_called: BitSet,
     /// Shared callees have the limits of [`InlinePolicy::ShareCallees`].
     share_callees: bool,
+    /// Shared copies are charged against the caller's footprint budget
+    /// (see [`FOOTPRINT_MIN`]).
+    footprint: bool,
 }
 
 struct Done {
@@ -412,21 +418,26 @@ fn cold_tail_plan(f: &Function, cost: usize, decls: &ModuleDecls) -> Option<Part
     }
 }
 
-/// Use the original function as a slow path when the fast path is already
-/// worth inlining and there is enough cold work to pay for keeping a body.
-/// The guard must replay without reading memory or observing a new frame.
-fn shared_cold_tail_cost(callee: &Done, sites: u32) -> Option<usize> {
-    let plan = callee.cold_tail.as_ref().filter(|p| p.diverges)?;
+/// The out-of-line call replays the guard in a new frame.
+fn replayable_cold_tail(callee: &Done) -> Option<&Partial> {
+    let plan = callee.cold_tail.as_ref()?;
     let f = &callee.body;
-    let insts = f.block_insts(f.entry_block()?);
+    let (_, guard) = f.block_insts(f.entry_block()?).split_last()?;
     if f.sig.params.iter().any(|p| p.purpose != ArgPurpose::Normal)
-        || !insts[..insts.len() - 1].iter().all(|&i| {
+        || !guard.iter().all(|&i| {
             f.inst(i).is_pure() && !matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart)
         })
     {
         return None;
     }
-    let copied = plan.fast_cost + 4 + f.sig.params.len();
+    Some(plan)
+}
+
+/// Use the original function as a slow path when the fast path is already
+/// worth inlining and there is enough cold work to pay for keeping a body.
+fn shared_cold_tail_cost(callee: &Done, sites: u32) -> Option<usize> {
+    let plan = replayable_cold_tail(callee).filter(|p| p.diverges)?;
+    let copied = plan.fast_cost + 4 + callee.body.sig.params.len();
     (callee.cost >= 2 * copied
         && (callee.cost - copied) * sites as usize > callee.cost + 8).then_some(copied)
 }
@@ -731,7 +742,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         && level >= OptLevel::O3
         && !decls.whole_program
         && crate::options().inline_threshold.is_none();
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, share_callees };
+    let footprint = level >= OptLevel::O3 && crate::options().inline_footprint && crate::options().inline_threshold.is_none();
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, share_callees, footprint };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -1737,6 +1749,44 @@ const LARGE_CALLER_COPIES: usize = 512;
 const SHARED_THRESHOLD: usize = 110;
 const SHARED_HINT: usize = 220;
 
+/// The footprint budget of a caller: the shared copies it takes outside
+/// loops may add as much as its own code, and no less than `FOOTPRINT_MIN`
+/// (about 1 KiB of machine code). A copy that goes past it is taken only
+/// if what survives of it ([`surviving_cost`]) is no more than an ordinary
+/// O3 inline (`FOOTPRINT_LIMIT`), else its fast side or a call. That
+/// includes the first copy of a large body into a small caller: it becomes
+/// one more large function while the body stays for the other callers.
+///
+/// Charged are unhinted bodies of `FOOTPRINT_SITES` call sites or more
+/// (with fewer, copying into every one removes the body) at calls that pass
+/// no stack slot or vector constant (scalarization), in callers of at least
+/// `FOOTPRINT_WRAPPER` (below that, a forwarding wrapper: syn's
+/// `ParseBuffer::parse::<Ident>` and quote's `ToTokens` impls run once per
+/// token). Loops, moved bodies, `Always` and `#[inline]` ones and small
+/// callees (`REPEAT_COST`) are not charged; constants are, by what they
+/// leave of the body. The budget keeps its own tally, apart from
+/// `LARGE_CALLER`'s: only the charged copies actually taken add to it, by
+/// what survives of them when that was asked. Past the budget, a body may
+/// leave a replayable cold tail if its generic partial plan does not fit. The
+/// check is one comparison per call site, and `surviving_cost` is asked
+/// only past the budget. Off with
+/// `FORGE_NO_INLINE_FOOTPRINT=1`.
+///
+/// `forge build --release`, `__text` / functions above 1 KiB, instructions
+/// retired the same within noise: synbench 761,072 → 757,168 bytes, 201 →
+/// 200; realworld 979,632 → 950,448 bytes, 213 → 209.
+///
+/// Tried: twice the caller's size (no change); a limit of 45 or charging
+/// two-site callees (realworld +1.5% instructions: serde_json's number
+/// parsing and sequence visitors); a limit of 80 or charging wrappers too
+/// (synbench 752,624 and 754,928 bytes, median instructions +0.7%); only callers
+/// already above `FOOTPRINT_MIN`, or that already took a copy (nearly no
+/// change); `FOOTPRINT_MIN` at 128 (synbench +2%).
+const FOOTPRINT_MIN: usize = 256;
+const FOOTPRINT_SITES: u32 = 3;
+const FOOTPRINT_WRAPPER: usize = 16;
+const FOOTPRINT_LIMIT: usize = O3_THRESHOLD;
+
 /// What the arguments of a call may remove of a body.
 #[derive(Default)]
 struct Specializes {
@@ -2119,6 +2169,8 @@ fn inline_into(
     let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
     // Cost of the shared bodies copied outside loops (see `LARGE_CALLER`).
     let mut copies = 0usize;
+    // What the footprint budget has been charged (see `FOOTPRINT_MIN`).
+    let mut footprint_copies = 0usize;
     // Only small callers can take a first dropped-result callee. A larger
     // caller therefore has no nested dropped-result sites to revisit either.
     let mut swept = level < OptLevel::O2 || orig_size > DROPPED_RESULT_CALLER;
@@ -2152,6 +2204,7 @@ fn inline_into(
         let pad = in_pad.get(b.index()).copied().unwrap_or(false);
         let mut pick = None;
         let mut shared_copy = false;
+        let mut footprint_charge = 0usize;
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             if let InstData::Call { callee, args } = *f.inst(i) {
                 if judged(callee) {
@@ -2199,7 +2252,11 @@ fn inline_into(
                 // A body that stays shared, copied outside the loops of a
                 // large caller (see `LARGE_CALLER`).
                 shared_copy = false;
+                footprint_charge = 0;
                 let mut capped = false;
+                // The full copy a footprint-charged site would take, and
+                // what survives of it once asked (see `FOOTPRINT_MIN`).
+                let mut charged: Option<(usize, Option<usize>)> = None;
                 if level >= OptLevel::O3 && lvl_depth == 0 && choice.is_some_and(|(cost, partial)| !partial && cost > REPEAT_COST) {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
@@ -2207,7 +2264,19 @@ fn inline_into(
                     let shared_limit = if d.inline == InlineHint::Hint { SHARED_HINT } else { SHARED_THRESHOLD };
                     let large = size >= LARGE_CALLER && choice.is_some_and(|(cost, _)| cost > LARGE_CALLER_SPENT);
                     capped = shared_copy && info.share_callees && choice.is_some_and(|(cost, _)| cost > shared_limit);
-                    if capped || (shared_copy && large) {
+                    let footprint_site = shared_copy
+                        && info.footprint
+                        && d.inline != InlineHint::Hint
+                        && orig_size >= FOOTPRINT_WRAPPER
+                        && info.call_sites[callee.index()] >= FOOTPRINT_SITES
+                        && !f.list(args).iter().any(|&a| {
+                            slot_of(f, a).is_some() || matches!(f.value_inst_data(a), Some(InstData::Vconst { .. } | InstData::TlsAddr { .. }))
+                        });
+                    if footprint_site {
+                        charged = choice.map(|(cost, _)| (cost, None));
+                    }
+                    let over = footprint_site && choice.is_some_and(|(cost, _)| footprint_copies + cost > orig_size.max(FOOTPRINT_MIN));
+                    if capped || (shared_copy && large) || over {
                         let dn = done[callee.index()].get().unwrap();
                         let limit = match (d.inline == InlineHint::Hint, copies > orig_size.max(LARGE_CALLER_COPIES)) {
                             _ if !large => shared_limit,
@@ -2217,9 +2286,25 @@ fn inline_into(
                             (true, true) => LARGE_CALLER_HINT_SPENT,
                         };
                         let limit = if capped { limit.min(shared_limit) } else { limit };
+                        let limit = if over { limit.min(FOOTPRINT_LIMIT) } else { limit };
                         let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
-                        choice = choice.filter(|&(cost, _)| dn.predicate_path.is_some() || surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls) <= limit)
+                        choice = choice
+                            .filter(|&(cost, _)| {
+                                dn.predicate_path.is_some() || {
+                                    let left = surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls);
+                                    if let Some(c) = charged.as_mut() {
+                                        c.1 = Some(left);
+                                    }
+                                    left <= limit
+                                }
+                            })
                             .or_else(|| dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)));
+                        // Past the footprint budget, try a replayable cold tail
+                        // if the full copy and generic partial plan do not fit.
+                        if over && choice.is_none() && (!xcrate(callee) || dn.cost <= COLD_TAIL_MAX) {
+                            choice = replayable_cold_tail(dn).filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true));
+                            cold_tail = choice.is_some();
+                        }
                     }
                 }
                 if pad && decls.func(callee).inline != InlineHint::Always {
@@ -2304,6 +2389,12 @@ fn inline_into(
                         || (dropped && size + cost <= max_size + DROPPED_RESULT_THRESHOLD)
                         || (moved && size + cost <= (max_size + MOVED_BODY_ROOM).min(MAX_CALLER_SIZE))
                     {
+                        // Only the full copy the footprint rule judged is charged,
+                        // by what survives of it when that was asked.
+                        footprint_charge = match charged {
+                            Some((c, left)) if !partial && !dropped && c == cost => left.unwrap_or(cost),
+                            _ => 0,
+                        };
                         pick = Some((pos, i, callee, cost, partial, dropped, !consts.is_empty(), cold_tail));
                         break;
                     }
@@ -2330,6 +2421,7 @@ fn inline_into(
         if shared_copy && !partial {
             copies += cost;
         }
+        footprint_copies += footprint_charge;
         count += 1;
         let d = depth.get(b.index()).copied().unwrap_or(0);
         depth.resize(f.blocks.len(), d);
@@ -3155,11 +3247,14 @@ block1:
     #[test]
     fn large_recursive_callers_share_bodies_nothing_specializes() {
         let body = chain("v", "x", "y", 130);
+        // Above `LARGE_CALLER_THRESHOLD`, within the footprint budget of a
+        // small caller (`FOOTPRINT_MIN`).
+        let shared = chain("v", "x", "y", 120);
         let src = format!(r#"
 decl @sink(i64) import nounwind
 func @work(i64, i64) -> i64 local {{
 block0(x: i64, y: i64):
-{body}  return v130
+{shared}  return v120
 }}
 func @required(i64, i64) -> i64 local alwaysinline {{
 block0(x: i64, y: i64):
@@ -3458,5 +3553,232 @@ block0(x: i64, y: i64):
         let (_, usual) = optimize_early(&shared_module());
         assert_eq!(sharing.to_string(), usual.to_string());
         assert!(!calls(&sharing, "shared", "work"));
+    }
+
+    /// A recursive caller (`BIG_CALLER` leaves it alone) that calls six
+    /// shared bodies of about 160, three sites each (`LARGE_CALLER` alone
+    /// takes four of them, until `LARGE_CALLER_COPIES`), then callees
+    /// that the budget must not charge: a moved body, an `Always` one, an
+    /// `#[inline]` one, one of two sites, one its constant cuts down and a
+    /// small one.
+    fn footprint_module() -> String {
+        let n = 6;
+        let mut src = String::from("decl @sink(i64) import nounwind\n");
+        let (mut big, mut others) = (String::new(), String::new());
+        for k in 0..n {
+            let op = ["bxor", "iadd", "isub", "band", "bor", "ishl"][k];
+            src += &format!("func @work{k}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{}  return v80\n}}\n", chain("v", "x", "y", 80).replacen("bxor", op, 1));
+            let from = if k == 0 { "$q".into() } else { format!("r{}", k - 1) };
+            writeln!(big, "  r{k} = call @work{k}({from}, x)").unwrap();
+            writeln!(others, "  o{k} = call @work{k}(x, y)\n  p{k} = call @work{k}(y, x)").unwrap();
+        }
+        let body = chain("v", "x", "y", 80);
+        src += &format!(r#"
+func @once(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{body}  return v80
+}}
+func @required(i64, i64) -> i64 local alwaysinline {{
+block0(x: i64, y: i64):
+{body}  return v80
+}}
+func @hinted(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{body}  return v80
+}}
+func @pair(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{body}  return v80
+}}
+func @select(i64, i64) -> i64 local {{
+block0(x: i64, mode: i64):
+  call @sink(x)
+  brif mode, block1, block2
+block1:
+  r = iadd x, mode
+  return r
+block2:
+{wide}  return w60
+}}
+func @tiny(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{tiny}  return t8
+}}
+func @others(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{others}  h0 = call @hinted(x, y)
+  h1 = call @hinted(h0, x)
+  a = call @pair(h1, y)
+  b = call @select(a, y)
+  c = call @select(b, x)
+  d = call @tiny(c, y)
+  e = call @tiny(d, x)
+  return e
+}}
+"#, wide = chain("w", "x", "mode", 60), tiny = chain("t", "x", "y", 8));
+        let tail = "  s0 = call @once(r5, x)\n  s1 = call @required(s0, x)\n  h = call @hinted(s1, x)\n  s2 = call @pair(h, x)\n  k = iconst.i64 3\n  s3 = call @select(s2, k)\n  s4 = call @tiny(s3, x)\n  return s4\n";
+        src += &recursive("big", 10, &format!("{big}{tail}"));
+        src
+    }
+
+    fn footprint_calls_left(opt: &Module) -> usize {
+        (0..6).filter(|k| calls(opt, "big", &format!("work{k}"))).count()
+    }
+
+    const FOOTPRINT_EXEMPT: [&str; 6] = ["once", "required", "hinted", "pair", "select", "tiny"];
+
+    #[test]
+    fn footprint_budget_charges_shared_copies_of_a_large_caller() {
+        let (orig, opt) = optimize_early(&footprint_module());
+        // One copy fits in `FOOTPRINT_MIN`, the second goes past it.
+        assert_eq!(footprint_calls_left(&opt), 5, "{opt}");
+        assert!(!calls(&opt, "big", "work0"), "{opt}");
+        check_run(&orig, &opt, "big", &[3, 2]);
+    }
+
+    #[test]
+    fn footprint_budget_spares_moved_required_hinted_paired_specialized_and_small_callees() {
+        let (orig, opt) = optimize_early(&footprint_module());
+        for callee in FOOTPRINT_EXEMPT {
+            assert!(!calls(&opt, "big", callee), "{callee}\n{opt}");
+        }
+        check_run(&orig, &opt, "big", &[3, 2]);
+        check_run(&orig, &opt, "others", &[3, 2]);
+    }
+
+    #[test]
+    fn footprint_budget_spares_forwarding_wrappers() {
+        // A body above `FOOTPRINT_MIN` with three wrappers around it.
+        let body = chain("v", "x", "y", 130);
+        let mut src = format!("func @work(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{body}  return v130\n}}\n");
+        for k in 0..3 {
+            src += &format!("func @w{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @work(x, y)\n  return r\n}}\n");
+        }
+        let (orig, opt) = optimize_early(&src);
+        for k in 0..3 {
+            assert!(!calls(&opt, &format!("w{k}"), "work"), "w{k}\n{opt}");
+        }
+        check_run(&orig, &opt, "w0", &[3, 2]);
+    }
+
+    /// Past the footprint budget, a callee with a small fast side and a
+    /// trapping cold tail too small for a generic partial plan.
+    fn footprint_cold_tail_module(slots: &str, guard: &str) -> String {
+        let (fast, cold) = (chain("f", "x", "y", 20), chain("c", "x", "y", 40));
+        let work = chain("v", "x", "y", 80);
+        let tail = "  w = call @work($q, x)\n  g = call @guard(x, w, y)\n  return g\n";
+        format!(r#"
+decl @sink(i64) import nounwind
+func @work(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{work}  return v80
+}}
+func @guard(i64, i64, i64) -> i64 local {{
+{slots}block0(tag: i64, x: i64, y: i64):
+{guard}block1:
+{fast}  return f20
+block2: cold
+{cold}  call @sink(c40)
+  trap 1
+}}
+func @others(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  a = call @work(x, y)
+  b = call @work(a, x)
+  c = call @guard(x, b, y)
+  d = call @guard(y, c, x)
+  return d
+}}
+{}"#, recursive("big", 10, tail))
+    }
+
+    #[test]
+    fn footprint_budget_keeps_the_cold_tail_of_a_body_without_a_partial_plan() {
+        let (orig, opt) = optimize_early(&footprint_cold_tail_module("", "  brif tag, block1, block2\n"));
+        assert!(!calls(&opt, "big", "work"), "{opt}");
+        // The fast side is copied, the call stays on the cold side only.
+        let guard = opt.decls.func_by_name("guard").unwrap();
+        let f = opt.body(opt.decls.func_by_name("big").unwrap()).unwrap();
+        let mut seen = false;
+        for (b, i) in f.layout_insts() {
+            if matches!(*f.inst(i), InstData::Call { callee, .. } if callee == guard) {
+                seen = true;
+                assert!(f.blocks[b.index()].cold, "{opt}");
+            }
+        }
+        assert!(seen, "{opt}");
+        check_run(&orig, &opt, "big", &[3, 2]);
+    }
+
+    #[test]
+    fn footprint_budget_leaves_a_guard_that_depends_on_its_stack_frame() {
+        let src = footprint_cold_tail_module(
+            "  ss0 = slot 8 align 8\n",
+            "  addr = stack_addr ss0\n  cond = icmp ne addr, tag\n  brif cond, block1, block2\n",
+        );
+        let (orig, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "big", "work"), "{opt}");
+        let guard = opt.decls.func_by_name("guard").unwrap();
+        let f = opt.body(opt.decls.func_by_name("big").unwrap()).unwrap();
+        assert!(f.layout_insts().any(|(b, i)| {
+            !f.blocks[b.index()].cold && matches!(*f.inst(i), InstData::Call { callee, .. } if callee == guard)
+        }), "{opt}");
+        check_run(&orig, &opt, "big", &[3, 2]);
+    }
+
+    #[test]
+    fn footprint_budget_does_not_charge_exempt_copies() {
+        // An `#[inline]` body, then an ordinary one: each fits the budget
+        // alone, so the first must leave the second its room.
+        let body = chain("v", "x", "y", 80);
+        let tail = "  h = call @hinted($q, x)\n  w = call @work(h, x)\n  return w\n";
+        let src = format!(r#"
+func @hinted(i64, i64) -> i64 local inlinehint {{
+block0(x: i64, y: i64):
+{body}  return v80
+}}
+func @work(i64, i64) -> i64 local {{
+block0(x: i64, y: i64):
+{body}  return v80
+}}
+func @others(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  a = call @hinted(x, y)
+  b = call @hinted(a, x)
+  c = call @work(b, y)
+  d = call @work(c, x)
+  return d
+}}
+{}"#, recursive("big", 10, tail));
+        let (orig, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "big", "hinted"), "{opt}");
+        assert!(!calls(&opt, "big", "work"), "{opt}");
+        check_run(&orig, &opt, "big", &[3, 2]);
+    }
+
+    #[test]
+    fn footprint_budget_is_off_with_its_variable() {
+        // The options are read once per process: each case in a child with
+        // the variable set explicitly, whatever the runner inherited.
+        const NAME: &str = "FORGE_NO_INLINE_FOOTPRINT";
+        const CHILD: &str = "FORGE_TEST_FOOTPRINT_CHILD";
+        let Some(expect) = std::env::var_os(CHILD) else {
+            // On: one copy fits in `FOOTPRINT_MIN`. Off: `LARGE_CALLER`
+            // alone, four copies, then `LARGE_CALLER_SPENT`.
+            for (value, left) in [("0", "5"), ("1", "2")] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "inline::tests::footprint_budget_is_off_with_its_variable"])
+                    .env_remove("FORGE_INLINE_THRESHOLD")
+                    .env(NAME, value)
+                    .env(CHILD, left)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{value}: {out:?}");
+            }
+            return;
+        };
+        let (orig, opt) = optimize_early(&footprint_module());
+        assert_eq!(footprint_calls_left(&opt).to_string(), expect.to_string_lossy(), "{opt}");
+        check_run(&orig, &opt, "big", &[3, 2]);
     }
 }
