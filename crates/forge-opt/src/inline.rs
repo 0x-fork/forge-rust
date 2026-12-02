@@ -28,6 +28,9 @@
 //!   against a footprint budget of its own size (`FOOTPRINT_MIN`); past it,
 //!   only what the arguments cut down still goes in.
 //! * Drop glue larger than `GLUE_THRESHOLD` stays a call outside loops.
+//! * At O3, a large copy that stays shared on an error path, of drop glue
+//!   or of a recursive type needs a benefit from the call's arguments
+//!   (`BENEFIT_COST`).
 //! * Afterwards, `Local` functions with no remaining references (calls,
 //!   `symbol_addr`, data relocations) have their bodies removed.
 //! * Before the late phase, every call that is left of a callee no larger
@@ -225,6 +228,8 @@ struct ModInfo {
     /// Shared copies are charged against the caller's footprint budget
     /// (see [`FOOTPRINT_MIN`]).
     footprint: bool,
+    /// Large shared copies need a benefit (see [`BENEFIT_COST`]).
+    benefit: bool,
 }
 
 struct Done {
@@ -234,6 +239,9 @@ struct Done {
     /// An unhinted, mid-size body with several sites and work that is
     /// likely to survive copying into a caller (see [`costly_to_duplicate`]).
     costly_to_duplicate: bool,
+    /// Every path from the entry to a `return` passes cold code (see
+    /// [`returns_through_cold`]): an error constructor.
+    error_path: bool,
     /// What a caller may remove of the body (see [`Specializes`]).
     specializes: Specializes,
     /// The body calls `__rust_alloc` itself.
@@ -743,7 +751,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         && !decls.whole_program
         && crate::options().inline_threshold.is_none();
     let footprint = level >= OptLevel::O3 && crate::options().inline_footprint && crate::options().inline_threshold.is_none();
-    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, share_callees, footprint };
+    let benefit = level >= OptLevel::O3 && crate::options().inline_benefit && crate::options().inline_threshold.is_none();
+    let info = ModInfo { family, family_size, entry_member, scc, head, call_sites, addr_taken, rec_called, share_callees, footprint, benefit };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -770,6 +779,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let refine_large_inlining = level == OptLevel::O3;
     // The cheapest body that `surviving_cost` is asked about.
     let specialize_above = if info.share_callees { SHARED_THRESHOLD } else { LARGE_CALLER_SPENT };
+    let specialize_above = if info.benefit { specialize_above.min(BENEFIT_COST) } else { specialize_above };
     let process = |fid: FuncId| {
         let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
         let level = crate::capped(level, &body);
@@ -830,7 +840,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && predicate_path.is_none()
             && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
         let specializes = if refine_large_inlining && cost > specialize_above { specializes(&body) } else { Specializes::default() };
-        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, specializes, allocs, frees, partial, cold_tail, late });
+        let error_path = info.benefit && cost > BENEFIT_COST && returns_through_cold(&body, decls);
+        let _ = done[fid.index()].set(Done { body, cost, predicate_path, costly_to_duplicate, error_path, specializes, allocs, frees, partial, cold_tail, late });
     };
 
     let threads = forge_ir::threads::limit().min(todo.len() / 4 + 1);
@@ -1787,6 +1798,140 @@ const FOOTPRINT_SITES: u32 = 3;
 const FOOTPRINT_WRAPPER: usize = 16;
 const FOOTPRINT_LIMIT: usize = O3_THRESHOLD;
 
+/// The benefit gate (O3): a full copy of a body above `BENEFIT_COST` that
+/// stays shared with other call sites is taken only when the call
+/// specializes it, i.e. when what survives of it ([`surviving_cost`]:
+/// constant arguments that prune branches, stack slots that scalarize,
+/// an allocation that meets its release, a resolved callback) is no more
+/// than `BENEFIT_COST` (half more inside loops). Otherwise the call keeps
+/// the callee's fast side (`partial_plan`, else a replayable cold tail as
+/// in [`shared_cold_tail_cost`]) if that fits, or stays a call. It applies
+/// to
+///
+/// * (a) error paths: a callee that returns only through cold code
+///   (`Done::error_path`, an error constructor such as serde_json's
+///   `read::error`, which carries `position_of_index`), or a site in a block
+///   of the caller that reaches cold code and a return only through it
+///   ([`error_blocks`]);
+/// * (b) drop glue, and the members of a recursive function or family
+///   called from outside it (the glue and `clone` of a recursive type:
+///   `Hir`, `ClassSet`), in loops as well: the recursion stays a call, and
+///   the copy only adds a second body. (No full copy on realworld or
+///   synbench is this large today: their glue goes in as small wrappers.)
+///
+/// Plain large bodies with several sites are left to the footprint budget
+/// (`FOOTPRINT_MIN`): gating them as well traded synbench cycles for size.
+///
+/// Never: `Always` callees, callees with one call site (a local one
+/// moves), results dropped at once (an allocation meets its release, see
+/// [`dropped_at_once`]), cold and cleanup sites (their own limits apply),
+/// and read-only predicates outside error paths (`predicate_path`). The
+/// check is O(1) per call site; `surviving_cost` is asked only of the
+/// calls it covers. Off with `FORGE_NO_INLINE_BENEFIT=1`, with
+/// `FORGE_INLINE_THRESHOLD`, and below O3.
+const BENEFIT_COST: usize = O3_THRESHOLD;
+
+/// Every path from the entry of `f` to a `return` passes a cold block (a
+/// call of a `#[cold]` or diverging function, a trap), and some return is
+/// reached that way: what `f` returns is built only on an error path. False
+/// without such a path (a function that loops, or whose only `return` is
+/// unreachable).
+fn returns_through_cold(f: &Function, decls: &ModuleDecls) -> bool {
+    let Some(entry) = f.entry_block() else { return false };
+    let is_return = |b: Block| f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Return { .. }));
+    let mut seen = vec![false; f.blocks.len()];
+    let mut stack = vec![entry];
+    let mut cold = Vec::new();
+    seen[entry.index()] = true;
+    while let Some(b) = stack.pop() {
+        if is_cold_block(f, b, decls) {
+            cold.push(b);
+            continue;
+        }
+        if is_return(b) {
+            return false;
+        }
+        for s in f.successors(b) {
+            if !seen[s.index()] {
+                seen[s.index()] = true;
+                stack.push(s);
+            }
+        }
+    }
+    // Positive evidence: a return behind one of the cold blocks reached.
+    let mut seen = vec![false; f.blocks.len()];
+    for &b in &cold {
+        seen[b.index()] = true;
+    }
+    while let Some(b) = cold.pop() {
+        if is_return(b) {
+            return true;
+        }
+        for s in f.successors(b) {
+            if !seen[s.index()] {
+                seen[s.index()] = true;
+                cold.push(s);
+            }
+        }
+    }
+    false
+}
+
+/// Per block of `f`: it is not cold itself, it reaches a cold block, and
+/// every path from it to a `return` passes a cold block (the formatting in
+/// front of a panic). A hot loop that reaches neither a return nor cold code
+/// is not one. Empty when there is no such block, or when no `return` is
+/// reached through hot code at all (a function that loops until it exits).
+fn error_blocks(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
+    let n = f.blocks.len();
+    let mut preds: Vec<SmallVec<[Block; 2]>> = vec![SmallVec::new(); n];
+    let mut cold = vec![false; n];
+    let mut hot = vec![false; n];
+    let mut stack = Vec::new();
+    let mut colds = Vec::new();
+    for &b in &f.layout {
+        cold[b.index()] = is_cold_block(f, b, decls);
+        for s in f.successors(b) {
+            preds[s.index()].push(b);
+        }
+        if cold[b.index()] {
+            colds.push(b);
+        } else if f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Return { .. })) {
+            hot[b.index()] = true;
+            stack.push(b);
+        }
+    }
+    if stack.is_empty() || colds.is_empty() {
+        return Vec::new();
+    }
+    while let Some(b) = stack.pop() {
+        for &p in &preds[b.index()] {
+            if !hot[p.index()] && !cold[p.index()] {
+                hot[p.index()] = true;
+                stack.push(p);
+            }
+        }
+    }
+    // The blocks that reach a cold block.
+    let mut reach = vec![false; n];
+    while let Some(b) = colds.pop() {
+        for &p in &preds[b.index()] {
+            if !reach[p.index()] && !cold[p.index()] {
+                reach[p.index()] = true;
+                colds.push(p);
+            }
+        }
+    }
+    let mut err = vec![false; n];
+    let mut any = false;
+    for &b in &f.layout {
+        let e = reach[b.index()] && !hot[b.index()] && !cold[b.index()];
+        err[b.index()] = e;
+        any |= e;
+    }
+    if any { err } else { Vec::new() }
+}
+
 /// What the arguments of a call may remove of a body.
 #[derive(Default)]
 struct Specializes {
@@ -2171,6 +2316,9 @@ fn inline_into(
     let mut copies = 0usize;
     // What the footprint budget has been charged (see `FOOTPRINT_MIN`).
     let mut footprint_copies = 0usize;
+    // Error blocks (see `error_blocks`); the blocks inlined there are
+    // error blocks too.
+    let mut errs: Vec<bool> = if info.benefit { error_blocks(f, decls) } else { Vec::new() };
     // Only small callers can take a first dropped-result callee. A larger
     // caller therefore has no nested dropped-result sites to revisit either.
     let mut swept = level < OptLevel::O2 || orig_size > DROPPED_RESULT_CALLER;
@@ -2338,6 +2486,53 @@ fn inline_into(
                     let limit = MANY_SITES_THRESHOLD + 4 * nconst;
                     choice = choice.filter(|&(cost, partial)| cost <= limit || (!partial && done[callee.index()].get().is_some_and(|d| d.fits(limit))));
                 }
+                // A large shared copy needs a benefit (see `BENEFIT_COST`).
+                let mut gated = false;
+                if info.benefit
+                    && !cold
+                    && !pad
+                    && !ponly
+                    && choice.is_some_and(|(cost, partial)| !partial && cost > BENEFIT_COST)
+                    && info.call_sites[callee.index()] >= 2
+                    && decls.func(callee).inline != InlineHint::Always
+                {
+                    let d = decls.func(callee);
+                    let dn = done[callee.index()].get().unwrap();
+                    let fam = info.family[callee.index()];
+                    // A recursive family, or a directly recursive callee
+                    // (looked at last: it walks the body).
+                    let recursive_type = || {
+                        (info.family_size[fam as usize] > 1 && fam != info.family[fid.index()])
+                            || (callee != fid && direct_callees(&dn.body).any(|g| g == callee))
+                    };
+                    let error = dn.error_path || errs.get(b.index()).copied().unwrap_or(false);
+                    if error || d.drop_glue || recursive_type() {
+                        let limit = if lvl_depth > 0 { BENEFIT_COST + BENEFIT_COST / 2 } else { BENEFIT_COST };
+                        let (cost, _) = choice.unwrap();
+                        let benefit = (dn.predicate_path.is_some() && !error) || {
+                            // What the footprint rule already asked of this copy.
+                            let known = charged.and_then(|(c, left)| left.filter(|_| c == cost));
+                            let left = known.unwrap_or_else(|| {
+                                let ci = big.get_or_insert_with(|| caller_info(f, fid, decls, info, done));
+                                surviving_cost(f, f.list(args), dn, &consts, cost, ends_meet(dn, ci), decls)
+                            });
+                            if let Some(c) = charged.as_mut().filter(|c| c.0 == cost) {
+                                c.1 = Some(left);
+                            }
+                            left <= limit
+                        };
+                        if !benefit {
+                            gated = true;
+                            choice = dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true));
+                            // Else the fast side of a replayable cold tail, as
+                            // the footprint rule does.
+                            if choice.is_none() && (!xcrate(callee) || dn.cost <= COLD_TAIL_MAX) {
+                                choice = shared_cold_tail_cost(dn, info.call_sites[callee.index()]).filter(|&c| c <= limit).map(|c| (c, true));
+                                cold_tail = choice.is_some();
+                            }
+                        }
+                    }
+                }
                 // Keep the accepted fast path at a normal call. The whole
                 // original body is only needed on its diverging cold side.
                 // Leave loops, known arguments and stack scalarization to
@@ -2361,9 +2556,10 @@ fn inline_into(
                         orig_size <= DROPPED_RESULT_CALLER && d.allocs
                     }
                 });
-                // (A call that `SHARED_THRESHOLD` cut down to its fast side still
-                // takes the whole body of a result that is dropped at once.)
-                if (choice.is_none() || capped) && choice.is_none_or(|(_, partial)| partial) && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                // (A call that `SHARED_THRESHOLD` or the benefit gate cut down to
+                // its fast side still takes the whole body of a result that is
+                // dropped at once.)
+                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && !ponly && level >= OptLevel::O2 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
                     if hit {
@@ -2436,6 +2632,10 @@ fn inline_into(
         if !in_pad.is_empty() {
             let p = in_pad[b.index()];
             in_pad.resize(f.blocks.len(), p);
+        }
+        if !errs.is_empty() {
+            let e = errs[b.index()];
+            errs.resize(f.blocks.len(), e);
         }
         if ponly {
             pruned_only.insert(cont);
@@ -3780,5 +3980,300 @@ block0(x: i64, y: i64):
         let (orig, opt) = optimize_early(&footprint_module());
         assert_eq!(footprint_calls_left(&opt).to_string(), expect.to_string_lossy(), "{opt}");
         check_run(&orig, &opt, "big", &[3, 2]);
+    }
+
+    /// Callees the benefit gate (see `BENEFIT_COST`) judges, three call
+    /// sites each unless said otherwise, and callers that copy them with
+    /// and without a benefit.
+    fn benefit_module() -> String {
+        let mut src = String::from(
+            "decl @sink(i64) import nounwind\ndecl @report(i64) import cold nounwind\ndecl @report2(i64) import cold nounwind\n\
+             decl @__rust_alloc(i64, i64) -> i64 import nounwind\ndecl @__rust_dealloc(i64, i64, i64) import nounwind\n",
+        );
+        let chain70 = chain("v", "x", "y", 70);
+        let chain90 = chain("v", "x", "y", 90);
+        // (a) An error constructor: it returns only through a cold call.
+        for (name, attr) in [("error_ctor", ""), ("error_once", ""), ("error_always", "alwaysinline")] {
+            src += &format!("func @{name}(i64, i64) -> i64 local {attr} {{\nblock0(x: i64, y: i64):\n{chain70}  call @report(v70)\n  return v70\n}}\n");
+        }
+        // (a) A plain body, called on an error path once and on hot paths.
+        src += &format!("func @mid(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{chain70}  return v70\n}}\n");
+        // (b) Drop glue called in loops: plain, cut down by a constant, and
+        // freeing what the caller allocated.
+        src += &format!("func @glue(i64, i64) -> i64 local dropglue {{\nblock0(x: i64, y: i64):\n{chain90}  return v90\n}}\n");
+        src += &format!(
+            "func @glue_mode(i64, i64) -> i64 local dropglue {{\nblock0(x: i64, mode: i64):\n  brif mode, block1, block2\nblock1:\n  one = iconst.i64 1\n  r = iadd x, one\n  return r\nblock2:\n{}  return w90\n}}\n",
+            chain("w", "x", "mode", 90)
+        );
+        src += &format!(
+            "func @glue_free(i64, i64) -> i64 local dropglue {{\nblock0(p: i64, y: i64):\n  x = load.i64 p\n  eight = iconst.i64 8\n  call @__rust_dealloc(p, eight, eight)\n{}  return v84\n}}\n",
+            chain("v", "x", "y", 84)
+        );
+        let lp = |name: &str, callee: &str, pre: &str, arg: &str| {
+            format!(
+                "func @{name}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  one = iconst.i64 1\n  jump block1(x, y)\nblock1(acc: i64, n: i64):\n{pre}  r = call @{callee}({arg}, y)\n  next = isub n, one\n  brif next, block1(r, next), block2\nblock2:\n  return r\n}}\n"
+            )
+        };
+        for k in 0..3 {
+            src += &format!("func @e{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @error_ctor(x, y)\n  return r\n}}\n");
+            src += &format!("func @a{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @error_always(x, y)\n  return r\n}}\n");
+            src += &format!("func @hot{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @mid(x, y)\n  return r\n}}\n");
+            src += &lp(&format!("gloop{k}"), "glue", "", "acc");
+            src += &lp(&format!("gmode{k}"), "glue_mode", "  m = iconst.i64 1\n", "acc");
+            src += &lp(&format!("gfree{k}"), "glue_free", "  sz = iconst.i64 8\n  p = call @__rust_alloc(sz, sz)\n  store acc, p\n", "p");
+        }
+        // `glue_mode`'s constant: `m` is passed instead of `y`.
+        src = src.replace("r = call @glue_mode(acc, y)", "r = call @glue_mode(acc, m)");
+        src += "func @once(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  r = call @error_once(x, y)\n  return r\n}\n";
+        // A site of `@mid` in a block that returns only through cold calls.
+        src += r#"func @doomed(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  brif y, block1, block4
+block1:
+  r = call @mid(x, y)
+  c = icmp ult r, x
+  brif c, block2, block3
+block2:
+  call @report(r)
+  return r
+block3:
+  call @report2(x)
+  return x
+block4:
+  return x
+}
+"#;
+        src
+    }
+
+    /// The calls the benefit gate keeps: three of `error_ctor`, one of
+    /// `mid` and three of `glue`.
+    fn benefit_calls_left(opt: &Module) -> usize {
+        (0..3)
+            .map(|k| {
+                [("e", "error_ctor"), ("gloop", "glue")].iter().filter(|(c, g)| calls(opt, &format!("{c}{k}"), g)).count()
+            })
+            .sum::<usize>()
+            + calls(opt, "doomed", "mid") as usize
+    }
+
+    #[test]
+    fn benefit_gate_keeps_unspecialized_copies_out_of_line() {
+        if !crate::options().inline_benefit || crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let (orig, opt) = optimize_early(&benefit_module());
+        // (a) the error constructor and the error site, (b) drop glue in a
+        // loop.
+        assert_eq!(benefit_calls_left(&opt), 7, "{opt}");
+        for k in 0..3 {
+            check_run(&orig, &opt, &format!("gloop{k}"), &[11, 3]);
+        }
+    }
+
+    #[test]
+    fn benefit_gate_takes_specialized_and_required_copies() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let (orig, opt) = optimize_early(&benefit_module());
+        for k in 0..3 {
+            // A constant that prunes the body, an allocation that meets its
+            // release, `Always`, and hot sites.
+            for (caller, callee) in [("gmode", "glue_mode"), ("gfree", "glue_free"), ("a", "error_always"), ("hot", "mid")] {
+                assert!(!calls(&opt, &format!("{caller}{k}"), callee), "{caller}{k}: {opt}");
+            }
+            check_run(&orig, &opt, &format!("gmode{k}"), &[11, 3]);
+        }
+        // The body moves into its only caller.
+        assert!(!calls(&opt, "once", "error_once"), "{opt}");
+    }
+
+    #[test]
+    fn benefit_gate_is_off_with_its_variable() {
+        // The options are read once per process: each case in a child with
+        // the variable set explicitly, whatever the runner inherited.
+        const NAME: &str = "FORGE_NO_INLINE_BENEFIT";
+        const CHILD: &str = "FORGE_TEST_BENEFIT_CHILD";
+        let Some(expect) = std::env::var_os(CHILD) else {
+            for (value, left) in [("0", "7"), ("1", "0")] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "inline::tests::benefit_gate_is_off_with_its_variable"])
+                    .env_remove("FORGE_INLINE_THRESHOLD")
+                    .env(NAME, value)
+                    .env(CHILD, left)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{value}: {out:?}");
+            }
+            return;
+        };
+        let (orig, opt) = optimize_early(&benefit_module());
+        assert_eq!(benefit_calls_left(&opt).to_string(), expect.to_string_lossy(), "{opt}");
+        for k in 0..3 {
+            check_run(&orig, &opt, &format!("gloop{k}"), &[11, 3]);
+        }
+    }
+
+    #[test]
+    fn benefit_gate_leaves_hot_loops_that_never_return_alone() {
+        if !crate::options().inline_benefit || crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // `serve` returns on one side, reaches a cold call on another, and
+        // loops for good on the third: the loop is no error path.
+        let body = chain("v", "x", "y", 100);
+        let mut src = format!(
+            "decl @sink(i64) import nounwind\ndecl @report(i64) import cold nounwind\n\
+             func @work(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{body}  return v100\n}}\n"
+        );
+        src += r#"func @serve(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  brif y, block1(x), block2
+block1(acc: i64):
+  r = call @work(acc, y)
+  call @sink(r)
+  jump block1(r)
+block2:
+  brif x, block3, block4
+block3:
+  call @report(x)
+  return x
+block4:
+  return x
+}
+"#;
+        // A loop with a `return` that nothing reaches.
+        src += r#"func @spin(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  jump block1(x)
+block1(acc: i64):
+  call @sink(acc)
+  jump block1(acc)
+block2:
+  call @report(y)
+  return y
+}
+"#;
+        for k in 0..2 {
+            src += &format!("func @w{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @work(x, y)\n  return r\n}}\n");
+        }
+        let orig = parse_module(&src).unwrap();
+        let body = |name: &str| orig.body(orig.decls.func_by_name(name).unwrap()).unwrap();
+        let serve = body("serve");
+        let errs = error_blocks(serve, &orig.decls);
+        assert!(errs.iter().all(|&e| !e), "{errs:?}");
+        assert!(!returns_through_cold(body("spin"), &orig.decls));
+        let (orig, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "serve", "work"), "{opt}");
+        check_run(&orig, &opt, "serve", &[11, 0]);
+    }
+
+    #[test]
+    fn benefit_gate_keeps_the_cold_tail_of_a_body_without_a_partial_plan() {
+        if !crate::options().inline_benefit || crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // A pure guard, a returning fast side and a trapping cold tail too
+        // small for a generic partial plan, called on an error path.
+        let (fast, cold) = (chain("f", "x", "y", 20), chain("c", "x", "y", 40));
+        let mut src = format!(
+            r#"decl @sink(i64) import nounwind
+decl @report(i64) import cold nounwind
+decl @report2(i64) import cold nounwind
+func @guard(i64, i64, i64) -> i64 local {{
+block0(tag: i64, x: i64, y: i64):
+  brif tag, block1, block2
+block1:
+{fast}  return f20
+block2: cold
+{cold}  call @sink(c40)
+  trap 1
+}}
+func @doomed(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+  brif y, block1, block4
+block1:
+  r = call @guard(x, x, y)
+  c = icmp ult r, x
+  brif c, block2, block3
+block2:
+  call @report(r)
+  return r
+block3:
+  call @report2(x)
+  return x
+block4:
+  return x
+}}
+"#
+        );
+        for k in 0..2 {
+            src += &format!("func @g{k}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @guard(x, x, y)\n  return r\n}}\n");
+        }
+        let (orig, opt) = optimize_early(&src);
+        let guard = opt.decls.func_by_name("guard").unwrap();
+        let f = opt.body(opt.decls.func_by_name("doomed").unwrap()).unwrap();
+        let mut seen = false;
+        for (b, i) in f.layout_insts() {
+            if matches!(*f.inst(i), InstData::Call { callee, .. } if callee == guard) {
+                seen = true;
+                assert!(f.blocks[b.index()].cold, "{opt}");
+            }
+        }
+        assert!(seen, "{opt}");
+        check_run(&orig, &opt, "doomed", &[11, 0]);
+    }
+
+    #[test]
+    fn benefit_gate_still_copies_a_result_dropped_at_once() {
+        if !crate::options().inline_benefit || crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // An allocating constructor whose full copy has no benefit but whose
+        // fast side fits, called on an error path that frees what it built
+        // at once: the whole body goes in at the first look, not its fast
+        // side first.
+        let make = format!(
+            "  brif x, block1, block2\nblock1:\n  eight = iconst.i64 8\n  a = call @__rust_alloc(eight, eight)\n  store a, p\n  return x\nblock2:\n{}  sz = iconst.i64 8\n  b = call @__rust_alloc(sz, sz)\n  store b, p\n  return v100\n",
+            chain("v", "x", "x", 100)
+        );
+        let src = format!(
+            r#"decl @report(i64) import cold nounwind
+decl @report2(i64) import cold nounwind
+decl @__rust_alloc(i64, i64) -> i64 import nounwind
+decl @__rust_dealloc(i64, i64, i64) import nounwind
+func @make(i64, i64) -> i64 local {{
+block0(p: i64, x: i64):
+{make}}}
+func @peek(i64, i64) -> i64 export {{
+  ss0 = slot 8 align 8
+block0(x: i64, y: i64):
+  p = stack_addr ss0
+  brif y, block1, block4
+block1:
+  r = call @make(p, x)
+  ptr = load.i64 p
+  eight = iconst.i64 8
+  call @__rust_dealloc(ptr, eight, eight)
+  brif r, block2, block3
+block2:
+  call @report(x)
+  return x
+block3:
+  call @report2(y)
+  return y
+block4:
+  return x
+}}
+func @keep(i64, i64) -> i64 export {{
+block0(p: i64, x: i64):
+  r = call @make(p, x)
+  return r
+}}
+"#
+        );
+        let (_, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "peek", "make"), "{opt}");
     }
 }
