@@ -2449,6 +2449,25 @@ fn lc_is_merged(direct: &[u32], t: usize) -> bool {
     direct[direct[t] as usize] == NONE
 }
 
+/// A block that is only a test (a conditional branch, or a compare and
+/// one, with no moves in it) that `emit_body` copies into a jump to it
+/// when one of its sides comes next: its sides and its length.
+fn copyable_test(lc: &LowerCtx, forward: &[u32], edits: &[Edit], index_of: &[u32], t: u32) -> Option<(u32, u32, u32)> {
+    let ti = *index_of.get(t as usize)?;
+    if ti == NONE {
+        return None;
+    }
+    let tb = &lc.mblocks[ti as usize];
+    let n = tb.end - tb.start;
+    if !(n == 1 || (n == 2 && is_compare(&lc.insts[tb.start as usize]))) {
+        return None;
+    }
+    let MInst::CondBr { taken, not_taken, .. } = lc.insts[tb.end as usize - 1] else { return None };
+    let (a, b) = (forward[taken as usize], forward[not_taken as usize]);
+    let k = edits.partition_point(|e| e.gap < tb.start);
+    (a != b && !(k < edits.len() && edits[k].gap < tb.end)).then_some((a, b, n))
+}
+
 /// Place an edge block (its moves and a jump) right before its target,
 /// where nothing falls into the target, and the branch before the edge
 /// block can fall through to what follows it:
@@ -2465,9 +2484,9 @@ fn lc_is_merged(direct: &[u32], t: usize) -> bool {
 /// It only looks at blocks that are emitted (`forward` is resolved).
 /// Loops stay contiguous, hot code stays apart from cold code, and targets
 /// of jump tables stay within the reach of their entries.
-fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], live: &mut Vec<usize>) {
+fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], edits: &[Edit], live: &mut Vec<usize>, repair: bool) {
     let main = lc.order.len();
-    if live.len() < 4 || lc.mblocks.len() == main {
+    if live.len() < 4 || (lc.mblocks.len() == main && !repair) {
         return;
     }
     let n = lc.num_mblock_ids as usize;
@@ -2581,6 +2600,9 @@ fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], live: &mut Vec<usize>) {
         (next[p], prev[t]) = (e as u32, e as u32);
         moved = true;
     }
+    if repair {
+        moved |= repair_fallthroughs(lc, forward, edits, live[0], &index_of, &fixed, &owner, &mut next, &mut prev);
+    }
     if moved {
         let mut at = live[0] as u32;
         live.clear();
@@ -2589,6 +2611,201 @@ fn place_edge_blocks(lc: &LowerCtx, forward: &[u32], live: &mut Vec<usize>) {
             at = next[at as usize];
         }
     }
+}
+
+/// `FORGE_NO_FALLTHROUGH_REPAIR=1`: no `repair_fallthroughs`.
+fn fallthrough_repair() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_NO_FALLTHROUGH_REPAIR").is_none())
+}
+
+/// Move a hot block right after a hot block that jumps to it, when the
+/// branch forwarding left them apart (`b.cond A; b T` or `b T`):
+///
+/// ```text
+///     X:  b.eq A                 X:  b.eq A
+///         b T                    T:  ...
+///     F:  ...             =>         ret
+///     T:  ...                    F:  ...
+///         ret
+/// ```
+/// Only when nothing falls into `T`, and the three blocks whose next block
+/// changes (`X`, `T`, and the one before `T`) take fewer instructions in
+/// all (a test copied into a jump, see `emit_body`, is no shorter than the
+/// jump). `T` and `X` are hot ordinary blocks of the same innermost loop
+/// (loops stay contiguous), `T` is not the entry, a landing pad, a table's
+/// target or dispatch, and nothing goes between a table and its targets
+/// (they stay within the reach of its entries).
+#[allow(clippy::too_many_arguments)]
+fn repair_fallthroughs(
+    lc: &LowerCtx,
+    forward: &[u32],
+    edits: &[Edit],
+    entry: usize,
+    index_of: &[u32],
+    fixed: &[bool],
+    owner: &[u32],
+    next: &mut [u32],
+    prev: &mut [u32],
+) -> bool {
+    let main = lc.order.len();
+    let cold = |li: usize| lc.cold_ids.get(lc.mblocks[li].id as usize).copied().unwrap_or(false);
+    // (Edge blocks belong to the block before them in `mblocks`, which
+    // may be in another loop than where they are emitted.)
+    let loop_of = |li: usize| {
+        if lc.loop_of.is_empty() {
+            Some(NONE)
+        } else if (lc.mblocks[li].id as usize) < main {
+            Some(lc.loop_of.get(owner[li] as usize).copied().unwrap_or(NONE))
+        } else {
+            None
+        }
+    };
+    let last = |li: usize| {
+        let mb = &lc.mblocks[li];
+        (mb.end > mb.start).then(|| lc.insts[mb.end as usize - 1])
+    };
+    let id_at = |li: u32| if li == NONE { NONE } else { lc.mblocks[li as usize].id };
+    let test = |id: u32| copyable_test(lc, forward, edits, index_of, id);
+    // The instructions that end `a` when `b` comes next (fewest, most):
+    // a jump to `b` goes, one to a test copied there becomes the test.
+    let cost = |a: u32, b: u32| {
+        let b = id_at(b);
+        match last(a as usize) {
+            Some(MInst::Jump { target }) => {
+                let t = forward[target as usize];
+                match test(t) {
+                    _ if t == b => (0, 0),
+                    Some((x, y, n)) if x == b || y == b => (1, n as i32),
+                    _ => (1, 1),
+                }
+            }
+            Some(MInst::Invoke { normal, .. }) => ((forward[normal as usize] != b) as i32, (forward[normal as usize] != b) as i32),
+            Some(MInst::CondBr { taken, not_taken, .. }) => {
+                let k = 2 - (forward[taken as usize] == b || forward[not_taken as usize] == b) as i32;
+                (k, k)
+            }
+            _ => (0, 0),
+        }
+    };
+    // `a` ends with a branch to `b`, so `b` right after it saves one (or
+    // jumps to a test copied into it that branches to `b`).
+    let falls = |a: u32, b: u32| {
+        if a == NONE || b == NONE {
+            return false;
+        }
+        let id = id_at(b);
+        match last(a as usize) {
+            Some(MInst::Jump { target: t }) => {
+                let t = forward[t as usize];
+                t == id || test(t).is_some_and(|(x, y, _)| x == id || y == id)
+            }
+            Some(MInst::Invoke { normal: t, .. }) => forward[t as usize] == id,
+            Some(MInst::CondBr { taken, not_taken, .. }) => forward[taken as usize] == id || forward[not_taken as usize] == id,
+            _ => false,
+        }
+    };
+    // Jump tables: each dispatch block, and the blocks from it (or its
+    // first target) up to its last target, but that last one: what goes
+    // after them would push a target further from the table.
+    let nb = lc.mblocks.len();
+    let mut dispatch = vec![false; nb];
+    let mut in_table = vec![false; nb];
+    if !lc.jt_targets.is_empty() {
+        let mut order = Vec::with_capacity(nb);
+        let mut pos = vec![NONE; nb];
+        let mut at = entry as u32;
+        while at != NONE {
+            pos[at as usize] = order.len() as u32;
+            order.push(at);
+            at = next[at as usize];
+        }
+        for &li in &order {
+            let mb = &lc.mblocks[li as usize];
+            for i in mb.start..mb.end {
+                let MInst::JumpTable { start, len, .. } = lc.insts[i as usize] else { continue };
+                dispatch[li as usize] = true;
+                let (mut lo, mut hi) = (pos[li as usize], pos[li as usize]);
+                for k in start..start + len {
+                    let t = index_of[forward[lc.jt_targets[k as usize] as usize] as usize];
+                    if t != NONE && pos[t as usize] != NONE {
+                        lo = lo.min(pos[t as usize]);
+                        hi = hi.max(pos[t as usize]);
+                    }
+                }
+                for &b in &order[lo as usize..hi as usize] {
+                    in_table[b as usize] = true;
+                }
+            }
+        }
+    }
+    // Linear: the walk visits each block once, and once more after it is
+    // moved right after the block being visited; a block moves at most
+    // once (`done`), so there are at most 2n visits of two candidates.
+    let mut done = vec![false; nb];
+    let mut moved = false;
+    let mut x = entry as u32;
+    while x != NONE {
+        let xi = x as usize;
+        let f = next[xi];
+        let cands = match last(xi) {
+            Some(MInst::Jump { target }) => [forward[target as usize], NONE],
+            Some(MInst::CondBr { taken, not_taken, .. }) => [forward[not_taken as usize], forward[taken as usize]],
+            _ => [NONE, NONE],
+        };
+        if cands[0] == NONE || cold(xi) || in_table[xi] || falls(x, f) {
+            x = f;
+            continue;
+        }
+        for t_id in cands {
+            if t_id == NONE || t_id as usize >= main || fixed[t_id as usize] || t_id == lc.mblocks[xi].id {
+                continue;
+            }
+            let ti = index_of[t_id as usize];
+            if ti == NONE {
+                continue;
+            }
+            let t = ti as usize;
+            let (p, n) = (prev[t], next[t]);
+            // The entry, or not emitted (forwarded), or something falls in.
+            if p == NONE || done[t] || dispatch[t] || falls(p, ti) || cold(t) {
+                continue;
+            }
+            let tb = &lc.mblocks[t];
+            // Returns and traps shared with a copy emitted before them,
+            // and tests copied into the jumps to them (see `emit_body`).
+            let len = tb.end - tb.start;
+            if (len == 1 && !matches!(last(t), Some(MInst::Jump { .. } | MInst::CondBr { .. })))
+                || (len <= 2 && matches!(last(t), Some(MInst::CondBr { .. })))
+            {
+                continue;
+            }
+            match (loop_of(xi), loop_of(t)) {
+                (Some(a), Some(b)) if a == b => {}
+                _ => continue,
+            }
+            // Instructions saved, at least: `x`, `p` and `t` change their
+            // next block.
+            let gain = |(lo, _): (i32, i32), (_, hi): (i32, i32)| lo - hi;
+            if gain(cost(x, f), cost(x, ti)) + gain(cost(p, ti), cost(p, n)) + gain(cost(ti, n), cost(ti, f)) <= 0 {
+                continue;
+            }
+            next[p as usize] = n;
+            if n != NONE {
+                prev[n as usize] = p;
+            }
+            (prev[t], next[t]) = (x, f);
+            next[xi] = ti;
+            if f != NONE {
+                prev[f as usize] = ti;
+            }
+            done[t] = true;
+            moved = true;
+            break;
+        }
+        x = next[xi];
+    }
+    moved
 }
 
 fn emit_body(
@@ -2607,7 +2824,7 @@ fn emit_body(
     live.clear();
     let _ = nb;
     live.extend(lc.emit_seq.iter().map(|&li| li as usize).filter(|&li| li == 0 || forward[lc.mblocks[li].id as usize] == lc.mblocks[li].id));
-    place_edge_blocks(lc, forward, live);
+    place_edge_blocks(lc, forward, edits, live, fallthrough_repair());
     // Branch predecessors of each block (after forwarding): a block entered
     // only from the block emitted before it starts with that block's flags.
     let mut npreds = vec![0u32; lc.num_mblock_ids as usize];
@@ -2632,9 +2849,31 @@ fn emit_body(
             }
         }
     };
+    // Block id -> index in `mblocks`.
+    let mut index_of = vec![NONE; label_off.len()];
+    for (li, mb) in lc.mblocks.iter().enumerate() {
+        if let Some(x) = index_of.get_mut(mb.id as usize) {
+            *x = li as u32;
+        }
+    }
+    // A test copied into a jump to it (see below) branches from the jump's
+    // block to its sides too, without the flags or registers of the test.
+    // (Its sides and its index in `mblocks`.)
+    let long_branches = em.long_branches;
+    let copied_test = |mb: &crate::lower::MBlock, next: u32| {
+        let Some(&MInst::Jump { target }) = lc.insts[mb.start as usize..mb.end as usize].last() else { return None };
+        let t = forward[target as usize];
+        let (a, b, _) = copyable_test(lc, forward, edits, &index_of, t).filter(|_| t != next && !long_branches)?;
+        (a == next || b == next).then(|| (a, b, index_of[t as usize]))
+    };
     let mut tg: Vec<u32> = Vec::new();
-    for &li in live.iter() {
-        targets_of(&lc.mblocks[li], &mut tg);
+    for (pos, &li) in live.iter().enumerate() {
+        let mb = &lc.mblocks[li];
+        targets_of(mb, &mut tg);
+        let next = live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
+        if let Some((a, b, _)) = copied_test(mb, next) {
+            tg.extend([a, b]);
+        }
         for &t in &tg {
             npreds[t as usize] += 1;
         }
@@ -2663,13 +2902,6 @@ fn emit_body(
         if let MInst::Invoke { pad, .. } = *mi { pads[forward[pad as usize] as usize] = true; }
     }
     let mut prev_targets: Vec<u32> = Vec::new();
-    // Block id -> index in `mblocks`.
-    let mut index_of = vec![NONE; label_off.len()];
-    for (li, mb) in lc.mblocks.iter().enumerate() {
-        if let Some(x) = index_of.get_mut(mb.id as usize) {
-            *x = li as u32;
-        }
-    }
     for (pos, &li) in live.iter().enumerate() {
         let mb = &lc.mblocks[li];
         let inherits = pos > 0 && npreds[mb.id as usize] == 1 && prev_targets.contains(&mb.id) && !pads[mb.id as usize];
@@ -2864,40 +3096,25 @@ fn emit_body(
             // the test below its body), one of whose sides is the next
             // block: the test is copied here and falls through, instead of
             // two taken branches to get there.
-            if let MInst::Jump { target } = mi
+            if let MInst::Jump { .. } = mi
                 && i + 1 == mb.end
-                && !em.long_branches
-                && let t = forward[target as usize]
-                && t != next
-                && let Some(&ti) = index_of.get(t as usize)
-                && ti != NONE
+                && let Some((_, _, ti)) = copied_test(mb, next)
             {
                 let tb = &lc.mblocks[ti as usize];
-                let n = tb.end - tb.start;
-                if (n == 1 || (n == 2 && is_compare(&lc.insts[tb.start as usize])))
-                    && let MInst::CondBr { taken, not_taken, .. } = lc.insts[tb.end as usize - 1]
-                    && forward[taken as usize] != forward[not_taken as usize]
-                    && (forward[taken as usize] == next || forward[not_taken as usize] == next)
-                    && {
-                        let k = edits.partition_point(|e| e.gap < tb.start);
-                        !(k < edits.len() && edits[k].gap < tb.end)
-                    }
+                // (A compare with the zero the moves above just set, as
+                // the index of a loop that starts at zero: one `cbz`.)
+                let (cmp, br) = (lc.insts[tb.start as usize], lc.insts[tb.end as usize - 1]);
+                if tb.end - tb.start == 2
+                    && let Some(z) = em.zero_test(&cmp, &br)
                 {
-                    // (A compare with the zero the moves above just set, as
-                    // the index of a loop that starts at zero: one `cbz`.)
-                    let (cmp, br) = (lc.insts[tb.start as usize], lc.insts[tb.end as usize - 1]);
-                    if n == 2
-                        && let Some(z) = em.zero_test(&cmp, &br)
-                    {
-                        em.emit_inst(&z, next, forward, &lc.jt_targets)?;
-                    } else {
-                        for j in tb.start..tb.end {
-                            em.emit_inst(&lc.insts[j as usize], next, forward, &lc.jt_targets)?;
-                        }
+                    em.emit_inst(&z, next, forward, &lc.jt_targets)?;
+                } else {
+                    for j in tb.start..tb.end {
+                        em.emit_inst(&lc.insts[j as usize], next, forward, &lc.jt_targets)?;
                     }
-                    em.last_cmp = None;
-                    continue;
                 }
+                em.last_cmp = None;
+                continue;
             }
             em.track_flags(&mi);
             match mi {
@@ -4950,7 +5167,7 @@ mod post_alloc_tests {
         };
         let place = |lc: &LowerCtx, live: &[usize]| {
             let mut live = live.to_vec();
-            place_edge_blocks(lc, &[0, 1, 2, 3, 4], &mut live);
+            place_edge_blocks(lc, &[0, 1, 2, 3, 4], &[], &mut live, false);
             live.iter().map(|&li| lc.mblocks[li].id).collect::<Vec<_>>()
         };
         let x = [br(4, 1)];
@@ -4986,6 +5203,284 @@ mod post_alloc_tests {
         assert_eq!(place(&lc, &all), [0, 1, 4, 2, 3]);
         lc.loop_of = vec![NONE, NONE, 0, 0];
         assert_eq!(place(&lc, &all), [0, 1, 4, 2, 3]);
+    }
+
+    #[test]
+    fn hot_targets_left_apart_by_forwarding_come_next() {
+        let jump = |target| MInst::Jump { target };
+        let br = |taken, not_taken| MInst::CondBr { kind: CondBrKind::Zero(xr(0), Size::X), taken, not_taken };
+        let mov = MInst::Mov { rd: xr(1), rm: xr(2) };
+        let ret = MInst::Ret { info: 0 };
+        // Main blocks 0..5 = X, F, P, T, N, emitted in that order.
+        let build = |blocks: &[&[MInst]]| {
+            let mut lc = LowerCtx::default();
+            for (id, insts) in blocks.iter().enumerate() {
+                let start = lc.insts.len() as u32;
+                lc.insts.extend_from_slice(insts);
+                lc.mblocks.push(MBlock { id: id as u32, start, end: lc.insts.len() as u32, ..Default::default() });
+            }
+            lc.order = (0..blocks.len()).map(forge_ir::Block::new).collect();
+            lc.num_mblock_ids = blocks.len() as u32;
+            lc
+        };
+        let place = |lc: &LowerCtx, forward: &[u32], repair: bool| {
+            let mut live: Vec<usize> = (0..lc.mblocks.len()).filter(|&li| li == 0 || forward[li] == li as u32).collect();
+            place_edge_blocks(lc, forward, &[], &mut live, repair);
+            live.iter().map(|&li| lc.mblocks[li].id).collect::<Vec<_>>()
+        };
+        let id: [u32; 5] = [0, 1, 2, 3, 4];
+        let unchanged = [0, 1, 2, 3, 4];
+        let moved = [0, 3, 1, 2, 4];
+        // X: `b.cond P; b T` (neither is F): T comes next, the `b` goes.
+        let body = [mov, mov, ret];
+        let (x, xj) = ([br(2, 3)], [mov, jump(3)]);
+        let blocks: [&[MInst]; 5] = [&x, &body, &body, &body, &body];
+        assert_eq!(place(&build(&blocks), &id, true), moved);
+        // An unconditional `b T`.
+        assert_eq!(place(&build(&[&xj, &body, &body, &body, &body]), &id, true), moved);
+        // `FORGE_NO_FALLTHROUGH_REPAIR=1`.
+        assert_eq!(place(&build(&blocks), &id, false), unchanged);
+        assert_eq!(place(&build(&[&xj, &body, &body, &body, &body]), &id, false), unchanged);
+        // X already falls through to F.
+        assert_eq!(place(&build(&[&[br(3, 1)], &body, &body, &body, &body]), &id, true), unchanged);
+        // Something falls into T: P jumps or branches to it.
+        assert_eq!(place(&build(&[&xj, &body, &[mov, jump(3)], &body, &body]), &id, true), unchanged);
+        assert_eq!(place(&build(&[&xj, &body, &[mov, mov, br(3, 0)], &body, &body]), &id, true), unchanged);
+        // P jumps to a test copied into it that branches to T.
+        let lc = build(&[&xj, &body, &[mov, jump(5)], &body, &body, &[br(3, 0)]]);
+        assert_eq!(place(&lc, &[0, 1, 2, 3, 4, 5], true), [0, 1, 2, 3, 4, 5]);
+        // T falls into N: moving it breaks that for no net gain...
+        let tj = [mov, mov, jump(4)];
+        assert_eq!(place(&build(&[&xj, &body, &body, &tj, &body]), &id, true), unchanged);
+        // ...unless P then falls into N, or T into F.
+        assert_eq!(place(&build(&[&xj, &body, &[mov, jump(4)], &tj, &body]), &id, true), moved);
+        assert_eq!(place(&build(&[&xj, &body, &body, &[mov, mov, br(4, 1)], &body]), &id, true), moved);
+        // A shared return, a test copied into the jump to it.
+        assert_eq!(place(&build(&[&xj, &body, &body, &[ret], &body]), &id, true), unchanged);
+        assert_eq!(place(&build(&[&xj, &body, &body, &[mov, br(4, 1)], &body]), &id, true), unchanged);
+        // The entry.
+        assert_eq!(place(&build(&[&body, &body, &body, &body, &[mov, jump(0)]]), &id, true), unchanged);
+        // A landing pad, a table's target.
+        let pad = [mov, MInst::Invoke { normal: 4, pad: 3, noreturn: false, catch: false }];
+        assert_eq!(place(&build(&[&xj, &body, &pad, &body, &body]), &id, true), unchanged);
+        let mut lc = build(&[&xj, &body, &body, &body, &body]);
+        lc.jt_targets.push(3);
+        assert_eq!(place(&lc, &id, true), unchanged);
+        // Cold blocks stay at the end, hot ones out of them.
+        lc = build(&[&xj, &body, &body, &body, &body]);
+        lc.cold_ids = vec![false, false, false, true, true];
+        assert_eq!(place(&lc, &id, true), unchanged);
+        lc.cold_ids = vec![true, true, true, false, false];
+        assert_eq!(place(&lc, &id, true), unchanged);
+        // Loops stay contiguous: T only moves within its innermost loop.
+        lc = build(&[&xj, &body, &body, &body, &body]);
+        lc.loop_parent = vec![NONE, 0];
+        lc.loop_of = vec![NONE, NONE, 0, 0, 0];
+        assert_eq!(place(&lc, &id, true), unchanged);
+        lc.loop_of = vec![0, 0, 1, 1, NONE];
+        assert_eq!(place(&lc, &id, true), unchanged);
+        lc.loop_of = vec![0, 0, 0, 0, NONE];
+        assert_eq!(place(&lc, &id, true), moved);
+        // Through forwarding: X jumps to block 4, forwarded to T.
+        let lc = build(&[&[mov, jump(4)], &body, &body, &body, &[jump(3)]]);
+        assert_eq!(place(&lc, &[0, 1, 2, 3, 3], true), [0, 3, 1, 2]);
+        assert_eq!(place(&lc, &[0, 1, 2, 3, 3], false), [0, 1, 2, 3]);
+    }
+
+    /// Main blocks 0.. with these instructions, emitted in that order.
+    fn build_blocks(blocks: &[&[MInst]]) -> LowerCtx {
+        let mut lc = LowerCtx::default();
+        for (id, insts) in blocks.iter().enumerate() {
+            let start = lc.insts.len() as u32;
+            lc.insts.extend_from_slice(insts);
+            lc.mblocks.push(MBlock { id: id as u32, start, end: lc.insts.len() as u32, ..Default::default() });
+        }
+        lc.order = (0..blocks.len()).map(forge_ir::Block::new).collect();
+        lc.num_mblock_ids = blocks.len() as u32;
+        lc.emit_seq = (0..blocks.len() as u32).collect();
+        // (What `ret` returns.)
+        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY.with(x(0)), clobbers: caller_saved(false), ..Default::default() });
+        lc
+    }
+
+    /// The order `place_edge_blocks` emits the blocks in (no forwarding).
+    fn placed(lc: &LowerCtx, repair: bool) -> Vec<u32> {
+        let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
+        let mut live: Vec<usize> = (0..lc.mblocks.len()).collect();
+        place_edge_blocks(lc, &forward, &[], &mut live, repair);
+        live.iter().map(|&li| lc.mblocks[li].id).collect()
+    }
+
+    /// `emit_body` of a function with no frame and no forwarding: the code
+    /// words and the blocks in the order emitted.
+    fn emit_blocks(lc: &LowerCtx) -> (Vec<u32>, Vec<u32>) {
+        let frame = Frame {
+            ms: false,
+            varargs_home: 0,
+            needs_frame: false,
+            pairs: Vec::new(),
+            cs_size: 0,
+            locals: 0,
+            realign: 0,
+            spill_base: 0,
+        };
+        let (mut lines, mut win_epilogues, mut code, mut fixups, mut relocs) = Default::default();
+        let (mut pool, mut pool_fix, mut call_sites, mut block_cold, mut dead_ends) = Default::default();
+        let n = lc.num_mblock_ids as usize;
+        let mut em = Emitter {
+            insts: &lc.insts,
+            infos: &lc.call_infos,
+            call_locs: &lc.call_locs,
+            lines: &mut lines,
+            win_epilogues: &mut win_epilogues,
+            remat_def: &[],
+            arg_only: &[],
+            copies: [NO_COPY; 64],
+            constants: IntConstants::default(),
+            removed_moves: 0,
+            code: &mut code,
+            fixups: &mut fixups,
+            relocs: &mut relocs,
+            frame: &frame,
+            slot_off: &[],
+            long_branches: false,
+            far_tests: &[],
+            jt_wide: &[],
+            num_insts: 0,
+            pool: &mut pool,
+            pool_fix: &mut pool_fix,
+            no_pool: false,
+            bound: vec![NONE; n],
+            no_bumped: false,
+            no_const_forward: false,
+            last_cmp: None,
+            last_call: NONE,
+            epilogue_at: NONE,
+            hot_epilogue_at: NONE,
+            cold: false,
+            hot_returns: 0,
+            trap_at: NONE,
+            dead_end: NONE,
+            call_sites: &mut call_sites,
+            block_cold: &mut block_cold,
+            dead_ends: &mut dead_ends,
+            far_base: None,
+            page_base: None,
+            at: 0,
+            blk_end: 0,
+        };
+        let forward: Vec<u32> = (0..n as u32).collect();
+        let mut label_off = vec![NONE; n];
+        let mut live = Vec::new();
+        emit_body(&mut em, lc, &RaOutput::default(), &forward, &mut label_off, &mut live).unwrap();
+        let words = code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        (words, live.iter().map(|&li| lc.mblocks[li].id).collect())
+    }
+
+    #[test]
+    fn a_test_copied_into_a_jump_is_a_predecessor_of_its_sides() {
+        // X F P T N Q Z, emitted in that order. P jumps to the test Q, one
+        // of whose sides (T) comes next: Q is copied into P, as a `cbz`
+        // (x2 holds zero there) that branches to Z without setting the
+        // flags. Q falls into Z, which starts with Q's compare: Z is also
+        // entered from P, so it keeps its compare.
+        let jump = |target| MInst::Jump { target };
+        let mov = MInst::Mov { rd: xr(5), rm: xr(6) };
+        let ret = MInst::Ret { info: 0 };
+        let cmp = MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(1), rm: xr(2) };
+        let (x, f, p, t, n, q, z): (&[MInst], &[MInst], &[MInst], &[MInst], &[MInst], &[MInst], &[MInst]) = (
+            &[MInst::CondBr { kind: CondBrKind::Zero(xr(0), Size::X), taken: 4, not_taken: 1 }],
+            &[mov, MInst::CondBr { kind: CondBrKind::Zero(xr(7), Size::X), taken: 5, not_taken: 2 }],
+            &[MInst::LoadConst { sz: Size::X, rd: xr(2), value: 0 }, jump(5)],
+            &[mov, ret],
+            &[mov, jump(5)],
+            &[cmp, MInst::CondBr { kind: CondBrKind::Cond(Cond::Ne), taken: 3, not_taken: 6 }],
+            &[cmp, MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: Cond::Eq, rd: xr(0), rn: xr(3), rm: xr(4) }, ret],
+        );
+        let lc = build_blocks(&[x, f, p, t, n, q, z]);
+        let (code, order) = emit_blocks(&lc);
+        assert_eq!(order, [0, 1, 2, 3, 4, 5, 6]);
+        // `cbz x1` in P, `cmp x1, x2` in Q and in Z.
+        assert_eq!(code.iter().filter(|&&w| w & 0xff00_001f == 0xb400_0001).count(), 1);
+        assert_eq!(code.iter().filter(|&&w| w == 0xeb02_003f).count(), 2);
+    }
+
+    #[test]
+    fn nothing_goes_between_a_jump_table_and_its_targets() {
+        // D (a table, to J), X (`b T`), J, N, T: T after X would push J
+        // further from the table.
+        let mov = MInst::Mov { rd: xr(1), rm: xr(2) };
+        let ret = MInst::Ret { info: 0 };
+        let body = [mov, mov, ret];
+        let table = [MInst::JumpTable { idx: xr(0), sz: Size::X, start: 0, len: 1 }];
+        let x = [mov, MInst::Jump { target: 4 }];
+        let mut lc = build_blocks(&[&table, &x, &body, &body, &body]);
+        lc.jt_targets.push(2);
+        assert_eq!(placed(&lc, true), [0, 1, 2, 3, 4]);
+        // With J after X instead, T goes after X (and J moves away from the
+        // table, still within its reach).
+        let mut lc = build_blocks(&[&table, &body, &x, &body, &body]);
+        lc.jt_targets.push(1);
+        assert_eq!(placed(&lc, true), [0, 1, 2, 4, 3]);
+        // A block from outside the span...
+        let mut lc = build_blocks(&[&body, &x, &body, &table, &body]);
+        lc.jt_targets.push(4);
+        assert_eq!(placed(&lc, true), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_test_copied_into_a_jump_saves_no_instruction() {
+        // X (`b T`), F, P (`b Q`), T (`b N`), N, Q (a test, to N or X).
+        // T after X saves X's `b` but adds one to T, and P's `b Q` becomes
+        // Q copied into it: no fewer instructions.
+        let mov = MInst::Mov { rd: xr(1), rm: xr(2) };
+        let ret = MInst::Ret { info: 0 };
+        let body = [mov, mov, ret];
+        let x = [mov, MInst::Jump { target: 3 }];
+        let p = [mov, MInst::Jump { target: 5 }];
+        let t = [mov, mov, MInst::Jump { target: 4 }];
+        let cmp = MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(1), rm: xr(2) };
+        let q2 = [cmp, MInst::CondBr { kind: CondBrKind::Cond(Cond::Ne), taken: 4, not_taken: 0 }];
+        let q1 = [MInst::CondBr { kind: CondBrKind::Zero(xr(0), Size::X), taken: 4, not_taken: 0 }];
+        for q in [&q2[..], &q1[..]] {
+            let lc = build_blocks(&[&x, &body, &p, &t, &body, q]);
+            assert_eq!(placed(&lc, true), [0, 1, 2, 3, 4, 5]);
+        }
+        // When P jumps to N itself, that `b` goes too.
+        let p = [mov, MInst::Jump { target: 4 }];
+        let lc = build_blocks(&[&x, &body, &p, &t, &body, &q2]);
+        assert_eq!(placed(&lc, true), [0, 3, 1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn fallthrough_repair_follows_the_environment() {
+        // Run by `no_fallthrough_repair_in_the_environment_keeps_the_order`
+        // in a process of its own, with and without the variable.
+        let mov = MInst::Mov { rd: xr(1), rm: xr(2) };
+        let ret = MInst::Ret { info: 0 };
+        let body = [mov, mov, ret];
+        let x = [mov, MInst::Jump { target: 3 }];
+        let lc = build_blocks(&[&x, &body, &body, &body, &body]);
+        let (_, order) = emit_blocks(&lc);
+        let repair = std::env::var_os("FORGE_NO_FALLTHROUGH_REPAIR").is_none();
+        assert_eq!(order, if repair { [0, 3, 1, 2, 4] } else { [0, 1, 2, 3, 4] });
+    }
+
+    #[test]
+    fn no_fallthrough_repair_in_the_environment_keeps_the_order() {
+        let name = "emit::post_alloc_tests::fallthrough_repair_follows_the_environment";
+        for set in [true, false] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", name, "--test-threads=1"]);
+            if set {
+                cmd.env("FORGE_NO_FALLTHROUGH_REPAIR", "1");
+            } else {
+                cmd.env_remove("FORGE_NO_FALLTHROUGH_REPAIR");
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 
     #[test]
