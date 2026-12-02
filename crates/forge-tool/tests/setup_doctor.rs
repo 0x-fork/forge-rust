@@ -48,6 +48,9 @@ impl Fixture {
         // `cc` and `ccache` are found here, nothing else.
         fs::create_dir_all(f.0.join("path")).unwrap();
         fs::write(f.0.join(PLUGIN), b"\0@rpath/librustc_driver-0011223344556677.dylib\0").unwrap();
+        // A private copy of forge: no plugin built next to Cargo's binary leaks in.
+        fs::create_dir_all(f.0.join("bin")).unwrap();
+        fs::copy(FORGE, f.exe()).unwrap();
         f.toolchain(PINNED, "8eb778d04", "0011223344556677");
         f.toolchain("nightly", "6181cc4f0", "8899aabbccddeeff");
         f
@@ -76,6 +79,10 @@ impl Fixture {
         fs::write(dir.join("lib").join(format!("librustc_driver-{driver}.dylib")), "").unwrap();
     }
 
+    fn exe(&self) -> PathBuf {
+        self.0.join("bin/forge")
+    }
+
     fn home(&self) -> PathBuf {
         self.0.join("home")
     }
@@ -85,7 +92,11 @@ impl Fixture {
     }
 
     fn forge(&self, args: &[&str], env: &[(&str, &str)]) -> Out {
-        let mut cmd = Command::new(FORGE);
+        self.run(&self.exe(), args, env)
+    }
+
+    fn run(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
+        let mut cmd = Command::new(exe);
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
             if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP", "RUSTC", "RUSTFLAGS"].iter().any(|p| text.starts_with(p)) {
@@ -414,4 +425,21 @@ fn doctor_fails_a_broken_installation() {
     fs::remove_dir_all(f.0.join("rustup")).unwrap();
     let out = f.doctor(&[("CARGO_HOME", f.0.join("cargo-home").to_str().unwrap())]);
     assert!(out.code == 1 && line(&out, "FAIL", "toolchain").contains("no Rust toolchain found"), "{}", out.stdout);
+}
+
+/// `setup` without `--backend` installs the plugin next to `forge` into
+/// `FORGE_HOME`, and the installed plugin then wins over that sibling.
+#[test]
+fn forge_home_prefers_its_backend_over_a_plugin_next_to_forge() {
+    let f = Fixture::new("sibling");
+    let sibling = f.exe().with_file_name(PLUGIN);
+    fs::copy(f.0.join(PLUGIN), &sibling).unwrap();
+    let out = f.forge(&["setup"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(fs::read(f.home().join("backend").join(PLUGIN)).unwrap(), fs::read(&sibling).unwrap());
+    // A sibling built for another rustc does not hide the installed plugin.
+    fs::write(&sibling, b"\0@rpath/librustc_driver-deadbeefdeadbeef.dylib\0").unwrap();
+    let out = f.doctor(&[]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(line(&out, "pass", "plugin").contains("built for this rustc"));
 }
