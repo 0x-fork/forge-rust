@@ -93,6 +93,11 @@ pub struct LowerCtx {
     /// Per vreg: defined by a constant rematerialized for one use (see
     /// `reuse_consts`).
     fresh_const: Vec<bool>,
+    /// IR block whose zero-fill sharing `zf_shared` holds (`u32::MAX`:
+    /// none).
+    zf_block: u32,
+    /// Sorted zero fills of `zf_block` that share a zeroed vector register.
+    zf_shared: Vec<forge_ir::Inst>,
     /// Per machine block id: the block is rarely executed (a cold IR
     /// block, an edge out of one or into one). Missing entries: false.
     pub cold_ids: Vec<bool>,
@@ -310,6 +315,8 @@ impl<'a> Lower<'a> {
         c.cur_loc = 0;
         c.vreg_class.clear();
         c.fresh_const.clear();
+        c.zf_block = u32::MAX;
+        c.zf_shared.clear();
         c.cold_ids.clear();
         c.outgoing_size = 0;
         c.has_calls = false;
@@ -3452,6 +3459,9 @@ fn reuse_consts(
     gone: &mut Vec<bool>,
 ) {
     const WINDOW: usize = 24;
+    // A zero vector serves fills further apart: vector registers are
+    // seldom short in the integer code around them.
+    const VEC_WINDOW: usize = 64;
     if !fresh.iter().any(|&x| x) {
         return;
     }
@@ -3486,18 +3496,24 @@ fn reuse_consts(
     gone.clear();
     gone.resize(insts.len(), false);
     let mut any = false;
-    // (register contents, register, position)
-    let mut held: SmallVec<[(u64, Reg, usize); 8]> = SmallVec::new();
-    let mut map: SmallVec<[(Reg, Reg); 8]> = SmallVec::new();
+    // (register contents, vector register, register, position)
+    let mut held: SmallVec<[(u64, bool, Reg, usize); 8]> = SmallVec::new();
+    // Replacement of each fresh constant vreg (indexed by vreg; `None`:
+    // kept), and the vregs set in the current block, to reset it.
+    let mut map: Vec<Option<Reg>> = vec![None; fresh.len()];
+    let mut mapped: SmallVec<[usize; 8]> = SmallVec::new();
+    let lookup = |map: &[Option<Reg>], r: Reg| r.as_vreg().and_then(|v| map.get(v.0 as usize).copied().flatten());
     for (k, mb) in mblocks.iter().enumerate() {
         let (s, e) = (mb.start as usize, mb.end as usize);
         held.clear();
-        map.clear();
+        for v in mapped.drain(..) {
+            map[v] = None;
+        }
         for i in s..e {
-            if !map.is_empty() {
+            if !mapped.is_empty() {
                 insts[i].visit_operands(infos, &mut |r, k| {
                     if matches!(k, OperandKind::Use)
-                        && let Some(&(_, to)) = map.iter().find(|m| m.0 == *r)
+                        && let Some(to) = lookup(&map, *r)
                     {
                         *r = to;
                     }
@@ -3506,22 +3522,38 @@ fn reuse_consts(
             match insts[i] {
                 MInst::LoadConst { sz, rd, value } if is_fresh(rd) && use_blk[rd.as_vreg().unwrap().0 as usize] == k as u32 => {
                     let bits = if sz == Size::W { value & 0xffff_ffff } else { value };
-                    held.retain(|h| i - h.2 <= WINDOW);
-                    if let Some(&(_, r0, _)) = held.iter().find(|h| h.0 == bits) {
-                        map.push((rd, r0));
+                    held.retain(|h| i - h.3 <= if h.1 { VEC_WINDOW } else { WINDOW });
+                    if let Some(&(_, _, r0, _)) = held.iter().find(|h| h.0 == bits && !h.1) {
+                        let v = rd.as_vreg().unwrap().0 as usize;
+                        map[v] = Some(r0);
+                        mapped.push(v);
                         gone[i] = true;
                         any = true;
                     } else {
-                        held.push((bits, rd, i));
+                        held.push((bits, false, rd, i));
+                    }
+                }
+                // The zero vector of an inline zero fill (`lower_memop`):
+                // one `movi` for the fills of a block.
+                MInst::VecLoadConst { rd, bits: [0, 0] } if is_fresh(rd) && use_blk[rd.as_vreg().unwrap().0 as usize] == k as u32 => {
+                    held.retain(|h| i - h.3 <= if h.1 { VEC_WINDOW } else { WINDOW });
+                    if let Some(&(_, _, r0, _)) = held.iter().find(|h| h.1) {
+                        let v = rd.as_vreg().unwrap().0 as usize;
+                        map[v] = Some(r0);
+                        mapped.push(v);
+                        gone[i] = true;
+                        any = true;
+                    } else {
+                        held.push((0, true, rd, i));
                     }
                 }
                 ref mi if mi.is_call() => held.clear(),
                 _ => {}
             }
         }
-        if !map.is_empty() {
+        if !mapped.is_empty() {
             for a in &mut args_pool[mb.args.0 as usize..mb.args.1 as usize] {
-                if let Some(&(_, to)) = map.iter().find(|m| m.0 == Reg::vreg(*a)) {
+                if let Some(to) = lookup(&map, Reg::vreg(*a)) {
                     *a = to.as_vreg().unwrap();
                 }
             }
