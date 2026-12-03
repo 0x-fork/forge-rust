@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bincode::Options;
 
-use crate::{BitSet, DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol};
+use crate::{BitSet, DataId, FuncId, Function, InstData, Module, ModuleDecls, Symbol, ValueDef, ValueList};
 
 const TAG: &[u8] = b"\xffLZ4";
 // LZ4 blocks have an external size. Bound each allocation made from disk
@@ -112,7 +112,7 @@ pub fn decode(data: Vec<u8>) -> io::Result<Vec<u8>> {
 /// Like [`decode`], also returning the byte offset where the decoded body
 /// begins (immediately after the header and symbol name lines).
 pub fn decode_split(data: Vec<u8>) -> io::Result<(Vec<u8>, usize)> {
-    let binary = data.starts_with(b"forge-lto 3 ");
+    let binary = data.starts_with(b"forge-lto 3 ") || data.starts_with(b"forge-lto 4 ");
     // 0xff cannot occur in the UTF-8 header or symbol names.
     let Some(i) = data.iter().position(|&b| b == 0xff) else {
         return if binary { Err(invalid()) } else { Ok((data, 0)) };
@@ -401,6 +401,454 @@ pub fn decode_indexed_module(mut index: BinIndex, bodies: &[u8], keep: Option<&[
     Ok(Module { decls: index.decls, bodies: module_bodies })
 }
 
+// ---- compact fixed-width binary codec (`forge-lto 4`) ----
+
+fn write_wire_index(out: &mut Vec<u8>, decls: &ModuleDecls, entries: &[BinFuncEntry]) {
+    write_wire_index_to(
+        &mut crate::wire::Writer::new(out),
+        decls,
+        entries.len(),
+        entries.iter().map(|entry| (entry, entry.offset)),
+    );
+}
+
+fn write_wire_index_to<'a, const COUNT: bool>(
+    w: &mut crate::wire::Writer<'_, COUNT>,
+    decls: &ModuleDecls,
+    count: usize,
+    entries: impl Iterator<Item = (&'a BinFuncEntry, u32)>,
+) {
+    crate::wire::write_module_decls(w, decls);
+    w.len(count);
+    let mut prev_id = 0u32;
+    for (entry, offset) in entries {
+        w.vars32(entry.id.0.wrapping_sub(prev_id) as i32);
+        prev_id = entry.id.0.wrapping_add(1);
+        w.varu32(offset);
+        w.varu32(entry.len);
+        w.len(entry.func_refs.len());
+        let mut prev_f = 0u32;
+        for fr in &entry.func_refs {
+            w.vars32(fr.0.wrapping_sub(prev_f) as i32);
+            prev_f = fr.0.wrapping_add(1);
+        }
+        w.len(entry.data_refs.len());
+        let mut prev_d = 0u32;
+        for dr in &entry.data_refs {
+            w.vars32(dr.0.wrapping_sub(prev_d) as i32);
+            prev_d = dr.0.wrapping_add(1);
+        }
+    }
+}
+
+fn read_wire_index(bytes: &[u8]) -> io::Result<BinIndex> {
+    let mut r = crate::wire::Reader::new(bytes);
+    let decls = crate::wire::read_module_decls(&mut r)?;
+    let (n, mut funcs) = r.vec(5)?;
+    let mut prev_id = 0u32;
+    for _ in 0..n {
+        let id_val = prev_id.wrapping_add(r.vars32()? as u32);
+        prev_id = id_val.wrapping_add(1);
+        let id = FuncId(id_val);
+        let offset = r.varu32()?;
+        let len = r.varu32()?;
+        let (nf, mut func_refs) = r.vec(1)?;
+        let mut prev_f = 0u32;
+        for _ in 0..nf {
+            let v = prev_f.wrapping_add(r.vars32()? as u32);
+            prev_f = v.wrapping_add(1);
+            func_refs.push(FuncId(v));
+        }
+        let (nd, mut data_refs) = r.vec(1)?;
+        let mut prev_d = 0u32;
+        for _ in 0..nd {
+            let v = prev_d.wrapping_add(r.vars32()? as u32);
+            prev_d = v.wrapping_add(1);
+            data_refs.push(DataId(v));
+        }
+        funcs.push(BinFuncEntry { id, func_refs, data_refs, offset, len });
+    }
+    if !r.is_empty() {
+        return Err(invalid());
+    }
+    Ok(BinIndex { decls, funcs })
+}
+
+fn validate_wire_index(index: &BinIndex, bodies_len: usize) -> io::Result<()> {
+    let decls = &index.decls;
+    let func_in_bounds = |id: FuncId| id.index() < decls.funcs.len();
+    let data_in_bounds = |id: DataId| id.index() < decls.datas.len();
+    if decls.personality.is_some_and(|id| !func_in_bounds(id))
+        || decls.debug.as_ref().is_some_and(|d| d.funcs.iter().any(|f| !func_in_bounds(f.func)))
+        || decls.datas.iter().flat_map(|d| &d.relocs).any(|r| match r.target {
+            Symbol::Func(id) => !func_in_bounds(id),
+            Symbol::Data(id) => !data_in_bounds(id),
+        })
+    {
+        return Err(invalid());
+    }
+    let mut seen = BitSet::new(decls.funcs.len());
+    let mut end = 0;
+    for entry in &index.funcs {
+        let range = body_range(entry)?;
+        if range.start != end
+            || range.is_empty()
+            || range.end > bodies_len
+            || !func_in_bounds(entry.id)
+            || !seen.insert(entry.id.index())
+            || !entry.func_refs.iter().copied().all(func_in_bounds)
+            || !entry.data_refs.iter().copied().all(data_in_bounds)
+            || entry.func_refs.windows(2).any(|w| w[0] >= w[1])
+            || entry.data_refs.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(invalid());
+        }
+        end = range.end;
+    }
+    if end != bodies_len {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Encode `module` into the compact `forge-lto 4` payload (`[index_len][wire BinIndex][bodies]`).
+pub fn encode_wire_module(module: &Module) -> io::Result<Vec<u8>> {
+    let work: Vec<(FuncId, &Function)> = module.defined_funcs().collect();
+    let n = work.len();
+    const CHUNK_FUNCS: usize = 64;
+
+    let encode_chunk = |chunk: &[(FuncId, &Function)]| -> io::Result<(Vec<BinFuncEntry>, Vec<u8>)> {
+        let mut entries = Vec::with_capacity(chunk.len());
+        let mut blob = Vec::with_capacity(chunk.len() * 192);
+        for &(id, f) in chunk {
+            let (func_refs, data_refs) = collect_body_refs(f);
+            let start = blob.len();
+            let mut w = crate::wire::Writer::new(&mut blob);
+            crate::wire::write_function(&mut w, f, false);
+            let len = blob.len() - start;
+            let offset = u32::try_from(start).map_err(|_| io::Error::other("wire LTO bodies exceed 4 GiB"))?;
+            let len = u32::try_from(len).map_err(|_| io::Error::other("wire LTO function exceeds 4 GiB"))?;
+            entries.push(BinFuncEntry { id, func_refs, data_refs, offset, len });
+        }
+        Ok((entries, blob))
+    };
+
+    let (entries, blobs, total_bodies) = if n >= 128 && crate::threads::limit() > 1 {
+        let chunks: Vec<&[(FuncId, &Function)]> = work.chunks(CHUNK_FUNCS).collect();
+        let num_chunks = chunks.len();
+        let slots: Vec<std::sync::Mutex<Option<io::Result<(Vec<BinFuncEntry>, Vec<u8>)>>>> =
+            (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        crate::threads::run(num_chunks, || {
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= num_chunks {
+                    break;
+                }
+                let res = encode_chunk(chunks[k]);
+                *slots[k].lock().unwrap() = Some(res);
+            }
+        });
+        let mut entries = Vec::with_capacity(n);
+        let mut blobs = Vec::with_capacity(num_chunks);
+        let mut total_bodies = 0usize;
+        for slot in slots {
+            let (mut chunk_entries, blob) = slot.into_inner().unwrap().unwrap()?;
+            let base = u32::try_from(total_bodies).map_err(|_| io::Error::other("wire LTO bodies exceed 4 GiB"))?;
+            total_bodies = total_bodies.checked_add(blob.len()).ok_or_else(|| io::Error::other("wire LTO bodies exceed 4 GiB"))?;
+            if total_bodies > u32::MAX as usize {
+                return Err(io::Error::other("wire LTO bodies exceed 4 GiB"));
+            }
+            for e in &mut chunk_entries {
+                e.offset += base;
+            }
+            entries.extend(chunk_entries);
+            blobs.push(blob);
+        }
+        (entries, blobs, total_bodies)
+    } else {
+        let (entries, blob) = encode_chunk(&work)?;
+        let total = blob.len();
+        (entries, vec![blob], total)
+    };
+
+    let mut out = Vec::with_capacity(4 + module.decls.funcs.len() * 64 + total_bodies);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    write_wire_index(&mut out, &module.decls, &entries);
+    let index_len = out.len() - 4;
+    if index_len > u32::MAX as usize {
+        return Err(io::Error::other("wire LTO index exceeds 4 GiB"));
+    }
+    out[..4].copy_from_slice(&(index_len as u32).to_le_bytes());
+    out.reserve(total_bodies);
+    for blob in blobs {
+        out.extend_from_slice(&blob);
+    }
+    Ok(out)
+}
+
+/// Decode and validate a `forge-lto 4` index before any bodies are deserialized.
+pub fn decode_wire_index(payload: &[u8]) -> io::Result<(BinIndex, &[u8])> {
+    let (len_bytes, rest) = payload.split_first_chunk::<4>().ok_or_else(invalid)?;
+    let index_len = u32::from_le_bytes(*len_bytes) as usize;
+    let (index_slice, bodies) = rest.split_at_checked(index_len).ok_or_else(invalid)?;
+    let index = read_wire_index(index_slice)?;
+    validate_wire_index(&index, bodies.len())?;
+    Ok((index, bodies))
+}
+
+#[derive(Default)]
+struct WireDecodeScratch {
+    blocks: BitSet,
+    insts: BitSet,
+    aliases: Vec<u8>,
+    frefs: Vec<FuncId>,
+    drefs: Vec<DataId>,
+}
+
+fn decode_wire_func(
+    bodies: &[u8],
+    entry: &BinFuncEntry,
+    decls: &ModuleDecls,
+    scratch: &mut WireDecodeScratch,
+) -> io::Result<Function> {
+    let slice = bodies.get(body_range(entry)?).ok_or_else(invalid)?;
+    let decl = decls.funcs.get(entry.id.index()).ok_or_else(invalid)?;
+    let mut r = crate::wire::Reader::new(slice);
+    let body = crate::wire::read_function(&mut r, Some((decl.name.clone(), decl.sig.clone())))?;
+    if !r.is_empty() || body.layout.is_empty() || body.insts.len() != body.results.len() {
+        return Err(invalid());
+    }
+    validate_wire_value_ranges(&body, &mut scratch.aliases)?;
+    scratch.blocks.reset(body.blocks.len());
+    scratch.insts.reset(body.insts.len());
+    scratch.frefs.clear();
+    scratch.drefs.clear();
+    for block in &body.layout {
+        let data = body.blocks.get(block.index()).ok_or_else(invalid)?;
+        if !scratch.blocks.insert(block.index()) {
+            return Err(invalid());
+        }
+        for inst in &data.insts {
+            let idx = inst.index();
+            if idx >= body.insts.len() || !scratch.insts.insert(idx) {
+                return Err(invalid());
+            }
+            match body.insts[idx] {
+                InstData::Call { callee, .. } => scratch.frefs.push(callee),
+                InstData::SymbolAddr { sym: Symbol::Func(id), .. } => scratch.frefs.push(id),
+                InstData::SymbolAddr { sym: Symbol::Data(id), .. } | InstData::TlsAddr { data: id } => {
+                    scratch.drefs.push(id);
+                }
+                _ => {}
+            }
+        }
+    }
+    scratch.frefs.sort_unstable();
+    scratch.frefs.dedup();
+    scratch.drefs.sort_unstable();
+    scratch.drefs.dedup();
+    // A forged summary can otherwise hide references during dependency pruning.
+    if scratch.frefs != entry.func_refs || scratch.drefs != entry.data_refs {
+        return Err(invalid());
+    }
+    Ok(body)
+}
+
+fn validate_wire_value_ranges(body: &Function, aliases: &mut Vec<u8>) -> io::Result<()> {
+    let list_in_bounds = |list: ValueList| {
+        list.start.checked_add(list.len).is_some_and(|end| end as usize <= body.pool.len())
+    };
+    for inst in &body.insts {
+        let valid = match *inst {
+            InstData::Call { args, .. } | InstData::CallIndirect { args, .. } | InstData::Return { args } => {
+                list_in_bounds(args)
+            }
+            InstData::Jump { dest } => list_in_bounds(dest.args),
+            InstData::Brif { then_dest, else_dest, .. } => {
+                list_in_bounds(then_dest.args) && list_in_bounds(else_dest.args)
+            }
+            InstData::Invoke { normal, unwind, .. } => {
+                list_in_bounds(normal.args) && list_in_bounds(unwind.args)
+            }
+            _ => true,
+        };
+        if !valid {
+            return Err(invalid());
+        }
+    }
+    for table in &body.switches {
+        if !list_in_bounds(table.default.args)
+            || table.cases.iter().any(|(_, call)| !list_in_bounds(call.args))
+        {
+            return Err(invalid());
+        }
+    }
+    if body.results.iter().any(|res| {
+        res.first.checked_add(u32::from(res.len)).is_none_or(|end| end as usize > body.values.len())
+    }) {
+        return Err(invalid());
+    }
+
+    // Mark each chain while walking it, then mark the whole chain as validated.
+    // Shared tails are checked once, even when aliases point forward.
+    const UNVISITED: u8 = 0;
+    const VISITING: u8 = 1;
+    const VALIDATED: u8 = 2;
+    aliases.clear();
+    aliases.resize(body.values.len(), UNVISITED);
+    for (start, data) in body.values.iter().enumerate() {
+        if !matches!(data.def, ValueDef::Alias(_)) || aliases[start] == VALIDATED {
+            continue;
+        }
+        let mut index = start;
+        loop {
+            let state = aliases.get_mut(index).ok_or_else(invalid)?;
+            let ValueDef::Alias(next) = body.values[index].def else { break };
+            if *state == VALIDATED {
+                break;
+            }
+            if *state == VISITING {
+                return Err(invalid());
+            }
+            *state = VISITING;
+            index = next.index();
+        }
+        index = start;
+        while aliases[index] == VISITING {
+            aliases[index] = VALIDATED;
+            let ValueDef::Alias(next) = body.values[index].def else { unreachable!() };
+            index = next.index();
+        }
+    }
+    Ok(())
+}
+
+/// Build a pruned `forge-lto 4` payload containing only entries where `keep[i]` is true.
+pub fn encode_pruned_wire(
+    decls: &ModuleDecls,
+    funcs: &[BinFuncEntry],
+    bodies: &[u8],
+    keep: &[bool],
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    if funcs.len() != keep.len() {
+        return Err(invalid());
+    }
+    let kept = funcs.iter().zip(keep).filter_map(|(entry, &live)| live.then_some(entry));
+    let mut total_bodies = 0u32;
+    let mut count = 0;
+    for entry in kept.clone() {
+        total_bodies = total_bodies.checked_add(entry.len).ok_or_else(invalid)?;
+        if total_bodies as usize > max_bytes || body_range(entry)?.end > bodies.len() {
+            return Err(invalid());
+        }
+        count += 1;
+    }
+    let entries = kept.clone().scan(0u32, |offset, entry| {
+        let start = *offset;
+        *offset += entry.len;
+        Some((entry, start))
+    });
+    let mut unused = Vec::new();
+    let mut counter = crate::wire::Writer::counting(&mut unused);
+    write_wire_index_to(&mut counter, decls, count, entries.clone());
+    let index_len = u32::try_from(counter.encoded_len()).map_err(|_| invalid())?;
+    let total = 4usize.checked_add(index_len as usize)
+        .and_then(|n| n.checked_add(total_bodies as usize))
+        .filter(|&n| n <= max_bytes)
+        .ok_or_else(invalid)?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&index_len.to_le_bytes());
+    write_wire_index_to(&mut crate::wire::Writer::new(&mut out), decls, count, entries);
+    for entry in kept {
+        out.extend_from_slice(&bodies[body_range(entry)?]);
+    }
+    Ok(out)
+}
+
+/// Reconstruct a full [`Module`] from a `forge-lto 4` payload.
+pub fn decode_wire_module(payload: &[u8]) -> io::Result<Module> {
+    let (index, bodies) = decode_wire_index(payload)?;
+    decode_wire_indexed_module(index, bodies, None, true)
+}
+
+/// Reconstruct a module from its validated `forge-lto 4` index, optionally
+/// skipping dead bodies and optionally skipping symbol-name index rebuilds
+/// (e.g. when the module is passed straight into [`crate::merge_modules`]).
+pub fn decode_wire_indexed_module(
+    mut index: BinIndex,
+    bodies: &[u8],
+    keep: Option<&[bool]>,
+    rebuild_indices: bool,
+) -> io::Result<Module> {
+    if keep.is_some_and(|keep| keep.len() != index.funcs.len()) {
+        return Err(invalid());
+    }
+    let num_funcs = index.decls.funcs.len();
+    if num_funcs > crate::wire::MAX_DECODE_BYTES / std::mem::size_of::<Option<Function>>() {
+        return Err(invalid());
+    }
+    if rebuild_indices {
+        index.decls.rebuild_indices();
+    }
+    let mut module_bodies: Vec<Option<Function>> = vec![None; num_funcs];
+    let live: Vec<usize> = match keep {
+        Some(keep) => (0..index.funcs.len()).filter(|&i| keep[i]).collect(),
+        None => (0..index.funcs.len()).collect(),
+    };
+    if live.len() >= 128 && crate::threads::limit() > 1 {
+        const CHUNK_FUNCS: usize = 64;
+        let chunks: Vec<&[usize]> = live.chunks(CHUNK_FUNCS).collect();
+        let num_chunks = chunks.len();
+        let slots: Vec<std::sync::Mutex<Option<io::Result<Vec<(FuncId, Function)>>>>> =
+            (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let decls = &index.decls;
+        let entries = &index.funcs;
+        crate::threads::run(num_chunks, || {
+            let mut scratch = WireDecodeScratch::default();
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= num_chunks {
+                    break;
+                }
+                let chunk = chunks[k];
+                let mut decoded = Vec::with_capacity(chunk.len());
+                let mut err = None;
+                for &i in chunk {
+                    let entry = &entries[i];
+                    match decode_wire_func(bodies, entry, decls, &mut scratch) {
+                        Ok(body) => decoded.push((entry.id, body)),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                *slots[k].lock().unwrap() = Some(match err {
+                    Some(e) => Err(e),
+                    None => Ok(decoded),
+                });
+            }
+        });
+        for slot in slots {
+            for (id, body) in slot.into_inner().unwrap().unwrap()? {
+                let slot = module_bodies.get_mut(id.index()).ok_or_else(invalid)?;
+                *slot = Some(body);
+            }
+        }
+    } else {
+        let mut scratch = WireDecodeScratch::default();
+        for i in live {
+            let entry = &index.funcs[i];
+            let slot = module_bodies.get_mut(entry.id.index()).ok_or_else(invalid)?;
+            *slot = Some(decode_wire_func(bodies, entry, &index.decls, &mut scratch)?);
+        }
+    }
+    Ok(Module { decls: index.decls, bodies: module_bodies })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +1014,133 @@ block0:
         let pruned = decode_binary_module(&pruned_payload).unwrap();
         assert!(pruned.body(pruned.decls.func_by_name("live").unwrap()).is_some());
         assert!(pruned.body(pruned.decls.func_by_name("dead").unwrap()).is_none());
+    }
+
+    #[test]
+    fn wire_sidecar_roundtrips_prunes_and_rejects_corruption() {
+        let src = r#"
+data @msg local rodata align 1 = "hi"
+func @live(i64) -> i64 export {
+block0(v0: i64):
+  v1 = symbol_addr @msg
+  v2 = load.i8 v1
+  v3 = uext.i64 v2
+  v4 = iadd v0, v3
+  return v4
+}
+func @dead() -> i64 local {
+block0:
+  v0 = iconst.i64 99
+  return v0
+}
+"#;
+        let m = crate::parse::parse_module(src).unwrap();
+        let payload = encode_wire_module(&m).unwrap();
+        let mut framed = b"forge-lto 4 0 0 2\n".to_vec();
+        write_binary_body(&mut framed, &payload).unwrap();
+        let (decoded, body_start) = decode_split(framed).unwrap();
+        assert_eq!(&decoded[..body_start], b"forge-lto 4 0 0 2\n");
+        let full = decode_wire_module(&decoded[body_start..]).unwrap();
+        assert_eq!(full.to_string(), m.to_string());
+
+        let (index, bodies) = decode_wire_index(&decoded[body_start..]).unwrap();
+        assert_eq!(index.funcs.len(), 2);
+        let pruned_payload = encode_pruned_wire(&index.decls, &index.funcs, bodies, &[true, false], usize::MAX).unwrap();
+        assert!(encode_pruned_wire(&index.decls, &index.funcs, bodies, &[true, false], pruned_payload.len() - 1).is_err());
+        let pruned = decode_wire_module(&pruned_payload).unwrap();
+        assert!(pruned.body(pruned.decls.func_by_name("live").unwrap()).is_some());
+        assert!(pruned.body(pruned.decls.func_by_name("dead").unwrap()).is_none());
+
+        // Reject unsorted/duplicate refs and forged summaries.
+        let corrupt = |edit: fn(&mut [BinFuncEntry])| {
+            let mut funcs = index.funcs.clone();
+            edit(&mut funcs);
+            let mut bytes = vec![0; 4];
+            write_wire_index(&mut bytes, &index.decls, &funcs);
+            let index_len = (bytes.len() - 4) as u32;
+            bytes[..4].copy_from_slice(&index_len.to_le_bytes());
+            bytes.extend_from_slice(bodies);
+            bytes
+        };
+        assert!(decode_wire_index(&corrupt(|f| f[1].id = f[0].id)).is_err());
+        assert!(decode_wire_index(&corrupt(|f| f[0].data_refs.push(DataId::new(0)))).is_err());
+        assert!(decode_wire_module(&corrupt(|f| f[0].data_refs.clear())).is_err());
+        // Unframed forge-lto 4 is rejected.
+        let mut unframed = b"forge-lto 4 0 0 2\n".to_vec();
+        unframed.extend_from_slice(&payload);
+        assert!(decode_split(unframed).is_err());
+    }
+
+    #[test]
+    fn wire_sidecar_rejects_bad_value_ranges_and_alias_chains() {
+        let module = crate::parse::parse_module(r#"
+func @f() -> i64 export {
+block0:
+  v0 = iconst.i64 1
+  v1 = iconst.i64 2
+  return v1
+}
+"#).unwrap();
+        let id = module.decls.func_by_name("f").unwrap();
+        let valid = module.body(id).unwrap();
+        let decode = |body: &Function| {
+            let mut bytes = Vec::new();
+            crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), body, false);
+            let entry = BinFuncEntry {
+                id,
+                offset: 0,
+                len: bytes.len() as u32,
+                func_refs: Vec::new(),
+                data_refs: Vec::new(),
+            };
+            decode_wire_func(&bytes, &entry, &module.decls, &mut WireDecodeScratch::default())
+        };
+        assert!(decode(valid).is_ok());
+
+        let mut bad = valid.clone();
+        for args in [ValueList { start: 0, len: 2 }, ValueList { start: u32::MAX, len: 1 }] {
+            *bad.insts.last_mut().unwrap() = InstData::Return { args };
+            assert!(decode(&bad).is_err());
+        }
+
+        let mut bad = valid.clone();
+        bad.results[0].first = bad.values.len() as u32;
+        assert!(decode(&bad).is_err());
+        bad.results[0].first = u32::MAX;
+        assert!(decode(&bad).is_err());
+
+        let mut alias = valid.clone();
+        alias.values[0].def = ValueDef::Alias(crate::Value(1));
+        assert!(decode(&alias).is_ok());
+        alias.values[1].def = ValueDef::Alias(crate::Value(0));
+        assert!(decode(&alias).is_err());
+        alias.values[1].def = ValueDef::Alias(crate::Value(2));
+        assert!(decode(&alias).is_err());
+    }
+
+    #[test]
+    fn wire_sidecar_parallel_roundtrip_and_dead_data_refs() {
+        let mut m = Module::new();
+        let d = m.declare_data("d0", crate::Linkage::Local, crate::DataKind::ReadOnly);
+        m.decls.define_data(d, 1, b"abc".to_vec(), vec![]);
+        let mut ssa = crate::builder::SsaState::default();
+        for i in 0..200usize {
+            let name = format!("f{i}");
+            let mut sig = crate::Signature::default();
+            sig.returns.push(crate::AbiParam::new(crate::Type::I64));
+            let id = m.declare_func(&name, sig.clone(), crate::Linkage::Export);
+            let mut f = Function::new(name, sig);
+            let mut b = crate::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let b0 = b.create_block();
+            b.switch_to_block(b0);
+            let v = b.iconst(crate::Type::I64, i as i64);
+            b.ret(&[v]);
+            b.seal_all_blocks();
+            b.finalize();
+            m.define_func(id, f);
+        }
+        let payload = encode_wire_module(&m).unwrap();
+        let round = decode_wire_module(&payload).unwrap();
+        assert_eq!(round.to_string(), m.to_string());
     }
 }
