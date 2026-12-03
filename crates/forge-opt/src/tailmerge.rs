@@ -1024,7 +1024,7 @@ fn canonical_store_addr(f: &Function, addr: Value, offset: i32) -> (StoreBase, i
                 }
                 break;
             }
-            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if f.value_type(cur) == Type::PTR || f.value_type(cur).bits() == 64 => {
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } if !f.ptr_32 && f.value_type(cur) == f.ptr_ty() => {
                 let step = if let Some(k) = f.iconst_value(b) {
                     Some((a, k))
                 } else if let Some(k) = f.iconst_value(a) {
@@ -1079,6 +1079,10 @@ fn nonfaulting(f: &Function, key: &StoreKey) -> bool {
 fn disjoint(f: &Function, a: &StoreKey, b: &StoreKey) -> bool {
     match (a.base, b.base) {
         (StoreBase::Slot(s1), StoreBase::Slot(s2)) if s1 != s2 => in_bounds_slot(f, a).is_some() && in_bounds_slot(f, b).is_some(),
+        (x, y) if x == y && f.ptr_32 => {
+            (b.offset.wrapping_sub(a.offset) as u32) >= a.ty.bytes()
+                && (a.offset.wrapping_sub(b.offset) as u32) >= b.ty.bytes()
+        }
         (x, y) if x == y => {
             let (a0, b0) = (i64::from(a.offset), i64::from(b.offset));
             a0 + i64::from(a.ty.bytes()) <= b0 || b0 + i64::from(b.ty.bytes()) <= a0
@@ -1206,7 +1210,8 @@ fn emit_sunk_stores(
         let addr = match k.base {
             StoreBase::Value(v) => v,
             StoreBase::Slot(slot) => *slot_of.entry(slot).or_insert_with(|| {
-                let si = f.make_inst(InstData::StackAddr { slot, offset: 0 }, &[Type::PTR]);
+                let ptr_ty = f.ptr_ty();
+                let si = f.make_inst(InstData::StackAddr { slot, offset: 0 }, &[ptr_ty]);
                 head.push(si);
                 f.first_result(si)
             }),
@@ -1977,7 +1982,8 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
                 if let Some((e, to)) = jump {
                     let p = f.create_block();
                     f.blocks[p.index()].cold = true;
-                    let lp = f.make_inst(InstData::LandingPad, &[Type::PTR]);
+                    let ptr_ty = f.ptr_ty();
+                    let lp = f.make_inst(InstData::LandingPad, &[ptr_ty]);
                     let ne = f.first_result(lp);
                     let mut rest = ops[nu..].iter().copied();
                     let pass: SmallVec<[Value; 8]> = f.list(to.args).iter().map(|&a| if f.resolve(a) == e { ne } else { rest.next().unwrap() }).collect();
@@ -2065,6 +2071,26 @@ mod tests {
         let before = run_outcome(orig, id, &args, 10_000);
         assert!(before.result.is_ok(), "{before:?}");
         check_refines(&before, &run_outcome(opt, id, &args, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn ptr32_store_canonicalization_keeps_the_address_add() {
+        let m = parse_module(r#"
+ptr32
+func @f(i32, i32) export {
+block0(p: i32, x: i32):
+  k = iconst.i32 8
+  q = iadd p, k
+  store x, q
+  return
+}
+"#).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let (addr, offset) = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+            InstData::Store { addr, offset, .. } => Some((addr, offset)),
+            _ => None,
+        }).unwrap();
+        assert_eq!(canonical_store_addr(f, addr, offset), (StoreBase::Value(addr), 0));
     }
 
     #[test]

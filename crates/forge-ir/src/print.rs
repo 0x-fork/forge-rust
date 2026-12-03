@@ -143,6 +143,9 @@ pub fn module_to_string(m: &Module) -> String {
 }
 
 fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> bool) -> fmt::Result {
+    if d.ptr_32 {
+        writeln!(out, "ptr32")?;
+    }
     if d.unwind {
         writeln!(out, "unwind")?;
     }
@@ -218,6 +221,12 @@ fn write_func_attrs(s: &mut String, f: &FuncDecl) {
     }
     if f.drop_glue {
         s.push_str(" dropglue");
+    }
+    if let Some(import) = &f.wasm_import {
+        s.push_str(" wasmimport ");
+        write_bytes(s, import.module.as_bytes());
+        s.push(' ');
+        write_bytes(s, import.name.as_bytes());
     }
 }
 

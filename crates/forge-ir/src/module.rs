@@ -244,6 +244,15 @@ pub struct FuncDecl {
     /// Drop glue (`drop_in_place::<T>`): it destroys the value its
     /// argument points to, and is called wherever such a value dies.
     pub drop_glue: bool,
+    /// Explicit host import, independent of the linker symbol name.
+    #[serde(skip)]
+    pub wasm_import: Option<Box<WasmImport>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmImport {
+    pub module: String,
+    pub name: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -383,6 +392,9 @@ pub struct ModuleDecls {
     /// duplicates); `u32::MAX` without a body. Empty otherwise. See
     /// [`ModuleDecls::from_another_module`].
     pub home: Vec<u32>,
+    /// Whether pointers in this module are 32-bit (`Type::I32`) instead of 64-bit (`Type::I64`).
+    #[serde(skip)]
+    pub ptr_32: bool,
     /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     #[serde(skip)]
@@ -395,6 +407,16 @@ pub struct ModuleDecls {
 pub const HOME_SHARED: u32 = u32::MAX - 1;
 
 impl ModuleDecls {
+    #[inline]
+    pub fn ptr_ty(&self) -> Type {
+        if self.ptr_32 { Type::I32 } else { Type::I64 }
+    }
+
+    #[inline]
+    pub fn ptr_bytes(&self) -> u32 {
+        if self.ptr_32 { 4 } else { 8 }
+    }
+
     /// In a merged module: the module that defined `caller` only had a
     /// declaration of `callee`, whose body another module brought. Nothing
     /// could inline that call before the merge.
@@ -428,6 +450,7 @@ impl ModuleDecls {
             noreturn: false,
             nounwind: false,
             drop_glue: false,
+            wasm_import: None,
         });
         self.func_names.insert_unique_with_hash(hash, id.0);
         id
@@ -710,7 +733,19 @@ fn remap_body(
 /// With debug info, the result has one table of files (the ones a kept
 /// function names, by their full path) and the kept functions' entries.
 pub fn merge_modules(mods: Vec<Module>) -> Module {
+    try_merge_modules(mods).unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// Like [`merge_modules`], reporting incompatible inputs as an error.
+pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     let mut out = Module::new();
+    out.decls.ptr_32 = mods.first().is_some_and(|m| m.decls.ptr_32);
+    if mods.iter().any(|m| {
+        m.decls.ptr_32 != out.decls.ptr_32
+            || m.bodies.iter().flatten().any(|body| body.ptr_32 != out.decls.ptr_32)
+    }) {
+        return Err("cannot merge Forge modules with different pointer widths".into());
+    }
     let mut files: FxHashMap<String, u32> = FxHashMap::default();
     let mut home: Vec<u32> = Vec::new();
     let mut func_suffix = FxHashMap::default();
@@ -791,6 +826,12 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
                         ed.nounwind |= d.nounwind;
                         ed.cold |= d.cold;
                         ed.drop_glue |= d.drop_glue;
+                        if !ed.linkage.is_definition() && let Some(import) = d.wasm_import {
+                            if ed.wasm_import.as_ref().is_some_and(|old| *old != import) {
+                                return Err(format!("conflicting Wasm host imports for `{}`", ed.name));
+                            }
+                            ed.wasm_import = Some(import);
+                        }
                         e
                     } else if d.linkage.supersedes(el) {
                         let ed = &mut out.decls.funcs[e.index()];
@@ -971,7 +1012,7 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
     out.bodies.resize_with(n, || None);
     home.resize(n, u32::MAX);
     out.decls.home = home;
-    out
+    Ok(out)
 }
 
 /// The number, in the merged module's debug info `od`, of file `file` of a

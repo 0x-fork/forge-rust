@@ -655,7 +655,7 @@ fn merge_slots(f: &mut Function) -> bool {
 /// than this function's own accesses may hold the slot's address by then.
 fn touches_slot(f: &Function, i: Inst, ds: StackSlot, dl: &Loc, d_escaped: bool) -> bool {
     let hit = |l: Loc| match l.base {
-        Base::Slot(x) => x == ds && l.overlaps(dl),
+        Base::Slot(x) => x == ds && l.overlaps(dl, f.ptr_32),
         Base::Sym(_) | Base::Tls(_) => false,
         Base::Val(_) | Base::Unknown => d_escaped,
     };
@@ -866,7 +866,7 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         let rel = |l: &Loc| i32::try_from(dl.off + (l.off - sl.off)).ok();
         // The other operand of a copy into or out of the source.
         let other_ok = |l: Loc| match l.base {
-            Base::Slot(x) => x != ss && !(x == ds && l.overlaps(&dl)),
+            Base::Slot(x) => x != ss && !(x == ds && l.overlaps(&dl, f.ptr_32)),
             Base::Sym(_) | Base::Tls(_) => true,
             Base::Val(_) | Base::Unknown => !d_escaped,
         };
@@ -976,7 +976,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         // Merge: the accesses go to the destination, the copy disappears.
         for &(ai, operand, r) in &plan {
             let mut addr_at = |f: &mut Function, offset: i32| {
-                let (ni, nv) = make1(f, InstData::StackAddr { slot: ds, offset }, Type::PTR);
+                let ptr_ty = f.ptr_ty();
+                let (ni, nv) = make1(f, InstData::StackAddr { slot: ds, offset }, ptr_ty);
                 placed.entry(ai).or_default().push(ni);
                 nv
             };

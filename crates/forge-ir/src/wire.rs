@@ -1136,8 +1136,13 @@ pub(crate) fn write_func_decl<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d: &
         | ((d.cold as u8) << 2)
         | ((d.noreturn as u8) << 3)
         | ((d.nounwind as u8) << 4)
-        | ((d.drop_glue as u8) << 5);
+        | ((d.drop_glue as u8) << 5)
+        | ((d.wasm_import.is_some() as u8) << 7);
     w.u8(flags);
+    if let Some(import) = &d.wasm_import {
+        w.str(&import.module);
+        w.str(&import.name);
+    }
 }
 
 pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
@@ -1145,9 +1150,14 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
     let sig = read_signature(r)?;
     let linkage = dec_linkage(r.u8()?)?;
     let flags = r.u8()?;
-    if flags & 0xc0 != 0 {
+    if flags & 0x40 != 0 {
         return Err(invalid());
     }
+    let wasm_import = if flags & 0x80 != 0 {
+        Some(Box::new(crate::WasmImport { module: r.string()?, name: r.string()? }))
+    } else {
+        None
+    };
     Ok(FuncDecl {
         name,
         sig,
@@ -1157,6 +1167,7 @@ pub(crate) fn read_func_decl(r: &mut Reader<'_>) -> io::Result<FuncDecl> {
         noreturn: (flags & 0x08) != 0,
         nounwind: (flags & 0x10) != 0,
         drop_glue: (flags & 0x20) != 0,
+        wasm_import,
     })
 }
 
@@ -1204,7 +1215,8 @@ pub(crate) fn write_module_decls<const COUNT: bool>(w: &mut Writer<'_, COUNT>, d
         | ((decls.unreachable_traps as u8) << 2)
         | ((decls.whole_program as u8) << 3)
         | ((decls.personality.is_some() as u8) << 4)
-        | ((decls.debug.is_some() as u8) << 5);
+        | ((decls.debug.is_some() as u8) << 5)
+        | ((decls.ptr_32 as u8) << 6);
     w.u8(flags);
     if let Some(p) = decls.personality {
         w.varu32(p.0);
@@ -1239,7 +1251,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
         datas.push(read_data_decl(r)?);
     }
     let flags = r.u8()?;
-    if flags & 0xc0 != 0 {
+    if flags & 0x80 != 0 {
         return Err(invalid());
     }
     let personality = if (flags & 0x10) != 0 { Some(FuncId(r.varu32()?)) } else { None };
@@ -1273,6 +1285,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     decls.unreachable_traps = (flags & 0x04) != 0;
     decls.personality = personality;
     decls.whole_program = (flags & 0x08) != 0;
+    decls.ptr_32 = (flags & 0x40) != 0;
     decls.home = home;
     decls.debug = debug;
     Ok(decls)
@@ -1310,7 +1323,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
         || !f.emit_order.is_empty()
         || !f.locs.is_empty()
         || f.heap_promoted != 0;
-    w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3));
+    w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4));
     w.u8(f.opt_cap);
 
     w.len(f.insts.len());
@@ -1467,7 +1480,7 @@ pub(crate) fn read_function(
         None => (r.string()?, read_signature(r)?),
     };
     let flags = r.u8()?;
-    if flags & 0xf0 != 0 {
+    if flags & 0xe0 != 0 {
         return Err(invalid());
     }
     let aarch64_fp16 = match flags & 0x03 {
@@ -1478,6 +1491,7 @@ pub(crate) fn read_function(
     };
     let pre_opt = (flags & 0x04) != 0;
     let has_tail = (flags & 0x08) != 0;
+    let ptr_32 = (flags & 0x10) != 0;
     let opt_cap = r.u8()?;
 
     let (n_insts, mut insts) = r.vec(1)?;
@@ -1645,6 +1659,7 @@ pub(crate) fn read_function(
         Function {
             name,
             sig,
+            ptr_32,
             aarch64_fp16,
             insts,
             results,
