@@ -593,8 +593,12 @@ mod broker {
     use std::sync::{Condvar, Mutex};
     use std::thread::JoinHandle;
 
-    /// How often a broker looks at what its rustc does with its tokens.
-    const TICK: Duration = Duration::from_millis(20);
+    /// How often a broker checks its FIFO during a burst and its grace period.
+    const TICK: Duration = Duration::from_millis(3);
+    const IDLE_TICK: Duration = Duration::from_millis(20);
+    /// How many uncontended idle ticks to keep extra tokens warm in the FIFO
+    /// across short serial gaps between parallel backend phases (~60 ms).
+    const IDLE_GRACE: u8 = 20;
 
     /// Serves the jobserver of one rustc.
     #[derive(Debug)]
@@ -662,29 +666,52 @@ mod broker {
     fn serve(scheduler: &Scheduler, mut fifo: File, max: usize, over: &(Mutex<bool>, Condvar)) {
         // One per token rustc has, in the FIFO or in use.
         let mut granted: Vec<Permit> = Vec::new();
+        let mut idle_ticks: u8 = 0;
         loop {
             let mut tokens = [b'+'; 256];
             let idle = fifo.read(&mut tokens).unwrap_or(0);
             let contended = scheduler.contended();
-            // One spare token: rustc's next thread does not wait for a tick.
-            let mut give = if contended { 0 } else { idle.min(1) };
+            let in_grace = idle_ticks < IDLE_GRACE;
+            let mut give = if contended {
+                idle_ticks = 0;
+                0
+            } else if idle > 0 && in_grace {
+                // Keep tokens warm across short serial gaps between parallel
+                // phases. The waiting lock signals demand for machine slots
+                // without probing the whole pool on every tick.
+                idle_ticks += 1;
+                idle
+            } else {
+                // One spare token: rustc's next thread does not wait for a tick.
+                idle.min(1)
+            };
             granted.truncate(granted.len() - (idle - give).min(granted.len()));
-            if idle == 0 && !contended {
-                // rustc has a use for all of them: twice as many.
-                for _ in 0..granted.len().max(1) {
-                    if granted.len() == max {
-                        break;
+            if idle == 0 {
+                idle_ticks = 0;
+                if !contended {
+                    // Start with one spare token; once rustc consumes it,
+                    // grant all available uncontended slots up to `max` so
+                    // parallel optimizer/codegen phases hit full width in one tick.
+                    let want = if granted.is_empty() { 1 } else { max - granted.len() };
+                    for _ in 0..want {
+                        let Ok(Some(permit)) = scheduler.try_acquire() else { break };
+                        granted.push(permit);
+                        give += 1;
                     }
-                    let Ok(Some(permit)) = scheduler.try_acquire() else { break };
-                    granted.push(permit);
-                    give += 1;
                 }
             }
             if give > 0 {
                 let _ = fifo.write_all(&vec![b'+'; give]);
             }
+            // Keep polling quickly while any tokens are in use. Once the
+            // grace period ends, an idle broker holds at most one spare.
+            let delay = if granted.is_empty() || (idle == 1 && granted.len() == 1 && !in_grace) {
+                IDLE_TICK
+            } else {
+                TICK
+            };
             let guard = over.0.lock().unwrap();
-            if *guard || *over.1.wait_timeout(guard, TICK).unwrap().0 {
+            if *guard || *over.1.wait_timeout(guard, delay).unwrap().0 {
                 return;
             }
         }
@@ -738,6 +765,39 @@ mod broker {
             assert!(other.try_acquire().unwrap().is_none());
             drop((all, build));
             assert_eq!(fs::read_dir(dir.join("builds")).unwrap().count(), 0);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn broker_ramps_to_full_width_and_yields_on_contention() {
+            let dir = crate::store::test_dir("scheduler-broker-ramp");
+            let build = Build::start(&dir, 8, 8).unwrap();
+            let scheduler = build.scheduler();
+            let first = scheduler.acquire().unwrap();
+            let broker = Broker::start(&scheduler).unwrap();
+            let mut client = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&broker.fifo).unwrap();
+            let mut buf = [b'+'; 7];
+            // Consuming the spare lets the broker ramp up to full width.
+            until("first token", || client.read(&mut buf[..1]).unwrap_or(0) == 1);
+            let mut held = 1;
+            until("all extra tokens", || {
+                held += client.read(&mut buf[..7 - held]).unwrap_or(0);
+                held == 7
+            });
+            let other = Scheduler::new(&dir, 8, None);
+            assert!(other.try_acquire().unwrap().is_none());
+
+            // Register a waiter before returning tokens so the broker sees
+            // contention even if it reads the returned tokens immediately.
+            let waiting = Handle::new(open(&dir.join("waiting")).unwrap()).lock_shared().unwrap();
+            client.write_all(&buf).unwrap();
+            let mut got = Vec::new();
+            until("all returned slots released under contention", || {
+                got.extend(other.try_acquire().unwrap());
+                got.len() == held
+            });
+            drop(waiting);
+            drop((got, broker, first, build));
             fs::remove_dir_all(dir).unwrap();
         }
 
