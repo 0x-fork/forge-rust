@@ -12,7 +12,9 @@
 //! module is optimized and compiled with Forge's own per-function
 //! parallelism. Inlining then crosses CGU boundaries like LLVM's ThinLTO.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -228,7 +230,7 @@ pub(crate) fn system_malloc_fast_path(tcx: TyCtxt<'_>) -> bool {
 
 /// Use the process heap only for the ordinary allocator supplied by std.
 pub(crate) fn windows_heap_shim(tcx: TyCtxt<'_>) -> bool {
-    tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+    crate::is_win64(&tcx.sess.target)
         && tcx.crate_types() == [rustc_structures::CrateType::Executable]
         && tcx.allocator_kind(()) == Some(rustc_ast::expand::allocator::AllocatorKind::Default)
         && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == rustc_span::sym::std)
@@ -356,7 +358,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             MonoItem::Fn(instance) => crate::base::codegen_fn(&mut mcx, instance),
             MonoItem::Static(def_id) => {
                 crate::constant::codegen_static(&mut mcx, def_id);
-                if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu"
+                if crate::is_win64(&tcx.sess.target)
                     && !matches!(lto, crate::lto::Role::None) && !is_compiler_builtins
                     && tcx.sess.opts.cg.link_dead_code != Some(true)
                     && def_id.as_local().is_some_and(|id| !tcx.effective_visibilities(()).is_exported(id))
@@ -407,6 +409,9 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             }
             BinaryFormat::Coff if tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" => {
                 Some(std::env::var_os("CC").unwrap_or_else(|| "gcc".into()).into())
+            }
+            BinaryFormat::Coff if tcx.sess.target.llvm_target == "x86_64-pc-windows-msvc" => {
+                tcx.dcx().fatal("Forge cannot combine the separate assembly object for x86_64-pc-windows-msvc with --emit=obj");
             }
             BinaryFormat::MachO => Some(std::env::var_os("CC").unwrap_or_else(|| "cc".into()).into()),
             _ => None,
@@ -730,6 +735,34 @@ fn run_object_tool(
     cmd.arg("-o").arg(output).args(inputs).output()
 }
 
+fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
+    let msvc = triple == "x86_64-pc-windows-msvc";
+    let default_cc = if msvc || cfg!(all(windows, target_env = "msvc")) {
+        "clang"
+    } else if cfg!(windows) {
+        "gcc"
+    } else {
+        "cc"
+    };
+    let mut cmd = Command::new(cc.unwrap_or_else(|| default_cc.into()));
+    // Clang must produce COFF for MSVC even when the host uses ELF.
+    // Apple's `cc` is also clang and needs the target explicitly.
+    if msvc || cfg!(target_vendor = "apple") || triple.contains("apple") {
+        cmd.arg("-target").arg(triple);
+    }
+    cmd
+}
+
+#[test]
+fn msvc_assembly_uses_a_targeted_clang_driver() {
+    let triple = "x86_64-pc-windows-msvc";
+    for (cc, program) in [(None, "clang"), (Some("custom-clang".into()), "custom-clang")] {
+        let cmd = assembler_command(triple, cc);
+        assert_eq!(cmd.get_program(), program);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", triple]);
+    }
+}
+
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
 /// out-of-line `asm!` blocks, each wrapper once) with the system assembler
 /// into an object next to the module's own.
@@ -754,14 +787,9 @@ fn assemble_text(
     let object = output_filenames.temp_path_ext_for_cgu("asm.o", name);
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
-    let mut cmd = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| if cfg!(windows) { "gcc" } else { "cc" }.to_string()));
-    // Apple's `cc` is clang, an assembler for every target; elsewhere
-    // `cc` is taken to be the target's own.
-    if cfg!(target_vendor = "apple") || triple.contains("apple") {
-        cmd.arg("-target").arg(triple);
-    }
+    let mut cmd = assembler_command(triple, std::env::var_os("CC"));
     let out = run_object_tool(cmd.arg("-c"), &[&source], &object)
-        .map_err(|e| format!("cannot run the system assembler (cc) for {name}: {e}"))?;
+        .map_err(|e| format!("cannot run the system assembler for {name}: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "the system assembler failed on the assembly of {name} ({}):\n{}",
