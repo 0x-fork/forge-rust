@@ -459,6 +459,58 @@ fn module_identity_bin<'a>(
 /// Return the identity to include in the archive symbol. The header also
 /// records the producer's target for native fallback.
 pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm_syms: &[String], level: u8, deferred_target: Option<&str>) -> Result<String, String> {
+    write_as_with_digest(path, module, private, asm_syms, level, deferred_target, false).map(|(id, _)| id)
+}
+
+fn sha256_two_slices(a: &[u8], b: &[u8]) -> Option<[u8; 32]> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn CC_SHA256_Init(c: *mut u8) -> i32;
+            fn CC_SHA256_Update(c: *mut u8, data: *const u8, len: u32) -> i32;
+            fn CC_SHA256_Final(md: *mut u8, c: *mut u8) -> i32;
+        }
+        // `CC_SHA256_CTX` is 104 bytes on macOS; use a 256-byte 8-byte-aligned buffer.
+        let mut ctx = [0u64; 32];
+        let mut digest = [0u8; 32];
+        // SAFETY: CommonCrypto SHA-256 context initialized and updated with live slices.
+        unsafe {
+            if CC_SHA256_Init(ctx.as_mut_ptr().cast()) == 0 {
+                return None;
+            }
+            for slice in [a, b] {
+                for chunk in slice.chunks(u32::MAX as usize) {
+                    if CC_SHA256_Update(ctx.as_mut_ptr().cast(), chunk.as_ptr(), chunk.len() as u32) == 0 {
+                        return None;
+                    }
+                }
+            }
+            if CC_SHA256_Final(digest.as_mut_ptr(), ctx.as_mut_ptr().cast()) == 0 {
+                return None;
+            }
+        }
+        Some(digest)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::io::Read as _;
+        rustc_span::SourceFileHash::new(rustc_span::SourceFileHashAlgorithm::Sha256, a.chain(b))
+            .ok()
+            .and_then(|h| h.hash_bytes().try_into().ok())
+    }
+}
+
+/// Like [`write_as`], optionally computing the on-disk SHA-256 digest in memory
+/// so the library cache can publish without re-reading the written sidecar.
+pub(crate) fn write_as_with_digest(
+    path: &Path,
+    module: &ir::Module,
+    private: &[String],
+    asm_syms: &[String],
+    level: u8,
+    deferred_target: Option<&str>,
+    compute_sha256: bool,
+) -> Result<(String, Option<[u8; 32]>), String> {
     use std::fmt::Write as _;
     use std::io::Write as _;
     let text_mode = crate::env_flag("FORGE_LTO_TEXT");
@@ -486,12 +538,12 @@ pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm
             let _ = std::fs::remove_file(tmp);
             return Err(format!("cannot write {}: {e}", path.display()));
         }
-        return Ok(id);
+        return Ok((id, None));
     }
     let payload = forge_ir::sidecar::encode_wire_module(module)
         .map_err(|e| format!("cannot encode {}: {e}", path.display()))?;
-    let mut framed = Vec::with_capacity(payload.len().min(64 << 10) + 16);
-    forge_ir::sidecar::write_binary_body(&mut framed, &payload)
+    let mut framed = Vec::new();
+    forge_ir::sidecar::append_binary_body(&mut framed, &payload)
         .map_err(|e| format!("cannot compress {}: {e}", path.display()))?;
     drop(payload);
     let mut header = format!("{MAGIC_WIRE} {} {} {level}", private.len(), asm_syms.len());
@@ -505,10 +557,17 @@ pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm
         write!(header, " 1 id={id} target={target}").unwrap();
     }
     header.push('\n');
+    let extra_name_bytes: usize = private.iter().chain(asm_syms).map(|n| n.len() + 1).sum();
+    header.reserve(extra_name_bytes);
     for n in private.iter().chain(asm_syms) {
         header.push_str(n);
         header.push('\n');
     }
+    let digest = if compute_sha256 && header.len().saturating_add(framed.len()) <= library::MAX_RECORD {
+        sha256_two_slices(header.as_bytes(), &framed)
+    } else {
+        None
+    };
     let save = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(header.as_bytes())?;
@@ -519,7 +578,7 @@ pub(crate) fn write_as(path: &Path, module: &ir::Module, private: &[String], asm
         let _ = std::fs::remove_file(tmp);
         return Err(format!("cannot write {}: {e}", path.display()));
     }
-    Ok(id)
+    Ok((id, digest))
 }
 
 pub(crate) struct Loaded {
@@ -638,9 +697,10 @@ impl Scan {
     }
 }
 
+#[inline]
 fn name_hash(name: &str) -> u64 {
     use std::hash::Hasher;
-    let mut h = std::hash::DefaultHasher::new();
+    let mut h = rustc_hash::FxHasher::default();
     h.write(name.as_bytes());
     h.finish()
 }
@@ -715,8 +775,12 @@ fn verify_wire_deferred(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let names_len = if count == 0 {
         0
     } else {
-        rest.iter().enumerate().filter_map(|(i, &b)| (b == b'\n').then_some(i))
-            .nth(count - 1).ok_or_else(bad)? + 1
+        let mut pos = 0usize;
+        for _ in 0..count {
+            let nl = rest[pos..].iter().position(|&b| b == b'\n').ok_or_else(bad)?;
+            pos += nl + 1;
+        }
+        pos
     };
     let (names, payload) = rest.split_at(names_len);
     let name_slices = names.split(|&b| b == b'\n').take(count);

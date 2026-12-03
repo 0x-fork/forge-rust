@@ -1334,14 +1334,74 @@ fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<Stri
 /// and in the environment now? `hashes` remembers the files already hashed:
 /// a crate edited many times has many manifests under one `K1`.
 fn inputs_match(m: &Manifest, paths: &Paths, var: impl Fn(&str) -> Option<String>, hashes: &mut HashMap<String, Option<String>>) -> bool {
-    m.env.iter().all(|(k, v)| {
+    if !m.env.iter().all(|(k, v)| {
         let now = var(k);
         now.as_deref().map(|x| paths.norm(x)).as_deref() == v.as_deref()
-    })
-        && m.inputs.iter().all(|(stored, sha)| {
-            let now = hashes.entry(stored.clone()).or_insert_with(|| paths.resolve_input(stored).and_then(|p| file_sha(&p)));
-            now.as_deref() == Some(sha)
-        })
+    }) {
+        return false;
+    }
+    // Check already-hashed files first so a mismatch bails without extra I/O.
+    let mut missing: Vec<usize> = Vec::new();
+    for (idx, (stored, sha)) in m.inputs.iter().enumerate() {
+        if let Some(now) = hashes.get(stored) {
+            if now.as_deref() != Some(sha) {
+                return false;
+            }
+        } else {
+            missing.push(idx);
+        }
+    }
+    if missing.len() >= 16 {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let n = missing.len();
+        let workers = n.div_ceil(8).min(4);
+        let next = AtomicUsize::new(0);
+        let mismatch = AtomicBool::new(false);
+        let results: Vec<std::sync::Mutex<Option<Option<String>>>> =
+            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if mismatch.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= n {
+                        break;
+                    }
+                    let (stored, expected) = &m.inputs[missing[k]];
+                    let now = paths.resolve_input(stored).and_then(|p| file_sha(&p));
+                    let ok = now.as_deref() == Some(expected.as_str());
+                    *results[k].lock().unwrap() = Some(now);
+                    if !ok {
+                        mismatch.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                });
+            }
+        });
+        let mut all_ok = !mismatch.load(Ordering::Acquire);
+        for (k, slot) in results.into_iter().enumerate() {
+            if let Some(now) = slot.into_inner().unwrap() {
+                let (stored, expected) = &m.inputs[missing[k]];
+                if now.as_deref() != Some(expected.as_str()) {
+                    all_ok = false;
+                }
+                hashes.insert(stored.clone(), now);
+            }
+        }
+        return all_ok;
+    }
+    for idx in missing {
+        let (stored, sha) = &m.inputs[idx];
+        let now = paths.resolve_input(stored).and_then(|p| file_sha(&p));
+        let ok = now.as_deref() == Some(sha.as_str());
+        hashes.insert(stored.clone(), now);
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// Where a unit whose stderr holds diagnostics is stored: `K1` and the
@@ -1702,9 +1762,20 @@ struct Exit {
 }
 
 /// Runs rustc, passing its output through as it comes; `on_line` sees each
-/// stderr line before cargo does. The directories of `paths` that are
-/// remapped in the outputs are real in the messages. Returns how it ended, stderr and stdout.
-fn run_rustc(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, paths: Option<&Paths>, mut on_line: impl FnMut(&[u8])) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
+/// Runs `compiler`, forwarding its stdout and stderr and calling `before_line`
+/// before forwarding a stderr line to cargo and `after_line` after forwarding
+/// it (so non-blocking post-processing like leak scanning does not stall
+/// cargo's pipelined compilation of dependent crates). The directories of
+/// `paths` that are remapped in the outputs are real in the messages.
+fn run_rustc<T>(
+    compiler: &[String],
+    args: &[String],
+    extra: &[String],
+    sdkroot: Option<&str>,
+    paths: Option<&Paths>,
+    mut before_line: impl FnMut(&[u8]) -> T,
+    mut after_line: impl FnMut(T),
+) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     let mut lease = crate::scheduler::Lease::acquire();
     let mut child = lease.spawn(command(compiler, args, extra, sdkroot).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut child_out = child.stdout.take().unwrap();
@@ -1736,8 +1807,11 @@ fn run_rustc(compiler: &[String], args: &[String], extra: &[String], sdkroot: Op
         {
             line = text.into_bytes();
         }
-        on_line(&line);
-        let _ = io::stderr().write_all(&line);
+        let deferred = before_line(&line);
+        let mut err = io::stderr();
+        let _ = err.write_all(&line);
+        let _ = err.flush();
+        after_line(deferred);
         stderr_all.extend_from_slice(&line);
     }
     let status = child.wait()?;
@@ -2271,28 +2345,55 @@ impl Unit<'_> {
             return Err(io::Error::other("a reported artifact is missing from the manifest"));
         }
         // Verify the exact clones or copies before publishing any output.
-        let mut scratch = Vec::new();
-        let mut staged = Vec::with_capacity(m.outputs.len());
-        for o in &m.outputs {
-            staged.push(self.store.stage_output(o, self.inv.out_dir.join(&o.rel), &mut scratch)?);
-        }
-        drop(scratch);
-        let (mut bytes, mut method) = (0, Method::Clone);
+        let total_size = m.outputs.iter().fold(0u64, |total, o| total.saturating_add(o.size));
+        let staged = if m.outputs.len() >= 2 && total_size >= 256 * 1024 {
+            let n = m.outputs.len();
+            let slots: Vec<std::sync::Mutex<Option<io::Result<store::StagedOutput>>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = n.min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        let mut scratch = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if k >= n {
+                                break;
+                            }
+                            let o = &m.outputs[k];
+                            let res = self.store.stage_output(o, self.inv.out_dir.join(&o.rel), &mut scratch);
+                            *slots[k].lock().unwrap() = Some(res);
+                        }
+                    });
+                }
+            });
+            slots.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect::<io::Result<Vec<_>>>()?
+        } else {
+            let mut scratch = Vec::new();
+            let mut staged = Vec::with_capacity(m.outputs.len());
+            for o in &m.outputs {
+                staged.push(self.store.stage_output(o, self.inv.out_dir.join(&o.rel), &mut scratch)?);
+            }
+            staged
+        };
+        let mut method = Method::Clone;
         for (o, staged) in m.outputs.iter().zip(staged) {
-            let (dest, restored) = staged.publish()?;
+            let (dest, restored, md) = staged.publish_with_metadata()?;
             if restored == Method::Copy {
                 method = Method::Copy;
             }
-            // The destination may already have been replaced by another writer.
-            write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, None);
-            bytes += o.size;
+            // The stamp describes the verified staging file before rename.
+            // If publication changes its ctime, extern_id will hash the file.
+            let stamp = md.as_ref().and_then(extern_stamp);
+            write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
         }
         if let (Some((name, _)), Some(text)) = (&m.depinfo, dep) {
             fs::write(self.inv.out_dir.join(name), text.as_bytes())?;
         }
         self.store.touch(manifest);
-        self.store.log_stat("hit", bytes, m.compile_ms, method);
-        session_log(self.ctx, "hit", self.inv, bytes, m.compile_ms, method.name());
+        self.store.log_stat("hit", total_size, m.compile_ms, method);
+        session_log(self.ctx, "hit", self.inv, total_size, m.compile_ms, method.name());
         let _ = io::stdout().write_all(&stdout);
         let _ = io::stderr().write_all(stderr.as_bytes());
         Ok(())
@@ -2339,28 +2440,33 @@ impl Unit<'_> {
         }
         let pipelined: std::cell::RefCell<HashMap<PathBuf, PipelinedMeta>> = Default::default();
         // With pipelining, cargo starts the dependents as soon as it sees
-        // the metadata: its id must be on disk before that.
-        let on_line = |line: &[u8]| {
+        // the metadata: write its id BEFORE forwarding the line, then run
+        // leak scanning AFTER forwarding so dependents start immediately.
+        let before_line = |line: &[u8]| -> Option<(PathBuf, Vec<u8>, String, String, SystemTime)> {
             if contains(line, b"\"emit\":\"metadata\"")
                 && let Some(path) = std::str::from_utf8(line).ok().and_then(reported_artifact)
             {
                 let read_started = SystemTime::now();
-                let Ok((data, stamp)) = read_with_stamp(&path) else { return };
+                let Ok((data, stamp)) = read_with_stamp(&path) else { return None };
                 let sha = sha256::hex_of(&data);
                 write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
-                if let Some(stamp) = stamp {
-                    let leak = if why_not.is_none() { check_leaks(&data) } else { None };
-                    pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size: data.len() as u64, stamp, read_started, leak });
-                }
+                return stamp.map(|stamp| (path, data, sha, stamp, read_started));
+            }
+            None
+        };
+        let after_line = |pending: Option<(PathBuf, Vec<u8>, String, String, SystemTime)>| {
+            if let Some((path, data, sha, stamp, read_started)) = pending {
+                let leak = if why_not.is_none() { check_leaks(&data) } else { None };
+                pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size: data.len() as u64, stamp, read_started, leak });
             }
         };
-        let mut run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &on_line);
+        let mut run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &before_line, &after_line);
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
             let first = *exit;
             pipelined.borrow_mut().clear();
-            run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &on_line);
+            run = run_rustc(compiler, args, extra, self.sdkroot, Some(self.paths), &before_line, &after_line);
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
@@ -2407,6 +2513,8 @@ impl Unit<'_> {
         let mut recorded = Vec::with_capacity(output_count);
         let mut bytes = 0;
         let mut pipelined = pipelined.into_inner();
+        let need_leak_check = why_not.is_none();
+        let mut pending_outputs = Vec::new();
         for OutputFile { rel, path, exec, .. } in outputs {
             if let Some(meta) = pipelined.remove(&path)
                 && let Ok(md) = fs::metadata(&path)
@@ -2420,23 +2528,67 @@ impl Unit<'_> {
                 recorded.push((path, Output { rel, sha: meta.sha, size: meta.size, exec }));
                 continue;
             }
-            let Ok((data, stamp)) = read_with_stamp(&path) else { continue };
+            pending_outputs.push((rel, path, exec));
+        }
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(PathBuf, Output, Option<&'static str>)> {
+            let (data, stamp) = read_with_stamp(&path).ok()?;
             let sha = sha256::hex_of(&data);
             write_id_with_stamp(&path, &self.k1, &sha, self.complete, stamp.as_deref());
             let size = data.len() as u64;
-            if why_not.is_none() {
+            let leak = if need_leak_check {
                 // A compressed IR body can still name the old target directory.
                 // Its content address covers the exact on-disk bytes.
                 let data = if path.extension().is_some_and(|ext| ext == "forge-lto") {
-                    let Ok(text) = forge::ir::sidecar::decode(data) else { continue };
-                    text
+                    forge::ir::sidecar::decode(data).ok()?
                 } else {
                     data
                 };
-                why_not = check_leaks(&data);
+                check_leaks(&data)
+            } else {
+                None
+            };
+            Some((path, Output { rel, sha, size, exec }, leak))
+        };
+        if pending_outputs.len() >= 2 {
+            let n = pending_outputs.len();
+            let slots: Vec<std::sync::Mutex<Option<Option<(PathBuf, Output, Option<&'static str>)>>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            let items: Vec<std::sync::Mutex<Option<(String, PathBuf, bool)>>> =
+                pending_outputs.into_iter().map(|x| std::sync::Mutex::new(Some(x))).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = n.min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= n {
+                            break;
+                        }
+                        if let Some(item) = items[k].lock().unwrap().take() {
+                            *slots[k].lock().unwrap() = Some(process_output(item));
+                        }
+                    });
+                }
+            });
+            for slot in slots {
+                if let Some((path, out, leak)) = slot.into_inner().unwrap().flatten() {
+                    if why_not.is_none() {
+                        why_not = leak;
+                    }
+                    bytes += out.size;
+                    recorded.push((path, out));
+                }
             }
-            bytes += size;
-            recorded.push((path, Output { rel, sha, size, exec }));
+        } else {
+            for item in pending_outputs {
+                if let Some((path, out, leak)) = process_output(item) {
+                    if why_not.is_none() {
+                        why_not = leak;
+                    }
+                    bytes += out.size;
+                    recorded.push((path, out));
+                }
+            }
         }
         if recorded.len() != output_count {
             why_not = why_not.or(Some("unreadable outputs"));
@@ -2461,9 +2613,8 @@ impl Unit<'_> {
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
-        let mut inputs = Vec::with_capacity(files.len());
-        for file in files {
-            let stored = self.paths.norm_input(&file);
+        let hash_one_source = |file: &Cow<'_, str>| -> Result<(String, String), &'static str> {
+            let stored = self.paths.norm_input(file);
             let real = self.paths.resolve_input(&stored).ok_or("unresolvable source path")?;
             let md = fs::metadata(&real).map_err(|_| "missing source file")?;
             // A file written while rustc ran may not be what rustc read.
@@ -2476,11 +2627,61 @@ impl Unit<'_> {
             }
             let sha = sha256::hex_of(&data);
             let stored = match stored {
-                Cow::Borrowed(_) => file.into_owned(),
+                Cow::Borrowed(_) => file.as_ref().to_owned(),
                 Cow::Owned(s) => s,
             };
-            inputs.push((stored, sha));
-        }
+            Ok((stored, sha))
+        };
+        let inputs = if files.len() >= 16 {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            let n = files.len();
+            let workers = n.div_ceil(8).min(4);
+            let next = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let slots: Vec<std::sync::Mutex<Option<Result<(String, String), &'static str>>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= n {
+                            break;
+                        }
+                        let res = hash_one_source(&files[k]);
+                        if res.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        *slots[k].lock().unwrap() = Some(res);
+                    });
+                }
+            });
+            let mut out = Vec::with_capacity(n);
+            let mut first_err = None;
+            for slot in slots {
+                match slot.into_inner().unwrap() {
+                    Some(Ok(item)) => out.push(item),
+                    Some(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(files.len());
+            for file in &files {
+                out.push(hash_one_source(file)?);
+            }
+            out
+        };
         // OUT_DIR is in the key by content, not by path.
         let mut env: Vec<_> = env_deps.into_iter().filter(|(k, _)| k != "OUT_DIR").map(|(k, v)| {
             (k, v.map(|v| match self.paths.norm(&v) { Cow::Borrowed(_) => v, Cow::Owned(s) => s }))
@@ -2971,12 +3172,12 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             return exec_plain(compiler, rargs, &extra, sdkroot);
         }
         let started = SystemTime::now();
-        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {});
+        let mut run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {}, |_| {});
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(ctx, inv, *exit, stderr, started)
         {
             let first = *exit;
-            run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {});
+            run = run_rustc(compiler, rargs, &extra, sdkroot, None, |_| {}, |_| {});
             if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
                 session_log(ctx, "hostretry", inv, 0, 0, &how_it_died(first));
             }
@@ -3036,11 +3237,11 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     let unit = Unit { llvm_only_marker: marker, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
     if why_not.is_none() {
         let mut hashes = HashMap::new();
-        for key in [unit.k1.clone(), rendered_key(&unit.k1, inv)] {
-            for (path, m) in store.manifests(&key) {
+        let mut try_key = |key: &str| -> bool {
+            for (path, m) in store.manifests(key) {
                 if inputs_match(&m, &paths, |k| std::env::var(k).ok(), &mut hashes) {
-                    match unit.restore(&key, &path, &m) {
-                        Ok(()) => return 0,
+                    match unit.restore(key, &path, &m) {
+                        Ok(()) => return true,
                         // An unsupported destination path or a file locked by
                         // another process does not invalidate a shared entry.
                         Err(e) if e.kind() == io::ErrorKind::NotFound => drop(fs::remove_file(&path)),
@@ -3048,6 +3249,14 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
                     }
                 }
             }
+            false
+        };
+        if try_key(&unit.k1) {
+            return 0;
+        }
+        let rkey = rendered_key(&unit.k1, inv);
+        if try_key(&rkey) {
+            return 0;
         }
     }
     unit.compile(resolved.as_deref().unwrap_or(compiler), rargs, &extra, why_not)
@@ -4631,6 +4840,13 @@ mod tests {
             assert!(fs::read_dir(inv.out_dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".forge-tmp-")));
         }
         store.ingest_bytes(b"metadata").unwrap();
+        m.outputs[1].size = u64::MAX;
+        let error = unit.restore("k1", &manifest, &m).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&old).unwrap(), b"previous output");
+        assert!(!other.exists());
+        assert!(!id_file(&old).exists());
+        m.outputs[1].size = 8;
         unit.restore("k1", &manifest, &m).unwrap();
         assert_eq!(fs::read(&old).unwrap(), b"new output");
         assert_eq!(fs::read(&other).unwrap(), b"metadata");
