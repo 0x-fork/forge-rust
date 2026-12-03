@@ -1591,7 +1591,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     cmd.env("RUSTC", &tc.rustc);
     let rustdoc = bin.join(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
     if rustdoc.exists() {
-        cmd.env("RUSTDOC", rustdoc);
+        cmd.env("RUSTDOC", &rustdoc);
     }
     if let Some(name) = bin.parent().and_then(|t| t.file_name()) {
         cmd.env("RUSTUP_TOOLCHAIN", name);
@@ -1628,6 +1628,7 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
     rustc_id.field(tc.rustc.as_os_str().as_encoded_bytes());
     let rustc_id = rustc_id.hex();
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
+    cmd.env("__FORGE_HOST", tc.host());
     cmd.env_remove("__FORGE_CROSS");
     // `--host-macros` / `FORGE_HOST_MACROS=1`: proc-macros and host
     // libraries through Forge too (see `wrapper.rs`, "Host code"). The
@@ -1837,6 +1838,9 @@ pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun
         Ok(exe) => {
             if let Some(other) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
                 note(&format!("replacing RUSTC_WRAPPER={} for this build", other.to_string_lossy()));
+            }
+            if kind == Kind::Tests && rustdoc.exists() {
+                cmd.env("RUSTDOC", &exe).env("__FORGE_RUSTDOC", &rustdoc);
             }
             cmd.env("RUSTC_WRAPPER", exe).env("__FORGE_WRAPPER", "1");
             cmd.env("__FORGE_STORE", Store::default_root());

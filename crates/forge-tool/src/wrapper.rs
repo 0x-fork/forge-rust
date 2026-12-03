@@ -100,7 +100,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -117,12 +117,21 @@ pub const HOST_TARGET: &str = "x86_64-pc-windows-gnu";
 
 /// Rust target names accepted by both the front-end and the per-crate wrapper.
 pub const FORGE_TARGETS: &[&str] = &[
-    "aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin", "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl",
     "aarch64-linux-android",
     "aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-ios-macabi",
     "aarch64-apple-tvos", "aarch64-apple-tvos-sim",
     "aarch64-apple-watchos", "aarch64-apple-watchos-sim",
     "aarch64-apple-visionos", "aarch64-apple-visionos-sim",
+];
+
+/// Linux musl targets that ship self-contained CRT/libc/libunwind in rustup
+/// and can be cross-linked directly with `rust-lld`.
+pub const LINUX_MUSL_TARGETS: &[&str] = &[
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
 ];
 
 /// Accepted with `FORGE_EXPERIMENTAL_WINDOWS=1` only.
@@ -148,6 +157,8 @@ pub struct Ctx {
     /// (build scripts, proc-macro dependencies) and stay on LLVM.
     pub unwind: bool,
     pub cross: bool,
+    /// Host triple reported by `rustc -vV` (defaults to [`HOST_TARGET`]).
+    pub host: String,
     /// `FORGE_HOST_MACROS`: proc-macros and host libraries go through Forge
     /// too (see the module doc).
     pub host_macros: bool,
@@ -175,6 +186,7 @@ impl Ctx {
             backend_id: var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()),
             unwind: var("__FORGE_UNWIND").is_some(),
             cross: var("__FORGE_CROSS").is_some(),
+            host: var("__FORGE_HOST").unwrap_or_else(|| HOST_TARGET.to_string()),
             host_macros: var("__FORGE_HOST_MACROS").is_some(),
             threads: var("__FORGE_THREADS"),
             llvm_threads: var("__FORGE_LLVM_THREADS"),
@@ -1698,6 +1710,135 @@ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Opti
     if std::env::var_os("__FORGE_CLAMP").is_some() { crate::power::clamped(&cmd) } else { cmd }
 }
 
+/// Codegen options accept both hyphens and underscores in their names.
+fn codegen_options<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> impl Iterator<Item = (Cow<'a, str>, Option<&'a str>)> {
+    args.filter(|(flag, _)| matches!(*flag, "-C" | "--codegen")).map(|(_, option)| {
+        let (key, value) = option.split_once('=').map_or((option, None), |(key, value)| (key, Some(value)));
+        let key = if key.contains('_') { Cow::Owned(key.replace('_', "-")) } else { Cow::Borrowed(key) };
+        (key, value)
+    })
+}
+
+/// Cargo forwards a configured target linker as a codegen option.
+fn has_explicit_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    codegen_options(args).any(|(key, value)| match key.as_ref() {
+        "linker" | "linker-flavor" => true,
+        "linker-features" => value.is_some_and(|v| v.split(',').any(|feature| feature == "-lld")),
+        _ => false,
+    })
+}
+
+fn disables_self_contained_musl<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    let mut enable_static = false;
+    let mut disable_static = false;
+    let mut bulk_off = false;
+    let mut crto_off = false;
+    let mut linker_off = false;
+    let mut libc_off = false;
+    let mut unwind_off = false;
+    for (key, value) in codegen_options(args) {
+        match key.as_ref() {
+            "target-feature" => {
+                for feature in value.unwrap_or_default().split(',') {
+                    enable_static |= feature == "+crt-static";
+                    disable_static |= feature == "-crt-static";
+                }
+            }
+            "link-self-contained" => {
+                for part in value.unwrap_or("yes").split(',') {
+                    match part {
+                        "no" | "n" | "off" => {
+                            bulk_off = true;
+                            crto_off = false;
+                            linker_off = false;
+                            libc_off = false;
+                            unwind_off = false;
+                        }
+                        "yes" | "y" | "on" => {
+                            bulk_off = false;
+                            crto_off = false;
+                            linker_off = false;
+                            libc_off = false;
+                            unwind_off = false;
+                        }
+                        "-crto" | "-crt-objects" => crto_off = true,
+                        "+crto" | "+crt-objects" => crto_off = false,
+                        "-linker" => linker_off = true,
+                        "+linker" => linker_off = false,
+                        "-libc" => libc_off = true,
+                        "+libc" => libc_off = false,
+                        "-unwind" => unwind_off = true,
+                        "+unwind" => unwind_off = false,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (disable_static && !enable_static) || bulk_off || crto_off || linker_off || libc_off || unwind_off
+}
+
+const MUSL_LINKER_FLAGS: [&str; 2] = ["-Clinker=rust-lld", "-Clinker-flavor=ld.lld"];
+
+fn cross_musl_linker(host: &str, target: &str, args: &[(&str, &str)]) -> bool {
+    target.ends_with("-linux-musl")
+        && target != host
+        && !has_explicit_linker(args.iter().copied())
+        && !disables_self_contained_musl(args.iter().copied())
+}
+
+/// Use the bundled rust-lld with the target's self-contained CRT and libraries.
+fn default_cross_linker(ctx: &Ctx, inv: &Invocation, extra: &mut Vec<String>) -> bool {
+    if !inv.is_link()
+        || !inv.target.is_some_and(|target| LINUX_MUSL_TARGETS.contains(&target) && cross_musl_linker(&ctx.host, target, &inv.hashed))
+    {
+        return false;
+    }
+    extra.extend(MUSL_LINKER_FLAGS.map(str::to_owned));
+    true
+}
+
+/// Rustdoc compiles doctests itself and Cargo forwards its resolved linker and
+/// rustdocflags on this command line.
+fn rustdoc_linker_flags<'a>(host: &str, args: impl Iterator<Item = &'a str>) -> &'static [&'static str] {
+    let mut args = args;
+    let mut target = None;
+    let mut test = false;
+    let mut codegen = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => break,
+            "--test" => test = true,
+            "--target" => target = args.next(),
+            "--test-args" => {
+                args.next();
+            }
+            "-C" | "--codegen" => codegen.extend(args.next().map(|value| (arg, value))),
+            _ => {
+                if let Some(value) = arg.strip_prefix("--target=") {
+                    target = Some(value);
+                } else if let Some(value) = arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen=")) {
+                    codegen.push(("-C", value));
+                }
+            }
+        }
+    }
+    if test && target.is_some_and(|target| cross_musl_linker(host, target, &codegen)) { &MUSL_LINKER_FLAGS } else { &[] }
+}
+
+pub fn run_rustdoc(rustdoc: &OsStr, args: &[OsString]) -> i32 {
+    let host = std::env::var("__FORGE_HOST").unwrap_or_else(|_| HOST_TARGET.to_owned());
+    let extra = rustdoc_linker_flags(&host, args.iter().map(|arg| arg.to_str().unwrap_or_default()));
+    match Command::new(rustdoc).args(extra).args(args).env_remove("__FORGE_RUSTDOC").status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("forge: cannot run {}: {e}", Path::new(rustdoc).display());
+            1
+        }
+    }
+}
+
 /// A link step on macOS starts three more processes than the linker:
 /// rustc asks `xcrun` where the SDK is, `/usr/bin/cc` is a shim that asks
 /// the same machinery where the compiler driver is, and a release build
@@ -1733,7 +1874,7 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     let mut answers = answers.lines().map(|l| Some(l.to_string()).filter(|l| l.starts_with('/')));
     let (cc, sdk) = (answers.next().flatten(), answers.next().flatten());
     // Whoever names a linker, or its flavor, decides.
-    let chosen = args.iter().any(|a| a.starts_with("linker") || a.starts_with("-Clinker"));
+    let chosen = has_explicit_linker(inv.hashed.iter().copied());
     if let (Some(cc), false) = (cc, chosen) {
         extra.push(format!("-Clinker={cc}"));
     }
@@ -3148,6 +3289,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     if sysroot && expanded.windows(2).any(|w| w[0] == "-C" && w[1] == "opt-level=3") {
         extra.push("-Copt-level=2".to_string());
     }
+    default_cross_linker(ctx, inv, &mut extra);
     let mut hashed_extra = extra.clone();
     if workspace.is_some() {
         // How the root is spelled is not part of the key. Before the other
@@ -3362,6 +3504,7 @@ mod tests {
                     session: None,
                     unwind: false,
                     cross: false,
+                    host: HOST_TARGET.into(),
                     host_macros: false,
                     workspace_root: None,
                     cold: false,
@@ -4797,6 +4940,132 @@ mod tests {
         // An answer that is not a path is no answer.
         fs::write(link_tools_file(&session), "\n/sdks/MacOSX.sdk\n").unwrap();
         assert_eq!(step(&f, &bin), (String::new(), sdk));
+    }
+
+    #[test]
+    fn cross_musl_doctests_default_to_rust_lld() {
+        let host = "aarch64-apple-darwin";
+        let target = "x86_64-unknown-linux-musl";
+        let flags = |command: &str| rustdoc_linker_flags(host, command.split_whitespace());
+        assert_eq!(flags("--test --target=x86_64-unknown-linux-musl src/lib.rs"), MUSL_LINKER_FLAGS);
+        assert_eq!(flags("--test --target i686-unknown-linux-musl src/lib.rs --test-args -Clinker=ignored"), MUSL_LINKER_FLAGS);
+        assert!(flags("--target=x86_64-unknown-linux-musl src/lib.rs").is_empty());
+        assert!(flags("--test src/lib.rs").is_empty());
+        assert!(flags("--test --target aarch64-apple-darwin src/lib.rs").is_empty());
+        assert!(rustdoc_linker_flags(target, ["--test", "--target", target].into_iter()).is_empty());
+
+        for opt_out in [
+            "-C linker=musl-gcc",
+            "--codegen=linker_flavor=gnu-cc",
+            "-Ctarget_feature=-crt-static",
+            "-Clink_self_contained=-linker",
+            "-Clinker_features=-lld",
+        ] {
+            assert!(flags(&format!("--test --target {target} src/lib.rs {opt_out}")).is_empty(), "{opt_out}");
+        }
+    }
+
+    #[test]
+    fn linux_musl_targets_use_forge_and_default_to_rust_lld() {
+        let f = Fixture::new("musl-cross");
+        let lib = f.cmdline();
+        let bin = lib.replace("--crate-type lib", "--crate-type bin");
+        let test_bin = format!("{lib} --test");
+        let cross_unwind = Ctx { cross: true, unwind: true, ..f.ctx.clone() };
+        let cross_abort = Ctx { cross: true, unwind: false, ..f.ctx.clone() };
+
+        for target in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] {
+            assert!(supported_target(target), "{target} must be accepted");
+            let t_lib = format!("{lib} --target {target}");
+            let t_bin = format!("{bin} --target {target}");
+            let t_bin_unwind = t_bin.replace("-C panic=abort ", "");
+            let t_test = format!("{test_bin} --target {target}");
+
+            // Both panic=abort and panic=unwind units use Forge when cross-compiling.
+            assert!(parse_invocation(&t_lib).unwrap().uses_forge(&cross_abort), "{target} abort lib");
+            assert!(parse_invocation(&t_bin).unwrap().uses_forge(&cross_abort), "{target} abort bin");
+            assert!(parse_invocation(&t_bin_unwind).unwrap().uses_forge(&cross_unwind), "{target} unwind bin");
+            assert!(parse_invocation(&t_test).unwrap().uses_forge(&cross_unwind), "{target} test bin");
+
+            let pick = |ctx: &Ctx, cmdline: &str| {
+                let a = args(cmdline);
+                let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
+                let mut extra = Vec::new();
+                let used = default_cross_linker(ctx, &inv, &mut extra);
+                (used, extra)
+            };
+
+            // Link steps (bin, --test) get rust-lld by default; rlib does not.
+            assert_eq!(pick(&cross_abort, &t_lib), (false, Vec::new()));
+            let want = vec!["-Clinker=rust-lld".to_string(), "-Clinker-flavor=ld.lld".to_string()];
+            assert_eq!(pick(&cross_abort, &t_bin), (true, want.clone()));
+            assert_eq!(pick(&cross_unwind, &t_bin_unwind), (true, want.clone()));
+            assert_eq!(pick(&cross_unwind, &t_test), (true, want.clone()));
+
+            // Native musl host targeting itself keeps the native linker.
+            let native = Ctx { host: target.into(), ..cross_abort.clone() };
+            assert_eq!(pick(&native, &t_bin), (false, Vec::new()));
+
+            // Any user-configured linker or linker-flavor is respected (Cargo passes
+            // CARGO_TARGET_<TRIPLE>_LINKER, .cargo/config.toml, --config, and RUSTFLAGS
+            // through these flags).
+            for override_flag in [
+                "-C linker=x86_64-linux-musl-gcc",
+                "-Clinker=/opt/musl/bin/musl-gcc",
+                "--codegen linker=zig",
+                "--codegen=linker=clang",
+                "-C linker-flavor=gnu-cc",
+                "-Clinker-flavor=gcc",
+                "--codegen=linker-flavor=ld",
+                "-C target-feature=-crt-static",
+                "-C link-self-contained=no",
+                "-C link-self-contained=-libc",
+                "-Clinker_flavor=gnu-cc",
+                "--codegen=target_feature=-crt-static",
+                "-Clinker-features=-lld",
+                "-C linker_features=-lld",
+                "-C link_self_contained=no",
+                "-C link-self-contained=n",
+                "-C link-self-contained=-crto",
+                "-C link-self-contained=-crt-objects",
+                "-C link-self-contained=-linker",
+            ] {
+                let cmd = format!("{t_bin} {override_flag}");
+                assert_eq!(pick(&cross_abort, &cmd), (false, Vec::new()), "{target} with {override_flag}");
+            }
+
+            for flags in [
+                "-C target-feature=-crt-static,+crt-static",
+                "-C target_feature=+crt-static,-crt-static",
+                "-C target_feature=+crt-static -C target-feature=-crt-static",
+                "-C link-self-contained=no -C link-self-contained",
+                "-C link-self-contained=n -C link_self_contained=yes",
+                "-C link-self-contained=no -C link-self-contained=y",
+                "-C link-self-contained=no -C link-self-contained=on",
+                "-C link-self-contained=-crto -C link-self-contained=+crto",
+                "-C link-self-contained=-linker -C link-self-contained=+linker",
+                "-Clinker-features=+lld",
+            ] {
+                assert_eq!(pick(&cross_abort, &format!("{t_bin} {flags}")), (true, want.clone()), "{flags}");
+            }
+
+            // A source file named `linker.rs` does not suppress default linker selection.
+            let linker_src = t_bin.replace("/reg/foo-1.2.3/src/lib.rs", "/reg/foo-1.2.3/src/linker.rs");
+            assert_eq!(pick(&cross_abort, &linker_src), (true, want));
+        }
+
+        // Non-musl Linux targets and host binaries are untouched.
+        let pick_default = |cmdline: &str| {
+            let a = args(cmdline);
+            let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
+            let mut extra = Vec::new();
+            default_cross_linker(&cross_abort, &inv, &mut extra);
+            extra
+        };
+        assert!(pick_default(&bin).is_empty());
+        assert!(pick_default(&format!("{bin} --target x86_64-unknown-linux-gnu")).is_empty());
+        assert!(pick_default(&format!("{bin} --target aarch64-unknown-linux-gnu")).is_empty());
+        assert!(pick_default(&format!("{bin} --target aarch64-linux-android")).is_empty());
     }
 
     #[test]
