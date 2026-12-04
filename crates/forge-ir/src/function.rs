@@ -168,9 +168,48 @@ pub struct Function {
     pub pre_opt: bool,
     /// Source location per instruction (indexed by `Inst`, see
     /// [`pack_loc`](crate::pack_loc); 0 or past the end: none). Empty
-    /// without debug info. Best effort: instructions the optimizer creates
-    /// have none.
-    pub locs: Vec<u32>,
+    /// without debug info. Best effort: an instruction the optimizer
+    /// copies (inlining, unrolling, peeling, tail duplication) keeps its
+    /// location ([`Function::copy_loc`]); one it creates has none, and
+    /// code generation gives it the location of the instruction before it
+    /// in its block.
+    #[serde(with = "locs_serde")]
+    pub locs: Vec<u64>,
+}
+
+/// `Function::locs` in the serde formats (`forge-lto 3`, snapshots). The
+/// locations were 32 bits wide (see [`legacy_loc`](crate::legacy_loc)), and
+/// a sequence of them reads as a sequence of 64-bit ones: the locations of
+/// today follow a marker no 32-bit location is, and a sequence without it
+/// is converted. (A reader of the old format rejects the marker.)
+mod locs_serde {
+    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeSeq};
+
+    const MARKER: u64 = u64::MAX;
+
+    pub fn serialize<S: Serializer>(locs: &[u64], s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(if locs.is_empty() { 0 } else { locs.len() + 1 }))?;
+        if !locs.is_empty() {
+            seq.serialize_element(&MARKER)?;
+            for l in locs {
+                seq.serialize_element(l)?;
+            }
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+        let mut locs = Vec::<u64>::deserialize(d)?;
+        if locs.first() == Some(&MARKER) {
+            locs.remove(0);
+            return Ok(locs);
+        }
+        for l in &mut locs {
+            let old = u32::try_from(*l).map_err(|_| serde::de::Error::custom("source location out of range"))?;
+            *l = crate::legacy_loc(old);
+        }
+        Ok(locs)
+    }
 }
 
 impl Function {
@@ -325,6 +364,21 @@ impl Function {
         }
         self.results.push(Results { first, len: result_tys.len() as u16 });
         inst
+    }
+
+    /// Gives `to` the source location of `from` (debug info: nothing to do
+    /// without it, or when `from` has none). For a pass that copies or
+    /// replaces an instruction.
+    #[inline]
+    pub fn copy_loc(&mut self, from: Inst, to: Inst) {
+        if let Some(&loc) = self.locs.get(from.index())
+            && loc != 0
+        {
+            if self.locs.len() <= to.index() {
+                self.locs.resize(to.index() + 1, 0);
+            }
+            self.locs[to.index()] = loc;
+        }
     }
 
     #[inline]
