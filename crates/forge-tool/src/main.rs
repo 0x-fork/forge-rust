@@ -11,6 +11,8 @@
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
 //! forge doctor                       # check that installation
+//! forge size [PATH] [--crates] [--diff BASE]  # what takes the space in a binary (alias: bloat)
+//! forge timings [--html PATH] [-- ARGS]       # where a build's time goes
 //! forge docker init | build          # Dockerfile with cached dependency layers
 //! forge docker prepare | cook        # its two steps (recipe.json, then dependencies)
 //! ```
@@ -37,7 +39,9 @@ mod power;
 mod private_tmp;
 mod scheduler;
 mod sha256;
+mod size;
 mod store;
+mod timings;
 #[cfg(unix)]
 mod worktree;
 mod wrapper;
@@ -78,6 +82,12 @@ fn usage() -> ExitCode {
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
          \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\
          \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\
+         \x20 forge size [PATH] [--release] [--bin NAME] [--target T] [--crates] [--sections] [-n TOP]\n\
+         \x20            [--filter S] [--diff BASELINE_OR_BIN] [--save-baseline FILE] [--json]\n\
+         \x20                                    sections, crates and functions of a binary (alias: bloat;\n\
+         \x20                                    builds the project's binary without PATH)\n\
+         \x20 forge timings [--release] [--html PATH] [--json] [--top N] [-- cargo build args]\n\
+         \x20                                    build with per-crate timings: store hits, phases, critical path\n\
          \x20 forge docker init [--target musl|gnu|T] [--base scratch|distroless|alpine|debian] [--bin N]\n\
          \x20                  [--port P] [--output PATH] [--force]   multi-stage Dockerfile + .dockerignore\n\
          \x20 forge docker build [-t TAG] [-f FILE] [--platform P] [--forge-src DIR] [CONTEXT] [-- docker args]\n\
@@ -462,6 +472,8 @@ fn main() -> ExitCode {
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
         Some("docker") => return child_exit_code(docker::cmd(&argv[1..])),
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
+        Some("size" | "bloat") => return child_exit_code(size::cmd(&argv[1..])),
+        Some("timings") => return child_exit_code(timings::cmd(&argv[1..])),
         Some(_) => return child_exit_code(front::cargo(&argv)),
     }
     let Some(a) = parse_args(argv.into_iter()) else { return usage() };
