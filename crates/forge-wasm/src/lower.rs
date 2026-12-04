@@ -1337,9 +1337,24 @@ impl<'a> LowerCx<'a> {
                         InstData::Select { args: [a, b], .. } => z(a) && z(b),
                         // At most the width of the operand: 16.
                         InstData::Unary { op: UnaryOp::Uext | UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt, .. } => true,
-                        InstData::Call { callee, .. } if f.num_results(i) == 1 => {
-                            let sig = &self.decls.func(callee).sig;
-                            sig.returns.len() == 1 && sig.returns[0].ext == ArgExt::Zext
+                        // Each result the signature zero-extends (several
+                        // for a multi-value return).
+                        InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                            let sig = match *f.inst(i) {
+                                InstData::Call { callee, .. } => &self.decls.func(callee).sig,
+                                InstData::CallIndirect { sig, .. } => &f.sigs[sig.index()],
+                                _ => unreachable!(),
+                            };
+                            let n = f.num_results(i);
+                            if sig.returns.len() == n {
+                                for (k, r) in sig.returns.iter().enumerate() {
+                                    if r.ext != ArgExt::Zext {
+                                        clear(&mut zext, f.result(i, k));
+                                    }
+                                }
+                                continue;
+                            }
+                            false
                         }
                         InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
                             f.for_each_dest(i, |bc| {
@@ -2117,10 +2132,19 @@ impl<'a> LowerCx<'a> {
 
     fn push_eq_const(&mut self, arg: Value, ty: Type, val: u64) {
         match ty {
+            // A case 0 (`None`, the first variant): `eqz`.
+            Type::I8 | Type::I16 | Type::I32 if val & ty.mask() == 0 => {
+                self.push_zext_i32(arg);
+                self.emit_op(op::I32_EQZ);
+            }
             Type::I8 | Type::I16 | Type::I32 => {
                 self.push_zext_i32(arg);
                 self.emit_i32_const(val as i32);
                 self.emit_op(op::I32_EQ);
+            }
+            Type::I64 if val == 0 => {
+                self.emit_local_get(self.slot(arg).lo);
+                self.emit_op(op::I64_EQZ);
             }
             Type::I64 => {
                 self.emit_local_get(self.slot(arg).lo);
