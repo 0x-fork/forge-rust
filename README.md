@@ -218,6 +218,8 @@ forge outdated [--root-deps-only] # newer releases on crates.io: Compat and Late
 forge size [PATH] [--crates]      # what takes the space in a binary (alias: bloat)
 forge timings [--html t.html]     # where a build's time goes: crates, phases, store hits
 forge docker init && forge docker build   # cached Docker builds, see "Docker images"
+forge watch -x check -x test      # run them again when a source file changes
+forge test --fast                 # every test in its own process, in parallel
 ```
 
 `forge audit`, `forge unused` and `forge outdated` stand in for
@@ -247,6 +249,28 @@ native cache, CPU use and an estimated critical path. `--html PATH` writes
 a self-contained timeline; `--json` the data. The events go through
 `FORGE_TIMINGS_LOG`, which is not part of any store key: a timed build
 shares the store with the others.
+
+
+`forge watch` (in place of cargo-watch) runs `forge check`, or each `-x CMD`
+in order, when a file of the workspace changes: FSEvents on macOS and
+inotify on Linux wake it up, so it uses no CPU while it waits, and it scans
+on a timer elsewhere (`--poll` forces that). Target directories, `.git`,
+editors' temporary files and what the root `.gitignore` names are ignored,
+with `-i GLOB` for more and `-w PATH` to watch something else. An edit
+during a run stops it (SIGTERM to the whole process group) and starts over;
+a command that ends takes what it left in the background with it.
+`--debounce-ms N` (150), `--clear`, `--postpone` and `--once` are there too.
+
+`forge test --fast` (like cargo-nextest) builds the test binaries as
+`forge test --no-run` does, lists their tests and runs each one in its own
+process, `-j N` at a time: `--retries N` for flaky tests, `--timeout SECS`,
+`--no-fail-fast`, `--junit PATH`, `--filter SUBSTR`, `--ignored`,
+`--include-ignored`, `--list`, `--no-capture`. It exits with 100 when a
+test fails. The binaries run as cargo runs them: through the target's
+`runner`, with the library directories of the build scripts. A binary with
+its own harness (`harness = false`) that does not list its tests like the
+standard one is run as one test. Doctests are not run; plain `forge test`
+is cargo's runner.
 
 `forge`'s own flags: `--llvm` (compile with LLVM), `--no-store`,
 `--power auto|eco|max` (see "Power and CPU use"),

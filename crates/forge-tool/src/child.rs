@@ -1,0 +1,329 @@
+//! Child processes that stop with everything they started.
+//!
+//! `forge watch` and `forge test --fast` start programs they may have to
+//! stop: a build a new edit makes useless, a test that hangs. On Unix each
+//! one leads its own process group, so one signal reaches cargo, rustc and
+//! whatever a test spawned. That takes the children out of the terminal's
+//! foreground group: Ctrl-C no longer reaches them, and [`catch_interrupts`]
+//! lets the caller stop them itself.
+
+use std::io;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Makes `cmd` the leader of a new process group (Unix).
+fn own_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// From now on SIGINT and SIGTERM only raise [`interrupted`] while
+/// [`set_busy`] is on, so that the caller stops its children first. They
+/// end the process as usual otherwise, and the second one always does.
+pub fn catch_interrupts() {
+    #[cfg(unix)]
+    {
+        extern "C" fn on_signal(signal: libc::c_int) {
+            if !BUSY.load(Ordering::SeqCst) || INTERRUPTED.swap(true, Ordering::SeqCst) {
+                // SAFETY: `_exit` is async-signal-safe.
+                unsafe { libc::_exit(128 + signal) };
+            }
+        }
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler only touches atomics and calls `_exit`.
+        unsafe {
+            libc::signal(libc::SIGINT, handler);
+            libc::signal(libc::SIGTERM, handler);
+        }
+    }
+}
+
+/// Whether children are running that an interrupt must not orphan.
+pub fn set_busy(busy: bool) {
+    BUSY.store(busy, Ordering::SeqCst);
+}
+
+/// Whether the user asked to stop (see [`catch_interrupts`]).
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// The exit code of a run the user interrupted.
+pub const INTERRUPTED_CODE: i32 = 130;
+
+/// Is any process of the group `pid` led still running?
+#[cfg(unix)]
+fn group_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists.
+    if unsafe { libc::kill(-pid, 0) } != 0 {
+        return false;
+    }
+    // Linux counts the dead that nobody reaped yet, and in a container
+    // whose first process is not an init, nobody ever does.
+    #[cfg(target_os = "linux")]
+    if let Some(running) = group_runs(pid) {
+        return running;
+    }
+    true
+}
+
+/// Whether a process of the group is not a zombie, from `/proc` (none if
+/// it cannot be read).
+#[cfg(target_os = "linux")]
+fn group_runs(group: i32) -> Option<bool> {
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        if !entry.file_name().as_encoded_bytes().first().is_some_and(u8::is_ascii_digit) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else { continue };
+        // `pid (name) state parent group ...`: the name can hold anything.
+        let Some(end) = stat.iter().rposition(|&b| b == b')') else { continue };
+        let rest = String::from_utf8_lossy(&stat[end + 1..]);
+        let mut fields = rest.split_ascii_whitespace();
+        let (state, _parent, its_group) = (fields.next(), fields.next(), fields.next());
+        if its_group.and_then(|g| g.parse().ok()) == Some(group) && !matches!(state, Some("Z" | "X")) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// A child that leads its own process group (Unix), and the group with it.
+///
+/// A group is signalled by the id of its leader, and that id is only the
+/// group's for as long as the leader was not reaped: afterwards the system
+/// may give it to a process that has nothing to do with this one. So the
+/// leader is watched without being reaped ([`Group::leader_exited`]), and
+/// [`Group::stop`] reaps it once the last signal was sent.
+pub struct Group {
+    child: Child,
+    /// The leader's status, once it was reaped: nothing is signalled anymore.
+    status: Option<ExitStatus>,
+}
+
+impl Group {
+    /// Starts `cmd` as the leader of a new process group.
+    pub fn spawn(cmd: &mut Command) -> io::Result<Group> {
+        own_group(cmd);
+        Ok(Group { child: cmd.spawn()?, status: None })
+    }
+
+    /// Whether the leader ended. It stays a zombie until [`Group::stop`],
+    /// which keeps the group's id.
+    pub fn leader_exited(&mut self) -> bool {
+        if self.status.is_some() {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: `info` is a valid, zeroed `siginfo_t`; WNOWAIT leaves
+            // the child to be waited for.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let waited = unsafe { libc::waitid(libc::P_PID, self.child.id() as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+            // (An error: there is nothing left to wait for.)
+            waited != 0 || info.si_signo == libc::SIGCHLD
+        }
+        #[cfg(not(unix))]
+        match self.child.try_wait() {
+            Ok(None) => false,
+            Ok(Some(status)) => {
+                self.status = Some(status);
+                true
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// The id of the group, while it is safe to signal: the leader was not
+    /// reaped, and the id is not init's, every process's (`kill(-1)`), nor
+    /// this process's own group.
+    #[cfg(unix)]
+    fn id(&self) -> Option<i32> {
+        let pid = i32::try_from(self.child.id()).ok()?;
+        // SAFETY: `getpgrp` only reads.
+        (self.status.is_none() && pid > 1 && pid != unsafe { libc::getpgrp() }).then_some(pid)
+    }
+
+    /// Is a process of the group still running (a leader that ended and
+    /// waits to be reaped is not)?
+    #[cfg(unix)]
+    fn alive(&self) -> bool {
+        self.id().is_some_and(group_alive)
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, signal: libc::c_int) {
+        if let Some(group) = self.id() {
+            // SAFETY: the group is this child's (see `id`).
+            unsafe { libc::kill(-group, signal) };
+        }
+    }
+
+    /// Stops what still runs in the group (SIGTERM, then SIGKILL for what
+    /// is still there after `grace`; nothing for a group that is gone),
+    /// then reaps the leader. Returns the leader's status.
+    pub fn stop(&mut self, grace: Duration) -> io::Result<ExitStatus> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        #[cfg(unix)]
+        if self.id().is_none() {
+            // Not a group this may signal: the leader alone.
+            let _ = self.child.kill();
+        } else {
+            // Signal unconditionally before reaping: on Linux a `/proc` scan
+            // can miss a descendant forked mid-scan and wrongly report the
+            // group empty.
+            self.signal(libc::SIGTERM);
+            let deadline = Instant::now() + grace;
+            let mut pause = Duration::from_micros(200);
+            // A process the leader was starting when the signal came is
+            // not hit by it: once the leader is gone, what is left is told
+            // again, once.
+            let mut again = self.leader_exited();
+            while self.alive() && Instant::now() < deadline {
+                if !again && self.leader_exited() {
+                    again = true;
+                    self.signal(libc::SIGTERM);
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(10));
+            }
+            if !again && self.leader_exited() {
+                self.signal(libc::SIGTERM);
+            }
+            if self.alive() {
+                self.signal(libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = grace;
+            let _ = self.child.kill();
+        }
+        let status = self.child.wait()?;
+        self.status = Some(status);
+        Ok(status)
+    }
+}
+
+impl Drop for Group {
+    /// Nothing of the group outlives its handle.
+    fn drop(&mut self) {
+        let _ = self.stop(Duration::ZERO);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> Group {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        Group::spawn(&mut cmd).unwrap()
+    }
+
+    /// The pid a script wrote to `file`.
+    fn pid_in(file: &std::path::Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(file).ok().and_then(|s| s.trim().parse().ok()) {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the shell never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether `pid` goes away: no longer there, or a zombie that waits
+    /// for an init to reap it.
+    fn goes_away(pid: i32) -> bool {
+        let zombie = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')));
+        (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(2));
+            (unsafe { libc::kill(pid, 0) } != 0) || zombie()
+        })
+    }
+
+    fn wait_for_the_leader(group: &mut Group) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !group.leader_exited() {
+            assert!(Instant::now() < deadline, "the leader never ended");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn stop_ends_the_whole_group() {
+        // The leader waits on a grandchild that would outlive it.
+        let dir = crate::private_tmp::PrivateDir::new("child").unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut group = sh(&format!("sleep 60 & echo $! > '{}'; wait", pid_file.display()));
+        let grandchild = pid_in(&pid_file);
+        assert!(!group.leader_exited());
+        let start = Instant::now();
+        let status = group.stop(Duration::from_secs(5)).unwrap();
+        assert!(!status.success());
+        assert!(start.elapsed() < Duration::from_secs(4), "SIGTERM was enough");
+        assert!(goes_away(grandchild));
+    }
+
+    #[test]
+    fn stop_kills_what_ignores_sigterm() {
+        let mut group = sh("trap '' TERM; while :; do sleep 1; done");
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        let status = group.stop(Duration::from_millis(150)).unwrap();
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A leader that ended is seen without being reaped, and its group is
+    /// not waited for: nothing of it runs.
+    #[test]
+    fn stop_returns_the_status_of_a_leader_that_ended() {
+        let mut group = sh("exit 7");
+        wait_for_the_leader(&mut group);
+        assert!(group.leader_exited(), "still there to be asked again");
+        assert!(group.id().is_some() && !group.alive());
+        let start = Instant::now();
+        assert_eq!(group.stop(Duration::from_secs(20)).unwrap().code(), Some(7));
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        // Reaped: the id may be another group's now, and is left alone.
+        assert!(group.id().is_none() && !group.alive());
+        assert_eq!(group.stop(Duration::ZERO).unwrap().code(), Some(7));
+    }
+
+    /// What the leader left behind is stopped while its id is still the
+    /// group's: before it is reaped.
+    #[test]
+    fn stop_ends_what_the_leader_left_behind() {
+        let dir = crate::private_tmp::PrivateDir::new("child-left").unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut group = sh(&format!("sleep 60 & echo $! > '{}'; exit 3", pid_file.display()));
+        let left = pid_in(&pid_file);
+        wait_for_the_leader(&mut group);
+        assert!(group.alive(), "the group outlives its leader");
+        assert_eq!(group.stop(Duration::from_secs(5)).unwrap().code(), Some(3));
+        assert!(goes_away(left));
+    }
+
+    #[test]
+    fn dropping_a_group_ends_it() {
+        let dir = crate::private_tmp::PrivateDir::new("child-drop").unwrap();
+        let pid_file = dir.path().join("pid");
+        let group = sh(&format!("sleep 60 & echo $! > '{}'; wait", pid_file.display()));
+        let grandchild = pid_in(&pid_file);
+        drop(group);
+        assert!(goes_away(grandchild));
+    }
+}
