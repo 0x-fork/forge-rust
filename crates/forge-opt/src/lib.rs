@@ -774,20 +774,31 @@ pub fn pipeline_sized(names: &'static [&'static str], size_level: u8) -> Vec<&'s
     names.iter().copied().filter(|n| size_level == 0 || !SIZE_SKIPPED.contains(n)).collect()
 }
 
-/// [`pipeline_indices`] for a size level (see [`pipeline_sized`]).
-pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8) -> (&'static [usize], &'static [usize]) {
+/// [`pipeline_indices`] for a size level (see [`pipeline_sized`]). On
+/// wasm32 (`ptr_32`) a size level above 0 also leaves out the vectorizers
+/// ([`VECTORIZERS`]): SIMD128 code is wider than the scalar loop it
+/// replaces, and `-Copt-level=s`/`z` modules are sized, not timed.
+pub(crate) fn pipeline_indices_sized(level: OptLevel, size_level: u8, ptr_32: bool) -> (&'static [usize], &'static [usize]) {
     if size_level == 0 {
         return pipeline_indices(level);
     }
-    type Plans = [(Vec<usize>, Vec<usize>); 4];
+    type Plans = [[(Vec<usize>, Vec<usize>); 4]; 2];
     static PLANS: OnceLock<Plans> = OnceLock::new();
     let plans = PLANS.get_or_init(|| {
-        [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3].map(|level| {
-            let indices = |names: &'static [&'static str]| pipeline_sized(names, 1).into_iter().map(pass_index).collect();
-            (indices(pipeline_early(level)), indices(pipeline_late(level)))
+        [false, true].map(|wasm| {
+            [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3].map(|level| {
+                let indices = |names: &'static [&'static str]| {
+                    pipeline_sized(names, 1)
+                        .into_iter()
+                        .filter(|n| !(wasm && VECTORIZERS.contains(n)))
+                        .map(pass_index)
+                        .collect()
+                };
+                (indices(pipeline_early(level)), indices(pipeline_late(level)))
+            })
         })
     });
-    let (early, late) = &plans[level as usize];
+    let (early, late) = &plans[ptr_32 as usize][level as usize];
     (early, late)
 }
 
@@ -920,7 +931,8 @@ fn run_pipeline(
     let mut clean_at = [u32::MAX; PASSES.len()];
     let mut noop_at = [u32::MAX; PASSES.len()];
     let mut cached_flags: Option<FuncFlags> = None;
-    let vectorize = !cx.decls.ptr_32 && VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
+    // wasm32 vectorizes only with `simd128` enabled (`ModuleDecls::wasm_simd`).
+    let vectorize = (!cx.decls.ptr_32 || cx.decls.wasm_simd) && VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
     let adaptive = opts.adaptive_pipe;
     if adaptive && initial_clean != 0 {
         let mut bits = initial_clean;
