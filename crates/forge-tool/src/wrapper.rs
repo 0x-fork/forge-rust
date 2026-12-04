@@ -1597,7 +1597,7 @@ struct OutputFile {
     rel: String,
     path: PathBuf,
     exec: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     modified: SystemTime,
 }
 
@@ -1620,7 +1620,7 @@ fn collect_outputs(inv: &Invocation<'_>, since: SystemTime, reported: &HashSet<S
                 let exec = std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o111 != 0;
                 #[cfg(windows)]
                 let exec = false;
-                out.push(OutputFile { rel, path, exec, #[cfg(windows)] modified });
+                out.push(OutputFile { rel, path, exec, #[cfg(any(windows, target_os = "linux"))] modified });
             }
         } else {
             return Err(io::Error::other("unsupported file type in rustc output"));
@@ -2696,13 +2696,14 @@ impl Unit<'_> {
     /// stores them.
     fn compile(&self, compiler: &[String], args: &[String], extra: &[String], mut why_not: Option<&'static str>) -> i32 {
         let started = SystemTime::now();
-        // NTFS can timestamp a new output just before SystemTime::now().
-        // Snapshot this unit's names so such outputs still reach the manifest.
-        #[cfg(windows)]
+        // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
+        // timestamp a new output just before SystemTime::now(). Snapshot this
+        // unit's names so such outputs still reach the manifest.
+        #[cfg(any(windows, target_os = "linux"))]
         let before = collect_outputs(self.inv, UNIX_EPOCH, &HashSet::new(), None).ok().map(|files| {
             files.into_iter().map(|file| (file.path, file.modified)).collect::<HashMap<_, _>>()
         });
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let before = None;
         let clock = Instant::now();
         let needle = memchr::memmem::Finder::new(self.paths.target_dir.as_bytes());
@@ -3393,6 +3394,22 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     }
     default_cross_linker(ctx, inv, &mut extra);
     let mut hashed_extra = extra.clone();
+    // Apple's linker embeds the absolute path of every input object in the
+    // final binary as an N_OSO stab (the debug map Mach-O uses to point at
+    // the `.o` files rustc produced). Those paths are rooted at the target
+    // directory, so a debug binary is otherwise not portable. Tell the
+    // linker to strip the target directory prefix from every OSO entry;
+    // the option is ignored by rustc when no linker is invoked (rlib and
+    // rmeta), and the prefix itself is not part of the key: a stored unit
+    // stays reusable from another checkout's target directory.
+    if cfg!(target_os = "macos")
+        && !ctx.no_store
+        && !inv.crate_types.contains(&"proc-macro")
+        && inv.target.is_none_or(|t| t.contains("-apple-"))
+        && let Some(t) = target_dir.as_deref()
+    {
+        extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{t}/"));
+    }
     if workspace.is_some() {
         // How the root is spelled is not part of the key. Before the other
         // mapping: rustc uses the last one that fits, and OUT_DIR's is
@@ -4975,6 +4992,7 @@ mod tests {
         assert_eq!(store.manifests(&k1).count(), 0);
         let mut named = Checkout::new("share-link");
         let link = named.f.dir.join("link");
+        std::os::unix::fs::symlink(&named.root, &link).unwrap();
         named.f.paths.workspace.as_mut().unwrap().spelled = link.to_str().unwrap().into();
         assert_eq!(named.compile(&format!("<{}/src>", link.display()), ""), "output embeds the workspace path");
 
