@@ -11,6 +11,9 @@
 //! forge du [DIR]                     # real disk use of a target dir
 //! forge setup [--backend PATH]       # install plugin + binary in ~/.forge
 //! forge doctor                       # check that installation
+//! forge audit [--licenses] [--sbom cyclonedx|spdx]   # RustSec advisories, licenses, SBOM
+//! forge unused [--workspace]         # dependencies no source file names
+//! forge outdated [--root-deps-only]  # newer releases on crates.io
 //! forge size [PATH] [--crates] [--diff BASE]  # what takes the space in a binary (alias: bloat)
 //! forge timings [--html PATH] [-- ARGS]       # where a build's time goes
 //! forge docker init | build          # Dockerfile with cached dependency layers
@@ -27,6 +30,8 @@
 //! forge gen     out.fir [N]          # synthetic benchmark module (N functions)
 //! ```
 
+mod audit;
+mod deps;
 mod docker;
 mod doctor;
 mod front;
@@ -38,6 +43,7 @@ mod native_objects;
 mod power;
 mod private_tmp;
 mod scheduler;
+mod semver;
 mod sha256;
 mod size;
 mod store;
@@ -82,6 +88,13 @@ fn usage() -> ExitCode {
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target\n\
          \x20 forge setup [--backend PATH]       install the plugin and forge under ~/.forge\n\
          \x20 forge doctor                       check the installation (exits with 1 if it is broken)\n\
+         \x20 forge audit [--lockfile P] [--db DIR] [--no-fetch] [--ignore ID].. [--deny-warnings]\n\
+         \x20             [--licenses] [--sbom cyclonedx|spdx] [--sbom-out P] [--json]\n\
+         \x20                                  RustSec advisories, licenses and SBOMs for Cargo.lock\n\
+         \x20 forge unused [--manifest-path P] [--workspace] [--json]\n\
+         \x20                                  dependencies that no source file names\n\
+         \x20 forge outdated [--manifest-path P] [--workspace] [--root-deps-only] [--offline] [--json]\n\
+         \x20                                  newer releases on crates.io (Compat and Latest)\n\
          \x20 forge size [PATH] [--release] [--bin NAME] [--target T] [--crates] [--sections] [-n TOP]\n\
          \x20            [--filter S] [--diff BASELINE_OR_BIN] [--save-baseline FILE] [--json]\n\
          \x20                                    sections, crates and functions of a binary (alias: bloat;\n\
@@ -470,6 +483,9 @@ fn main() -> ExitCode {
         Some("worktree") => return child_exit_code(worktree::cmd(&argv[1..])),
         Some("du") => return child_exit_code(front::du_cmd(&argv[1..])),
         Some("doctor") => return child_exit_code(doctor::run(&argv[1..])),
+        Some("audit") => return child_exit_code(audit::run(&argv[1..])),
+        Some("unused") => return child_exit_code(deps::unused_cmd(&argv[1..])),
+        Some("outdated") => return child_exit_code(deps::outdated_cmd(&argv[1..])),
         Some("docker") => return child_exit_code(docker::cmd(&argv[1..])),
         Some("setup") => return child_exit_code(front::setup_cmd(&argv[1..])),
         Some("size" | "bloat") => return child_exit_code(size::cmd(&argv[1..])),

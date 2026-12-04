@@ -209,10 +209,26 @@ forge store gc [--older-than DAYS] [--max-size 5G] [--all]
 forge store verify [--dry-run]    # rehash every file, quarantine what is damaged or tampered
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
+forge audit [--licenses]          # Cargo.lock against RustSec advisories (exit 1 if vulnerable)
+forge audit --sbom cyclonedx|spdx # CycloneDX 1.5 / SPDX 2.3 JSON SBOM of Cargo.lock
+forge unused [--workspace]        # dependencies that no source file names
+forge outdated [--root-deps-only] # newer releases on crates.io: Compat and Latest
 forge size [PATH] [--crates]      # what takes the space in a binary (alias: bloat)
 forge timings [--html t.html]     # where a build's time goes: crates, phases, store hits
 forge docker init && forge docker build   # cached Docker builds, see "Docker images"
 ```
+
+`forge audit`, `forge unused` and `forge outdated` stand in for
+`cargo audit` (plus `cargo deny`'s license check and an SBOM generator),
+`cargo machete` and `cargo outdated`, with nothing to install and nothing to
+compile. `audit` clones the RustSec database into `$FORGE_HOME/advisory-db`
+(refreshed hourly; `--no-fetch` stays offline, `--db DIR` reads another
+copy, `--ignore ID` or `.cargo/audit.toml` silence an advisory). `unused`
+reads the sources, not a build: silence a false positive with
+`# forge-unused: ignore` on the dependency's line or
+`[package.metadata.forge.unused] ignored = [...]`. `outdated` reads the
+crates.io sparse index, cached in `$FORGE_HOME/index-cache` (`--offline`
+also reads Cargo's own index cache). Each takes `--json`.
 
 **`forge size`** (alias `forge bloat`) reads ELF (32/64-bit), Mach-O, PE/COFF
 and WebAssembly files itself and demangles Rust symbols (legacy and v0):
