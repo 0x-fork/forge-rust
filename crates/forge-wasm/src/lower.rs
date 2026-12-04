@@ -19,6 +19,9 @@ enum Label {
     Block(Block),
     /// Backward branch target (`loop`): branching jumps to its start.
     Loop(Block),
+    /// The `if` around a rotated loop ([`LowerCx::rotation`]): branching
+    /// leaves the loop.
+    LoopExit(Block),
     /// Internal anonymous structured block (e.g. `if`, `switch` arm, or helper block).
     Anon,
 }
@@ -47,6 +50,40 @@ enum LocalSrc {
     /// that waits for its use: the first read emits it in place, so its
     /// value goes from the operand stack straight to its user.
     Pending(Inst),
+}
+
+/// An `i64` that the lowering handles as its two `i32` halves
+/// ([`LowerCx::plan_pairs`]).
+#[derive(Copy, Clone, Debug)]
+enum Pair {
+    /// A load whose result is only read as halves, each read in the
+    /// load's block with no memory write in between: each half is an
+    /// `i32.load` where it is read, and the `i64` is never loaded.
+    LoadAtUse,
+    /// A load whose result is only read as halves: `i32.load`s of the
+    /// halves that are read, into these locals (`u32::MAX`: not read).
+    LoadSplit { lo: u32, hi: u32 },
+    /// `zext(lo) | zext(hi) << 32`: its halves are these `i32` values.
+    /// With `split`, its stores are two `i32.store`s of the halves.
+    Pack { lo: Half, hi: Half, split: bool },
+}
+
+/// One half of a [`Pair::Pack`].
+#[derive(Copy, Clone, Debug)]
+enum Half {
+    /// A value of at most 32 bits, zero-extended.
+    Value(Value),
+    Const(u32),
+}
+
+/// What an instruction reads of a [`Pair`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum PairUse {
+    None,
+    /// `trunc` of the pair defined by this instruction: its low half.
+    Lo(Inst),
+    /// `trunc` of the pair shifted right by 32: its high half.
+    Hi(Inst),
 }
 
 /// A deferred chain longer than this is cut: the emission recurses once
@@ -107,8 +144,21 @@ struct LowerCx<'a> {
     /// Instruction index -> a deferred instruction (the others of `skip`
     /// are never emitted from their block).
     deferred: Vec<bool>,
+    /// Instruction index -> emitted at the end of its block, after the
+    /// instructions that read its operands ([`LowerCx::plan_values`]).
+    sink: Vec<bool>,
+    /// Instruction index -> the pair its result is ([`Pair`]).
+    pairs: Vec<Option<Pair>>,
+    /// Instruction index -> the half of a pair it reads.
+    pair_use: Vec<PairUse>,
+    /// Instruction index -> a deferred instruction whose result has
+    /// several uses: emitted at the first, its local read by the others.
+    multi_use: Vec<bool>,
     /// Every control instruction of `code`, in order ([`crate::locals::compact`]).
     ctl_ops: Vec<CtlOp>,
+    /// Offsets of the integer comparisons, which `locals::compact` may
+    /// invert when one ends up just before a `br_if`.
+    brif_cmps: Vec<u32>,
     /// The depths of the `br_table`s of `ctl_ops`.
     ctl_targets: Vec<u32>,
     /// Value index -> its local holds no bit above its narrow type.
@@ -159,8 +209,13 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         local_src: Vec::new(),
         skip: vec![false; func.insts.len()],
         deferred: vec![false; func.insts.len()],
+        multi_use: vec![false; func.insts.len()],
+        sink: vec![false; func.insts.len()],
+        pairs: vec![None; func.insts.len()],
+        pair_use: vec![PairUse::None; func.insts.len()],
         ctl_ops: Vec::new(),
         ctl_targets: Vec::new(),
+        brif_cmps: Vec::new(),
         zext: Vec::new(),
         last_op: op::NOP,
         last_br: (usize::MAX, 0),
@@ -170,6 +225,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     cx.layout_frame()?;
     cx.assign_locals(entry);
     cx.plan_zext();
+    cx.plan_pairs();
     cx.plan_values();
 
     // Emit shadow stack prologue if frame_size > 0.
@@ -218,7 +274,8 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     let mut types = cx.wasm_sig.wasm_type.params.clone();
     debug_assert_eq!(types.len(), cx.num_params as usize);
     types.extend_from_slice(&cx.non_param_locals);
-    let compacted = crate::locals::compact(&cx.code, &mut cx.relocs, &cx.local_ops, &cx.ctl_ops, &cx.ctl_targets, cx.num_params, &types);
+    let compacted =
+        crate::locals::compact(&cx.code, &mut cx.relocs, &cx.local_ops, &cx.ctl_ops, &cx.ctl_targets, &cx.brif_cmps, cx.num_params, &types);
     cx.code = compacted.code;
     cx.num_insts -= compacted.removed;
 
@@ -419,6 +476,260 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    /// Finds the `i64`s that are pairs of `i32`s on wasm32 (a Rust
+    /// `(ptr, len)` or a struct of two `u32`s, loaded, stored or passed
+    /// whole) and only read as halves: `trunc x` (the low half),
+    /// `trunc (x >> 32)` (the high half) and, for a packed one, stores.
+    /// Their halves are loaded, stored and read as `i32`s, without the
+    /// `i64.extend_i32_u` / `i64.shl` / `i64.or` / `i64.shr_u` /
+    /// `i32.wrap_i64` that build and take apart the `i64`.
+    fn plan_pairs(&mut self) {
+        let f = self.func;
+        let mut users: Vec<SmallVec<[Inst; 2]>> = vec![SmallVec::new(); f.values.len()];
+        let mut pos = vec![(u32::MAX, 0u32); f.insts.len()];
+        // Memory writes before each instruction of its block.
+        let mut writes_before = vec![0u32; f.insts.len()];
+        for (bi, &b) in f.layout.iter().enumerate() {
+            let mut w = 0u32;
+            for (k, &i) in f.block_insts(b).iter().enumerate() {
+                pos[i.index()] = (bi as u32, k as u32);
+                writes_before[i.index()] = w;
+                w += u32::from(matches!(
+                    *f.inst(i),
+                    InstData::Store { .. }
+                        | InstData::Call { .. }
+                        | InstData::CallIndirect { .. }
+                        | InstData::MemOp { .. }
+                        | InstData::AtomicStore { .. }
+                        | InstData::AtomicRmw { .. }
+                        | InstData::AtomicCas { .. }
+                ));
+                f.for_each_arg(i, |v| {
+                    let v = f.resolve(v);
+                    if !users[v.index()].contains(&i) {
+                        users[v.index()].push(i);
+                    }
+                });
+            }
+        }
+        let mut uses: Vec<u32> = users.iter().map(|u| u.len() as u32).collect();
+        let is_i64 = |v: Value| f.value_type(f.resolve(v)) == Type::I64;
+        let trunc32 = |i: Inst| matches!(*f.inst(i), InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8 | Type::I16 | Type::I32, .. });
+        // `x >> 32` whose every user is a `trunc`.
+        let high_shift = |i: Inst, x: Value| match *f.inst(i) {
+            InstData::Binary { op: BinaryOp::Ushr | BinaryOp::Sshr, args: [a, c] } => {
+                f.resolve(a) == x
+                    && f.resolve(c) != x
+                    && f.iconst_value(f.resolve(c)) == Some(32)
+                    && !users[f.first_result(i).index()].is_empty()
+                    && users[f.first_result(i).index()].iter().all(|&t| trunc32(t))
+            }
+            _ => false,
+        };
+        // A value of at most 32 bits zero-extended to `i64`, as a half.
+        let half = |v: Value| -> Option<Half> {
+            let v = f.resolve(v);
+            match *f.value_inst_data(v)? {
+                InstData::Iconst { imm, .. } if (0..=i64::from(u32::MAX)).contains(&imm) => Some(Half::Const(imm as u32)),
+                InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg } if matches!(f.value_type(f.resolve(arg)), Type::I8 | Type::I16 | Type::I32) => {
+                    Some(Half::Value(f.resolve(arg)))
+                }
+                _ => None,
+            }
+        };
+        // A half shifted into the high 32 bits.
+        let high_half = |v: Value| -> Option<Half> {
+            match *f.value_inst_data(f.resolve(v))? {
+                InstData::Iconst { imm, .. } if imm as u64 & 0xFFFF_FFFF == 0 => Some(Half::Const((imm as u64 >> 32) as u32)),
+                InstData::Binary { op: BinaryOp::Ishl, args: [a, c] } if f.iconst_value(f.resolve(c)) == Some(32) => half(a),
+                _ => None,
+            }
+        };
+
+        let mut kill: Vec<Inst> = Vec::new();
+        for (_, i) in f.layout_insts() {
+            if f.num_results(i) != 1 {
+                continue;
+            }
+            let x = f.first_result(i);
+            if f.resolve(x) != x || !is_i64(x) || users[x.index()].is_empty() {
+                continue;
+            }
+            match *f.inst(i) {
+                InstData::Load { ty: Type::I64, flags, offset, .. } => {
+                    if flags.contains(MemFlags::VOLATILE) || offset.checked_add(4).is_none() {
+                        continue;
+                    }
+                    // Every user a half.
+                    let mut halves: SmallVec<[(Inst, bool); 4]> = SmallVec::new();
+                    let mut ok = true;
+                    for &u in &users[x.index()] {
+                        if trunc32(u) {
+                            halves.push((u, false));
+                        } else if high_shift(u, x) {
+                            halves.extend(users[f.first_result(u).index()].iter().map(|&t| (t, true)));
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let (bi, k) = pos[i.index()];
+                    let at_use = halves.iter().all(|&(t, _)| {
+                        let (tb, tk) = pos[t.index()];
+                        tb == bi && tk > k && writes_before[t.index()] == writes_before[i.index()]
+                    });
+                    // `writes_before[i]` counts the writes before the load;
+                    // none may sit between it and a half.
+                    let pair = if at_use {
+                        Pair::LoadAtUse
+                    } else {
+                        let lo = if halves.iter().any(|&(_, h)| !h) { self.alloc_local(ValType::I32) } else { u32::MAX };
+                        let hi = if halves.iter().any(|&(_, h)| h) { self.alloc_local(ValType::I32) } else { u32::MAX };
+                        Pair::LoadSplit { lo, hi }
+                    };
+                    self.pairs[i.index()] = Some(pair);
+                    for &(t, h) in &halves {
+                        self.pair_use[t.index()] = if h { PairUse::Hi(i) } else { PairUse::Lo(i) };
+                    }
+                    for &u in &users[x.index()] {
+                        if !trunc32(u) {
+                            self.skip[u.index()] = true;
+                        }
+                    }
+                    if at_use {
+                        self.skip[i.index()] = true;
+                    }
+                }
+                InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd, args: [a, b] } => {
+                    let parts = match (half(a), high_half(b)) {
+                        (Some(lo), Some(hi)) => Some((lo, hi, b)),
+                        _ => half(b).zip(high_half(a)).map(|(lo, hi)| (lo, hi, a)),
+                    };
+                    let Some((lo, hi, high)) = parts else { continue };
+                    // A split store writes the high half as an `i32`, which
+                    // only pays when the `i64` shift goes (a high half shared
+                    // with other pairs is cheaper or'ed in).
+                    let split = match f.value_inst_data(f.resolve(high)) {
+                        Some(InstData::Binary { op: BinaryOp::Ishl, .. }) => uses[f.resolve(high).index()] == 1,
+                        _ => true,
+                    };
+                    self.pairs[i.index()] = Some(Pair::Pack { lo, hi, split });
+                    // Halves read from their sources, stores split; the
+                    // `i64` is built only for its other users.
+                    let mut rest = 0u32;
+                    for &u in &users[x.index()] {
+                        if trunc32(u) {
+                            self.pair_use[u.index()] = PairUse::Lo(i);
+                        } else if high_shift(u, x) {
+                            for &t in &users[f.first_result(u).index()] {
+                                self.pair_use[t.index()] = PairUse::Hi(i);
+                            }
+                            self.skip[u.index()] = true;
+                        } else if split
+                            && matches!(
+                                *f.inst(u),
+                                InstData::Store { flags, value, addr, offset }
+                                    if !flags.contains(MemFlags::VOLATILE)
+                                        && offset.checked_add(4).is_some()
+                                        && f.resolve(value) == x
+                                        && f.resolve(addr) != x
+                            )
+                        {
+                        } else {
+                            rest += 1;
+                        }
+                    }
+                    if rest == 0 {
+                        kill.push(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // What only the pairs that are never built read goes with them.
+        while let Some(i) = kill.pop() {
+            self.skip[i.index()] = true;
+            f.for_each_arg(i, |v| {
+                let v = f.resolve(v);
+                uses[v.index()] = uses[v.index()].saturating_sub(1);
+                if uses[v.index()] == 0
+                    && let Some(d) = f.value_inst(v)
+                    && !self.skip[d.index()]
+                    && matches!(*f.inst(d), InstData::Unary { op: UnaryOp::Uext, .. } | InstData::Binary { op: BinaryOp::Ishl, .. })
+                {
+                    kill.push(d);
+                }
+            });
+        }
+    }
+
+    /// Whether `inst` reads the halves of a pair in place of its operand
+    /// (which a result deferred to it would then never be emitted for).
+    fn reads_halves(&self, inst: Inst) -> bool {
+        self.pair_use[inst.index()] != PairUse::None
+            || matches!(
+                *self.func.inst(inst),
+                InstData::Store { flags, value, offset, .. }
+                    if !flags.contains(MemFlags::VOLATILE) && offset.checked_add(4).is_some() && self.packed(value).is_some()
+            )
+    }
+
+    /// A pair whose stores are split ([`Pair::Pack`]).
+    fn packed(&self, v: Value) -> Option<(Half, Half)> {
+        let d = self.func.value_inst(self.func.resolve(v))?;
+        match self.pairs[d.index()]? {
+            Pair::Pack { lo, hi, split: true } => Some((lo, hi)),
+            _ => None,
+        }
+    }
+
+    fn push_half(&mut self, h: Half) {
+        match h {
+            Half::Value(v) => self.push_zext_i32(v),
+            Half::Const(c) => self.emit_i32_const(c as i32),
+        }
+    }
+
+    /// Pushes the base of the low (or high) half of the 8 bytes at
+    /// `addr + offset` and returns its memarg offset: the high half is 4
+    /// past the low one in the memarg, which only traps where the whole
+    /// `i64` access would.
+    fn push_half_base(&mut self, addr: Value, offset: i32, high: bool, flags: MemFlags) -> u32 {
+        // The base and offset the whole access would take: whatever the
+        // base, the low half is at that offset.
+        let low_off = self.push_mem_base(addr, offset, 8, flags);
+        if !high {
+            return low_off;
+        }
+        match low_off.checked_add(4) {
+            Some(off) => off,
+            None => {
+                self.emit_i32_const(low_off as i32);
+                self.emit_op(op::I32_ADD);
+                4
+            }
+        }
+    }
+
+    /// The half of a pair that `inst` (a `trunc`) reads.
+    fn emit_pair_half(&mut self, inst: Inst, def: Inst, high: bool) -> Result<(), CodegenError> {
+        let dst = self.slot(self.func.first_result(inst)).lo;
+        match self.pairs[def.index()].expect("pair use without pair") {
+            Pair::LoadAtUse => {
+                let InstData::Load { flags, addr, offset, .. } = *self.func.inst(def) else { unreachable!() };
+                let off = self.push_half_base(addr, offset, high, flags);
+                self.emit_op(op::I32_LOAD);
+                self.emit_memarg(Self::natural_align_log2(Type::I32, flags), off);
+            }
+            Pair::LoadSplit { lo, hi } => self.emit_local_get(if high { hi } else { lo }),
+            Pair::Pack { lo, hi, .. } => self.push_half(if high { hi } else { lo }),
+        }
+        self.emit_local_set(dst);
+        Ok(())
+    }
+
     /// Decides which results never get a `local.set` where the IR defines
     /// them (`skip`): values written again at each use, single-use results
     /// emitted at their use, and unused ones.
@@ -429,6 +740,10 @@ impl<'a> LowerCx<'a> {
         // Uses as the address of a frame access, folded into its memarg.
         let mut folded = vec![0u32; f.values.len()];
         let mut user = vec![u32::MAX; f.values.len()];
+        // The first user of a value in the block that defines it, and how
+        // many of its users there are not terminators.
+        let mut first_user = vec![u32::MAX; f.values.len()];
+        let mut block_users = vec![0u32; f.values.len()];
         // Instruction -> (index of its block in the layout, index in the block).
         let mut pos = vec![(u32::MAX, 0u32); f.insts.len()];
         for (bi, &b) in f.layout.iter().enumerate() {
@@ -442,6 +757,16 @@ impl<'a> LowerCx<'a> {
                     let v = f.resolve(v);
                     uses[v.index()] += 1;
                     user[v.index()] = i.index() as u32;
+                    if let Some(d) = f.value_inst(v)
+                        && pos[d.index()].0 == pos[i.index()].0
+                    {
+                        if first_user[v.index()] == u32::MAX {
+                            first_user[v.index()] = i.index() as u32;
+                        }
+                        if !f.inst(i).is_terminator() {
+                            block_users[v.index()] += 1;
+                        }
+                    }
                 });
                 let (addr, offset, size, flags) = match *f.inst(i) {
                     InstData::Load { ty, addr, offset, flags } => (addr, offset, ty.bytes(), flags),
@@ -528,7 +853,7 @@ impl<'a> LowerCx<'a> {
                         let u = user[v.index()] as usize;
                         // A user that is never emitted (an address folded
                         // into its memory accesses) does not read it.
-                        if self.skip[u] && !self.deferred[u] {
+                        if (self.skip[u] && !self.deferred[u]) || self.reads_halves(Inst::new(u)) {
                             continue;
                         }
                         let (ub, uk) = pos[u];
@@ -547,9 +872,90 @@ impl<'a> LowerCx<'a> {
                         root[k] = r as u32;
                         depth[k] = depth[uk] + 1;
                     }
-                    _ => {}
+                    // Several uses: computed at the first, which keeps it
+                    // in its local (`local.tee`) for the others. That user
+                    // must be emitted where the IR has it, before the
+                    // terminator, and read its operands unconditionally,
+                    // so the local is set before any other use reads it.
+                    _ => {
+                        let u = first_user[v.index()] as usize;
+                        if u == u32::MAX as usize || self.reads_halves(Inst::new(u)) {
+                            continue;
+                        }
+                        let uk = pos[u].1 as usize;
+                        if uk <= k || uk + 1 == n {
+                            continue;
+                        }
+                        // The first user is emitted where it is, or it is
+                        // the condition of the block's `brif`, which pushes
+                        // it before anything else (and then the only user
+                        // in the block).
+                        let r = if !self.skip[u] && self.straight_line_user(Inst::new(u)) {
+                            uk
+                        } else if self.deferred[u]
+                            && !self.multi_use[u]
+                            && root[uk] as usize == n - 1
+                            && block_users[v.index()] == 1
+                            && matches!(*f.inst(insts[n - 1]), InstData::Brif { cond, .. } if f.resolve(cond) == f.first_result(Inst::new(u)))
+                        {
+                            n - 1
+                        } else {
+                            continue;
+                        };
+                        if is_load && clobbers[r] != clobbers[k + 1] {
+                            continue;
+                        }
+                        self.skip[i.index()] = true;
+                        self.deferred[i.index()] = true;
+                        self.multi_use[i.index()] = true;
+                        root[k] = r as u32;
+                        depth[k] = 1;
+                    }
                 }
             }
+        }
+
+        // A pure result only read after its block (a loop's `i + 1`, most
+        // often) is computed at the end of the block: the operands it
+        // reads are then dead where it is written, and the copy of the
+        // block argument that carries it to the next iteration coalesces.
+        for &b in &f.layout {
+            let insts = f.block_insts(b);
+            let Some((&term, body)) = insts.split_last() else { continue };
+            for &i in body {
+                if self.skip[i.index()] || self.pair_use[i.index()] != PairUse::None || self.deferrable(i) != Some(false) {
+                    continue;
+                }
+                let v = f.first_result(i);
+                let u = first_user[v.index()];
+                if f.resolve(v) != v || (u != u32::MAX && u != term.index() as u32) {
+                    continue;
+                }
+                // An operand still to be emitted would move with it.
+                let mut pending = false;
+                f.for_each_arg(i, |a| pending |= f.value_inst(f.resolve(a)).is_some_and(|d| self.deferred[d.index()]));
+                if !pending {
+                    self.sink[i.index()] = true;
+                }
+            }
+        }
+    }
+
+    /// Whether the lowering of `inst` reads each operand once, outside of
+    /// any `if` it emits: the first read of a value computed there is then
+    /// executed whenever `inst` is.
+    fn straight_line_user(&self, inst: Inst) -> bool {
+        let f = self.func;
+        let wide = f.inst_results(inst).any(|r| matches!(f.value_type(r), Type::I128 | Type::V128 | Type::F16));
+        let mut wide_arg = false;
+        f.for_each_arg(inst, |v| wide_arg |= matches!(self.val_ty(v), Type::I128 | Type::V128 | Type::F16));
+        if wide || wide_arg {
+            return false;
+        }
+        match *f.inst(inst) {
+            InstData::Store { .. } | InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::MemOp { .. } => true,
+            InstData::Binary { op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem, .. } => true,
+            _ => self.deferrable(inst).is_some(),
         }
     }
 
@@ -594,6 +1000,9 @@ impl<'a> LowerCx<'a> {
     /// load, memory.
     fn deferrable(&self, inst: Inst) -> Option<bool> {
         let f = self.func;
+        if let PairUse::Lo(p) | PairUse::Hi(p) = self.pair_use[inst.index()] {
+            return Some(matches!(self.pairs[p.index()], Some(Pair::LoadAtUse)));
+        }
         if f.num_results(inst) != 1 {
             return None;
         }
@@ -704,6 +1113,18 @@ impl<'a> LowerCx<'a> {
         (base, at)
     }
 
+    /// Whether the local of `v` holds a value below `n` (a power of two):
+    /// a constant, or the `and` of a mask below it.
+    fn below(&self, v: Value, n: u32) -> bool {
+        let f = self.func;
+        let fits = |v: Value| f.iconst_value(f.resolve(v)).is_some_and(|c| (c as u64 & f.value_type(f.resolve(v)).mask()) < u64::from(n));
+        match f.value_inst_data(f.resolve(v)) {
+            Some(InstData::Iconst { .. }) => fits(v),
+            Some(&InstData::Binary { op: BinaryOp::Band, args: [a, b] }) => fits(a) || fits(b),
+            _ => false,
+        }
+    }
+
     /// True if the local of `v` holds no bit above the width of its `i8` /
     /// `i16` type ([`LowerCx::plan_zext`]).
     #[inline]
@@ -749,7 +1170,8 @@ impl<'a> LowerCx<'a> {
                         InstData::Binary { op: BinaryOp::Band, args: [a, b] } => z(a) || z(b),
                         InstData::Binary { op: BinaryOp::Bor | BinaryOp::Bxor, args: [a, b] } => z(a) && z(b),
                         InstData::Select { args: [a, b], .. } => z(a) && z(b),
-                        InstData::Unary { op: UnaryOp::Uext, .. } => true,
+                        // At most the width of the operand: 16.
+                        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt, .. } => true,
                         InstData::Call { callee, .. } if f.num_results(i) == 1 => {
                             let sig = &self.decls.func(callee).sig;
                             sig.returns.len() == 1 && sig.returns[0].ext == ArgExt::Zext
@@ -1043,7 +1465,72 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ structured CFG (reducible)
 
+    /// A loop emitted rotated: its header `h` (a test and a few
+    /// instructions, run again where each back edge leaves) guards a
+    /// `loop` around the body, whose back edges end in `br_if` to it, and
+    /// the exit follows the `if`. Each iteration then takes one `br_if`
+    /// where it took an `if` and a `br`. Returns the condition and whether
+    /// the loop goes on when it is true, the edge into the body and the
+    /// exit edge.
+    fn rotation(&self, info: &ReducibleInfo, h: Block) -> Option<(Value, bool, BlockCall, BlockCall)> {
+        let stays_on_then = info.loop_side[h.index()]?;
+        let f = self.func;
+        let term = f.terminator(h)?;
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { return None };
+        if !f.list(then_dest.args).is_empty() || !f.list(else_dest.args).is_empty() {
+            return None;
+        }
+        // A header that is its test (and an instruction), without side
+        // effects, is cheap to run again; a longer one costs more bytes
+        // than the branch it saves is worth.
+        let insts = f.block_insts(h);
+        let body = &insts[..insts.len() - 1];
+        let emitted = body.iter().filter(|&&i| !self.skip[i.index()] || self.deferred[i.index()]).count();
+        if emitted > 1
+            || body.iter().any(|&i| {
+                !matches!(
+                    *f.inst(i),
+                    InstData::Iconst { .. }
+                        | InstData::Fconst { .. }
+                        | InstData::Unary { .. }
+                        | InstData::Binary { .. }
+                        | InstData::Icmp { .. }
+                        | InstData::Fcmp { .. }
+                        | InstData::Select { .. }
+                        | InstData::Load { .. }
+                        | InstData::StackAddr { .. }
+                        | InstData::SymbolAddr { .. }
+                )
+            })
+        {
+            return None;
+        }
+        Some(if stays_on_then { (cond, true, then_dest, else_dest) } else { (cond, false, else_dest, then_dest) })
+    }
+
+    fn push_loop_test(&mut self, cond: Value, stays_on_true: bool) -> Result<(), CodegenError> {
+        if stays_on_true {
+            self.push_cond_i32(cond);
+            Ok(())
+        } else {
+            self.push_not_cond_i32(cond)
+        }
+    }
+
     fn emit_reducible_tree(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
+        if info.is_loop_header[b.index()]
+            && let Some((cond, stays, body, exit)) = self.rotation(info, b)
+        {
+            self.emit_block_body(b)?;
+            self.push_loop_test(cond, stays)?;
+            self.emit_if();
+            *self.labels.last_mut().unwrap() = Label::LoopExit(b);
+            self.emit_loop(Label::Loop(b));
+            self.emit_reducible_branch(info, b, &body)?;
+            self.emit_end();
+            self.emit_end();
+            return self.emit_reducible_branch(info, b, &exit);
+        }
         if info.is_loop_header[b.index()] {
             self.emit_loop(Label::Loop(b));
             self.emit_node_within(info, b)?;
@@ -1082,6 +1569,15 @@ impl<'a> LowerCx<'a> {
             let depth = self
                 .find_label_depth(Label::Loop(dst))
                 .ok_or_else(|| CodegenError::Invalid(format!("missing loop label for {dst}")))?;
+            if let Some(exit) = self.find_label_depth(Label::LoopExit(dst)) {
+                // A rotated loop: the header runs here, then the test.
+                let (cond, stays, _, _) = self.rotation(info, dst).expect("rotated loop");
+                self.emit_block_body(dst)?;
+                self.push_loop_test(cond, stays)?;
+                self.emit_br_if(depth);
+                self.emit_br(exit);
+                return Ok(());
+            }
             self.emit_br(depth);
         } else if info.is_merge[dst.index()] {
             // Forward branch to enclosing merge block.
@@ -1109,6 +1605,10 @@ impl<'a> LowerCx<'a> {
         }
         let dst = bc.block;
         if info.rpo_pos[dst.index()] <= info.rpo_pos[from.index()] {
+            // The back edges of a rotated loop run its header first.
+            if self.find_label_depth(Label::LoopExit(dst)).is_some() {
+                return None;
+            }
             Some(Label::Loop(dst))
         } else if info.is_merge[dst.index()] {
             Some(Label::Block(dst))
@@ -1519,6 +2019,9 @@ impl<'a> LowerCx<'a> {
         let insts = self.func.block_insts(b);
         let non_term = insts.len().saturating_sub(1);
         for &inst in &insts[..non_term] {
+            if self.sink[inst.index()] {
+                continue;
+            }
             if !self.skip[inst.index()] {
                 self.emit_inst(inst)?;
             } else if self.deferred[inst.index()] {
@@ -1527,10 +2030,20 @@ impl<'a> LowerCx<'a> {
                 self.local_src[dst as usize] = LocalSrc::Pending(inst);
             }
         }
+        for &inst in &insts[..non_term] {
+            if self.sink[inst.index()] {
+                self.emit_inst(inst)?;
+            }
+        }
         Ok(())
     }
 
     fn emit_inst(&mut self, inst: Inst) -> Result<(), CodegenError> {
+        match self.pair_use[inst.index()] {
+            PairUse::Lo(p) => return self.emit_pair_half(inst, p, false),
+            PairUse::Hi(p) => return self.emit_pair_half(inst, p, true),
+            PairUse::None => {}
+        }
         match *self.func.inst(inst) {
             InstData::Iconst { ty, imm } => {
                 let dst = self.slot(self.func.first_result(inst));
@@ -1607,6 +2120,15 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_get(c);
                     self.emit_op(op::SELECT);
                     self.emit_local_set(dst.hi);
+                } else if let Some((false, x)) = self.pending_zero_test(cond)
+                    && self.val_ty(x) == Type::I64
+                {
+                    // `x != 0 ? a : b` is `x == 0 ? b : a`: one `i64.eqz`.
+                    self.emit_local_get(b.lo);
+                    self.emit_local_get(a.lo);
+                    self.push_zero_test(cond, x, true);
+                    self.emit_op(op::SELECT);
+                    self.emit_local_set(dst.lo);
                 } else {
                     self.emit_local_get(a.lo);
                     self.emit_local_get(b.lo);
@@ -1615,9 +2137,33 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_set(dst.lo);
                 }
             }
+            InstData::Load { flags, addr, offset, .. } if let Some(Pair::LoadSplit { lo, hi }) = self.pairs[inst.index()] => {
+                let align = Self::natural_align_log2(Type::I32, flags);
+                for (local, high) in [(lo, false), (hi, true)] {
+                    if local != u32::MAX {
+                        let off = self.push_half_base(addr, offset, high, flags);
+                        self.emit_op(op::I32_LOAD);
+                        self.emit_memarg(align, off);
+                        self.emit_local_set(local);
+                    }
+                }
+            }
             InstData::Load { ty, flags, addr, offset } => {
                 let res = self.func.first_result(inst);
                 self.emit_load(ty, flags, addr, offset, res)?;
+            }
+            InstData::Store { flags, value, addr, offset }
+                if !flags.contains(MemFlags::VOLATILE) && offset.checked_add(4).is_some() && self.packed(value).is_some() =>
+            {
+                let (lo, hi) = self.packed(value).unwrap();
+                // Two `i32` stores of the halves of a pair.
+                let align = Self::natural_align_log2(Type::I32, flags);
+                for (h, high) in [(lo, false), (hi, true)] {
+                    let off = self.push_half_base(addr, offset, high, flags);
+                    self.push_half(h);
+                    self.emit_op(op::I32_STORE);
+                    self.emit_memarg(align, off);
+                }
             }
             InstData::Store { flags, value, addr, offset } => {
                 self.emit_store(flags, value, addr, offset)?;
@@ -1827,7 +2373,56 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ helper push/normalize
 
+    /// `v` when it is a single-use `icmp eq|ne x, 0` waiting for its use:
+    /// whether it is `eq`, and `x`.
+    fn pending_zero_test(&self, v: Value) -> Option<(bool, Value)> {
+        let local = self.slot(v).lo;
+        let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize) else { return None };
+        if self.multi_use[inst.index()] {
+            return None;
+        }
+        let InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] } = *self.func.inst(inst) else { return None };
+        let ty = self.val_ty(a);
+        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            return None;
+        }
+        let zero = |v: Value| self.func.iconst_value(self.func.resolve(v)).is_some_and(|c| c as u64 & ty.mask() == 0);
+        let x = if zero(b) {
+            a
+        } else if zero(a) {
+            b
+        } else {
+            return None;
+        };
+        Some((cc == IntCC::Eq, x))
+    }
+
+    /// Consumes the comparison [`Self::pending_zero_test`] found and pushes
+    /// `x == 0` (`zero`) or a value that is non-zero when `x` is.
+    fn push_zero_test(&mut self, v: Value, x: Value, zero: bool) {
+        let local = self.slot(v).lo;
+        self.local_src[local as usize] = LocalSrc::Local;
+        match self.val_ty(x) {
+            Type::I64 => {
+                self.emit_local_get(self.slot(x).lo);
+                self.emit_op(op::I64_EQZ);
+                if !zero {
+                    self.emit_op(op::I32_EQZ);
+                }
+            }
+            _ => {
+                self.push_zext_i32(x);
+                if zero {
+                    self.emit_op(op::I32_EQZ);
+                }
+            }
+        }
+    }
+
     fn push_cond_i32(&mut self, v: Value) {
+        if let Some((eq, x)) = self.pending_zero_test(v) {
+            return self.push_zero_test(v, x, eq);
+        }
         match self.val_ty(v) {
             Type::I8 | Type::I16 if self.is_zero_extended(v) => {
                 self.emit_local_get(self.slot(v).lo);
@@ -1847,16 +2442,16 @@ impl<'a> LowerCx<'a> {
             }
             Type::I64 => {
                 self.emit_local_get(self.slot(v).lo);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_NE);
+                self.emit_op(op::I64_EQZ);
+                self.emit_op(op::I32_EQZ);
             }
             Type::I128 => {
                 let s = self.slot(v);
                 self.emit_local_get(s.lo);
                 self.emit_local_get(s.hi);
                 self.emit_op(op::I64_OR);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_NE);
+                self.emit_op(op::I64_EQZ);
+                self.emit_op(op::I32_EQZ);
             }
             t => panic!("condition of non-int type {t}"),
         }
@@ -1864,9 +2459,14 @@ impl<'a> LowerCx<'a> {
 
     /// Pushes 1 if `v` is zero, else 0.
     fn push_not_cond_i32(&mut self, v: Value) -> Result<(), CodegenError> {
+        if let Some((eq, x)) = self.pending_zero_test(v) {
+            self.push_zero_test(v, x, !eq);
+            return Ok(());
+        }
         // A comparison waiting for this use is emitted inverted.
         let local = self.slot(v).lo;
         if let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize)
+            && !self.multi_use[inst.index()]
             && let InstData::Icmp { cc, args } = *self.func.inst(inst)
         {
             self.local_src[local as usize] = LocalSrc::Local;
@@ -1879,8 +2479,23 @@ impl<'a> LowerCx<'a> {
             self.emit_i32_const(i32::from(imm as u64 & ty.mask() == 0));
             return Ok(());
         }
-        self.push_cond_i32(v);
-        self.emit_op(op::I32_EQZ);
+        match self.val_ty(v) {
+            Type::I64 => {
+                self.emit_local_get(local);
+                self.emit_op(op::I64_EQZ);
+            }
+            Type::I128 => {
+                let s = self.slot(v);
+                self.emit_local_get(s.lo);
+                self.emit_local_get(s.hi);
+                self.emit_op(op::I64_OR);
+                self.emit_op(op::I64_EQZ);
+            }
+            _ => {
+                self.push_cond_i32(v);
+                self.emit_op(op::I32_EQZ);
+            }
+        }
         Ok(())
     }
 
@@ -3164,8 +3779,10 @@ impl<'a> LowerCx<'a> {
                 Type::I8 | Type::I16 => {
                     self.emit_local_get(sa.lo);
                     self.emit_local_get(sb.lo);
-                    self.emit_i32_const((ty.bits() - 1) as i32);
-                    self.emit_op(op::I32_AND);
+                    if !self.below(b, ty.bits()) {
+                        self.emit_i32_const((ty.bits() - 1) as i32);
+                        self.emit_op(op::I32_AND);
+                    }
                     self.emit_op(op::I32_SHL);
                     self.emit_local_set(dst.lo);
                 }
@@ -3187,8 +3804,10 @@ impl<'a> LowerCx<'a> {
                 Type::I8 | Type::I16 => {
                     self.push_zext_i32(a);
                     self.emit_local_get(sb.lo);
-                    self.emit_i32_const((ty.bits() - 1) as i32);
-                    self.emit_op(op::I32_AND);
+                    if !self.below(b, ty.bits()) {
+                        self.emit_i32_const((ty.bits() - 1) as i32);
+                        self.emit_op(op::I32_AND);
+                    }
                     self.emit_op(op::I32_SHR_U);
                     self.emit_local_set(dst.lo);
                 }
@@ -3210,8 +3829,10 @@ impl<'a> LowerCx<'a> {
                 Type::I8 | Type::I16 => {
                     self.push_sext_i32(a);
                     self.emit_local_get(sb.lo);
-                    self.emit_i32_const((ty.bits() - 1) as i32);
-                    self.emit_op(op::I32_AND);
+                    if !self.below(b, ty.bits()) {
+                        self.emit_i32_const((ty.bits() - 1) as i32);
+                        self.emit_op(op::I32_AND);
+                    }
                     self.emit_op(op::I32_SHR_S);
                     self.emit_local_set(dst.lo);
                 }
@@ -4248,6 +4869,21 @@ impl<'a> LowerCx<'a> {
 
     fn push_icmp(&mut self, cc: IntCC, a: Value, b: Value) -> Result<(), CodegenError> {
         let ty = self.val_ty(a);
+        // `x == 0`: `eqz`.
+        if cc == IntCC::Eq && matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            let zero = |v: Value| self.func.iconst_value(self.func.resolve(v)).is_some_and(|c| c as u64 & ty.mask() == 0);
+            let x = if zero(b) { Some(a) } else if zero(a) { Some(b) } else { None };
+            if let Some(x) = x {
+                if ty == Type::I64 {
+                    self.emit_local_get(self.slot(x).lo);
+                    self.emit_op(op::I64_EQZ);
+                } else {
+                    self.push_zext_i32(x);
+                    self.emit_op(op::I32_EQZ);
+                }
+                return Ok(());
+            }
+        }
         let sa = self.slot(a);
         let sb = self.slot(b);
         match ty {
@@ -4271,6 +4907,7 @@ impl<'a> LowerCx<'a> {
                     IntCC::Ugt => op::I32_GT_U,
                     IntCC::Uge => op::I32_GE_U,
                 };
+                self.brif_cmps.push(self.code.len() as u32);
                 self.emit_op(opc);
             }
             Type::I64 => {
@@ -4288,6 +4925,7 @@ impl<'a> LowerCx<'a> {
                     IntCC::Ugt => op::I64_GT_U,
                     IntCC::Uge => op::I64_GE_U,
                 };
+                self.brif_cmps.push(self.code.len() as u32);
                 self.emit_op(opc);
             }
             Type::I128 => match cc {
