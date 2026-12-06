@@ -196,6 +196,7 @@ struct Emitter<'a> {
     seh_record: &'a mut Vec<u8>,
     insts: &'a [MInst],
     infos: &'a [CallInfo],
+    asm: &'a [(Vec<u8>, Vec<Reloc>)],
     call_locs: &'a [u64],
     /// Source location of each instruction (empty without debug info),
     /// and the location of the line-table row in effect.
@@ -500,6 +501,7 @@ fn emit_once(
         seh_record: &mut ec.seh_record,
         insts: &lc.insts,
         infos: &lc.call_infos,
+        asm: &lc.asm,
         call_locs: &lc.call_locs,
         inst_locs: if lc.inst_locs.len() == lc.insts.len() { &lc.inst_locs } else { &[] },
         cur_row: 0,
@@ -1331,9 +1333,12 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, f: &Function) -> R<Frame> {
     // expects back, even when this function allocated no value to them.
     let calls_sysv = lc.win64 && lc.call_infos.iter().any(|call| call.clobbers.contains(xmm(15)));
     let used = if win64 && calls_sysv { ec.ra_out.used.union(call_clobbers(false)) } else { ec.ra_out.used };
-    // XMM5 is an incoming/outgoing SysV argument. XMM15 is reserved in
-    // both register environments and saved when the Windows ABI requires it.
-    let xscratch = if win64 && !calls_sysv { 5 } else { 15 };
+    let used = used.union(lc.asm_regs);
+    // XMM5 is an incoming/outgoing SysV argument and may also be an inline-asm
+    // operand on Win64. XMM15 is reserved in both register environments and
+    // saved when the Windows ABI requires it.
+    let xscratch = if win64 && !calls_sysv && !lc.asm_regs.contains(xmm(5)) { 5 } else { 15 };
+    let used = if win64 && xscratch == 15 { used.with(xmm(15)) } else { used };
     let saved: Vec<PReg> = saved_gprs(win64).iter().copied().filter(|&p| used.contains(p)).collect();
     let mut outgoing = align_up(lc.outgoing_size, 16);
     let mut saved_xmm = Vec::new();
@@ -3245,6 +3250,15 @@ impl Emitter<'_> {
                 0x48, 0x09, 0xD0, // or rax, rdx
                 ]);
             }
+            MInst::Asm { idx, .. } => {
+                self.unwind_barriers.push(self.pos());
+                let (code, relocs) = &self.asm[idx as usize];
+                let start = self.code.len();
+                self.code.extend_from_slice(code);
+                for r in relocs {
+                    self.reloc(start + r.offset as usize, r.kind, r.target, r.addend);
+                }
+            }
             MInst::CallInd { rn, info } => {
                 let mut r = h(rn);
                 if let Some(n) = self.infos[info as usize].vararg_xmm {
@@ -3642,6 +3656,7 @@ pub fn encode_inst(mi: &MInst, flags_live: bool) -> Result<Vec<u8>, CodegenError
         seh_record: &mut Vec::new(),
         insts: std::slice::from_ref(mi),
         infos: &infos,
+        asm: &[],
         call_locs: &[],
         inst_locs: &[],
         cur_row: 0,
