@@ -340,9 +340,9 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     regular_dir(&unpacked.join("bin"))?;
     let unpacked_backend = regular_dir(&unpacked.join("backend"))?;
     let new_bin = regular_file(&unpacked.join("bin").join("forge"))?;
-    let new_backend = regular_file(&unpacked_backend.join(PLUGIN))?;
+    regular_file(&unpacked_backend.join(PLUGIN))?;
     // Additional per-toolchain plugins packaged under `backend/<toolchain>/<PLUGIN>`.
-    let mut extra_backends: Vec<(String, PathBuf)> = Vec::new();
+    let mut plugins = vec![Path::new("backend").join(PLUGIN)];
     if let Ok(rd) = fs::read_dir(&unpacked_backend) {
         let mut entries: Vec<_> = rd.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
@@ -358,7 +358,8 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
             }
             let candidate = path.join(PLUGIN);
             if candidate.exists() {
-                extra_backends.push((name, regular_file(&candidate)?));
+                regular_file(&candidate)?;
+                plugins.push(Path::new("backend").join(name).join(PLUGIN));
             }
         }
     }
@@ -391,43 +392,54 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
         }
     }
 
-    let bin_dir = home.join("bin");
-    let backend_dir = home.join("backend");
-    for dir in [&bin_dir, &backend_dir] {
-        store::create_private_dir_all(dir).map_err(|e| io(dir, e))?;
-        reject_symlink(dir)?;
-    }
-    let installed_bin = bin_dir.join("forge");
-    let installed_backend = backend_dir.join(PLUGIN);
-    // Prepare every destination directory before replacing any file so a
-    // failure leaves the existing installation untouched.
-    let mut swaps: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(extra_backends.len() + 3);
-    for (sub, from) in &extra_backends {
-        let sub_dir = backend_dir.join(sub);
-        store::create_private_dir_all(&sub_dir).map_err(|e| io(&sub_dir, e))?;
-        reject_symlink(&sub_dir)?;
-        swaps.push((from.clone(), sub_dir.join(PLUGIN)));
-    }
-    swaps.push((new_backend, installed_backend));
-    swaps.push((new_bin, installed_bin.clone()));
+    let mut files = plugins.clone();
+    files.push(PathBuf::from("bin/forge"));
     if manifest.is_file() {
-        swaps.push((manifest, home.join("manifest.json")));
+        regular_file(&manifest)?;
+        files.push(PathBuf::from("manifest.json"));
     }
-    // Each rename replaces one file in one step: a build that runs now
-    // loads the old file or the new one, never half of one. If a later rename
-    // fails, roll back earlier swaps from the same-filesystem backup.
-    replace_files_atomically(stage.path(), &swaps)?;
-    drop(stage);
-
-    let status = Command::new(&installed_bin)
-        .env("FORGE_HOME", &home)
+    // Give setup a clean release layout. It can write markers for several
+    // toolchains before failing, so none of those writes may hit the live home.
+    let prepared = stage.path().canonicalize().map_err(|e| io(stage.path(), e))?;
+    for file in &files {
+        let staged = prepared.join(file);
+        let parent = staged.parent().expect("staged file has a parent");
+        store::create_private_dir_all(parent).map_err(|e| io(parent, e))?;
+        fs::rename(unpacked.join(file), &staged).map_err(|e| io(&staged, e))?;
+    }
+    let setup = Command::new(prepared.join("bin/forge"))
+        .env("FORGE_HOME", &prepared)
         .env_remove("FORGE_BACKEND")
         .arg("setup")
-        .status()
-        .map_err(|e| format!("{}: {e}", installed_bin.display()))?;
-    if !status.success() {
-        return Err(format!("`{} setup` failed after the update", installed_bin.display()));
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("could not run the new forge setup: {e}"))?;
+    if !setup.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&setup.stdout));
+        return Err(format!("the new forge setup failed ({}); the installed files were left in place", setup.status));
     }
+    for plugin in plugins {
+        let marker = crate::front::version_marker(&plugin);
+        let staged = prepared.join(&marker);
+        match fs::symlink_metadata(&staged) {
+            Ok(m) if m.is_file() => files.push(marker),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("forge: setup produced no toolchain marker for {}", plugin.display());
+            }
+            Ok(_) => return Err(format!("{} is not a regular file", staged.display())),
+            Err(e) => return Err(io(&staged, e)),
+        }
+    }
+    let mut swaps = Vec::with_capacity(files.len());
+    for file in files {
+        let dest = home.join(&file);
+        if let Some(parent) = dest.parent().filter(|p| *p != home) {
+            store::create_private_dir_all(parent).map_err(|e| io(parent, e))?;
+            reject_symlink(parent)?;
+        }
+        swaps.push((prepared.join(file), dest));
+    }
+    replace_files_atomically(&home, &swaps)?;
     println!("forge {tag} installed in {}", home.display());
     Ok(())
 }
@@ -447,41 +459,66 @@ fn reject_symlink(p: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Replaces each destination file in `swaps` via `fs::rename` (same-filesystem
-/// atomic swap). Existing destinations are hard-linked into `stage_dir/backup`
-/// first so that if any swap fails, every earlier swap is rolled back cleanly.
-fn replace_files_atomically(stage_dir: &Path, swaps: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+/// Back up every destination before the first rename. If a rename fails, put
+/// the earlier files back and keep any backups that could not be restored.
+fn replace_files_atomically(home: &Path, swaps: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    let backup_dir = stage_dir.join("backup");
-    store::create_private_dir_all(&backup_dir).map_err(|e| io(&backup_dir, e))?;
-    let mut completed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(swaps.len());
-    for (idx, (from, to)) in swaps.iter().enumerate() {
+    // Release hosts are Unix. Serialize the live swaps so rolling one update
+    // back cannot undo another update that just succeeded.
+    #[cfg(unix)]
+    let _lock = {
+        let dir = fs::File::open(home).map_err(|e| io(home, e))?;
+        dir.lock().map_err(|e| io(home, e))?;
+        dir
+    };
+    let backup_dir = private_tmp::PrivateDir::new_in(home, "update-backup").map_err(|e| io(home, e))?;
+    let mut backups = Vec::with_capacity(swaps.len());
+    for (idx, (_, to)) in swaps.iter().enumerate() {
+        let dst = backup_dir.path().join(format!("old-{idx}"));
         let backup = match fs::symlink_metadata(to) {
             Ok(md) if md.file_type().is_file() => {
-                let dst = backup_dir.join(format!("old-{idx}"));
                 fs::hard_link(to, &dst)
                     .or_else(|_| fs::copy(to, &dst).map(|_| ()))
                     .map_err(|e| io(&dst, e))?;
                 Some(dst)
             }
-            _ => None,
-        };
-        if let Err(e) = fs::rename(from, to) {
-            for (prev_to, prev_backup) in completed.into_iter().rev() {
-                match prev_backup {
-                    Some(b) => {
-                        let _ = fs::rename(&b, &prev_to);
-                    }
-                    None => {
-                        let _ = fs::remove_file(&prev_to);
-                    }
-                }
+            Ok(md) if md.is_symlink() => {
+                fs::hard_link(to, &dst).map_err(|e| io(&dst, e))?;
+                Some(dst)
             }
-            return Err(io(to, e));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io(to, e)),
+            Ok(_) => return Err(format!("{} is not an installed file", to.display())),
+        };
+        backups.push((to.as_path(), backup));
+    }
+    for (idx, (from, to)) in swaps.iter().enumerate() {
+        if let Err(e) = fs::rename(from, to) {
+            return Err(restore_files(io(to, e), &backups[..idx], backup_dir));
         }
-        completed.push((to.clone(), backup));
     }
     Ok(())
+}
+
+fn restore_files(mut error: String, completed: &[(&Path, Option<PathBuf>)], backups: private_tmp::PrivateDir) -> String {
+    let mut incomplete = false;
+    for (dest, backup) in completed.iter().rev() {
+        let result = match backup {
+            Some(b) => fs::rename(b, dest),
+            None => fs::remove_file(dest),
+        };
+        if let Err(e) = result {
+            incomplete = true;
+            error.push_str(&format!("\ncould not restore {}: {e}", dest.display()));
+            if let Some(b) = backup {
+                error.push_str(&format!(" (backup {})", b.display()));
+            }
+        }
+    }
+    if incomplete {
+        error.push_str(&format!("\nbackups kept in {}", backups.keep().display()));
+    }
+    error
 }
 
 fn regular_file(p: &Path) -> Result<PathBuf, String> {
@@ -604,6 +641,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_restore_preserves_the_backup_and_continues() {
+        let home = private_tmp::PrivateDir::new("update-restore").unwrap();
+        let backups = private_tmp::PrivateDir::new_in(home.path(), "backup").unwrap();
+        let saved = backups.path().join("old-1");
+        fs::write(&saved, "original").unwrap();
+        let blocked = home.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("entry"), "").unwrap();
+        let new_file = home.path().join("new-file");
+        fs::write(&new_file, "").unwrap();
+        let error = restore_files("update failed".into(), &[(&new_file, None), (&blocked, Some(saved.clone()))], backups);
+        assert!(error.contains(saved.to_string_lossy().as_ref()), "{error}");
+        assert_eq!(fs::read_to_string(saved).unwrap(), "original");
+        assert!(!new_file.exists());
+    }
+
+    #[test]
     fn atomic_swap_replaces_and_rolls_back_on_failure() {
         let root = store::test_dir("self-update-atomic");
         let stage = root.join("stage");
@@ -635,6 +689,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&existing).unwrap(), "old-existing");
         assert!(!brand_new.exists());
         assert!(blocked.is_dir());
+
+        // The last source disappeared after preparation. Undo both the
+        // replacement and the newly installed file.
+        fs::write(stage.join("new/1"), "new-existing").unwrap();
+        fs::write(stage.join("new/2"), "new-file").unwrap();
+        let err = replace_files_atomically(&stage, &[
+            (stage.join("new/1"), existing.clone()),
+            (stage.join("new/2"), brand_new.clone()),
+            (stage.join("new/missing"), dest.join("missing")),
+        ]);
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "old-existing");
+        assert!(!brand_new.exists());
 
         // Happy path: all files land cleanly.
         let ok1 = stage.join("new/ok1");

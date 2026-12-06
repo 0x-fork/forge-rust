@@ -39,6 +39,45 @@ struct Out {
     stderr: String,
 }
 
+#[test]
+#[cfg(any(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "macos", target_arch = "aarch64")))]
+fn a_failed_release_setup_leaves_the_previous_installation_intact() {
+    let f = Fixture::new("update-setup");
+    let release = f.0.join("release");
+    let plugin = Path::new("backend").join(PLUGIN);
+    let marker = plugin.with_extension("rustc-version");
+    fs::create_dir_all(release.join("backend")).unwrap();
+    fs::write(release.join(&plugin), "new plugin").unwrap();
+    fs::write(release.join("manifest.json"), "{}").unwrap();
+    script(&release.join("bin/forge"), &format!(
+        "[ \"$1\" = --forge-version ] && exit 0\n[ \"$1\" = setup ] || exit 2\nprintf configured > \"$FORGE_HOME/{}\" || exit 3\nexit \"$SETUP_EXIT\"", marker.display()
+    ));
+    let asset = format!("forge-v1.2.3-{HOST}.tar.gz");
+    assert!(Command::new("tar").current_dir(&release).args(["-czf", &asset, "bin", "backend", "manifest.json"]).status().unwrap().success());
+    let hash = if cfg!(target_os = "macos") { "shasum -a 256" } else { "sha256sum" };
+    script(&f.0.join("path/curl"), &format!(
+        "for url do :; done\ncd \"$RELEASE\" || exit 1\ncase \"${{url##*/}}\" in SHA256SUMS.txt) {hash} {asset};; {asset}) cat {asset};; *) exit 1;; esac"
+    ));
+    fs::create_dir_all(f.home().join("bin")).unwrap();
+    fs::create_dir_all(f.home().join("backend")).unwrap();
+    let previous = [(Path::new("bin/forge"), "old exe"), (&plugin, "old plugin"), (&marker, "old marker"), (Path::new("manifest.json"), "old manifest")];
+    for (path, old) in previous {
+        fs::write(f.home().join(path), old).unwrap();
+    }
+    let update = |code| f.forge(&["self-update", "--version", "v1.2.3", "--force"], &[("SETUP_EXIT", code), ("RELEASE", release.to_str().unwrap())]);
+    let failed = update("1");
+    assert!(failed.code == 1 && failed.stderr.contains("setup"), "{}", failed.stderr);
+    for (path, old) in previous {
+        assert_eq!(fs::read_to_string(f.home().join(path)).unwrap(), old, "{}", path.display());
+    }
+    let success = update("0");
+    assert_eq!(success.code, 0, "{}", success.stderr);
+    assert_eq!(fs::read(f.home().join("bin/forge")).unwrap(), fs::read(release.join("bin/forge")).unwrap());
+    assert_eq!(fs::read_to_string(f.home().join(plugin)).unwrap(), "new plugin");
+    assert_eq!(fs::read_to_string(f.home().join(marker)).unwrap(), "configured");
+    assert_eq!(fs::read_to_string(f.home().join("manifest.json")).unwrap(), "{}");
+}
+
 fn script(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
@@ -60,7 +99,9 @@ impl Fixture {
         fs::write(f.0.join(PLUGIN), format!("\0@rpath/librustc_driver-0011223344556677.{DLL}\0")).unwrap();
         // A private copy of forge: no plugin built next to Cargo's binary leaks in.
         fs::create_dir_all(f.0.join("bin")).unwrap();
-        fs::copy(FORGE, f.exe()).unwrap();
+        // A separate process owns the writable fd, so sibling test threads
+        // cannot pass it to their children and make exec fail with ETXTBSY.
+        assert!(Command::new("cp").arg(FORGE).arg(f.exe()).status().unwrap().success());
         f.toolchain(PINNED, "8eb778d04", "0011223344556677");
         f.toolchain("nightly", "6181cc4f0", "8899aabbccddeeff");
         f

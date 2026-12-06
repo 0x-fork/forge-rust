@@ -1259,7 +1259,7 @@ fn backend_digest(plugin: &Path) -> std::io::Result<String> {
     plugin_info(plugin).map(|(_, digest)| digest)
 }
 
-fn version_marker(plugin: &Path) -> PathBuf {
+pub(crate) fn version_marker(plugin: &Path) -> PathBuf {
     plugin.with_extension("rustc-version")
 }
 
