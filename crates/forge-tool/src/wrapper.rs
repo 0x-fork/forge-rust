@@ -452,6 +452,17 @@ impl<'a> Invocation<'a> {
             .then_some("MSVC LIB search paths are not tracked")
     }
 
+    /// Should a cold `dev` build strip Cargo's `-C incremental=<dir>` so this
+    /// unit can populate and hit the shared store?
+    ///
+    /// Keep `-C incremental` only when the target is already blocked from
+    /// caching (e.g. MSVC links with `LIB` set). Storable units — including
+    /// libraries, proc-macros, tests, build scripts, and binaries — drop cold
+    /// incremental state so another checkout gets a store hit.
+    fn strip_cold_incremental(&self, lib: Option<&OsStr>) -> bool {
+        self.link_cache_blocker(lib).is_none()
+    }
+
     /// Can a library of this unit's side of the build be without native
     /// code (the plugin's "libraries without native code": its object is a
     /// stub, and the crate that links compiles the module written next to
@@ -3297,8 +3308,12 @@ pub fn run(args: &[String]) -> i32 {
     // The flag goes, not cargo's setting (`CARGO_INCREMENTAL=0`): that one is
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
+    // Keep `-C incremental` only when the unit is already blocked from store
+    // caching so storable crates (including binaries) populate and hit the
+    // store across checkouts.
     let whole_args;
     let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && std::ptr::eq(expanded, rargs)
+        && inv.strip_cold_incremental(std::env::var_os("LIB").as_deref())
         && !std::env::vars_os().any(|(k, v)| asks_for_incremental(&k.to_string_lossy(), &v.to_string_lossy()))
         && let Some(args) = without_cargo_incremental(rargs, inv.out_dir)
     {
@@ -5570,6 +5585,29 @@ mod tests {
             assert!(asks_for_incremental(name, "-C\x1fincremental=/x") && !asks_for_incremental(name, "-Copt-level=1"));
         }
         assert!(!asks_for_incremental("RUSTDOC", "incremental=/x"));
+    }
+
+    #[test]
+    fn cold_builds_strip_incremental_unless_link_blocked() {
+        let base = "--emit=dep-info,link --out-dir /t/debug/deps -C incremental=/t/debug/incremental";
+        let strips = |extra: &str, lib: Option<&str>| {
+            let cmd = format!("{extra} {base} src/lib.rs");
+            parse_invocation(&cmd).unwrap().strip_cold_incremental(lib.map(OsStr::new))
+        };
+        // Storable libraries, proc-macros, test harnesses, build scripts, and binaries populate the store.
+        assert!(strips("--crate-name mylib --crate-type lib", None));
+        assert!(strips("--crate-name mylib --crate-type rlib", None));
+        assert!(strips("--crate-name mymacro --crate-type proc-macro", None));
+        assert!(strips("--crate-name mylib --test", None));
+        assert!(strips("--crate-name mybin --crate-type bin --test", None));
+        assert!(strips("--crate-name build_script_build --crate-type bin", None));
+        assert!(strips("--crate-name myapp --crate-type bin", None));
+        assert!(strips("--crate-name myapp", None));
+        // Targets already blocked from caching (MSVC link with LIB) keep incremental.
+        assert!(!strips("--crate-name mylib --test --target x86_64-pc-windows-msvc", Some("C:\\sdk")));
+        assert!(!strips("--crate-name myapp --crate-type bin --target x86_64-pc-windows-msvc", Some("C:\\sdk")));
+        // Non-link MSVC libs are not blocked by LIB and still strip cold incremental.
+        assert!(strips("--crate-name mylib --crate-type rlib --target x86_64-pc-windows-msvc", Some("C:\\sdk")));
     }
 
     #[test]

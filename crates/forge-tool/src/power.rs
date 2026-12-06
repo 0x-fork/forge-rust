@@ -3,8 +3,8 @@
 //! | mode               | cargo `-j`     | `-Zthreads`          | macOS QoS |
 //! |--------------------|----------------|----------------------|-----------|
 //! | `eco`, or `auto` on battery | half the P-cores | 1         | utility   |
-//! | `auto` on AC       | cores − min(4, cores/4) (all cores if ≤ 4) | 2 (1 for LLVM units) | default |
-//! | `max`, or `auto` in CI | every core | 4                    | default   |
+//! | `auto` on AC (desktop, WSL, container) | cores − min(4, cores/4) (all cores if ≤ 4) | 2 (1 for LLVM units) | default |
+//! | `max`, or `auto` in CI / headless Linux on AC | every core | 4 | default |
 //!
 //! `-j` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and cargo's
 //! `build.jobs` replace the first, `FORGE_THREADS` the second. The machine's
@@ -50,6 +50,12 @@ pub trait Machine {
     fn in_ci(&self) -> bool {
         false
     }
+    /// Headless server or VM (Linux without a graphical session, outside WSL
+    /// and containers) where reserving cores for desktop responsiveness is
+    /// unnecessary.
+    fn headless(&self) -> bool {
+        false
+    }
     fn cores(&self) -> usize;
     fn p_cores(&self) -> usize;
 }
@@ -76,11 +82,36 @@ fn ci_env(var: impl Fn(&str) -> Option<String>) -> bool {
     })
 }
 
+/// On Linux, a host without a graphical session (`DISPLAY` / `WAYLAND_DISPLAY`),
+/// outside WSL (`WSL_DISTRO_NAME` / `WSL_INTEROP`) and containers (`/.dockerenv`
+/// or `container`), is a headless server or VM rather than an interactive desktop
+/// or laptop-hosted dev environment.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_headless(var: impl Fn(&str) -> Option<String>, dockerenv_exists: bool) -> bool {
+    if dockerenv_exists {
+        return false;
+    }
+    !["DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "WSL_INTEROP", "container"]
+        .iter()
+        .any(|name| var(name).is_some_and(|v| !v.trim().is_empty()))
+}
+
 pub struct Host;
 
 impl Machine for Host {
     fn in_ci(&self) -> bool {
         ci_env(|name| std::env::var(name).ok())
+    }
+
+    fn headless(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            linux_headless(|name| std::env::var(name).ok(), Path::new("/.dockerenv").exists())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     fn on_battery(&self) -> bool {
@@ -249,11 +280,15 @@ impl Budget {
             Mode::Max => Self::max_budget(cores),
             Mode::Auto if machine.in_ci() => Self::max_budget(cores),
             Mode::Auto if !machine.on_battery() => {
-                // Reserve up to RESERVED_CORES proportionally on larger hosts so
-                // 2-4 core runners/containers/laptops are never throttled to -j 1.
-                let reserved = if cores <= 4 { 0 } else { (cores / 4).min(RESERVED_CORES) };
-                let jobs = cores.saturating_sub(reserved).max(1);
-                Budget { jobs, threads: jobs.min(2), llvm_threads: 1, background: false }
+                if machine.headless() {
+                    Self::max_budget(cores)
+                } else {
+                    // Reserve up to RESERVED_CORES proportionally on larger hosts so
+                    // 2-4 core runners/containers/laptops are never throttled to -j 1.
+                    let reserved = if cores <= 4 { 0 } else { (cores / 4).min(RESERVED_CORES) };
+                    let jobs = cores.saturating_sub(reserved).max(1);
+                    Budget { jobs, threads: jobs.min(2), llvm_threads: 1, background: false }
+                }
             }
             Mode::Auto | Mode::Eco => Budget { jobs: (machine.p_cores() / 2).max(1), threads: 1, llvm_threads: 1, background: true },
         }
@@ -448,6 +483,7 @@ mod tests {
     struct Fake {
         battery: bool,
         ci: bool,
+        headless: bool,
         cores: usize,
         p_cores: usize,
     }
@@ -459,6 +495,9 @@ mod tests {
         fn in_ci(&self) -> bool {
             self.ci
         }
+        fn headless(&self) -> bool {
+            self.headless
+        }
         fn cores(&self) -> usize {
             self.cores
         }
@@ -468,7 +507,7 @@ mod tests {
     }
 
     /// An M4 Pro.
-    const M4: Fake = Fake { battery: false, ci: false, cores: 14, p_cores: 10 };
+    const M4: Fake = Fake { battery: false, ci: false, headless: false, cores: 14, p_cores: 10 };
 
     #[test]
     fn the_flag_wins_over_the_variable_and_the_default_is_auto() {
@@ -497,14 +536,14 @@ mod tests {
         assert_eq!(Budget::of(Mode::Max, &battery), max);
         assert_eq!(Budget::of(Mode::Auto, &ci), max);
         // 16+ cores still cap the interactive reservation at RESERVED_CORES (4).
-        let big = Fake { battery: false, ci: false, cores: 24, p_cores: 16 };
+        let big = Fake { battery: false, ci: false, headless: false, cores: 24, p_cores: 16 };
         assert_eq!(Budget::of(Mode::Auto, &big), Budget { jobs: 20, threads: 2, llvm_threads: 1, background: false });
     }
 
     #[test]
     fn small_machines_and_ci_use_all_cores() {
         for (cores, expected_auto_jobs) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 4), (6, 5), (8, 6)] {
-            let m = Fake { battery: false, ci: false, cores, p_cores: 1 };
+            let m = Fake { battery: false, ci: false, headless: false, cores, p_cores: 1 };
             assert_eq!(
                 Budget::of(Mode::Auto, &m),
                 Budget { jobs: expected_auto_jobs, threads: expected_auto_jobs.min(2), llvm_threads: 1, background: false },
@@ -515,6 +554,71 @@ mod tests {
             assert_eq!(Budget::of(Mode::Max, &m).threads, cores.min(4));
             let ci = Fake { ci: true, ..m };
             assert_eq!(Budget::of(Mode::Auto, &ci), Budget::of(Mode::Max, &ci), "ci cores={cores}");
+        }
+    }
+
+    #[test]
+    fn headless_linux_vms_use_full_cores_on_ac_but_respect_battery_and_eco() {
+        for (cores, desktop_jobs) in [(6, 5), (8, 6), (16, 12)] {
+            let desktop = Fake { battery: false, ci: false, headless: false, cores, p_cores: cores };
+            let vm = Fake { headless: true, ..desktop };
+            let tty_laptop = Fake { battery: true, ..vm };
+            assert_eq!(Budget::of(Mode::Auto, &desktop), Budget { jobs: desktop_jobs, threads: 2, llvm_threads: 1, background: false });
+            assert_eq!(Budget::of(Mode::Auto, &vm), Budget { jobs: cores, threads: 4, llvm_threads: 4, background: false });
+            // Battery still switches auto to eco, even without a display server.
+            assert_eq!(Budget::of(Mode::Auto, &tty_laptop), Budget { jobs: cores / 2, threads: 1, llvm_threads: 1, background: true });
+            // Explicit --power eco still applies on headless VMs.
+            assert_eq!(Budget::of(Mode::Eco, &vm), Budget { jobs: cores / 2, threads: 1, llvm_threads: 1, background: true });
+        }
+    }
+
+    #[test]
+    fn linux_headless_detection() {
+        let with = |k: &'static str, v: &'static str| linux_headless(|name| (name == k).then(|| v.to_string()), false);
+        assert!(linux_headless(|_| None, false));
+        assert!(with("DISPLAY", ""));
+        assert!(with("DISPLAY", "   "));
+        assert!(with("WAYLAND_DISPLAY", ""));
+        assert!(with("WSL_DISTRO_NAME", ""));
+        assert!(with("WSL_INTEROP", "  "));
+        assert!(with("container", ""));
+        // Desktop sessions, WSL, and containers are excluded from headless mode.
+        assert!(!with("DISPLAY", ":0"));
+        assert!(!with("WAYLAND_DISPLAY", "wayland-0"));
+        assert!(!with("WSL_DISTRO_NAME", "Ubuntu"));
+        assert!(!with("WSL_INTEROP", "/run/WSL/123_interop"));
+        assert!(!with("container", "docker"));
+        assert!(!with("container", "podman"));
+        assert!(!linux_headless(|_| None, true));
+    }
+
+    #[test]
+    fn auto_budget_checks_battery_at_most_once() {
+        use std::cell::Cell;
+        struct Counting {
+            battery: bool,
+            headless: bool,
+            calls: Cell<usize>,
+        }
+        impl Machine for Counting {
+            fn on_battery(&self) -> bool {
+                self.calls.set(self.calls.get() + 1);
+                self.battery
+            }
+            fn headless(&self) -> bool {
+                self.headless
+            }
+            fn cores(&self) -> usize {
+                14
+            }
+            fn p_cores(&self) -> usize {
+                10
+            }
+        }
+        for (battery, headless) in [(false, false), (false, true), (true, false), (true, true)] {
+            let m = Counting { battery, headless, calls: Cell::new(0) };
+            let _ = Budget::of(Mode::Auto, &m);
+            assert_eq!(m.calls.get(), 1, "battery={battery} headless={headless}");
         }
     }
 
