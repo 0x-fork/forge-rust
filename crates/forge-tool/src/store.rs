@@ -26,9 +26,10 @@
 //! lowercase SHA-256 hex so they can never name a path outside their shard.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ffi::CString;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -36,8 +37,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::sha256;
@@ -165,10 +166,29 @@ fn no_file_flags(_md: &fs::Metadata) -> bool {
 
 /// Copy-on-write clone of `src` at `dst` (which must not exist), or a plain
 /// copy where the filesystem cannot clone.
+#[cfg(unix)]
 pub fn clone_or_copy(src: &Path, dst: &Path) -> io::Result<Method> {
+    clone_or_copy_with_exdev(src, dst, || {})
+}
+
+#[cfg(unix)]
+fn is_exdev(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EXDEV)
+}
+
+#[cfg(not(unix))]
+fn is_exdev(_err: &io::Error) -> bool {
+    false
+}
+
+fn clone_or_copy_with_exdev(src: &Path, dst: &Path, on_exdev: impl FnOnce()) -> io::Result<Method> {
     // `clone_file` would clone a link as a link: copy what it points to.
-    if fs::symlink_metadata(src).is_ok_and(|md| md.is_file()) && clone_file(src, dst).is_ok() {
-        return Ok(Method::Clone);
+    if fs::symlink_metadata(src).is_ok_and(|md| md.is_file()) {
+        match clone_file(src, dst) {
+            Ok(()) => return Ok(Method::Clone),
+            Err(e) if is_exdev(&e) => on_exdev(),
+            Err(_) => {}
+        }
     }
     copy_new(src, dst)?;
     Ok(Method::Copy)
@@ -678,6 +698,11 @@ pub struct Store {
     root: PathBuf,
     /// `FORGE_STORE_VERIFY=1`: see [`Store::on_read_failure`].
     verify_reads: bool,
+    /// Whether an `EXDEV` clone failure should record a session note suggesting
+    /// `forge store config set --project`. Disabled for the C/C++ native cache.
+    note_exdev: bool,
+    /// At most one `exdev` line per `Store` instance.
+    exdev_logged: AtomicBool,
 }
 
 pub(super) struct StagedOutput {
@@ -733,6 +758,498 @@ impl Drop for StagedOutput {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Where the active store path came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreSource {
+    Env,
+    ProjectConfig(PathBuf),
+    GlobalConfig,
+    Default,
+}
+
+impl StoreSource {
+    pub fn label(&self) -> String {
+        match self {
+            StoreSource::Env => "env FORGE_STORE".to_string(),
+            StoreSource::ProjectConfig(dir) => format!("project config ({})", dir.display()),
+            StoreSource::GlobalConfig => "global config".to_string(),
+            StoreSource::Default => "default".to_string(),
+        }
+    }
+}
+
+/// The resolved build store root and where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedStore {
+    pub path: PathBuf,
+    pub source: StoreSource,
+}
+
+/// Persistent store configuration stored strictly in `$FORGE_HOME/config.toml`.
+///
+/// Repo-local or ancestor `.forge/config.toml` files are intentionally never
+/// read: an untrusted checkout or shared directory must never redirect the
+/// store to an attacker-controlled directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoreConfig {
+    pub path: Option<String>,
+    pub projects: BTreeMap<String, String>,
+}
+
+/// Maximum size accepted for `$FORGE_HOME/config.toml` (1 MiB).
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
+/// Path to the only configuration file Forge reads for store overrides.
+pub fn config_path(home: &Path) -> PathBuf {
+    home.join("config.toml")
+}
+
+fn escape_toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{007F}' => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+impl StoreConfig {
+    pub fn parse(text: &str) -> Result<StoreConfig, String> {
+        let doc = toml_edit::Document::parse(text).map_err(|e| format!("invalid TOML: {e}"))?;
+        let mut cfg = StoreConfig::default();
+        let Some(store_item) = doc.get("store") else {
+            return Ok(cfg);
+        };
+        let Some(store_table) = store_item.as_table_like() else {
+            return Err("`[store]` must be a table".to_string());
+        };
+        if let Some(path_item) = store_table.get("path") {
+            let Some(path) = path_item.as_str() else {
+                return Err("`store.path` must be a string".to_string());
+            };
+            if !path.trim().is_empty() {
+                cfg.path = Some(path.to_string());
+            }
+        }
+        if let Some(projects_item) = store_table.get("projects") {
+            let Some(projects_table) = projects_item.as_table_like() else {
+                return Err("`[store.projects]` must be a table".to_string());
+            };
+            for (k, v) in projects_table.iter() {
+                let Some(val) = v.as_str() else {
+                    return Err(format!("`store.projects.{k}` must be a string"));
+                };
+                if !k.trim().is_empty() && !val.trim().is_empty() {
+                    cfg.projects.insert(k.to_string(), val.to_string());
+                }
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn to_toml(&self) -> String {
+        let mut out = String::new();
+        if let Some(path) = &self.path {
+            out.push_str("[store]\n");
+            let _ = writeln!(out, "path = {}", escape_toml_basic_string(path));
+        }
+        if !self.projects.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("[store.projects]\n");
+            for (dir, path) in &self.projects {
+                let _ = writeln!(
+                    out,
+                    "{} = {}",
+                    escape_toml_basic_string(dir),
+                    escape_toml_basic_string(path)
+                );
+            }
+        }
+        out
+    }
+}
+
+/// Opens and reads `$FORGE_HOME/config.toml` if it exists, verifying on Unix
+/// that its parent directory (`$FORGE_HOME`) is owned by `geteuid()` and not
+/// group- or world-writable (`mode & 0o022 == 0`), and that `config.toml` is a
+/// regular file (opened with `O_NOFOLLOW | O_NONBLOCK`), has `nlink() == 1`
+/// (not hardlinked), is owned by `geteuid()`, and is not group- or
+/// world-writable (`mode & 0o022 == 0`).
+pub fn read_trusted_config(path: &Path) -> Result<Option<String>, String> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!("ignoring {}: symbolic link is not allowed", path.display()));
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink()) {
+        return Err(format!("ignoring {}: symbolic link is not allowed", path.display()));
+    }
+    let md = file.metadata().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if !md.is_file() {
+        return Err(format!("ignoring {}: not a regular file", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let dir_md = fs::metadata(parent).map_err(|e| format!("cannot inspect {}: {e}", parent.display()))?;
+        if dir_md.uid() != euid {
+            return Err(format!(
+                "ignoring {}: directory {} is owned by uid {}, expected uid {euid}",
+                path.display(),
+                parent.display(),
+                dir_md.uid()
+            ));
+        }
+        let dir_mode = dir_md.mode() & 0o7777;
+        if dir_mode & 0o022 != 0 {
+            return Err(format!(
+                "ignoring {}: directory {} is group- or world-writable (mode {:04o}; fix with `chmod 700 {}`)",
+                path.display(),
+                parent.display(),
+                dir_mode,
+                parent.display()
+            ));
+        }
+        if md.uid() != euid {
+            return Err(format!(
+                "ignoring {}: owned by uid {}, expected uid {euid}",
+                path.display(),
+                md.uid()
+            ));
+        }
+        if md.nlink() != 1 {
+            return Err(format!(
+                "ignoring {}: hard links are not allowed (link count {})",
+                path.display(),
+                md.nlink()
+            ));
+        }
+        let mode = md.mode() & 0o7777;
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "ignoring {}: group- or world-writable (mode {:04o}; fix with `chmod 600 {}`)",
+                path.display(),
+                mode,
+                path.display()
+            ));
+        }
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is open for the lifetime of `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(format!("cannot read {}: {}", path.display(), io::Error::last_os_error()));
+        }
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!("ignoring {}: exceeds {} bytes", path.display(), MAX_CONFIG_BYTES));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("ignoring {}: file is not valid UTF-8", path.display()))?;
+    Ok(Some(text))
+}
+
+/// Loads and validates `$FORGE_HOME/config.toml`, returning both the raw text
+/// and parsed [`StoreConfig`]. Returns `Ok(None)` when the file does not exist.
+/// Ignores `config.toml` when `home` is a relative path (e.g. `FORGE_HOME=.forge`)
+/// so a relative `FORGE_HOME` can never pick up a repo-local `./.forge/config.toml`.
+pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreConfig)>, String> {
+    let path = config_path(home);
+    if !home.is_absolute() {
+        return match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(format!(
+                "ignoring {}: FORGE_HOME ({}) must be an absolute path",
+                path.display(),
+                home.display()
+            )),
+        };
+    }
+    let Some(text) = read_trusted_config(&path)? else {
+        return Ok(None);
+    };
+    let cfg = StoreConfig::parse(&text).map_err(|e| format!("ignoring {}: {e}", path.display()))?;
+    Ok(Some((text, cfg)))
+}
+
+/// Writes `$FORGE_HOME/config.toml` atomically (`0600` temp file in
+/// `$FORGE_HOME` + rename), creating `$FORGE_HOME` as `0700` if absent,
+/// tightening an existing group- or world-writable `$FORGE_HOME` owned by the
+/// current user to `0700` on Unix, and verifying that the written config passes
+/// [`load_trusted_config_strict`].
+pub fn save_store_config(home: &Path, cfg: &StoreConfig) -> io::Result<()> {
+    create_private_dir_all(home)?;
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let md = fs::symlink_metadata(home)?;
+        let dir_md = if md.file_type().is_symlink() {
+            if md.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "directory {} is owned by uid {}, expected uid {euid} (fix ownership and run `chmod 700 {}`)",
+                        home.display(),
+                        md.uid(),
+                        home.display()
+                    ),
+                ));
+            }
+            fs::metadata(home)?
+        } else {
+            md
+        };
+        if dir_md.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "directory {} is owned by uid {}, expected uid {euid} (fix ownership and run `chmod 700 {}`)",
+                    home.display(),
+                    dir_md.uid(),
+                    home.display()
+                ),
+            ));
+        }
+        let mode = dir_md.mode() & 0o7777;
+        if mode & 0o022 != 0 {
+            fs::set_permissions(home, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "directory {} is group- or world-writable (mode {:04o}) and could not be tightened to 0700: {e} (fix with `chmod 700 {}`)",
+                        home.display(),
+                        mode,
+                        home.display()
+                    ),
+                )
+            })?;
+        }
+    }
+    let dest = config_path(home);
+    let text = cfg.to_toml();
+    let (tmp, mut file) = loop {
+        let candidate = temp_sibling(&dest);
+        match create_private_file(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&tmp, &dest)
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    load_trusted_config_strict(home).map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return std::env::home_dir().unwrap_or_else(|| PathBuf::from(raw));
+    }
+    #[cfg(windows)]
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"));
+    #[cfg(not(windows))]
+    let rest = raw.strip_prefix("~/");
+    if let Some(rest) = rest
+        && let Some(home) = std::env::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Canonicalizes `path` if it exists; otherwise canonicalizes its deepest
+/// existing ancestor and appends the remaining normalized components.
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for comp in tail.into_iter().rev() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::Normal(part) => out.push(part),
+                    _ => {}
+                }
+            }
+            return out;
+        }
+        match cur.components().next_back() {
+            Some(comp @ (Component::Normal(_) | Component::CurDir | Component::ParentDir)) => {
+                tail.push(comp);
+                match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+                    _ => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    normalize_lexical(path)
+}
+
+/// Expands `~/`, resolves relative paths against `cwd`, and canonicalizes the
+/// deepest existing prefix. Used by `forge store config set` / `unset`.
+pub(crate) fn resolve_cli_path(raw: &str, cwd: &Path) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    let abs = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
+    canonicalize_existing_prefix(&abs)
+}
+
+/// Resolves a store path stored in `$FORGE_HOME/config.toml`: expands `~/`
+/// and resolves relative paths against `home`.
+fn resolve_config_path(raw: &str, home: &Path) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    let full = if expanded.is_absolute() { expanded } else { home.join(expanded) };
+    normalize_lexical(&full)
+}
+
+/// Canonicalizes a project key from `[store.projects]` in `$FORGE_HOME/config.toml`.
+pub(crate) fn canonicalize_project_key(raw: &str, home: &Path) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    let full = if expanded.is_absolute() { expanded } else { home.join(expanded) };
+    canonicalize_existing_prefix(&full)
+}
+
+/// Resolves the active store root from an already-loaded [`StoreConfig`].
+///
+/// Project keys in `[store.projects]` are compared lexically by
+/// [`Path::components`] after `~/` expansion with zero per-project `realpath`
+/// syscalls (`forge store config set --project` canonicalizes keys on write).
+pub fn resolve_from_config(home: &Path, cwd: &Path, cfg: &StoreConfig) -> ResolvedStore {
+    if !cfg.projects.is_empty() {
+        let cwd_canon = canonicalize_existing_prefix(cwd);
+        let cwd_lex = std::path::absolute(cwd)
+            .map_or_else(|_| normalize_lexical(cwd), |p| normalize_lexical(&p));
+        let mut best: Option<(usize, usize, PathBuf, &str)> = None;
+        for (proj, store_val) in &cfg.projects {
+            let key = resolve_config_path(proj, home);
+            if cwd_canon.starts_with(&key) || cwd_lex.starts_with(&key) {
+                let comps = key.components().count();
+                let len = key.as_os_str().len();
+                let better = best.as_ref().is_none_or(|(bc, bl, _, _)| (comps, len) > (*bc, *bl));
+                if better {
+                    best = Some((comps, len, key, store_val.as_str()));
+                }
+            }
+        }
+        if let Some((_, _, matched_dir, store_val)) = best {
+            return ResolvedStore {
+                path: resolve_config_path(store_val, home),
+                source: StoreSource::ProjectConfig(matched_dir),
+            };
+        }
+    }
+    if let Some(path) = &cfg.path {
+        return ResolvedStore {
+            path: resolve_config_path(path, home),
+            source: StoreSource::GlobalConfig,
+        };
+    }
+    ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+}
+
+/// Resolves the active store root for `cwd` using `home` and `env_store`:
+/// 1. Non-empty `FORGE_STORE`
+/// 2. Longest directory prefix match in `[store.projects]` (keys are matched
+///    lexically as written after `~/` expansion; `forge store config set --project`
+///    canonicalizes keys when writing them)
+/// 3. `[store] path` in `$FORGE_HOME/config.toml`
+/// 4. Default `$FORGE_HOME/store`
+pub fn resolve_root_with_env(home: &Path, cwd: &Path, env_store: Option<&OsStr>) -> ResolvedStore {
+    if let Some(s) = env_store.filter(|s| !s.is_empty()) {
+        return ResolvedStore { path: PathBuf::from(s), source: StoreSource::Env };
+    }
+    match load_trusted_config_strict(home) {
+        Ok(Some((_, cfg))) => resolve_from_config(home, cwd, &cfg),
+        Ok(None) => ResolvedStore { path: home.join("store"), source: StoreSource::Default },
+        Err(why) => {
+            eprintln!("forge: warning: {why}; falling back to default store");
+            ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+        }
+    }
+}
+
+/// Returns `true` on Unix when `a` and `b` reside on different filesystems
+/// (`st_dev` mismatch), walking each path up to its nearest existing ancestor.
+#[cfg(unix)]
+pub fn different_filesystems(a: &Path, b: &Path) -> bool {
+    let dev = |path: &Path| {
+        let abs = std::path::absolute(path).ok()?;
+        abs.ancestors().find_map(|p| fs::metadata(p).ok().map(|m| m.dev()))
+    };
+    matches!((dev(a), dev(b)), (Some(da), Some(db)) if da != db)
+}
+
+#[cfg(not(unix))]
+pub fn different_filesystems(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
 pub(crate) fn temp_sibling(path: &Path) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     path.with_file_name(format!(".forge-tmp-{}-{n}", std::process::id()))
@@ -751,11 +1268,43 @@ pub(super) fn with_parent<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>)
 }
 
 impl Store {
+    pub fn resolve_root(cwd: &Path) -> ResolvedStore {
+        resolve_root_with_env(&forge_home(), cwd, std::env::var_os("FORGE_STORE").as_deref())
+    }
+
+    pub fn resolve_default() -> ResolvedStore {
+        Self::resolve_root(&std::env::current_dir().unwrap_or_default())
+    }
+
     pub fn default_root() -> PathBuf {
-        if let Some(s) = std::env::var_os("FORGE_STORE") {
-            return PathBuf::from(s);
+        Self::resolve_default().path
+    }
+
+    fn store_dir(&self) -> &Path {
+        self.root.parent().unwrap_or(&self.root)
+    }
+
+    /// Records a single `exdev\t<store_path>` entry in `__FORGE_SESSION` when a
+    /// Rust store clone fails with `EXDEV`. The front-end prints the hint once
+    /// after the build (gated on `!parsed.quiet && !run`), keeping wrapper stderr clean
+    /// so Cargo never caches and replays the note on no-op builds.
+    fn note_cross_device(&self) {
+        if !self.note_exdev || self.exdev_logged.swap(true, Ordering::Relaxed) {
+            return;
         }
-        forge_home().join("store")
+        let Some(session) = std::env::var_os("__FORGE_SESSION") else { return };
+        let path = self.store_dir().to_string_lossy().replace(['\t', '\r', '\n'], " ");
+        if let Ok(mut f) = fs::File::options().create(!cfg!(windows)).append(true).open(session) {
+            let _ = f.write_all(format!("exdev\t{path}\n").as_bytes());
+        }
+    }
+
+    /// Disables cross-device session notes on this `Store` (used for the C/C++
+    /// native object cache, which is not moved by `forge store config set --project`).
+    #[cfg(unix)]
+    pub fn without_exdev_note(mut self) -> Self {
+        self.note_exdev = false;
+        self
     }
 
     pub fn open(root: &Path) -> io::Result<Store> {
@@ -823,7 +1372,12 @@ impl Store {
     /// The wrapper can read a store without creating its layout. Writers
     /// create only the directories they need, even on the first build.
     pub fn new(root: &Path) -> Store {
-        Store { root: root.join("v1"), verify_reads: verify_on_read() }
+        Store {
+            root: root.join("v1"),
+            verify_reads: verify_on_read(),
+            note_exdev: true,
+            exdev_logged: AtomicBool::new(false),
+        }
     }
 
     /// Where the Forge plugin keeps the objects of whole programs, by the
@@ -924,7 +1478,9 @@ impl Store {
         // Two worktrees can produce the same bytes at once. Keep the first
         // blob so their outputs can share one set of blocks.
         let result = (|| {
-            let method = self.with_store_parent(&tmp, || clone_or_copy(file, &tmp))?;
+            let method = self.with_store_parent(&tmp, || {
+                clone_or_copy_with_exdev(file, &tmp, || self.note_cross_device())
+            })?;
             // The file may have changed since `sha` was computed: never
             // publish a blob whose bytes don't match its name.
             verified_bytes(&tmp, sha)?;
@@ -1072,8 +1628,12 @@ impl Store {
         let (tmp, new_file) = loop {
             let tmp = temp_sibling(&dest);
             if tmp == dest { continue; }
-            if !direct_write && with_parent(&tmp, || clone_file(&blob, &tmp)).is_ok() {
-                break (tmp, None);
+            if !direct_write {
+                match with_parent(&tmp, || clone_file(&blob, &tmp)) {
+                    Ok(()) => break (tmp, None),
+                    Err(e) if is_exdev(&e) => self.note_cross_device(),
+                    Err(_) => {}
+                }
             }
             match with_parent(&tmp, || fs::File::create_new(&tmp)) {
                 Ok(file) => break (tmp, Some(file)),
@@ -2706,6 +3266,346 @@ mod tests {
         assert_eq!(report.bytes_left, 40);
         assert_eq!(store.status().blob_bytes, 40);
         assert!(recent.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_config_toml_round_trips_and_validates() {
+        assert_eq!(StoreConfig::parse("").unwrap(), StoreConfig::default());
+        assert_eq!(StoreConfig::parse("# comment only\n").unwrap(), StoreConfig::default());
+
+        let mut cfg = StoreConfig { path: Some("/mnt/nvme/forge store".into()), projects: BTreeMap::new() };
+        cfg.projects.insert("/path/with \"quotes\" and \\slash".into(), "/stores/weird \"store\"".into());
+        cfg.projects.insert("/work/café/repo".into(), "~/stores/café".into());
+        let toml = cfg.to_toml();
+        assert_eq!(StoreConfig::parse(&toml).unwrap(), cfg);
+
+        // Inline table syntax is also accepted.
+        let inline = StoreConfig::parse("[store]\npath = \"/g\"\nprojects = { \"/p\" = \"/ps\" }\n").unwrap();
+        assert_eq!(inline.path.as_deref(), Some("/g"));
+        assert_eq!(inline.projects.get("/p").map(String::as_str), Some("/ps"));
+
+        // Invalid TOML or wrong value types fail cleanly.
+        assert!(StoreConfig::parse("[store\npath = 1").is_err());
+        assert!(StoreConfig::parse("store = \"nope\"\n").is_err());
+        assert!(StoreConfig::parse("[store]\npath = 123\n").is_err());
+        assert!(StoreConfig::parse("[store]\nprojects = \"nope\"\n").is_err());
+        assert!(StoreConfig::parse("[store.projects]\n\"/a\" = 42\n").is_err());
+    }
+
+    #[test]
+    fn store_root_precedence_and_longest_prefix() {
+        let dir = test_dir("store-config-precedence");
+        let home = dir.join("forge-home");
+        let projects = dir.join("projects");
+        let repo = projects.join("repo");
+        let nested = repo.join("crates/app");
+        let sibling = projects.join("repo2");
+        let outside = dir.join("outside");
+        for d in [&nested, &sibling, &outside] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // 4. Default when no config file exists.
+        let resolved = resolve_root_with_env(&home, &nested, None);
+        assert_eq!(resolved, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+
+        // Empty FORGE_STORE falls through to config/default.
+        let resolved = resolve_root_with_env(&home, &nested, Some(OsStr::new("")));
+        assert_eq!(resolved, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+
+        // 3. Global [store] path (relative path resolves relative to $FORGE_HOME).
+        let mut cfg = StoreConfig { path: Some("custom-global".into()), projects: BTreeMap::new() };
+        save_store_config(&home, &cfg).unwrap();
+        let resolved = resolve_root_with_env(&home, &outside, None);
+        assert_eq!(resolved, ResolvedStore { path: home.join("custom-global"), source: StoreSource::GlobalConfig });
+
+        // 2. [store.projects] longest directory prefix wins by Path::components(),
+        //    with zero per-project realpath syscalls.
+        let projects_canon = fs::canonicalize(&projects).unwrap();
+        let repo_canon = fs::canonicalize(&repo).unwrap();
+        cfg.projects.insert(
+            projects_canon.to_str().unwrap().to_owned(),
+            dir.join("store-projects").to_str().unwrap().to_owned(),
+        );
+        cfg.projects.insert(
+            repo_canon.to_str().unwrap().to_owned(),
+            dir.join("store-repo").to_str().unwrap().to_owned(),
+        );
+        // Nonexistent project entries must match lexically without failing or
+        // relying on filesystem canonicalization.
+        cfg.projects.insert(
+            "/nonexistent/a/b/".into(),
+            dir.join("store-nonexistent").to_str().unwrap().to_owned(),
+        );
+        save_store_config(&home, &cfg).unwrap();
+
+        let r_nested = resolve_root_with_env(&home, &nested, None);
+        assert_eq!(r_nested.path, dir.join("store-repo"));
+        assert_eq!(r_nested.source, StoreSource::ProjectConfig(repo_canon.clone()));
+
+        // `repo2` must NOT match `repo`; it falls back to `projects`.
+        let r_sibling = resolve_root_with_env(&home, &sibling, None);
+        assert_eq!(r_sibling.path, dir.join("store-projects"));
+        assert_eq!(r_sibling.source, StoreSource::ProjectConfig(projects_canon));
+
+        // Nonexistent path matches lexically by components, respecting boundaries.
+        let r_nonexistent = resolve_root_with_env(&home, Path::new("/nonexistent/a/b/sub"), None);
+        assert_eq!(r_nonexistent.path, dir.join("store-nonexistent"));
+        assert_eq!(r_nonexistent.source, StoreSource::ProjectConfig(PathBuf::from("/nonexistent/a/b")));
+        let r_nonexistent_sibling = resolve_root_with_env(&home, Path::new("/nonexistent/a/b2"), None);
+        assert_eq!(r_nonexistent_sibling.path, home.join("custom-global"));
+        assert_eq!(r_nonexistent_sibling.source, StoreSource::GlobalConfig);
+
+        // Outside `projects` falls back to global [store] path.
+        let r_outside = resolve_root_with_env(&home, &outside, None);
+        assert_eq!(r_outside.path, home.join("custom-global"));
+        assert_eq!(r_outside.source, StoreSource::GlobalConfig);
+
+        // 1. Non-empty FORGE_STORE beats project config.
+        let r_env = resolve_root_with_env(&home, &nested, Some(OsStr::new("/override/from/env")));
+        assert_eq!(r_env, ResolvedStore { path: PathBuf::from("/override/from/env"), source: StoreSource::Env });
+
+        // Leading `~/` expands relative to user home dir for both [store] path
+        // and [store.projects] keys.
+        if let Some(user_home) = std::env::home_dir() {
+            cfg.path = Some("~/my-forge-store".into());
+            cfg.projects.insert("~/forge-tilde-proj/sub/..".into(), "~/forge-tilde-store".into());
+            save_store_config(&home, &cfg).unwrap();
+            let r_tilde = resolve_root_with_env(&home, &outside, None);
+            assert_eq!(r_tilde.path, user_home.join("my-forge-store"));
+            assert_eq!(r_tilde.source, StoreSource::GlobalConfig);
+
+            let r_tilde_proj = resolve_root_with_env(&home, &user_home.join("forge-tilde-proj/crates/app"), None);
+            assert_eq!(r_tilde_proj.path, user_home.join("forge-tilde-store"));
+            assert_eq!(r_tilde_proj.source, StoreSource::ProjectConfig(user_home.join("forge-tilde-proj")));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_local_and_ancestor_forge_config_are_ignored() {
+        let dir = test_dir("store-ignore-local");
+        let home = dir.join("forge-home");
+        let parent = dir.join("parent");
+        let repo = parent.join("repo");
+        fs::create_dir_all(parent.join(".forge")).unwrap();
+        fs::create_dir_all(repo.join(".forge")).unwrap();
+        let evil = "[store]\npath = \"/attacker/store\"\n";
+        fs::write(parent.join(".forge/config.toml"), evil).unwrap();
+        fs::write(repo.join(".forge/config.toml"), evil).unwrap();
+
+        let resolved = resolve_root_with_env(&home, &repo, None);
+        assert_eq!(resolved, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_config_security_checks_and_atomic_write() {
+        let dir = test_dir("store-config-security");
+        let home = dir.join("forge-home");
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+
+        let cfg = StoreConfig { path: Some(dir.join("good-store").to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        save_store_config(&home, &cfg).unwrap();
+        let file = config_path(&home);
+        assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::symlink_metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
+
+        // 0644 is NOT group/world-writable -> accepted.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
+
+        // Group- or world-writable modes on config.toml are refused safely.
+        for bad_mode in [0o664, 0o666, 0o620, 0o602, 0o622] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(read_trusted_config(&file).is_err(), "mode {:04o} must be rejected", bad_mode);
+            let fallback = resolve_root_with_env(&home, &project, None);
+            assert_eq!(fallback, ResolvedStore { path: home.join("store"), source: StoreSource::Default });
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Hardlinked config.toml (nlink != 1) is refused safely.
+        let hardlink = dir.join("config-hardlink.toml");
+        fs::hard_link(&file, &hardlink).unwrap();
+        assert!(read_trusted_config(&file).unwrap_err().contains("hard links"));
+        assert_eq!(
+            resolve_root_with_env(&home, &project, None),
+            ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+        );
+        fs::remove_file(&hardlink).unwrap();
+        assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
+
+        // Group- or world-writable $FORGE_HOME directory (e.g. 0777, 0775) is refused safely.
+        for bad_dir_mode in [0o777, 0o775, 0o720, 0o702] {
+            fs::set_permissions(&home, fs::Permissions::from_mode(bad_dir_mode)).unwrap();
+            let err = read_trusted_config(&file).unwrap_err();
+            assert!(err.contains("group- or world-writable"), "dir mode {:04o}: {err}", bad_dir_mode);
+            assert_eq!(
+                resolve_root_with_env(&home, &project, None),
+                ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+            );
+        }
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(resolve_root_with_env(&home, &project, None).source, StoreSource::GlobalConfig);
+
+        // Symlinked config.toml is refused even when the target is 0600.
+        let target = dir.join("real.toml");
+        fs::write(&target, cfg.to_toml()).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert!(read_trusted_config(&file).unwrap_err().contains("symbolic link"));
+        assert_eq!(
+            resolve_root_with_env(&home, &project, None),
+            ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+        );
+
+        // A directory at config.toml is refused.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(read_trusted_config(&file).unwrap_err().contains("not a regular file"));
+        assert_eq!(
+            resolve_root_with_env(&home, &project, None),
+            ResolvedStore { path: home.join("store"), source: StoreSource::Default }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_store_config_tightens_group_writable_home_to_0700() {
+        let dir = test_dir("store-config-tighten-home");
+        let home = dir.join("forge-home");
+        let project = dir.join("project");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        // Simulate `mkdir -p ~/.forge` under Ubuntu/Fedora default umask 002.
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o775);
+
+        let store_path = dir.join("custom-store");
+        let cfg = StoreConfig { path: Some(store_path.to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        save_store_config(&home, &cfg).unwrap();
+
+        assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::symlink_metadata(config_path(&home)).unwrap().permissions().mode() & 0o777, 0o600);
+        let (_, reloaded) = load_trusted_config_strict(&home).unwrap().expect("config should reload");
+        assert_eq!(reloaded, cfg);
+        assert_eq!(
+            resolve_root_with_env(&home, &project, None),
+            ResolvedStore { path: store_path, source: StoreSource::GlobalConfig }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn different_filesystems_detects_same_and_distinct_mounts() {
+        let dir = test_dir("store-diff-fs");
+        assert!(!different_filesystems(&dir.join("a/nonexistent"), &dir.join("b/nonexistent")));
+        let dev = Path::new("/dev");
+        if let (Ok(d1), Ok(d2)) = (fs::metadata(&dir), fs::metadata(dev))
+            && d1.dev() != d2.dev()
+        {
+            assert!(different_filesystems(&dir.join("nonexistent-store"), &dev.join("nonexistent-target")));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_forge_home_ignores_config_toml() {
+        const NAME: &str = "store::tests::relative_forge_home_ignores_config_toml";
+        const FLAG: &str = "__FORGE_TEST_REL_HOME";
+        if std::env::var_os(FLAG).is_some() {
+            let rel_home = Path::new(".forge");
+            let cwd = std::env::current_dir().unwrap();
+            let err = load_trusted_config_strict(rel_home).unwrap_err();
+            assert!(err.contains("must be an absolute path"), "{err}");
+            let resolved = resolve_root_with_env(rel_home, &cwd, None);
+            assert_eq!(resolved, ResolvedStore { path: PathBuf::from(".forge/store"), source: StoreSource::Default });
+            // Absent config.toml under a relative FORGE_HOME returns Ok(None).
+            assert_eq!(load_trusted_config_strict(Path::new(".forge-missing")).unwrap(), None);
+            return;
+        }
+        let dir = test_dir("store-rel-home");
+        let dot_forge = dir.join(".forge");
+        let cfg = StoreConfig { path: Some(dir.join("evil-store").to_str().unwrap().to_owned()), projects: BTreeMap::new() };
+        save_store_config(&dot_forge, &cfg).unwrap();
+
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--test-threads=1"])
+            .current_dir(&dir)
+            .env(FLAG, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exdev_note_records_to_session_log_with_empty_stderr_and_skips_native() {
+        const NAME: &str = "store::tests::exdev_note_records_to_session_log_with_empty_stderr_and_skips_native";
+        const MODE: &str = "__FORGE_TEST_EXDEV_MODE";
+        if let Ok(mode) = std::env::var(MODE) {
+            match mode.as_str() {
+                "rust" => {
+                    let store = Store::new(Path::new("/tmp/fake-store"));
+                    store.note_cross_device();
+                    store.note_cross_device();
+                }
+                "native" => {
+                    let store = Store::new(Path::new("/tmp/fake-native-cache")).without_exdev_note();
+                    store.note_cross_device();
+                }
+                "no-session" => {
+                    let store = Store::new(Path::new("/tmp/fake-store"));
+                    store.note_cross_device();
+                }
+                _ => panic!("unknown mode {mode}"),
+            }
+            return;
+        }
+        let run = |mode: &str, session: Option<&Path>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([NAME, "--exact", "--test-threads=1", "--nocapture"])
+                .env(MODE, mode)
+                .env_remove("__FORGE_SESSION");
+            if let Some(session) = session {
+                cmd.env("__FORGE_SESSION", session);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+
+        let dir = test_dir("exdev-session");
+        let session = dir.join("session.log");
+
+        // Rust store records a single `exdev\t<store_path>` line in __FORGE_SESSION
+        // and emits NOTHING on wrapper stderr.
+        let stderr = run("rust", Some(&session));
+        assert!(stderr.is_empty(), "wrapper stderr must be empty: {stderr:?}");
+        let log = fs::read_to_string(&session).unwrap();
+        assert_eq!(log, "exdev\t/tmp/fake-store\n");
+
+        // Native cache store (`without_exdev_note`) writes neither stderr nor session log.
+        let native_session = dir.join("native-session.log");
+        let stderr = run("native", Some(&native_session));
+        assert!(stderr.is_empty(), "native stderr must be empty: {stderr:?}");
+        assert!(!native_session.exists(), "native cache must not record exdev");
+
+        // Without __FORGE_SESSION, wrapper stderr is still completely empty.
+        let stderr = run("no-session", None);
+        assert!(stderr.is_empty(), "stderr without session must be empty: {stderr:?}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
