@@ -14,6 +14,7 @@
 //! touches the network. Advisories are matched against every crates.io
 //! package of the lock file with Cargo's version ranges (`semver.rs`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
@@ -237,6 +238,16 @@ impl Lockfile {
             }
         }
         vec![i]
+    }
+
+    /// The local package of this name, using the manifest's version when
+    /// several path packages share it.
+    pub fn local_package(&self, name: &str, version: Option<&str>) -> Option<usize> {
+        let local: Vec<usize> = self.packages.iter().enumerate().filter(|(_, p)| p.source.is_none() && p.name == name).map(|(i, _)| i).collect();
+        match local.as_slice() {
+            [i] => Some(*i),
+            _ => local.into_iter().find(|&i| version == Some(self.packages[i].version.as_str())),
+        }
     }
 }
 
@@ -698,39 +709,49 @@ pub struct PackageMeta {
     pub repository: Option<String>,
 }
 
-fn package_meta(manifest: &Path, workspace: Option<&toml_edit::Document<String>>) -> Option<(String, PackageMeta)> {
-    let doc = toml_edit::Document::parse(fs::read_to_string(manifest).ok()?).ok()?;
+fn package_meta(dir: &Path) -> Option<(String, Option<String>, PackageMeta)> {
+    let read = |dir: &Path| dir.join("Cargo.toml").is_file().then(|| crate::front::read_manifest(dir)).flatten();
+    let doc = read(dir)?;
     let pkg = doc.get("package")?.as_table_like()?;
     let name = pkg.get("name")?.as_str()?.to_string();
-    let inherited = |k: &str| -> Option<String> {
-        let item = pkg.get(k)?;
-        if let Some(s) = item.as_str() {
-            return Some(s.to_string());
+    let workspace = std::cell::LazyCell::new(|| {
+        let parents = dir.ancestors().skip(1).filter_map(|p| Some((p, Cow::Owned(read(p)?))));
+        for (dir, doc) in std::iter::once((dir, Cow::Borrowed(&doc))).chain(parents) {
+            if doc.contains_key("workspace") {
+                return Some(doc);
+            }
+            if let Some(path) = doc.get("package").and_then(|p| p.get("workspace")).and_then(|v| v.as_str()) {
+                return read(&dir.join(path)).map(Cow::Owned);
+            }
         }
-        // `license.workspace = true`
-        let ws = workspace.or(doc.get("workspace").map(|_| &doc))?;
-        ws.get("workspace")?.get("package")?.get(k)?.as_str().map(str::to_string)
+        None
+    });
+    let field = |key: &str| -> Option<String> {
+        let item = pkg.get(key)?;
+        if item.get("workspace").and_then(|v| v.as_bool()) == Some(true) {
+            workspace.as_ref()?.get("workspace")?.get("package")?.get(key)?.as_str().map(str::to_string)
+        } else {
+            item.as_str().map(str::to_string)
+        }
     };
+    let version = if pkg.contains_key("version") { field("version") } else { Some("0.0.0".to_string()) };
     let meta = PackageMeta {
-        license: inherited("license"),
+        license: field("license"),
         license_file: pkg.get("license-file").is_some(),
-        description: inherited("description"),
-        repository: inherited("repository"),
+        description: field("description"),
+        repository: field("repository"),
     };
-    Some((name, meta))
+    Some((name, version, meta))
 }
 
-/// The manifests of the packages under `root` (workspace members and path
-/// dependencies), by package name.
-fn local_manifests(root: &Path) -> HashMap<String, PathBuf> {
+/// Package metadata from workspace members and path dependencies under `root`.
+fn local_packages(root: &Path) -> HashMap<PackageKey, Option<PackageMeta>> {
     let mut found = HashMap::new();
     let mut stack = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
-        let manifest = dir.join("Cargo.toml");
-        if manifest.is_file()
-            && let Some(name) = fs::read_to_string(&manifest).ok().and_then(|t| toml_edit::Document::parse(t).ok()).and_then(|d| d.get("package")?.get("name")?.as_str().map(str::to_string))
-        {
-            found.entry(name).or_insert(manifest);
+        if let Some((name, Some(version), meta)) = package_meta(&dir) {
+            // The lockfile cannot distinguish two local manifests with the same name and version.
+            found.entry((name, version, None)).and_modify(|m| *m = None).or_insert(Some(meta));
         }
         if depth >= 6 {
             continue;
@@ -753,22 +774,22 @@ fn local_manifests(root: &Path) -> HashMap<String, PathBuf> {
 /// Where each lock file package's manifest is: under the workspace, or
 /// in Cargo's registry sources. Packages not downloaded yet are absent.
 pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<PackageKey, PackageMeta> {
-    let ws = fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|t| toml_edit::Document::parse(t).ok());
-    let local = local_manifests(root);
+    let local = local_packages(root);
     let registries: Vec<PathBuf> = fs::read_dir(cargo_home().join("registry/src")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     let mut out = HashMap::new();
     for p in &lock.packages {
-        let manifest = match &p.source {
-            None => local.get(&p.name).cloned(),
+        let key = package_key(p);
+        let meta = match &p.source {
+            None => local.get(&key).cloned().flatten(),
             // Cargo unpacks crates.io sources under `registry/src`; other
             // registries are not told apart there, so they are left out.
             Some(src) if is_crates_io(src) && valid_crate_name(&p.name) && Version::parse(&p.version).is_some() => {
-                registries.iter().filter(|r| r.file_name().is_some_and(|n| n.to_string_lossy().starts_with("index.crates.io-") || n.to_string_lossy().starts_with("github.com-"))).map(|r| r.join(format!("{}-{}/Cargo.toml", p.name, p.version))).find(|m| m.is_file())
+                registries.iter().filter(|r| r.file_name().is_some_and(|n| n.to_string_lossy().starts_with("index.crates.io-") || n.to_string_lossy().starts_with("github.com-"))).map(|r| r.join(format!("{}-{}", p.name, p.version))).find_map(|dir| package_meta(&dir).map(|(_, _, meta)| meta))
             }
             Some(_) => None,
         };
-        if let Some((_, meta)) = manifest.and_then(|m| package_meta(&m, ws.as_ref())) {
-            out.insert(package_key(p), meta);
+        if let Some(meta) = meta {
+            out.insert(key, meta);
         }
     }
     out
@@ -818,18 +839,18 @@ pub enum SbomFormat {
 }
 
 /// The workspace members first (the root package leading), then the rest.
-fn sbom_order(lock: &Lockfile, root_name: Option<&str>) -> Vec<usize> {
+fn sbom_order(lock: &Lockfile, root: Option<usize>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..lock.packages.len()).collect();
     order.sort_by_key(|&i| {
         let p = &lock.packages[i];
-        (Some(p.name.as_str()) != root_name || p.source.is_some(), p.source.is_some(), p.name.clone(), Version::parse(&p.version))
+        (Some(i) != root, p.source.is_some(), p.name.clone(), Version::parse(&p.version))
     });
     order
 }
 
-pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMap<PackageKey, PackageMeta>, root_name: Option<&str>) -> Value {
+pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMap<PackageKey, PackageMeta>, root: Option<usize>) -> Value {
     let edges = lock.edges();
-    let order = sbom_order(lock, root_name);
+    let order = sbom_order(lock, root);
     // Unique references: two packages may share name and version.
     let mut refs = vec![String::new(); lock.packages.len()];
     let mut used = HashSet::new();
@@ -846,7 +867,6 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
     let meta = |i: usize| metas.get(&package_key(&lock.packages[i]));
     let uuid = content_uuid(lock_text.as_bytes());
     let tool_version = env!("CARGO_PKG_VERSION");
-    let root = root_name.and_then(|n| order.iter().copied().find(|&i| lock.packages[i].name == n && lock.packages[i].source.is_none()));
     match format {
         SbomFormat::CycloneDx => {
             let component = |i: usize, kind: &str| {
@@ -1082,14 +1102,11 @@ fn audit(o: &Opts) -> Result<i32, String> {
     let lock_text = fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let lock = parse_lockfile(&lock_text).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let root = lock_path.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).unwrap_or(Path::new(".")).to_path_buf();
-    let root_name = fs::read_to_string(root.join("Cargo.toml"))
-        .ok()
-        .and_then(|t| toml_edit::Document::parse(t).ok())
-        .and_then(|d| d.get("package")?.get("name")?.as_str().map(str::to_string));
     let metas = if o.licenses || o.sbom.is_some() { package_metas(&lock, &root) } else { HashMap::new() };
 
     if let Some(format) = o.sbom {
-        let doc = sbom(format, &lock, &lock_text, &metas, root_name.as_deref());
+        let root_package = package_meta(&root).and_then(|(name, version, _)| lock.local_package(&name, version.as_deref()));
+        let doc = sbom(format, &lock, &lock_text, &metas, root_package);
         let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
         match &o.sbom_out {
             Some(out) => {
@@ -1555,7 +1572,7 @@ A bug in `insert_many` ...
     #[test]
     fn cyclonedx_sbom_is_complete() {
         let l = parse_lockfile(LOCK_V4).unwrap();
-        let b = sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some("app"));
+        let b = sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some(0));
         assert_eq!(b["bomFormat"], "CycloneDX");
         assert_eq!(b["specVersion"], "1.5");
         let serial = b["serialNumber"].as_str().unwrap();
@@ -1578,13 +1595,13 @@ A bug in `insert_many` ...
         let refs: HashSet<&str> = comps.iter().chain([&b["metadata"]["component"]]).map(|c| c["bom-ref"].as_str().unwrap()).collect();
         assert!(deps.iter().all(|d| refs.contains(d["ref"].as_str().unwrap()) && d["dependsOn"].as_array().unwrap().iter().all(|r| refs.contains(r.as_str().unwrap()))));
         // Same lock file, same serial number.
-        assert_eq!(sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some("app"))["serialNumber"], b["serialNumber"]);
+        assert_eq!(sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some(0))["serialNumber"], b["serialNumber"]);
     }
 
     #[test]
     fn spdx_sbom_is_complete() {
         let l = parse_lockfile(LOCK_V4).unwrap();
-        let d = sbom(SbomFormat::Spdx, &l, LOCK_V4, &metas(), Some("app"));
+        let d = sbom(SbomFormat::Spdx, &l, LOCK_V4, &metas(), Some(0));
         assert_eq!(d["spdxVersion"], "SPDX-2.3");
         assert_eq!(d["dataLicense"], "CC0-1.0");
         assert_eq!(d["SPDXID"], "SPDXRef-DOCUMENT");
@@ -1648,5 +1665,65 @@ A bug in `insert_many` ...
             let _ = parse_lockfile(&doc);
             let _ = parse_advisory(&doc, false);
         }
+    }
+
+    #[test]
+    fn two_local_packages_of_one_name_keep_their_own_manifest() {
+        let dir = crate::store::test_dir("audit-local-dup");
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("Cargo.toml", "[workspace]
+members = [\"app\"]
+exclude = [\"vendor/old\", \"vendor/new\", \"owner\"]
+[workspace.package]
+version = \"0.3.0\"
+license = \"Apache-2.0\"
+");
+        write("app/Cargo.toml", "[package]
+name = \"app\"
+version.workspace = true
+license.workspace = true
+");
+        write("vendor/old/Cargo.toml", "[package]
+name = \"dup\"
+version.workspace = true
+license.workspace = true
+[workspace.package]
+version = \"0.1.0\"
+license = \"MIT\"
+");
+        write("vendor/new/Cargo.toml", "[package]
+name = \"container\"
+workspace = \"../../owner\"
+version.workspace = true
+");
+        write("vendor/new/member/Cargo.toml", "[package]
+name = \"dup\"
+version.workspace = true
+license.workspace = true
+");
+        write("owner/Cargo.toml", "[workspace]
+members = [\"../vendor/new\", \"../vendor/new/member\"]
+[workspace.package]
+version = \"0.2.0\"
+license = \"GPL-3.0-only\"
+");
+        let pkg = |name: &str, version: &str| LockPackage { name: name.into(), version: version.into(), source: None, checksum: None, dependencies: vec![] };
+        let lock = Lockfile { version: 4, packages: vec![pkg("app", "0.3.0"), pkg("dup", "0.1.0"), pkg("dup", "0.2.0")] };
+        let metas = package_metas(&lock, &dir);
+        let license = |p: &LockPackage| metas.get(&package_key(p)).and_then(|m| m.license.clone());
+        assert_eq!(license(&lock.packages[1]).as_deref(), Some("MIT"));
+        assert_eq!(license(&lock.packages[2]).as_deref(), Some("GPL-3.0-only"));
+        // A workspace-inherited version still finds its manifest.
+        assert_eq!(license(&lock.packages[0]).as_deref(), Some("Apache-2.0"));
+        // A version outside the scanned tree must not borrow the remaining version's license.
+        fs::remove_file(dir.join("vendor/new/member/Cargo.toml")).unwrap();
+        let metas = package_metas(&lock, &dir);
+        assert!(metas.contains_key(&package_key(&lock.packages[1])));
+        assert!(!metas.contains_key(&package_key(&lock.packages[2])));
+        let _ = fs::remove_dir_all(dir);
     }
 }
