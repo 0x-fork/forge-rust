@@ -44,10 +44,10 @@ fn assemble(triple: &str, text: &str) -> Result<Arc<Assembled>, &'static str> {
     r
 }
 
-struct TempDir(std::path::PathBuf);
+pub(crate) struct TempDir(std::path::PathBuf);
 
 impl TempDir {
-    fn new() -> Result<Self, &'static str> {
+    pub(crate) fn new() -> Result<Self, &'static str> {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +74,11 @@ impl TempDir {
             }
         }
         Err("cannot create temporary directory for inline assembly")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
     }
 }
 
@@ -221,8 +226,11 @@ pub(super) fn codegen<'tcx>(
         return Outcome::OutOfLine("it may unwind");
     }
     for (op, o) in ops.iter().zip(operands) {
+        if matches!(op, Op::Reg(r) if r.is_wide_vector()) {
+            return Outcome::OutOfLine("a wide vector operand");
+        }
         let carries = matches!(o, InlineAsmOperand::In { .. } | InlineAsmOperand::InOut { .. } | InlineAsmOperand::Out { place: Some(_), .. });
-        if carries && matches!(op, Op::Reg(r) if r.n == if r.vector { 15 } else { 11 }) {
+        if carries && matches!(op, Op::Reg(r) if r.n == if r.is_vector() { 15 } else { 11 }) {
             return Outcome::OutOfLine("an operand is in r11 or xmm15");
         }
     }
@@ -266,7 +274,7 @@ pub(super) fn codegen<'tcx>(
         if let Some(value) = input {
             let v = codegen_operand(fx, value);
             let Some((carrier, mut v)) = to_carrier(fx, v, r.class()) else { return Outcome::Failed };
-            let ty = if r.vector { carrier } else { Type::I64 };
+            let ty = if r.is_vector() { carrier } else { Type::I64 };
             if ty != carrier {
                 v = fx.bcx.int_cast(v, ty, false);
             }
@@ -277,12 +285,12 @@ pub(super) fn codegen<'tcx>(
         if let Some(place) = output {
             let place = codegen_place(fx, place);
             let Some(carrier) = carrier_of(fx, place.layout(), r.class()) else { return Outcome::Failed };
-            let ty = if r.vector { carrier } else { Type::I64 };
+            let ty = if r.is_vector() { carrier } else { Type::I64 };
             let _ = write!(desc, "_o{}{}", letter(ty), r.n);
             rets.push(ty);
             outs.push(place);
         } else if clobbered {
-            let _ = write!(desc, "_k{}{}", if r.vector { 'x' } else { 'g' }, r.n);
+            let _ = write!(desc, "_k{}{}", if r.is_vector() { 'x' } else { 'g' }, r.n);
         }
     }
     for &k in &referenced {
