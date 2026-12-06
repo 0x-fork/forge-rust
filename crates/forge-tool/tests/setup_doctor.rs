@@ -815,3 +815,53 @@ fn rustc_bootstrap_minus_one_falls_back_cleanly_to_llvm() {
     assert!(!out.stdout.contains("-Zcodegen-backend="), "{}", out.stdout);
     assert!(!out.stdout.contains("-Zthreads="), "{}", out.stdout);
 }
+
+#[test]
+fn directory_flag_uses_target_projects_toolchain_profile_and_config() {
+    let f = Fixture::new("dir-flag");
+    f.setup();
+    let stable_driver = "1122334455667788";
+    let stable_plugin = f.0.join("stable-plugin").join(PLUGIN);
+    fs::create_dir_all(stable_plugin.parent().unwrap()).unwrap();
+    fs::write(&stable_plugin, format!("\0@rpath/librustc_driver-{stable_driver}.{DLL}\0")).unwrap();
+    let dir = f.toolchain_dir("1.100.1");
+    let version = format!("rustc 1.100.1 (20ddd0171 2026-11-25)\\ncommit-hash: 20ddd0171\\nhost: {HOST}\\nrelease: 1.100.1\\n");
+    script(&dir.join("bin/rustc"), &format!("if [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\necho \"rustc $*\""));
+    script(
+        &dir.join("bin/cargo"),
+        "if [ \"$1\" = -vV ]; then echo 'cargo 1.100.1'; exit 0; fi\n\
+         echo \"toolchain=$RUSTUP_TOOLCHAIN lto=${FORGE_LTO:-unset} rel_lto=${CARGO_PROFILE_RELEASE_LTO:-unset} unwind=${__FORGE_UNWIND:-unset} rustdocflags=${CARGO_ENCODED_RUSTDOCFLAGS:-unset}\"",
+    );
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    fs::write(dir.join("lib").join(format!("librustc_driver-{stable_driver}.{DLL}")), "").unwrap();
+    assert_eq!(f.forge(&["setup", "--backend", stable_plugin.to_str().unwrap()], &[]).code, 0);
+
+    // Caller directory has nightly and no release profile overrides.
+    fs::write(f.0.join("project/rust-toolchain.toml"), format!("[toolchain]\nchannel = \"{PINNED}\"\n")).unwrap();
+    let target = f.0.join("other");
+    fs::create_dir_all(target.join(".cargo")).unwrap();
+    fs::write(target.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.100.1\"\n").unwrap();
+    fs::write(target.join("Cargo.toml"), "[package]\nname = \"other\"\nversion = \"0.1.0\"\n[profile.release]\npanic = \"abort\"\nlto = \"off\"\n").unwrap();
+    fs::write(target.join(".cargo/config.toml"), "[build]\nrustdocflags = [\"--cfg\", \"docsrs\"]\n").unwrap();
+
+    let build = f.forge(&["-Z", "unstable-options", "-C", "../other", "build", "--release", "--no-store"], &[]);
+    assert_eq!(build.code, 0, "{}{}", build.stdout, build.stderr);
+    assert!(build.stdout.contains(&format!("toolchain=1.100.1-{HOST}")), "{}", build.stdout);
+    assert!(build.stdout.contains("lto=unset"), "{}", build.stdout);
+    assert!(build.stdout.contains("rel_lto=unset"), "{}", build.stdout);
+    assert!(build.stdout.contains("unwind=unset"), "{}", build.stdout);
+
+    // `-C child/..` canonicalizes before checking ancestor workspaces.
+    let nested = f.0.join("project/nested");
+    fs::create_dir_all(nested.join(".cargo")).unwrap();
+    fs::write(nested.join("Cargo.toml"), "[workspace]\n[profile.release]\nlto = true\n").unwrap();
+    fs::write(f.0.join("project/Cargo.toml"), "[package]\nname = \"caller\"\nversion = \"0.1.0\"\n[profile.release]\nlto = \"off\"\n").unwrap();
+    let back = f.forge(&["-Z", "unstable-options", "-C", "nested/..", "build", "--release", "--no-store"], &[]);
+    assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
+    assert!(!back.stdout.contains("FORGE_LTO=1"), "{}", back.stdout);
+
+    let test = f.forge(&["-Z", "unstable-options", "-C", "../other", "test", "--release", "--no-store"], &[]);
+    assert_eq!(test.code, 0, "{}{}", test.stdout, test.stderr);
+    assert!(test.stdout.contains("rustdocflags=unset"), "{}", test.stdout);
+    assert!(test.stderr.contains("rustdocflags are set in a cargo config"), "{}", test.stderr);
+}
