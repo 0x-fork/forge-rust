@@ -3,7 +3,8 @@
 //! | mode               | cargo `-j`     | `-Zthreads`          | macOS QoS |
 //! |--------------------|----------------|----------------------|-----------|
 //! | `eco`, or `auto` on battery | half the P-cores | 1         | utility   |
-//! | `auto` on AC (desktop, WSL, container) | cores − min(4, cores/4) (all cores if ≤ 4) | 2 (1 for LLVM units) | default |
+//! | `auto` on AC (`build`/`test`, desktop, WSL, container) | cores − min(4, cores/4) (all cores if ≤ 4) | 2 (1 for LLVM units) | default |
+//! | `auto` on AC (`check`/`clippy`/`doc`, desktop, WSL, container) | every core | min(4, cores) (1 for LLVM units) | default |
 //! | `max`, or `auto` in CI / headless Linux on AC | every core | 4 | default |
 //!
 //! `-j` on the command line, `FORGE_JOBS`, `CARGO_BUILD_JOBS` and cargo's
@@ -274,7 +275,12 @@ impl Budget {
         Budget { jobs: cores, threads, llvm_threads: threads, background: false }
     }
 
+    #[cfg(test)]
     pub fn of(mode: Mode, machine: &impl Machine) -> Budget {
+        Self::of_for(mode, false, machine)
+    }
+
+    pub fn of_for(mode: Mode, frontend_check: bool, machine: &impl Machine) -> Budget {
         let cores = machine.cores().max(1);
         match mode {
             Mode::Max => Self::max_budget(cores),
@@ -282,6 +288,13 @@ impl Budget {
             Mode::Auto if !machine.on_battery() => {
                 if machine.headless() {
                     Self::max_budget(cores)
+                } else if frontend_check {
+                    // Frontend-only commands (`check`, `c`, `clippy`, `doc`, `d`,
+                    // `rustdoc`, `fix`) are short bursts without heavy backend
+                    // codegen: use full AC concurrency while keeping
+                    // `llvm_threads = 1` so proc-macros and build scripts share
+                    // K1 store keys with `forge build`.
+                    Budget { jobs: cores, threads: cores.min(4), llvm_threads: 1, background: false }
                 } else {
                     // Reserve up to RESERVED_CORES proportionally on larger hosts so
                     // 2-4 core runners/containers/laptops are never throttled to -j 1.
@@ -538,6 +551,40 @@ mod tests {
         // 16+ cores still cap the interactive reservation at RESERVED_CORES (4).
         let big = Fake { battery: false, ci: false, headless: false, cores: 24, p_cores: 16 };
         assert_eq!(Budget::of(Mode::Auto, &big), Budget { jobs: 20, threads: 2, llvm_threads: 1, background: false });
+    }
+
+    #[test]
+    fn check_commands_use_full_ac_concurrency_with_shared_llvm_threads() {
+        let battery = Fake { battery: true, ..M4 };
+        let ci = Fake { ci: true, ..M4 };
+        let headless = Fake { headless: true, ..M4 };
+
+        let check_ac = Budget::of_for(Mode::Auto, true, &M4);
+        let codegen_ac = Budget::of_for(Mode::Auto, false, &M4);
+        assert_eq!(check_ac, Budget { jobs: 14, threads: 4, llvm_threads: 1, background: false });
+        assert_eq!(codegen_ac, Budget { jobs: 11, threads: 2, llvm_threads: 1, background: false });
+        // Proc-macros and build scripts built under `check` must keep the same
+        // `llvm_threads` as `build` so they share K1 store keys.
+        assert_eq!(check_ac.llvm_threads, codegen_ac.llvm_threads);
+
+        // Small hosts cap `-Zthreads` at `cores`.
+        for cores in [1, 2, 3, 4, 6, 8] {
+            let m = Fake { battery: false, ci: false, headless: false, cores, p_cores: cores };
+            assert_eq!(
+                Budget::of_for(Mode::Auto, true, &m),
+                Budget { jobs: cores, threads: cores.min(4), llvm_threads: 1, background: false },
+                "cores={cores}"
+            );
+        }
+
+        // Battery, explicit eco, max, CI, and headless Linux are unchanged.
+        let eco = Budget { jobs: 5, threads: 1, llvm_threads: 1, background: true };
+        assert_eq!(Budget::of_for(Mode::Auto, true, &battery), eco);
+        assert_eq!(Budget::of_for(Mode::Eco, true, &M4), eco);
+        let max = Budget { jobs: 14, threads: 4, llvm_threads: 4, background: false };
+        assert_eq!(Budget::of_for(Mode::Max, true, &M4), max);
+        assert_eq!(Budget::of_for(Mode::Auto, true, &ci), max);
+        assert_eq!(Budget::of_for(Mode::Auto, true, &headless), max);
     }
 
     #[test]

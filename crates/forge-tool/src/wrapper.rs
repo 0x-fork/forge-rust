@@ -591,7 +591,13 @@ impl<'a> Invocation<'a> {
         }
         files.sort_unstable();
         files.dedup();
-        files.iter().any(|p| fs::read(p).map_or(true, |data| contains(&data, b"CARGO_MANIFEST_")))
+        files.iter().any(|p| dylib_reads_manifest(p))
+    }
+
+    /// Can a downstream crate pass this unit's outputs via `--extern`?
+    /// Binaries, test harnesses, and build scripts cannot be `--extern`ed.
+    fn can_be_extern(&self) -> bool {
+        !self.is_test && self.crate_types.iter().any(|t| matches!(*t, "lib" | "rlib" | "proc-macro" | "dylib"))
     }
 
     fn output_stem(&self) -> String {
@@ -1256,6 +1262,42 @@ fn id_file(artifact: &Path) -> PathBuf {
     artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
 }
 
+fn manifest_reader_file(artifact: &Path) -> PathBuf {
+    let mut name = artifact.file_name().unwrap_or_default().to_os_string();
+    name.push(".manifest-reader");
+    artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
+}
+
+/// Checks whether a proc-macro dylib mentions `CARGO_MANIFEST_`, caching the
+/// boolean result alongside `.forge-ids` keyed on the dylib's Unix identity stamp
+/// so workspace crate edits do not re-read tens of megabytes of proc-macro dylibs.
+fn dylib_reads_manifest(path: &Path) -> bool {
+    let started = SystemTime::now();
+    let cache = manifest_reader_file(path);
+    if let Ok(md) = fs::metadata(path)
+        && store::settled(&md, started)
+        && let Some(cur_stamp) = extern_stamp(&md)
+        && let Ok(text) = fs::read_to_string(&cache)
+        && let Some(rest) = text.trim_end().strip_prefix("1\t")
+        && let Some((flag, recorded_stamp)) = rest.split_once('\t')
+        && recorded_stamp == cur_stamp
+    {
+        match flag {
+            "0" => return false,
+            "1" => return true,
+            _ => {}
+        }
+    }
+    let Ok((data, stamp)) = read_with_stamp(path) else {
+        return true;
+    };
+    let reads = contains(&data, b"CARGO_MANIFEST_");
+    if let Some(st) = stamp {
+        let _ = write_artifact_record(&cache, &format!("1\t{}\t{st}\n", reads as u8));
+    }
+    reads
+}
+
 fn stamp(md: &fs::Metadata) -> String {
     let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
     format!("{}\t{mtime}", md.len())
@@ -1284,7 +1326,7 @@ pub(crate) fn write_artifact_record(path: &Path, text: &str) -> io::Result<()> {
 
 /// Stable per-file identity stamp on Unix (including ctime, which user-space
 /// cannot reset when preserving mtime). Used only when [`store::settled`] holds.
-fn extern_stamp(md: &fs::Metadata) -> Option<String> {
+pub(crate) fn extern_stamp(md: &fs::Metadata) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1308,7 +1350,7 @@ fn extern_stamp(md: &fs::Metadata) -> Option<String> {
 
 /// Reads `path` and returns its bytes together with a verified stamp taken
 /// from the same open file descriptor when the path still points to it.
-fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
+pub(crate) fn read_with_stamp(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
     let mut file = fs::File::open(path)?;
     let md = file.metadata()?;
     let mut data = Vec::with_capacity(md.len() as usize);
@@ -1605,10 +1647,24 @@ fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<Stri
     h.hex()
 }
 
+struct HashedInput {
+    sha: String,
+    stamp: Option<String>,
+    read_started: SystemTime,
+    cargo_lint: Option<bool>,
+}
+
 /// Did rustc, for the unit recorded in `m`, read exactly what is on disk
 /// and in the environment now? `hashes` remembers the files already hashed:
-/// a crate edited many times has many manifests under one `K1`.
-fn inputs_match(m: &Manifest, paths: &Paths, var: impl Fn(&str) -> Option<String>, hashes: &mut HashMap<String, Option<String>>) -> bool {
+/// a crate edited many times has many manifests under one `K1`, and a miss
+/// reuses those digests when storing the new build.
+fn inputs_match(
+    m: &Manifest,
+    paths: &Paths,
+    clippy: bool,
+    var: impl Fn(&str) -> Option<String>,
+    hashes: &mut HashMap<String, Option<HashedInput>>,
+) -> bool {
     if !m.env.iter().all(|(k, v)| {
         let now = var(k);
         now.as_deref().map(|x| paths.norm(x)).as_deref() == v.as_deref()
@@ -1619,7 +1675,7 @@ fn inputs_match(m: &Manifest, paths: &Paths, var: impl Fn(&str) -> Option<String
     let mut missing: Vec<usize> = Vec::new();
     for (idx, (stored, sha)) in m.inputs.iter().enumerate() {
         if let Some(now) = hashes.get(stored) {
-            if now.as_deref() != Some(sha) {
+            if now.as_ref().map(|h| h.sha.as_str()) != Some(sha.as_str()) {
                 return false;
             }
         } else {
@@ -1631,8 +1687,14 @@ fn inputs_match(m: &Manifest, paths: &Paths, var: impl Fn(&str) -> Option<String
     let workers = if missing.len() >= 16 { missing.len().div_ceil(8).min(4) } else { 1 };
     let hash = |idx: usize| {
         let (stored, expected) = &m.inputs[idx];
-        let now = paths.resolve_input(stored).and_then(|p| file_sha(&p));
-        let ok = now.as_deref() == Some(expected.as_str());
+        let now = paths.resolve_input(stored).and_then(|p| {
+            let read_started = SystemTime::now();
+            let (data, stamp) = read_with_stamp(&p).ok()?;
+            let sha = sha256::hex_of(&data);
+            let cargo_lint = clippy.then(|| names_cargo_lint(&data));
+            Some(HashedInput { sha, stamp, read_started, cargo_lint })
+        });
+        let ok = now.as_ref().map(|h| h.sha.as_str()) == Some(expected.as_str());
         (stored, now, ok)
     };
     let mut all_ok = true;
@@ -1694,7 +1756,7 @@ fn json_string_field(line: &str, key: &str) -> Option<String> {
     Some(text)
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && memchr::memmem::find(hay, needle).is_some()
 }
 
@@ -2823,15 +2885,25 @@ impl Unit<'_> {
 
     /// Runs rustc, then records ids for the outputs and, unless `why_not`,
     /// stores them.
-    fn compile(&self, compiler: &[String], args: &[String], extra: &[String], mut why_not: Option<&'static str>) -> i32 {
+    fn compile(
+        &self,
+        compiler: &[String],
+        args: &[String],
+        extra: &[String],
+        mut why_not: Option<&'static str>,
+        prev_hashes: &HashMap<String, Option<HashedInput>>,
+    ) -> i32 {
+        let skip_outputs = why_not.is_some() && !self.inv.can_be_extern();
         let started = SystemTime::now();
         // NTFS and Linux coarse-clock filesystems (CLOCK_REALTIME_COARSE) can
         // timestamp a new output just before SystemTime::now(). Snapshot this
         // unit's names so such outputs still reach the manifest.
         #[cfg(any(windows, target_os = "linux"))]
-        let before = collect_outputs(self.inv, UNIX_EPOCH, &HashSet::new(), None).ok().map(|files| {
-            files.into_iter().map(|file| (file.path, file.modified)).collect::<HashMap<_, _>>()
-        });
+        let before = (!skip_outputs).then(|| {
+            collect_outputs(self.inv, UNIX_EPOCH, &HashSet::new(), None).ok().map(|files| {
+                files.into_iter().map(|file| (file.path, file.modified)).collect::<HashMap<_, _>>()
+            })
+        }).flatten();
         #[cfg(not(any(windows, target_os = "linux")))]
         let before = None;
         let clock = Instant::now();
@@ -2866,6 +2938,9 @@ impl Unit<'_> {
         // the metadata: write its id BEFORE forwarding the line, then run
         // leak scanning AFTER forwarding so dependents start immediately.
         let before_line = |line: &[u8]| -> Option<(PathBuf, Vec<u8>, String, String, SystemTime)> {
+            if skip_outputs {
+                return None;
+            }
             if contains(line, b"\"emit\":\"metadata\"")
                 && let Some(path) = std::str::from_utf8(line).ok().and_then(reported_artifact)
             {
@@ -2916,6 +2991,10 @@ impl Unit<'_> {
                 eprintln!("forge: cannot write {}: {e}", path.display());
                 return 1;
             }
+        }
+        if let Some(reason) = why_not && skip_outputs {
+            session_log(self.ctx, "miss", self.inv, 0, ms, reason);
+            return 0;
         }
         let reported = reported_outputs(self.inv, &String::from_utf8_lossy(&stderr_all));
         if reported.is_none() {
@@ -2986,7 +3065,7 @@ impl Unit<'_> {
         }
         let stored = match why_not {
             Some(reason) => Err(reason),
-            None => self.put(started, ms, recorded, &stderr_all, &stdout_all),
+            None => self.put(started, ms, recorded, &stderr_all, &stdout_all, prev_hashes),
         };
         match stored {
             Ok((method, shared)) => {
@@ -3000,7 +3079,15 @@ impl Unit<'_> {
 
     /// How the unit was stored, and whether other checkouts of the workspace
     /// can use it.
-    fn put(&self, started: SystemTime, ms: u64, outputs: Vec<(PathBuf, Output)>, stderr: &[u8], stdout: &[u8]) -> Result<(Method, bool), &'static str> {
+    fn put(
+        &self,
+        started: SystemTime,
+        ms: u64,
+        outputs: Vec<(PathBuf, Output)>,
+        stderr: &[u8],
+        stdout: &[u8],
+        prev_hashes: &HashMap<String, Option<HashedInput>>,
+    ) -> Result<(Method, bool), &'static str> {
         let dep_name = format!("{}.d", self.inv.output_stem());
         let dep_text = fs::read_to_string(self.inv.out_dir.join(&dep_name)).map_err(|_| "no dep-info")?;
         let (files, env_deps) = parse_depinfo(&dep_text);
@@ -3011,6 +3098,21 @@ impl Unit<'_> {
             // A file written while rustc ran may not be what rustc read.
             if md.modified().map_or(true, |t| t >= started) {
                 return Err("source changed during the build");
+            }
+            if let Some(Some(cached)) = prev_hashes.get(stored.as_ref())
+                && let Some(cached_stamp) = cached.stamp.as_deref()
+                && store::settled(&md, cached.read_started)
+                && extern_stamp(&md).as_deref() == Some(cached_stamp)
+                && (!self.clippy || cached.cargo_lint.is_some())
+            {
+                if self.clippy && cached.cargo_lint == Some(true) {
+                    return Err(CARGO_LINTS);
+                }
+                let stored = match stored {
+                    Cow::Borrowed(_) => file.as_ref().to_owned(),
+                    Cow::Owned(s) => s,
+                };
+                return Ok((stored, cached.sha.clone()));
             }
             let data = fs::read(&real).map_err(|_| "unreadable source file")?;
             if self.clippy && names_cargo_lint(&data) {
@@ -3147,7 +3249,7 @@ fn stdin_is_null() -> bool {
 /// The key of a question to rustc ([`probe`]), or `None` if `args` is not
 /// one whose answer only depends on what the key holds.
 fn probe_key(ctx: &Ctx, rustc: &str, args: &[String], env: impl Iterator<Item = (String, String)>) -> Option<String> {
-    let version = args.len() == 1 && args[0] == "-vV";
+    let version = matches!(args, [a] if a == "-vV");
     // `rustc - --crate-name ___ --print=file-names --print=cfg ...
     // [--target T] [RUSTFLAGS]`: the crate is the (empty) standard input.
     let mut target_info = args.first().is_some_and(|a| a == "-");
@@ -3633,23 +3735,29 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
     if !template_safe_path(&paths.target_dir) || !template_safe_path(&paths.out_dir) || paths.build_out.as_ref().is_some_and(|b| !template_safe_path(&b.0)) {
         why_not = why_not.or(Some("special characters in the target path"));
     }
+    let skip_store_work = why_not.is_some() && !inv.can_be_extern();
     let mut resolved = None;
-    if clippy {
-        // Run the file the key describes.
-        let driver = resolve_program(&compiler[0], Path::new(&cwd), std::env::var_os("PATH"));
-        if let Some(path) = driver.as_ref().and_then(|path| path.to_str()) {
-            resolved = Some([&[path.to_owned()], &compiler[1..]].concat());
+    let (k1, complete) = if skip_store_work {
+        (String::new(), false)
+    } else {
+        if clippy {
+            // Run the file the key describes.
+            let driver = resolve_program(&compiler[0], Path::new(&cwd), std::env::var_os("PATH"));
+            if let Some(path) = driver.as_ref().and_then(|path| path.to_str()) {
+                resolved = Some([&[path.to_owned()], &compiler[1..]].concat());
+            }
+            match clippy_key(driver.as_deref().filter(|_| resolved.is_some()), inv, Path::new(&cwd), |name| std::env::var_os(name)) {
+                Ok(digest) => hashed_extra.push(format!("clippy:{digest}")),
+                Err(reason) => why_not = why_not.or(Some(reason)),
+            }
         }
-        match clippy_key(driver.as_deref().filter(|_| resolved.is_some()), inv, Path::new(&cwd), |name| std::env::var_os(name)) {
-            Ok(digest) => hashed_extra.push(format!("clippy:{digest}")),
-            Err(reason) => why_not = why_not.or(Some(reason)),
+        let (k1, complete, missing_inputs) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
+        why_not = why_not.or(missing_inputs);
+        if inv.is_link() && !complete {
+            why_not = why_not.or(Some("a dependency was not built by forge"));
         }
-    }
-    let (k1, complete, missing_inputs) = level1_key(ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge);
-    why_not = why_not.or(missing_inputs);
-    if inv.is_link() && !complete {
-        why_not = why_not.or(Some("a dependency was not built by forge"));
-    }
+        (k1, complete)
+    };
     let store = Store::new(&ctx.store_root);
     // The backend keys whole-program objects and local library outputs on
     // their IR. Rustc still generates metadata specific to each checkout.
@@ -3673,11 +3781,11 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
         }
     }
     let unit = Unit { llvm_only_marker: marker, uses_forge, ctx, inv, paths: &paths, store: &store, k1, complete, sdkroot, clippy };
+    let mut hashes = HashMap::new();
     if why_not.is_none() {
-        let mut hashes = HashMap::new();
         let mut try_key = |key: &str| -> bool {
             for (path, m) in store.manifests(key) {
-                if inputs_match(&m, &paths, |k| std::env::var(k).ok(), &mut hashes) {
+                if inputs_match(&m, &paths, clippy, |k| std::env::var(k).ok(), &mut hashes) {
                     match unit.restore(key, &path, &m) {
                         Ok(()) => return true,
                         // An unsupported destination path or a file locked by
@@ -3697,7 +3805,7 @@ fn run_unit(ctx: &Ctx, inv: &Invocation, compiler: &[String], rargs: &[String], 
             return 0;
         }
     }
-    unit.compile(resolved.as_deref().unwrap_or(compiler), rargs, &extra, why_not)
+    unit.compile(resolved.as_deref().unwrap_or(compiler), rargs, &extra, why_not, &hashes)
 }
 
 #[cfg(test)]
@@ -4279,11 +4387,11 @@ mod tests {
 
         // One that is not there makes the unit incomplete.
         script("libfoo-abc.other");
-        assert_eq!(unit.compile(&compiler, &[], &[], None), 0);
+        assert_eq!(unit.compile(&compiler, &[], &[], None, &HashMap::new()), 0);
         assert_eq!(store.manifests(&k1).count(), 0);
 
         script("libfoo-abc.rmeta");
-        assert_eq!(unit.compile(&compiler, &[], &[], None), 0);
+        assert_eq!(unit.compile(&compiler, &[], &[], None, &HashMap::new()), 0);
         let (path, mut m) = store.manifests(&k1).next().unwrap();
         assert_eq!(m.outputs.iter().map(|o| o.rel.as_str()).collect::<Vec<_>>(), ["libfoo-abc.rmeta"]);
         let rmeta = inv.out_dir.join("libfoo-abc.rmeta");
@@ -5056,6 +5164,167 @@ mod tests {
         assert!(key(info, &[("Rust_Target_Path", "/specs")]).is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn manifest_reader_cache_hits_and_invalidates_on_change() {
+        let dir = store::test_dir("manifest-reader-cache");
+        let deps = dir.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let dylib = deps.join("libpm-0123456789abcdef.dylib");
+        fs::write(&dylib, b"plain proc-macro binary").unwrap();
+        // Ensure settled timestamp on coarse filesystems.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!dylib_reads_manifest(&dylib));
+        let cache = manifest_reader_file(&dylib);
+        let recorded = fs::read_to_string(&cache).unwrap();
+        assert!(recorded.starts_with("1\t0\t"), "{recorded}");
+
+        // Tamper the cached bool while preserving the stamp to prove the cache is consulted.
+        let tampered = recorded.replacen("1\t0\t", "1\t1\t", 1);
+        fs::write(&cache, tampered).unwrap();
+        assert!(dylib_reads_manifest(&dylib));
+
+        // Overwrite the dylib while preserving mtime: ctime/size change must invalidate cache.
+        let orig_mtime = fs::metadata(&dylib).unwrap().modified().unwrap();
+        fs::write(&dylib, b"plain proc-macro binary without manifest ref!").unwrap();
+        fs::File::options().write(true).open(&dylib).unwrap().set_modified(orig_mtime).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!dylib_reads_manifest(&dylib));
+
+        // Now include CARGO_MANIFEST_DIR and verify cache updates to true.
+        fs::write(&dylib, b"reads CARGO_MANIFEST_DIR at runtime").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(dylib_reads_manifest(&dylib));
+        assert!(fs::read_to_string(&cache).unwrap().starts_with("1\t1\t"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uncacheable_non_extern_unit_skips_forge_ids() {
+        let mut f = Fixture::new("skip-non-extern");
+        let session = f.dir.join("session");
+        fs::File::create_new(&session).unwrap();
+        f.ctx.session = Some(session.clone());
+        let t = &f.paths.target_dir;
+        let cmd = format!(
+            "--crate-name app --edition=2021 src/main.rs --crate-type bin --emit=dep-info,link \
+             -C incremental={t}/debug/incremental -C metadata=abc -C extra-filename=-abc \
+             --out-dir {t}/release/deps"
+        );
+        let inv = parse_invocation(&cmd).unwrap();
+        assert!(!inv.can_be_extern());
+        assert_eq!(inv.uncacheable, Some("incremental"));
+        let lib_test = format!("{} --test", f.cmdline());
+        assert!(!parse_invocation(&lib_test).unwrap().can_be_extern());
+        assert!(parse_invocation(&f.cmdline()).unwrap().can_be_extern());
+
+        let out = &f.paths.out_dir;
+        let script = format!("printf 'elf-binary' > {out}/app-abc; printf '{out}/app-abc: src/main.rs\\n' > {out}/app-abc.d");
+        let store = Store::new(&f.ctx.store_root);
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            ctx: &f.ctx,
+            inv: &inv,
+            paths: &f.paths,
+            store: &store,
+            k1: String::new(),
+            complete: false,
+            sdkroot: None,
+            clippy: false,
+        };
+        assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], inv.uncacheable, &HashMap::new()), 0);
+        assert!(!id_file(Path::new(&format!("{out}/app-abc"))).exists());
+        let log = fs::read_to_string(&session).unwrap();
+        assert!(log.contains("miss\tapp\t0\t") && log.trim_end().ends_with("\tincremental"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_reuses_inputs_match_hashes() {
+        let c = Checkout::new("reuse-hashes");
+        let inv = parse_invocation(&c.cmd).unwrap();
+        let src = c.root.join("crates/foo/src/lib.rs");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let read_started = SystemTime::now();
+        let (data, stamp) = read_with_stamp(&src).unwrap();
+        assert!(stamp.is_some());
+        let real_sha = sha256::hex_of(&data);
+        let stored_key = c.f.paths.norm_input(src.to_str().unwrap()).into_owned();
+        // Put a sentinel digest with the matching settled stamp into prev_hashes
+        // to prove Unit::put reuses it without re-reading the file.
+        let sentinel = "f".repeat(64);
+        assert_ne!(sentinel, real_sha);
+        let mut prev_hashes = HashMap::new();
+        prev_hashes.insert(stored_key.clone(), Some(HashedInput { sha: sentinel.clone(), stamp: stamp.clone(), read_started, cargo_lint: Some(false) }));
+
+        let out = &c.f.paths.out_dir;
+        let script = format!(
+            "printf 'rlib' > {out}/libfoo-abc.rlib; printf '%s\\n' '{out}/libfoo-abc.rlib: {src}' '' '{src}:' '' > {out}/foo-abc.d",
+            src = src.display()
+        );
+        let store = Store::new(&c.f.ctx.store_root);
+        let k1 = c.key_in(&c.cmd, &c.root);
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            ctx: &c.f.ctx,
+            inv: &inv,
+            paths: &c.f.paths,
+            store: &store,
+            k1: k1.clone(),
+            complete: true,
+            sdkroot: None,
+            clippy: false,
+        };
+        assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &prev_hashes), 0);
+        let (_, m) = store.manifests(&k1).next().unwrap();
+        assert_eq!(m.inputs, vec![(stored_key.clone(), sentinel)]);
+
+        // If `read_started` predates the file's ctime (not settled when read),
+        // Unit::put must re-hash from disk instead of reusing the sentinel.
+        let unsettled = Checkout::new("reuse-hashes-unsettled");
+        let unsettled_src = unsettled.root.join("crates/foo/src/lib.rs");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (u_data, u_stamp) = read_with_stamp(&unsettled_src).unwrap();
+        let u_real_sha = sha256::hex_of(&u_data);
+        let u_stored_key = unsettled.f.paths.norm_input(unsettled_src.to_str().unwrap()).into_owned();
+        let mut unsettled_hashes = HashMap::new();
+        unsettled_hashes.insert(
+            u_stored_key.clone(),
+            Some(HashedInput {
+                sha: "e".repeat(64),
+                stamp: u_stamp,
+                read_started: UNIX_EPOCH,
+                cargo_lint: Some(false),
+            }),
+        );
+        let u_out = &unsettled.f.paths.out_dir;
+        let u_script = format!(
+            "printf 'rlib' > {u_out}/libfoo-abc.rlib; printf '%s\\n' '{u_out}/libfoo-abc.rlib: {src}' '' '{src}:' '' > {u_out}/foo-abc.d",
+            src = unsettled_src.display()
+        );
+        let u_store = Store::new(&unsettled.f.ctx.store_root);
+        let u_k1 = unsettled.key_in(&unsettled.cmd, &unsettled.root);
+        let u_inv = parse_invocation(&unsettled.cmd).unwrap();
+        let u_unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            ctx: &unsettled.f.ctx,
+            inv: &u_inv,
+            paths: &unsettled.f.paths,
+            store: &u_store,
+            k1: u_k1.clone(),
+            complete: true,
+            sdkroot: None,
+            clippy: false,
+        };
+        assert_eq!(u_unit.compile(&["/bin/sh".into()], &["-c".into(), u_script], &[], None, &unsettled_hashes), 0);
+        let (_, um) = u_store.manifests(&u_k1).next().unwrap();
+        assert_eq!(um.inputs, vec![(u_stored_key, u_real_sha)]);
+    }
+
     #[test]
     fn key_ignores_where_the_project_lives() {
         let a = Fixture::new("reloc-a");
@@ -5123,7 +5392,7 @@ mod tests {
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
             let unit = Unit { llvm_only_marker: None, uses_forge: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1: self.key_in(&self.cmd, &self.root), complete: true, sdkroot: None, clippy: false };
-            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None), 0);
+            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
     }
@@ -5333,7 +5602,7 @@ mod tests {
             fs::write(&rustc, script).unwrap();
             (vec![rustc.to_str().unwrap().into()], Vec::<String>::new())
         };
-        assert_eq!(unit.compile(&compiler, &args, &[], None), 0);
+        assert_eq!(unit.compile(&compiler, &args, &[], None, &HashMap::new()), 0);
         let dep = fs::read_to_string(inv.out_dir.join("foo-abc.d")).unwrap();
         assert!(!dep.contains("/forge-out-dir/foo"), "{dep}");
         assert!(dep.contains(&format!("{}/gen.rs", build_out.display())), "{dep}");
@@ -5431,7 +5700,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
         };
-        assert_eq!(unit_a.compile(&[rustc.to_str().unwrap().into()], &[], &[], None), 0);
+        assert_eq!(unit_a.compile(&[rustc.to_str().unwrap().into()], &[], &[], None, &HashMap::new()), 0);
 
         let (manifest_path, manifest) = store.manifests(&rkey).next().expect("stored manifest");
         let stored_stderr = String::from_utf8(store.read_replay(&manifest.stderr).unwrap()).unwrap();
@@ -5521,7 +5790,7 @@ mod tests {
         b.f.ctx.store_root = a.f.ctx.store_root.clone();
         let store = Store::new(&a.f.ctx.store_root);
         let k1 = a.key_in(&a.cmd, &a.root);
-        let found = |c: &Checkout| store.manifests(&k1).find(|(_, m)| inputs_match(m, &c.f.paths, |k| c.f.env.get(k).cloned(), &mut HashMap::new()));
+        let found = |c: &Checkout| store.manifests(&k1).find(|(_, m)| inputs_match(m, &c.f.paths, false, |k| c.f.env.get(k).cloned(), &mut HashMap::new()));
 
         // The path in an output, by either name: not stored at all.
         assert_eq!(a.compile(&format!("<{}>", a.root.display()), ""), "output embeds the workspace path");
