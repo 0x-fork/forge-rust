@@ -22,7 +22,7 @@ use object::{
 };
 
 use crate::symbols::Symbols;
-use crate::fold::{ANON_DATA_PREFIX, fold_identical, is_anon_const};
+use crate::fold::{ANON_DATA_PREFIX, fold_identical_tagged, is_anon_const};
 use crate::{ObjectError, ObjectOptions};
 
 /// ELF section type for the address-significance table read by `lld --icf=safe`.
@@ -69,10 +69,12 @@ pub(crate) fn write(
     let mut obj = Object::new(BinaryFormat::Elf, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Unknown);
 
-    let (fcanon, dcanon) = fold_identical(decls, funcs, opts.fold_identical);
+    let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &fold_tags);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
 
-    // Functions: one section each.
+    // Functions: one section each (`.text.<name>` for hot, `.text.unlikely.<name>`
+    // for cold) so `--gc-sections` and `lld --icf` operate per function.
     let mut func_sec: Vec<SectionId> = Vec::with_capacity(funcs.len());
     for (k, (id, cf)) in funcs.iter().enumerate() {
         let d = decls.func(*id);
@@ -105,7 +107,17 @@ pub(crate) fn write(
             func_sec.push(func_sec[rep]);
             continue;
         }
-        let sec = obj.add_subsection(StandardSection::Text, crate::parse_symbol_name(&d.name).0.as_bytes());
+        let sec = if cf.cold {
+            let mut name = b".text.unlikely.".to_vec();
+            name.extend_from_slice(crate::parse_symbol_name(&d.name).0.as_bytes());
+            let sec = obj.add_section(Vec::new(), name, SectionKind::Text);
+            obj.section_mut(sec).flags = object::SectionFlags::Elf {
+                sh_flags: u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR),
+            };
+            sec
+        } else {
+            obj.add_subsection(StandardSection::Text, crate::parse_symbol_name(&d.name).0.as_bytes())
+        };
         obj.set_section_data(sec, cf.code.as_slice(), cf.align.max(4) as u64);
         obj.set_symbol_data(sym, sec, 0, cf.code.len() as u64);
         func_sec.push(sec);
@@ -310,7 +322,7 @@ pub(crate) fn write(
                 Some(crate::dwarf::DebugRange { sym, addend: 0, size: funcs[k].1.code.len() as u64, func: f, rows: &funcs[k].1.lines })
             })
             .collect();
-        crate::dwarf::emit(&mut obj, dbg, &ranges, None)?;
+        crate::dwarf::emit(&mut obj, dbg, &ranges, &[])?;
     }
 
     // Non-executable stack.
@@ -1023,8 +1035,9 @@ block0(v0: i64):
             unwind: UnwindInfo::CompactUnwind(0x0400_0101),
             num_insts: 12,
             lsda: Vec::new(),
+            cold: false,
         };
-        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new(), lines: Vec::new() };
+        let leaf = |unwind| CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
         let funcs = vec![
             (func("f"), f),
             (func("g"), leaf(UnwindInfo::CompactUnwind(0x0200_0000))),
@@ -1073,6 +1086,7 @@ block0(v0: i64):
             unwind: UnwindInfo::CompactUnwind(0x0200_0000),
             num_insts: words.len() as u32,
             lsda: Vec::new(),
+            cold: false,
         };
         let load = |alloc: &str| {
             let target = RelocTarget::Data(d.data_by_name(alloc).unwrap());
@@ -1286,7 +1300,7 @@ block0(v0: i64):
         let m = forge_ir::parse::parse_module(IR).unwrap();
         let d = &m.decls;
         let f = d.func_by_name("f").unwrap();
-        let ret = CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::None, num_insts: 1, lsda: Vec::new(), lines: Vec::new() };
+        let ret = CompiledFunction { code: code(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::None, num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false };
         let with = |offset, kind, target| {
             let mut cf = ret.clone();
             cf.relocs.push(Reloc { offset, kind, target, addend: 0 });
@@ -1384,6 +1398,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             unwind: UnwindInfo::CompactUnwind(0x0102_000A),
             num_insts: 9,
             lsda: Vec::new(),
+            cold: false,
         };
         let triple = Triple::parse("x86_64-unknown-linux-gnu").unwrap();
         let bytes = write(&triple, d, &[(func("f"), f)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
@@ -1508,6 +1523,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             unwind: UnwindInfo::CompactUnwind(0x0200_0000),
             num_insts: 1,
             lsda: lsda.to_vec(),
+            cold: false,
         };
         let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00];
         let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table)), (func("l"), cf(&table))];
@@ -1586,6 +1602,7 @@ data @cells local data align 8 = "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\
             unwind: UnwindInfo::CompactUnwind(0x0102_000A),
             num_insts: 1,
             lsda: lsda.to_vec(),
+            cold: false,
         };
         let table = [0xff, 0xff, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00];
         let funcs = vec![(func("f"), cf(&[])), (func("g"), cf(&table))];
@@ -2085,6 +2102,127 @@ block0:
         assert!(
             !parsed.elf_section_table().iter().any(|h| h.sh_type(e) == SHT_LLVM_ADDRSIG),
             "unlinked SHT_LLVM_ADDRSIG must be neutralized after ld -r"
+        );
+    }
+
+    #[test]
+    fn cold_text_unlikely_relocs_and_eh_frame() {
+        let mut m = forge_ir::Module::new();
+        let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
+        let cold1 = m.declare_func("cold_fn_1", Default::default(), Linkage::Export);
+        let cold2 = m.declare_func("cold_fn_2", Default::default(), Linkage::Export);
+        let cold_weak = m.declare_func("cold_weak", Default::default(), Linkage::Weak);
+        let hot_cf = CompiledFunction {
+            code: code(&[0x9400_0000, 0xD65F_03C0]),
+            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(cold1), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 2,
+            ..Default::default()
+        };
+        let cold1_cf = CompiledFunction {
+            code: code(&[0x9400_0000, 0xD65F_03C0]),
+            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(hot), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 2,
+            cold: true,
+            ..Default::default()
+        };
+        let cold2_cf = CompiledFunction {
+            code: code(&[0xD503_201F, 0x9400_0000, 0xD65F_03C0]),
+            relocs: vec![Reloc { offset: 4, kind: K::Arm64Call26, target: RelocTarget::Func(hot), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 3,
+            cold: true,
+            ..Default::default()
+        };
+        let cold_weak_cf = CompiledFunction {
+            code: code(&[0xD503_201F, 0xD503_201F, 0x9400_0000, 0xD65F_03C0]),
+            relocs: vec![Reloc { offset: 8, kind: K::Arm64Call26, target: RelocTarget::Func(hot), addend: 0 }],
+            align: 4,
+            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
+            num_insts: 4,
+            cold: true,
+            ..Default::default()
+        };
+        let triple = Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let opts = ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() };
+
+        // Without cold functions, no `.text.unlikely*` section is emitted.
+        let hot_only = write(&triple, &m.decls, &[(hot, hot_cf.clone())], &opts).unwrap();
+        let hot_obj = ElfFile64::<object::Endianness>::parse(&*hot_only).unwrap();
+        assert!(!hot_obj.sections().any(|s| s.name().is_ok_and(|n| n.starts_with(".text.unlikely"))));
+
+        // With cold functions, each cold function gets its own `.text.unlikely.<name>`
+        // section (for `--gc-sections` and `lld --icf`), with its own relocations and FDE.
+        let bytes = write(
+            &triple,
+            &m.decls,
+            &[(hot, hot_cf), (cold1, cold1_cf), (cold2, cold2_cf), (cold_weak, cold_weak_cf)],
+            &opts,
+        )
+        .unwrap();
+        let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+        assert!(obj.section_by_name(".text.unlikely").is_none());
+
+        let s_c1 = obj.section_by_name(".text.unlikely.cold_fn_1").unwrap();
+        let s_c2 = obj.section_by_name(".text.unlikely.cold_fn_2").unwrap();
+        let s_cw = obj.section_by_name(".text.unlikely.cold_weak").unwrap();
+        assert_ne!(s_c1.index(), s_c2.index());
+        assert_ne!(s_c1.index(), s_cw.index());
+        assert_ne!(s_c2.index(), s_cw.index());
+
+        for (sec, expected_len) in [(&s_c1, 8usize), (&s_c2, 12), (&s_cw, 16)] {
+            let object::SectionFlags::Elf { sh_flags } = sec.flags() else { panic!() };
+            assert_eq!(sh_flags, u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR));
+            assert_eq!(sec.data().unwrap().len(), expected_len);
+        }
+
+        let c1_sym = obj.symbol_by_name("cold_fn_1").unwrap();
+        let c2_sym = obj.symbol_by_name("cold_fn_2").unwrap();
+        let cw_sym = obj.symbol_by_name("cold_weak").unwrap();
+        assert_eq!(c1_sym.section_index(), Some(s_c1.index()));
+        assert_eq!(c2_sym.section_index(), Some(s_c2.index()));
+        assert_eq!(cw_sym.section_index(), Some(s_cw.index()));
+        assert_eq!(c1_sym.address(), 0);
+        assert_eq!(c2_sym.address(), 0);
+        assert_eq!(cw_sym.address(), 0);
+
+        // Per-section relocations in `.rela.text.unlikely.<name>` at local offsets.
+        let sec_relocs = |sec: &object::read::elf::ElfSection64<'_, '_, object::Endianness>| -> Vec<(u64, String)> {
+            sec.relocations()
+                .map(|(off, r)| {
+                    let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                    (off, obj.symbol_by_index(i).unwrap().name().unwrap().to_string())
+                })
+                .collect()
+        };
+        assert_eq!(sec_relocs(&s_c1), vec![(0, "hot_fn".to_string())]);
+        assert_eq!(sec_relocs(&s_c2), vec![(4, "hot_fn".to_string())]);
+        assert_eq!(sec_relocs(&s_cw), vec![(8, "hot_fn".to_string())]);
+
+        // `.eh_frame` FDEs point to each function's own section symbol with addend 0.
+        let eh = obj.section_by_name(".eh_frame").unwrap();
+        let eh_targets: Vec<(String, i64)> = eh
+            .relocations()
+            .map(|(_, r)| {
+                let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
+                let s = obj.symbol_by_index(i).unwrap();
+                assert_eq!(s.kind(), object::SymbolKind::Section);
+                let name = obj.section_by_index(s.section_index().unwrap()).unwrap().name().unwrap().to_string();
+                (name, r.addend())
+            })
+            .collect();
+        assert_eq!(
+            eh_targets,
+            vec![
+                (".text.hot_fn".to_string(), 0),
+                (".text.unlikely.cold_fn_1".to_string(), 0),
+                (".text.unlikely.cold_fn_2".to_string(), 0),
+                (".text.unlikely.cold_weak".to_string(), 0),
+            ]
         );
     }
 }
