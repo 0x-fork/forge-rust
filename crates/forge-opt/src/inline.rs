@@ -2636,6 +2636,28 @@ fn should_inline(
     } else if d.drop_glue && !single_site {
         threshold = threshold.min(GLUE_THRESHOLD);
     }
+    if wasm32
+        && level >= OptLevel::O3
+        && !single_site
+        && !pgo_site.is_hot()
+        && !(resolved_callback && info.size == 0)
+        && crate::options().inline_threshold.is_none()
+    {
+        // On wasm32, direct calls have no prologue or callee-save overhead,
+        // while duplicating multi-site non-leaf or outside-loop looping bodies
+        // bloats module size (especially inside loops and for `#[inline]`
+        // helpers, whose doubled + loop-boosted thresholds otherwise reach
+        // 220..495). Outside loops, multi-site non-leaf looping helpers
+        // amortize their call across loop iterations and still make calls of
+        // their own, so keep them at `O2_THRESHOLD`. Acyclic leaf helpers and
+        // in-loop looping leaf scanners stay uncapped so hot byte/getter/scan
+        // loops continue to inline freely.
+        if loop_depth == 0 && cd.has_loop && !cd.is_leaf() {
+            threshold = threshold.min(O2_THRESHOLD);
+        } else if !cd.is_leaf() || (cd.has_loop && loop_depth == 0) {
+            threshold = threshold.min(O3_THRESHOLD);
+        }
+    }
     threshold += 4 * nconst_args;
     if level >= OptLevel::O2 && info.size == 0 && crate::options().inline_threshold.is_none() {
         let cap = pgo_hot_cap();
@@ -8035,6 +8057,311 @@ block3:
         assert!(
             calls(&opt, "c0", "walk"),
             "walker called with dynamic pointer (>110 insts, >O3_FEW_SITES) must stay out of line:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn ptr32_o3_caps_multisite_nonleaf_and_looping_callees_without_affecting_native() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // Build identical modules with and without `ptr32` to verify that
+        // wasm32 O3 caps multi-site non-leaf and looping helpers while leaving
+        // acyclic leaf helpers, single-site callees, and 64-bit targets intact.
+        let body_130 = chain("v", "x", "y", 63); // cost ~127 (> O3_THRESHOLD=110)
+        let body_60 = chain("u", "acc", "i", 26); // cost ~53 (> O2_THRESHOLD=45, <= O3_THRESHOLD=110)
+        let leaf_120 = chain("w", "x", "y", 58); // acyclic leaf, cost ~117 (> O3_THRESHOLD=110, <= 2*O3_THRESHOLD)
+
+        let make_src = |ptr32: bool| -> String {
+            let hdr = if ptr32 { "ptr32\n" } else { "" };
+            format!(
+                "{hdr}\
+                 decl @ext(i64) -> i64 import nounwind\n\
+                 func @nonleaf_hint(i64, i64) -> i64 local inlinehint {{\n\
+                 block0(x: i64, y: i64):\n\
+                 {body_130}  r = call @ext(v63)\n\
+                   return r\n\
+                 }}\n\
+                 func @loop_hint(i64, i64) -> i64 local inlinehint {{\n\
+                 block0(x: i64, y: i64):\n\
+                 {body_130}  zero = iconst.i64 0\n\
+                   one = iconst.i64 1\n\
+                   jump block1(x, v63)\n\
+                 block1(i: i64, acc: i64):\n\
+                   done = icmp eq i, zero\n\
+                   brif done, block3, block2\n\
+                 block2:\n\
+                   acc2 = iadd acc, i\n\
+                   i2 = isub i, one\n\
+                   jump block1(i2, acc2)\n\
+                 block3:\n\
+                   return acc\n\
+                 }}\n\
+                 func @nonleaf_loop(i64, i64) -> i64 local {{\n\
+                 block0(n: i64, seed: i64):\n\
+                   zero = iconst.i64 0\n\
+                   one = iconst.i64 1\n\
+                   jump block1(n, seed)\n\
+                 block1(i: i64, acc: i64):\n\
+                   done = icmp eq i, zero\n\
+                   brif done, block3, block2\n\
+                 block2:\n\
+                 {body_60}  s = call @ext(u26)\n\
+                   i2 = isub i, one\n\
+                   jump block1(i2, s)\n\
+                 block3:\n\
+                   return acc\n\
+                 }}\n\
+                 func @acyclic_leaf_hint(i64, i64) -> i64 local inlinehint {{\n\
+                 block0(x: i64, y: i64):\n\
+                 {leaf_120}  return w58\n\
+                 }}\n\
+                 func @loop_leaf(i64, i64) -> i64 local {{\n\
+                 block0(x: i64, y: i64):\n\
+                 {body_130}  zero = iconst.i64 0\n\
+                   one = iconst.i64 1\n\
+                   jump block1(x, v63)\n\
+                 block1(i: i64, acc: i64):\n\
+                   done = icmp eq i, zero\n\
+                   brif done, block3, block2\n\
+                 block2:\n\
+                   acc2 = iadd acc, i\n\
+                   i2 = isub i, one\n\
+                   jump block1(i2, acc2)\n\
+                 block3:\n\
+                   return acc\n\
+                 }}\n\
+                 func @single_nonleaf_loop(i64, i64) -> i64 local {{\n\
+                 block0(n: i64, seed: i64):\n\
+                   zero = iconst.i64 0\n\
+                   one = iconst.i64 1\n\
+                   jump block1(n, seed)\n\
+                 block1(i: i64, acc: i64):\n\
+                   done = icmp eq i, zero\n\
+                   brif done, block3, block2\n\
+                 block2:\n\
+                 {body_60}  s = call @ext(u26)\n\
+                   i2 = isub i, one\n\
+                   jump block1(i2, s)\n\
+                 block3:\n\
+                   return acc\n\
+                 }}\n\
+                 func @loop_caller_a(i64, i64) -> i64 export {{\n\
+                 block0(x: i64, n: i64):\n\
+                   zero = iconst.i64 0\n\
+                   one = iconst.i64 1\n\
+                   jump block1(x, n)\n\
+                 block1(acc: i64, i: i64):\n\
+                   done = icmp eq i, zero\n\
+                   brif done, block3, block2\n\
+                 block2:\n\
+                   a = call @nonleaf_hint(acc, i)\n\
+                   b = call @acyclic_leaf_hint(a, i)\n\
+                   c = call @loop_leaf(b, i)\n\
+                   i2 = isub i, one\n\
+                   jump block1(c, i2)\n\
+                 block3:\n\
+                   return acc\n\
+                 }}\n\
+                 func @loop_caller_b(i64, i64) -> i64 export {{\n\
+                 block0(x: i64, n: i64):\n\
+                   zero = iconst.i64 0\n\
+                   one = iconst.i64 1\n\
+                   jump block1(x, n)\n\
+                 block1(acc: i64, i: i64):\n\
+                   done = icmp eq i, zero\n\
+                   brif done, block3, block2\n\
+                 block2:\n\
+                   a = call @nonleaf_hint(acc, i)\n\
+                   b = call @acyclic_leaf_hint(a, i)\n\
+                   c = call @loop_leaf(b, i)\n\
+                   i2 = isub i, one\n\
+                   jump block1(c, i2)\n\
+                 block3:\n\
+                   return acc\n\
+                 }}\n\
+                 func @noloop_a(i64, i64) -> i64 export {{\n\
+                 block0(x: i64, y: i64):\n\
+                   a = call @loop_hint(x, y)\n\
+                   b = call @nonleaf_loop(a, y)\n\
+                   c = call @single_nonleaf_loop(b, x)\n\
+                   return c\n\
+                 }}\n\
+                 func @noloop_b(i64, i64) -> i64 export {{\n\
+                 block0(x: i64, y: i64):\n\
+                   a = call @loop_hint(x, y)\n\
+                   b = call @nonleaf_loop(a, y)\n\
+                   return b\n\
+                 }}\n"
+            )
+        };
+
+        let mut opt_w = parse_module(&make_src(true)).unwrap();
+        verify_module(&opt_w).unwrap();
+        optimize_module_staged(&mut opt_w, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&opt_w).unwrap();
+        assert!(
+            calls(&opt_w, "loop_caller_a", "nonleaf_hint"),
+            "ptr32 O3 must cap multi-site non-leaf #[inline] helper in loops at O3_THRESHOLD:\n{opt_w}"
+        );
+        assert!(
+            calls(&opt_w, "noloop_a", "loop_hint"),
+            "ptr32 O3 must cap multi-site looping #[inline] helper outside loops at O3_THRESHOLD:\n{opt_w}"
+        );
+        assert!(
+            calls(&opt_w, "noloop_a", "nonleaf_loop"),
+            "ptr32 O3 must cap multi-site non-leaf looping helper outside loops at O2_THRESHOLD:\n{opt_w}"
+        );
+        assert!(
+            !calls(&opt_w, "loop_caller_a", "acyclic_leaf_hint"),
+            "ptr32 O3 must keep inlining acyclic leaf #[inline] helpers in loops:\n{opt_w}"
+        );
+        assert!(
+            !calls(&opt_w, "loop_caller_a", "loop_leaf"),
+            "ptr32 O3 must keep inlining looping leaf scanners inside loops:\n{opt_w}"
+        );
+        assert!(
+            !calls(&opt_w, "noloop_a", "single_nonleaf_loop"),
+            "ptr32 O3 must still move single-site local non-leaf looping helpers:\n{opt_w}"
+        );
+
+        let mut opt_n = parse_module(&make_src(false)).unwrap();
+        verify_module(&opt_n).unwrap();
+        optimize_module_staged(&mut opt_n, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&opt_n).unwrap();
+        assert!(
+            !calls(&opt_n, "loop_caller_a", "nonleaf_hint"),
+            "64-bit native O3 must remain unaffected for multi-site non-leaf #[inline] helper in loops:\n{opt_n}"
+        );
+        assert!(
+            !calls(&opt_n, "noloop_a", "loop_hint"),
+            "64-bit native O3 must remain unaffected for multi-site looping #[inline] helper outside loops:\n{opt_n}"
+        );
+        assert!(
+            !calls(&opt_n, "noloop_a", "nonleaf_loop"),
+            "64-bit native O3 must remain unaffected for multi-site non-leaf looping helper outside loops:\n{opt_n}"
+        );
+    }
+
+    #[test]
+    fn ptr32_o3_preserves_resolved_callback_devirtualization_for_looping_walker() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // Under `ptr32` at O3, multi-site looping walkers with `call_indirect`
+        // must stay capped for dynamic fn pointers (O2_THRESHOLD outside loops,
+        // O3_THRESHOLD inside loops), while callers passing a known `symbol_addr`
+        // retain the callback devirtualization bonus both outside and inside loops.
+        let body_noloop = chain("v", "a", "b", 60); // walker total cost ~130 (in 106..=170)
+        let body_inloop = chain("w", "a", "b", 88); // walker total cost ~186 (in 171..=220)
+        let mut dyn_callers = String::new();
+        for k in 0..5 {
+            dyn_callers.push_str(&format!(
+                "func @dyn_noloop_{k}(i64, i64, i32) -> i64 export {{\n\
+                 block0(a: i64, b: i64, dyn_cb: i32):\n\
+                   r = call @walk_noloop(a, b, dyn_cb)\n\
+                   return r\n\
+                 }}\n\
+                 func @dyn_inloop_{k}(i64, i64, i32) -> i64 export {{\n\
+                 block0(a: i64, n: i64, dyn_cb: i32):\n\
+                   zero = iconst.i64 0\n\
+                   one = iconst.i64 1\n\
+                   jump block1(a, n)\n\
+                 block1(acc: i64, i: i64):\n\
+                   done = icmp eq i, zero\n\
+                   brif done, block3, block2\n\
+                 block2:\n\
+                   next = call @walk_inloop(acc, i, dyn_cb)\n\
+                   i2 = isub i, one\n\
+                   jump block1(next, i2)\n\
+                 block3:\n\
+                   return acc\n\
+                 }}\n"
+            ));
+        }
+        let src = format!(
+            "ptr32\n\
+             func @cb(i64) -> i64 local {{\n\
+             block0(x: i64):\n\
+               k1 = iconst.i64 1\n\
+               r = iadd x, k1\n\
+               return r\n\
+             }}\n\
+             func @walk_noloop(i64, i64, i32) -> i64 local {{\n\
+               sig0 = (i64) -> i64\n\
+             block0(a: i64, b: i64, fn_ptr: i32):\n\
+             {body_noloop}  zero = iconst.i64 0\n\
+               one = iconst.i64 1\n\
+               jump block1(a, v60)\n\
+             block1(i: i64, acc: i64):\n\
+               done = icmp eq i, zero\n\
+               brif done, block3, block2\n\
+             block2:\n\
+               acc2 = call_indirect sig0, fn_ptr(acc)\n\
+               i2 = isub i, one\n\
+               jump block1(i2, acc2)\n\
+             block3:\n\
+               return acc\n\
+             }}\n\
+             func @walk_inloop(i64, i64, i32) -> i64 local {{\n\
+               sig0 = (i64) -> i64\n\
+             block0(a: i64, b: i64, fn_ptr: i32):\n\
+             {body_inloop}  zero = iconst.i64 0\n\
+               one = iconst.i64 1\n\
+               jump block1(a, w88)\n\
+             block1(i: i64, acc: i64):\n\
+               done = icmp eq i, zero\n\
+               brif done, block3, block2\n\
+             block2:\n\
+               acc2 = call_indirect sig0, fn_ptr(acc)\n\
+               i2 = isub i, one\n\
+               jump block1(i2, acc2)\n\
+             block3:\n\
+               return acc\n\
+             }}\n\
+             {dyn_callers}\
+             func @known_noloop(i64, i64) -> i64 export {{\n\
+             block0(a: i64, b: i64):\n\
+               fp = symbol_addr @cb\n\
+               r = call @walk_noloop(a, b, fp)\n\
+               return r\n\
+             }}\n\
+             func @known_inloop(i64, i64) -> i64 export {{\n\
+             block0(a: i64, n: i64):\n\
+               fp = symbol_addr @cb\n\
+               zero = iconst.i64 0\n\
+               one = iconst.i64 1\n\
+               jump block1(a, n)\n\
+             block1(acc: i64, i: i64):\n\
+               done = icmp eq i, zero\n\
+               brif done, block3, block2\n\
+             block2:\n\
+               next = call @walk_inloop(acc, i, fp)\n\
+               i2 = isub i, one\n\
+               jump block1(next, i2)\n\
+             block3:\n\
+               return acc\n\
+             }}\n"
+        );
+        let mut opt = parse_module(&src).unwrap();
+        verify_module(&opt).unwrap();
+        optimize_module_staged(&mut opt, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::Default);
+        verify_module(&opt).unwrap();
+        assert!(
+            !calls(&opt, "known_noloop", "walk_noloop"),
+            "ptr32 O3 outside loop must inline looping walker called with known symbol_addr:\n{opt}"
+        );
+        assert!(
+            calls(&opt, "dyn_noloop_0", "walk_noloop"),
+            "ptr32 O3 outside loop must cap looping walker called with dynamic fn pointer:\n{opt}"
+        );
+        assert!(
+            !calls(&opt, "known_inloop", "walk_inloop"),
+            "ptr32 O3 inside loop must inline looping walker called with known symbol_addr:\n{opt}"
+        );
+        assert!(
+            calls(&opt, "dyn_inloop_0", "walk_inloop"),
+            "ptr32 O3 inside loop must cap looping walker called with dynamic fn pointer:\n{opt}"
         );
     }
 }
