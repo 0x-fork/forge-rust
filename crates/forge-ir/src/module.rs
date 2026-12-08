@@ -410,6 +410,13 @@ pub struct ModuleDecls {
     /// `unreachable`): a `switch` whose default only is that trap need not
     /// test for it. When false (the default) the trap is reached.
     pub unreachable_traps: bool,
+    /// Floating-point `fadd` and `fmul` may commute their operands even when
+    /// both could be NaN (Rust RFC 3514 leaves arithmetic NaN sign and
+    /// payload unspecified). When false (the default), strict IEEE-754
+    /// destination-NaN ordering is preserved unless an operand is known
+    /// non-NaN.
+    #[serde(skip)]
+    pub commute_float_nans: bool,
     /// The personality routine of functions with landing pads
     /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
@@ -783,6 +790,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     out.decls.ptr_32 = mods.first().is_some_and(|m| m.decls.ptr_32);
     // The first module's (the crate being compiled, for the link step).
     out.decls.wasm_simd = mods.first().is_some_and(|m| m.decls.wasm_simd);
+    // Conservative AND: only allow commuting NaN payloads when every input
+    // module opts in, so a strict module cannot lose NaN operand ordering.
+    out.decls.commute_float_nans = !mods.is_empty() && mods.iter().all(|m| m.decls.commute_float_nans);
     if mods.iter().any(|m| {
         m.decls.ptr_32 != out.decls.ptr_32
             || m.bodies.iter().flatten().any(|body| body.ptr_32 != out.decls.ptr_32)
