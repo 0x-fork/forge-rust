@@ -1,9 +1,9 @@
 //! The shared build store (`~/.forge/store` unless `FORGE_STORE` is set).
 //!
 //! ```text
-//! <store>/v1/blobs/ab/<sha256>          one file per distinct output content
-//! <store>/v1/units/ab/<K1>/<K2>         manifest of one compiled unit
-//! <store>/v1/stats.log                  one line per hit / stored unit
+//! <store>/v2/blobs/ab/<blake3>          one file per distinct output content
+//! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
+//! <store>/v2/stats.log                  one line per hit / stored unit
 //! ```
 //!
 //! Blobs are content-addressed, so identical outputs are stored once.
@@ -14,18 +14,18 @@
 //! neither can corrupt the other. Where cloning is unsupported (or across
 //! volumes), Forge falls back to a copy.
 //!
-//! Integrity: every blob is named by the SHA-256 of its content and every
+//! Integrity: every blob is named by the BLAKE3 digest of its content and every
 //! manifest records the digest and size of each output, so all reads are
 //! verified before anything reaches a target directory. `forge store verify`
 //! audits a whole store and moves damaged or tampered entries to
-//! `<store>/v1/quarantine`; with `FORGE_STORE_VERIFY=1` a build does the same
+//! `<store>/v2/quarantine`; with `FORGE_STORE_VERIFY=1` a build does the same
 //! for any entry that fails verification on read (and says so on stderr).
 //!
 //! Hardening: the directories the store creates are private to their owner
 //! (`0700` on Unix), the files it writes are created afresh (`O_EXCL`, `0600`
 //! for manifests and logs) and renamed into place, store files are opened
 //! without following symbolic links, and keys and blob names must be
-//! lowercase SHA-256 hex so they can never name a path outside their shard.
+//! lowercase BLAKE3 hex so they can never name a path outside their shard.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -43,7 +43,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::sha256;
+use crate::hash;
+
+/// Active on-disk store layout version (`v2` = BLAKE3 content addressing).
+pub(crate) const STORE_VERSION: &str = "v2";
+/// Previous SHA-256 store layout, cleaned up by `forge store gc`.
+const LEGACY_STORE_VERSION: &str = "v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
@@ -676,7 +681,7 @@ pub(crate) fn unesc(s: &str) -> String {
     out
 }
 
-/// Blob names and store keys: 64 lowercase hex digits (a SHA-256). Nothing
+/// Blob names and store keys: 64 lowercase hex digits (a BLAKE3 digest). Nothing
 /// else is ever joined to a store path: `..`, `/` or a short name could
 /// escape the shard, or panic when the shard prefix is sliced off.
 pub(crate) fn valid_blob_id(s: &str) -> bool {
@@ -729,7 +734,7 @@ fn verify_file_contents(file: &mut fs::File, sha: &str, size: u64, bytes: &mut V
     bytes.try_reserve_exact(len).map_err(io::Error::other)?;
     // The size is known. Limit the read in case the inode grew in the meantime.
     file.take(size.saturating_add(1)).read_to_end(bytes)?;
-    if bytes.len() != len || !sha256::matches(bytes, sha) {
+    if bytes.len() != len || !hash::matches(bytes, sha) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "stored blob does not match its hash"));
     }
     Ok(())
@@ -768,7 +773,7 @@ fn decode_inline(sha: &str, hex: &str) -> io::Result<Vec<u8>> {
         return Err(invalid());
     }
     let bytes = lz4_flex::block::decompress(block, size).map_err(|_| invalid())?;
-    if bytes.len() != size || !sha256::matches(&bytes, sha) {
+    if bytes.len() != size || !hash::matches(&bytes, sha) {
         return Err(invalid());
     }
     Ok(bytes)
@@ -803,7 +808,7 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn to_text(&self) -> String {
-        let mut s = String::from("forge-manifest\t1\n");
+        let mut s = String::from("forge-manifest\t2\n");
         writeln!(s, "crate\t{}", esc(&self.crate_name)).unwrap();
         writeln!(s, "created\t{}\nms\t{}", self.created, self.compile_ms).unwrap();
         for (path, sha) in &self.inputs {
@@ -834,7 +839,7 @@ impl Manifest {
     pub fn parse(text: &str) -> Option<Manifest> {
         let mut m = Manifest::default();
         let mut lines = text.lines();
-        if lines.next()? != "forge-manifest\t1" {
+        if lines.next()? != "forge-manifest\t2" {
             return None;
         }
         let mut ended = false;
@@ -893,7 +898,7 @@ impl Manifest {
     }
 }
 
-/// File bytes paired with their SHA-256 hex digest.
+/// File bytes paired with their BLAKE3 hex digest.
 ///
 /// The only constructor hashes `bytes` itself, so the digest and bytes
 /// cannot diverge.
@@ -904,7 +909,7 @@ pub struct HashedBytes {
 
 impl HashedBytes {
     pub fn new(bytes: Vec<u8>) -> Self {
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         Self { bytes, sha }
     }
 
@@ -1622,9 +1627,9 @@ impl Store {
         Ok(store)
     }
 
-    /// Fails when `dir` or a directory between it and the store's `v1` (that
+    /// Fails when `dir` or a directory between it and the store's `v2` (that
     /// one included) is not a real directory. A symbolic link to a directory
-    /// there (`v1`, `blobs/ab`, `units/ab/<K1>`, `tmp`, `quarantine`...)
+    /// there (`v2`, `blobs/ab`, `units/ab/<K1>`, `tmp`, `quarantine`...)
     /// would lead reads and writes out of the store, so every store path is
     /// checked before it is used. Missing directories are fine: the store
     /// creates them private when it needs them. The configured root itself
@@ -1677,7 +1682,7 @@ impl Store {
     /// create only the directories they need, even on the first build.
     pub fn new(root: &Path) -> Store {
         Store {
-            root: root.join("v1"),
+            root: root.join(STORE_VERSION),
             verify_reads: verify_on_read(),
             saw_invalid_data: AtomicBool::new(false),
             note_exdev: true,
@@ -1689,6 +1694,19 @@ impl Store {
             #[cfg(windows)]
             project_volume_checked: AtomicBool::new(false),
         }
+    }
+
+    /// Whether keeping already-hashed output bytes in memory is likely to avoid
+    /// a second full-file read/hash during [`Store::ingest_hashed_file`].
+    ///
+    /// On clone-capable filesystems such as macOS APFS (same device),
+    /// `ingest_hashed_file` clones the on-disk file instead of writing the
+    /// buffer, so holding large buffers in memory is unnecessary.
+    pub fn prefers_buffered_ingest(&self, out_dir: &Path) -> bool {
+        if std::env::var_os("FORGE_STORE_NO_CLONE").is_some() || different_filesystems(&self.root, out_dir) {
+            return true;
+        }
+        !cfg!(target_os = "macos")
     }
 
     /// Where the Forge plugin keeps the objects of whole programs, by the
@@ -1891,7 +1909,7 @@ impl Store {
             }
             (Method::Copy, Some(file))
         };
-        // Keep a verified entry out of reach of a concurrent `gc` sweep.
+        // Keep the existing entry out of reach of a concurrent `gc` sweep.
         // Windows only sets times through a handle opened for writing.
         #[cfg(windows)]
         let file = file.and_then(|_| fs::File::options().write(true).open(blob).ok());
@@ -1942,7 +1960,7 @@ impl Store {
     }
 
     pub fn ingest_bytes(&self, data: &[u8]) -> io::Result<String> {
-        let sha = sha256::hex_of(data);
+        let sha = hash::hex_of(data);
         let blob = self.blob_path(&sha);
         self.check_parent(&blob)?;
         // We already have the bytes used to compute the address.
@@ -1961,7 +1979,7 @@ impl Store {
         if bytes.len() <= MAX_INLINE {
             let packed = lz4_flex::block::compress_prepend_size(bytes);
             if packed.len() <= MAX_INLINE_HEX / 2 {
-                return Ok(format!("lz4:{}:{}", sha256::hex_of(bytes), sha256::hex(&packed)));
+                return Ok(format!("lz4:{}:{}", hash::hex_of(bytes), hash::hex(&packed)));
             }
         }
         self.ingest_bytes(bytes)
@@ -2221,7 +2239,7 @@ impl Store {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(_) => {
                         report.blobs_bad += 1;
-                        flag(&mut report, &path, "content does not match its SHA-256");
+                        flag(&mut report, &path, "content does not match its BLAKE3 digest");
                     }
                 }
             }
@@ -2382,7 +2400,7 @@ impl Store {
     pub fn gc(&self, opts: &GcOpts) -> GcReport {
         let now = SystemTime::now();
         let mut report = GcReport::default();
-        // Never sweep through a `v1` that leads somewhere else.
+        // Never sweep through a `v2` that leads somewhere else.
         if self.check_dirs(&self.root).is_err() {
             return report;
         }
@@ -2524,8 +2542,339 @@ impl Store {
             let _ = fs::remove_dir_all(self.root.join("llvm-only"));
             let _ = fs::remove_file(self.root.join("stats.log"));
         }
+        // Clean up legacy `v1` (SHA-256) store files when pruning by age or
+        // `--all`, touching only Forge's known `v1` layout and never following
+        // symbolic links or junctions.
+        if (opts.all || opts.older_than.is_some())
+            && let Some(parent) = self.root.parent()
+        {
+            gc_legacy_v1(&parent.join(LEGACY_STORE_VERSION), now, opts, &mut report);
+        }
         report
     }
+}
+
+const LEGACY_V1_DIRS: &[&str] = &["blobs", "units", "tmp", "lto", "quarantine", "llvm-only", "eager"];
+const LEGACY_V1_MARKERS: &[&str] = &["blobs", "units"];
+const LEGACY_V1_STATS_LOG: &str = "stats.log";
+const MAX_LEGACY_DEPTH: usize = 16;
+
+#[cfg(unix)]
+fn gc_legacy_v1(legacy: &Path, now: SystemTime, opts: &GcOpts, report: &mut GcReport) {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn open_dir_nofollow(path: &Path) -> Option<OwnedFd> {
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `cpath` is a valid NUL-terminated path.
+        let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn openat_dir_nofollow(dirfd: libc::c_int, name: &CStr) -> Option<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `dirfd` is an open directory fd and `name` is NUL-terminated.
+        let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn fstatat_nofollow(dirfd: libc::c_int, name: &CStr) -> Option<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dirfd` is open, `name` is NUL-terminated, `st` is valid for writes.
+        let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: `fstatat` initialized `st` on success.
+        Some(unsafe { st.assume_init() })
+    }
+
+    fn stat_mtime(st: &libc::stat) -> Option<SystemTime> {
+        let secs = u64::try_from(st.st_mtime).ok()?;
+        let nanos = u32::try_from(st.st_mtime_nsec).ok()?;
+        Some(UNIX_EPOCH + Duration::new(secs, nanos))
+    }
+
+    fn stat_size(st: &libc::stat) -> u64 {
+        u64::try_from(st.st_size).unwrap_or(0)
+    }
+
+    fn is_expired(st: &libc::stat, now: SystemTime, opts: &GcOpts) -> bool {
+        if opts.all {
+            return true;
+        }
+        let Some(limit) = opts.older_than else { return false };
+        let age = stat_mtime(st)
+            .and_then(|t| now.duration_since(t).ok())
+            .unwrap_or(Duration::ZERO);
+        age >= limit
+    }
+
+    fn sweep_dirfd(fd: OwnedFd, now: SystemTime, opts: &GcOpts, depth: usize, report: &mut GcReport) {
+        if depth > MAX_LEGACY_DEPTH {
+            return;
+        }
+        let raw = fd.into_raw_fd();
+        // SAFETY: `raw` is a valid open directory fd; `fdopendir` takes ownership on success.
+        let dir = unsafe { libc::fdopendir(raw) };
+        if dir.is_null() {
+            // SAFETY: `fdopendir` failed, so we still own `raw` and must close it.
+            unsafe { libc::close(raw) };
+            return;
+        }
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is a valid `DIR*` from `fdopendir`.
+                unsafe { libc::closedir(self.0) };
+            }
+        }
+        let guard = DirGuard(dir);
+        // SAFETY: `guard.0` is a valid `DIR*`.
+        let dfd = unsafe { libc::dirfd(guard.0) };
+        if dfd < 0 {
+            return;
+        }
+
+        // Collect entry names before mutating the directory.
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `guard.0` is a valid `DIR*` used exclusively on this thread.
+            let ent = unsafe { libc::readdir(guard.0) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string inside `dirent`.
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            names.push(name.to_owned());
+        }
+
+        for name in names {
+            let Some(st) = fstatat_nofollow(dfd, &name) else { continue };
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => {
+                    if let Some(child_fd) = openat_dir_nofollow(dfd, &name) {
+                        sweep_dirfd(child_fd, now, opts, depth + 1, report);
+                        // Remove child directory only if empty; never follows symlinks.
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        unsafe { libc::unlinkat(dfd, name.as_ptr(), libc::AT_REMOVEDIR) };
+                    }
+                }
+                libc::S_IFREG => {
+                    if is_expired(&st, now, opts) {
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        if unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) } == 0 {
+                            report.bytes_freed += stat_size(&st);
+                        }
+                    }
+                }
+                libc::S_IFLNK => {
+                    // Never follow symlinks; in `--all` mode unlink only the symlink itself.
+                    if opts.all {
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+                    }
+                }
+                _ => {
+                    if opts.all {
+                        // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                        unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+                    }
+                }
+            }
+        }
+    }
+
+    // Open `<root>/v1` without following a symlink; skip if missing, not a dir, or a symlink.
+    let Some(v1_fd) = open_dir_nofollow(legacy) else {
+        return;
+    };
+    let dfd = v1_fd.as_raw_fd();
+
+    // Only touch `<root>/v1` if it actually has Forge's `blobs/` or `units/` as a real directory.
+    let is_forge_v1 = LEGACY_V1_MARKERS.iter().any(|&marker| {
+        CString::new(marker)
+            .ok()
+            .and_then(|c| fstatat_nofollow(dfd, &c))
+            .is_some_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
+    });
+    if !is_forge_v1 {
+        return;
+    }
+
+    // Only operate on Forge's known `v1` subdirectories.
+    for &sub in LEGACY_V1_DIRS {
+        let Ok(name) = CString::new(sub) else { continue };
+        let Some(st) = fstatat_nofollow(dfd, &name) else { continue };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                if let Some(child_fd) = openat_dir_nofollow(dfd, &name) {
+                    sweep_dirfd(child_fd, now, opts, 1, report);
+                    // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                    unsafe { libc::unlinkat(dfd, name.as_ptr(), libc::AT_REMOVEDIR) };
+                }
+            }
+            libc::S_IFLNK if opts.all => {
+                // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+            }
+            _ => {}
+        }
+    }
+
+    // Clean Forge's `v1/stats.log` if present.
+    if let Ok(name) = CString::new(LEGACY_V1_STATS_LOG)
+        && let Some(st) = fstatat_nofollow(dfd, &name)
+    {
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG if is_expired(&st, now, opts) => {
+                // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                if unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) } == 0 {
+                    report.bytes_freed += stat_size(&st);
+                }
+            }
+            libc::S_IFLNK if opts.all => {
+                // SAFETY: `dfd` is open and `name` is NUL-terminated.
+                unsafe { libc::unlinkat(dfd, name.as_ptr(), 0) };
+            }
+            _ => {}
+        }
+    }
+
+    drop(v1_fd);
+    // Remove `<root>/v1` only if empty.
+    let _ = fs::remove_dir(legacy);
+}
+
+#[cfg(not(unix))]
+fn gc_legacy_v1(legacy: &Path, now: SystemTime, opts: &GcOpts, report: &mut GcReport) {
+    fn is_real_dir(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|md| md.is_dir())
+    }
+
+    fn sum_regular_files(dir: &Path, depth: usize) -> u64 {
+        if depth > MAX_LEGACY_DEPTH || !is_real_dir(dir) {
+            return 0;
+        }
+        let mut total = 0u64;
+        for entry in read_dir_entries(dir) {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                total += sum_regular_files(&entry.path(), depth + 1);
+            } else if ft.is_file()
+                && let Ok(md) = fs::symlink_metadata(entry.path())
+                && md.is_file()
+            {
+                total += md.len();
+            }
+        }
+        total
+    }
+
+    fn sweep_aged(dir: &Path, now: SystemTime, limit: Duration, depth: usize, report: &mut GcReport) {
+        if depth > MAX_LEGACY_DEPTH || !is_real_dir(dir) {
+            return;
+        }
+        let entries = read_dir_entries(dir);
+        let mut all_expired_files = !entries.is_empty();
+        let mut shard_bytes = 0u64;
+        for entry in &entries {
+            let Ok(ft) = entry.file_type() else {
+                all_expired_files = false;
+                break;
+            };
+            if !ft.is_file() {
+                all_expired_files = false;
+                break;
+            }
+            let Ok(md) = fs::symlink_metadata(entry.path()) else {
+                all_expired_files = false;
+                break;
+            };
+            let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+            if !md.is_file() || age < limit {
+                all_expired_files = false;
+                break;
+            }
+            shard_bytes += md.len();
+        }
+        if all_expired_files && fs::remove_dir_all(dir).is_ok() {
+            report.bytes_freed += shard_bytes;
+            return;
+        }
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() {
+                sweep_aged(&path, now, limit, depth + 1, report);
+            } else if ft.is_file()
+                && let Ok(md) = fs::symlink_metadata(&path)
+                && md.is_file()
+            {
+                let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+                if age >= limit && fs::remove_file(&path).is_ok() {
+                    report.bytes_freed += md.len();
+                }
+            }
+        }
+        let _ = fs::remove_dir(dir);
+    }
+
+    if !is_real_dir(legacy) {
+        return;
+    }
+    if !LEGACY_V1_MARKERS.iter().any(|marker| is_real_dir(&legacy.join(marker))) {
+        return;
+    }
+
+    for &sub in LEGACY_V1_DIRS {
+        let sub_path = legacy.join(sub);
+        let Ok(md) = fs::symlink_metadata(&sub_path) else { continue };
+        if md.file_type().is_symlink() {
+            if opts.all {
+                let _ = fs::remove_file(&sub_path).or_else(|_| fs::remove_dir(&sub_path));
+            }
+            continue;
+        }
+        if !md.is_dir() {
+            continue;
+        }
+        if opts.all {
+            let bytes = sum_regular_files(&sub_path, 1);
+            if fs::remove_dir_all(&sub_path).is_ok() {
+                report.bytes_freed += bytes;
+            }
+        } else if let Some(limit) = opts.older_than {
+            sweep_aged(&sub_path, now, limit, 1, report);
+        }
+    }
+
+    let stats_path = legacy.join(LEGACY_V1_STATS_LOG);
+    if let Ok(md) = fs::symlink_metadata(&stats_path) {
+        if md.is_file() {
+            let age = md.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or(Duration::ZERO);
+            if (opts.all || opts.older_than.is_some_and(|limit| age >= limit)) && fs::remove_file(&stats_path).is_ok() {
+                report.bytes_freed += md.len();
+            }
+        } else if md.file_type().is_symlink() && opts.all {
+            let _ = fs::remove_file(&stats_path);
+        }
+    }
+
+    let _ = fs::remove_dir(legacy);
 }
 
 fn read_dir_entries(dir: &Path) -> Vec<fs::DirEntry> {
@@ -2665,13 +3014,13 @@ mod tests {
     fn put(store: &Store, dir: &Path, k1: &str, k2: &str, name: &str, content: &[u8]) -> Manifest {
         let file = dir.join(name);
         fs::write(&file, content).unwrap();
-        let sha = sha256::hex_of(content);
+        let sha = hash::hex_of(content);
         store.ingest_file(&file, &sha).unwrap();
         let m = Manifest {
             crate_name: name.to_string(),
             created: now_secs(),
             compile_ms: 12,
-            inputs: vec![("src/a b.rs".into(), sha256::hex_of(b"x"))],
+            inputs: vec![("src/a b.rs".into(), hash::hex_of(b"x"))],
             env: vec![("A".into(), Some("tab\there\\n".into())), ("B".into(), None)],
             outputs: vec![Output { rel: name.to_string(), sha, size: content.len() as u64, exec: false }],
             depinfo: None,
@@ -2707,7 +3056,7 @@ mod tests {
     }
 
     #[test]
-    fn store_keys_and_blob_names_must_be_sha256_hex() {
+    fn store_keys_and_blob_names_must_be_blake3_hex() {
         let dir = test_dir("store-keys");
         let store = Store::open(&dir.join("store")).unwrap();
         let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
@@ -2725,7 +3074,7 @@ mod tests {
 
         // A file that no longer matches the hash it was ingested under (it
         // changed after hashing) is refused, not stored under that name.
-        let stale = sha256::hex_of(b"before");
+        let stale = hash::hex_of(b"before");
         fs::write(dir.join("changed"), b"after").unwrap();
         assert_eq!(store.ingest_file(&dir.join("changed"), &stale).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(!store.blob_path(&stale).exists());
@@ -2742,7 +3091,7 @@ mod tests {
         let root = dir.join("home/store");
         let store = Store::open(&root).unwrap();
         assert_eq!(mode(&dir), 0o755);
-        for d in [dir.join("home"), root.clone(), root.join("v1"), root.join("v1/blobs"), root.join("v1/units"), root.join("v1/tmp")] {
+        for d in [dir.join("home"), root.clone(), root.join("v2"), root.join("v2/blobs"), root.join("v2/units"), root.join("v2/tmp")] {
             assert_eq!(mode(&d), 0o700, "{}", d.display());
         }
         let m = put(&store, &dir, &"a".repeat(64), &"b".repeat(64), "lib", b"bytes");
@@ -2751,7 +3100,7 @@ mod tests {
         assert_eq!(mode(manifest.parent().unwrap()), 0o700);
         assert_eq!(mode(store.blob_path(&m.outputs[0].sha).parent().unwrap()), 0o700);
         store.log_stat("hit", 1, 1, Method::Copy);
-        assert_eq!(mode(&root.join("v1/stats.log")), 0o600);
+        assert_eq!(mode(&root.join("v2/stats.log")), 0o600);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2826,7 +3175,7 @@ mod tests {
         assert!(store.ingest_file(&dir.join("lib"), &sha).is_err());
         let before = fs::read_dir(&moved).unwrap().count();
         // A new blob whose shard is a link is not written through it.
-        let other_shard = store.blob_path(&sha256::hex_of(b"other")).parent().unwrap().to_path_buf();
+        let other_shard = store.blob_path(&hash::hex_of(b"other")).parent().unwrap().to_path_buf();
         if other_shard != shard {
             fs::create_dir(&other_shard).unwrap();
             let moved_other = relink(&other_shard, "other-shard");
@@ -2866,10 +3215,10 @@ mod tests {
         assert!(report.not_moved > 0, "{:?}", report.problems);
         assert!(stray.exists() && empty(&quarantine));
 
-        // `v1` itself.
+        // `v2` itself.
         let other_root = dir.join("store2");
         fs::create_dir(&other_root).unwrap();
-        symlink(&store.root, other_root.join("v1")).unwrap();
+        symlink(&store.root, other_root.join("v2")).unwrap();
         let linked = Store::new(&other_root);
         assert!(linked.read_blob(&sha).is_err());
         assert_eq!(linked.manifests(&k1).count(), 0);
@@ -2959,7 +3308,7 @@ mod tests {
         let blob = store.blob_path(&bad.outputs[0].sha);
         fs::write(&blob, b"BAD OUTPUT").unwrap();
         let garbled = store.unit_dir(&"c".repeat(64)).join("3".repeat(64));
-        fs::write(&garbled, "forge-manifest\t1\nout\tnope\n").unwrap();
+        fs::write(&garbled, "forge-manifest\t2\nout\tnope\n").unwrap();
         let stray = store.root.join("blobs/zz");
         fs::create_dir_all(&stray).unwrap();
         let misplaced = store.blob_path(&good.outputs[0].sha).with_file_name("f".repeat(64));
@@ -3184,7 +3533,7 @@ mod tests {
             assert_eq!(reader.read_replay(&m.stderr).unwrap(), b"warning\n");
         }
         assert_eq!(reader.status().blobs, 2);
-        assert!(fs::read_dir(root.join("v1/tmp")).unwrap().next().is_none());
+        assert!(fs::read_dir(root.join("v2/tmp")).unwrap().next().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3317,11 +3666,11 @@ mod tests {
 
         // The store on tmpfs copies, stages and verifies without stray files.
         let store = Store::open(&other.join("store")).unwrap();
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&shm_src, &sha).unwrap(), Method::Copy);
         assert_eq!(materialize(&store, &sha, &other.join("restored"), false).unwrap(), Method::Copy);
         assert_eq!(fs::read(other.join("restored")).unwrap(), bytes);
-        assert!(fs::read_dir(other.join("store/v1/tmp")).unwrap().next().is_none());
+        assert!(fs::read_dir(other.join("store/v2/tmp")).unwrap().next().is_none());
         let _ = fs::remove_dir_all(&other);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3349,7 +3698,7 @@ mod tests {
         assert!(fs::symlink_metadata(&dst).is_err());
         assert_eq!(clone_or_copy(&src, &dst).unwrap(), Method::Copy);
         let store = Store::open(&dir.join("store")).unwrap();
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&src, &sha).unwrap(), Method::Copy);
         assert_eq!(store.ingest_file(&dst, &sha).unwrap(), Method::Copy);
         assert_eq!(materialize(&store, &sha, &dir.join("restored"), false).unwrap(), Method::Copy);
@@ -3407,7 +3756,7 @@ mod tests {
         let dir = test_dir("linux-reclone");
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = noise(256 * 1024, 6);
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let [first, second, tagged, linked] = ["first", "second", "tagged", "linked"].map(|n| dir.join(n));
         for file in [&first, &second, &tagged, &linked] {
             fs::write(file, &bytes).unwrap();
@@ -3448,7 +3797,7 @@ mod tests {
         let before = ino(&linked);
         assert_eq!(store.ingest_file(&linked, &sha).unwrap(), Method::Copy);
         assert_eq!(ino(&linked), before);
-        assert!(fs::read_dir(dir.join("store/v1/tmp")).unwrap().next().is_none());
+        assert!(fs::read_dir(dir.join("store/v2/tmp")).unwrap().next().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3458,7 +3807,7 @@ mod tests {
         let dir = test_dir("linux-stage");
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = noise(256 * 1024, 7);
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let src = dir.join("built");
         fs::write(&src, &bytes).unwrap();
         store.ingest_file(&src, &sha).unwrap();
@@ -3484,7 +3833,7 @@ mod tests {
         let dir = test_dir("reclone");
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = vec![b'a'; 64 * 1024];
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let first = dir.join("first");
         let second = dir.join("second");
         fs::write(&first, &bytes).unwrap();
@@ -3591,6 +3940,197 @@ mod tests {
         fs::write(&blob, b"COMPILED ARTIFACT BYTES").unwrap();
         strict.ingest_hashed_file(&src, &hashed).unwrap();
         assert_eq!(strict.read_blob(hashed.sha()).unwrap(), payload);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gc_reclaims_legacy_v1_directory_safely() {
+        let dir = test_dir("gc-legacy-v1");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let old_blob = root.join("v1/blobs/ab/old");
+        let fresh_blob = root.join("v1/blobs/cd/fresh");
+        let old_unit = root.join("v1/units/ef/key1/key2");
+        let old_stats = root.join("v1/stats.log");
+        fs::create_dir_all(old_blob.parent().unwrap()).unwrap();
+        fs::create_dir_all(fresh_blob.parent().unwrap()).unwrap();
+        fs::create_dir_all(old_unit.parent().unwrap()).unwrap();
+        fs::write(&old_blob, b"ancient legacy bytes").unwrap();
+        fs::write(&fresh_blob, b"recent legacy bytes").unwrap();
+        fs::write(&old_unit, b"old manifest").unwrap();
+        fs::write(&old_stats, b"hit 1\n").unwrap();
+        let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
+        for p in [&old_blob, &old_unit, &old_stats] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(ancient).unwrap();
+        }
+
+        let aged = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::from_secs(3600),
+        });
+        assert!(!old_blob.exists(), "expired legacy v1 blob should be removed");
+        assert!(!old_unit.exists(), "expired legacy v1 unit should be removed");
+        assert!(!old_stats.exists(), "expired legacy v1 stats.log should be removed");
+        assert!(fresh_blob.exists(), "recent legacy v1 file should remain until aged out or --all");
+        let expected_aged = (b"ancient legacy bytes".len() + b"old manifest".len() + b"hit 1\n".len()) as u64;
+        assert_eq!(aged.bytes_freed, expected_aged);
+
+        let all = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(!root.join("v1").exists(), "empty legacy v1 directory should be removed on --all");
+        assert_eq!(all.bytes_freed, b"recent legacy bytes".len() as u64);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gc_preserves_unrelated_files_under_v1() {
+        let dir = test_dir("gc-legacy-v1-unrelated");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
+
+        // 1. A user-owned `<root>/v1/` with no Forge `blobs/` or `units/` is never touched.
+        let note = root.join("v1/notes/deep/important.txt");
+        fs::create_dir_all(note.parent().unwrap()).unwrap();
+        fs::write(&note, b"do not delete").unwrap();
+        fs::File::options().write(true).open(&note).unwrap().set_modified(ancient).unwrap();
+
+        let aged = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::from_secs(3600),
+        });
+        assert!(note.exists(), "unrelated v1/ file must survive default 30-day gc");
+        assert_eq!(aged.bytes_freed, 0);
+
+        let all = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(note.exists(), "unrelated v1/ file must survive gc --all");
+        assert_eq!(all.bytes_freed, 0);
+
+        // 2. Even when `<root>/v1/` IS a Forge v1 store (`v1/blobs/` exists),
+        // unknown directories/files under `v1/` are still preserved while Forge's
+        // own `v1/blobs/` is cleaned.
+        let old_blob = root.join("v1/blobs/ab/old");
+        let fresh_blob = root.join("v1/blobs/cd/fresh");
+        fs::create_dir_all(old_blob.parent().unwrap()).unwrap();
+        fs::create_dir_all(fresh_blob.parent().unwrap()).unwrap();
+        fs::write(&old_blob, b"forge old blob").unwrap();
+        fs::write(&fresh_blob, b"forge fresh blob").unwrap();
+        fs::File::options().write(true).open(&old_blob).unwrap().set_modified(ancient).unwrap();
+
+        let aged2 = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::from_secs(3600),
+        });
+        assert!(!old_blob.exists(), "expired Forge v1 blob should be removed");
+        assert!(fresh_blob.exists(), "fresh Forge v1 blob should remain");
+        assert!(note.exists(), "unknown v1/notes/deep/important.txt must survive 30-day gc");
+        assert_eq!(aged2.bytes_freed, b"forge old blob".len() as u64);
+
+        let all2 = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(!root.join("v1/blobs").exists(), "Forge v1/blobs should be removed on --all");
+        assert!(note.exists(), "unknown v1/notes/deep/important.txt must survive gc --all");
+        assert_eq!(fs::read(&note).unwrap(), b"do not delete");
+        assert_eq!(all2.bytes_freed, b"forge fresh blob".len() as u64);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_never_follows_symlinks_in_legacy_v1() {
+        let dir = test_dir("gc-legacy-v1-symlinks");
+        let root = dir.join("store");
+        let store = Store::open(&root).unwrap();
+        let ancient = SystemTime::now() - Duration::from_secs(60 * 86400);
+
+        // 1. Symlinked `<root>/v1 -> outside` (even with `outside/blobs/...`).
+        let outside_v1 = dir.join("outside-v1");
+        let victim1 = outside_v1.join("blobs/ab/keep");
+        fs::create_dir_all(victim1.parent().unwrap()).unwrap();
+        fs::write(&victim1, b"precious-v1").unwrap();
+        fs::File::options().write(true).open(&victim1).unwrap().set_modified(ancient).unwrap();
+        std::os::unix::fs::symlink(&outside_v1, root.join("v1")).unwrap();
+
+        let _ = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim1.exists(), "30-day gc must never follow a symlinked v1");
+        let _ = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim1.exists(), "gc --all must never follow a symlinked v1");
+        fs::remove_file(root.join("v1")).unwrap();
+
+        // 2. Real `<root>/v1` with symlinked `<root>/v1/blobs -> outside` and no `v1/units`.
+        let outside_blobs = dir.join("outside-blobs");
+        let victim2 = outside_blobs.join("ab/keep");
+        fs::create_dir_all(victim2.parent().unwrap()).unwrap();
+        fs::write(&victim2, b"precious-blobs").unwrap();
+        fs::File::options().write(true).open(&victim2).unwrap().set_modified(ancient).unwrap();
+        fs::create_dir_all(root.join("v1")).unwrap();
+        std::os::unix::fs::symlink(&outside_blobs, root.join("v1/blobs")).unwrap();
+
+        let _ = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim2.exists(), "gc must never treat symlinked v1/blobs as a Forge store");
+        fs::remove_file(root.join("v1/blobs")).unwrap();
+
+        // 3. Real Forge `<root>/v1/blobs` containing a symlinked shard `v1/blobs/ab -> outside`.
+        let outside_shard = dir.join("outside-shard");
+        let victim3 = outside_shard.join("keep");
+        fs::create_dir_all(&outside_shard).unwrap();
+        fs::write(&victim3, b"precious-shard").unwrap();
+        fs::File::options().write(true).open(&victim3).unwrap().set_modified(ancient).unwrap();
+        fs::create_dir_all(root.join("v1/blobs")).unwrap();
+        std::os::unix::fs::symlink(&outside_shard, root.join("v1/blobs/ab")).unwrap();
+
+        let _ = store.gc(&GcOpts {
+            older_than: Some(Duration::from_secs(30 * 86400)),
+            max_bytes: None,
+            all: false,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim3.exists(), "30-day gc must never descend into symlinked v1/blobs/ab");
+        let _ = store.gc(&GcOpts {
+            older_than: None,
+            max_bytes: None,
+            all: true,
+            blob_grace: Duration::ZERO,
+        });
+        assert!(victim3.exists(), "gc --all must never delete files through symlinked v1/blobs/ab");
+        assert_eq!(fs::read(&victim3).unwrap(), b"precious-shard");
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3978,7 +4518,7 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), bytes);
 
         let store = Store::open(&dir.join("store")).unwrap();
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         assert_eq!(store.ingest_file(&src, &sha).unwrap(), Method::Copy);
         for name in ["libx.rlib", "x.dll"] {
             assert_eq!(materialize(&store, &sha, &dir.join(name), false).unwrap(), Method::Copy);
@@ -4061,7 +4601,7 @@ mod tests {
         let Some(dir) = block_clone_dir("win-store-clone") else { return };
         let store = Store::open(&dir.join("store")).unwrap();
         let bytes = pattern(256 * 1024 + 9, 11);
-        let sha = sha256::hex_of(&bytes);
+        let sha = hash::hex_of(&bytes);
         let out = dir.join("target/debug/deps/libx.rlib");
         fs::create_dir_all(out.parent().unwrap()).unwrap();
         fs::write(&out, &bytes).unwrap();
@@ -4084,7 +4624,7 @@ mod tests {
         if block_clone::path_volume(&elsewhere).is_some_and(|(_, shares)| !shares) {
             let other = pattern(70_000, 12);
             fs::write(elsewhere.join("liby.rlib"), &other).unwrap();
-            assert_eq!(store.ingest_file(&elsewhere.join("liby.rlib"), &sha256::hex_of(&other)).unwrap(), Method::Copy);
+            assert_eq!(store.ingest_file(&elsewhere.join("liby.rlib"), &hash::hex_of(&other)).unwrap(), Method::Copy);
             assert_eq!(materialize(&store, &sha, &elsewhere.join("x.dll"), false).unwrap(), Method::Copy);
             assert_eq!(fs::read(elsewhere.join("x.dll")).unwrap(), bytes);
         }
@@ -4137,7 +4677,7 @@ mod tests {
         for i in 0..3u8 {
             let file = project.join(format!("out{i}"));
             fs::write(&file, [i; 100]).unwrap();
-            assert_eq!(store.ingest_file(&file, &sha256::hex_of(&[i; 100])).unwrap(), Method::Copy);
+            assert_eq!(store.ingest_file(&file, &hash::hex_of(&[i; 100])).unwrap(), Method::Copy);
         }
         let _ = session;
         let _ = fs::remove_dir_all(&project);
