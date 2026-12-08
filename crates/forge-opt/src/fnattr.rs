@@ -32,7 +32,7 @@ use crate::alias::{Base, decompose};
 use crate::util::{edge, iconst_of, num_edges};
 
 /// Parameters beyond this index are never `nocapture`/`readonly`.
-pub const MAX_ARGS: usize = 30;
+pub const MAX_ARGS: usize = forge_ir::NOCAPTURE_MAX_ARGS;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Summary {
@@ -302,6 +302,23 @@ pub(crate) fn mark_local_nounwind(m: &mut Module) {
     let proofs = solve_nounwind(&m.bodies, &m.decls, true, &[]);
     for (d, proven) in m.decls.funcs.iter_mut().zip(proofs) {
         d.nounwind |= proven;
+    }
+}
+
+/// Persists inferred per-parameter `nocapture` masks on [`FuncDecl::nocapture`]
+/// so codegen can prove local stack addresses do not escape across earlier
+/// calls before a tail call.
+pub(crate) fn mark_nocapture(m: &mut Module) {
+    let Some(sums) = solve_module(&m.bodies, &m.decls) else { return };
+    for (i, d) in m.decls.funcs.iter_mut().enumerate() {
+        let abi = abi_nocapture(&d.sig);
+        d.nocapture = if d.linkage == Linkage::Weak {
+            abi
+        } else if let Some(s) = sums.get(FuncId::new(i)) {
+            s.nocapture | abi
+        } else {
+            abi
+        };
     }
 }
 
